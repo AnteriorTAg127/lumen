@@ -31,15 +31,18 @@ D（插件生态深化）、F（协作与多设备）、G（工程化收尾）�
 
 ### 1. 数据库迁移
 
-现状：`crates/lumen-store/src/schema.rs` 只有 `SCHEMA_VERSION = 1` 与「版本落后就整段 `execute_batch(SCHEMA)`」的粗放策略，无法演进。本轮统一改成**顺序迁移表**：
+现状：`crates/lumen-store/src/schema.rs` 只有 `SCHEMA_VERSION = 1` 与「版本落后就整段 `execute_batch(SCHEMA)`」的粗放策略，无法演进。本轮统一改成**顺序迁移表**。
+
+版本号已固定分配：**B = 2、C = 3、E = 4**（A 不新增表、不占号）。各文档的 SQL 按自己的号写；先合并的里程碑保持自己的号，后合并的顺延到 `max + 1`，已发布条目一律不改。
 
 ```rust
 // crates/lumen-store/src/schema.rs
-pub const SCHEMA_VERSION: i64 = 3; // 随迁移递增
+pub const SCHEMA_VERSION: i64 = 4; // 随迁移递增；最终值取决于最后合并的里程碑
 const MIGRATIONS: &[(i64, &str)] = &[
-    (1, SCHEMA_V1),                 // 现有 SCHEMA 原文
-    (2, "ALTER TABLE ...; CREATE TABLE ..."),
-    (3, "..."),
+    (1, SCHEMA_V1),   // 现有 SCHEMA 原文
+    (2, SCHEMA_B),    // 里程碑 B：任务板 / 子代理 / 工作流 / 定时任务
+    (3, SCHEMA_C),    // 里程碑 C：记忆图谱 / 文档库 / 向量
+    (4, SCHEMA_E),    // 里程碑 E：路由 / 预算 / prompt 模板 / trace
 ];
 
 pub fn migrate(conn: &mut Connection) -> Result<()> {
