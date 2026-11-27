@@ -220,9 +220,17 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     let mut version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| Error::internal(format!("读取 schema 版本失败: {e}")))?;
-    if version >= SCHEMA_VERSION {
+
+    // 库比程序新（用户降级过二进制）：不要硬跑旧迁移，直接拒绝启动。
+    if version > SCHEMA_VERSION {
+        return Err(Error::config(format!(
+            "数据库 schema 版本 {version} 高于当前程序支持的 {SCHEMA_VERSION}；请升级 Lumen，或用升级前的备份恢复数据库"
+        )));
+    }
+    if version == SCHEMA_VERSION {
         return Ok(());
     }
+
     for (target, sql) in MIGRATIONS {
         if version >= *target {
             continue;
@@ -230,11 +238,17 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         if sql.trim().is_empty() {
             tracing::warn!(version = target, "迁移脚本为空，跳过");
         } else {
-            conn.execute_batch(sql)
+            // 每步一个事务：建表 + 版本号一起提交，任一步失败整步回滚。
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| Error::internal(format!("开启迁移事务 v{target} 失败: {e}")))?;
+            tx.execute_batch(sql)
                 .map_err(|e| Error::internal(format!("执行 schema 迁移 v{target} 失败: {e}")))?;
+            tx.pragma_update(None, "user_version", *target)
+                .map_err(|e| Error::internal(format!("写入 schema 版本 v{target} 失败: {e}")))?;
+            tx.commit()
+                .map_err(|e| Error::internal(format!("提交迁移 v{target} 失败: {e}")))?;
         }
-        conn.execute_batch(&format!("PRAGMA user_version = {target}"))
-            .map_err(|e| Error::internal(format!("写入 schema 版本 v{target} 失败: {e}")))?;
         version = *target;
         tracing::info!(version = target, "schema 迁移完成");
     }
