@@ -8,11 +8,13 @@ license = "MIT"
 
 [features]
 default = ["desktop"]
+custom-protocol = ["tauri/custom-protocol"]
 desktop = [
     "dep:lumen-core", "dep:serde", "dep:serde_json", "dep:tauri", "dep:tauri-build",
     "dep:tauri-plugin-autostart", "dep:tauri-plugin-deep-link",
     "dep:tauri-plugin-global-shortcut", "dep:tauri-plugin-notification",
-    "dep:tauri-plugin-single-instance", "dep:tauri-plugin-window-state", "dep:tokio",
+    "dep:tauri-plugin-single-instance", "dep:tauri-plugin-window-state",
+    "tokio/io-util", "tokio/process", "tokio/rt", "tokio/sync", "tokio/macros",
 ]
 
 [[bin]]
@@ -32,7 +34,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json"] }
 lumen-core = { path = "../../crates/lumen-core", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
-tokio = { version = "1", features = ["io-util", "process", "rt", "sync", "time", "macros"], optional = true }
+tokio = { version = "1", features = ["time"] }
 tauri = { version = "2", features = ["tray-icon"], optional = true }
 tauri-plugin-autostart = { version = "2", optional = true }
 tauri-plugin-deep-link = { version = "2", optional = true }

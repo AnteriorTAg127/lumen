@@ -307,3 +307,26 @@ Compress-Archive -Path dist\lumen-$Version -DestinationPath "lumen-$Version-x86_
 ---
 
 更多使用侧信息（环境变量、鉴权、插件清单）见 [README](../README.md)，接口细节见 [API](API.md)。
+
+## 桌面应用（Tauri）
+
+桌面壳是主 workspace 之外的独立 Tauri 2 工程。用原生 Linux GNU 或 Windows MSVC 主机分别构建：
+
+- 通用：当前 Rust stable、Node.js 和 pnpm，以及 `cargo install tauri-cli --version '^2' --locked`。
+- Ubuntu / Debian：安装 `build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev`；AppImage 工具在部分发行版上还需要 FUSE。可用 `pkg-config --exists webkit2gtk-4.1` 检查 WebKitGTK。
+- Windows：Visual Studio Build Tools（C++ 桌面开发及 Windows SDK）、WebView2 Runtime；MSI 构建需启用 Windows 的 VBScript 功能。从 MSVC 开发环境使用 Git Bash 执行脚本。
+
+```bash
+pnpm --dir web install --frozen-lockfile
+scripts/build-desktop.sh                       # 仅构建桌面壳和 sidecar
+scripts/build-desktop.sh --bundle              # 加上本机安装包
+scripts/build-desktop.sh --skip-web --bundle   # 复用已有 web/dist，仍重新构建 lumen
+```
+
+- sidecar 的本机 release 产物在 `target/<三元组>/release/lumen[.exe]`；脚本复制到 `desktop/src-tauri/binaries/lumen-<三元组>[.exe]` 供 Tauri 打包。
+- 桌面程序在 `desktop/src-tauri/target/<三元组>/release/lumen-desktop[.exe]`。未打包运行时请保留同目录的 `lumen[.exe]`。
+- 安装包位于该 release 目录的 `bundle/{deb,appimage,msi,nsis}/`（每次仅生成当前平台支持的两种）。
+
+桌面壳通过 `bundle.externalBin` 随包分发原有 `lumen`。开发时可回退到仓库根下的 `target/release/lumen[.exe]`。壳启动独立 sidecar：只监听 `127.0.0.1`，优先端口 7787，若被占用则选空闲端口；每次进程启动生成新的访问 token。健康检查通过后，WebView 加载服务内嵌的 `web/dist`。服务退出时壳显示最近 200 行 stderr，并允许重启服务。Tauri 本地资源仅包含启动、故障与桌面偏好页，所以没有重复构建前端的 `beforeBuildCommand`。
+
+托盘、快捷键、通知及 `lumen://session/{id}` 是否可用取决于桌面环境、系统设置和安装方式；例如部分 Linux 桌面缺少托盘或全局快捷键支持，未安装的程序也可能尚未注册深链。窗口未聚焦时，壳轮询回合结束状态并发送系统通知。**浏览器模式始终可用**：无 GUI、缺少桌面系统依赖或遇到壳问题时，单独启动 `lumen --open` 即可。

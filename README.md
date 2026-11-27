@@ -422,6 +422,9 @@ cp ../../target/plugins-wasm/wasm32-unknown-unknown/release/lumen_plugin_hello.w
 | `x86_64-unknown-linux-musl` | Linux (静态) | `lumen-<版本>-x86_64-linux-musl.tar.gz` | 实验性；需要 `musl-gcc`（或 `cross` / `cargo zigbuild`），可在 Alpine 与老发行版直接跑 |
 | `x86_64-pc-windows-msvc` | Windows | `lumen-<版本>-x86_64-windows.zip` | 需要 MSVC Build Tools；默认动态链接 CRT，目标机需装 VC++ 运行库 |
 | `x86_64-pc-windows-gnu` | Windows（Linux 上交叉编译） | `lumen.exe` | `sudo apt install mingw-w64` 后跑 `scripts/cross-windows.sh`；只依赖系统 DLL，可拷贝即跑，适合临时验证 |
+| 本机 Linux GNU / Windows MSVC | **桌面应用（Tauri）** | `.deb` / `.AppImage`；`.msi` / NSIS `.exe` | 本机分别构建，见[桌面构建说明](docs/BUILD.md#桌面应用tauri) |
+
+桌面壳只是包了一层，工作台功能与浏览器版完全一致；不用安装桌面壳，也可以继续直接启动 `lumen` 并从浏览器使用。
 
 几个关键点：
 

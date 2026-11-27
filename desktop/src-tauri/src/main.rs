@@ -97,7 +97,11 @@ fn local_panel(path: &str) -> Url {
 }
 
 fn is_panel(url: &Url) -> bool {
-    url == &local_panel("index.html") || url == &local_panel("desktop.html")
+    // Tauri's default WebviewUrl::App strips the index.html component on startup.
+    (!cfg!(windows) && url.as_str() == "tauri://localhost")
+        || ["", "index.html", "desktop.html"]
+            .iter()
+            .any(|path| url == &local_panel(path))
 }
 
 fn navigate_panel(app: &AppHandle, path: &str) {
@@ -321,16 +325,15 @@ fn run() -> tauri::Result<()> {
                 }
             }
             let notification_app = handle.clone();
-            handle.notification().on_action(move |action| {
+            warn(handle.notification().on_action(move |action| {
                 if let Some(link) = action
                     .notification()
-                    .extra()
-                    .get("lumenLink")
+                    .and_then(|notification| notification.extra().get("lumenLink"))
                     .and_then(serde_json::Value::as_str)
                 {
                     handle_link(&notification_app, link);
                 }
-            });
+            }));
             tauri::async_runtime::spawn(service::supervise(handle.clone(), view, rx));
             Ok(())
         })

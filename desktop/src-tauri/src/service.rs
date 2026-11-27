@@ -180,12 +180,8 @@ async fn collect_stderr(stderr: ChildStderr, logs: Logs, token: String) {
 }
 
 impl Sidecar {
-    fn spawn(previous_port: Option<u16>) -> Result<Self, String> {
-        let mut port = choose_port(PREFERRED_PORT).map_err(|err| err.to_string())?;
-        // Avoid reusing the old WebView origin, including its former bearer cache, on restart.
-        if Some(port) == previous_port {
-            port = choose_port(0).map_err(|err| err.to_string())?;
-        }
+    fn spawn() -> Result<Self, String> {
+        let port = choose_port(PREFERRED_PORT).map_err(|err| err.to_string())?;
         let token = generate_token().map_err(|err| format!("生成访问令牌失败：{err}"))?;
         let client = loopback_client().map_err(|err| err.to_string())?;
         let mut command = Command::new(binary_path()?);
@@ -200,6 +196,7 @@ impl Sidecar {
             ])
             .env("LUMEN_OPEN", "0")
             .env("LUMEN_DESKTOP", "1")
+            .env_remove("LUMEN_WEB_DIR")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -242,10 +239,9 @@ impl Sidecar {
         {
             stderr.abort();
         }
-        logs.lock()
-            .expect("stderr buffer")
-            .iter()
-            .cloned()
+        let logs = logs.lock().expect("stderr buffer");
+        logs.iter()
+            .map(String::as_str)
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -313,12 +309,11 @@ pub(super) async fn supervise(
     mut rx: mpsc::UnboundedReceiver<Action>,
 ) {
     let mut queued = VecDeque::new();
-    let mut previous_port = None;
     let mut shortcut = None;
     'service: loop {
         status(&view, "starting", String::new(), String::new());
         navigate_panel(&app, "index.html");
-        let mut sidecar = match Sidecar::spawn(previous_port) {
+        let mut sidecar = match Sidecar::spawn() {
             Ok(sidecar) => sidecar,
             Err(err) => {
                 error_panel(&app, &view, err, String::new());
@@ -329,13 +324,14 @@ pub(super) async fn supervise(
             }
         };
         let connection = sidecar.connection.clone();
-        previous_port = Some(connection.port);
         let health = poll_health(
             || async {
                 connection.client.get(connection.url("/api/health")).timeout(Duration::from_millis(500))
                 .send().await.is_ok_and(|response| response.status().is_success())
-                // A different process can win the released port; verify our token before
-                // navigating the WebView to the server that answered the public health probe.
+                // A different Lumen process can win the released port. Require both an
+                // authentication challenge and a successful request with our fresh token.
+                && connection.client.get(connection.url("/api/settings")).timeout(Duration::from_millis(500))
+                    .send().await.is_ok_and(|response| response.status() == reqwest::StatusCode::UNAUTHORIZED)
                 && connection.api(reqwest::Method::GET, "/api/settings").timeout(Duration::from_millis(500))
                     .send().await.is_ok_and(|response| response.status().is_success())
             },
