@@ -81,6 +81,7 @@
 .ri-message-preview p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 170px; overflow: auto; margin: 4px 0; }
 .lumen-inspector .tools-timeline { border-color: var(--ri-outline); }
 .lumen-inspector .ri-tool-log summary code, .lumen-inspector .ri-tool-card summary code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.lumen-inspector .ri-tool-source { min-width: 0; max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lumen-inspector .tool-body > p:not(.ri-caption) { color: var(--body); margin: 4px 0 8px; overflow-wrap: anywhere; font-size: 11px; }
 .lumen-inspector .ri-tool-flags .badge { display: inline-flex; align-items: center; gap: 4px; overflow-wrap: anywhere; max-width: 100%; }
 .ri-trial-result strong { font-size: 12px; }

@@ -96,13 +96,20 @@ export function ToolsPanel({ sessionId, live, revision }: { sessionId?: string; 
       {available.loading && !available.value && <Skeleton label="正在读取工具注册表"/>}
       <Notice error={available.error} onRetry={available.retry}/>
       {available.value?.length === 0 && <p className="panel-empty">暂无已注册工具</p>}
-      {available.value?.map(tool => <details className="tool-card ri-disclosure ri-tool-card" key={`${tool.source.type}-${tool.name}`}>
-        <summary><code>{tool.name}</code><span className="badge" title={tool.source.type === 'plugin' ? tool.source.plugin_name : undefined}>{tool.source.type === 'builtin' ? '内置' : '插件'}</span><ChevronRight size={14} className="details-chevron"/></summary>
-        <div className="tool-body"><p>{tool.description}</p><div className="ri-tool-flags"><span className="badge">{tool.readOnly ? '只读' : '可写'}</span>{tool.dangerous && <span className="badge ri-danger"><CircleAlert size={11}/> 高影响</span>}{tool.source.type === 'plugin' && <span className="badge">{tool.source.plugin_name}</span>}</div>
-          <h4><Braces size={12}/> 参数 Schema</h4><pre className="ri-pre" tabIndex={0}>{pretty(tool.parameters)}</pre>
-          <button type="button" className="button secondary" onClick={() => setDialog(tool)}><Play size={13}/> 试运行</button>
-        </div>
-      </details>)}
+      {available.value?.map(tool => {
+        const source: ToolSpec['source'] | 'builtin' = tool.source as ToolSpec['source'] | 'builtin';
+        const kind = typeof source === 'string' ? source : source.type;
+        const pluginName = typeof source !== 'string' && source.type === 'plugin'
+          ? source.pluginName ?? (source as { plugin_name?: string }).plugin_name : undefined;
+        const label = typeof source !== 'string' && source.type === 'mcp' ? `mcp · ${source.server}` : kind === 'builtin' ? '内置' : '插件';
+        return <details className="tool-card ri-disclosure ri-tool-card" key={tool.name}>
+          <summary><code>{tool.name}</code><span className="badge ri-tool-source" title={pluginName ?? label}>{label}</span><ChevronRight size={14} className="details-chevron"/></summary>
+          <div className="tool-body"><p>{tool.description}</p><div className="ri-tool-flags"><span className="badge">{tool.readOnly ? '只读' : '可写'}</span>{tool.dangerous && <span className="badge ri-danger"><CircleAlert size={11}/> 高影响</span>}{pluginName && <span className="badge">{pluginName}</span>}</div>
+            <h4><Braces size={12}/> 参数 Schema</h4><pre className="ri-pre" tabIndex={0}>{pretty(tool.parameters)}</pre>
+            <button type="button" className="button secondary" onClick={() => setDialog(tool)}><Play size={13}/> 试运行</button>
+          </div>
+        </details>;
+      })}
     </section>
     {dialog && <ToolTrial tool={dialog} sessionId={sessionId} onClose={() => setDialog(undefined)}/>}
   </>;

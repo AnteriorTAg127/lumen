@@ -5,7 +5,8 @@ import type {
   AppSettings, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
   ChatBody, ChatEvent, CompactInput, CompactResult, ContextBlock, ContextResult, ContextStatus,
   DecompressResult, Deleted, ExportFormat, Health, MemoryHit, MemoryInput, MemoryItem, Message,
-  MessageDeletion, MessageHit, Meta, ModelRow, Persona, PersonaInput, PluginInfo, Provider,
+  McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
+  Persona, PersonaInput, PluginInfo, Provider,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats, StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
 } from './types';
@@ -40,15 +41,15 @@ function readToken() {
   try { return localStorage.getItem('lumen_token')?.trim(); } catch { return undefined; }
 }
 
-async function request(method: string, route: string, data?: unknown, signal?: AbortSignal, accept = 'application/json') {
+async function request(method: string, route: string, data?: unknown, signal?: AbortSignal, accept = 'application/json', contentType = 'application/json') {
   const headers = new Headers({ Accept: accept });
   const token = readToken();
   if (token) headers.set('Authorization', `Bearer ${token}`);
   let body: BodyInit | undefined;
   if (data instanceof FormData) body = data;
   else if (data !== undefined) {
-    headers.set('Content-Type', 'application/json');
-    body = JSON.stringify(data);
+    headers.set('Content-Type', contentType);
+    body = contentType === 'text/plain' && typeof data === 'string' ? data : JSON.stringify(data);
   }
   const response = await fetch(`${base}${route}`, { method, headers, body, signal });
   if (response.ok) return response;
@@ -137,6 +138,17 @@ export const api = {
   compact: (id: string, input: CompactInput = {}) => via(() => post<CompactResult>(`${sessionRoute(id)}/compact`, input), () => mock.compact(id, input)),
   searchContext: (id: string, q: string) => via(() => get<ContextResult>(`${sessionRoute(id)}/context/search${query({ q })}`), () => mock.searchContext(id, q)),
   systemPrompt: (id: string) => via(() => get<{ prompt: string }>(`${sessionRoute(id)}/system-prompt`), () => mock.systemPrompt(id)),
+  mcpServers: (signal?: AbortSignal) => get<McpServerStatus[]>('/mcp/servers', signal),
+  createMcpServer: (input: McpServerInput) => post<McpServerStatus>('/mcp/servers', input),
+  deleteMcpServer: async (name: string) => { await request('DELETE', `/mcp/servers/${segment(name)}`); },
+  reloadMcpServer: (name: string) => post<McpServerStatus>(`/mcp/servers/${segment(name)}/reload`),
+  mcpServerTools: (name: string) => get<McpToolSpec[]>(`/mcp/servers/${segment(name)}/tools`),
+  mcpConfig: async () => (await request('GET', '/mcp/config')).text(),
+  replaceMcpConfig: async (text: string): Promise<McpServerStatus[]> => {
+    const result = await request('PUT', '/mcp/config', text, undefined, 'application/json', 'text/plain');
+    if (!result.headers.get('content-type')?.includes('application/json')) throw new Error('API 未返回 JSON');
+    return result.json();
+  },
   tools: () => via(() => get<ToolSpec[]>('/tools'), mock.tools),
   callTool: (name: string, input: ToolCallInput) => via(() => post<ToolCallResult>(`/tools/${segment(name)}/call`, input), () => mock.callTool(name, input)),
   toolLogs: (id: string) => via(() => get<ToolLog[]>(`${sessionRoute(id)}/tool-calls`), () => mock.toolLogs(id)),

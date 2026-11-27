@@ -1,6 +1,7 @@
-import { Info, Puzzle, Server, Settings, UserRound } from 'lucide-react';
+import { Info, Plug, Puzzle, Server, Settings, UserRound } from 'lucide-react';
 import { useState } from 'react';
 import { GeneralSettings } from '../components/settings/GeneralSettings';
+import { McpSettings } from '../components/settings/McpSettings';
 import { PersonasSettings } from '../components/settings/PersonasSettings';
 import { PluginsSettings } from '../components/settings/PluginsSettings';
 import { ProvidersSettings } from '../components/settings/ProvidersSettings';
@@ -14,7 +15,7 @@ import '../components/settings/settings.css';
 const sections = [
   { id: 'providers', label: '提供商', icon: Server }, { id: 'personas', label: '人设', icon: UserRound },
   { id: 'general', label: '通用', icon: Settings }, { id: 'plugins', label: '插件', icon: Puzzle },
-  { id: 'about', label: '关于', icon: Info },
+  { id: 'mcp', label: 'MCP 服务', icon: Plug }, { id: 'about', label: '关于', icon: Info },
 ] as const;
 
 type SettingsPageProps = {
@@ -31,6 +32,7 @@ export function SettingsPage({ theme, onTheme, onSettingsChange, onConfiguration
     {section === 'personas' && <PersonasSettings onChange={onConfigurationChange} onSettingsChange={onSettingsChange}/>}
     {section === 'general' && <GeneralSettings theme={theme} onTheme={onTheme} onSettingsChange={onSettingsChange} onConfigurationChange={onConfigurationChange} onAuthChange={onAuthChange}/>}
     {section === 'plugins' && <PluginsSettings onChange={onConfigurationChange}/>}
+    {section === 'mcp' && <McpSettings onChange={onConfigurationChange}/>}
     {section === 'about' && <About/>}
   </div></div>;
 }

@@ -1,0 +1,25 @@
+.mcp-server-card, .mcp-empty { display: grid; gap: 10px; min-width: 0; padding: 11px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: color-mix(in srgb, var(--field), transparent 35%); }
+.mcp-empty { justify-items: start; color: var(--muted); font-size: 12px; }
+.mcp-server-meta { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: 5px 9px; color: var(--muted); font-size: 12px; }
+.mcp-server-meta :is(strong, code) { color: var(--text); min-width: 0; overflow-wrap: anywhere; }
+.mcp-server-meta strong { font-size: 13px; }
+.mcp-status { display: inline-flex; align-items: center; gap: 5px; }
+.mcp-status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--dim); flex: none; }
+.mcp-status-dot.connected { background: var(--green); }
+.mcp-status-dot.failed { background: var(--danger); }
+.mcp-status-dot.connecting { background: var(--accent-third); animation: mcp-pulse 1.3s ease-in-out infinite; }
+@keyframes mcp-pulse { 50% { opacity: .4; } }
+@media (prefers-reduced-motion: reduce) { .mcp-status-dot.connecting { animation: none; } }
+.mcp-card-actions { gap: 6px; }
+.mcp-card-actions .button { padding-inline: 8px; }
+.mcp-server-card .settings-plugin-tools p { margin-top: 4px; overflow-wrap: anywhere; }
+.mcp-modal { width: min(100%, 620px); }
+.mcp-modal .mcp-monospace { font: 12px/1.55 var(--mono); }
+.mcp-modal .mcp-config-text { min-height: 145px; max-height: 60dvh; overflow: auto; }
+.mcp-modal [aria-invalid='true'] { border-color: var(--danger); }
+.mcp-options { align-items: end; }
+.mcp-options .toggle-field { min-height: 32px; }
+.mcp-key-values { display: grid; gap: 6px; min-width: 0; padding: 8px; margin: 0; border: 1px solid var(--line); border-radius: 8px; }
+.mcp-key-values legend { padding: 0 3px; color: var(--muted); font-size: 12px; }
+.mcp-key-values > .button { justify-self: start; }
+.mcp-key-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 6px; align-items: center; }

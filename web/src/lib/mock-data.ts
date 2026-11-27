@@ -91,7 +91,7 @@ export function makePlugin(id: string, path: string, enabled: boolean): PluginIn
     description: '浏览器内演示插件，不加载服务器文件。', author: null, permissions: {}, manifest: {}, status: enabled ? 'loaded' : 'disabled',
     lastError: null, installedAt: date(), updatedAt: date(), tools: [{ name: `${id}_greet`, description: '向指定名字打招呼', parameters: {
       type: 'object', properties: { name: { type: 'string' } }, required: ['name'],
-    }, readOnly: true, dangerous: false, source: { type: 'plugin', plugin_id: id, plugin_name: id === 'hello' ? 'Hello 插件' : id } }] };
+    }, readOnly: true, dangerous: false, source: { type: 'plugin', pluginId: id, pluginName: id === 'hello' ? 'Hello 插件' : id } }] };
 }
 export const db = {
   sessions: restore('sessions', sessions),

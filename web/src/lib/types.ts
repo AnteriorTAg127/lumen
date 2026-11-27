@@ -104,10 +104,33 @@ export interface TodoItem {
   id: string; sessionId: string; content: string; status: TodoStatus; position: number;
   createdAt: IsoUtc; updatedAt: IsoUtc;
 }
-export type ToolSource = { type: 'builtin' } | { type: 'plugin'; plugin_id: string; plugin_name: string };
+export type ToolSource = { type: 'builtin' }
+  | { type: 'plugin'; pluginId: string; pluginName: string }
+  | { type: 'mcp'; server: string; tool: string };
 export interface ToolSpec {
   name: string; description: string; parameters: Json; readOnly: boolean; dangerous: boolean; source: ToolSource;
 }
+export type McpServerStatus = {
+  name: string;
+  transport: 'stdio' | 'http';
+  enabled: boolean;
+  status: 'connecting' | 'connected' | 'failed' | 'disabled';
+  toolCount: number;
+  lastError?: string | null;
+  stderrTail?: string[];
+};
+export type McpServerInput = {
+  name: string;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+  approval?: 'inherit' | 'auto' | 'ask' | 'read_only';
+};
+export type McpToolSpec = ToolSpec & { source: Extract<ToolSource, { type: 'mcp' }> };
 export type FileDiff = { stageId: string; path: string; added: number; removed: number; diff: string; baseHash: string; expiresAt: number };
 export type CommittedFileDiff = Omit<FileDiff, 'expiresAt'> & { kind: 'committed' };
 export interface ToolLog {
