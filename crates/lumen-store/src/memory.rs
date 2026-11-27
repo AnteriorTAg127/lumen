@@ -4,7 +4,7 @@ use rusqlite::{params, OptionalExtension, Row};
 
 use crate::db::{from_json, json, Store};
 
-fn row_to_memory(row: &Row<'_>) -> rusqlite::Result<MemoryEntry> {
+pub(crate) fn row_to_memory(row: &Row<'_>) -> rusqlite::Result<MemoryEntry> {
     let tags: String = row.get("tags")?;
     Ok(MemoryEntry {
         id: row.get("id")?,
