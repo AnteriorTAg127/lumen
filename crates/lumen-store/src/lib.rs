@@ -21,6 +21,7 @@ mod plugins;
 mod providers;
 mod sessions;
 mod settings;
+pub mod orchestration;
 pub mod teams;
 mod todos;
 mod usage;
