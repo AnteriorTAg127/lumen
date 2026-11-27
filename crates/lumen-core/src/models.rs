@@ -1038,6 +1038,81 @@ pub struct AppSettings {
     pub show_reasoning: bool,
     #[serde(default)]
     pub desktop: DesktopSettings,
+    #[serde(default)]
+    pub knowledge: KnowledgeSettings,
+    #[serde(default)]
+    pub teams: TeamSettings,
+}
+
+/// 知识库与语义记忆相关设置。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct KnowledgeSettings {
+    /// 是否启用文档知识库（关闭时知识工具只读已有数据）。
+    pub enabled: bool,
+    /// 远程嵌入提供商（`providers` 表里的 id）；为空表示只用本地 n-gram 兜底。
+    pub embed_provider_id: Option<String>,
+    /// 远程嵌入模型 id（OpenAI 兼容如 text-embedding-3-small、Gemini 如 text-embedding-004）。
+    pub embed_model_id: Option<String>,
+    /// 向量维度，需与模型一致（本地兜底固定 768）。
+    pub embed_dims: u32,
+    /// 允许把文档正文发送到远程嵌入接口（隐私开关，默认关闭）。
+    pub remote_embed: bool,
+    /// 分片目标字数（中文按字符计）。
+    pub chunk_chars: u32,
+    /// 分片重叠字数。
+    pub chunk_overlap: u32,
+    /// 单文档入库上限（字节）。
+    pub max_document_bytes: u64,
+    /// 未启用/未引用的文档保留天数（0 = 永久）。
+    pub retention_days: u32,
+    /// 每轮结束后是否做记忆关联（写 memory_links）。
+    pub auto_link_memory: bool,
+}
+
+impl Default for KnowledgeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            embed_provider_id: None,
+            embed_model_id: None,
+            embed_dims: 768,
+            remote_embed: false,
+            chunk_chars: 600,
+            chunk_overlap: 80,
+            max_document_bytes: 32 * 1024 * 1024,
+            retention_days: 30,
+            auto_link_memory: true,
+        }
+    }
+}
+
+/// 多智能体编排相关设置。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TeamSettings {
+    /// 同一 run 内并行的 teammate 上限。
+    pub max_parallel: u32,
+    /// 默认回合上限（run 未指定时使用）。
+    pub default_max_rounds: u32,
+    /// 默认预算（美元，run 未指定时使用）。
+    pub default_budget_usd: f64,
+    /// 任务完成后是否要求结构化报告（关闭时只保存自由文本）。
+    pub require_report: bool,
+    /// 是否允许 teammate 使用写文件工具。
+    pub allow_write_tools: bool,
+}
+
+impl Default for TeamSettings {
+    fn default() -> Self {
+        Self {
+            max_parallel: 3,
+            default_max_rounds: 6,
+            default_budget_usd: 1.0,
+            require_report: true,
+            allow_write_tools: true,
+        }
+    }
 }
 
 impl Default for AppSettings {
@@ -1059,6 +1134,8 @@ impl Default for AppSettings {
             telemetry: false,
             show_reasoning: true,
             desktop: DesktopSettings::default(),
+            knowledge: KnowledgeSettings::default(),
+            teams: TeamSettings::default(),
         }
     }
 }
