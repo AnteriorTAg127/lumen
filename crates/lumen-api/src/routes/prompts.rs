@@ -432,5 +432,6 @@ async fn preview(
         }
     }
     let rendered = render_with_system(&template, &args.vars, &system)?;
-    Ok(Json(json!({"rendered": rendered})))
+    // 同时给出 `content` 兼容前端既有命名。
+    Ok(Json(json!({"rendered": rendered, "content": rendered})))
 }
