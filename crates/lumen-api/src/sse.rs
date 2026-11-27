@@ -90,6 +90,7 @@ mod tests {
             is_error: false,
             duration_ms: 7,
             truncated: false,
+            display: None,
         };
         let json = ev.to_json();
         assert!(json.contains("\"type\":\"toolFinished\""), "{json}");

@@ -127,16 +127,22 @@ export async function mockStream(session: Session, input: ChatBody, emit: (event
         if (decision === 'always_allow') always.add(key);
         emit({ type: 'approvalResolved', approvalId: request.id, decision });
       }
-      const startedAt = date();
-      if (approved) { emit({ type: 'toolStarted', callId: call.id, name, arguments: JSON.parse(call.arguments) }); await pause(240, signal); }
-      toolResult = approved ? (isTime ? `当前时间：${new Date().toLocaleString('zh-CN')}` : '演示工作区返回了 `README.md`、`src` 与 `docs`。') : '本轮未执行该工具。';
+      if (approved) { if (!preview) start(); await pause(240, signal); }
+      const conflict = !!preview && approved && /冲突/u.test(prompt);
+      const isError = !approved || conflict;
+      let display: CommittedFileDiff | undefined;
+      if (preview && !isError) {
+        const { stageId, path, added, removed, diff, baseHash } = preview;
+        display = { kind: 'committed', stageId, path, added, removed, diff, baseHash };
+      }
+      toolResult = !approved ? '本轮未执行该工具。' : conflict ? `提交冲突：${demoPath} 已变更。` : display ? `已写入 ${display.path}（演示）。` : isTime ? `当前时间：${new Date().toLocaleString('zh-CN')}` : '演示工作区返回了 `README.md`、`src` 与 `docs`。';
       const tool = { ...makeMessage(id, assistant.seq + 1, 'tool', toolResult), name, toolCallId: call.id };
       messages.push(tool);
       emit({ type: 'messageCreated', message: clone(tool) });
       const durationMs = approved ? 240 : 0;
-      emit({ type: 'toolFinished', callId: call.id, name, content: toolResult, isError: !approved, durationMs, truncated: false });
+      emit({ type: 'toolFinished', callId: call.id, name, content: toolResult, isError, durationMs, truncated: false, display });
       logs.set(id, [{ id: makeId(), callId: call.id, name, args: JSON.parse(call.arguments), result: toolResult,
-        isError: !approved, status: approved ? 'ok' : 'error', startedAt, finishedAt: date(), durationMs }, ...(logs.get(id) ?? [])]);
+        isError, status: isError ? 'error' : 'ok', startedAt, finishedAt: date(), durationMs, display }, ...(logs.get(id) ?? [])]);
       response = { ...makeMessage(id, tool.seq + 1, 'assistant'), status: 'streaming', model: assistant.model };
       messages.push(response);
       steps = 2;

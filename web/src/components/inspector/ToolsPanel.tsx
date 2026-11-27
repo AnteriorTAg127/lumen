@@ -2,6 +2,7 @@ import { Braces, ChevronRight, CircleAlert, History, Play, Wrench } from 'lucide
 import { useCallback, useMemo, useState } from 'react';
 import { api } from '../../lib/api';
 import type { Json, ToolLog, ToolSpec } from '../../lib/types';
+import { DiffTitle, FileDiffView, getCommittedDiff } from '../FileDiffView';
 import { InspectorDialog, Notice, Skeleton, count, errorText, pretty, timestamp, useResource } from './shared';
 
 function mergeLogs(logs: ToolLog[], live: ToolLog[]) {
@@ -20,6 +21,7 @@ function mergeLogs(logs: ToolLog[], live: ToolLog[]) {
     else {
       matched.add(index);
       if (exact >= 0 || merged[index].finishedAt === null && row.finishedAt !== null) merged[index] = row;
+      else if (row.display) merged[index] = { ...merged[index], display: row.display };
     }
   }
   return merged.sort((first, second) => Date.parse(second.startedAt) - Date.parse(first.startedAt));
@@ -36,11 +38,15 @@ function logLabel(row: ToolLog) {
 }
 
 function ToolLogCard({ row }: { row: ToolLog }) {
-  return <details className="tool-card ri-disclosure ri-tool-log">
-    <summary><span className="feature-icon"><Wrench size={13}/></span><code>{row.name}</code><span className={`tool-state${row.isError ? ' ri-danger' : ''}`}>{logLabel(row)}</span><ChevronRight size={14} className="details-chevron"/></summary>
+  const diff = !row.isError ? getCommittedDiff(row.display) : undefined;
+  const result = <><h4>结果</h4>{row.result === null ? <p className="ri-caption">暂无输出</p> : <pre className={`ri-pre${row.isError ? ' tool-error-text' : ''}`} tabIndex={0}>{row.result || '无输出'}</pre>}</>;
+  return <details className={`tool-card ri-disclosure ri-tool-log${row.isError ? ' tool-card-error' : diff ? ' tool-card-diff' : ''}`} open={row.isError || undefined}>
+    <summary><span className="feature-icon"><Wrench size={13}/></span>{diff ? <DiffTitle {...diff}/> : <code>{row.name}</code>}<span className={`tool-state${row.isError ? ' ri-danger' : ''}`}>{logLabel(row)}</span><ChevronRight size={14} className="details-chevron"/></summary>
     <div className="tool-body"><p className="ri-caption"><time dateTime={row.startedAt}>{timestamp(row.startedAt)}</time>{row.durationMs !== null ? ` · ${count(row.durationMs)} ms` : ''}</p>
-      <h4>参数</h4><pre className="ri-pre" tabIndex={0}>{pretty(row.args)}</pre>
-      <h4>结果</h4>{row.result === null ? <p className="ri-caption">暂无输出</p> : <pre className="ri-pre" tabIndex={0}>{row.result || '无输出'}</pre>}
+      {diff && <FileDiffView key={diff.stageId} diff={diff.diff}/>}
+      {row.isError && result}
+      <h4>参数{diff && <> · <code>{row.name}</code></>}</h4><pre className="ri-pre" tabIndex={0}>{pretty(row.args)}</pre>
+      {!row.isError && result}
     </div>
   </details>;
 }

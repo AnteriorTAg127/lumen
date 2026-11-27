@@ -7,6 +7,7 @@
   "permissions": [
     "allow-service-status",
     "allow-restart-service",
+    "allow-open-home",
     "allow-desktop-settings",
     "allow-save-desktop-settings"
   ]

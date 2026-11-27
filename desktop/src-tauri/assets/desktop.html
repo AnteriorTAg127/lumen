@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Lumen · 桌面偏好</title><link rel="stylesheet" href="panel.css">
+  <script defer src="settings.js"></script>
+</head>
+<body>
+  <main>
+    <h1>桌面偏好</h1>
+    <form id="preferences">
+      <fieldset id="fields" disabled>
+        <label>全局快捷键 <input id="shortcut" type="text" required maxlength="80" placeholder="Ctrl+Alt+Space"></label>
+        <label><input id="autostart" type="checkbox"> 开机自启</label>
+        <label><input id="closeToTray" type="checkbox"> 关闭窗口时隐藏到托盘</label>
+        <label><input id="notifyOnFinish" type="checkbox"> 后台回合结束时通知</label>
+        <label><input id="floatWindow" type="checkbox"> 快捷键唤起时置顶</label>
+        <button type="submit">保存</button>
+      </fieldset>
+    </form>
+    <button id="home" type="button">返回工作台</button>
+    <p id="result" role="status"></p>
+  </main>
+</body>
+</html>

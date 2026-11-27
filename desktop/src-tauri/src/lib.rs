@@ -60,7 +60,9 @@ pub enum DeepLink {
 
 pub fn valid_session_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 pub fn parse_deep_link(input: &str) -> Option<DeepLink> {
@@ -103,7 +105,9 @@ mod tests {
     fn random_tokens_are_32_bytes_of_lowercase_hex() {
         let token = generate_token().unwrap();
         assert_eq!(token.len(), 64);
-        assert!(token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         assert_ne!(token, generate_token().unwrap());
     }
 
@@ -111,7 +115,17 @@ mod tests {
     async fn health_retries_every_50_ms_and_stops_on_success() {
         let mut attempts = 0;
         let start = Instant::now();
-        assert!(poll_health(|| { attempts += 1; ready(attempts == 3) }, HEALTH_TIMEOUT, HEALTH_INTERVAL).await);
+        assert!(
+            poll_health(
+                || {
+                    attempts += 1;
+                    ready(attempts == 3)
+                },
+                HEALTH_TIMEOUT,
+                HEALTH_INTERVAL
+            )
+            .await
+        );
         assert_eq!(attempts, 3);
         assert_eq!(start.elapsed(), Duration::from_millis(100));
     }
@@ -126,8 +140,18 @@ mod tests {
     #[test]
     fn deeplinks_accept_only_known_actions_and_plain_session_ids() {
         assert_eq!(parse_deep_link("lumen://new"), Some(DeepLink::New));
-        assert_eq!(parse_deep_link("lumen://session/s_42"), Some(DeepLink::Session("s_42".into())));
-        for invalid in ["https://session/s_42", "lumen://session/", "lumen://session/s/42", "lumen://session/a%2fb", "lumen://session/x?q=1", "lumen://user@session/s_42"] {
+        assert_eq!(
+            parse_deep_link("lumen://session/s_42"),
+            Some(DeepLink::Session("s_42".into()))
+        );
+        for invalid in [
+            "https://session/s_42",
+            "lumen://session/",
+            "lumen://session/s/42",
+            "lumen://session/a%2fb",
+            "lumen://session/x?q=1",
+            "lumen://user@session/s_42",
+        ] {
             assert_eq!(parse_deep_link(invalid), None, "{invalid}");
         }
     }

@@ -1,4 +1,5 @@
 import { mock } from './mock';
+import { demoRequested } from './mock-data';
 import { readSse } from './sse';
 import type {
   AppSettings, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
@@ -10,7 +11,6 @@ import type {
 } from './types';
 
 const base = '/api';
-export const demoRequested = new URLSearchParams(window.location.search).get('demo') === '1';
 const explicitMock = import.meta.env.VITE_MOCK === '1' || demoRequested;
 type Mode = 'mock' | 'live';
 let probe: Promise<Mode> | undefined;

@@ -117,7 +117,11 @@ async fn run(cli: Cli) -> Result<()> {
     };
 
     let (global_events, _) = tokio::sync::broadcast::channel(64);
-    let mcp = McpManager::new(Arc::new(store.clone()), config.mcp_config_path(), global_events);
+    let mcp = McpManager::new(
+        Arc::new(store.clone()),
+        config.mcp_config_path(),
+        global_events,
+    );
     mcp.start_all();
 
     // 3) 工具注册表：内置 + 插件 + MCP
@@ -130,7 +134,13 @@ async fn run(cli: Cli) -> Result<()> {
 
     // 4) agent
     let agent = AgentService::new(store.clone(), config.clone(), registry);
-    let state = Arc::new(AppState::new(store, config.clone(), agent, plugins.clone(), mcp));
+    let state = Arc::new(AppState::new(
+        store,
+        config.clone(),
+        agent,
+        plugins.clone(),
+        mcp,
+    ));
 
     print_banner(&config, &addr, plugin_count, tool_count);
 

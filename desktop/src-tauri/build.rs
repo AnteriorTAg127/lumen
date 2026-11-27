@@ -4,7 +4,11 @@ fn main() {
     use tauri_build::{AppManifest, Attributes};
 
     let target = env::var("TARGET").expect("TARGET");
-    let suffix = if target.contains("windows") { ".exe" } else { "" };
+    let suffix = if target.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    };
     let staged = format!("binaries/lumen-{target}{suffix}");
     println!("cargo:rerun-if-changed={staged}");
     // Debug builds can use the repository's release binary at runtime. Do not fake a
@@ -16,12 +20,15 @@ fn main() {
         config["bundle"]["externalBin"] = serde_json::Value::Null;
         env::set_var("TAURI_CONFIG", config.to_string());
     }
-    tauri_build::try_build(Attributes::new().app_manifest(AppManifest::new().commands(&[
-        "service_status",
-        "restart_service",
-        "desktop_settings",
-        "save_desktop_settings",
-    ])))
+    tauri_build::try_build(
+        Attributes::new().app_manifest(AppManifest::new().commands(&[
+            "service_status",
+            "restart_service",
+            "open_home",
+            "desktop_settings",
+            "save_desktop_settings",
+        ])),
+    )
     .expect("Tauri desktop build configuration");
 }
 

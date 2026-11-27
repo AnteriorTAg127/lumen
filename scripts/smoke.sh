@@ -172,7 +172,26 @@ done
 [[ -n "$WREQ_ID" ]] && ok "写入前挂起审批" || bad "没有等到写入审批"
 grep -q '"preview"' "$WRITE_SSE" && ok "审批请求带 diff 预览" || bad "审批请求缺少 preview"
 grep -q 'stageId' "$WRITE_SSE" && ok "预览含 stageId" || bad "预览缺少 stageId"
-grep -qE '^\+' "$WRITE_SSE" && ok "预览含 unified diff 新增行" || bad "预览没有 diff 内容"
+DIFF_TEXT=$(python3 - "$WRITE_SSE" <<'PYEOF'
+import json, sys
+path = sys.argv[1]
+diff = ""
+for line in open(path, encoding="utf-8", errors="replace"):
+    if not line.startswith("data: "):
+        continue
+    try:
+        payload = json.loads(line[6:])
+    except Exception:
+        continue
+    preview = payload.get("request", {}).get("preview")
+    if preview and preview.get("diff"):
+        diff = preview["diff"]
+        break
+plus = sum(1 for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
+print(diff and f"plus={plus}" or "")
+PYEOF
+)
+[[ "$DIFF_TEXT" == plus=* ]] && ok "预览含 unified diff（$DIFF_TEXT 行新增）" || bad "预览没有 diff 内容"
 if [[ -n "$WREQ_ID" ]]; then
   curl -fsS "${AUTH[@]}" -X POST "$BASE/approvals/$WREQ_ID" -H 'content-type: application/json' \
     -d '{"decision":"allow"}' | grep -q '"resolved":true' && ok "写入审批放行" || bad "写入审批放行失败"
@@ -231,6 +250,29 @@ check "$CODE" "200" "GET / 返回 SPA"
 grep -qi '<div id="root"' "$DATA_DIR/index.html" && ok "index.html 含挂载点" || bad "index.html 异常"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/assets/missing-file.js")
 check "$CODE" "404" "缺失静态资源返回 404（不回退 index.html）"
+
+# ---------- MCP ----------
+say "MCP 服务配置、发现与调用"
+MCP_FIXTURE="$ROOT/crates/lumen-mcp/tests/fixtures/mcp_echo.py"
+MCP_CONFIG=$(python3 -c 'import json,sys; print(json.dumps({"mcpServers":{"echo":{"command":sys.executable,"args":[sys.argv[1]]}}}))' "$MCP_FIXTURE")
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/mcp/config" -H 'content-type: application/json' \
+  --data-binary "$MCP_CONFIG" >/dev/null
+MCP_STATUS=""
+for _ in $(seq 1 50); do
+  MCP_STATUS=$(curl -fsS "${AUTH[@]}" "$BASE/mcp/servers" | json 'any(s["name"] == "echo" and s["status"] == "connected" and s["toolCount"] >= 1 for s in d)')
+  [[ "$MCP_STATUS" == "True" ]] && break
+  sleep 0.1
+done
+check "$MCP_STATUS" "True" "MCP echo 已连接且发现工具"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/tools" | json 'any(t["name"] == "mcp__echo__ping" and t["source"]["type"] == "mcp" for t in d)')" \
+  "True" "工具注册表提供 MCP ping"
+MCP_RESULT=$(curl -sS "${AUTH[@]}" -X POST "$BASE/tools/mcp__echo__ping/call" \
+  -H 'content-type: application/json' -d '{"arguments":{}}' | json 'd.get("content") if d.get("isError") is False else d')
+check "$MCP_RESULT" "pong" "MCP ping 返回 pong"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/mcp/servers/echo")" \
+  "204" "删除 MCP echo"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/tools" | json 'any(t["name"] == "mcp__echo__ping" for t in d)')" \
+  "False" "删除后工具从注册表消失"
 
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR"
 [[ "$FAIL" -eq 0 ]]

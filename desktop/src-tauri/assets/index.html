@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Lumen · 本地服务</title><link rel="stylesheet" href="panel.css">
+  <script defer src="service.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Lumen</h1>
+    <p id="status" role="status">正在启动本地服务…</p>
+    <button id="restart" type="button" hidden>重启服务</button>
+    <details id="details" hidden open><summary>最近 200 行 stderr</summary><pre id="stderr"></pre></details>
+  </main>
+</body>
+</html>

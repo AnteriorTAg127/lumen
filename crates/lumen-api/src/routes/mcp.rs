@@ -40,7 +40,9 @@ async fn upsert(
 ) -> ApiResult<Json<ServerStatus>> {
     let Json(body) = body.map_err(|_| ApiError::bad_request("MCP 服务配置格式错误"))?;
     let manager = state.mcp.clone();
-    Ok(Json(blocking(move || manager.upsert(body.name, body.config)).await?))
+    Ok(Json(
+        blocking(move || manager.upsert(body.name, body.config)).await?,
+    ))
 }
 
 async fn remove(
@@ -71,7 +73,13 @@ async fn config_text(
 ) -> ApiResult<([(header::HeaderName, &'static str); 2], String)> {
     let manager = state.mcp.clone();
     let text = blocking(move || manager.config_text()).await?;
-    Ok(([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], text))
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        text,
+    ))
 }
 
 async fn replace_config(
@@ -83,11 +91,16 @@ async fn replace_config(
     Ok(Json(blocking(move || manager.replace_config(&text)).await?))
 }
 
-async fn blocking<T: Send + 'static>(run: impl FnOnce() -> lumen_core::Result<T> + Send + 'static) -> ApiResult<T> {
+async fn blocking<T: Send + 'static>(
+    run: impl FnOnce() -> lumen_core::Result<T> + Send + 'static,
+) -> ApiResult<T> {
     // 原子写盘含 fsync，交给阻塞线程，避免阻塞 HTTP 调度。
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let _entered = runtime.enter();
         run()
-    }).await.map_err(|_| ApiError::internal("MCP 配置任务异常结束"))?.api()
+    })
+    .await
+    .map_err(|_| ApiError::internal("MCP 配置任务异常结束"))?
+    .api()
 }

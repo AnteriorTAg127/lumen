@@ -3,12 +3,16 @@ import type { AppSettings, ContextBlock, MemoryItem, Message, ModelSpec, Persona
 export const date = (offset = 0) => new Date(Date.now() - offset * 86_400_000).toISOString();
 export const makeId = (prefix = '') => `${prefix}${globalThis.crypto?.randomUUID?.().replaceAll('-', '') ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
 export const clone = <T,>(value: T): T => structuredClone(value);
+export const demoRequested = new URLSearchParams(window.location.search).get('demo') === '1';
 const storage = (key: string) => `lumen_mock_v2_${key}`;
 export function persist(key: string, value: unknown) {
+  if (demoRequested) return; // The fixed preview runs in an ephemeral mock workspace.
   try { localStorage.setItem(storage(key), JSON.stringify(value)); } catch { /* Keep the in-memory copy. */ }
 }
 function restore<T>(key: string, fallback: T): T {
-  try { const value = localStorage.getItem(storage(key)); if (value !== null) return JSON.parse(value) as T; } catch { /* Demo works without storage. */ }
+  if (!demoRequested) {
+    try { const value = localStorage.getItem(storage(key)); if (value !== null) return JSON.parse(value) as T; } catch { /* Demo works without storage. */ }
+  }
   return clone(fallback);
 }
 

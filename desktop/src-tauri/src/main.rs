@@ -11,8 +11,7 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
     webview::NewWindowResponse,
-    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, Manager, RunEvent, Url, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_autostart::AutoLaunchManager;
 use tauri_plugin_deep_link::DeepLinkExt;
@@ -49,7 +48,10 @@ enum Action {
     Settings,
     NativeSettings,
     DeepLink(DeepLink),
-    Save(DesktopSettings, oneshot::Sender<Result<DesktopSettings, String>>),
+    Save(
+        DesktopSettings,
+        oneshot::Sender<Result<DesktopSettings, String>>,
+    ),
     Restart,
     Quit,
 }
@@ -86,7 +88,11 @@ fn toggle(app: &AppHandle, floating: bool) {
 }
 
 fn local_panel(path: &str) -> Url {
-    let base = if cfg!(windows) { "http://tauri.localhost" } else { "tauri://localhost" };
+    let base = if cfg!(windows) {
+        "http://tauri.localhost"
+    } else {
+        "tauri://localhost"
+    };
     Url::parse(&format!("{base}/{path}")).expect("valid application asset URL")
 }
 
@@ -185,7 +191,10 @@ fn register_shortcut(app: &AppHandle, previous: &mut Option<Shortcut>, requested
         Err(err) => eprintln!("Lumen 桌面：快捷键 {requested} 格式无效：{err}"),
     }
     if previous.is_none() {
-        let default = DesktopSettings::default().shortcut.parse::<Shortcut>().expect("default shortcut");
+        let default = DesktopSettings::default()
+            .shortcut
+            .parse::<Shortcut>()
+            .expect("default shortcut");
         if let Ok(()) = app.global_shortcut().register(default) {
             *previous = Some(default);
         }
@@ -193,12 +202,19 @@ fn register_shortcut(app: &AppHandle, previous: &mut Option<Shortcut>, requested
 }
 
 fn sync_autostart(app: &AppHandle, enable: bool) -> Result<(), String> {
-    let auto = app.try_state::<AutoLaunchManager>().ok_or("本环境的开机自启不可用")?;
+    let auto = app
+        .try_state::<AutoLaunchManager>()
+        .ok_or("本环境的开机自启不可用")?;
     let current = auto.is_enabled().map_err(|e| e.to_string())?;
     if current == enable {
         return Ok(());
     }
-    (if enable { auto.enable() } else { auto.disable() }).map_err(|e| e.to_string())
+    (if enable {
+        auto.enable()
+    } else {
+        auto.disable()
+    })
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -212,12 +228,20 @@ fn restart_service(app: AppHandle) {
 }
 
 #[tauri::command]
+fn open_home(app: AppHandle) {
+    send(&app, Action::Home);
+}
+
+#[tauri::command]
 fn desktop_settings(desktop: tauri::State<'_, Desktop>) -> DesktopSettings {
     desktop.view.lock().expect("view state").settings.clone()
 }
 
 #[tauri::command]
-async fn save_desktop_settings(app: AppHandle, settings: DesktopSettings) -> Result<DesktopSettings, String> {
+async fn save_desktop_settings(
+    app: AppHandle,
+    settings: DesktopSettings,
+) -> Result<DesktopSettings, String> {
     let (reply, rx) = oneshot::channel();
     send(&app, Action::Save(settings, reply));
     rx.await.map_err(|_| "服务已退出".to_string())?
@@ -233,16 +257,27 @@ fn run() -> tauri::Result<()> {
     tauri::Builder::default()
         // The first plugin must own the single-instance lock. Its deep-link feature forwards
         // argv to the deep-link plugin, so `lumen://new` is not processed twice.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| reveal(app, false)))
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            reveal(app, false)
+        }))
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .invoke_handler(tauri::generate_handler![service_status, restart_service, desktop_settings, save_desktop_settings])
+        .invoke_handler(tauri::generate_handler![
+            service_status,
+            restart_service,
+            open_home,
+            desktop_settings,
+            save_desktop_settings
+        ])
         .setup(|app| {
             let handle = app.handle();
             let (tx, rx) = mpsc::unbounded_channel();
             let view = Shell::default();
-            app.manage(Desktop { tx, view: Arc::clone(&view) });
+            app.manage(Desktop {
+                tx,
+                view: Arc::clone(&view),
+            });
             let _window = create_window(handle, Arc::clone(&view))?;
             view.lock().expect("view state").tray_available = match create_tray(handle) {
                 Ok(()) => true,
@@ -253,12 +288,24 @@ fn run() -> tauri::Result<()> {
             };
             // Install optional plugins late: even initialization can fail on headless or
             // unsupported desktops; that must not abort the rest of the shell.
-            warn(handle.plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, event| {
-                if event.state() == ShortcutState::Pressed {
-                    let floating = app.state::<Desktop>().view.lock().expect("view state").settings.float_window;
-                    toggle(app, floating);
-                }
-            }).build()));
+            warn(
+                handle.plugin(
+                    tauri_plugin_global_shortcut::Builder::new()
+                        .with_handler(|app, _, event| {
+                            if event.state() == ShortcutState::Pressed {
+                                let floating = app
+                                    .state::<Desktop>()
+                                    .view
+                                    .lock()
+                                    .expect("view state")
+                                    .settings
+                                    .float_window;
+                                toggle(app, floating);
+                            }
+                        })
+                        .build(),
+                ),
+            );
             warn(handle.plugin(tauri_plugin_autostart::Builder::new().build()));
             #[cfg(target_os = "linux")]
             warn(handle.deep_link().register_all());
@@ -275,7 +322,12 @@ fn run() -> tauri::Result<()> {
             }
             let notification_app = handle.clone();
             handle.notification().on_action(move |action| {
-                if let Some(link) = action.notification().extra().get("lumenLink").and_then(serde_json::Value::as_str) {
+                if let Some(link) = action
+                    .notification()
+                    .extra()
+                    .get("lumenLink")
+                    .and_then(serde_json::Value::as_str)
+                {
                     handle_link(&notification_app, link);
                 }
             });
@@ -302,7 +354,10 @@ fn run() -> tauri::Result<()> {
         })
         .build(tauri::generate_context!())?
         .run(|app, event| {
-            if let RunEvent::ExitRequested { code: None, api, .. } = event {
+            if let RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+            {
                 api.prevent_exit();
                 send(app, Action::Quit);
             }

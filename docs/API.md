@@ -2008,3 +2008,46 @@ const hits = await api<MessageHit[]>("/api/search?q=部署&limit=30");
 - **记忆**：`memoryScope=global` 的记忆跨会话共享并在提示词里注入；`session` 只作用于当前会话（`scopeRef=sessionId`）；`off` 关闭。`memoryEnabled=false` 时不再注入/写入。
 - **插件**：安装/启用/禁用会热更新工具表（实测无需重启）；`GET /api/tools` 里 `source.type="plugin"` 的条目即来自插件。插件自身能力受 manifest 权限限制（kv / http / time / random）。
 - **分支**：`fork` 复制到指定 seq 的消息，新的消息计数与预览需要重新拉详情；父会话删除不影响分支（`parentSessionId` 只作展示）。
+
+## MCP 服务
+
+MCP 配置默认保存在 `<data-dir>/mcp.json`；环境变量 `LUMEN_MCP_CONFIG` 可覆盖路径。配置兼容 Claude Desktop 的 `mcpServers` 对象，修改后无需重启 Lumen。
+
+| 方法 | 路径 | 请求体 | 成功响应 |
+| --- | --- | --- | --- |
+| GET | `/api/mcp/servers` | 无 | `200`，按服务名排序的状态数组 |
+| POST | `/api/mcp/servers` | `{"name":"echo","command":"python3","args":["/abs/path/mcp_echo.py"]}`；同名替换整条配置 | `200`，该服务的初始状态；启用时异步连接 |
+| DELETE | `/api/mcp/servers/{name}` | 无 | `204`；连接终止，配置和工具从列表移除 |
+| POST | `/api/mcp/servers/{name}/reload` | 无 | `200`，初始状态；使用当前配置异步重连 |
+| GET | `/api/mcp/servers/{name}/tools` | 无 | `200`，`ToolSpec[]`；未连接时为 `[]` |
+| GET | `/api/mcp/config` | 无 | `200`，脱敏配置 JSON 文本（`Content-Type: application/json`） |
+| PUT | `/api/mcp/config` | 原始 JSON 配置文本（不是包裹后的 JSON 字符串） | `200`，替换后的初始状态数组；校验完成后才会写盘和重建连接 |
+
+配置示例：
+
+```json
+{
+  "mcpServers": {
+    "echo": {
+      "command": "python3",
+      "args": ["/abs/path/mcp_echo.py"],
+      "cwd": "/abs/path",
+      "env": {"ECHO_MODE": "demo"},
+      "enabled": true,
+      "approval": "inherit"
+    },
+    "internal-api": {
+      "url": "http://127.0.0.1:3001/mcp",
+      "headers": {"Authorization": "Bearer <token>"},
+      "approval": "ask"
+    }
+  }
+}
+```
+
+- `name` 只允许 ASCII 字母、数字、`_`、`-`。`command` 和 `url` 二选一；`args`、`cwd`、`env` 为 stdio 配置，`headers` 为 HTTP 配置。`enabled` 默认 `true`。
+- `approval` 取 `inherit`（默认）、`auto`、`ask`、`read_only`。服务的 `ask` / `read_only` 可收紧会话策略，`auto` 不会放宽会话已有的限制。`read_only` 同时约束 `/api/tools/{name}/call` 的直接调用。
+- `env` 禁止设置 `LUMEN_TOKEN`。读配置时 `env` 和 `headers` 保留键名，值显示为 `********`；同名服务、同一键可以用该占位符保留现有值。启用的 stdio 服务在写入时校验命令是否可执行。
+- 状态字段：`name`、`transport`（`stdio` / `http`）、`enabled`、`status`（`connecting` / `connected` / `failed` / `disabled`）、`toolCount`、`lastError`（无错误为 `null`），以及可选的 `stderrTail`（最近 20 行）。连接状态通过此接口查询；内部广播 `mcpServerChanged`，本里程碑未增加对外 SSE 订阅端点。
+- 工具采用 `mcp__{server}__{tool}` 命名，特殊字符替换为 `_`，冲突加数字后缀。示例响应为 `{"name":"mcp__echo__ping","description":"MCP 工具 ping","parameters":{"type":"object"},"readOnly":true,"dangerous":false,"source":{"type":"mcp","server":"echo","tool":"ping"}}`；`parameters` 是服务返回的 `inputSchema` 原文。用 `POST /api/tools/mcp__echo__ping/call` 和 `{"arguments":{}}` 调用；成功示例 `{"content":"pong","isError":false,"display":null}`。
+- 配置错误返回 `400`（`config_error` 或 `bad_request`），未知服务返回 `404`（`not_found`）；错误响应沿用全局 JSON 错误结构。运行时连接失败不回滚配置，通过 `lastError` 和 `stderrTail` 排查。

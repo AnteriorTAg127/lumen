@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../lib/api';
 import type { ApprovalRequest, ChatBody, ChatEvent, ContextStatus, Json, Message, Session, ToolLog, Usage } from '../lib/types';
 
-export type LiveTool = ToolLog & { ownerId: string; index: number };
+export type LiveTool = ToolLog & { ownerId: string; index: number; approvalId?: string; hasStarted?: boolean };
 type TurnFinished = Extract<ChatEvent, { type: 'turnFinished' }>;
 type ChatState = {
   messages: Message[]; tools: LiveTool[]; loading: boolean; streaming: boolean; ownTurn: boolean; recovering: boolean;
@@ -58,7 +58,12 @@ export function foldChatEvent(state: ChatState, event: ChatEvent, owners: Set<st
     }
     case 'approvalRequired': {
       const tool = findTool(state, event.request.callId, owners, event.request.tool);
-      return tool ? { ...state, tools: putTool(state.tools, { ...tool, status: 'approval', args: event.request.arguments }) } : state;
+      return tool ? { ...state, tools: putTool(state.tools, { ...tool, approvalId: event.request.id, status: 'approval', args: event.request.arguments }) } : state;
+    }
+    case 'approvalResolved': {
+      const tool = state.tools.find(t => t.approvalId === event.approvalId && owners.has(t.ownerId) && t.status === 'approval');
+      if (!tool) return state;
+      return { ...state, tools: putTool(state.tools, { ...tool, approvalId: undefined, status: event.decision !== 'deny' && tool.hasStarted ? 'running' : 'pending' }) };
     }
     case 'toolStarted': case 'toolFinished': {
       const ownerId = [...owners].at(-1);
@@ -67,7 +72,7 @@ export function foldChatEvent(state: ChatState, event: ChatEvent, owners: Set<st
       const nextIndex = Math.max(-1, ...state.tools.filter(t => t.ownerId === ownerId).map(t => t.index)) + 1;
       const tool = prior ?? liveTool(ownerId, nextIndex, event.callId, event.name, null);
       const started = event.type === 'toolStarted';
-      const updated: LiveTool = started ? { ...tool, status: 'running', args: event.arguments, startedAt: now() } : {
+      const updated: LiveTool = started ? { ...tool, hasStarted: true, status: tool.approvalId ? 'approval' : 'running', args: event.arguments, startedAt: now() } : {
         ...tool, callId: event.callId, name: event.name, status: event.isError ? 'error' : 'complete', isError: event.isError,
         result: event.content, display: event.display, finishedAt: now(), durationMs: event.durationMs,
       };

@@ -3,7 +3,8 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { DiffTitle, FileDiffView } from './components/FileDiffView';
 import { Modal } from './components/Modal';
 import { Sidebar, urlFor, type Page, type SessionAction } from './components/Sidebar';
-import { api, ApiError, demoRequested } from './lib/api';
+import { api, ApiError } from './lib/api';
+import { demoRequested } from './lib/mock-data';
 import type { AppSettings, ApprovalInputDecision, ApprovalRequest, ChatBody, ExportFormat, MessageHit, ModelRow, Persona, Session } from './lib/types';
 import { ChatPage, saveDownload } from './pages/ChatPage';
 
