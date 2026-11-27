@@ -9,8 +9,11 @@
 pub mod db;
 mod migrate_v2;
 mod migrate_v3;
+mod migrate_v4;
 pub mod schema;
 
+mod attempts;
+mod budgets;
 mod context;
 pub mod embeddings;
 pub mod knowledge;
@@ -19,13 +22,39 @@ mod messages;
 pub mod orchestration;
 mod personas;
 mod plugins;
+mod prompt_templates;
 mod providers;
+mod routing;
 mod sessions;
 mod settings;
 pub mod teams;
 mod todos;
+mod traces;
 mod usage;
 
+pub use attempts::{AttemptContext, AttemptFilter};
+pub use budgets::{
+    budget_window_keys, Admission, AdmissionRequest, DEFAULT_BUDGET_ACTION,
+    DEFAULT_DAY_LIMIT_MICROUSD, DEFAULT_DAY_LIMIT_TOKENS, DEFAULT_MONTH_LIMIT_MICROUSD,
+    DEFAULT_MONTH_LIMIT_TOKENS, DEFAULT_SESSION_LIMIT_MICROUSD, DEFAULT_SESSION_LIMIT_TOKENS,
+    DEFAULT_WARN_PERCENT,
+};
 pub use db::Store;
+pub use lumen_core::models::cost::*;
 pub use memory::MemoryFilter;
+pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use sessions::{auto_title, SessionFilter};
+pub use traces::TraceFilter;
+
+use rusqlite::{types::Type, Row};
+use teams::{all, read_json};
+
+fn read_enum<T>(row: &Row<'_>, key: &str) -> rusqlite::Result<T>
+where
+    T: std::str::FromStr<Err = lumen_core::Error>,
+{
+    let index = row.as_ref().column_index(key)?;
+    row.get::<_, String>(index)?
+        .parse()
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(err)))
+}

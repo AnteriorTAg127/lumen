@@ -1470,6 +1470,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 name = "lumen-agent"
 version = "0.3.0"
 dependencies = [
+ "async-stream",
  "async-trait",
  "chrono",
  "chrono-tz",
@@ -1494,6 +1495,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "http",
@@ -1506,8 +1508,10 @@ dependencies = [
  "lumen-tools",
  "lumen-webui",
  "mime_guess",
+ "regex",
  "serde",
  "serde_json",
+ "similar",
  "tokio",
  "tower",
  "tower-http",
@@ -1536,6 +1540,7 @@ dependencies = [
  "bytes",
  "eventsource-stream",
  "futures-util",
+ "httpdate",
  "lumen-core",
  "reqwest",
  "serde",
@@ -1626,6 +1631,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tracing",
  "zip",

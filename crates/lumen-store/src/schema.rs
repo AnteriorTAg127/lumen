@@ -4,12 +4,12 @@ use lumen_core::models::{
     AppSettings, ApprovalMode, MemoryScope, ModelSpec, Persona, Provider, ProviderKind,
 };
 use lumen_core::{time, Error, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
 use crate::db::json;
 
 /// 当前 schema 版本。每次新增迁移 +1，并在 `MIGRATIONS` 里追加一条。
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// 顺序迁移表：`(目标版本, SQL)`，只会在 `user_version` 小于目标时执行一次。
 ///
@@ -18,6 +18,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, SCHEMA_V1),
     (2, crate::migrate_v2::SQL),
     (3, crate::migrate_v3::SQL),
+    (4, crate::migrate_v4::SQL),
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -217,42 +218,39 @@ CREATE TABLE IF NOT EXISTS plugin_kv (
 "#;
 
 pub fn migrate(conn: &Connection) -> Result<()> {
-    let mut version: i64 = conn
+    let mut version = read_version(conn)?;
+    for (target, sql) in MIGRATIONS {
+        if version >= *target {
+            continue;
+        }
+        // 拿到写锁再读版本：另一个连接可能已经迁移。
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+            .map_err(|e| Error::internal(format!("开启迁移事务 v{target} 失败: {e}")))?;
+        version = read_version(&tx)?;
+        if version < *target {
+            tx.execute_batch(sql)
+                .map_err(|e| Error::internal(format!("执行 schema 迁移 v{target} 失败: {e}")))?;
+            tx.pragma_update(None, "user_version", *target)
+                .map_err(|e| Error::internal(format!("写入 schema 版本 v{target} 失败: {e}")))?;
+            version = *target;
+            tracing::info!(version = target, "schema 迁移完成");
+        }
+        tx.commit()
+            .map_err(|e| Error::internal(format!("提交迁移 v{target} 失败: {e}")))?;
+    }
+    Ok(())
+}
+
+fn read_version(conn: &Connection) -> Result<i64> {
+    let version = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| Error::internal(format!("读取 schema 版本失败: {e}")))?;
-
-    // 库比程序新（用户降级过二进制）：不要硬跑旧迁移，直接拒绝启动。
     if version > SCHEMA_VERSION {
         return Err(Error::config(format!(
             "数据库 schema 版本 {version} 高于当前程序支持的 {SCHEMA_VERSION}；请升级 Lumen，或用升级前的备份恢复数据库"
         )));
     }
-    if version == SCHEMA_VERSION {
-        return Ok(());
-    }
-
-    for (target, sql) in MIGRATIONS {
-        if version >= *target {
-            continue;
-        }
-        if sql.trim().is_empty() {
-            tracing::warn!(version = target, "迁移脚本为空，跳过");
-        } else {
-            // 每步一个事务：建表 + 版本号一起提交，任一步失败整步回滚。
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|e| Error::internal(format!("开启迁移事务 v{target} 失败: {e}")))?;
-            tx.execute_batch(sql)
-                .map_err(|e| Error::internal(format!("执行 schema 迁移 v{target} 失败: {e}")))?;
-            tx.pragma_update(None, "user_version", *target)
-                .map_err(|e| Error::internal(format!("写入 schema 版本 v{target} 失败: {e}")))?;
-            tx.commit()
-                .map_err(|e| Error::internal(format!("提交迁移 v{target} 失败: {e}")))?;
-        }
-        version = *target;
-        tracing::info!(version = target, "schema 迁移完成");
-    }
-    Ok(())
+    Ok(version)
 }
 
 /// 首次启动填充：Mock 提供商 + 默认人设 + 默认设置。

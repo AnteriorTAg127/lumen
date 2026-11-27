@@ -15,9 +15,50 @@ pub enum ChatEvent {
     /// 一轮开始。
     TurnStarted {
         turn_id: String,
+        #[serde(default)]
+        trace_id: String,
         session_id: String,
         user_message: Option<Message>,
         assistant_message_id: String,
+    },
+    RouteChosen {
+        turn_id: String,
+        step: usize,
+        phase: String,
+        from_provider_id: Option<String>,
+        from_model_id: Option<String>,
+        degraded: bool,
+        provider_id: String,
+        model_id: String,
+        reason: String,
+        candidates: Vec<String>,
+    },
+    AttemptFailed {
+        turn_id: String,
+        step: usize,
+        provider_id: String,
+        model_id: String,
+        kind: String,
+        message: String,
+        retryable: bool,
+        switchable: bool,
+        retry_in_ms: Option<u64>,
+        retry_index: u32,
+        delay_ms: Option<u64>,
+        reason: String,
+        next_provider_id: Option<String>,
+        next_model_id: Option<String>,
+    },
+    BudgetNotice {
+        turn_id: String,
+        scope: String,
+        percent: f64,
+        metric: String,
+        used: i64,
+        reserved: i64,
+        limit: Option<i64>,
+        action: String,
+        message: String,
     },
     /// 助手消息落库（初始为空）。
     MessageCreated { message: Message },
@@ -74,6 +115,8 @@ pub enum ChatEvent {
     SessionUpdated { session: Session },
     /// 一轮结束。
     TurnFinished {
+        #[serde(default)]
+        trace_id: String,
         session_id: String,
         message_id: String,
         status: String,
@@ -93,6 +136,9 @@ impl ChatEvent {
     pub fn name(&self) -> &'static str {
         match self {
             ChatEvent::TurnStarted { .. } => "turn_started",
+            ChatEvent::RouteChosen { .. } => "route_chosen",
+            ChatEvent::AttemptFailed { .. } => "attempt_failed",
+            ChatEvent::BudgetNotice { .. } => "budget_notice",
             ChatEvent::MessageCreated { .. } => "message_created",
             ChatEvent::TextDelta { .. } => "text_delta",
             ChatEvent::ReasoningDelta { .. } => "reasoning_delta",
