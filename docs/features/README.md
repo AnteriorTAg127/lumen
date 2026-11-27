@@ -1,0 +1,102 @@
+# Lumen 迭代路线（第一轮迭代）
+
+Web 版已经把「对话 + 工具 + 上下文 + 记忆 + 会话 + wasm 插件」这条主链路跑通（66 个测试、50 项 smoke、Linux/Windows 双产物）。这一轮迭代的目标不是加更多按钮，而是让 Lumen 从「能聊」变成「能干活」：
+
+- 干活要能落地到本机（桌面壳、真实文件改动、MCP 工具生态）
+- 干活要能跨回合、跨任务（多智能体编排、定时任务）
+- 干活要记得住（语义记忆与本地知识库，而不是 LIKE 匹配）
+- 干活要花得明白（模型路由、预算、prompt 版本、请求追踪）
+
+## 本轮选定方向
+
+| 编号 | 方向 | 文档 | 优先级 |
+| --- | --- | --- | --- |
+| A | 桌面工作台 + MCP 客户端 | [desktop-mcp.md](desktop-mcp.md) | P0 |
+| B | 多智能体与任务编排 | [agent-teams.md](agent-teams.md) | P0 |
+| C | 记忆与知识库语义化 | [memory-knowledge.md](memory-knowledge.md) | P1 |
+| E | 成本与可靠性治理 | [cost-reliability.md](cost-reliability.md) | P1 |
+
+D（插件生态深化）、F（协作与多设备）、G（工程化收尾）本轮不做独立文档，但 A 的桌面壳会给 D 留出前端扩展点，G 的 CI 产包会随 A 一起落地。
+
+## 里程碑
+
+- **M1 桌面壳可用**：Tauri 2 壳 + 托盘 + 全局快捷键 + 单实例 + 自动拉起内嵌服务；`lumen` 二进制作为 sidecar。
+- **M2 工具生态接入**：MCP 客户端（stdio + Streamable HTTP），MCP 工具并入同一张工具注册表，审批与插件一致；同时落下工具结果的 diff 预览与应用（写文件前先看再确认）。
+- **M3 编排**：任务板（共享任务列表 + 依赖 + 认领/完成）+ 并行子代理 + 工作流脚本（fan-out/pipeline）+ 长任务续跑 + 定时任务。
+- **M4 记忆与成本**：嵌入检索与文档库、记忆图谱；模型路由/预算/prompt 版本/trace 面板。
+
+每个里程碑内部按「可编译 + 可提交」切成小步，一步一个 git 提交。
+
+## 跨文档的共同约定
+
+### 1. 数据库迁移
+
+现状：`crates/lumen-store/src/schema.rs` 只有 `SCHEMA_VERSION = 1` 与「版本落后就整段 `execute_batch(SCHEMA)`」的粗放策略，无法演进。本轮统一改成**顺序迁移表**：
+
+```rust
+// crates/lumen-store/src/schema.rs
+pub const SCHEMA_VERSION: i64 = 3; // 随迁移递增
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, SCHEMA_V1),                 // 现有 SCHEMA 原文
+    (2, "ALTER TABLE ...; CREATE TABLE ..."),
+    (3, "..."),
+];
+
+pub fn migrate(conn: &mut Connection) -> Result<()> {
+    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    for (version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v > current) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", version)?;
+        tx.commit()?;
+        tracing::info!(from = current, to = version, "迁移完成");
+    }
+    Ok(())
+}
+```
+
+规则：迁移只增不改；每条迁移必须幂等可重放（用 `IF NOT EXISTS`）；新表一律带 `created_at/updated_at`；跨表引用用 `ON DELETE CASCADE`。每份功能文档里的「数据模型」章节都按这个格式给 SQL。
+
+### 2. 新模块的落点
+
+后端严格按现有分层加代码，不新建第 10 个 crate，除非文档明确说明理由：
+
+- 纯数据类型 → `crates/lumen-core/src/models.rs`（或 `models/` 子模块）
+- 持久化 → `crates/lumen-store/src/<domain>.rs`（`lib.rs` 里 `pub use` 出必要类型）
+- 外部协议/长连接 → 现有 crate 内新模块（如 `crates/lumen-tools/src/mcp/`、`crates/lumen-agent/src/teams.rs`）
+- HTTP → `crates/lumen-api/src/routes/<domain>.rs` + `openapi.rs` 登记
+- 事件 → `crates/lumen-core/src/events.rs` 的 `ChatEvent` / `GlobalEvent`，新增变体必须 `rename_all_fields = "camelCase"`
+- 前端 → `web/src/pages/`、`web/src/components/<domain>/`、`web/src/lib/{api,types}.ts`
+
+### 3. API 与事件约定
+
+- REST 前缀 `/api`，错误体恒为 `{error, code, detail}`，中文文案，`code` 用 snake_case 机器码。
+- 流式统一 SSE（`text/event-stream`），`event:` 名 snake_case、`data.type` camelCase，帧封装走 `crates/lumen-api/src/sse.rs`。
+- 新增响应字段只加不删（前端按可选字段处理）；破坏性变更必须同时改 `docs/API.md` 与 `web/src/lib/types.ts`。
+- 每个新端点都要在 `crates/lumen-api/src/openapi.rs` 登记，否则 `docs/API.md` 的审计脚本会报缺。
+
+### 4. 测试与验收
+
+每个里程碑必须同时给出：
+
+- 单元/集成测试（`cargo test --workspace` 保持全绿）
+- `scripts/smoke.sh` 新断言（端到端，走真实二进制）
+- 前端 `tsc --noEmit` + `pnpm build`
+- `cargo clippy --workspace --all-targets` 零告警
+- 文档同步：`docs/API.md`（契约）、`README.md`（能力表）、对应 `docs/features/*.md` 的状态行
+
+### 5. Git 约定
+
+- 分支：`main` 保持可运行；本迭代功能在 `feat/<milestone>` 分支上推进，完成一个里程碑合回 `main`。
+- 提交粒度：一个可编译、可测试的最小步。提交信息用 Conventional Commits（`feat:` / `fix:` / `docs:` / `refactor:` / `test:` / `chore:`），正文写「为什么」。
+- 每个里程碑结束打 tag（`v0.2.0-m1` 这种预发布 tag）。
+- 文档与代码分开提交，方便回滚。
+
+## 状态
+
+| 文档 | 状态 |
+| --- | --- |
+| desktop-mcp.md | 待确认 |
+| agent-teams.md | 待确认 |
+| memory-knowledge.md | 待确认 |
+| cost-reliability.md | 待确认 |
