@@ -87,6 +87,8 @@ pub struct AgentService {
     pub config: AppConfig,
     pub registry: ToolRegistry,
     pub approvals: Arc<ApprovalHub>,
+    /// 回合结束后的知识库钩子（可选；未挂载时不做记忆关联）。
+    pub knowledge: Arc<std::sync::OnceLock<Arc<crate::knowledge::KnowledgeService>>>,
 }
 
 impl AgentService {
@@ -96,7 +98,13 @@ impl AgentService {
             config,
             registry,
             approvals: Arc::new(ApprovalHub::new()),
+            knowledge: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// 挂载知识库服务：回合成功后自动做记忆抽取与关联。
+    pub fn attach_knowledge(&self, knowledge: Arc<crate::knowledge::KnowledgeService>) {
+        let _ = self.knowledge.set(knowledge);
     }
 
     /// 本 crate 的上下文管理器（复用同一个 store / config）。

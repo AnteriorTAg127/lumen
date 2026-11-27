@@ -606,6 +606,24 @@ async fn drive(
         }
     }
 
+    // ---- 10.5 知识库记忆关联（可选，后台执行，不阻塞 SSE 结束）--------
+    if !canceled {
+        if let Some(knowledge) = svc.knowledge.get() {
+            let knowledge = Arc::clone(knowledge);
+            let sid = session_id.clone();
+            let user_text = user_message.text();
+            let assistant_text = final_message.text();
+            tokio::spawn(async move {
+                if let Err(err) = knowledge
+                    .after_turn(&sid, &user_text, &assistant_text)
+                    .await
+                {
+                    tracing::warn!(error = %err, "知识库记忆关联失败");
+                }
+            });
+        }
+    }
+
     // ---- 11. 结束 ------------------------------------------------------
     let status = if canceled { "canceled" } else { "complete" };
     sink.send(ChatEvent::TurnFinished {

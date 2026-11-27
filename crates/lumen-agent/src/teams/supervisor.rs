@@ -596,6 +596,7 @@ impl Supervisor<'_> {
             config: service.config.clone(),
             registry,
             approvals: Arc::clone(&service.approvals),
+            knowledge: Arc::new(std::sync::OnceLock::new()),
         };
         let scopes = if work.task.write_scopes.is_empty() {
             "（无）".to_owned()
