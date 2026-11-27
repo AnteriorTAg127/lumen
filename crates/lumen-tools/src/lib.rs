@@ -158,6 +158,9 @@ impl ToolRegistry {
         todo_tools::register(&mut reg);
         search_tools::register(&mut reg);
         context_tools::register(&mut reg);
+        #[path = "knowledge_tools.rs"]
+        mod knowledge_tools;
+        knowledge_tools::register(&mut reg);
         reg
     }
 
