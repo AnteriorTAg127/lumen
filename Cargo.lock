@@ -1190,7 +1190,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lumen-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1250,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-llm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-stream",
  "bytes",
@@ -1267,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1285,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-plugin-sdk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1293,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-plugins"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "clap",
@@ -1335,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "lumen-core",
@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1369,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-webui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "http",
