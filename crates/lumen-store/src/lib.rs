@@ -7,9 +7,12 @@
 //!   也不需要倒排索引，直接子串匹配更可靠。
 
 pub mod db;
+mod migrate_v2;
+mod migrate_v3;
 pub mod schema;
 
 mod context;
+pub mod knowledge;
 mod memory;
 mod messages;
 mod personas;
@@ -17,6 +20,7 @@ mod plugins;
 mod providers;
 mod sessions;
 mod settings;
+pub mod teams;
 mod todos;
 mod usage;
 

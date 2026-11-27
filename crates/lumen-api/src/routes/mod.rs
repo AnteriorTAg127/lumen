@@ -5,6 +5,7 @@ pub mod chat;
 pub mod context;
 pub mod files;
 pub mod health;
+pub mod knowledge;
 pub mod mcp;
 pub mod memory;
 pub mod personas;
@@ -14,6 +15,7 @@ pub mod search;
 pub mod sessions;
 pub mod settings;
 pub mod stats;
+pub mod teams;
 pub mod tools;
 
 use std::sync::Arc;
@@ -44,6 +46,8 @@ pub fn protected_router() -> Router<Arc<AppState>> {
         .merge(search::router())
         .merge(approvals::router())
         .merge(files::router())
+        .merge(teams::router())
+        .merge(knowledge::router())
 }
 
 /// `/api` 下未匹配路径统一返回 JSON 404（不要落到前端 index.html）。

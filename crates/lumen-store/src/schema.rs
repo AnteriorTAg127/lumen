@@ -8,9 +8,19 @@ use rusqlite::{params, Connection};
 
 use crate::db::json;
 
-const SCHEMA_VERSION: i64 = 1;
+/// 当前 schema 版本。每次新增迁移 +1，并在 `MIGRATIONS` 里追加一条。
+pub const SCHEMA_VERSION: i64 = 3;
 
-const SCHEMA: &str = r#"
+/// 顺序迁移表：`(目标版本, SQL)`，只会在 `user_version` 小于目标时执行一次。
+///
+/// 已发布的迁移**不许改号或改写**——只允许在其后追加新条目。
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, SCHEMA_V1),
+    (2, crate::migrate_v2::SQL),
+    (3, crate::migrate_v3::SQL),
+];
+
+const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS settings (
     key         TEXT PRIMARY KEY,
     value       TEXT NOT NULL,
@@ -207,17 +217,27 @@ CREATE TABLE IF NOT EXISTS plugin_kv (
 "#;
 
 pub fn migrate(conn: &Connection) -> Result<()> {
-    let version: i64 = conn
+    let mut version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| Error::internal(format!("读取 schema 版本失败: {e}")))?;
     if version >= SCHEMA_VERSION {
         return Ok(());
     }
-    conn.execute_batch(SCHEMA)
-        .map_err(|e| Error::internal(format!("初始化数据库表失败: {e}")))?;
-    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
-        .map_err(|e| Error::internal(format!("写入 schema 版本失败: {e}")))?;
-    tracing::info!(version = SCHEMA_VERSION, "数据库 schema 已初始化");
+    for (target, sql) in MIGRATIONS {
+        if version >= *target {
+            continue;
+        }
+        if sql.trim().is_empty() {
+            tracing::warn!(version = target, "迁移脚本为空，跳过");
+        } else {
+            conn.execute_batch(sql)
+                .map_err(|e| Error::internal(format!("执行 schema 迁移 v{target} 失败: {e}")))?;
+        }
+        conn.execute_batch(&format!("PRAGMA user_version = {target}"))
+            .map_err(|e| Error::internal(format!("写入 schema 版本 v{target} 失败: {e}")))?;
+        version = *target;
+        tracing::info!(version = target, "schema 迁移完成");
+    }
     Ok(())
 }
 
