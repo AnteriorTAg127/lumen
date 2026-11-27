@@ -162,7 +162,8 @@ pub fn serve_dir(root: &FsPath, raw: &str) -> Response {
         return not_found("非法资源路径");
     };
     let root = root.to_path_buf();
-    if let Some(res) = read_from_dir(&root, &path, false) {
+    // 无扩展名视为前端路由：读不到就回退 index.html；带扩展名缺失则 404。
+    if let Some(res) = read_from_dir(&root, &path, !has_extension(&path)) {
         return res;
     }
     if has_extension(&path) {
@@ -258,6 +259,42 @@ mod tests {
         assert_eq!(cache_control("index.html"), "no-cache");
         assert!(cache_control("assets/x-1a2b3c.js").contains("immutable"));
         assert_eq!(cache_control("favicon.ico"), "public, max-age=3600");
+    }
+
+    #[test]
+    fn disk_dir_serves_spa_routes_and_404s_assets() {
+        let root = std::env::temp_dir().join(format!("lumen-webui-{}", crate::tests::stamp()));
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("index.html"), "<div id=\"root\"></div>").unwrap();
+        std::fs::write(root.join("assets/app.js"), "console.log(1)").unwrap();
+
+        assert_eq!(serve_dir(&root, "/").status(), StatusCode::OK);
+        // 无扩展名的前端路由回退 index.html
+        let spa = serve_dir(&root, "/settings");
+        assert_eq!(spa.status(), StatusCode::OK);
+        assert_eq!(
+            spa.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        // 存在的资源正常返回，缺失的带扩展名资源 404（不回退）
+        assert_eq!(serve_dir(&root, "/assets/app.js").status(), StatusCode::OK);
+        assert_eq!(
+            serve_dir(&root, "/assets/nope.js").status(),
+            StatusCode::NOT_FOUND
+        );
+        // 越界路径不可读
+        assert_ne!(serve_dir(&root, "/../secret.txt").status(), StatusCode::OK);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn stamp() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
     }
 
     #[test]
