@@ -1,6 +1,9 @@
 //! 多智能体编排的执行器（B 线实现）。设计见 `docs/features/agent-teams.md`。
 
+mod scheduler;
 mod supervisor;
+
+pub use scheduler::ScheduleTick;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -124,6 +127,8 @@ pub struct TeamService {
     // 仅串行化认领、冲突检查和状态变更；不持锁等待模型或审批。
     changes: tokio::sync::Mutex<()>,
     execution_slots: tokio::sync::Semaphore,
+    /// 每轮并行宽度（来自 `TeamSettings.max_parallel`，默认 `ROUND_WIDTH`）。
+    round_width: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -147,7 +152,28 @@ impl TeamService {
             active: Mutex::new(ActiveRuns::default()),
             changes: tokio::sync::Mutex::new(()),
             execution_slots: tokio::sync::Semaphore::new(supervisor::ROUND_WIDTH),
+            round_width: std::sync::atomic::AtomicUsize::new(supervisor::ROUND_WIDTH),
         })
+    }
+
+    /// 每轮并行宽度（1..=16）。
+    pub fn round_width(&self) -> usize {
+        self.round_width
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .clamp(1, 16)
+    }
+
+    /// 应用团队设置里的并行上限：同时调整每轮宽度与执行槽位。
+    pub fn apply_team_settings(&self, settings: &lumen_core::models::TeamSettings) {
+        use std::sync::atomic::Ordering;
+        let target = (settings.max_parallel.clamp(1, 16)) as usize;
+        let previous = self
+            .round_width
+            .swap(target, Ordering::Relaxed)
+            .clamp(1, 16);
+        if target > previous {
+            self.execution_slots.add_permits(target - previous);
+        }
     }
 
     pub async fn create_root_session(&self, title: &str, workspace_dir: &str) -> Result<Session> {
@@ -198,6 +224,56 @@ impl TeamService {
     }
 
     pub async fn create_run(&self, root: &str, request: CreateRunRequest) -> Result<Run> {
+        self.create_run_bound(root, request, None).await
+    }
+
+    /// 计划触发的运行：额外绑定 `(schedule_id, scheduled_at)`，由 Store 保证同一时间点只建一次。
+    pub(super) async fn create_run_for_schedule(
+        &self,
+        root: &str,
+        request: CreateRunRequest,
+        binding: Option<(String, String)>,
+    ) -> Result<Run> {
+        self.create_run_bound(root, request, binding).await
+    }
+
+    async fn create_run_bound(
+        &self,
+        root: &str,
+        mut request: CreateRunRequest,
+        binding: Option<(String, String)>,
+    ) -> Result<Run> {
+        // 未显式配置时用团队设置兜底；预算为 0 表示「用默认预算」。
+        let settings = self.store.app_settings().await?;
+        if request.max_rounds == 0 {
+            request.max_rounds = settings.teams.default_max_rounds.max(1);
+        }
+        if request.budget_microusd == 0 {
+            request.budget_microusd =
+                ((settings.teams.default_budget_usd.max(0.01)) * 1_000_000.0) as i64;
+        }
+        if !settings.teams.allow_write_tools {
+            // 允许列表为空代表「全部工具」：这里显式排除写文件工具。
+            let excluded: Vec<String> = self
+                .registry
+                .names()
+                .into_iter()
+                .filter(|name| lumen_tools::staging::is_write_tool(name))
+                .collect();
+            request.allowed_tools = if request.allowed_tools.is_empty() {
+                self.registry
+                    .names()
+                    .into_iter()
+                    .filter(|name| !excluded.contains(name))
+                    .collect()
+            } else {
+                request
+                    .allowed_tools
+                    .into_iter()
+                    .filter(|name| !excluded.contains(name))
+                    .collect()
+            };
+        }
         if request.max_rounds == 0 || request.budget_microusd < 0 {
             return Err(Error::bad_request("运行轮次或预算不合法"));
         }
@@ -220,7 +296,6 @@ impl TeamService {
             (None, Some(requested)) => canonical_workspace(requested)?,
             (None, None) => return Err(Error::bad_request("根会话未配置工作区")),
         };
-        let settings = self.store.app_settings().await?;
         let provider_id = request
             .provider_id
             .or_else(|| session.provider_id.clone())
@@ -257,8 +332,8 @@ impl TeamService {
             .create_run(NewRun {
                 root_session_id: root.to_owned(),
                 workflow_id: Some(workflow.id),
-                schedule_id: None,
-                scheduled_at: None,
+                schedule_id: binding.as_ref().map(|(id, _)| id.clone()),
+                scheduled_at: binding.as_ref().map(|(_, at)| at.clone()),
                 workspace_dir: workspace,
                 spec: RunSpec::Workflow {
                     source: workflow.source,

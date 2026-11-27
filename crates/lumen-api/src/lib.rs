@@ -123,6 +123,11 @@ pub async fn serve(state: Arc<AppState>, addr: SocketAddr) -> lumen_core::Result
     // 绑定成功再启动后台任务；仅构造 Router 的测试不会启动工作线程。
     let knowledge = Arc::clone(&state.knowledge);
     tokio::spawn(async move { knowledge.start().await });
+    // 计划调度器：按 TeamSettings.maxParallel 调整并行宽度，然后每 30 秒检查到期计划。
+    if let Ok(settings) = state.store.app_settings().await {
+        state.teams.apply_team_settings(&settings.teams);
+    }
+    let _scheduler = state.teams.spawn_scheduler(30);
     let app = router(state);
     tracing::info!(%addr, "HTTP 服务已就绪");
     axum::serve(listener, app)

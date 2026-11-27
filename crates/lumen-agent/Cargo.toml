@@ -20,3 +20,5 @@ chrono = { workspace = true }
 tracing = { workspace = true }
 parking_lot = { workspace = true }
 regex = { workspace = true }
+cron = "0.17.0"
+chrono-tz.workspace = true

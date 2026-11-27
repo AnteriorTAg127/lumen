@@ -399,7 +399,7 @@ impl Supervisor<'_> {
                 .into_iter()
                 .filter(|task| task.status == TeamTaskStatus::Pending)
             {
-                if work.len() == ROUND_WIDTH || self.control.is_cancelled() {
+                if work.len() == service.round_width() || self.control.is_cancelled() {
                     break;
                 }
                 if !service.store.reserve_budget(id, reservation).await? {

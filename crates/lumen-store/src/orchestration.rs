@@ -249,6 +249,33 @@ impl Store {
         }).await
     }
 
+    /// 全局计划清单（调度器用）：按 `next_at` 升序。
+    pub async fn all_schedules(&self) -> Result<Vec<Schedule>> {
+        self.call(|conn| {
+            all(
+                conn,
+                "SELECT * FROM schedules ORDER BY next_at,id",
+                [],
+                row_to_schedule,
+            )
+        })
+        .await
+    }
+
+    /// 已到期且未暂停的计划。
+    pub async fn due_schedules(&self, now: &str) -> Result<Vec<Schedule>> {
+        let now = normalized_utc(now)?;
+        self.call(move |conn| {
+            all(
+                conn,
+                "SELECT * FROM schedules WHERE paused=0 AND next_at<=?1 ORDER BY next_at,id",
+                [now],
+                row_to_schedule,
+            )
+        })
+        .await
+    }
+
     pub async fn get_schedule(&self, root: &str, id: &str) -> Result<Schedule> {
         let (root, id) = (root.to_owned(), id.to_owned());
         self.call(move |conn| schedule(conn, &root, &id)).await

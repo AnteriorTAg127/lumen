@@ -325,3 +325,41 @@ async fn overlapping_scopes_serialize_without_duplicate_sessions() {
         2
     );
 }
+
+/// 到期计划应当只生成一次运行，并推进 nextAt。
+#[tokio::test]
+async fn due_schedule_creates_run_once_and_advances() {
+    let fixture = Fixture::new(1_000_000, vec!["time_now".to_owned()]).await;
+    let root = fixture.run.root_session_id.clone();
+    let workflow_id = fixture.run.workflow_id.clone().expect("工作流运行");
+    let schedule = fixture
+        .service
+        .create_schedule(
+            &root,
+            lumen_store::orchestration::NewSchedule {
+                workflow_id,
+                cron: "*/5 * * * *".into(),
+                timezone: "Asia/Shanghai".into(),
+                input: serde_json::json!({}),
+                next_at: "2020-01-01T00:00:00.000Z".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let tick = fixture.service.tick_schedules().await.unwrap();
+    assert_eq!(tick.created.len(), 1, "到期计划应生成一次运行：{tick:?}");
+    assert!(tick.failed.is_empty(), "不应有失败：{tick:?}");
+    let updated = fixture
+        .service
+        .get_schedule(&root, &schedule.id)
+        .await
+        .unwrap();
+    assert!(
+        updated.next_at.as_str() > "2020-01-01T00:00:00.000Z",
+        "nextAt 应前移，实际 {}",
+        updated.next_at
+    );
+    // 再跑一次：同一次触发不应重复建运行（nextAt 已前移到未来）。
+    let again = fixture.service.tick_schedules().await.unwrap();
+    assert!(again.created.is_empty(), "重复调度不应再建运行：{again:?}");
+}
