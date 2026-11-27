@@ -664,7 +664,7 @@ async fn execute_tool(
         });
     }
 
-    // 只读模式
+    // 只读模式：写文件类工具直接拒绝，连暂存都不做
     if approval_mode == ApprovalMode::ReadOnly && !spec.read_only {
         return Ok(ToolExec {
             output: ToolOutput::err(format!("当前为只读模式，已拒绝执行写入类工具 {name}")),
@@ -672,18 +672,75 @@ async fn execute_tool(
         });
     }
 
-    // 危险工具审批
-    if approval_mode == ApprovalMode::Ask
+    // 写文件类工具一律先暂存：审批弹窗要先看到 diff 才能决策，
+    // 自动模式下也顺带留下变更记录（提交后 stage 会被删除）。
+    let write_tool = lumen_tools::staging::is_write_tool(&name);
+    let mut args = args;
+    if write_tool {
+        if let Some(object) = args.as_object_mut() {
+            object.insert("staged".to_string(), Value::Bool(true));
+        }
+    }
+
+    let mut started_sent = false;
+
+    let log_id = svc
+        .store
+        .log_tool_start(&session.id, Some(message_id), &call.id, &name, &call.args())
+        .await
+        .ok();
+
+    let started = Instant::now();
+    let mut ctx = ToolContext::new(svc.store.clone(), svc.config.clone(), session.id.clone());
+    ctx.message_id = Some(message_id.to_string());
+    ctx.workspace = prompt::workspace_for(&svc.config, session);
+    ctx.context_ops = Some(Arc::new(AgentContextOps::new(
+        svc.clone(),
+        session.id.clone(),
+    )));
+
+    // 暂存写入必须在审批前执行：审批弹窗要展示 diff。
+    // 其它工具先等审批，再 emit ToolStarted，避免 UI 显示"正在执行"却卡在审批上。
+    let staged_run = if write_tool {
+        emit_tool_started(sink, call, &name, &mut started_sent).await;
+        Some(match svc.registry.call(&ctx, &name, args.clone()).await {
+            Ok(output) => output,
+            Err(err) => ToolOutput::err(format!("工具执行失败：{err}")),
+        })
+    } else {
+        None
+    };
+
+    let first = match staged_run {
+        Some(output) => output,
+        None => {
+            // 审批前的占位，稍后真正执行时覆盖
+            ToolOutput::ok(String::new())
+        }
+    };
+    let staged_id = if write_tool {
+        lumen_tools::staging::stage_id_of(&first)
+    } else {
+        None
+    };
+    let mut output = first.clone();
+
+    let needs_approval = approval_mode == ApprovalMode::Ask
         && spec.dangerous
-        && !svc.approvals.is_always_allowed(&session.id, &name)
-    {
+        && !svc.approvals.is_always_allowed(&session.id, &name);
+
+    if needs_approval {
+        let preview = first.display.as_ref().and_then(|value| {
+            serde_json::from_value::<lumen_core::models::FileDiff>(value.clone()).ok()
+        });
         let request = ApprovalRequest {
             id: ids::new_id(),
             session_id: session.id.clone(),
             call_id: call.id.clone(),
             tool: name.clone(),
-            arguments: args.clone(),
+            arguments: call.args(),
             reason: Some(truncate_reason(&spec.description)),
+            preview,
             created_at: time::now_iso(),
         };
         let rx = svc.approvals.register(request.clone());
@@ -698,51 +755,96 @@ async fn execute_tool(
         })
         .await;
         if matches!(decision, ApprovalDecision::Deny) {
+            if let Some(stage_id) = staged_id.as_deref() {
+                let _ = lumen_tools::staging::discard(&ctx, stage_id);
+            }
+            let rejected = ToolOutput::err(format!(
+                "用户拒绝执行工具 {name}，请说明原因或换一种不需要该工具的做法"
+            ));
+            let duration_ms = started.elapsed().as_millis() as u64;
+            if let Some(log_id) = log_id.as_deref() {
+                let _ = svc
+                    .store
+                    .log_tool_finish(log_id, &rejected.content, true, duration_ms)
+                    .await;
+            }
             return Ok(ToolExec {
-                output: ToolOutput::err(format!(
-                    "用户拒绝执行工具 {name}，请说明原因或换一种不需要该工具的做法"
-                )),
-                duration_ms: 0,
+                output: rejected,
+                duration_ms,
             });
         }
     }
 
-    sink.send(ChatEvent::ToolStarted {
-        call_id: call.id.clone(),
-        name: name.clone(),
-        arguments: args.clone(),
-    })
-    .await;
-    let log_id = svc
-        .store
-        .log_tool_start(&session.id, Some(message_id), &call.id, &name, &args)
-        .await
-        .ok();
+    if !write_tool {
+        emit_tool_started(sink, call, &name, &mut started_sent).await;
+        output = match svc.registry.call(&ctx, &name, args).await {
+            Ok(result) => result,
+            Err(err) => ToolOutput::err(format!("工具执行失败：{err}")),
+        };
+    }
 
-    let started = Instant::now();
-    let mut ctx = ToolContext::new(svc.store.clone(), svc.config.clone(), session.id.clone());
-    ctx.message_id = Some(message_id.to_string());
-    ctx.workspace = prompt::workspace_for(&svc.config, session);
-    ctx.context_ops = Some(Arc::new(AgentContextOps::new(
-        svc.clone(),
-        session.id.clone(),
-    )));
+    if let Some(stage_id) = staged_id.as_deref() {
+        let commit_args = serde_json::json!({ "stage_id": stage_id });
+        match svc
+            .registry
+            .call(&ctx, "fs_commit_stage", commit_args)
+            .await
+        {
+            Ok(committed) => {
+                output = ToolOutput::ok(format!("{}\n\n{}", first.content, committed.content))
+                    .with_display(merge_stage_display(&first, &committed));
+            }
+            Err(err) => {
+                output = ToolOutput::err(format!("提交暂存失败：{err}"));
+            }
+        }
+    }
 
-    let output = match svc.registry.call(&ctx, &name, args).await {
-        Ok(output) => output,
-        Err(err) => ToolOutput::err(format!("工具执行失败：{err}")),
-    };
     let duration_ms = started.elapsed().as_millis() as u64;
-    if let Some(log_id) = log_id {
+    if let Some(log_id) = log_id.as_deref() {
         let _ = svc
             .store
-            .log_tool_finish(&log_id, &output.content, output.is_error, duration_ms)
+            .log_tool_finish(log_id, &output.content, output.is_error, duration_ms)
             .await;
     }
     Ok(ToolExec {
         output,
         duration_ms,
     })
+}
+
+/// 只发一次 `ToolStarted`：暂存写入在审批前发，其它工具在审批通过后发。
+async fn emit_tool_started(sink: &mut Sink<'_>, call: &ToolCall, name: &str, sent: &mut bool) {
+    if *sent {
+        return;
+    }
+    *sent = true;
+    sink.send(ChatEvent::ToolStarted {
+        call_id: call.id.clone(),
+        name: name.to_string(),
+        arguments: call.args(),
+    })
+    .await;
+}
+
+/// 把"暂存时的 diff"和"提交后的结果"合成一张卡片，前端只渲染这一个 display。
+fn merge_stage_display(staged: &ToolOutput, committed: &ToolOutput) -> Value {
+    let mut merged = committed
+        .display
+        .clone()
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let (Some(target), Some(source)) = (merged.as_object_mut(), staged.display.as_ref()) {
+        for key in ["diff", "added", "removed", "baseHash", "path"] {
+            let Some(value) = source.get(key) else {
+                continue;
+            };
+            let skip = value.is_null() || (key == "diff" && value.as_str() == Some(""));
+            if !skip {
+                target.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    merged
 }
 
 // ----------------------------------------------------------------------
@@ -1136,6 +1238,163 @@ mod tests {
         assert!(!events
             .iter()
             .any(|event| matches!(event, ChatEvent::ToolStarted { .. })));
+    }
+
+    #[tokio::test]
+    async fn ask_mode_write_tool_stages_diff_then_commits() {
+        let (svc, session, _config) = fixture().await;
+        let (tx, rx) = mpsc::channel(128);
+        let mut sink = Sink::new(&tx);
+        let persona = Persona::builtin_default();
+        let call = ToolCall {
+            id: "call_w".into(),
+            name: "fs_write".into(),
+            arguments: "{\"path\":\"notes/hello.txt\",\"content\":\"hello\\nworld\\n\"}".into(),
+        };
+
+        let hub = svc.approvals.clone();
+        let resolver = tokio::spawn(async move {
+            for _ in 0..300 {
+                if let Some(pending) = hub.pending().first() {
+                    let id = pending.request.id.clone();
+                    let preview = pending.request.preview.clone();
+                    if hub.resolve(&id, ApprovalDecision::Approve) {
+                        return preview;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            None
+        });
+
+        let exec = execute_tool(
+            &svc,
+            &session,
+            &persona,
+            ApprovalMode::Ask,
+            &mut sink,
+            "m00002",
+            &call,
+        )
+        .await
+        .expect("工具执行不报错");
+
+        let preview = resolver.await.expect("审批线程").expect("应带上 diff 预览");
+        assert!(preview.diff.contains("+world"), "{}", preview.diff);
+        assert_eq!(preview.added, 2);
+        assert!(!exec.output.is_error, "{}", exec.output.content);
+
+        let workspace = prompt::workspace_for(&svc.config, &session);
+        let written =
+            std::fs::read_to_string(workspace.join("notes/hello.txt")).expect("文件已写入");
+        assert_eq!(written, "hello\nworld\n");
+
+        // 提交后暂存条目被清理。
+        let staging = svc.config.data_dir.join("staging");
+        let leftovers = std::fs::read_dir(&staging)
+            .map(|dir| dir.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0, "提交后不应留下暂存文件");
+
+        let events = drain(rx).await;
+        let started = events
+            .iter()
+            .position(|event| matches!(event, ChatEvent::ToolStarted { .. }))
+            .expect("应有 ToolStarted");
+        let required = events
+            .iter()
+            .position(|event| matches!(event, ChatEvent::ApprovalRequired { .. }))
+            .expect("应有审批请求");
+        assert!(started < required, "暂存要在审批前执行，才能带 diff");
+    }
+
+    #[tokio::test]
+    async fn ask_mode_write_tool_denied_leaves_target_untouched() {
+        let (svc, session, _config) = fixture().await;
+        let (tx, _rx) = mpsc::channel(128);
+        let mut sink = Sink::new(&tx);
+        let persona = Persona::builtin_default();
+        let call = ToolCall {
+            id: "call_d".into(),
+            name: "fs_write".into(),
+            arguments: "{\"path\":\"notes/denied.txt\",\"content\":\"nope\\n\"}".into(),
+        };
+
+        let hub = svc.approvals.clone();
+        let resolver = tokio::spawn(async move {
+            for _ in 0..300 {
+                if let Some(pending) = hub.pending().first() {
+                    let id = pending.request.id.clone();
+                    if hub.resolve(&id, ApprovalDecision::Deny) {
+                        return true;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        });
+
+        let exec = execute_tool(
+            &svc,
+            &session,
+            &persona,
+            ApprovalMode::Ask,
+            &mut sink,
+            "m00003",
+            &call,
+        )
+        .await
+        .expect("工具执行不报错");
+        assert!(resolver.await.expect("审批线程"), "应当出现过审批请求");
+        assert!(exec.output.is_error);
+
+        let workspace = prompt::workspace_for(&svc.config, &session);
+        assert!(
+            !workspace.join("notes/denied.txt").exists(),
+            "拒绝后不应写入文件"
+        );
+        let staging = svc.config.data_dir.join("staging");
+        let leftovers = std::fs::read_dir(&staging)
+            .map(|dir| dir.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0, "拒绝后应清理暂存");
+    }
+
+    #[tokio::test]
+    async fn auto_mode_write_tool_commits_without_approval() {
+        let (svc, session, _config) = fixture().await;
+        let (tx, rx) = mpsc::channel(64);
+        let mut sink = Sink::new(&tx);
+        let persona = Persona::builtin_default();
+        let call = ToolCall {
+            id: "call_a".into(),
+            name: "fs_write".into(),
+            arguments: "{\"path\":\"notes/auto.txt\",\"content\":\"auto\\n\"}".into(),
+        };
+
+        let exec = execute_tool(
+            &svc,
+            &session,
+            &persona,
+            ApprovalMode::Auto,
+            &mut sink,
+            "m00004",
+            &call,
+        )
+        .await
+        .expect("工具执行不报错");
+        assert!(!exec.output.is_error, "{}", exec.output.content);
+
+        let workspace = prompt::workspace_for(&svc.config, &session);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("notes/auto.txt")).expect("文件已写入"),
+            "auto\n"
+        );
+
+        let events = drain(rx).await;
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::ApprovalRequired { .. })));
     }
 
     #[test]

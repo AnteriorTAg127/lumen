@@ -6,6 +6,7 @@ members = [
     "crates/lumen-llm",
     "crates/lumen-tools",
     "crates/lumen-plugins",
+    "crates/lumen-mcp",
     "crates/lumen-agent",
     "crates/lumen-api",
     "crates/lumen-webui",
@@ -27,6 +28,7 @@ lumen-store = { path = "crates/lumen-store" }
 lumen-llm = { path = "crates/lumen-llm" }
 lumen-tools = { path = "crates/lumen-tools" }
 lumen-plugins = { path = "crates/lumen-plugins" }
+lumen-mcp = { path = "crates/lumen-mcp" }
 lumen-agent = { path = "crates/lumen-agent" }
 lumen-api = { path = "crates/lumen-api" }
 lumen-webui = { path = "crates/lumen-webui" }

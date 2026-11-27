@@ -1,0 +1,21 @@
+[package]
+name = "lumen-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lumen MCP 客户端"
+
+[dependencies]
+lumen-core = { workspace = true }
+lumen-store = { workspace = true }
+lumen-tools = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+async-trait = { workspace = true }
+uuid = { workspace = true }
+parking_lot = { workspace = true }
+base64 = { workspace = true }

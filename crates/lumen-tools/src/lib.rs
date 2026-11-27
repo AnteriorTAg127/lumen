@@ -23,6 +23,7 @@ pub mod fs_tools;
 pub mod memory_tools;
 pub mod search_tools;
 pub mod shell_tools;
+pub mod staging;
 pub mod time_tools;
 pub mod todo_tools;
 pub mod web_tools;

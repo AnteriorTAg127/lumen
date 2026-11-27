@@ -23,6 +23,7 @@ pub fn register(reg: &mut ToolRegistry) {
     reg.register(Arc::new(FsList));
     reg.register(Arc::new(FsGlob));
     reg.register(Arc::new(FsGrep));
+    crate::staging::register(reg);
 }
 
 fn spec(name: &str, description: &str, parameters: Value, read_only: bool) -> ToolSpec {
@@ -47,7 +48,7 @@ fn resolve(ctx: &ToolContext, raw: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn display_path(ctx: &ToolContext, path: &Path) -> String {
+pub(crate) fn display_path(ctx: &ToolContext, path: &Path) -> String {
     path.strip_prefix(&ctx.workspace)
         .unwrap_or(path)
         .to_string_lossy()
@@ -119,6 +120,7 @@ impl Tool for FsWrite {
                 json!({
                     "path": string_prop("相对工作区的文件路径"),
                     "content": string_prop("要写入的完整内容"),
+                    "staged": bool_prop("是否走两阶段写入：先暂存并返回 diff，审批通过后再提交"),
                 }),
                 &["path", "content"],
             ),
@@ -129,7 +131,12 @@ impl Tool for FsWrite {
     async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let raw = require_str(&args, &["path", "file"])?;
         let content = arg_str(&args, &["content", "text"]).unwrap_or_default();
+        let staged = arg_bool(&args, &["staged", "twoPhase"], false);
         let path = resolve(ctx, &raw)?;
+        if staged {
+            let base = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+            return crate::staging::stage_change(ctx, &path, &base, &content, false, 1, "写入");
+        }
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -165,6 +172,7 @@ impl Tool for FsEdit {
                     "old_string": string_prop("要被替换的原文（需精确匹配，含缩进）"),
                     "new_string": string_prop("替换后的内容"),
                     "replace_all": bool_prop("是否替换全部匹配，默认 false"),
+                    "staged": bool_prop("是否走两阶段写入：先暂存并返回 diff，审批通过后再提交"),
                 }),
                 &["path", "old_string", "new_string"],
             ),
@@ -177,6 +185,7 @@ impl Tool for FsEdit {
         let old = require_str(&args, &["old_string", "oldText"])?;
         let new = arg_str(&args, &["new_string", "newText"]).unwrap_or_default();
         let replace_all = arg_bool(&args, &["replace_all", "replaceAll"], false);
+        let staged = arg_bool(&args, &["staged", "twoPhase"], false);
         let path = resolve(ctx, &raw)?;
         let text = tokio::fs::read_to_string(&path)
             .await
@@ -192,6 +201,17 @@ impl Tool for FsEdit {
         } else {
             text.replacen(&old, &new, 1)
         };
+        if staged {
+            return crate::staging::stage_change(
+                ctx,
+                &path,
+                &text,
+                &updated,
+                replace_all,
+                if replace_all { count } else { 1 },
+                "替换",
+            );
+        }
         tokio::fs::write(&path, updated.as_bytes())
             .await
             .map_err(|e| Error::bad_request(format!("写入 {raw} 失败: {e}")))?;

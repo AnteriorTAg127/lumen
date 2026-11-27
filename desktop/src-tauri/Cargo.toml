@@ -1,0 +1,44 @@
+[package]
+name = "lumen-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace]
+
+[features]
+default = ["desktop"]
+desktop = [
+    "dep:lumen-core", "dep:serde", "dep:serde_json", "dep:tauri", "dep:tauri-build",
+    "dep:tauri-plugin-autostart", "dep:tauri-plugin-deep-link",
+    "dep:tauri-plugin-global-shortcut", "dep:tauri-plugin-notification",
+    "dep:tauri-plugin-single-instance", "dep:tauri-plugin-window-state", "dep:tokio",
+]
+
+[[bin]]
+name = "lumen-desktop"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }
+
+[dependencies]
+getrandom = "0.4"
+hex = "0.4"
+url = "2"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+lumen-core = { path = "../../crates/lumen-core", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", features = ["io-util", "process", "rt", "sync", "time", "macros"], optional = true }
+tauri = { version = "2", features = ["tray-icon"], optional = true }
+tauri-plugin-autostart = { version = "2", optional = true }
+tauri-plugin-deep-link = { version = "2", optional = true }
+tauri-plugin-global-shortcut = { version = "2", optional = true }
+tauri-plugin-notification = { version = "2", optional = true }
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"], optional = true }
+tauri-plugin-window-state = { version = "2", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time", "test-util"] }

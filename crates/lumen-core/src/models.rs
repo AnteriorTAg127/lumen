@@ -968,7 +968,23 @@ pub struct ApprovalRequest {
     pub arguments: Value,
     #[serde(default)]
     pub reason: Option<String>,
+    /// 写文件类工具的 diff 预览（两阶段写入的暂存结果），审批弹窗直接渲染它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<FileDiff>,
     pub created_at: String,
+}
+
+/// 暂存写入的 diff 预览。文本行级 unified diff，前端渲染成红绿块。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiff {
+    pub stage_id: String,
+    pub path: String,
+    pub added: u32,
+    pub removed: u32,
+    pub diff: String,
+    pub base_hash: String,
+    pub expires_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1013,6 +1029,8 @@ pub struct AppSettings {
     pub language: String,
     pub telemetry: bool,
     pub show_reasoning: bool,
+    #[serde(default)]
+    pub desktop: DesktopSettings,
 }
 
 impl Default for AppSettings {
@@ -1033,6 +1051,29 @@ impl Default for AppSettings {
             language: "zh-CN".into(),
             telemetry: false,
             show_reasoning: true,
+            desktop: DesktopSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DesktopSettings {
+    pub shortcut: String,
+    pub autostart: bool,
+    pub close_to_tray: bool,
+    pub notify_on_finish: bool,
+    pub float_window: bool,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            shortcut: "Ctrl+Alt+Space".into(),
+            autostart: false,
+            close_to_tray: true,
+            notify_on_finish: true,
+            float_window: true,
         }
     }
 }
