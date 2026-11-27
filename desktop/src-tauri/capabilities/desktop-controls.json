@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop-controls",
+  "description": "Only the bundled launch/error and desktop settings panels use IPC. The loopback web app has no capability.",
+  "local": true,
+  "windows": ["main"],
+  "permissions": [
+    "allow-service-status",
+    "allow-restart-service",
+    "allow-desktop-settings",
+    "allow-save-desktop-settings"
+  ]
+}

@@ -22,7 +22,12 @@ pub struct Request {
 
 impl Request {
     pub fn new(id: u64, method: &str, params: Option<Value>) -> Self {
-        Self { jsonrpc: "2.0".into(), id, method: method.into(), params }
+        Self {
+            jsonrpc: "2.0".into(),
+            id,
+            method: method.into(),
+            params,
+        }
     }
 }
 
@@ -36,7 +41,11 @@ pub struct Notification {
 
 impl Notification {
     pub fn new(method: &str) -> Self {
-        Self { jsonrpc: "2.0".into(), method: method.into(), params: None }
+        Self {
+            jsonrpc: "2.0".into(),
+            method: method.into(),
+            params: None,
+        }
     }
 }
 
@@ -69,7 +78,10 @@ impl Response {
             return Err(Error::tool("MCP 响应不是 JSON-RPC 2.0"));
         }
         match self.body {
-            ResponseBody::Error { error } => Err(Error::tool(format!("MCP RPC 错误 {}：{}", error.code, error.message))),
+            ResponseBody::Error { error } => Err(Error::tool(format!(
+                "MCP RPC 错误 {}：{}",
+                error.code, error.message
+            ))),
             ResponseBody::Success { result } => Ok(result),
         }
     }
@@ -147,16 +159,32 @@ pub(crate) async fn initialize(transport: &dyn Transport) -> Result<()> {
         let params = InitializeParams {
             protocol_version: requested.into(),
             capabilities: json!({}),
-            client_info: ClientInfo { name: "lumen".into(), version: env!("CARGO_PKG_VERSION").into() },
+            client_info: ClientInfo {
+                name: "lumen".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+            },
         };
-        let result = transport.request("initialize", Some(serde_json::to_value(params)?)).await
+        let result = transport
+            .request("initialize", Some(serde_json::to_value(params)?))
+            .await
             .and_then(decode::<InitializeResult>)
-            .and_then(|response| VERSIONS.into_iter().find(|version| *version == response.protocol_version)
-                .ok_or_else(|| Error::tool(format!("MCP 协议版本不受支持：{}", response.protocol_version))));
+            .and_then(|response| {
+                VERSIONS
+                    .into_iter()
+                    .find(|version| *version == response.protocol_version)
+                    .ok_or_else(|| {
+                        Error::tool(format!(
+                            "MCP 协议版本不受支持：{}",
+                            response.protocol_version
+                        ))
+                    })
+            });
         match result {
             Ok(version) => {
                 transport.set_protocol_version(version);
-                transport.notify(Notification::new("notifications/initialized")).await?;
+                transport
+                    .notify(Notification::new("notifications/initialized"))
+                    .await?;
                 return Ok(());
             }
             Err(err) => {
@@ -187,7 +215,9 @@ pub(crate) async fn list_tools(transport: &dyn Transport, retry: bool) -> Result
         if tools.len() == MAX_TOOLS {
             return Ok(tools);
         }
-        let Some(cursor) = page.next_cursor else { return Ok(tools) };
+        let Some(cursor) = page.next_cursor else {
+            return Ok(tools);
+        };
         if !seen.insert(cursor.clone()) {
             return Err(Error::tool("MCP 工具列表返回了重复游标"));
         }
@@ -196,11 +226,22 @@ pub(crate) async fn list_tools(transport: &dyn Transport, retry: bool) -> Result
     Err(Error::tool("MCP 工具列表分页过多"))
 }
 
-pub(crate) async fn call_tool(transport: &dyn Transport, name: &str, arguments: Value) -> Result<CallResult> {
+pub(crate) async fn call_tool(
+    transport: &dyn Transport,
+    name: &str,
+    arguments: Value,
+) -> Result<CallResult> {
     if !arguments.is_object() {
         return Err(Error::bad_request("MCP 工具参数必须为 JSON 对象"));
     }
-    decode(transport.request("tools/call", Some(json!({"name":name,"arguments":arguments}))).await?)
+    decode(
+        transport
+            .request(
+                "tools/call",
+                Some(json!({"name":name,"arguments":arguments})),
+            )
+            .await?,
+    )
 }
 
 #[cfg(test)]
@@ -209,19 +250,36 @@ mod tests {
 
     #[test]
     fn wire_fields_and_errors() {
-        let params = InitializeParams { protocol_version: VERSIONS[0].into(), capabilities: json!({}), client_info: ClientInfo { name: "lumen".into(), version: "1".into() } };
+        let params = InitializeParams {
+            protocol_version: VERSIONS[0].into(),
+            capabilities: json!({}),
+            client_info: ClientInfo {
+                name: "lumen".into(),
+                version: "1".into(),
+            },
+        };
         let request = Request::new(1, "initialize", Some(serde_json::to_value(params).unwrap()));
         let wire = serde_json::to_value(request).unwrap();
         assert_eq!(wire["jsonrpc"], "2.0");
         assert_eq!(wire["params"]["protocolVersion"], "2025-06-18");
         assert_eq!(wire["params"]["clientInfo"]["name"], "lumen");
-        let notification = serde_json::to_value(Notification::new("notifications/initialized")).unwrap();
+        let notification =
+            serde_json::to_value(Notification::new("notifications/initialized")).unwrap();
         assert!(notification.get("id").is_none());
-        let response: Response = serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"missing"}})).unwrap();
-        assert!(response.into_result().unwrap_err().to_string().contains("-32601"));
-        let response: Response = serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"result":null})).unwrap();
+        let response: Response = serde_json::from_value(
+            json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"missing"}}),
+        )
+        .unwrap();
+        assert!(response
+            .into_result()
+            .unwrap_err()
+            .to_string()
+            .contains("-32601"));
+        let response: Response =
+            serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"result":null})).unwrap();
         assert!(response.into_result().unwrap().is_null());
-        let output: CallResult = serde_json::from_value(json!({"isError":true,"structuredContent":{"x":1}})).unwrap();
+        let output: CallResult =
+            serde_json::from_value(json!({"isError":true,"structuredContent":{"x":1}})).unwrap();
         assert!(output.is_error);
         assert_eq!(output.structured_content.unwrap()["x"], 1);
     }

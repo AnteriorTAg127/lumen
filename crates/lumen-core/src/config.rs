@@ -65,6 +65,13 @@ impl AppConfig {
         self.data_dir.join("sessions")
     }
 
+    pub fn mcp_config_path(&self) -> PathBuf {
+        std::env::var_os("LUMEN_MCP_CONFIG")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.data_dir.join("mcp.json"))
+    }
+
     pub fn files_dir(&self) -> PathBuf {
         self.data_dir.join("files")
     }

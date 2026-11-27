@@ -108,9 +108,12 @@ export type ToolSource = { type: 'builtin' } | { type: 'plugin'; plugin_id: stri
 export interface ToolSpec {
   name: string; description: string; parameters: Json; readOnly: boolean; dangerous: boolean; source: ToolSource;
 }
+export type FileDiff = { stageId: string; path: string; added: number; removed: number; diff: string; baseHash: string; expiresAt: number };
+export type CommittedFileDiff = Omit<FileDiff, 'expiresAt'> & { kind: 'committed' };
 export interface ToolLog {
   id: string; callId: string; name: string; args: Json; result: string | null;
   isError: boolean; status: string; startedAt: IsoUtc; finishedAt: IsoUtc | null; durationMs: number | null;
+  display?: Json;
 }
 export interface PluginInfo {
   id: string; name: string; version: string; description: string | null; author: string | null;
@@ -119,6 +122,7 @@ export interface PluginInfo {
 }
 export interface ApprovalRequest {
   id: string; sessionId: string; callId: string; tool: string; arguments: Json; reason: string | null; createdAt: IsoUtc;
+  preview?: FileDiff;
 }
 export interface StatsPoint {
   date: string; promptTokens: number; cachedTokens: number; completionTokens: number; costUsd: number; requests: number;
@@ -157,7 +161,7 @@ export type ChatEvent =
   | { type: 'toolCallDelta'; messageId: string; index: number; id: string; name: string; argumentsDelta: string }
   | { type: 'usage'; messageId: string; usage: Usage }
   | { type: 'toolStarted'; callId: string; name: string; arguments: Json }
-  | { type: 'toolFinished'; callId: string; name: string; content: string; isError: boolean; durationMs: number; truncated: boolean }
+  | { type: 'toolFinished'; callId: string; name: string; content: string; isError: boolean; durationMs: number; truncated: boolean; display?: Json }
   | { type: 'approvalRequired'; request: ApprovalRequest }
   | { type: 'approvalResolved'; approvalId: string; decision: ApprovalDecision }
   | { type: 'blockCreated'; block: ContextBlock }

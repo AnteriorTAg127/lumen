@@ -23,7 +23,7 @@ pub mod util;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{OriginalUri, Request};
+use axum::extract::{OriginalUri, Request, State};
 use axum::http::Method;
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -37,10 +37,17 @@ pub use state::AppState;
 /// 版本号（与 workspace 一致）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// SPA 兜底：非 `/api` 的 GET/HEAD 交给内嵌前端，其余方法 405。
-async fn spa_fallback(method: Method, OriginalUri(uri): OriginalUri) -> Response {
+/// SPA 兜底：非 `/api` 的 GET/HEAD 交给前端资源（`--web-dir` 优先，否则用内嵌产物）。
+async fn spa_fallback(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
     if method == Method::GET || method == Method::HEAD {
-        lumen_webui::serve_path(uri.path())
+        match state.config.web_dir.as_deref() {
+            Some(dir) => lumen_webui::serve_dir(dir, uri.path()),
+            None => lumen_webui::serve_path(uri.path()),
+        }
     } else {
         (
             axum::http::StatusCode::METHOD_NOT_ALLOWED,

@@ -1,6 +1,6 @@
 import { X } from 'lucide-react';
 import { useEffect, useId, useRef, type ReactNode } from 'react';
-export function Modal({ title, children, onClose, onEnter, explicit = false }: { title: string; children: ReactNode; onClose: () => void; onEnter?: () => void; explicit?: boolean }) {
+export function Modal({ title, children, onClose, onEnter, explicit = false, className }: { title: string; children: ReactNode; onClose: () => void; onEnter?: () => void; explicit?: boolean; className?: string }) {
   const label = useId();
   const panel = useRef<HTMLDivElement>(null);
   const actions = useRef({ onClose, onEnter });
@@ -18,5 +18,5 @@ export function Modal({ title, children, onClose, onEnter, explicit = false }: {
     document.addEventListener('keydown', key, true);
     return () => { document.removeEventListener('keydown', key, true); previous?.focus(); };
   }, []);
-  return <div className="modal-overlay" onMouseDown={event => {if (!explicit && event.target === event.currentTarget) onClose();}}><div ref={panel} className="modal glass" role="dialog" aria-modal="true" aria-labelledby={label} tabIndex={-1}><header><h2 id={label}>{title}</h2>{!explicit && <button className="icon-button" title="关闭弹窗" onClick={onClose}><X size={18}/></button>}</header>{children}</div></div>;
+  return <div className="modal-overlay" onMouseDown={event => {if (!explicit && event.target === event.currentTarget) onClose();}}><div ref={panel} className={`modal glass${className ? ` ${className}` : ''}`} role="dialog" aria-modal="true" aria-labelledby={label} tabIndex={-1}><header><h2 id={label}>{title}</h2>{!explicit && <button className="icon-button" title="关闭弹窗" onClick={onClose}><X size={18}/></button>}</header>{children}</div></div>;
 }

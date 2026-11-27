@@ -461,6 +461,7 @@ async fn drive(
                 is_error: exec.output.is_error,
                 duration_ms: exec.duration_ms,
                 truncated: false,
+                display: exec.output.display.clone(),
             })
             .await;
         }
@@ -725,6 +726,29 @@ async fn execute_tool(
     };
     let mut output = first.clone();
 
+    // 动态工具（MCP 等）可以在服务器配置里指定更严格的审批强度；
+    // 会话模式与服务器配置取"更严"的那个，任何一方要求只读/询问都不会被放宽。
+    let approval_mode = match svc.registry.required_approval(&name) {
+        Some(required) => strictest(approval_mode, required),
+        None => approval_mode,
+    };
+    if approval_mode == ApprovalMode::ReadOnly && !spec.read_only {
+        if let Some(stage_id) = lumen_tools::staging::stage_id_of(&first) {
+            let _ = lumen_tools::staging::discard(&ctx, &stage_id);
+        }
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if let Some(log_id) = log_id.as_deref() {
+            let _ = svc
+                .store
+                .log_tool_finish(log_id, "该工具要求只读审批，已拒绝", true, duration_ms)
+                .await;
+        }
+        return Ok(ToolExec {
+            output: ToolOutput::err(format!("工具 {name} 的服务器配置要求只读审批，已拒绝执行")),
+            duration_ms,
+        });
+    }
+
     let needs_approval = approval_mode == ApprovalMode::Ask
         && spec.dangerous
         && !svc.approvals.is_always_allowed(&session.id, &name);
@@ -811,6 +835,22 @@ async fn execute_tool(
         output,
         duration_ms,
     })
+}
+
+/// 审批强度排序：只读 > 询问 > 自动。取两者中更严的一个。
+fn strictest(a: ApprovalMode, b: ApprovalMode) -> ApprovalMode {
+    fn rank(mode: ApprovalMode) -> u8 {
+        match mode {
+            ApprovalMode::Auto => 1,
+            ApprovalMode::Ask => 2,
+            ApprovalMode::ReadOnly => 3,
+        }
+    }
+    if rank(a) >= rank(b) {
+        a
+    } else {
+        b
+    }
 }
 
 /// 只发一次 `ToolStarted`：暂存写入在审批前发，其它工具在审批通过后发。

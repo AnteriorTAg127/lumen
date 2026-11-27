@@ -21,6 +21,8 @@ use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use std::path::Path as FsPath;
+
 use rust_embed::RustEmbed;
 
 #[derive(RustEmbed)]
@@ -149,6 +151,49 @@ pub fn serve_path(raw: &str) -> Response {
                 .to_string(),
         )
             .into_response(),
+    }
+}
+
+/// 从磁盘目录返回资源（开发时用 `--web-dir web/dist`，改前端不必重编二进制）。
+///
+/// 与内嵌版语义一致：带扩展名找不到就 404，无扩展名回退 index.html。
+pub fn serve_dir(root: &FsPath, raw: &str) -> Response {
+    let Some(path) = normalize(raw) else {
+        return not_found("非法资源路径");
+    };
+    let root = root.to_path_buf();
+    if let Some(res) = read_from_dir(&root, &path, false) {
+        return res;
+    }
+    if has_extension(&path) {
+        return not_found(&format!("资源不存在：{path}"));
+    }
+    match read_from_dir(&root, INDEX_FILE, true) {
+        Some(mut res) => {
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            res
+        }
+        None => not_found(&format!(
+            "前端目录 {} 缺少 {}，请先执行 pnpm build",
+            root.display(),
+            INDEX_FILE
+        )),
+    }
+}
+
+fn read_from_dir(root: &FsPath, path: &str, missing_ok: bool) -> Option<Response> {
+    let candidate = root.join(path);
+    if !lumen_core::config::path_within(root, &candidate) {
+        return Some(not_found("资源路径越界"));
+    }
+    match std::fs::read(&candidate) {
+        Ok(data) => Some(asset_response(path, data)),
+        Err(err) if missing_ok => {
+            tracing::debug!(path = %candidate.display(), error = %err, "静态资源读取失败");
+            None
+        }
+        Err(err) => Some(not_found(&format!("资源读取失败：{err}"))),
     }
 }
 

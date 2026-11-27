@@ -170,7 +170,32 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
             return;
         }
 
-        // 4. 普通回复。
+        // 4. 写文件演示：触发两阶段暂存 + diff 审批。
+        if wants_write(&user_text) && has_tool(&req, "fs_write") {
+            let (path, content) = write_target(&user_text);
+            yield Ok(StreamEvent::Reasoning(format!(
+                "用户要写文件 {path}。它会先暂存并生成 diff，Ask 模式下等你审批。"
+            )));
+            yield Ok(StreamEvent::ToolCallStart {
+                index: 0,
+                id: "call_mock_write".to_string(),
+                name: "fs_write".to_string(),
+            });
+            let args = serde_json::json!({ "path": path, "content": content }).to_string();
+            for chunk in chunks(&args) {
+                yield Ok(StreamEvent::ToolCallArgs { index: 0, delta: chunk });
+            }
+            usage.completion_tokens = tokens::estimate_tokens(&args) as u32 + 10;
+            usage.cost_usd = usage.price(&model);
+            usage.finalize();
+            yield Ok(StreamEvent::Usage(usage));
+            yield Ok(StreamEvent::Finish {
+                reason: "tool_calls".to_string(),
+            });
+            return;
+        }
+
+        // 5. 普通回复。
         let reasoning = if user_text.trim().is_empty() {
             "用户没有输入内容，给出一个简短的能力介绍。".to_string()
         } else {
@@ -257,6 +282,46 @@ fn wants_memory(text: &str) -> bool {
     ["记住", "记一下", "remember that", "remember:"]
         .iter()
         .any(|k| t.contains(k))
+}
+
+fn wants_write(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "写个文件",
+        "写文件",
+        "保存到文件",
+        "写一个文件",
+        "create a file",
+        "write a file",
+        "save to file",
+    ]
+    .iter()
+    .any(|keyword| t.contains(keyword))
+}
+
+/// 从「写个文件 notes/a.txt」里取路径；取不到用默认演示文件。
+fn write_target(text: &str) -> (String, String) {
+    let path = text
+        .split_whitespace()
+        .find(|word| {
+            word.contains('/')
+                || word.ends_with(".md")
+                || word.ends_with(".txt")
+                || word.ends_with(".rs")
+        })
+        .map(|word| {
+            word.trim_matches(|c: char| {
+                !c.is_alphanumeric() && c != '/' && c != '.' && c != '_' && c != '-'
+            })
+        })
+        .filter(|word| !word.is_empty())
+        .unwrap_or("notes/mock-demo.md")
+        .to_string();
+    let content = format!(
+        "# Mock 写入演示\n\n这个文件由 Lumen 的 Mock 提供商创建，用来演示两阶段写入。\n\n原始请求：{}\n\n- 第一步：暂存到数据目录，生成 diff\n- 第二步：审批通过后提交到工作区\n",
+        text.trim()
+    );
+    (path, content)
 }
 
 fn wants_shell(text: &str) -> bool {

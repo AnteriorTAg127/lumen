@@ -1220,6 +1220,7 @@ dependencies = [
  "lumen-agent",
  "lumen-core",
  "lumen-llm",
+ "lumen-mcp",
  "lumen-plugins",
  "lumen-store",
  "lumen-tools",
@@ -1321,6 +1322,7 @@ dependencies = [
  "lumen-api",
  "lumen-core",
  "lumen-llm",
+ "lumen-mcp",
  "lumen-plugins",
  "lumen-store",
  "lumen-tools",
@@ -1371,6 +1373,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "http",
+ "lumen-core",
  "mime_guess",
  "rust-embed",
  "tracing",

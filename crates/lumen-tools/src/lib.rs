@@ -126,6 +126,11 @@ pub trait DynamicTools: Send + Sync {
         name: &str,
         arguments: Value,
     ) -> Option<Result<ToolOutput>>;
+    /// 该动态工具要求的审批强度（例如 MCP 服务器配置的 `approval`）。
+    /// 返回 `None` 表示跟随会话设置；返回更强的模式时宿主会收紧审批。
+    fn approval_for(&self, _name: &str) -> Option<lumen_core::models::ApprovalMode> {
+        None
+    }
 }
 
 /// 工具注册表。
@@ -198,6 +203,14 @@ impl ToolRegistry {
             return true;
         }
         self.dynamic.iter().any(|source| source.has_dynamic(name))
+    }
+
+    /// 某个工具要求的审批模式（来自动态源的服务器级配置）。
+    pub fn required_approval(&self, name: &str) -> Option<lumen_core::models::ApprovalMode> {
+        self.dynamic
+            .iter()
+            .find(|source| source.has_dynamic(name))
+            .and_then(|source| source.approval_for(name))
     }
 
     /// 静态工具名 + 动态工具名（去重，静态在前，动态按源顺序）。

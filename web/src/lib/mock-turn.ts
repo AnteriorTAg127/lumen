@@ -1,5 +1,5 @@
 import { clone, date, db, demoUsage, makeId, makeMessage, persist } from './mock-data';
-import type { ApprovalDecision, ApprovalInputDecision, ApprovalRequest, ApprovalResult, ChatBody, ChatEvent, ContentPart, ContextStatus, Message, Session, ToolLog, TurnFinished } from './types';
+import type { ApprovalDecision, ApprovalInputDecision, ApprovalRequest, ApprovalResult, ChatBody, ChatEvent, CommittedFileDiff, ContentPart, ContextStatus, FileDiff, Message, Session, ToolLog, TurnFinished } from './types';
 
 const active = new Map<string, AbortController>();
 const waiting = new Map<string, { request: ApprovalRequest; settle: (decision: ApprovalDecision) => void }>();
@@ -38,6 +38,14 @@ function approval(request: ApprovalRequest, emit: (event: ChatEvent) => void, si
     waiting.set(request.id, { request, settle: decision => { cleanup(); resolve(decision); } });
     emit({ type: 'approvalRequired', request });
   });
+}
+const demoPath = 'notes/weekly.md';
+const demoContent = '# 本周工作记录\n\n- 状态：已完成审批流程验证\n- 交付：写文件前显示差异，批准后提交\n- 下周：补充回归用例\n';
+function demoWriteDiff(): FileDiff {
+  return {
+    stageId: makeId('stage_'), path: demoPath, added: 2, removed: 1, baseHash: 'd482e7fed9b0184a', expiresAt: Date.now() + 30 * 60_000,
+    diff: [`--- a/${demoPath}`, `+++ b/${demoPath}`, '@@ -1,4 +1,5 @@', ' # 本周工作记录', ' ', '- 状态：待验证审批流程', '+ 状态：已完成审批流程验证', '+ 交付：写文件前显示差异，批准后提交', ' - 下周：补充回归用例'].join('\n'),
+  };
 }
 const normalizeParts = (parts: ChatBody['parts']): ContentPart[] => (parts ?? []).map(part => {
   if (part.type === 'image') return { ...part, name: part.name ?? null };
@@ -92,11 +100,12 @@ export async function mockStream(session: Session, input: ChatBody, emit: (event
     emit({ type: 'messageCreated', message: clone(assistant) });
     await type('reasoning', '先识别当前任务的目标和限制，再给出可以马上使用的结构。');
     const useTool = /工具|审批|项目|文件|tool|现在几点|时间/i.test(prompt);
+    const isWrite = /(?:写|编辑|修改).*文件|\bfs_(?:edit|write)\b/iu.test(prompt);
     let toolResult = '';
-    if (useTool) {
-      const isTime = /现在几点|时间|time_now/iu.test(prompt);
-      const name = isTime ? 'time_now' : 'demo_preview';
-      const args = isTime ? {} : { path: '.' };
+    if (useTool || isWrite) {
+      const isTime = !isWrite && /现在几点|时间|time_now/iu.test(prompt);
+      const name = isWrite ? 'fs_write' : isTime ? 'time_now' : 'demo_preview';
+      const args = isWrite ? { path: demoPath, content: demoContent } : isTime ? {} : { path: '.' };
       const call = { id: makeId('call_'), name, arguments: JSON.stringify(args) };
       assistant.toolCalls = [call];
       emit({ type: 'toolCallDelta', messageId: assistant.id, index: 0, id: call.id, name, argumentsDelta: call.arguments });
@@ -106,9 +115,13 @@ export async function mockStream(session: Session, input: ChatBody, emit: (event
       const mode = input.approvalMode && input.approvalMode !== 'auto' ? input.approvalMode : (persona?.approval ?? 'auto');
       const key = `${id}:${name}`;
       let approved = mode !== 'read_only' || isTime;
+      const startedAt = date();
+      const start = () => emit({ type: 'toolStarted', callId: call.id, name, arguments: JSON.parse(call.arguments) });
+      const preview = isWrite && approved ? demoWriteDiff() : undefined;
+      if (preview) start();
       if (mode === 'ask' && !isTime && !always.has(key)) {
         const request: ApprovalRequest = { id: makeId(), sessionId: id, callId: call.id, tool: name, arguments: JSON.parse(call.arguments),
-          reason: '在浏览器内生成虚拟工作区预览。', createdAt: date() };
+          reason: preview ? '变更已暂存，批准后才会写入工作区。' : '在浏览器内生成虚拟工作区预览。', createdAt: date(), preview };
         const decision = await approval(request, emit, signal);
         approved = decision !== 'deny';
         if (decision === 'always_allow') always.add(key);

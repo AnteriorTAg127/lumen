@@ -156,6 +156,38 @@ grep -q '"type":"approvalResolved"' "$APPROVE_SSE" && ok "SSE 下发 approvalRes
 grep -q 'lumen-approval' "$APPROVE_SSE" && ok "命令真实执行（输出回传）" || bad "命令没有执行"
 grep -q '"type":"turnFinished"' "$APPROVE_SSE" && ok "审批后回合正常收尾" || bad "回合未收尾"
 
+# 两阶段写入：暂存 → 审批（带 diff）→ 提交
+say "两阶段写入（暂存 → 审批 → 提交）"
+WID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' -d '{"title":"写入测试"}' | json 'd["id"]')
+WRITE_SSE="$DATA_DIR/write.sse"
+curl -sS -N --max-time 40 "${AUTH[@]}" -X POST "$BASE/sessions/$WID/messages" -H 'content-type: application/json' \
+  -d '{"text":"帮我写个文件 notes/smoke.md","approvalMode":"ask"}' >"$WRITE_SSE" 2>&1 &
+CURL_PID=$!
+WREQ_ID=""
+for _ in $(seq 1 50); do
+  WREQ_ID=$(curl -fsS "${AUTH[@]}" "$BASE/approvals" | json '(d[0]["id"] if d else "")')
+  [[ -n "$WREQ_ID" ]] && break
+  sleep 0.2
+done
+[[ -n "$WREQ_ID" ]] && ok "写入前挂起审批" || bad "没有等到写入审批"
+grep -q '"preview"' "$WRITE_SSE" && ok "审批请求带 diff 预览" || bad "审批请求缺少 preview"
+grep -q 'stageId' "$WRITE_SSE" && ok "预览含 stageId" || bad "预览缺少 stageId"
+grep -qE '^\+' "$WRITE_SSE" && ok "预览含 unified diff 新增行" || bad "预览没有 diff 内容"
+if [[ -n "$WREQ_ID" ]]; then
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/approvals/$WREQ_ID" -H 'content-type: application/json' \
+    -d '{"decision":"allow"}' | grep -q '"resolved":true' && ok "写入审批放行" || bad "写入审批放行失败"
+fi
+wait $CURL_PID 2>/dev/null || true
+if [[ -f "$DATA_DIR/workspace/notes/smoke.md" ]]; then
+  ok "审批后文件已提交"
+  grep -q 'Mock' "$DATA_DIR/workspace/notes/smoke.md" && ok "提交内容正确" || bad "提交内容不符"
+else
+  bad "文件没有落到工作区"
+fi
+grep -q '"kind":"committed"' "$WRITE_SSE" && ok "工具结果标记为 committed" || bad "工具结果没有 committed 标记"
+STAGE_LEFT=$(ls -1 "$DATA_DIR/staging" 2>/dev/null | wc -l | tr -d ' ')
+[[ "$STAGE_LEFT" == "0" ]] && ok "暂存目录已清理" || bad "暂存残留 $STAGE_LEFT 个文件"
+
 RO_SSE="$DATA_DIR/readonly.sse"
 RID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' -d '{"title":"只读测试"}' | json 'd["id"]')
 curl -sS -N --max-time 40 "${AUTH[@]}" -X POST "$BASE/sessions/$RID/messages" -H 'content-type: application/json' \

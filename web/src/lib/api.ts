@@ -10,7 +10,8 @@ import type {
 } from './types';
 
 const base = '/api';
-const explicitMock = import.meta.env.VITE_MOCK === '1';
+export const demoRequested = new URLSearchParams(window.location.search).get('demo') === '1';
+const explicitMock = import.meta.env.VITE_MOCK === '1' || demoRequested;
 type Mode = 'mock' | 'live';
 let probe: Promise<Mode> | undefined;
 const segment = encodeURIComponent;

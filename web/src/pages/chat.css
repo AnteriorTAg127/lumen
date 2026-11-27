@@ -22,6 +22,30 @@
 .approval-reason { line-height: 1.6; overflow-wrap: anywhere; }
 .approval-scope { font-size: 11px; }
 .modal-actions kbd { font-size: 9px; opacity: .7; }
+.modal.approval-diff-modal { width: min(100%, 760px); border-radius: var(--radius); padding: clamp(15px, 2vw, 22px); }
+.approval-diff { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--field); }
+.file-diff-title { display: flex; min-width: 0; flex: 1; align-items: baseline; gap: 10px; font-size: 12px; }
+.approval-diff > .file-diff-title { padding: 12px; flex-wrap: wrap; }
+.file-diff-path { min-width: 0; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-diff-counts { font: 600 12px var(--mono); white-space: nowrap; }
+.file-diff-add { color: var(--accent); }
+.file-diff-del { color: var(--danger); }
+.file-diff-expiry { margin-inline-start: auto; color: var(--muted); white-space: nowrap; }
+.file-diff { min-width: 0; }
+.file-diff-scroll { max-height: min(45dvh, 400px); overflow: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+.approval-diff .file-diff-scroll { border-width: 1px 0 0; border-radius: 0 0 calc(var(--radius) - 1px) calc(var(--radius) - 1px); }
+.approval-diff .file-diff:has(.file-diff-footer) .file-diff-scroll { border-radius: 0; }
+.file-diff-scroll > pre.file-diff-code { width: max-content; min-width: 100%; max-height: none; margin: 0; padding: 6px 0; border: none; border-radius: 0; overflow: visible; white-space: pre; overflow-wrap: normal; color: var(--text); font: 12px/1.65 var(--mono); tab-size: 4; }
+.file-diff-line { display: block; padding: 0 12px; min-height: 1.65em; }
+.file-diff-line.add { background: var(--diff-add-bg); }
+.file-diff-line.del { background: var(--diff-del-bg); }
+.file-diff-line.meta { color: var(--muted); background: var(--field); }
+.file-diff-footer { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 10px; color: var(--muted); font-size: 11px; border-top: 1px solid var(--line); }
+.file-diff-footer .button { min-height: 28px; }
+.file-diff-empty { padding: 0 12px 8px; margin: 6px 0; color: var(--muted); font-size: 12px; }
+.tool-card.tool-card-diff, .tool-card.tool-card-error { border-radius: var(--radius); }
+.tool-card.tool-card-error { border-color: color-mix(in srgb, var(--danger) 55%, var(--line)); }
+.tool-body pre.tool-error-text { color: var(--danger); }
 .composer-wrap { position: relative; }
 .chat-jump-bottom { position: absolute; inset: auto auto 100% 50%; transform: translateX(-50%); white-space: nowrap; z-index: 2; box-shadow: var(--shadow); }
 .chat-config-error { flex-wrap: wrap; }

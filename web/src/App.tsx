@@ -1,8 +1,9 @@
 import { ArrowUpRight, ChevronDown, Folder, Menu, MessageSquare, Monitor, Moon, PanelLeft, Search, ShieldAlert, Sun, X } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { DiffTitle, FileDiffView } from './components/FileDiffView';
 import { Modal } from './components/Modal';
 import { Sidebar, urlFor, type Page, type SessionAction } from './components/Sidebar';
-import { api, ApiError } from './lib/api';
+import { api, ApiError, demoRequested } from './lib/api';
 import type { AppSettings, ApprovalInputDecision, ApprovalRequest, ChatBody, ExportFormat, MessageHit, ModelRow, Persona, Session } from './lib/types';
 import { ChatPage, saveDownload } from './pages/ChatPage';
 
@@ -55,10 +56,16 @@ function ApprovalDialog({ request, session, onResolved }: { request: ApprovalReq
       else setError(errorText(cause));
     } finally { pending.current = false; setSaving(false); }
   };
-  return <Modal title="工具执行审批" explicit onClose={() => void decide('deny')} onEnter={() => void decide('allow')}>
+  const preview = request.preview;
+  const remaining = preview ? preview.expiresAt - Date.now() : 0;
+  const expiry = remaining <= 0 ? '已过期' : remaining < 60_000 ? '不到 1 分钟后过期' : `${Math.floor(remaining / 60_000)} 分钟后过期`;
+  return <Modal title="工具执行审批" explicit className={preview ? 'approval-diff-modal' : undefined} onClose={() => void decide('deny')} onEnter={() => void decide('allow')}>
     <div className="approval-summary"><span className="feature-icon violet"><ShieldAlert size={17}/></span><div><strong><code>{request.tool}</code></strong><small>{session?.title ?? '其它会话'} · 等待确认</small></div></div>
     <p className="muted approval-reason">{request.reason ?? '此工具需要确认后才能执行。'}</p>
-    <div className="field">调用参数<pre tabIndex={0}>{JSON.stringify(request.arguments, null, 2)}</pre></div>
+    {preview ? <section className="approval-diff" aria-label="写入预览">
+      <DiffTitle path={preview.path} added={preview.added} removed={preview.removed} expiry={expiry}/>
+      <FileDiffView key={preview.stageId} diff={preview.diff}/>
+    </section> : <div className="field">调用参数<pre tabIndex={0}>{JSON.stringify(request.arguments, null, 2)}</pre></div>}
     <p className="approval-scope muted">始终允许仅适用于当前进程中的此会话与工具。</p>
     {error && <p className="error-label" role="alert">{error}</p>}
     <div className="modal-actions"><button type="button" className="button secondary" disabled={saving} onClick={() => void decide('deny')}>拒绝<kbd>Esc</kbd></button><button type="button" className="button secondary" disabled={saving} onClick={() => void decide('always_allow')}>始终允许</button><button type="button" data-focus className="button primary" disabled={saving} onClick={() => void decide('allow')}>批准<kbd>Enter</kbd></button></div>
@@ -101,7 +108,14 @@ export default function App() {
   const [focus, setFocus] = useState<{ id: string; seq: number }>();
   const actionLock = useRef(false);
   const createLock = useRef(false);
+  const demoStarted = useRef(false);
   const approval = chat.approvals[0];
+  const activeId = sessions.active?.id;
+  useEffect(() => {
+    if (!demoRequested || demoStarted.current || !activeId || chat.loading || chat.error) return;
+    demoStarted.current = true;
+    void chat.run(activeId, { text: '帮我写个文件 notes/weekly.md', approvalMode: 'ask' });
+  }, [activeId, chat.loading, chat.error, chat.run]);
   const showLeft = useCallback((open: boolean) => { if (open && window.matchMedia('(max-width: 760px)').matches) setRight(false); setLeft(open); }, []);
   const showRight = useCallback((open: boolean) => { if (open && window.matchMedia('(max-width: 760px)').matches) setLeft(false); setRight(open); }, []);
   useEffect(() => {

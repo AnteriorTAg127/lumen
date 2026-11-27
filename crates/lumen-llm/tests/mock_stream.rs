@@ -222,3 +222,39 @@ async fn mock_calls_shell_tool_with_explicit_command() {
     assert_eq!(name, "shell");
     assert_eq!(args, "{\"command\":\"echo lumen-approval\"}");
 }
+
+#[tokio::test]
+async fn mock_calls_fs_write_with_path_and_content() {
+    let tool = ToolSpec {
+        name: "fs_write".into(),
+        description: "写文件".into(),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+        read_only: false,
+        dangerous: true,
+        source: Default::default(),
+    };
+    let events = collect(request("帮我写个文件 notes/demo.md", vec![tool])).await;
+
+    let mut name = String::new();
+    let mut args = String::new();
+    for event in &events {
+        match event {
+            StreamEvent::ToolCallStart {
+                name: tool_name, ..
+            } => name = tool_name.clone(),
+            StreamEvent::ToolCallArgs { delta, .. } => args.push_str(delta),
+            _ => {}
+        }
+    }
+    assert_eq!(name, "fs_write");
+    let parsed: serde_json::Value = serde_json::from_str(&args).expect("参数是合法 JSON");
+    assert_eq!(parsed["path"], "notes/demo.md");
+    assert!(parsed["content"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Mock"));
+    assert!(matches!(
+        events.last(),
+        Some(StreamEvent::Finish { reason }) if reason == "tool_calls"
+    ));
+}

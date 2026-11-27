@@ -12,6 +12,7 @@ lumen-store = { workspace = true }
 lumen-llm = { workspace = true }
 lumen-tools = { workspace = true }
 lumen-plugins = { workspace = true }
+lumen-mcp = { workspace = true }
 lumen-agent = { workspace = true }
 lumen-webui = { workspace = true }
 axum = { workspace = true }

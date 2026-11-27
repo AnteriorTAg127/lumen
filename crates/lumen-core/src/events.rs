@@ -1,6 +1,7 @@
 //! 流式事件：既用于 SSE 传输，也用于内部编排与日志。
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::models::{ApprovalDecision, ApprovalRequest, ContextBlock, Message, Session, Usage};
 
@@ -48,6 +49,9 @@ pub enum ChatEvent {
         is_error: bool,
         duration_ms: u64,
         truncated: bool,
+        /// 工具自带的展示数据；写文件类工具会带 diff（`kind: "committed"`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<Value>,
     },
     /// 需要用户审批。
     ApprovalRequired { request: ApprovalRequest },
@@ -128,9 +132,21 @@ impl ChatEvent {
 )]
 #[allow(clippy::large_enum_variant)]
 pub enum GlobalEvent {
-    SessionUpdated { session: Session },
-    SessionDeleted { session_id: String },
-    PluginChanged { plugin_id: String },
+    SessionUpdated {
+        session: Session,
+    },
+    SessionDeleted {
+        session_id: String,
+    },
+    PluginChanged {
+        plugin_id: String,
+    },
+    McpServerChanged {
+        name: String,
+        status: String,
+        tool_count: u32,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -23,6 +23,8 @@
   --violet: var(--accent); --cyan: var(--accent-alt); --indigo: var(--accent-third);
   --danger: light-dark(#a33c4b, #f19ca3);
   --green: light-dark(#437c58, #a3c7a7);
+  --diff-add-bg: light-dark(#e8f3e9, #293c30);
+  --diff-del-bg: light-dark(#f8e9e9, #462e32);
   --spectrum: linear-gradient(105deg, var(--accent), var(--accent-alt));
   --primary-bg: light-dark(#3c654e, #b4d3b9);
   --primary-text: light-dark(#ffffff, #18291e);

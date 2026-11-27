@@ -11,6 +11,7 @@ import bash from 'highlight.js/lib/languages/bash';
 import { number, percent, time } from '../lib/format';
 import type { ContentPart, Message, ToolCall } from '../lib/types';
 import type { LiveTool } from '../store/useChat';
+import { DiffTitle, FileDiffView, getCommittedDiff } from './FileDiffView';
 import { LumenMark } from './Sidebar';
 
 for (const [name, language] of Object.entries({ javascript, typescript, json, python, bash })) hljs.registerLanguage(name, language);
@@ -41,10 +42,21 @@ function formattedArguments(value: unknown) {
 }
 function ToolView({ tool, assistant }: { tool: MessageTool; assistant: Message }) {
   const { call, live, output } = tool;
-  const failed = output?.status === 'error' || !!output?.error;
-  const status = live?.status === 'pending' && output ? (failed ? 'error' : 'complete') : live?.status ?? (output ? (failed ? 'error' : 'complete') : assistant.status === 'cancelled' ? 'cancelled' : assistant.status === 'error' ? 'error' : assistant.status === 'complete' ? '' : 'pending');
-  const result = live?.result ?? (output ? textOf(output) : null);
-  return <details className="tool-card"><summary><ChevronRight size={15} className="details-chevron"/><span className="feature-icon cyan"><GitBranch size={15}/></span><code>{call.name || live?.name || '工具调用'}</code><span className={`tool-state ${status === 'error' ? 'danger-text' : ''}`}>{toolLabels[status] ?? '调用记录'}</span></summary><div className="tool-body"><label>参数</label><pre>{formattedArguments(live?.args ?? call.arguments)}</pre>{result !== null && <><label>结果{live?.durationMs != null && <span className="tool-duration">{live.durationMs} ms</span>}</label><pre>{result || '无文本结果'}</pre></>}</div></details>;
+  const failed = !!live?.isError || output?.status === 'error' || !!output?.error;
+  const status = failed ? 'error' : live?.status === 'pending' && output ? 'complete' : live?.status ?? (output ? 'complete' : assistant.status === 'cancelled' ? 'cancelled' : assistant.status === 'error' ? 'error' : assistant.status === 'complete' ? '' : 'pending');
+  const result = live?.result ?? (output ? output.error || textOf(output) : null);
+  const name = call.name || live?.name || '工具调用';
+  const diff = !failed ? getCommittedDiff(live?.display) : undefined;
+  const resultView = result !== null && <><label>结果{live?.durationMs != null && <span className="tool-duration">{live.durationMs} ms</span>}</label><pre className={failed ? 'tool-error-text' : undefined}>{result || '无文本结果'}</pre></>;
+  return <details className={`tool-card${failed ? ' tool-card-error' : diff ? ' tool-card-diff' : ''}`} open={failed || undefined}>
+    <summary><ChevronRight size={15} className="details-chevron"/><span className="feature-icon cyan"><GitBranch size={15}/></span>{diff ? <DiffTitle {...diff}/> : <code>{name}</code>}<span className={`tool-state ${status === 'error' ? 'danger-text' : ''}`}>{toolLabels[status] ?? '调用记录'}</span></summary>
+    <div className="tool-body">
+      {diff && <FileDiffView key={diff.stageId} diff={diff.diff}/>}
+      {failed && resultView}
+      <label>参数{diff && <> · <code>{name}</code></>}</label><pre>{formattedArguments(live?.args ?? call.arguments)}</pre>
+      {!failed && resultView}
+    </div>
+  </details>;
 }
 const attachment = (part: ContentPart): part is Extract<ContentPart, { type: 'file' | 'image' }> => part.type === 'image' || part.type === 'file';
 function Attachments({ parts, onDownload }: { parts: ContentPart[]; onDownload: (path: string, name: string) => void }) {

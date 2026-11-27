@@ -296,3 +296,19 @@ env：`LUMEN_MCP_CONFIG`（覆盖 mcp.json 路径，测试用）、`LUMEN_DESKTO
 5. **diff 暂存与并发回合**：同一文件两个回合同时暂存会互相覆盖。缓解：暂存以 `stage_id` 隔离、提交时 `baseHash` 校验；文档建议长任务串行写同一文件。
 6. **待定**：MCP 工具命名是否改用 `/` 分隔（`mcp/github/search_issues`）？倾向 `__`，因为多数模型对下划线分词更稳，且避免与路径混淆。
 7. **待定**：桌面壳是否需要「多窗口」（每个会话一窗）？倾向 v1 单窗口 + 标签，多窗口留到用户明确要求。
+## 13. 实现注记（落地时相对设计的偏差，2026-11-28）
+
+写实现时发现几处设计不够细，按下面这些落地，文档与代码以本节为准：
+
+1. **动态源的审批覆盖不用 `ToolSpec` 新字段**。设计里想让 MCP 服务器配置的 `approval` 参与审批，但 `ToolSpec` 有 55 处字面量构造，加字段会污染所有内置工具。改为给 `DynamicTools` 加带默认实现的方法：
+   ```rust
+   fn approval_for(&self, _name: &str) -> Option<lumen_core::models::ApprovalMode> { None }
+   ```
+   `ToolRegistry::required_approval(name)` 按动态源顺序取第一个拥有该工具的源给出的值。agent 把它与会话模式取**更严**的一个（`ReadOnly > Ask > Auto`），因此 MCP 只能收紧、不能放宽用户的只读/询问设置。`approval: "auto"` 返回 `None`（跟随会话），不要返回 `Some(Auto)`。
+2. **`ToolFinished` 增加 `display`**：设计只写了 `Display`，但事件里原本不转发，前端拿不到 diff。现在 `ChatEvent::ToolFinished` 带 `display?: Value`，写文件类工具提交后是 `{kind:"committed", stageId, path, added, removed, diff, baseHash}`。
+3. **`ToolStarted` 的时序**：写文件类工具先暂存（发 `ToolStarted`）→ `ApprovalRequired`（带 preview）→ `ApprovalResolved` → `ToolFinished`；其它危险工具仍是 `ApprovalRequired` → `ApprovalResolved` → `ToolStarted`。前端不能假设固定顺序（UI 上表现为「工具卡片先出现、随后弹出审批」）。
+4. **`baseHash` 用 FNV-1a 而不是 SHA-256**：只为检测「提交前有别人改过」，不需要密码学强度，这样 lumen-tools 不引入 `sha2`，跨平台交叉编译少一个纯 Rust 依赖之外的东西。
+5. **暂存位置与过期**：`<data>/staging/<stageId>.json`（内含完整新内容），TTL 30 分钟，`stage()` 时顺带清理过期文件；提交成功或拒绝后删除。
+6. **`--web-dir` 是新增的开发便利**：`lumen --web-dir web/dist` 直接从磁盘读前端（`LUMEN_WEB_DIR` 同义），改前端不必重编二进制；不带该参数时仍用 `rust-embed` 内嵌产物。MCP/桌面联调、截图都用它。
+7. **Mock 提供商加了写文件演示**：发「帮我写个文件 notes/smoke.md」会走 `fs_write` 两阶段（Ask 模式下先出 diff 再审批），用于 smoke 与视觉验收，不需要真实模型。
+8. **`scripts/smoke.sh`** 增加两阶段写入断言：`preview` 存在、含 `stageId` 与 `+` 行、审批后文件落到 `<data>/workspace/notes/smoke.md`、工具结果 `kind=committed`、暂存目录清空。

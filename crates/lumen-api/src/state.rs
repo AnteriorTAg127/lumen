@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use lumen_agent::AgentService;
-use lumen_core::config::AppConfig;
+use lumen_core::{config::AppConfig, events::GlobalEvent};
+use lumen_mcp::McpManager;
 use lumen_plugins::PluginHost;
 use lumen_store::Store;
+use tokio::sync::broadcast;
 
 use crate::VERSION;
 
@@ -18,6 +20,8 @@ pub struct AppState {
     pub config: AppConfig,
     pub agent: AgentService,
     pub plugins: Arc<PluginHost>,
+    pub mcp: Arc<McpManager>,
+    pub global_events: broadcast::Sender<GlobalEvent>,
     pub started_at: Instant,
     /// 每个会话当前正在跑的 turn 的取消标志。
     pub cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -29,12 +33,15 @@ impl AppState {
         config: AppConfig,
         agent: AgentService,
         plugins: Arc<PluginHost>,
+        mcp: Arc<McpManager>,
     ) -> Self {
         Self {
             store,
             config,
             agent,
             plugins,
+            global_events: mcp.event_sender(),
+            mcp,
             started_at: Instant::now(),
             cancels: Mutex::new(HashMap::new()),
         }

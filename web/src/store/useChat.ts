@@ -69,7 +69,7 @@ export function foldChatEvent(state: ChatState, event: ChatEvent, owners: Set<st
       const started = event.type === 'toolStarted';
       const updated: LiveTool = started ? { ...tool, status: 'running', args: event.arguments, startedAt: now() } : {
         ...tool, callId: event.callId, name: event.name, status: event.isError ? 'error' : 'complete', isError: event.isError,
-        result: event.content, finishedAt: now(), durationMs: event.durationMs,
+        result: event.content, display: event.display, finishedAt: now(), durationMs: event.durationMs,
       };
       return { ...state, tools: putTool(state.tools, updated) };
     }

@@ -13,6 +13,7 @@ use lumen_agent::AgentService;
 use lumen_api::AppState;
 use lumen_core::config::{resolve_workspace_path, AppConfig};
 use lumen_core::Result;
+use lumen_mcp::McpManager;
 use lumen_plugins::PluginHost;
 use lumen_store::Store;
 use lumen_tools::ToolRegistry;
@@ -59,6 +60,10 @@ struct Cli {
     /// 日志过滤规则（等价于 RUST_LOG，例如 "lumen=debug,tower_http=warn"）
     #[arg(long, value_name = "FILTER")]
     log: Option<String>,
+
+    /// 前端静态目录（默认用编译期内嵌的 web/dist；开发时指向 web/dist 可免重编）
+    #[arg(long, value_name = "DIR")]
+    web_dir: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -111,16 +116,21 @@ async fn run(cli: Cli) -> Result<()> {
         }
     };
 
-    // 3) 工具注册表：内置 + 插件
+    let (global_events, _) = tokio::sync::broadcast::channel(64);
+    let mcp = McpManager::new(Arc::new(store.clone()), config.mcp_config_path(), global_events);
+    mcp.start_all();
+
+    // 3) 工具注册表：内置 + 插件 + MCP
     let mut registry = ToolRegistry::with_builtins();
     // 插件工具走动态源：安装/启用/卸载插件后立刻生效，无需重启。
     registry.add_dynamic(Arc::clone(&plugins) as Arc<dyn lumen_tools::DynamicTools>);
+    registry.add_dynamic(mcp.clone());
     let tool_count = registry.len();
     let plugin_count = plugin_infos.len();
 
     // 4) agent
     let agent = AgentService::new(store.clone(), config.clone(), registry);
-    let state = Arc::new(AppState::new(store, config.clone(), agent, plugins.clone()));
+    let state = Arc::new(AppState::new(store, config.clone(), agent, plugins.clone(), mcp));
 
     print_banner(&config, &addr, plugin_count, tool_count);
 
@@ -138,7 +148,11 @@ fn build_config(cli: &Cli) -> Result<AppConfig> {
     // None 时 AppConfig::resolve 会读 LUMEN_DATA_DIR 或回落到默认目录。
     let data_dir = cli.data_dir.clone().map(absolute);
 
-    let mut config = AppConfig::resolve(data_dir, None)?;
+    let web_dir = cli
+        .web_dir
+        .clone()
+        .or_else(|| env_non_empty("LUMEN_WEB_DIR").map(PathBuf::from));
+    let mut config = AppConfig::resolve(data_dir, web_dir.map(absolute))?;
 
     if let Some(host) = cli.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
         config.host = host.to_string();
