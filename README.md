@@ -28,7 +28,9 @@ Lumen 把「对话」「工具调用」「上下文管理」「长期记忆」�
 | --- | --- |
 | **提供商自由切换** | OpenAI 兼容（OpenAI / DeepSeek / Moonshot / Groq / OpenRouter / Ollama / vLLM…）、Anthropic、Google Gemini，外加零密钥的内置 **Mock**；每个会话可独立选提供商与模型 |
 | **真流式** | SSE 逐字推送正文与思维链，工具调用参数同样流式拼接；生成中可随时中断 |
-| **工具调用与审批** | 内置与插件工具走同一张注册表；`Auto` / `Ask` / `ReadOnly` 三档审批，写文件、跑命令前先问你 |
+| **工具调用与审批** | 内置、WASM 插件与 MCP 工具走同一张注册表；`Auto` / `Ask` / `ReadOnly` 三档审批，写文件、跑命令前先问你 |
+| **MCP 客户端** | 直接接社区 MCP server（stdio 子进程或 Streamable HTTP），工具自动命名成 `mcp__server__tool`；服务器级 `approval` 只能收紧、不能放宽你的审批模式 |
+| **写文件两阶段** | `fs_write` / `fs_edit` 先暂存并给出 unified diff，审批通过才落盘；提交前校验 `baseHash`，别人改过就报冲突而不是覆盖 |
 | **上下文折叠** | 占用超过阈值时把旧消息折成 `b1`、`b2`… 摘要块，支持检索与还原；提示词前缀保持稳定，缓存持续命中 |
 | **长期记忆** | `global` / `session` 两种作用域，`fact` / `preference` / `decision` / `insight` / `task` 五类，可自动抽取、按相关度注入 |
 | **时间感知** | 内置 IANA 时区（默认 `Asia/Shanghai`），`time_now` 给出本地时间、星期、UTC 偏移与时间戳 |
@@ -89,6 +91,7 @@ scripts/dev.sh            # Linux / macOS
 | `--plugins-dir <DIR>` | `<数据目录>/plugins` | WASM 插件安装目录 |
 | `--token <TOKEN>` | 空（不鉴权） | 设置后，除 `GET /api/health` 外所有请求都要 `Authorization: Bearer <TOKEN>` |
 | `--log <FILTER>` | `lumen=info,tower_http=warn` | 日志过滤，语法同 `RUST_LOG`（如 `--log lumen=debug,tower_http=warn`）；环境里已有 `RUST_LOG` 时以它为准 |
+| `--web-dir <DIR>` | 空（用编译期内嵌的前端） | 从磁盘读前端资源，改前端不必重编二进制；`/settings` 等前端路由照样回退 `index.html` |
 | `--open` | 关闭 | 启动后打开默认浏览器 |
 
 `lumen --help` 可查看完整参数列表。
@@ -105,6 +108,8 @@ scripts/dev.sh            # Linux / macOS
 | `LUMEN_OPEN` | 未设置（不打开） | 设成 `1` / `true` 等真值时，启动后打开浏览器；`--open` 等价 |
 | `LUMEN_TOKEN` | 空 | 访问 token；为空时仅靠"只监听回环地址"提供保护 |
 | `LUMEN_LOG` | `lumen=info,tower_http=warn` | 日志过滤；`--log` 优先于它 |
+| `LUMEN_WEB_DIR` | 空（用内嵌前端） | 同 `--web-dir` |
+| `LUMEN_MCP_CONFIG` | `<数据目录>/mcp.json` | MCP 服务配置路径 |
 
 ### 首次使用
 
@@ -140,6 +145,7 @@ flowchart TB
   LLM["lumen-llm<br/>OpenAI 兼容 / Anthropic / Gemini / Mock"]
   TOOLS["lumen-tools<br/>工具注册表 + 内置工具"]
   PLG["lumen-plugins<br/>wasmi WASM 宿主"]
+  MCP["lumen-mcp<br/>MCP 客户端（stdio / HTTP）"]
   STORE["lumen-store<br/>SQLite：会话 / 消息 / 块 / 记忆 / 用量"]
   CORE["lumen-core<br/>模型 · 配置 · 时区 · token 估算"]
   WEBUI["lumen-webui<br/>rust-embed 内嵌 web/dist"]
@@ -152,11 +158,13 @@ flowchart TB
   AG --> LLM
   AG --> TOOLS
   AG --> PLG
+  AG --> MCP
   AG --> STORE
   TOOLS --> STORE
   PLG --> STORE
   LLM --> EXT[("模型供应商")]
   PLG --> W[("plugins/*.wasm")]
+  MCP --> MS[("MCP servers")]
   STORE --> DB[("lumen.db")]
   CORE -.被所有 crate 复用.-> API
 ```
@@ -169,6 +177,7 @@ flowchart TB
 | `lumen-store` | SQLite 存储层（`rusqlite` bundled）：会话、消息、上下文块、记忆、用量事件、设置 |
 | `lumen-llm` | 提供商适配：OpenAI 兼容、Anthropic Messages、Gemini generateContent、本地 Mock，统一成一套流式事件 |
 | `lumen-tools` | 统一工具注册表 `ToolRegistry` 与内置工具：`fs_*`、`shell`、`web_fetch`、`time_now`、`memory_*`、`context_*`、`session_search`、`todo_*` |
+| `lumen-mcp` | MCP 客户端：JSON-RPC（stdio / Streamable HTTP）、协议版本降级、工具发现与刷新、`mcp__server__tool` 映射、服务器级审批策略 |
 | `lumen-plugins` | WASM 插件宿主：清单解析与校验、能力（permissions）检查、wasmi 执行、把插件工具适配进工具注册表 |
 | `lumen-agent` | 回合编排：提示词组装、工具循环、审批、自动折叠、记忆抽取 |
 | `lumen-api` | axum HTTP 层：REST + SSE、鉴权中间件、静态资源回退到前端 |
@@ -177,7 +186,7 @@ flowchart TB
 | `sdk/lumen-plugin-sdk` | 插件作者 SDK，编译到 `wasm32-unknown-unknown` |
 | `plugins/*` | 独立于主 workspace 的插件 crate（根 `Cargo.toml` 中 `exclude = ["plugins/*"]`），示例：`plugins/hello` |
 
-接口细节（REST 路由、SSE 事件、TypeScript 类型、前端集成方式）见 **[docs/API.md](docs/API.md)**；构建与发布见 **[docs/BUILD.md](docs/BUILD.md)**。
+接口细节（REST 路由、SSE 事件、TypeScript 类型、前端集成方式）见 **[docs/API.md](docs/API.md)**；构建与发布见 **[docs/BUILD.md](docs/BUILD.md)**；迭代中的功能设计（桌面壳 / MCP / 多智能体 / 记忆语义化 / 成本治理）见 **[docs/features/](docs/features/README.md)**。
 
 ---
 
@@ -187,7 +196,8 @@ flowchart TB
 
 | 分组 | 工具 | 说明 |
 | --- | --- | --- |
-| 文件 | `fs_read` `fs_write` `fs_edit` `fs_list` `fs_glob` `fs_grep` | 只能在工作区内操作，路径越界直接拒绝 |
+| 文件 | `fs_read` `fs_write` `fs_edit` `fs_list` `fs_glob` `fs_grep` | 只能在工作区内操作，路径越界直接拒绝；写类工具默认两阶段（暂存 → 审批 → 提交） |
+| 暂存 | `fs_commit_stage` `fs_discard_stage` | 提交或丢弃待审批的写入（通常由 agent 自动调用，也可手动补刀） |
 | 执行 | `shell` | 执行命令并回传 stdout/stderr，属于危险工具 |
 | 网络 | `web_fetch` | 抓取网页并转成可读文本 |
 | 时间 | `time_now` | 当前时间、星期、UTC 偏移、时区、时间戳 |
@@ -201,6 +211,17 @@ flowchart TB
 - **Auto** — 读写工具都不询问（只在你完全信任的场景用）
 - **Ask** — 只读工具自动执行，写入 / 执行类工具弹窗确认（默认人设用这个）
 - **ReadOnly** — 只允许只读工具
+
+### 写文件为什么先给 diff
+
+`fs_write` / `fs_edit` 在 `Ask` 模式下不会直接落盘：
+
+1. 工具把新内容写进 `<数据目录>/staging/<stageId>.json`，并生成 unified diff；
+2. `ApprovalRequired` 事件里带 `preview`（路径、增删行数、diff、`baseHash`、过期时间），前端显示红绿行；
+3. 你点允许，agent 调 `fs_commit_stage`：先比对磁盘当前内容的哈希，和暂存时的 `baseHash` 不一致就返回 `conflict`（不会覆盖别人刚改的东西）；
+4. 你点拒绝，暂存被丢弃，目标文件一个字节都没动。
+
+`Auto` 模式跳过审批但仍然走暂存 + 哈希校验；暂存 30 分钟过期，单文件上限 8 MiB，diff 超过 200k 字符会截断（文件本身照写）。
 
 ---
 
@@ -370,6 +391,58 @@ cp ../../target/plugins-wasm/wasm32-unknown-unknown/release/lumen_plugin_hello.w
 - 单次调用 8 秒软超时 / 8.5 秒硬超时，单次返回值上限 512 KiB，单次入参上限 1 MiB；重活请拆成多次调用
 - 每次调用重置 2 亿燃料，死循环会被抓成 trap；插件 wasm 最大 32 MiB，guest 内存上限 64 MiB
 - 插件加载失败时 `last_error` 会给出原因（清单不合法、wasm 路径越界、semver 错误、缺少导入等），也可以 `LUMEN_LOG=lumen=debug` 看详细日志
+
+---
+
+## MCP 服务
+
+Lumen 自己就是 MCP 客户端：外部 MCP server 的工具会以 `mcp__{server}__{tool}` 的名字出现在同一张工具表里，模型可以直接调用。
+
+配置文件默认 `<数据目录>/mcp.json`（`LUMEN_MCP_CONFIG` 可改），格式兼容 Claude Desktop：
+
+```json
+{
+  "mcpServers": {
+    "echo": {
+      "command": "python3",
+      "args": ["crates/lumen-mcp/tests/fixtures/mcp_echo.py"],
+      "env": {},
+      "approval": "inherit"
+    },
+    "internal": {
+      "url": "http://127.0.0.1:3001/mcp",
+      "headers": { "Authorization": "Bearer <token>" },
+      "approval": "ask"
+    }
+  }
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `command` / `args` / `env` / `cwd` | stdio 传输：Lumen 起一个子进程，用换行分隔的 JSON-RPC 通信 |
+| `url` / `headers` | Streamable HTTP 传输：POST 收 SSE 响应，带 `Mcp-Session-Id` |
+| `enabled` | `false` 时保留配置但不连接 |
+| `approval` | `inherit`（跟随会话，默认）/ `auto` / `ask` / `read_only`；**只能收紧**：会话是 `read_only` 时配 `auto` 也不会放宽 |
+
+行为与边界：
+
+- 连接失败会按 1s → 60s 退避重连；`POST /api/mcp/servers/{name}/reload` 可手动重试。
+- 协议版本自动降级（先发最新版，server 不接受就退到它声明的版本），工具列表分页拉全，`notifications/tools/list_changed` 会触发刷新。
+- 网络类 MCP server 的进程由 Lumen 管理，但**不是安全沙箱**：它能做你账号权限内的任何事，只接可信 server。
+- Windows 下 stdio 子进程分支目前只在 Linux 实测过。
+
+界面里：**设置 → MCP 服务** 可增删改、启停、重连、查看工具、直接编辑 `mcp.json` 原文；检查器「工具」Tab 会给 MCP 工具打 `mcp · <server>` 徽标，并能单条试运行。
+
+![MCP 服务管理](docs/screenshot-mcp.png)
+
+```bash
+# 用仓库自带的假 server 试一把（不需要任何外部依赖）
+curl -sS -X PUT localhost:7787/api/mcp/config -H 'content-type: text/plain' \
+  --data '{"mcpServers":{"echo":{"command":"python3","args":["crates/lumen-mcp/tests/fixtures/mcp_echo.py"]}}}'
+curl -sS localhost:7787/api/mcp/servers
+curl -sS -X POST localhost:7787/api/tools/mcp__echo__ping/call -H 'content-type: application/json' -d '{"arguments":{}}'
+```
 
 ---
 
