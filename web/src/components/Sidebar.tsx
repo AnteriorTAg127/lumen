@@ -1,9 +1,9 @@
-import { Archive, BarChart3, ChevronDown, CircleHelp, Ellipsis, GitFork, Library, MessageSquare, Pencil, Pin, Plus, Search, Settings2, Trash2, Download, Users, X } from 'lucide-react';
+import { Archive, BarChart3, ChevronDown, Gauge, CircleHelp, Ellipsis, GitFork, Library, MessageSquare, Pencil, Pin, Plus, Search, Settings2, Trash2, Download, Users, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { localDay } from '../lib/format';
 import type { Session } from '../lib/types';
 
-export type Page = 'chat' | 'teams' | 'knowledge' | 'stats' | 'settings';
+export type Page = 'chat' | 'teams' | 'knowledge' | 'stats' | 'cost' | 'settings';
 export const urlFor = (page: Page) => page === 'chat' ? '/' : `/${page}`;
 export type SessionAction = 'pin' | 'rename' | 'fork' | 'archive' | 'export' | 'delete';
 export function LumenMark({ large = false }: { large?: boolean }) {
@@ -44,6 +44,7 @@ export function Sidebar({ sessions, activeId, page, demo, loading, creating, onN
       <a href="/teams" className={`side-link ${page === 'teams' ? 'selected' : ''}`} onClick={event => { event.preventDefault(); onNavigate('teams'); }}><Users size={16}/> 多智能体编排</a>
       <a href="/knowledge" className={`side-link ${page === 'knowledge' ? 'selected' : ''}`} onClick={event => { event.preventDefault(); onNavigate('knowledge'); }}><Library size={16}/> 知识库</a>
       <a href="/stats" className={`side-link ${page === 'stats' ? 'selected' : ''}`} onClick={event => { event.preventDefault(); onNavigate('stats'); }}><BarChart3 size={16}/> 用量统计</a>
+      <a href="/cost" className={`side-link ${page === 'cost' ? 'selected' : ''}`} aria-current={page === 'cost' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('cost'); }}><Gauge size={16}/> 成本与可靠性</a>
       <a href="/settings" className={`side-link ${page === 'settings' ? 'selected' : ''}`} onClick={event => { event.preventDefault(); onNavigate('settings'); }}><Settings2 size={16}/> 工作台设置</a>
       <div className="workspace-status"><span className="online-dot"/><div><strong>{demo ? '演示工作区' : '本地工作区'}</strong><small>{demo ? 'Mock 模式' : '本地优先'}</small></div><CircleHelp size={16} className="muted" aria-hidden="true"/></div>
     </div>

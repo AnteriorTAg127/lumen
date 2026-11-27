@@ -1,0 +1,75 @@
+.cost-page .page-inner { max-width: 1320px; }
+.cost-stack { display: grid; gap: 18px; min-width: 0; }
+.cost-hero { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 16px; padding: clamp(18px, 3vw, 30px); background: linear-gradient(115deg, var(--hero-tint), var(--field)); border: 1px solid var(--line); border-radius: var(--radius); }
+.cost-kicker { display: flex; align-items: center; gap: 7px; color: var(--accent); font-size: 13px; font-weight: 650; }
+.cost-hero h1 { margin: 8px 0; font-size: clamp(24px, 3vw, 36px); letter-spacing: -.035em; }
+.cost-hero p { margin: 0; color: var(--muted); }
+.cost-session { min-width: 0; width: min(100%, 230px); }
+.cost-tabs { margin-bottom: 0; }
+.cost-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.cost-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.cost-card { min-width: 0; padding: 14px; margin: 0; }
+.cost-card p { margin-block: 8px 0; }
+.cost-card h2, .cost-card h3, .cost-drawer h2 { margin: 0; }
+.cost-card h2 { display: flex; align-items: center; gap: 7px; font-size: 16px; }
+.cost-card small, .cost-heading small { color: var(--muted); }
+.cost-metrics article { display: grid; gap: 6px; }
+.cost-metrics article > span { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13px; }
+.cost-metrics article > strong { font-size: clamp(21px, 3vw, 29px); font-variant-numeric: tabular-nums; line-height: 1.25; }
+.cost-heading, .cost-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.cost-heading { flex-wrap: wrap; }
+.cost-section { gap: 8px; }
+.cost-section h2 { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 16px; }
+.cost-provider { display: grid; gap: 8px; }
+.cost-provider h3 { margin: 0; overflow-wrap: anywhere; font-size: 15px; }
+.cost-provider-icon { display: grid; place-items: center; width: 29px; height: 29px; background: var(--hero-tint); color: var(--accent); border-radius: 8px; }
+.cost-health { display: inline-flex; align-items: center; gap: 5px; color: var(--green); font-size: 12px; white-space: nowrap; }
+.cost-health i { height: 7px; width: 7px; background: currentColor; border-radius: 50%; }
+.cost-health.halfOpen, .cost-watermark.warn small { color: light-dark(#82590c, #edc276); }
+.cost-health.open, .cost-watermark.exceeded small { color: var(--danger); }
+.cost-provider-metrics { margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.cost-provider-metrics dt, .cost-provider-footer { font-size: 12px; color: var(--muted); }
+.cost-provider-metrics dd { margin: 1px 0 0; font-weight: 650; font-variant-numeric: tabular-nums; }
+.cost-provider-footer { padding-top: 5px; border-top: 1px solid var(--soft-line); flex-wrap: wrap; }
+.cost-provider-footer .button { min-height: 28px; font-size: 12px; }
+.cost-watermark { min-width: 0; display: grid; align-content: start; gap: 6px; background: var(--field); border: 1px solid var(--line); border-radius: 10px; padding: 9px; }
+.cost-watermark progress { width: 100%; height: 7px; appearance: none; border: 0; background: var(--line); border-radius: 10px; overflow: hidden; --meter: var(--accent); }
+.cost-watermark progress::-webkit-progress-bar { background: var(--line); }
+.cost-watermark progress::-webkit-progress-value { background: var(--meter); border-radius: 10px; }
+.cost-watermark progress::-moz-progress-bar { background: var(--meter); }
+.cost-watermark.warn progress { --meter: light-dark(#a86e17, #edc276); }
+.cost-watermark.exceeded progress { --meter: var(--danger); }
+.cost-watermark.off progress { --meter: var(--muted); }
+.cost-budget-amounts { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px; color: var(--muted); font-size: 12px; }
+.cost-list { display: grid; margin-top: 5px; }
+.cost-list-row { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; text-align: left; padding: 8px 2px; border: 0; border-bottom: 1px solid var(--soft-line); background: transparent; color: var(--text); }
+.cost-list-row:last-child { border-bottom: 0; }
+.cost-list-row > span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.cost-list-row small { display: block; line-height: 1.35; }
+.cost-list-row code { white-space: nowrap; color: var(--accent); }
+.cost-trace-link { cursor: pointer; }
+.cost-trace-link:hover, .cost-trace-link:focus-visible { background: var(--surface-hover); }
+.cost-maint summary { cursor: pointer; font-weight: 650; }
+.cost-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.cost-maint .cost-actions { margin-top: 8px; }
+.cost-note { margin: 0; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--hero-tint-alt); color: var(--heading-muted); }
+.cost-feedback { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; overflow-wrap: anywhere; }
+.cost-form { display: grid; gap: 12px; align-content: start; min-width: 0; }
+.cost-form > .button { justify-self: start; }
+.cost-form .field, .cost-form select { min-width: 0; }
+.cost-field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.cost-check { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
+.cost-target { min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 9px; }
+.cost-target .cost-actions { margin-top: 6px; }
+.cost-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.cost-tags code { padding: 2px 6px; border-radius: 8px; color: var(--accent); background: var(--surface-hover); overflow-wrap: anywhere; }
+.cost-drawer { position: fixed; inset: 0 0 0 auto; margin: 0; height: 100dvh; max-height: none; width: min(580px, 100vw); max-width: none; box-sizing: border-box; overflow: auto; padding: 18px; border: 1px solid var(--line); background: var(--surface); color: var(--text); }
+.cost-drawer::backdrop { background: var(--veil); }
+.cost-drawer header { margin-bottom: 14px; }
+.cost-resolve { overflow-wrap: anywhere; }
+@media (max-width: 1100px) { .cost-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 620px) {
+  .cost-grid, .cost-detail-grid { grid-template-columns: minmax(0, 1fr); }
+  .cost-page .page-inner { padding-inline: 12px; }
+  .cost-tabs { flex-wrap: wrap; }
+}

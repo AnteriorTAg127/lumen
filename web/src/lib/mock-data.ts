@@ -9,7 +9,7 @@ export function persist(key: string, value: unknown) {
   if (demoRequested) return; // The fixed preview runs in an ephemeral mock workspace.
   try { localStorage.setItem(storage(key), JSON.stringify(value)); } catch { /* Keep the in-memory copy. */ }
 }
-function restore<T>(key: string, fallback: T): T {
+export function restore<T>(key: string, fallback: T): T {
   if (!demoRequested) {
     try { const value = localStorage.getItem(storage(key)); if (value !== null) return JSON.parse(value) as T; } catch { /* Demo works without storage. */ }
   }
@@ -50,6 +50,10 @@ const providers: Provider[] = [
   { id: 'prov_mock', name: 'Lumen 演示', kind: 'mock', enabled: true, baseUrl: 'mock://local', apiKey: null, headers: {}, createdAt: date(), updatedAt: date(),
     models: [makeModel({ id: 'lumen-mock', displayName: 'Lumen Mock 1.0', contextWindow: 32768, supportsVision: true, supportsCache: true, reasoning: true }),
       makeModel({ id: 'lumen-mini', displayName: 'Lumen Mini', contextWindow: 16384, reasoning: true })] },
+  { id: 'prov_gateway', name: '远程模型网关', kind: 'mock', enabled: true, baseUrl: 'mock://gateway', apiKey: null, headers: {}, createdAt: date(), updatedAt: date(),
+    models: [makeModel({ id: 'gateway-pro', displayName: 'Gateway Pro' })] },
+  { id: 'prov_backup', name: '备用模型网关', kind: 'mock', enabled: true, baseUrl: 'mock://backup', apiKey: null, headers: {}, createdAt: date(), updatedAt: date(),
+    models: [makeModel({ id: 'gateway-mini', displayName: 'Gateway Mini' })] },
 ];
 const sessions = [
   { ...makeSession('welcome', '探索 Lumen'), pinned: true },

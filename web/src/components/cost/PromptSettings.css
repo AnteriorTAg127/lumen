@@ -1,0 +1,16 @@
+.prompt-settings .provider-list { align-self: start; }
+.prompt-settings .provider-list > button { min-width: 0; }
+.prompt-detail, .prompt-settings .page-card { min-width: 0; }
+.prompt-text { background: var(--field); border-radius: var(--radius); border: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; }
+.prompt-variables { margin: 0; padding-inline-start: 1.3em; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.prompt-preview > summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.prompt-preview[open] > summary { margin-bottom: 12px; }
+.prompt-diff { max-height: 360px; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); }
+.prompt-diff table { border-collapse: collapse; table-layout: fixed; width: 100%; font: 11px/1.55 var(--mono); }
+.prompt-diff th { background: var(--field); color: var(--muted); }
+.prompt-diff td, .prompt-diff th { padding: 3px 7px; text-align: start; width: 50%; }
+.prompt-diff td + td, .prompt-diff th + th { border-inline-start: 1px solid var(--line); }
+.prompt-diff .prompt-diff-line { white-space: pre-wrap; overflow-wrap: anywhere; vertical-align: top; }
+.prompt-diff .prompt-diff-header { border-block: 1px solid var(--line); white-space: pre-wrap; }
+.prompt-diff .prompt-diff-added { background: color-mix(in srgb, var(--green, #45a581) 18%, transparent); }
+.prompt-diff .prompt-diff-removed { background: color-mix(in srgb, var(--danger, #d26b79) 18%, transparent); }

@@ -31,6 +31,7 @@ export function StatsPage() {
   return <div className="section-page stats-page"><div className="page-inner">
     <header className="page-intro"><div><span className="hero-kicker"><Activity size={13}/> 观测</span><h1>用量统计</h1><p>查看 Token、缓存与生成表现，按模型汇总。</p></div>
       <div className="segmented" aria-label="用量趋势时间范围">{([7, 30] as const).map(period => <button key={period} type="button" aria-pressed={days === period} onClick={() => setDays(period)}>近 {period} 天</button>)}</div>
+      <a className="button secondary" href="/cost">成本与可靠性</a>
     </header>
     {error ? <div className="page-card error-label" role="alert"><CircleAlert size={16}/>{error}<button type="button" className="button secondary" onClick={() => setRetry(n => n + 1)}>重试</button></div> : <>
       <p className="stats-range-note">总览与模型表为累计用量；所选天数仅影响趋势（UTC）。</p>

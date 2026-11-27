@@ -175,8 +175,17 @@ export interface MessageHit {
 }
 export interface ExportJson { session: Session; messages: Message[]; exportedAt: IsoUtc }
 export interface UploadedFile { id: string; name: string; size: number; mime: string; url: string }
+type ChatModelRef = { providerId: string; modelId: string };
 export type ChatEvent =
-  | { type: 'turnStarted'; turnId: string; sessionId: string; userMessage: Message | null; assistantMessageId: string }
+  | { type: 'turnStarted'; turnId: string; traceId?: string | null; sessionId: string; userMessage: Message | null; assistantMessageId: string }
+  | { type: 'turnQueued'; turnId: string; sessionId: string; position: number }
+  | { type: 'routeChosen'; turnId: string; step: number; phase?: string; fromProviderId?: string | null; fromModelId?: string | null; degraded?: boolean; providerId: string; modelId: string; reason: string; candidates: string[] }
+  | { type: 'attemptFailed'; turnId: string; step: number; providerId: string; modelId: string; kind: string; message: string; retryable: boolean; switchable: boolean; retryInMs: number | null; retryIndex?: number; delayMs?: number | null; reason?: string; nextProviderId: string | null; nextModelId: string | null }
+  | { type: 'budgetNotice'; turnId: string; scope: string; percent: number; metric?: string; used?: number; reserved?: number; limit?: number | null; action: string; message: string }
+  | { type: 'routeChanged'; turnId: string; step: number; phase: string; from?: ChatModelRef | null; to: ChatModelRef; reason: string; degraded: boolean }
+  | { type: 'retryScheduled'; turnId: string; step: number; providerId: string; retryIndex: number; delayMs: number; reason: string }
+  | { type: 'budgetWarning'; turnId: string; scope: string; metric: string; used: number; reserved: number; limit: number; action: string }
+  | { type: 'streamInterrupted'; turnId: string; messageId: string; step: number; reason: string; partial: boolean }
   | { type: 'messageCreated'; message: Message }
   | { type: 'messageUpdated'; message: Message }
   | { type: 'reasoningDelta'; messageId: string; delta: string }
@@ -190,7 +199,7 @@ export type ChatEvent =
   | { type: 'blockCreated'; block: ContextBlock }
   | { type: 'contextUpdated'; usedTokens: number; contextWindow: number; blocks: number }
   | { type: 'sessionUpdated'; session: Session }
-  | { type: 'turnFinished'; sessionId: string; messageId: string; status: TurnStatus; usage: Usage | null; error: string | null; steps: number }
+  | { type: 'turnFinished'; traceId?: string | null; sessionId: string; messageId: string; status: TurnStatus; usage: Usage | null; error: string | null; steps: number }
   | { type: 'error'; message: string; code: string }
   | { type: 'heartbeat' };
 

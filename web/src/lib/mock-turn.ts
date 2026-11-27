@@ -62,28 +62,32 @@ export async function mockStream(session: Session, input: ChatBody, emit: (event
   const messages = db.messages[id] ??= [];
   let prompt = input.text?.trim() ?? '';
   let user: Message | null = null;
+  let targetIndex = -1;
   if (input.messageId) {
-    const targetIndex = messages.findIndex(message => message.id === input.messageId && message.role === 'assistant');
+    targetIndex = messages.findIndex(message => message.id === input.messageId && message.role === 'assistant');
     if (targetIndex < 0) throw new Error('找不到待重新生成的助手消息');
     prompt = messages.slice(0, targetIndex).reverse().find(message => message.role === 'user')?.parts.map(part => 'text' in part ? part.text : '').join(' ') ?? '';
-    messages.splice(targetIndex);
   } else {
     const parts = normalizeParts(input.parts);
     if (!prompt && !parts.length) throw new Error('请输入消息或添加附件');
     user = makeMessage(id, (messages.at(-1)?.seq ?? 0) + 1, 'user', prompt);
     user.parts.push(...parts);
-    messages.push(user);
-    if (session.title === '新对话' && prompt) session.title = Array.from(prompt).slice(0, 22).join('');
   }
   active.set(id, controller);
-  const assistant = makeMessage(id, (messages.at(-1)?.seq ?? 0) + 1, 'assistant');
+  const traceId = makeId('trace_');
+  const providerId = input.providerId ?? session.providerId ?? 'mock';
+  const modelId = input.modelId ?? session.modelId ?? 'lumen-mock';
+  const assistant = makeMessage(id, (targetIndex >= 0 ? messages[targetIndex].seq : (user?.seq ?? 0) + 1), 'assistant');
   assistant.model = input.modelId ?? session.modelId;
   assistant.status = 'streaming';
-  messages.push(assistant);
+  assistant.meta = { traceId };
+  let started = false;
+  let recordTrace: typeof import('./mock-cost').recordMockTrace | undefined;
   let response = assistant;
   let steps = 1;
   let status: TurnFinished['status'] = 'complete';
   let error: string | null = null;
+  let interrupted = false;
   let usage: TurnFinished['usage'] = null;
   async function type(partType: 'text' | 'reasoning', text: string) {
     const part = { type: partType, text: '' };
@@ -95,9 +99,28 @@ export async function mockStream(session: Session, input: ChatBody, emit: (event
     }
   }
   try {
-    emit({ type: 'turnStarted', turnId: makeId(), sessionId: id, userMessage: clone(user), assistantMessageId: assistant.id });
+    recordTrace = (await import('./mock-cost')).recordMockTrace;
+    recordTrace(id, traceId, 'queued');
+    emit({ type: 'turnQueued', turnId: traceId, sessionId: id, position: 1 });
+    // Record queue cancellation even when no assistant has been shown yet.
+    await pause(180, signal);
+    recordTrace(id, traceId, 'running');
+    started = true;
+    if (targetIndex >= 0) messages.splice(targetIndex);
+    if (user) {
+      messages.push(user);
+      if (session.title === '新对话' && prompt) session.title = Array.from(prompt).slice(0, 22).join('');
+    }
+    messages.push(assistant);
+    emit({ type: 'turnStarted', turnId: traceId, traceId, sessionId: id, userMessage: clone(user), assistantMessageId: assistant.id });
     if (user) emit({ type: 'messageCreated', message: clone(user) });
     emit({ type: 'messageCreated', message: clone(assistant) });
+    emit({ type: 'routeChosen', turnId: traceId, step: 0, providerId, modelId, phase: 'initial', degraded: false, reason: '浏览器演示', candidates: [`${providerId}/${modelId}`] });
+    if (/预算|budget/iu.test(prompt)) emit({ type: 'budgetNotice', turnId: traceId, scope: 'session', percent: 82, metric: 'tokens', used: 810, reserved: 10, limit: 1000, action: 'warn', message: '演示会话已达到预算预警水位。' });
+    if (/重试|retry/iu.test(prompt)) {
+      emit({ type: 'attemptFailed', turnId: traceId, step: 0, providerId, modelId, kind: 'rate_limit', message: '演示上游暂时繁忙。', retryable: true, switchable: false, retryInMs: 350, retryIndex: 1, delayMs: 350, reason: 'rate_limit', nextProviderId: null, nextModelId: null });
+      await pause(350, signal);
+    }
     await type('reasoning', '先识别当前任务的目标和限制，再给出可以马上使用的结构。');
     const useTool = /工具|审批|项目|文件|tool|现在几点|时间/i.test(prompt);
     const isWrite = /(?:写|编辑|修改).*文件|\bfs_(?:edit|write)\b/iu.test(prompt);
@@ -143,7 +166,7 @@ export async function mockStream(session: Session, input: ChatBody, emit: (event
       emit({ type: 'toolFinished', callId: call.id, name, content: toolResult, isError, durationMs, truncated: false, display });
       logs.set(id, [{ id: makeId(), callId: call.id, name, args: JSON.parse(call.arguments), result: toolResult,
         isError, status: isError ? 'error' : 'ok', startedAt, finishedAt: date(), durationMs, display }, ...(logs.get(id) ?? [])]);
-      response = { ...makeMessage(id, tool.seq + 1, 'assistant'), status: 'streaming', model: assistant.model };
+      response = { ...makeMessage(id, tool.seq + 1, 'assistant'), status: 'streaming', model: assistant.model, meta: { traceId } };
       messages.push(response);
       steps = 2;
       emit({ type: 'messageCreated', message: clone(response) });
@@ -151,8 +174,15 @@ export async function mockStream(session: Session, input: ChatBody, emit: (event
     const text = toolResult || (/代码|typescript/iu.test(prompt)
       ? '下面用 TypeScript 表达这个例子：\n\n```typescript\ntype Task = { title: string; done: boolean };\nconst pending = (tasks: Task[]) => tasks.filter(task => !task.done);\n```\n\n从一组最小输入开始验证。'
       : '可以，我们先把任务拆成一个清晰的起点。\n\n1. **明确结果**：写出最终需要交付什么。\n2. **整理输入**：只保留影响判断的信息。\n3. **小步验证**：先完成最小版本，再根据反馈细化。\n\n这是浏览器演示模式的流式回复。');
-    await type('text', text);
-    response.usage = usage = clone(demoUsage);
+    if (/流中断|\bstream[-_ ]interrupted\b/iu.test(prompt)) {
+      await type('text', Array.from(text).slice(0, 25).join(''));
+      status = 'error';
+      error = '演示流已中断，已保留部分输出。';
+      interrupted = true;
+    } else {
+      await type('text', text);
+      response.usage = usage = clone(demoUsage);
+    }
   } catch (failure) {
     if (signal.aborted) status = 'canceled';
     else {
@@ -161,21 +191,26 @@ export async function mockStream(session: Session, input: ChatBody, emit: (event
     }
   } finally {
     active.delete(id);
-    response.status = status === 'canceled' ? 'cancelled' : status;
-    response.error = error;
-    response.updatedAt = date();
-    response.tokenEstimate = response.parts.reduce((n, part) => n + ('text' in part ? part.text.length : 0), 0);
-    session.updatedAt = response.updatedAt;
-    persist('messages', db.messages);
-    persist('sessions', db.sessions);
+    recordTrace?.(id, traceId, status);
+    if (started) {
+      response.status = status === 'canceled' ? 'cancelled' : status;
+      response.error = error;
+      response.updatedAt = date();
+      response.tokenEstimate = response.parts.reduce((n, part) => n + ('text' in part ? part.text.length : 0), 0);
+      session.updatedAt = response.updatedAt;
+      persist('messages', db.messages);
+      persist('sessions', db.sessions);
+    }
   }
+  const finished: TurnFinished = { type: 'turnFinished', traceId: recordTrace ? traceId : undefined, sessionId: id, messageId: started ? response.id : '', status, usage, error, steps: started ? steps : 0 };
+  if (!started) { emit(finished); return finished; }
   emit({ type: 'messageUpdated', message: clone(response) });
+  if (interrupted) emit({ type: 'streamInterrupted', turnId: traceId, messageId: response.id, step: steps - 1, reason: '演示上游中断', partial: true });
   if (usage) emit({ type: 'usage', messageId: response.id, usage });
   const details = context(id);
   emit({ type: 'contextUpdated', usedTokens: details.tokens.total, contextWindow: details.contextWindow, blocks: details.blocks.length });
   emit({ type: 'sessionUpdated', session: { ...clone(session), messageCount: messages.length, lastMessageAt: response.createdAt,
     lastMessagePreview: response.parts.find(part => part.type === 'text')?.text.slice(0, 120) ?? null } });
-  const finished: TurnFinished = { type: 'turnFinished', sessionId: id, messageId: response.id, status, usage, error, steps };
   emit(finished);
   return finished;
 }

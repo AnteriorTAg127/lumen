@@ -1,5 +1,6 @@
-import { Info, Plug, Puzzle, Server, Settings, UserRound } from 'lucide-react';
-import { useState } from 'react';
+import { FileText, Info, Plug, Puzzle, Server, Settings, UserRound } from 'lucide-react';
+import { useId, useState } from 'react';
+import { PromptSettings } from '../components/cost/PromptSettings';
 import { GeneralSettings } from '../components/settings/GeneralSettings';
 import { McpSettings } from '../components/settings/McpSettings';
 import { PersonasSettings } from '../components/settings/PersonasSettings';
@@ -15,7 +16,7 @@ import '../components/settings/settings.css';
 const sections = [
   { id: 'providers', label: '提供商', icon: Server }, { id: 'personas', label: '人设', icon: UserRound },
   { id: 'general', label: '通用', icon: Settings }, { id: 'plugins', label: '插件', icon: Puzzle },
-  { id: 'mcp', label: 'MCP 服务', icon: Plug }, { id: 'about', label: '关于', icon: Info },
+  { id: 'mcp', label: 'MCP 服务', icon: Plug }, { id: 'prompts', label: 'Prompt 模板', icon: FileText }, { id: 'about', label: '关于', icon: Info },
 ] as const;
 
 type SettingsPageProps = {
@@ -25,15 +26,24 @@ type SettingsPageProps = {
 
 export function SettingsPage({ theme, onTheme, onSettingsChange, onConfigurationChange, onAuthChange }: SettingsPageProps) {
   const [section, setSection] = useState<(typeof sections)[number]['id']>('providers');
+  const tabId = useId();
   return <div className="section-page settings-page"><div className="page-inner">
-    <header className="page-intro"><div><span className="hero-kicker"><Settings size={13}/> 工作区</span><h1>工作台设置</h1><p>管理模型、人设和本地工作区偏好。</p></div></header>
-    <nav className="settings-tabs" aria-label="设置导航">{sections.map(({ id, label, icon: Icon }) => <button key={id} type="button" className={section === id ? 'selected' : ''} aria-pressed={section === id} onClick={() => setSection(id)}><Icon size={15}/>{label}</button>)}</nav>
-    {section === 'providers' && <ProvidersSettings onChange={onConfigurationChange}/>}
-    {section === 'personas' && <PersonasSettings onChange={onConfigurationChange} onSettingsChange={onSettingsChange}/>}
-    {section === 'general' && <GeneralSettings theme={theme} onTheme={onTheme} onSettingsChange={onSettingsChange} onConfigurationChange={onConfigurationChange} onAuthChange={onAuthChange}/>}
-    {section === 'plugins' && <PluginsSettings onChange={onConfigurationChange}/>}
-    {section === 'mcp' && <McpSettings onChange={onConfigurationChange}/>}
-    {section === 'about' && <About/>}
+    <header className="page-intro"><div><span className="hero-kicker"><Settings size={13}/> 工作区</span><h1>工作台设置</h1><p>管理模型、人设、Prompt 模板和本地工作区偏好。</p></div></header>
+    <div className="settings-tabs" role="tablist" aria-label="设置导航">{sections.map(({ id, label, icon: Icon }, index) => <button key={id} id={`${tabId}-${id}`} type="button" role="tab" aria-controls={`${tabId}-${id}-panel`} aria-selected={section === id} tabIndex={section === id ? 0 : -1} className={section === id ? 'selected' : ''} onClick={() => setSection(id)} onKeyDown={event => {
+      const next = event.key === 'ArrowRight' ? (index + 1) % sections.length : event.key === 'ArrowLeft' ? (index + sections.length - 1) % sections.length : event.key === 'Home' ? 0 : event.key === 'End' ? sections.length - 1 : -1;
+      if (next < 0) return;
+      event.preventDefault();
+      setSection(sections[next].id);
+      document.getElementById(`${tabId}-${sections[next].id}`)?.focus();
+    }}><Icon size={15} aria-hidden="true"/>{label}</button>)}</div>
+    {sections.map(({ id }) => <div key={id} id={`${tabId}-${id}-panel`} role="tabpanel" aria-labelledby={`${tabId}-${id}`} hidden={section !== id}>
+      {section === id && (id === 'providers' ? <ProvidersSettings onChange={onConfigurationChange}/>
+        : id === 'personas' ? <PersonasSettings onChange={onConfigurationChange} onSettingsChange={onSettingsChange}/>
+        : id === 'general' ? <GeneralSettings theme={theme} onTheme={onTheme} onSettingsChange={onSettingsChange} onConfigurationChange={onConfigurationChange} onAuthChange={onAuthChange}/>
+        : id === 'plugins' ? <PluginsSettings onChange={onConfigurationChange}/>
+        : id === 'mcp' ? <McpSettings onChange={onConfigurationChange}/>
+        : id === 'prompts' ? <PromptSettings/> : <About/>)}
+    </div>)}
   </div></div>;
 }
 

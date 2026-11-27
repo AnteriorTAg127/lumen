@@ -182,3 +182,6 @@ export const api = {
   approvals: () => via(() => get<ApprovalRequest[]>('/approvals'), mock.approvals),
   decideApproval: (id: string, decision: ApprovalInputDecision) => via(() => post<ApprovalResult>(`/approvals/${segment(id)}`, { decision }), () => mock.decideApproval(id, decision)),
 };
+
+// Shared transport for the lazily loaded governance features.
+export { query as costQuery, json as costRequest };

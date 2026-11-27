@@ -3,13 +3,16 @@ import { api, ApiError } from '../lib/api';
 import type { ApprovalRequest, ChatBody, ChatEvent, ContextStatus, Json, Message, Session, ToolLog, Usage } from '../lib/types';
 
 export type LiveTool = ToolLog & { ownerId: string; index: number; approvalId?: string; hasStarted?: boolean };
+export type TurnDiagnostic = Extract<ChatEvent, { type: 'routeChosen' | 'attemptFailed' | 'budgetNotice' | 'routeChanged' | 'retryScheduled' | 'budgetWarning' | 'streamInterrupted' }>;
 type TurnFinished = Extract<ChatEvent, { type: 'turnFinished' }>;
 type ChatState = {
   messages: Message[]; tools: LiveTool[]; loading: boolean; streaming: boolean; ownTurn: boolean; recovering: boolean;
   stopping: boolean; error: string; failure: string; context?: ContextStatus; contextRevision: number;
+  activeTraceId?: string; queuePosition?: number; traceRevision: number;
+  traceByMessage: Record<string, string>; diagnostics: TurnDiagnostic[];
   usage?: Usage | null; lastStatus?: TurnFinished['status']; regenerateId?: string;
 };
-const empty: ChatState = { messages: [], tools: [], loading: false, streaming: false, ownTurn: false, recovering: false, stopping: false, error: '', failure: '', contextRevision: 0 };
+const empty: ChatState = { messages: [], tools: [], loading: false, streaming: false, ownTurn: false, recovering: false, stopping: false, error: '', failure: '', contextRevision: 0, traceRevision: 0, traceByMessage: {}, diagnostics: [] };
 const pending = (m: Message) => m.status === 'pending' || m.status === 'streaming';
 const bySeq = (a: Message, b: Message) => a.seq - b.seq;
 const upsertMessage = (items: Message[], message: Message) => items.some(m => m.id === message.id) ? items.map(m => m.id === message.id ? message : m) : [...items, message].sort(bySeq);
@@ -28,9 +31,17 @@ function findTool(state: ChatState, callId: string, owners: Set<string>, name?: 
 
 export function foldChatEvent(state: ChatState, event: ChatEvent, owners: Set<string>): ChatState {
   switch (event.type) {
-    case 'turnStarted':
-      owners.add(event.assistantMessageId);
-      return { ...state, messages: event.userMessage ? upsertMessage(state.messages, event.userMessage) : state.messages, usage: undefined };
+    case 'turnQueued': return { ...state, queuePosition: event.position, traceRevision: state.traceRevision + 1 };
+    case 'turnStarted': {
+      const traceId = event.traceId || undefined;
+      if (event.assistantMessageId) owners.add(event.assistantMessageId);
+      return { ...state, activeTraceId: traceId, queuePosition: undefined, traceRevision: state.traceRevision + 1,
+        traceByMessage: event.assistantMessageId && traceId ? { ...state.traceByMessage, [event.assistantMessageId]: traceId } : state.traceByMessage,
+        messages: event.userMessage ? upsertMessage(state.messages, event.userMessage) : state.messages, usage: undefined };
+    }
+    case 'routeChosen': case 'attemptFailed': case 'budgetNotice': case 'routeChanged':
+    case 'retryScheduled': case 'budgetWarning': case 'streamInterrupted':
+      return { ...state, diagnostics: [...state.diagnostics.slice(-19), event] };
     case 'messageCreated': case 'messageUpdated': {
       const { message } = event;
       if (message.role === 'assistant') owners.add(message.id);
@@ -39,7 +50,9 @@ export function foldChatEvent(state: ChatState, event: ChatEvent, owners: Set<st
         const log = prior ?? liveTool(message.id, index, call.id, call.name, parseArguments(call.arguments));
         return putTool(logs, { ...log, callId: call.id || log.callId, name: call.name || log.name, args: call.arguments ? parseArguments(call.arguments) : log.args });
       }, state.tools) : state.tools;
-      return { ...state, tools, messages: upsertMessage(state.messages, message) };
+      const traceByMessage = message.role === 'assistant' && state.activeTraceId && !state.traceByMessage[message.id]
+        ? { ...state.traceByMessage, [message.id]: state.activeTraceId } : state.traceByMessage;
+      return { ...state, tools, traceByMessage, messages: upsertMessage(state.messages, message) };
     }
     case 'textDelta': case 'reasoningDelta': return { ...state, messages: state.messages.map(message => {
       if (message.id !== event.messageId) return message;
@@ -80,10 +93,16 @@ export function foldChatEvent(state: ChatState, event: ChatEvent, owners: Set<st
     }
     case 'usage': return { ...state, messages: state.messages.map(m => m.id === event.messageId ? { ...m, usage: event.usage } : m) };
     case 'contextUpdated': case 'blockCreated': return { ...state, contextRevision: state.contextRevision + 1 };
-    case 'turnFinished': return { ...state, usage: event.usage, lastStatus: event.status,
-      failure: event.error ?? (event.status === 'error' ? state.failure || '生成未完成' : ''),
-      regenerateId: event.messageId || [...owners].at(-1),
-    };
+    case 'turnFinished': {
+      const traceId = event.traceId || state.activeTraceId;
+      const messageId = event.messageId || [...owners].at(-1);
+      return { ...state, activeTraceId: traceId, queuePosition: undefined, traceRevision: state.traceRevision + 1,
+        traceByMessage: traceId && messageId ? { ...state.traceByMessage, [messageId]: traceId } : state.traceByMessage,
+        usage: event.usage, lastStatus: event.status,
+        failure: event.error ?? (event.status === 'error' ? state.failure || '生成未完成' : ''),
+        regenerateId: messageId,
+      };
+    }
     case 'error': return { ...state, failure: event.message };
     default: return state;
   }
@@ -199,7 +218,7 @@ export function useChat(sessionId: string | undefined, onSession: (value: Sessio
     if (operations.current.has(id) || mutations.current.has(id) || current?.loading || current?.streaming || current?.recovering || current?.error) return false;
     const operation: Operation = { controller: new AbortController(), owners: new Set(), started: false, cancelRequested: false, cancelSent: false, terminal: false };
     operations.current.set(id, operation);
-    apply(id, s => ({ ...s, ownTurn: true, streaming: true, stopping: false, failure: '', regenerateId: undefined, lastStatus: undefined }));
+    apply(id, s => ({ ...s, ownTurn: true, streaming: true, stopping: false, failure: '', regenerateId: undefined, lastStatus: undefined, activeTraceId: undefined, queuePosition: undefined, diagnostics: [] }));
     let watchdog: ReturnType<typeof setTimeout>;
     const watch = () => { clearTimeout(watchdog); watchdog = setTimeout(() => operation.controller.abort('stream timeout'), 90_000); };
     watch();
@@ -210,6 +229,7 @@ export function useChat(sessionId: string | undefined, onSession: (value: Sessio
       const submit = regenerate ? api.regenerate : api.send;
       await submit(id, body, event => {
         watch();
+        if (event.type === 'turnQueued') operation.started = true;
         if (event.type === 'turnStarted') { operation.started = true; if (event.assistantMessageId) operation.owners.add(event.assistantMessageId); }
         if ((event.type === 'messageCreated' || event.type === 'messageUpdated') && event.message.role === 'assistant') operation.owners.add(event.message.id);
         if (event.type === 'turnFinished') operation.terminal = true;
@@ -226,7 +246,7 @@ export function useChat(sessionId: string | undefined, onSession: (value: Sessio
           if (event.type !== 'turnStarted' || regenerateSeq === undefined) return foldChatEvent(s, event, owners);
           const messages = s.messages.filter(message => message.seq < regenerateSeq);
           const retained = new Set(messages.map(message => message.id));
-          return foldChatEvent({ ...s, messages, tools: s.tools.filter(tool => retained.has(tool.ownerId)) }, event, owners);
+          return foldChatEvent({ ...s, messages, tools: s.tools.filter(tool => retained.has(tool.ownerId)), traceByMessage: Object.fromEntries(Object.entries(s.traceByMessage).filter(([messageId]) => retained.has(messageId))) }, event, owners);
         });
         if (operation.started && operation.cancelRequested && !operation.cancelSent && !operation.terminal) void cancel(id, operation);
       }, operation.controller.signal);
@@ -257,7 +277,7 @@ export function useChat(sessionId: string | undefined, onSession: (value: Sessio
           void refreshApprovals();
         }
         operations.current.delete(id);
-        apply(id, s => ({ ...s, ownTurn: false, streaming: knownRejection && !conflict ? false : s.streaming, stopping: s.recovering || s.streaming ? s.stopping : false }));
+        apply(id, s => ({ ...s, ownTurn: false, queuePosition: undefined, streaming: knownRejection && !conflict ? false : s.streaming, stopping: s.recovering || s.streaming ? s.stopping : false }));
       }
     }
     return !knownRejection;
@@ -270,7 +290,7 @@ export function useChat(sessionId: string | undefined, onSession: (value: Sessio
       const result = await api.deleteMessage(id, messageId);
       apply(id, s => {
         const ids = new Set(s.messages.filter(m => m.seq < result.fromSeq).map(m => m.id));
-        return { ...s, messages: s.messages.filter(m => ids.has(m.id)), tools: s.tools.filter(t => ids.has(t.ownerId)), usage: undefined, failure: '', regenerateId: undefined };
+        return { ...s, messages: s.messages.filter(m => ids.has(m.id)), tools: s.tools.filter(t => ids.has(t.ownerId)), traceByMessage: Object.fromEntries(Object.entries(s.traceByMessage).filter(([messageId]) => ids.has(messageId))), usage: undefined, failure: '', regenerateId: undefined };
       });
       await reload(id, false);
       void api.session(id).then(onSession).catch(() => undefined);

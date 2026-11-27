@@ -71,7 +71,7 @@ function Attachments({ parts, onDownload }: { parts: ContentPart[]; onDownload: 
     return <span className="file-chip" key={index}><FileText size={14}/>{part.name || '图片附件'}</span>;
   })}</div>;
 }
-export const MessageView = memo(function MessageView({ message: m, tools = [], showReasoning, canEdit, onRegenerate, onDelete, onDownload }: { message: Message; tools?: MessageTool[]; showReasoning: boolean; canEdit: boolean; onRegenerate: (message: Message) => void; onDelete: (message: Message) => void; onDownload: (path: string, name: string) => void }) {
+export const MessageView = memo(function MessageView({ message: m, tools = [], showReasoning, canEdit, onRegenerate, onDelete, onDownload, traceId, onTrace }: { message: Message; traceId?: string; onTrace?: (id: string) => void; tools?: MessageTool[]; showReasoning: boolean; canEdit: boolean; onRegenerate: (message: Message) => void; onDelete: (message: Message) => void; onDownload: (path: string, name: string) => void }) {
   const reasoning = showReasoning ? m.parts.filter(p => p.type === 'reasoning').map(p => p.text).join('') : '';
   const text = textOf(m);
   const actions = canEdit && m.role !== 'tool' && m.role !== 'system' && <span className="message-actions">
@@ -79,7 +79,7 @@ export const MessageView = memo(function MessageView({ message: m, tools = [], s
     <button className="icon-button" type="button" title="删除此消息及后续消息" onClick={() => onDelete(m)}><Trash2 size={14}/></button>
   </span>;
   if (m.role === 'user') return <article id={`message-${m.seq}`} tabIndex={-1} className="message message-user"><div className="message-author">{actions}<time dateTime={m.createdAt}>{time(m.createdAt)}</time><strong>你</strong></div><div className="user-bubble">{text}<Attachments parts={m.parts} onDownload={onDownload}/></div></article>;
-  return <article id={`message-${m.seq}`} tabIndex={-1} className="message message-assistant"><span className="assistant-avatar"><LumenMark/></span><div className="assistant-content"><div className="message-author"><strong>{m.role === 'assistant' ? 'Lumen' : m.role === 'tool' ? m.name || '工具' : '系统'}</strong><time dateTime={m.createdAt}>{time(m.createdAt)}</time>{actions}</div>
+  return <article id={`message-${m.seq}`} tabIndex={-1} className="message message-assistant"><span className="assistant-avatar"><LumenMark/></span><div className="assistant-content"><div className="message-author"><strong>{m.role === 'assistant' ? 'Lumen' : m.role === 'tool' ? m.name || '工具' : '系统'}</strong><time dateTime={m.createdAt}>{time(m.createdAt)}</time>{actions}{m.role === 'assistant' && traceId && onTrace && <button type="button" className="trace-message-link" onClick={() => onTrace(traceId)}><GitBranch size={12}/> Trace</button>}</div>
     {reasoning && <details className="reasoning"><summary><ChevronRight size={14} className="details-chevron"/><Brain size={15}/> 思考过程</summary><div className="reasoning-text">{reasoning}</div></details>}
     {tools.map((tool, index) => <ToolView key={index} tool={tool} assistant={m}/>)}
     {text && (m.role === 'tool' ? <pre className="standalone-tool-result">{text}</pre> : <Markdown text={text}/>)}

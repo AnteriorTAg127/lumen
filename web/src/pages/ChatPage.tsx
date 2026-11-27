@@ -6,7 +6,7 @@ import { Modal } from '../components/Modal';
 import { Welcome } from '../components/Welcome';
 import { api } from '../lib/api';
 import type { AppSettings, ApprovalMode, ChatBody, ContentPartInput, Message, ModelRow, Persona, Session } from '../lib/types';
-import { errorText, type ChatController, type LiveTool } from '../store/useChat';
+import { errorText, type ChatController, type LiveTool, type TurnDiagnostic } from '../store/useChat';
 
 const modes: { id: ApprovalMode; name: string }[] = [{ id: 'auto', name: '自动' }, { id: 'ask', name: '询问审批' }, { id: 'read_only', name: '只读' }];
 const inlineImage = /^image\/(?:png|jpeg|gif|webp)$/i;
@@ -45,6 +45,24 @@ function associate(messages: Message[], liveTools: LiveTool[]) {
   return { owned, represented };
 }
 
+function diagnosticText(event: TurnDiagnostic): string {
+  switch (event.type) {
+    case 'routeChosen': return `${event.degraded ? '降级' : event.fromProviderId ? '换路' : '选路'}：${event.providerId} / ${event.modelId} · ${event.reason}`;
+    case 'routeChanged': return `${event.degraded ? '降级' : '换路'}：${event.to.providerId} / ${event.to.modelId} · ${event.reason}`;
+    case 'attemptFailed': {
+      const delay = event.delayMs ?? event.retryInMs;
+      const next = delay != null ? `；${delay} ms 后重试` : event.nextProviderId ? `；切换到 ${event.nextProviderId}${event.nextModelId ? ` / ${event.nextModelId}` : ''}` : '';
+      return `${event.providerId} / ${event.modelId}：${event.message}${next}`;
+    }
+    case 'retryScheduled': return `第 ${event.retryIndex} 次重试，${event.delayMs} ms 后 · ${event.providerId} · ${event.reason}`;
+    case 'budgetNotice': return `${event.message}（${budgetScope(event.scope)} · ${event.percent.toFixed(1)}%）`;
+    case 'budgetWarning': return event.limit > 0 ? `${budgetScope(event.scope)}预算已用 ${Math.round(100 * event.used / event.limit)}%（含预留 ${Math.round(100 * (event.used + event.reserved) / event.limit)}%） · ${event.action}` : `${budgetScope(event.scope)}预算已达上限 · ${event.action}`;
+    case 'streamInterrupted': return `${event.partial ? '流已中断，已保留部分输出' : '流已中断'} · ${event.reason}`;
+  }
+}
+const budgetScope = (scope: string) => ({ day: '日', month: '月', session: '会话' })[scope as 'day' | 'month' | 'session'] ?? scope;
+const persistedTrace = (message: Message) => message.meta && typeof message.meta === 'object' && !Array.isArray(message.meta) && typeof message.meta.traceId === 'string' ? message.meta.traceId || undefined : undefined;
+
 type Props = {
   session?: Session; chat: ChatController; right: boolean; onRight: (open: boolean) => void; models: ModelRow[]; personas: Persona[]; settings?: AppSettings;
   configurationError: string; onRetryConfiguration: () => void; onSession: (session: Session) => void;
@@ -59,6 +77,12 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const [personaOverride, setPersonaOverride] = useState('');
   const [mode, setMode] = useState<ApprovalMode>(modeOf);
   const [error, setError] = useState('');
+  const [requestedTrace, setRequestedTrace] = useState<{ id: string; sessionId?: string }>();
+  const traceSelection = requestedTrace?.sessionId === id ? requestedTrace : undefined;
+  const selectTrace = useCallback((traceId: string | undefined) => {
+    setRequestedTrace(traceId ? { id: traceId, sessionId: id } : undefined);
+    if (traceId) onRight(true);
+  }, [id, onRight]);
   const [readingFiles, setReadingFiles] = useState(false);
   const [scrolledUp, setScrolledUp] = useState(false);
   const [confirm, setConfirm] = useState<{ message: Message; action: 'remove' | 'regenerate' }>();
@@ -81,7 +105,7 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey);
   }, [approvalOpen, chat.streaming, chat.stopping, chat.stop, confirm, id, onRight]);
   useLayoutEffect(() => { if (area.current) { area.current.style.height = 'auto'; area.current.style.height = `${Math.min(area.current.scrollHeight, 200)}px`; } }, [text]);
-  useLayoutEffect(() => { if (autoScroll.current && flow.current) flow.current.scrollTop = flow.current.scrollHeight; }, [chat.messages, chat.failure, chat.tools]);
+  useLayoutEffect(() => { if (autoScroll.current && flow.current) flow.current.scrollTop = flow.current.scrollHeight; }, [chat.messages, chat.failure, chat.tools, chat.queuePosition, chat.diagnostics]);
   const jump = useCallback((seq: number) => {
     const message = chat.messages.find(m => m.seq === seq);
     const target = flow.current?.querySelector<HTMLElement>(`#message-${represented.get(seq) ?? seq}`)
@@ -191,8 +215,13 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
             const block = chat.context?.blocks.find(b => b.startSeq <= message.seq && b.endSeq >= message.seq);
             return <button key={message.foldedBlockId} data-folded-id={message.foldedBlockId} className="chat-folded" onClick={() => onRight(true)}><Layers3 size={15}/><span>{block ? `上下文摘要 ${block.ref}` : '部分消息已折叠'}</span><small>{block ? `m${String(block.startSeq).padStart(5,'0')} – m${String(block.endSeq).padStart(5,'0')}` : '在检查器中展开'}</small></button>;
           }
-          return represented.has(message.seq) ? null : <MessageView key={message.id} message={message} tools={owned.get(message.id)} showReasoning={settings?.showReasoning ?? true} canEdit={!blocked} onRegenerate={regenerate} onDelete={m => { setError(''); setConfirm({ message: m, action: 'remove' }); }} onDownload={download}/>;
+          return represented.has(message.seq) ? null : <MessageView key={message.id} message={message} tools={owned.get(message.id)} traceId={persistedTrace(message) ?? chat.traceByMessage[message.id]} onTrace={selectTrace} showReasoning={settings?.showReasoning ?? true} canEdit={!blocked} onRegenerate={regenerate} onDelete={m => { setError(''); setConfirm({ message: m, action: 'remove' }); }} onDownload={download}/>;
         })}</div>
+        {(chat.queuePosition !== undefined || chat.diagnostics.length > 0 || (chat.failure && chat.activeTraceId)) && <div className="trace-chat-diagnostics" role="log" aria-label="回合诊断">
+          {chat.queuePosition !== undefined && <p className="trace-notice">排队中 · 位置 {chat.queuePosition}</p>}
+          {chat.diagnostics.map((event, index) => <p key={`${event.turnId}-${index}`} className="trace-notice">{diagnosticText(event)}</p>)}
+          {chat.activeTraceId && <button className="trace-message-link" type="button" onClick={() => selectTrace(chat.activeTraceId)}>查看回合 Trace</button>}
+        </div>}
         {chat.failure && <div className="message-error" role="status"><CircleAlert size={16}/><span>{chat.failure}</span>{id && !chat.ownTurn && <button className="button secondary" onClick={() => void chat.reload(id)}><RotateCcw size={14}/> 重新读取</button>}</div>}
         {(chat.stopping || chat.recovering) && <div className="chat-progress" role="status"><span className="online-dot"/>{chat.stopping ? '已请求停止，正在等待确认…' : '正在核对已保存的消息…'}</div>}
       </div>
@@ -223,7 +252,7 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
         </form>{error && !confirm && <p className="error-label" role="alert">{error}</p>}<div className="composer-foot"><LockKeyhole size={11}/> {readingFiles ? '正在处理附件…' : '本地保存 · Shift + Enter 换行'}</div>
       </div>
     </section>
-    {right && <><button className="drawer-backdrop right-backdrop" aria-label="关闭检查器" onClick={() => onRight(false)}/><Inspector sessionId={id} context={chat.context} usage={chat.usage} tools={chat.tools} streaming={chat.streaming || chat.recovering} contextRevision={chat.contextRevision} onClose={() => onRight(false)} onContextChange={context => { if (id) chat.setContext(id, context); }} onRefreshMessages={async () => { if (id) await chat.refreshMessages(id); }} onJumpToMessage={seq => { jump(seq); }}/></>}
+    {right && <><button className="drawer-backdrop right-backdrop" aria-label="关闭检查器" onClick={() => onRight(false)}/><Inspector sessionId={id} context={chat.context} usage={chat.usage} tools={chat.tools} streaming={chat.streaming || chat.recovering} contextRevision={chat.contextRevision} traceRevision={chat.traceRevision} traceSelection={traceSelection} onSelectTrace={selectTrace} onClose={() => onRight(false)} onContextChange={context => { if (id) chat.setContext(id, context); }} onRefreshMessages={async () => { if (id) await chat.refreshMessages(id); }} onJumpToMessage={seq => { jump(seq); }}/></>}
     {confirm && !approvalOpen && <Modal title={confirm.action === 'remove' ? '删除消息' : '重新生成回复'} onClose={() => { if (!removing) { setConfirm(undefined); setError(''); } }} onEnter={() => void confirmAction()}><p className="muted">{confirm.action === 'remove' ? '该消息及其后的全部消息将被删除。' : '从这条回复重新生成会替换后续对话。'}</p>{error && <p className="error-label" role="alert">{error}</p>}<div className="modal-actions"><button data-focus className="button secondary" type="button" disabled={removing} onClick={() => { setConfirm(undefined); setError(''); }}>取消</button><button className={`button ${confirm.action === 'remove' ? 'danger' : 'primary'}`} type="button" disabled={removing || blocked} onClick={() => void confirmAction()}>{confirm.action === 'remove' ? '删除' : '重新生成'}</button></div></Modal>}
   </div>;
 }
