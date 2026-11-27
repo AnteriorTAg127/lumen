@@ -5,7 +5,7 @@
 //! 都可能变化的内容必须放在最后 —— 否则整段 system prompt 都会失去缓存收益。
 //!
 //! 段落顺序：
-//! 1. 人设/会话覆盖（最稳定，逐字不变）；
+//! 1. 人设正文（绑定模板或现有文本；模板若引用 `today`，前缀随当地日期变化）；
 //! 2. 能力说明 + 工具使用规范 + 工具清单；
 //! 3. 回答风格；
 //! 4. `## 当前状态`（时间、记忆、上下文、待办、工作区）。
@@ -19,9 +19,10 @@ use lumen_core::models::{
     AppSettings, Persona, Session, TodoStatus, ToolSpec, DEFAULT_PERSONA_PROMPT,
 };
 use lumen_core::time;
-use lumen_core::Result;
-use lumen_store::{MemoryFilter, Store};
+use lumen_core::{Error, Result};
+use lumen_store::{release_version, render_with_system, MemoryFilter, Store};
 use lumen_tools::ToolRegistry;
+use serde_json::{json, Map};
 
 /// 工具清单最多列出的数量，避免 system prompt 被工具说明淹没。
 const MAX_TOOL_LINES: usize = 40;
@@ -62,11 +63,95 @@ pub async fn build_system_prompt(
     settings: &AppSettings,
     registry: &ToolRegistry,
 ) -> Result<String> {
-    let stable = stable_prefix(session, persona);
+    let stable = match render_bound_persona(store, session, persona, settings).await? {
+        Some(rendered) => rendered,
+        None => stable_prefix(session, persona),
+    };
     let specs = registry.specs_for(&persona.allowed_tools);
     let capability = render_capability(&specs);
     let dynamic = render_dynamic(store, config, session, settings).await;
     Ok(render_prompt(&stable, &capability, &dynamic))
+}
+
+/// 渲染会话或人设绑定；仅缺失发布/模板时回落到原始前缀。
+async fn render_bound_persona(
+    store: &Store,
+    session: &Session,
+    persona: &Persona,
+    settings: &AppSettings,
+) -> Result<Option<String>> {
+    let (binding, resolved) = match store.resolve_binding(&session.id, Some(&persona.id)).await {
+        Ok(Some((binding, template))) => (binding, Some(template)),
+        Ok(None) => return Ok(None),
+        Err(error @ (Error::NotFound(_) | Error::BadRequest(_))) => {
+            // resolve_binding also loads a version, so an unpublished binding or
+            // dangling release can fail before it returns the binding metadata.
+            let Some(binding) = store
+                .get_binding(Some(&session.id), Some(&persona.id))
+                .await?
+            else {
+                return if matches!(error, Error::NotFound(_)) {
+                    Ok(None)
+                } else {
+                    Err(error)
+                };
+            };
+            if matches!(error, Error::BadRequest(_)) {
+                if binding.version.is_none()
+                    && store
+                        .release_of(&binding.template_name)
+                        .await?
+                        .stable_version
+                        == 0
+                {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+            (binding, None)
+        }
+        Err(error) => return Err(error),
+    };
+
+    let name = &binding.template_name;
+    let version = match binding.version {
+        Some(version) => version,
+        None => {
+            let release = match store.release_of(name).await {
+                Ok(release) => release,
+                Err(Error::NotFound(_)) => {
+                    // No version remains under this name. Use the version from
+                    // the resolve snapshot if available, not the no-release sentinel.
+                    tracing::warn!(template = %name, version = ?resolved.as_ref().map(|t| t.version), "模板缺失，回落人设");
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            if release.stable_version == 0 {
+                return Ok(None);
+            }
+            release_version(name, &session.id, &release)
+        }
+    };
+    let template = match store.get_template(name, version).await {
+        Ok(template) => template,
+        Err(Error::NotFound(_)) => {
+            tracing::warn!(template = %name, version, "模板缺失，回落人设");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+
+    let system_vars = Map::from_iter([
+        ("session_id".into(), json!(session.id)),
+        ("persona_name".into(), json!(persona.name)),
+        (
+            "today".into(),
+            json!(time::local_date(&settings.timezone, chrono::Utc::now())),
+        ),
+        ("timezone".into(), json!(settings.timezone)),
+    ]);
+    render_with_system(&template, &binding.vars, &system_vars).map(Some)
 }
 
 /// 纯函数：把四段拼成最终 prompt（便于单测顺序与分隔）。

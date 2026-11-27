@@ -591,13 +591,8 @@ impl Supervisor<'_> {
                 }
             }
         }
-        let agent = AgentService {
-            store: service.store.clone(),
-            config: service.config.clone(),
-            registry,
-            approvals: Arc::clone(&service.approvals),
-            knowledge: Arc::new(std::sync::OnceLock::new()),
-        };
+        let mut agent = AgentService::new(service.store.clone(), service.config.clone(), registry);
+        agent.approvals = Arc::clone(&service.approvals);
         let scopes = if work.task.write_scopes.is_empty() {
             "（无）".to_owned()
         } else {

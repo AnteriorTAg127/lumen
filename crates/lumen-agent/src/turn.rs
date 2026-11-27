@@ -21,16 +21,17 @@ use futures_util::StreamExt;
 use lumen_core::events::ChatEvent;
 use lumen_core::models::{
     AppSettings, ApprovalDecision, ApprovalMode, ApprovalRequest, ContentPart, Message,
-    MessageStatus, Persona, Provider, ProviderKind, Role, Session, ToolCall, Usage,
+    MessageStatus, Persona, ProviderKind, Role, Session, ToolCall, TraceStatus, Usage,
 };
 use lumen_core::{ids, time, tokens, Error, Result};
-use lumen_llm::{resolve_model, stream_chat, ChatRequest, StreamEvent};
+use lumen_llm::{ChatRequest, StreamEvent};
 use lumen_store::Store;
 use lumen_tools::{ToolContext, ToolOutput};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::context::ContextManager;
+use crate::governance::{estimate_prompt, ChainPlan, TurnGovernor, TurnTraceHandle};
 use crate::prompt;
 use crate::{AgentContextOps, AgentService, ApprovalHub, TurnOutcome, TurnRequest};
 
@@ -51,9 +52,47 @@ pub async fn run_turn(
     req: TurnRequest,
     tx: mpsc::Sender<ChatEvent>,
 ) -> Result<TurnOutcome> {
-    let session_id = req.session_id.clone();
-    match drive(svc, &req, &tx).await {
-        Ok(outcome) => Ok(outcome),
+    let session_id = req.session_id.trim().to_owned();
+    let trace_id = ids::new_id();
+    let result = async {
+        if session_id.is_empty() {
+            return Err(Error::bad_request("缺少 sessionId"));
+        }
+        let session = svc.store.get_session(&session_id).await?;
+        let mut trace = TurnTraceHandle::begin(&svc.store, &session_id, &trace_id).await?;
+        let outcome = drive(svc, &req, &tx, session, &mut trace).await;
+        let (status, code) = match &outcome {
+            Ok(outcome) if outcome.canceled => (TraceStatus::Canceled, None),
+            Ok(_) => (TraceStatus::Complete, None),
+            Err(err) => (TraceStatus::Error, Some(err.code())),
+        };
+        let finished = trace.finish(&svc.store, status, code).await;
+        if let Err(err) = finished {
+            tracing::warn!(error = %err, "回合 Trace 定稿失败");
+        }
+        outcome
+    }
+    .await;
+    match result {
+        Ok(outcome) => {
+            let _ = tx
+                .send(ChatEvent::TurnFinished {
+                    trace_id: trace_id.clone(),
+                    session_id: session_id.clone(),
+                    message_id: outcome.message_id.clone(),
+                    status: if outcome.canceled {
+                        "canceled"
+                    } else {
+                        "complete"
+                    }
+                    .into(),
+                    usage: Some(outcome.usage.clone()),
+                    error: None,
+                    steps: outcome.steps as u32,
+                })
+                .await;
+            Ok(outcome)
+        }
         Err(err) => {
             tracing::warn!(session = %session_id, error = %err, "回合失败");
             let _ = tx
@@ -64,6 +103,7 @@ pub async fn run_turn(
                 .await;
             let _ = tx
                 .send(ChatEvent::TurnFinished {
+                    trace_id: trace_id.clone(),
                     session_id: session_id.clone(),
                     message_id: String::new(),
                     status: "error".to_string(),
@@ -116,7 +156,7 @@ impl<'a> Sink<'a> {
     }
 
     fn is_closed(&self) -> bool {
-        self.closed
+        self.closed || self.tx.is_closed()
     }
 }
 
@@ -130,56 +170,27 @@ async fn drive(
     svc: &AgentService,
     req: &TurnRequest,
     tx: &mpsc::Sender<ChatEvent>,
+    mut session: Session,
+    trace: &mut TurnTraceHandle,
 ) -> Result<TurnOutcome> {
     let mut sink = Sink::new(tx);
-    let turn_id = ids::new_id();
-    let session_id = req.session_id.trim().to_string();
-    if session_id.is_empty() {
-        return Err(Error::bad_request("缺少 sessionId"));
-    }
-
-    // ---- 1. 读取会话、设置、人设、提供商、模型 -------------------------
-    let mut session = svc.store.get_session(&session_id).await?;
+    let turn_id = trace.id.clone();
+    let session_id = session.id.clone();
     let settings = svc.store.app_settings().await?;
     let persona = resolve_persona(svc, req, &session, &settings).await?;
-    let provider = resolve_provider(svc, req, &session, &settings).await?;
-    if !provider.enabled {
-        return Err(Error::bad_request(format!(
-            "提供商「{}」已禁用，请先在设置中启用",
-            provider.name
-        )));
-    }
-    if provider.kind != ProviderKind::Mock
-        && provider.api_key.as_deref().unwrap_or("").trim().is_empty()
-    {
-        return Err(Error::bad_request(format!(
-            "提供商「{}」未配置 API Key",
-            provider.name
-        )));
-    }
-    let model_id = req
-        .model_id
-        .clone()
-        .or_else(|| session.model_id.clone())
-        .or_else(|| settings.default_model_id.clone())
-        .unwrap_or_default();
-    let model = resolve_model(&provider, &model_id)?;
     let approval_mode = effective_approval_mode(req.approval_mode, &persona);
 
-    // ---- 2. 重新生成：先删掉目标消息及其之后的内容 ---------------------
-    if let Some(message_id) = req.regenerate_message_id.as_deref() {
+    // Validate the initial route over the history that will actually be sent.
+    let regenerate_from = if let Some(message_id) = req.regenerate_message_id.as_deref() {
         let target = svc.store.get_message(message_id).await?;
         if target.session_id != session_id {
             return Err(Error::bad_request("要重新生成的消息不属于该会话"));
         }
-        svc.store
-            .delete_messages_from(&session_id, target.seq)
-            .await?;
-    }
-
-    // ---- 3. 写入用户消息 ----------------------------------------------
-    let user_seq = svc.store.next_message_seq(&session_id).await?;
-    let mut user_message = Message::new(&session_id, user_seq, Role::User);
+        Some(target.seq)
+    } else {
+        None
+    };
+    let mut user_message = Message::new(&session_id, 0, Role::User);
     if !req.text.trim().is_empty() {
         user_message.parts.push(ContentPart::text(req.text.clone()));
     }
@@ -190,24 +201,6 @@ async fn drive(
         return Err(Error::bad_request("消息内容为空"));
     }
     user_message.token_estimate = user_message.estimate_tokens();
-    let user_message = svc.store.insert_message(user_message).await?;
-    svc.store
-        .touch_session(&session_id, &time::now_iso())
-        .await?;
-
-    let assistant_id = ids::new_id();
-    sink.send(ChatEvent::TurnStarted {
-        turn_id: turn_id.clone(),
-        session_id: session_id.clone(),
-        user_message: Some(user_message.clone()),
-        assistant_message_id: assistant_id.clone(),
-    })
-    .await;
-    sink.send(ChatEvent::MessageCreated {
-        message: user_message.clone(),
-    })
-    .await;
-
     // ---- 4. 组装 system prompt ---------------------------------------
     let system = prompt::build_system_prompt(
         &svc.store,
@@ -220,14 +213,48 @@ async fn drive(
     .await?;
     let tool_specs = svc.registry.specs_for(&persona.allowed_tools);
 
-    // ---- 5. 工具循环 --------------------------------------------------
     let max_steps = (settings.max_turn_steps as usize).clamp(1, MAX_STEPS_CAP);
+    let mut initial_history = svc.store.visible_messages(&session_id).await?;
+    initial_history.retain(|message| regenerate_from.is_none_or(|seq| message.seq < seq));
+    initial_history.push(user_message.clone());
+    let input0 = estimate_prompt(&system, &initial_history, &tool_specs);
+    let plan = ChainPlan::resolve(&svc.store, &session, &persona, &settings, req, input0).await?;
+    let governor = TurnGovernor::new(&svc.store, &session_id, &plan, &svc.governance_cooldowns);
+    let initial_tools = !tool_specs.is_empty() && max_steps > 1;
+    plan.validate_initial(initial_tools, input0, &initial_history, persona.max_tokens)?;
+    let (initial_provider, initial_model) = plan.first(ChainPlan::phase(0, initial_tools))?;
+    if let Some(seq) = regenerate_from {
+        svc.store.delete_messages_from(&session_id, seq).await?;
+    }
+    user_message.seq = svc.store.next_message_seq(&session_id).await?;
+    let user_message = svc.store.insert_message(user_message).await?;
+    svc.store
+        .touch_session(&session_id, &time::now_iso())
+        .await?;
+
+    let assistant_id = ids::new_id();
+    sink.send(ChatEvent::TurnStarted {
+        turn_id: turn_id.clone(),
+        trace_id: turn_id.clone(),
+        session_id: session_id.clone(),
+        user_message: Some(user_message.clone()),
+        assistant_message_id: assistant_id.clone(),
+    })
+    .await;
+    sink.send(ChatEvent::MessageCreated {
+        message: user_message.clone(),
+    })
+    .await;
+
     let mut usage = Usage::default();
     let mut steps = 0usize;
     let mut canceled = false;
     let mut created_blocks: Vec<String> = Vec::new();
     let mut last_assistant: Option<Message> = None;
 
+    let mut force_final = false;
+    let mut last_target = (initial_provider.clone(), initial_model.clone());
+    let cancel = || req.is_canceled();
     for step in 0..max_steps {
         if sink.is_closed() || req.is_canceled() {
             canceled = true;
@@ -236,12 +263,18 @@ async fn drive(
 
         // 每步重新读取可见历史：上一轮的工具结果已经落库。
         let history = svc.store.visible_messages(&session_id).await?;
+        let tools_available = !force_final && !tool_specs.is_empty() && step + 1 < max_steps;
+        let (_, model) = plan.first(ChainPlan::phase(step, tools_available))?;
         let request = ChatRequest {
-            provider: provider.clone(),
+            provider: last_target.0.clone(),
             model: model.clone(),
             system: system.clone(),
             messages: history,
-            tools: tool_specs.clone(),
+            tools: if tools_available {
+                tool_specs.clone()
+            } else {
+                Vec::new()
+            },
             temperature: persona.temperature,
             top_p: persona.top_p,
             max_tokens: persona.max_tokens,
@@ -255,6 +288,7 @@ async fn drive(
             assistant.id = assistant_id.clone();
         }
         assistant.status = MessageStatus::Streaming;
+        assistant.meta = serde_json::json!({"traceId":turn_id});
         assistant.model = Some(model.id.clone());
         let mut assistant = svc.store.insert_message(assistant).await?;
         sink.send(ChatEvent::MessageCreated {
@@ -266,22 +300,15 @@ async fn drive(
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut calls: Vec<ToolCall> = Vec::new();
-        let mut step_usage = Usage::default();
         let mut last_flush = Instant::now();
         let mut pending_chars = 0usize;
-        let mut stream = stream_chat(request);
-        // 本地计时：提供商没报 ttft/duration 时（例如 Mock）也能算出真实吞吐。
-        let stream_started = Instant::now();
-        let mut first_token_at: Option<Instant> = None;
-
+        let (mut stream, stats) = governor
+            .step_stream(step, request, tools_available, trace, tx, &cancel)
+            .await?;
+        let mut stream_error = None;
         while let Some(item) = stream.next().await {
-            if sink.is_closed() || req.is_canceled() {
-                canceled = true;
-                break;
-            }
             match item {
                 Ok(StreamEvent::Text(delta)) => {
-                    first_token_at.get_or_insert_with(Instant::now);
                     pending_chars += delta.chars().count();
                     text.push_str(&delta);
                     sink.send(ChatEvent::TextDelta {
@@ -291,7 +318,6 @@ async fn drive(
                     .await;
                 }
                 Ok(StreamEvent::Reasoning(delta)) => {
-                    first_token_at.get_or_insert_with(Instant::now);
                     reasoning.push_str(&delta);
                     sink.send(ChatEvent::ReasoningDelta {
                         message_id: assistant.id.clone(),
@@ -336,31 +362,25 @@ async fn drive(
                     })
                     .await;
                 }
-                Ok(StreamEvent::Usage(mut reported)) => {
-                    reported.finalize();
-                    accumulate_usage(&mut step_usage, &reported);
-                }
+                Ok(StreamEvent::UsageSnapshot(_) | StreamEvent::Usage(_)) => {}
                 Ok(StreamEvent::Finish { reason }) => {
                     tracing::debug!(reason = %reason, step, "模型流结束");
                     break;
                 }
                 Err(err) => {
-                    // 已产出的内容保留下来，标记为错误消息后向上返回。
-                    assistant.parts = parts_from(&reasoning, &text);
-                    assistant.tool_calls = calls.clone();
-                    assistant.status = MessageStatus::Error;
-                    assistant.error = Some(err.to_string());
-                    assistant.token_estimate = assistant.estimate_tokens();
-                    let saved = svc.store.update_message(assistant.clone()).await?;
-                    sink.send(ChatEvent::MessageUpdated { message: saved })
-                        .await;
-                    return Err(err);
+                    stream_error = Some(err);
+                    break;
                 }
             }
 
             // 节流落库，前端能看到进度又不会写爆库。
             if pending_chars >= FLUSH_CHARS || last_flush.elapsed() >= FLUSH_INTERVAL {
-                flush_message(svc, &mut assistant, &reasoning, &text, &calls).await?;
+                if let Err(err) = flush_message(svc, &mut assistant, &reasoning, &text, &[]).await {
+                    stream_error = Some(err);
+                    // Drain so the in-flight attempt always gets settled.
+                    while stream.next().await.is_some() {}
+                    break;
+                }
                 sink.send(ChatEvent::MessageUpdated {
                     message: assistant.clone(),
                 })
@@ -370,18 +390,50 @@ async fn drive(
             }
         }
 
+        drop(stream);
         steps = step + 1;
-
-        // 补上本地测得的耗时与首 token 时间，保证 Mock 也有吞吐数字。
-        let elapsed_ms = stream_started.elapsed().as_millis() as u64;
-        if step_usage.duration_ms.unwrap_or(0) == 0 {
-            step_usage.duration_ms = Some(elapsed_ms);
+        let (step_usage, attempt_usage, governed, last_model, step_canceled) = {
+            let stats = stats.lock();
+            (
+                stats.usage.clone(),
+                stats.total_usage.clone(),
+                stats.result.clone(),
+                stats.last_model.clone(),
+                stats.canceled,
+            )
+        };
+        canceled |= step_canceled || sink.is_closed() || req.is_canceled();
+        if let Some(model) = last_model {
+            assistant.model = Some(model.id);
         }
-        if step_usage.ttft_ms.is_none() {
-            step_usage.ttft_ms =
-                first_token_at.map(|at| at.duration_since(stream_started).as_millis() as u64);
+        if let Some(governed) = governed {
+            last_target = (governed.provider, governed.model);
         }
-        step_usage.finalize();
+        if !tools_available || canceled || stream_error.is_some() {
+            calls.clear();
+        }
+        if let Some(err) = stream_error {
+            assistant.parts = parts_from(&reasoning, &text);
+            assistant.tool_calls.clear();
+            assistant.usage = Some(step_usage);
+            assistant.status = MessageStatus::Error;
+            assistant.error = Some(err.to_string());
+            assistant.token_estimate = assistant.estimate_tokens();
+            let saved = svc.store.update_message(assistant).await?;
+            sink.send(ChatEvent::MessageUpdated { message: saved })
+                .await;
+            return Err(err);
+        }
+        accumulate_usage(&mut usage, &attempt_usage);
+        if plan.phased() && tools_available && calls.is_empty() && !canceled {
+            force_final = true;
+            assistant.status = MessageStatus::Complete;
+            assistant.usage = Some(step_usage);
+            let saved = svc.store.update_message(assistant).await?;
+            sink.send(ChatEvent::MessageUpdated { message: saved })
+                .await;
+            continue;
+        }
 
         // 收尾本步：落库 + 发事件
         assistant.parts = parts_from(&reasoning, &text);
@@ -410,7 +462,6 @@ async fn drive(
             usage: step_usage.clone(),
         })
         .await;
-        accumulate_usage(&mut usage, &step_usage);
         last_assistant = Some(assistant.clone());
 
         if calls.is_empty() {
@@ -423,6 +474,7 @@ async fn drive(
                 canceled = true;
                 break;
             }
+            let tool_started = tokio::time::Instant::now();
             let exec = execute_tool(
                 svc,
                 &session,
@@ -432,7 +484,23 @@ async fn drive(
                 &assistant.id,
                 call,
             )
-            .await?;
+            .await;
+            let tool_status = if exec.as_ref().is_ok_and(|exec| !exec.output.is_error) {
+                "ok"
+            } else {
+                "error"
+            };
+            trace.span(
+                "tool",
+                tool_started,
+                tool_status,
+                serde_json::json!({"step":step,"tool":if svc.registry.get(&call.name).is_some() {
+                    call.name.as_str()
+                } else {
+                    "unknown"
+                }}),
+            );
+            let exec = exec?;
 
             let tool_seq = svc.store.next_message_seq(&session_id).await?;
             let mut tool_message = Message::new(&session_id, tool_seq, Role::Tool);
@@ -480,7 +548,8 @@ async fn drive(
         } else {
             MessageStatus::Complete
         };
-        placeholder.model = Some(model.id.clone());
+        placeholder.model = Some(last_target.1.id.clone());
+        placeholder.meta = serde_json::json!({"traceId":turn_id});
         last_assistant = Some(svc.store.insert_message(placeholder).await?);
     }
     let mut final_message = last_assistant
@@ -488,11 +557,9 @@ async fn drive(
         .ok_or_else(|| Error::internal("回合没有产生任何助手消息"))?;
 
     usage.finalize();
-    usage.cost_usd = usage.price(&model);
     if usage.total_tokens == 0 {
-        usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+        usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
     }
-    final_message.usage = Some(usage.clone());
     final_message.token_estimate = final_message.estimate_tokens();
     if canceled {
         final_message.status = MessageStatus::Cancelled;
@@ -510,20 +577,6 @@ async fn drive(
     })
     .await;
 
-    let event = svc
-        .store
-        .new_usage_event(
-            &session_id,
-            Some(final_message.id.clone()),
-            &provider.id,
-            &model.id,
-            &usage,
-        )
-        .await;
-    if let Err(err) = svc.store.insert_usage_event(event).await {
-        tracing::warn!(error = %err, "写入用量事件失败");
-    }
-
     // ---- 7. 上下文状态 -------------------------------------------------
     let manager = ContextManager::new(svc.store.clone(), svc.config.clone());
     let system_tokens = tokens::estimate_tokens(&system);
@@ -535,13 +588,25 @@ async fn drive(
     }
 
     // ---- 8. 自动折叠 ---------------------------------------------------
-    let auto_block = manager
-        .auto_compact_if_needed(&session_id, &model, &persona, &settings)
-        .await
-        .unwrap_or_else(|err| {
+    let (provider, model) = last_target;
+    let auto_block = if !canceled && persona.auto_compact {
+        let started = tokio::time::Instant::now();
+        let result = manager
+            .auto_compact_if_needed(&session_id, &model, &persona, &settings)
+            .await;
+        trace.span(
+            "compact",
+            started,
+            if result.is_ok() { "ok" } else { "error" },
+            serde_json::json!({}),
+        );
+        result.unwrap_or_else(|err| {
             tracing::warn!(error = %err, "自动折叠失败");
             None
-        });
+        })
+    } else {
+        None
+    };
     if let Some(block) = auto_block {
         created_blocks.push(block.id.clone());
         sink.send(ChatEvent::BlockCreated {
@@ -557,9 +622,10 @@ async fn drive(
     }
 
     // ---- 9. 记忆提取 ---------------------------------------------------
-    if settings.memory_auto_extract && provider.kind != ProviderKind::Mock {
+    if !canceled && settings.memory_auto_extract && provider.kind != ProviderKind::Mock {
+        let started = tokio::time::Instant::now();
         let assistant_text = final_message.text();
-        match crate::memory::extract_memories(
+        let result = crate::memory::extract_memories(
             &svc.store,
             &provider,
             &model,
@@ -567,8 +633,14 @@ async fn drive(
             &user_message.text(),
             &assistant_text,
         )
-        .await
-        {
+        .await;
+        trace.span(
+            "memory",
+            started,
+            if result.is_ok() { "ok" } else { "error" },
+            serde_json::json!({}),
+        );
+        match result {
             Ok(count) if count > 0 => {
                 if let Ok(status) = manager
                     .status_with_system(&session_id, Some(system_tokens))
@@ -623,18 +695,6 @@ async fn drive(
             });
         }
     }
-
-    // ---- 11. 结束 ------------------------------------------------------
-    let status = if canceled { "canceled" } else { "complete" };
-    sink.send(ChatEvent::TurnFinished {
-        session_id: session_id.clone(),
-        message_id: final_message.id.clone(),
-        status: status.to_string(),
-        usage: Some(usage.clone()),
-        error: None,
-        steps: steps as u32,
-    })
-    .await;
 
     Ok(TurnOutcome {
         message_id: final_message.id,
@@ -933,28 +993,6 @@ async fn resolve_persona(
         .unwrap_or_else(|_| Persona::builtin_default()))
 }
 
-async fn resolve_provider(
-    svc: &AgentService,
-    req: &TurnRequest,
-    session: &Session,
-    settings: &AppSettings,
-) -> Result<Provider> {
-    let candidate = req
-        .provider_id
-        .clone()
-        .or_else(|| session.provider_id.clone())
-        .or_else(|| settings.default_provider_id.clone());
-    let Some(id) = candidate else {
-        return Err(Error::bad_request(
-            "未配置提供商：请先在设置中添加并启用一个提供商",
-        ));
-    };
-    svc.store
-        .get_provider(&id)
-        .await
-        .map_err(|err| Error::bad_request(format!("提供商不可用：{err}")))
-}
-
 /// 生效的审批模式：请求未显式指定（Auto）时沿用会话人设的配置。
 fn effective_approval_mode(requested: ApprovalMode, persona: &Persona) -> ApprovalMode {
     match requested {
@@ -1001,13 +1039,17 @@ async fn flush_message(
     Ok(())
 }
 
-fn accumulate_usage(total: &mut Usage, step: &Usage) {
-    total.prompt_tokens += step.prompt_tokens;
-    total.completion_tokens += step.completion_tokens;
-    total.cached_tokens += step.cached_tokens;
-    total.cache_write_tokens += step.cache_write_tokens;
-    total.reasoning_tokens += step.reasoning_tokens;
-    total.total_tokens += step.total_tokens;
+pub(crate) fn accumulate_usage(total: &mut Usage, step: &Usage) {
+    total.prompt_tokens = total.prompt_tokens.saturating_add(step.prompt_tokens);
+    total.completion_tokens = total
+        .completion_tokens
+        .saturating_add(step.completion_tokens);
+    total.cached_tokens = total.cached_tokens.saturating_add(step.cached_tokens);
+    total.cache_write_tokens = total
+        .cache_write_tokens
+        .saturating_add(step.cache_write_tokens);
+    total.reasoning_tokens = total.reasoning_tokens.saturating_add(step.reasoning_tokens);
+    total.total_tokens = total.total_tokens.saturating_add(step.total_tokens);
     total.cost_usd += step.cost_usd;
     if let Some(ttft) = step.ttft_ms {
         total.ttft_ms = Some(total.ttft_ms.unwrap_or(0) + ttft);
@@ -1162,13 +1204,18 @@ mod tests {
         assert_ne!(updated.title, "新会话");
         assert!(!updated.title.is_empty());
 
-        // 用量事件落库。
-        let usage = svc
+        // 新回合仅使用尝试账本，避免重复记费。
+        assert!(assistant.usage.is_some());
+        let attempts = svc
             .store
-            .usage_for_message(&outcome.message_id)
+            .list_attempts(lumen_store::AttemptFilter {
+                session_id: Some(session.id.clone()),
+                ..Default::default()
+            })
             .await
             .expect("查询用量");
-        assert!(usage.is_some());
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome.as_deref(), Some("ok"));
     }
 
     #[tokio::test]

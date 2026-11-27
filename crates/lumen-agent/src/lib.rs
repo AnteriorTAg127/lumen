@@ -24,6 +24,7 @@ use tokio::sync::mpsc;
 
 pub mod approvals;
 pub mod context;
+pub mod governance;
 pub mod knowledge;
 pub mod memory;
 pub mod prompt;
@@ -45,6 +46,8 @@ pub struct TurnRequest {
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
     pub persona_id: Option<String>,
+    pub routing_mode: Option<lumen_core::models::RoutingMode>,
+    pub task_tags: Vec<String>,
     pub approval_mode: ApprovalMode,
     /// 重新生成：删除该消息及其之后的所有消息，再从该位置重新跑。
     pub regenerate_message_id: Option<String>,
@@ -80,13 +83,22 @@ pub struct TurnOutcome {
     pub created_blocks: Vec<String>,
 }
 
-/// Agent 服务：无状态外壳，所有状态都在 store / 审批中心里。
+/// 启动时恢复的尝试、探针和 Trace 数目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GovernanceRecovery {
+    pub attempts: usize,
+    pub provider_health: usize,
+    pub traces: usize,
+}
+
+/// Agent 服务：保存共享服务句柄及进程内 Retry-After 水位。
 #[derive(Clone)]
 pub struct AgentService {
     pub store: Store,
     pub config: AppConfig,
     pub registry: ToolRegistry,
     pub approvals: Arc<ApprovalHub>,
+    governance_cooldowns: Arc<governance::Cooldowns>,
     /// 回合结束后的知识库钩子（可选；未挂载时不做记忆关联）。
     pub knowledge: Arc<std::sync::OnceLock<Arc<crate::knowledge::KnowledgeService>>>,
 }
@@ -98,6 +110,7 @@ impl AgentService {
             config,
             registry,
             approvals: Arc::new(ApprovalHub::new()),
+            governance_cooldowns: Arc::default(),
             knowledge: Arc::new(std::sync::OnceLock::new()),
         }
     }
@@ -132,6 +145,19 @@ impl AgentService {
         tx: mpsc::Sender<ChatEvent>,
     ) -> Result<TurnOutcome> {
         turn::run_turn(self, req, tx).await
+    }
+
+    /// 在服务开始接收请求前恢复上次遗留的治理状态。
+    pub async fn recover_governance(&self) -> Result<GovernanceRecovery> {
+        let now = chrono::Utc::now();
+        Ok(GovernanceRecovery {
+            attempts: self.store.recover_inflight(now).await?,
+            provider_health: self
+                .store
+                .recover_orphaned_provider_probes(now.timestamp_millis())
+                .await?,
+            traces: self.store.recover_orphaned_traces().await?,
+        })
     }
 
     // ------------------------------------------------------------------
