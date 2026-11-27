@@ -7,6 +7,8 @@ use crate::db::{bool_to_i64, from_json, i64_to_bool, json, Store};
 #[derive(Debug, Clone, Default)]
 pub struct SessionFilter {
     pub include_archived: bool,
+    /// 是否包含队友内部会话（`teammates.session_id`）。默认排除，侧栏只该看到根会话。
+    pub include_internal: bool,
     pub query: Option<String>,
     pub limit: i64,
     pub offset: i64,
@@ -115,6 +117,7 @@ impl Store {
             let sql = format!(
                 "{SELECT_SESSION}
                  WHERE (?1 = 1 OR s.status <> 'archived')
+                   AND (?6 = 1 OR NOT EXISTS (SELECT 1 FROM teammates t WHERE t.session_id = s.id))
                    AND (?2 = '' OR s.title LIKE ?3 OR s.last_message_at IS NOT NULL AND s.id IN (
                         SELECT DISTINCT m.session_id FROM messages m WHERE m.parts LIKE ?3
                    ))
@@ -124,7 +127,14 @@ impl Store {
             let mut stmt = conn.prepare(&sql).map_err(crate::db::db_err)?;
             let rows = stmt
                 .query_map(
-                    params![include_archived, q, like, limit, filter.offset],
+                    params![
+                        include_archived,
+                        q,
+                        like,
+                        limit,
+                        filter.offset,
+                        filter.include_internal
+                    ],
                     row_to_session,
                 )
                 .map_err(crate::db::db_err)?;

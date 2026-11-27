@@ -821,6 +821,8 @@ impl Store {
         exclude_internal: bool,
     ) -> Result<Vec<Session>> {
         if !exclude_internal {
+            let mut filter = filter;
+            filter.include_internal = true;
             return self.list_sessions(filter).await;
         }
         self.call(move |conn| {

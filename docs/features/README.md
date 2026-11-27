@@ -18,6 +18,17 @@ Web 版已经把「对话 + 工具 + 上下文 + 记忆 + 会话 + wasm 插件�
 
 D（插件生态深化）、F（协作与多设备）、G（工程化收尾）本轮不做独立文档，但 A 的桌面壳会给 D 留出前端扩展点，G 的 CI 产包会随 A 一起落地。
 
+## 进度（2026-11-28）
+
+| 里程碑 | 状态 | 证据 |
+| --- | --- | --- |
+| M1 桌面壳 + MCP + 两阶段写文件 | ✅ 完成（`v0.2.0-m1`） | `crates/lumen-mcp`、`desktop/`、`scripts/smoke.sh` 64 项、`docs/API.md` |
+| M2 编排（B） | ✅ 完成 | 8 表 + `lumen-agent/src/teams`、25 个端到端接口、30 秒调度器、`/teams` 页面、smoke 编排 12 项 |
+| M3 记忆与知识库（C） | ✅ 完成 | 5 表 + `knowledge` 存储/服务、13 个接口、5 个知识工具、`/knowledge` 页面、smoke 知识 7 项 |
+| M4 成本与可靠性（E） | ⏳ 未开始 | 设计见 [cost-reliability.md](cost-reliability.md) |
+
+`SCHEMA_VERSION` 当前为 3（v1 + B + C）；E 落地时按既定编号直接用 4，不重排已发布条目。
+
 ## 里程碑
 
 - **M1 桌面壳可用**：Tauri 2 壳 + 托盘 + 全局快捷键 + 单实例 + 自动拉起内嵌服务；`lumen` 二进制作为 sidecar。

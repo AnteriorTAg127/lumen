@@ -756,7 +756,23 @@ impl Supervisor<'_> {
             if message.role == Role::User {
                 message.meta =
                     json!({"runId": run.id,"taskId": work.task.id,"teammateId": work.teammate.id});
+                self.service.store.update_message(message.clone()).await?;
             }
+        }
+        // 文本/推理增量只在持久层有价值：逐帧包一层 SessionUpdated 会把 SSE 灌爆
+        // （一趟三任务的运行能产出几百帧）。这里只转发结构性事件。
+        if !matches!(
+            event.name(),
+            "turn_started"
+                | "turn_finished"
+                | "message_created"
+                | "tool_started"
+                | "tool_finished"
+                | "approval_required"
+                | "approval_resolved"
+                | "error"
+        ) {
+            return Ok(());
         }
         let mut session = work.session.clone();
         session.meta = json!({"runId": run.id,"teammateId": work.teammate.id,"taskId": work.task.id,"event": event});

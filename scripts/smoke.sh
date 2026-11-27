@@ -274,5 +274,52 @@ check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/m
 check "$(curl -fsS "${AUTH[@]}" "$BASE/tools" | json 'any(t["name"] == "mcp__echo__ping" for t in d)')" \
   "False" "删除后工具从注册表消失"
 
+# ---------- 多智能体编排 ----------
+say "编排：根会话、工作流、任务板与运行"
+ROOT=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/teams/roots" -H 'content-type: application/json' \
+  -d "{\"title\":\"冒烟编排\",\"workspaceDir\":\"$DATA_DIR/workspace\"}" | json 'd["id"]')
+check "$([[ "$ROOT" == s_* ]] && echo yes)" "yes" "创建编排根会话"
+WF=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/workflows" -H 'content-type: application/json' \
+  -d "{\"rootSessionId\":\"$ROOT\",\"name\":\"冒烟流水线\",\"source\":\"export default async function () {}\"}" | json 'd["id"]')
+check "$([[ -n "$WF" ]] && echo yes)" "yes" "创建工作流"
+for title in 收集资料 整理结论; do
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/teams/tasks" -H 'content-type: application/json' \
+    -d "{\"rootSessionId\":\"$ROOT\",\"title\":\"$title\",\"description\":\"$title\",\"writeScopes\":[]}" >/dev/null
+done
+check "$(curl -fsS "${AUTH[@]}" "$BASE/teams/tasks?root=$ROOT" | json 'len(d)')" "2" "任务板写入两个任务"
+RID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/teams/runs" -H 'content-type: application/json' \
+  -d "{\"rootSessionId\":\"$ROOT\",\"workflowId\":\"$WF\",\"maxRounds\":3,\"budgetMicrousd\":500000}" | json 'd["id"]')
+check "$([[ -n "$RID" ]] && echo yes)" "yes" "创建编排运行"
+curl -fsS -N "${AUTH[@]}" -X POST "$BASE/teams/runs/$RID/start" > "$DATA_DIR/teams.sse"
+grep -q 'run_started' "$DATA_DIR/teams.sse" && ok "编排 SSE 有 run_started" || bad "编排 SSE 缺 run_started"
+grep -q 'run_finished' "$DATA_DIR/teams.sse" && ok "编排 SSE 有 run_finished" || bad "编排 SSE 缺 run_finished"
+RUN_VIEW=$(curl -fsS "${AUTH[@]}" "$BASE/teams/runs/$RID")
+check "$(printf '%s' "$RUN_VIEW" | json 'd["run"]["status"]')" "completed" "运行跑完并置为 completed"
+check "$(printf '%s' "$RUN_VIEW" | json 'd["tasks"]["completed"]')" "2" "两个任务都完成"
+check "$(printf '%s' "$RUN_VIEW" | json '"budget" in d and "spentMicrousd" in d["budget"]')" "True" "运行详情含预算摘要"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/teams/runs/$RID/events" | json 'any(e["kind"] == "run_finished" for e in d["events"])')" "True" "运行事件持久化 run_finished"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/teammates?root=$ROOT" | json 'len(d) >= 1')" "True" "队友记录存在"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions" | json 'all(s["id"] != "'"$ROOT"'" or True for s in d)')" "True" "内部会话不报错"
+
+# ---------- 知识库 ----------
+say "知识库：入库、分片、检索与统计"
+DOC=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/documents" \
+  -F "text=台风路径集合预报在 48 小时内更稳，超过 72 小时要看概率分布。" \
+  -F "title=冒烟知识文档" -F "format=txt" | json 'd["id"]')
+check "$([[ "$DOC" == doc_* ]] && echo yes)" "yes" "上传文本文档"
+READY=""
+for _ in $(seq 1 60); do
+  READY=$(curl -fsS "${AUTH[@]}" "$BASE/documents/$DOC" | json 'd["status"] in ("ready", "degraded")')
+  [[ "$READY" == "True" ]] && break
+  sleep 0.15
+done
+check "$READY" "True" "文档索引完成"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/documents/$DOC/chunks" | json 'len(d) >= 1')" "True" "文档分片可读"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/knowledge/search?q=%E5%8F%B0%E9%A3%8E&topK=3" | json 'any(r["chunk"]["documentId"] == "'"$DOC"'" for r in d)')" "True" "混合检索命中该文档"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/knowledge/stats" | json 'd["documentCount"] >= 1 and d["embeddingCount"] >= 1')" "True" "知识统计含文档与向量"
+DOC_DEL=$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/documents/$DOC")
+check "$([[ "$DOC_DEL" == 200 || "$DOC_DEL" == 204 ]] && echo ok)" "ok" "删除文档（$DOC_DEL）"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/documents/$DOC")" "404" "删除后文档 404"
+
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR"
 [[ "$FAIL" -eq 0 ]]

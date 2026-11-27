@@ -1,9 +1,9 @@
-import { Archive, BarChart3, ChevronDown, CircleHelp, Ellipsis, GitFork, MessageSquare, Pencil, Pin, Plus, Search, Settings2, Trash2, Download, X } from 'lucide-react';
+import { Archive, BarChart3, ChevronDown, CircleHelp, Ellipsis, GitFork, Library, MessageSquare, Pencil, Pin, Plus, Search, Settings2, Trash2, Download, Users, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { localDay } from '../lib/format';
 import type { Session } from '../lib/types';
 
-export type Page = 'chat' | 'stats' | 'settings';
+export type Page = 'chat' | 'teams' | 'knowledge' | 'stats' | 'settings';
 export const urlFor = (page: Page) => page === 'chat' ? '/' : `/${page}`;
 export type SessionAction = 'pin' | 'rename' | 'fork' | 'archive' | 'export' | 'delete';
 export function LumenMark({ large = false }: { large?: boolean }) {
@@ -41,6 +41,8 @@ export function Sidebar({ sessions, activeId, page, demo, loading, creating, onN
       {filtered.length === 0 && <p className="side-empty">{loading ? '正在读取会话…' : archived ? '暂无归档' : '暂无会话'}</p>}
     </div>
     <div className="side-bottom"><button className={`side-link ${archived ? 'selected' : ''}`} onClick={() => setArchived(a => !a)}><Archive size={16}/>{archived ? '返回会话列表' : '已归档'}<ChevronDown size={13} className={archived ? 'rotate' : ''}/></button>
+      <a href="/teams" className={`side-link ${page === 'teams' ? 'selected' : ''}`} onClick={event => { event.preventDefault(); onNavigate('teams'); }}><Users size={16}/> 多智能体编排</a>
+      <a href="/knowledge" className={`side-link ${page === 'knowledge' ? 'selected' : ''}`} onClick={event => { event.preventDefault(); onNavigate('knowledge'); }}><Library size={16}/> 知识库</a>
       <a href="/stats" className={`side-link ${page === 'stats' ? 'selected' : ''}`} onClick={event => { event.preventDefault(); onNavigate('stats'); }}><BarChart3 size={16}/> 用量统计</a>
       <a href="/settings" className={`side-link ${page === 'settings' ? 'selected' : ''}`} onClick={event => { event.preventDefault(); onNavigate('settings'); }}><Settings2 size={16}/> 工作台设置</a>
       <div className="workspace-status"><span className="online-dot"/><div><strong>{demo ? '演示工作区' : '本地工作区'}</strong><small>{demo ? 'Mock 模式' : '本地优先'}</small></div><CircleHelp size={16} className="muted" aria-hidden="true"/></div>

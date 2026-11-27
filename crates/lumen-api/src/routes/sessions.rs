@@ -40,6 +40,7 @@ pub fn router() -> Router<Arc<AppState>> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListQuery {
+    include_internal: Option<bool>,
     #[serde(default)]
     pub include_archived: Option<bool>,
     #[serde(default)]
@@ -143,6 +144,7 @@ async fn list_sessions(
 ) -> ApiResult<Json<Vec<Session>>> {
     let filter = SessionFilter {
         include_archived: query.include_archived.unwrap_or(false),
+        include_internal: query.include_internal.unwrap_or(false),
         query: util::non_empty(query.query),
         limit: util::clamp_limit(query.limit, 100, 500),
         offset: query.offset.unwrap_or(0).max(0),

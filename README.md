@@ -38,6 +38,9 @@ Lumen 把「对话」「工具调用」「上下文管理」「长期记忆」�
 | **人设** | 系统提示、默认模型、温度、审批模式、记忆作用域、工具白名单，一套人设一套配置 |
 | **WASM 插件** | 插件跑在 wasmi 沙箱里，`kv` / `time` / `http` / `log` 能力需在清单中显式声明 |
 | **单二进制跨平台** | 前端内嵌；Linux（glibc / musl）与 Windows（MSVC）各一个可执行文件。rustls 不依赖 OpenSSL，rusqlite `bundled` 自带 SQLite |
+| **多智能体编排** | 工作流 + 任务板 + 队友子会话：任务按依赖与写范围分轮调度，预算按回合预占结算，支持取消与运行事件回放 |
+| **知识库与语义记忆** | 文档（pdf / md / txt / docx）入库 → 分片 → 向量化 → 混合检索，检索结果带 `[doc:id#序]` 引用；记忆之间可建关联并按邻居补召回 |
+| **计划调度** | 五段 cron + IANA 时区，到期自动建运行；`(scheduleId, scheduledAt)` 唯一，重启不漏跑也不重复跑 |
 | **桌面应用（可选）** | Linux / Windows 的 Tauri 壳，提供托盘、全局快捷键与后台回合完成通知 |
 
 ---
@@ -202,6 +205,8 @@ flowchart TB
 | 网络 | `web_fetch` | 抓取网页并转成可读文本 |
 | 时间 | `time_now` | 当前时间、星期、UTC 偏移、时区、时间戳 |
 | 记忆 | `memory_save` `memory_search` `memory_list` `memory_delete` | 长期记忆的增删查 |
+| 记忆关联 | `memory_link` `memory_neighbors` | 建立记忆之间的关系、按一跳/二跳补召回（`memory_link` 是写操作，走审批） |
+| 知识库 | `knowledge_search` `doc_read` `doc_list` | 混合检索（向量 + 字面）、按分片读正文、列文档；命中带 `[doc:<id>#<序>]` 引用 |
 | 上下文 | `context_status` `context_compress` `context_decompress` `context_search` | 查看占用、手动折叠、还原块、检索已折叠历史 |
 | 检索 | `session_search` | 跨会话搜索历史消息 |
 | 待办 | `todo_write` `todo_read` | 会话内的任务清单 |
@@ -484,6 +489,93 @@ curl -sS -X POST localhost:7787/api/tools/mcp__echo__ping/call -H 'content-type:
 ### 记忆
 
 记忆条目有 `scope`（`global` / `session`）与 `kind`（`fact` / `preference` / `decision` / `insight` / `task`），还带 `importance` 与标签。每轮结束后可以让模型自动抽取值得记的内容（`memory_auto_extract`，可在设置里关掉），下一轮按相关度挑高分的条目注入前缀。工具侧对应 `memory_save` / `memory_search` / `memory_list` / `memory_delete`。
+
+---
+
+## 多智能体编排
+
+编排不是"再开几个聊天窗口"，而是**把计划、任务、预算和证据都落到库里**，模型只负责执行。
+
+| 浅色 | 深色 |
+| --- | --- |
+| ![编排页 · 浅色](docs/screenshot-teams-light.png) | ![编排页 · 深色](docs/screenshot-teams-dark.png) |
+
+### 三个层次
+
+| 层次 | 表 | 作用 |
+| --- | --- | --- |
+| 工作流 | `workflows` | 一份可版本化的源码快照（当前只存储与展示，不解释执行 JS） |
+| 运行 | `runs` | 一次执行：`queued → running → completed / failed / cancelled`，带轮次上限与预算三列（`budgetMicrousd` / `spentMicrousd` / `reservedMicrousd`） |
+| 任务板 | `team_tasks` + `task_dependencies` + `task_events` | 可认领、可依赖、可审计的任务；每次状态变更写一条事件 |
+
+### 一轮里发生什么
+
+1. 取 `pending` 且依赖已满足的任务，跳过写范围冲突的任务；
+2. 每个任务给一个 **teammate**（独立的内部会话，不出现在普通会话列表里）；
+3. teammate 用完整的 Agent 能力跑一个回合（工具、审批、折叠、记忆都在）；
+4. 任务状态用 `expectedRevision` 做 CAS 更新，失败重读重试（最多 3 次）；
+5. 回合前按保守上界预占预算，回合后按真实用量结算；预算不够就把运行置为 `failed / budget_exhausted`，不会悄悄继续烧钱；
+6. 写运行事件（`run_started`、`task_claimed`、`task_completed`、`round_finished`、`run_finished`），前端可增量拉取，也能用 SSE 看实时帧。
+
+### 接口与开关
+
+```bash
+# 建根会话（编排的 workspace 也在这里定）
+curl -X POST localhost:7787/api/teams/roots -H 'content-type: application/json' \
+  -d '{"title":"论文调研","workspaceDir":"/tmp/ws"}'
+
+# 工作流 → 任务 → 运行 → 开跑（SSE）
+curl -X POST localhost:7787/api/workflows -H 'content-type: application/json' \
+  -d '{"rootSessionId":"s_...","name":"资料整理","source":"export default async () => {}"}'
+curl -X POST localhost:7787/api/teams/runs/f9ede772.../start
+```
+
+设置里的 `teams`（`maxParallel`、`defaultMaxRounds`、`defaultBudgetUsd`、`requireReport`、`allowWriteTools`）是新建运行的默认值；`allowWriteTools=false` 时会显式把写文件工具从工具白名单里剔掉。
+
+### 计划调度
+
+`POST /api/schedules` 用**五段 cron + 时区**（例如 `0 9 * * 1-5` + `Asia/Shanghai`）。服务启动后每 30 秒检查一次到期计划：建运行、推进 `nextAt`、后台驱动；`(scheduleId, scheduledAt)` 唯一约束保证同一时间点只跑一次，进程重启后补跑错过的最近一次，不会补跑一堆积压的历史。
+
+---
+
+## 知识库与语义记忆
+
+记忆解决"记住你"，知识库解决"记住资料"。两者共用一套检索打分。
+
+| 浅色 | 深色 | 手机 |
+| --- | --- | --- |
+| ![知识库 · 浅色](docs/screenshot-kb-light.png) | ![知识库 · 深色](docs/screenshot-kb-dark.png) | ![知识库 · 手机](docs/screenshot-kb-mobile.png) |
+
+### 入库链路
+
+`POST /api/documents`（multipart，`file` 或 `text` + `title` + `format`）→ 写 `documents` → 解析（`pulldown-cmark` / `lopdf` / `zip` + `quick-xml`，TXT 直接读）→ 分片（默认 600 字，80 字重叠，带页码/段落坐标）→ 向量化 → 可检索。
+
+- 小于 2000 字的纯文本/Markdown **同步**完成，直接返回 `ready`；
+- 大文件走 `knowledge_jobs` 队列，前端轮询 `GET /api/documents/{id}` 看 `status` / `indexedChunks` / `totalChunks`；
+- 同一 `(sessionId, contentHash, parserVersion)` 只存一份；换解析器版本会重建分片与向量，旧分片立即失效。
+
+### 向量：远程优先，离线兜底
+
+| 模式 | 触发条件 | 维度 |
+| --- | --- | --- |
+| 远程 | 设置里 `knowledge.remoteEmbed=true` 且配了 `embedProviderId` / `embedModelId`（OpenAI 兼容 / Gemini） | 由模型决定 |
+| 本地 | 默认；或远程失败/未配置 | 固定 768（字符 2/3-gram + FNV-1a 哈希） |
+
+**隐私默认关闭远程**：不开 `remoteEmbed`，文档正文一个字都不会离开本机。
+
+### 检索怎么打分
+
+字面分 `L = 0.65 × 整句命中 + 0.35 × 词覆盖率`；向量分是余弦相似度（远程门槛 0.40，本地 0.24）。融合：
+
+```
+score = wV·V + wK·K + 0.10·I + 0.05·F      R(rank) = 21 / (20 + rank)
+```
+
+权重按"有没有向量"切换：远程 `.55/.30`、本地 `.35/.50`、无向量 `0/.85`。命中结果带 `documentId`、`ordinal`、页码与 `score`，工具输出里是 `[doc:<id>#<序>]`，模型引用可回溯。
+
+### 记忆关联
+
+新记忆落库后可以找 1~3 条最相近的旧记忆写 `memory_links`（`related`），召回时按 `0.5 × 种子分 × 边权` 补一跳邻居——这样"偏好 Rust"和"希望预占预算"能互相关联，而不是各自孤岛。`memory_neighbors` 正是看这个关系网。
 
 ---
 
