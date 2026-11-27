@@ -132,8 +132,8 @@ pub trait DynamicTools: Send + Sync {
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn Tool>>,
     order: Vec<String>,
-    /// 动态工具源（WASM 插件）。
-    dynamic: Option<Arc<dyn DynamicTools>>,
+    /// 动态工具源：WASM 插件、MCP 服务等，按注册顺序查询。
+    dynamic: Vec<Arc<dyn DynamicTools>>,
 }
 
 impl ToolRegistry {
@@ -163,14 +163,21 @@ impl ToolRegistry {
         self.tools.insert(name, tool);
     }
 
-    /// 挂上动态工具源（插件）——之后安装/启停插件立刻生效。
-    pub fn set_dynamic(&mut self, source: Arc<dyn DynamicTools>) {
-        self.dynamic = Some(source);
+    /// 挂上一个动态工具源（插件、MCP 服务…）——之后来源内部的变化立刻生效。
+    ///
+    /// 可以挂多个来源；同名工具按「静态 → 先注册的动态源」优先级解析。
+    pub fn add_dynamic(&mut self, source: Arc<dyn DynamicTools>) {
+        self.dynamic.push(source);
     }
 
     /// 当前是否挂了动态工具源。
     pub fn has_dynamic_source(&self) -> bool {
-        self.dynamic.is_some()
+        !self.dynamic.is_empty()
+    }
+
+    /// 已挂载的动态源数量。
+    pub fn dynamic_source_count(&self) -> usize {
+        self.dynamic.len()
     }
 
     pub fn extend(&mut self, other: ToolRegistry) {
@@ -189,15 +196,13 @@ impl ToolRegistry {
         if self.tools.contains_key(name) {
             return true;
         }
-        self.dynamic
-            .as_ref()
-            .is_some_and(|source| source.has_dynamic(name))
+        self.dynamic.iter().any(|source| source.has_dynamic(name))
     }
 
-    /// 静态工具名 + 动态工具名（去重，静态在前）。
+    /// 静态工具名 + 动态工具名（去重，静态在前，动态按源顺序）。
     pub fn names(&self) -> Vec<String> {
         let mut names = self.order.clone();
-        if let Some(source) = &self.dynamic {
+        for source in &self.dynamic {
             for spec in source.dynamic_specs() {
                 if !names.contains(&spec.name) {
                     names.push(spec.name);
@@ -207,17 +212,27 @@ impl ToolRegistry {
         names
     }
 
+    /// 全部动态工具说明（已按静态工具去重、动态源之间按先到先得去重）。
+    fn dynamic_specs(&self) -> Vec<ToolSpec> {
+        let mut specs: Vec<ToolSpec> = Vec::new();
+        for source in &self.dynamic {
+            for spec in source.dynamic_specs() {
+                let taken = self.tools.contains_key(&spec.name)
+                    || specs.iter().any(|existing| existing.name == spec.name);
+                if !taken {
+                    specs.push(spec);
+                }
+            }
+        }
+        specs
+    }
+
     pub fn len(&self) -> usize {
-        let dynamic = self
-            .dynamic
-            .as_ref()
-            .map(|source| source.dynamic_specs().len())
-            .unwrap_or(0);
-        self.tools.len() + dynamic
+        self.tools.len() + self.dynamic_specs().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty() && self.len() == 0
+        self.tools.is_empty() && self.dynamic_specs().is_empty()
     }
 
     /// 全部工具说明（静态按注册顺序，动态接在后面）。
@@ -228,13 +243,7 @@ impl ToolRegistry {
             .filter_map(|name| self.tools.get(name))
             .map(|t| t.spec())
             .collect();
-        if let Some(source) = &self.dynamic {
-            for spec in source.dynamic_specs() {
-                if !specs.iter().any(|existing| existing.name == spec.name) {
-                    specs.push(spec);
-                }
-            }
-        }
+        specs.extend(self.dynamic_specs());
         specs
     }
 
@@ -252,8 +261,8 @@ impl ToolRegistry {
     /// 执行工具：统一处理未知工具与 panic 边界。
     pub async fn call(&self, ctx: &ToolContext, name: &str, args: Value) -> Result<ToolOutput> {
         let Some(tool) = self.get(name) else {
-            if let Some(source) = &self.dynamic {
-                if let Some(result) = source.call_dynamic(ctx, name, args).await {
+            for source in &self.dynamic {
+                if let Some(result) = source.call_dynamic(ctx, name, args.clone()).await {
                     return result;
                 }
             }
@@ -371,4 +380,92 @@ pub fn arg_bool(args: &Value, keys: &[&str], default: bool) -> bool {
 pub fn require_str(args: &Value, keys: &[&str]) -> Result<String> {
     arg_str(args, keys)
         .ok_or_else(|| lumen_core::Error::bad_request(format!("缺少必填参数: {}", keys[0])))
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    struct FakeSource {
+        name: String,
+        text: String,
+    }
+
+    #[async_trait]
+    impl DynamicTools for FakeSource {
+        fn dynamic_specs(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: self.name.clone(),
+                description: "dynamic".into(),
+                parameters: object_schema(serde_json::json!({}), &[]),
+                read_only: true,
+                dangerous: false,
+                source: lumen_core::models::ToolSource::Mcp {
+                    server: "fake".into(),
+                    tool: self.name.clone(),
+                },
+            }]
+        }
+
+        fn has_dynamic(&self, name: &str) -> bool {
+            name == self.name
+        }
+
+        async fn call_dynamic(
+            &self,
+            _ctx: &ToolContext,
+            name: &str,
+            _args: Value,
+        ) -> Option<Result<ToolOutput>> {
+            (name == self.name).then(|| Ok(ToolOutput::ok(self.text.clone())))
+        }
+    }
+
+    #[test]
+    fn multiple_dynamic_sources_dedupe_and_order() {
+        let mut reg = ToolRegistry::new();
+        reg.add_dynamic(Arc::new(FakeSource {
+            name: "shared".into(),
+            text: "first".into(),
+        }));
+        reg.add_dynamic(Arc::new(FakeSource {
+            name: "shared".into(),
+            text: "second".into(),
+        }));
+        reg.add_dynamic(Arc::new(FakeSource {
+            name: "only_second".into(),
+            text: "x".into(),
+        }));
+
+        assert_eq!(reg.dynamic_source_count(), 3);
+        assert_eq!(reg.names(), vec!["shared", "only_second"]);
+        assert_eq!(reg.len(), 2);
+        let specs = reg.specs();
+        assert_eq!(specs.len(), 2);
+        assert!(matches!(
+            specs[0].source,
+            lumen_core::models::ToolSource::Mcp { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn first_dynamic_source_wins() {
+        let mut reg = ToolRegistry::new();
+        reg.add_dynamic(Arc::new(FakeSource {
+            name: "shared".into(),
+            text: "first".into(),
+        }));
+        reg.add_dynamic(Arc::new(FakeSource {
+            name: "shared".into(),
+            text: "second".into(),
+        }));
+        let store = lumen_store::Store::open(std::path::Path::new(":memory:")).expect("内存库");
+        let config = lumen_core::config::AppConfig::resolve(None, None).expect("配置");
+        let ctx = ToolContext::new(store, config, "s_test");
+        let out = reg
+            .call(&ctx, "shared", serde_json::json!({}))
+            .await
+            .expect("调用成功");
+        assert_eq!(out.content, "first");
+    }
 }

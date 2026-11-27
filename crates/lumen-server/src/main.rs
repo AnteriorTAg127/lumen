@@ -114,7 +114,7 @@ async fn run(cli: Cli) -> Result<()> {
     // 3) 工具注册表：内置 + 插件
     let mut registry = ToolRegistry::with_builtins();
     // 插件工具走动态源：安装/启用/卸载插件后立刻生效，无需重启。
-    registry.set_dynamic(Arc::clone(&plugins) as Arc<dyn lumen_tools::DynamicTools>);
+    registry.add_dynamic(Arc::clone(&plugins) as Arc<dyn lumen_tools::DynamicTools>);
     let tool_count = registry.len();
     let plugin_count = plugin_infos.len();
 

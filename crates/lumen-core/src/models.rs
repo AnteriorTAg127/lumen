@@ -921,6 +921,10 @@ pub enum ToolSource {
         plugin_id: String,
         plugin_name: String,
     },
+    Mcp {
+        server: String,
+        tool: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
