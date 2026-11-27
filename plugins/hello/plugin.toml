@@ -1,0 +1,23 @@
+# Lumen 插件清单。字段见 docs/plugins（如果有）或 crates/lumen-plugins/src/manifest.rs。
+id = "hello"
+name = "Hello 插件"
+version = "0.1.0"
+description = "示例插件：打招呼、KV 计数器"
+author = "Lumen"
+homepage = ""
+wasm = "hello.wasm"           # 相对本文件所在目录
+permissions = ["kv", "log"]   # 允许的 host 能力：kv / time / http / log
+
+[[tools]]
+name = "hello_greet"
+description = "向指定名字打招呼"
+read_only = true
+dangerous = false
+parameters = { type = "object", properties = { name = { type = "string", description = "名字" } }, required = ["name"] }
+
+[[tools]]
+name = "hello_counter"
+description = "把插件私有 KV 里的计数器加一并返回次数"
+read_only = false
+dangerous = false
+parameters = { type = "object", properties = {}, required = [] }

@@ -1,0 +1,646 @@
+//! 插件宿主：扫描、安装、启停、加载与工具注册。
+//!
+//! ```no_run
+//! # async fn demo() -> lumen_core::Result<()> {
+//! use lumen_core::config::AppConfig;
+//! use lumen_plugins::PluginHost;
+//! use lumen_store::Store;
+//! # let store = Store::open("/tmp/x.db")?;
+//! # let config = AppConfig::resolve(Some("/tmp/x".into()), None)?;
+//! let host = PluginHost::new(store, config)?;
+//! host.scan().await?;                       // 扫 plugins_dir/*/plugin.toml
+//! let plugins = host.list().await?;
+//! let tools = host.tools();                 // 适配成 lumen_tools::ToolRegistry
+//! # Ok(()) }
+//! ```
+//!
+//! # 失败处理
+//!
+//! 单个插件清单解析失败 / wasm 编译失败 / 缺导出符号，都**不会**中断宿主：
+//! DB 里记 `status = "error"` + `last_error`，[`PluginHost::list`] 会原样带出。
+//! 只有数据库本身的错误才会让 `scan` 返回 `Err`。
+//!
+//! # 状态取值
+//!
+//! - `loaded`：已实例化，工具可用；
+//! - `disabled`：用户手动禁用，不加载；
+//! - `error`：加载失败，`last_error` 说明原因。
+//!
+//! # 超时
+//!
+//! 每次工具调用在独立线程里执行，外层 8s 硬超时（[`crate::runtime::DEFAULT_CALL_TIMEOUT`]），
+//! 内层 8s 软截止时间由 `host_call` 检查，wasm 死循环由燃料上限拦截。
+//! 详见 [`crate::runtime`] 模块文档。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::RwLock;
+use serde_json::Value;
+use wasmi::Engine;
+
+use lumen_core::config::AppConfig;
+use lumen_core::models::{PluginInfo, ToolSource, ToolSpec};
+use lumen_core::{time, Error, Result};
+use lumen_store::Store;
+use lumen_tools::ToolRegistry;
+
+use crate::abi::DbRuntime;
+use crate::manifest::{path_within, PluginManifest};
+use crate::runtime::{build_engine, LoadedPlugin, DEFAULT_CALL_TIMEOUT};
+use crate::tool::PluginTool;
+
+/// 插件宿主。
+///
+/// 内部状态挂在 `Arc` 上，`PluginHost` 可以廉价 `Clone`；`new` 按契约返回
+/// `Arc<PluginHost>`。
+#[derive(Clone)]
+pub struct PluginHost {
+    inner: Arc<HostInner>,
+}
+
+pub(crate) struct HostInner {
+    store: Store,
+    config: AppConfig,
+    plugins_dir: PathBuf,
+    engine: Engine,
+    /// 专用 tokio 运行时：插件调用发生在普通线程，用 `block_on` 访问异步存储层。
+    runtime: Arc<DbRuntime>,
+    loaded: RwLock<BTreeMap<String, Arc<LoadedPlugin>>>,
+}
+
+impl PluginHost {
+    /// 只构造宿主对象，不扫描、不加载。`plugins_dir` 不存在时会创建。
+    pub fn new(store: Store, config: AppConfig) -> Result<Arc<Self>> {
+        let plugins_dir = config.plugins_dir.clone();
+        std::fs::create_dir_all(&plugins_dir).map_err(|e| {
+            Error::config(format!("创建插件目录 {} 失败: {e}", plugins_dir.display()))
+        })?;
+        let runtime = DbRuntime::new().map_err(Error::internal)?;
+        Ok(Arc::new(Self {
+            inner: Arc::new(HostInner {
+                store,
+                config,
+                plugins_dir,
+                engine: build_engine(),
+                runtime,
+                loaded: RwLock::new(BTreeMap::new()),
+            }),
+        }))
+    }
+
+    /// 插件目录（`AppConfig.plugins_dir`）。
+    pub fn plugins_dir(&self) -> &Path {
+        &self.inner.plugins_dir
+    }
+
+    /// 运行配置。
+    pub fn config(&self) -> &AppConfig {
+        &self.inner.config
+    }
+
+    /// 扫描 `plugins_dir/*/plugin.toml`，upsert 进 DB 并尝试加载。
+    pub async fn scan(&self) -> Result<Vec<PluginInfo>> {
+        self.inner.scan().await
+    }
+
+    /// 列出全部插件（读 DB，附带加载状态与错误信息）。
+    pub async fn list(&self) -> Result<Vec<PluginInfo>> {
+        self.inner.list().await
+    }
+
+    pub async fn get(&self, id: &str) -> Result<PluginInfo> {
+        self.inner.get(id).await
+    }
+
+    /// 安装插件目录（复制到 `plugins_dir/{id}` 后加载）。
+    pub async fn install(&self, path: &Path) -> Result<PluginInfo> {
+        self.inner.install(path).await
+    }
+
+    /// 启用 / 禁用插件，返回更新后的信息。
+    pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<PluginInfo> {
+        self.inner.set_enabled(id, enabled).await
+    }
+
+    /// 卸载插件：删除目录（若在 `plugins_dir` 内）、DB 记录，并移出内存。
+    pub async fn remove(&self, id: &str) -> Result<()> {
+        self.inner.remove(id).await
+    }
+
+    /// 卸载全部内存实例后重新扫描。
+    pub async fn reload(&self) -> Result<Vec<PluginInfo>> {
+        self.inner.reload().await
+    }
+
+    /// 为每个已启用插件的每个工具生成 [`Tool`](lumen_tools::Tool) 适配器。
+    ///
+    /// 工具名冲突时加前缀 `{plugin_id}__`。
+    pub fn tools(&self) -> ToolRegistry {
+        let mut registry = ToolRegistry::new();
+        self.register_into(&mut registry);
+        registry
+    }
+
+    /// 把插件工具注册进已有 registry（与内置工具合并时同样做冲突改名）。
+    pub fn register_into(&self, registry: &mut ToolRegistry) {
+        let mut used: BTreeSet<String> = registry.names().into_iter().collect();
+        let plugins: Vec<Arc<LoadedPlugin>> = self.inner.loaded.read().values().cloned().collect();
+        for plugin in plugins {
+            if !plugin.info.enabled {
+                continue;
+            }
+            for decl in &plugin.manifest.tools {
+                let mut name = decl.name.clone();
+                if used.contains(&name) {
+                    let mut candidate = format!("{}__{}", plugin.info.id, decl.name);
+                    while used.contains(&candidate) {
+                        candidate.push('_');
+                    }
+                    tracing::debug!(
+                        plugin = %plugin.info.id,
+                        tool = %decl.name,
+                        renamed = %candidate,
+                        "插件工具名与已有工具冲突，已加插件前缀"
+                    );
+                    name = candidate;
+                }
+                used.insert(name.clone());
+                let mut spec = decl.to_spec(&plugin.info.id, &plugin.info.name);
+                spec.name = name;
+                registry.register(Arc::new(PluginTool::new(
+                    self.inner.clone(),
+                    plugin.clone(),
+                    decl.name.clone(),
+                    spec,
+                )));
+            }
+        }
+    }
+
+    /// 同步执行插件工具。内部按 ABI 把 `args` 原样传给 `lumen_invoke`。
+    ///
+    /// 这是同步 API：不要从 tokio worker 线程直接调用（`host_call` 会 `block_on`），
+    /// `PluginTool` 已经把它放到 `spawn_blocking` 里。
+    pub fn call_tool(&self, plugin_id: &str, tool: &str, args: Value) -> Result<Value> {
+        self.inner.call_tool(plugin_id, tool, args)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HostInner
+// ---------------------------------------------------------------------------
+
+impl HostInner {
+    async fn scan(&self) -> Result<Vec<PluginInfo>> {
+        std::fs::create_dir_all(&self.plugins_dir)?;
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(&self.plugins_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() && path.join("plugin.toml").is_file() {
+                dirs.push(path);
+            }
+        }
+        dirs.sort();
+
+        let mut seen = BTreeSet::new();
+        for dir in &dirs {
+            match self.sync_one(dir).await {
+                Ok(info) => {
+                    seen.insert(info.id.clone());
+                }
+                Err(e) => {
+                    // 只有数据库层面的错误才会走到这里；记日志但不中断整轮扫描。
+                    tracing::error!(dir = %dir.display(), error = %e, "同步插件失败");
+                }
+            }
+        }
+        self.prune_stale(&seen).await?;
+        self.list().await
+    }
+
+    /// 同步单个插件目录：解析 → 加载 → upsert。清单 / wasm 错误记为 `status = "error"`。
+    async fn sync_one(&self, dir: &Path) -> Result<PluginInfo> {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let folder = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unnamed")
+            .to_string();
+
+        let parsed = PluginManifest::from_dir(&dir);
+        let id = match &parsed {
+            Ok(m) => m.id.clone(),
+            Err(_) => folder.clone(),
+        };
+        let existing = self.store.get_plugin(&id).await.ok();
+        let enabled = existing.as_ref().map(|p| p.enabled).unwrap_or(true);
+
+        let mut status = "loaded".to_string();
+        let mut last_error: Option<String> = None;
+        let mut loaded: Option<Arc<LoadedPlugin>> = None;
+
+        let manifest = match parsed {
+            Ok(m) => Some(m),
+            Err(e) => {
+                status = "error".to_string();
+                last_error = Some(e.to_string());
+                None
+            }
+        };
+
+        if let Some(m) = &manifest {
+            if !enabled {
+                status = "disabled".to_string();
+            } else {
+                let base = self.make_info(m, &dir, true, "loaded", None, existing.as_ref());
+                match LoadedPlugin::open(
+                    &self.engine,
+                    m.clone(),
+                    &dir,
+                    base,
+                    self.store.clone(),
+                    self.runtime.clone(),
+                ) {
+                    Ok(plugin) => loaded = Some(Arc::new(plugin)),
+                    Err(e) => {
+                        tracing::warn!(plugin = %m.id, error = %e, "插件加载失败");
+                        status = "error".to_string();
+                        last_error = Some(e.to_string());
+                    }
+                }
+            }
+        }
+
+        let info = match &manifest {
+            Some(m) => self.make_info(
+                m,
+                &dir,
+                enabled,
+                &status,
+                last_error.clone(),
+                existing.as_ref(),
+            ),
+            None => self.make_error_info(&id, &dir, enabled, last_error.clone(), existing.as_ref()),
+        };
+        let info = self.store.upsert_plugin(info).await?;
+
+        let mut guard = self.loaded.write();
+        match loaded {
+            Some(plugin) => {
+                guard.insert(id.clone(), plugin);
+            }
+            None => {
+                guard.remove(&id);
+            }
+        }
+        drop(guard);
+
+        let mut info = info;
+        stamp_sources(&mut info);
+        Ok(info)
+    }
+
+    /// 目录已消失（或不再有 `plugin.toml`）的插件从 DB 与内存里清理掉。
+    async fn prune_stale(&self, seen: &BTreeSet<String>) -> Result<()> {
+        let existing = self.store.list_plugins().await?;
+        for plugin in existing {
+            if seen.contains(&plugin.id) {
+                continue;
+            }
+            let path = PathBuf::from(&plugin.path);
+            if !path.starts_with(&self.plugins_dir) {
+                continue; // 外部路径安装的插件不主动删
+            }
+            if path.join("plugin.toml").is_file() {
+                continue; // 目录还在，只是这轮没扫到（理论上不会发生）
+            }
+            tracing::info!(plugin = %plugin.id, path = %path.display(), "插件目录已消失，清理记录");
+            self.loaded.write().remove(&plugin.id);
+            self.store.delete_plugin(&plugin.id).await?;
+        }
+        Ok(())
+    }
+
+    async fn list(&self) -> Result<Vec<PluginInfo>> {
+        let mut plugins = self.store.list_plugins().await?;
+        let loaded = self.loaded.read();
+        for plugin in &mut plugins {
+            if let Some(l) = loaded.get(&plugin.id) {
+                plugin.tools = l.specs.clone();
+            }
+            stamp_sources(plugin);
+        }
+        Ok(plugins)
+    }
+
+    async fn get(&self, id: &str) -> Result<PluginInfo> {
+        let mut info = self.store.get_plugin(id).await?;
+        if let Some(l) = self.loaded.read().get(id) {
+            info.tools = l.specs.clone();
+        }
+        stamp_sources(&mut info);
+        Ok(info)
+    }
+
+    async fn install(&self, path: &Path) -> Result<PluginInfo> {
+        let src = path
+            .canonicalize()
+            .map_err(|e| Error::bad_request(format!("插件目录 {} 不可用: {e}", path.display())))?;
+        let manifest = PluginManifest::from_dir(&src)?;
+        let wasm_path = manifest.wasm_path(&src);
+        if !path_within(&src, &wasm_path) || !wasm_path.is_file() {
+            return Err(Error::bad_request(format!(
+                "插件 `{}` 的 wasm 文件不存在: {}",
+                manifest.id,
+                wasm_path.display()
+            )));
+        }
+
+        let target = self.plugins_dir.join(&manifest.id);
+        if target != src {
+            if target.exists() {
+                std::fs::remove_dir_all(&target)?;
+            }
+            copy_dir_all(&src, &target)?;
+        }
+
+        let info = self.sync_one(&target).await?;
+        if info.status == "error" {
+            // 安装记录保留（list 里能看到 error 原因），但安装动作本身算失败。
+            return Err(Error::bad_request(format!(
+                "插件 `{}` 安装后加载失败: {}",
+                info.id,
+                info.last_error.unwrap_or_default()
+            )));
+        }
+        Ok(info)
+    }
+
+    async fn set_enabled(&self, id: &str, enabled: bool) -> Result<PluginInfo> {
+        let info = self.store.get_plugin(id).await?;
+        self.store.set_plugin_enabled(id, enabled).await?;
+
+        if !enabled {
+            self.loaded.write().remove(id);
+            self.store.set_plugin_status(id, "disabled", None).await?;
+        } else {
+            let dir = PathBuf::from(&info.path);
+            self.loaded.write().remove(id);
+            if !dir.join("plugin.toml").is_file() {
+                self.store
+                    .set_plugin_status(
+                        id,
+                        "error",
+                        Some(format!(
+                            "插件目录不存在或缺少 plugin.toml: {}",
+                            dir.display()
+                        )),
+                    )
+                    .await?;
+            } else {
+                self.sync_one(&dir).await?;
+            }
+        }
+        self.get(id).await
+    }
+
+    async fn remove(&self, id: &str) -> Result<()> {
+        let info = self.store.get_plugin(id).await?;
+        let dir = PathBuf::from(&info.path);
+        self.loaded.write().remove(id);
+        if dir.exists() {
+            if path_within(&self.plugins_dir, &dir) {
+                std::fs::remove_dir_all(&dir)?;
+            } else {
+                tracing::warn!(
+                    plugin = %id,
+                    path = %dir.display(),
+                    "插件不在 plugins_dir 内，仅删除记录，不删除文件"
+                );
+            }
+        }
+        self.store.delete_plugin(id).await?;
+        Ok(())
+    }
+
+    async fn reload(&self) -> Result<Vec<PluginInfo>> {
+        self.loaded.write().clear();
+        self.scan().await
+    }
+
+    fn make_info(
+        &self,
+        manifest: &PluginManifest,
+        dir: &Path,
+        enabled: bool,
+        status: &str,
+        last_error: Option<String>,
+        existing: Option<&PluginInfo>,
+    ) -> PluginInfo {
+        PluginInfo {
+            id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            description: manifest.description.clone(),
+            author: manifest.author.clone(),
+            path: dir.to_string_lossy().to_string(),
+            enabled,
+            kind: "wasm".to_string(),
+            tools: manifest.tool_specs(),
+            permissions: serde_json::to_value(&manifest.permissions).unwrap_or(Value::Null),
+            manifest: manifest.to_json(),
+            status: status.to_string(),
+            last_error,
+            installed_at: existing
+                .map(|e| e.installed_at.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(time::now_iso),
+            updated_at: time::now_iso(),
+        }
+    }
+
+    fn make_error_info(
+        &self,
+        id: &str,
+        dir: &Path,
+        enabled: bool,
+        last_error: Option<String>,
+        existing: Option<&PluginInfo>,
+    ) -> PluginInfo {
+        PluginInfo {
+            id: id.to_string(),
+            name: existing
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| id.to_string()),
+            version: existing
+                .map(|e| e.version.clone())
+                .unwrap_or_else(|| "0.0.0".to_string()),
+            description: existing.and_then(|e| e.description.clone()),
+            author: existing.and_then(|e| e.author.clone()),
+            path: dir.to_string_lossy().to_string(),
+            enabled,
+            kind: "wasm".to_string(),
+            tools: Vec::new(),
+            permissions: existing
+                .map(|e| e.permissions.clone())
+                .unwrap_or(Value::Null),
+            manifest: existing
+                .map(|e| e.manifest.clone())
+                .unwrap_or_else(|| Value::Object(Default::default())),
+            status: "error".to_string(),
+            last_error,
+            installed_at: existing
+                .map(|e| e.installed_at.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(time::now_iso),
+            updated_at: time::now_iso(),
+        }
+    }
+
+    pub(crate) fn call_tool(&self, plugin_id: &str, tool: &str, args: Value) -> Result<Value> {
+        let plugin = match self.loaded.read().get(plugin_id).cloned() {
+            Some(p) => p,
+            None => {
+                return Err(Error::not_found(format!(
+                    "插件 `{plugin_id}` 未加载（未安装、已禁用或加载失败）"
+                )))
+            }
+        };
+        if !plugin.info.enabled {
+            return Err(Error::bad_request(format!("插件 `{plugin_id}` 已禁用")));
+        }
+        if plugin.manifest.tool(tool).is_none() {
+            let names: Vec<&str> = plugin
+                .manifest
+                .tools
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            return Err(Error::bad_request(format!(
+                "插件 `{plugin_id}` 没有工具 `{tool}`；可用工具：{}",
+                if names.is_empty() {
+                    "（无）".to_string()
+                } else {
+                    names.join(", ")
+                }
+            )));
+        }
+
+        // 插件调用放到独立线程：host_call 里要 block_on 存储层，不能占用 tokio worker；
+        // 同时给外层一个硬超时。
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task_plugin = plugin.clone();
+        let tool_name = tool.to_string();
+        let thread_name = format!("lumen-plugin-{plugin_id}");
+        std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let out = task_plugin.invoke(&tool_name, &args);
+                let _ = tx.send(out);
+            })
+            .map_err(|e| Error::internal(format!("启动插件调用线程失败: {e}")))?;
+
+        let wait = DEFAULT_CALL_TIMEOUT + Duration::from_millis(500);
+        match rx.recv_timeout(wait) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                tracing::error!(
+                    plugin = %plugin_id,
+                    tool = %tool,
+                    "插件调用超过硬超时，线程被弃置"
+                );
+                Err(Error::tool(format!(
+                    "插件 `{plugin_id}` 工具 `{tool}` 超过 {}s 硬超时，已放弃等待（插件线程可能仍在运行）",
+                    wait.as_secs()
+                )))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Error::tool(format!(
+                "插件 `{plugin_id}` 工具 `{tool}` 的调用线程异常退出"
+            ))),
+        }
+    }
+}
+
+/// 把工具来源校正为 `ToolSource::Plugin{..}`。
+///
+/// 存储层从 `manifest.tools` 反序列化 [`ToolSpec`] 时无法得知插件身份（`source`
+/// 默认 `Builtin`），所以在宿主侧统一打标签。
+fn stamp_sources(info: &mut PluginInfo) {
+    let plugin_id = info.id.clone();
+    let plugin_name = info.name.clone();
+    for tool in &mut info.tools {
+        tool.source = ToolSource::Plugin {
+            plugin_id: plugin_id.clone(),
+            plugin_name: plugin_name.clone(),
+        };
+    }
+}
+
+/// 递归复制插件目录（跳过 VCS / 构建产物 / 符号链接）。
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            ".git" | "target" | "node_modules" | ".DS_Store" | ".idea"
+        ) {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            tracing::warn!(path = %from.display(), "插件目录里的符号链接被跳过");
+            continue;
+        }
+        if file_type.is_dir() {
+            if to == src {
+                continue;
+            }
+            copy_dir_all(&from, &to)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// 给外部调用方用的工具名辅助：判断某个 spec 是否来自插件。
+pub fn is_plugin_tool(spec: &ToolSpec) -> bool {
+    matches!(spec.source, ToolSource::Plugin { .. })
+}
+// ---------------------------------------------------------------------------
+// 动态工具源：让注册表在运行期看到插件的安装/启停
+// ---------------------------------------------------------------------------
+
+#[async_trait::async_trait]
+impl lumen_tools::DynamicTools for PluginHost {
+    fn dynamic_specs(&self) -> Vec<ToolSpec> {
+        // 重新构建一次快照：插件可能刚被安装/禁用/卸载。
+        self.tools().specs()
+    }
+
+    fn has_dynamic(&self, name: &str) -> bool {
+        self.tools().has(name)
+    }
+
+    async fn call_dynamic(
+        &self,
+        ctx: &lumen_tools::ToolContext,
+        name: &str,
+        arguments: Value,
+    ) -> Option<Result<lumen_tools::ToolOutput>> {
+        let registry = self.tools();
+        if !registry.has(name) {
+            return None;
+        }
+        Some(registry.call(ctx, name, arguments).await)
+    }
+}

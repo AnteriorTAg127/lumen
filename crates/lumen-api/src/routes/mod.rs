@@ -1,0 +1,50 @@
+//! 路由装配：把各业务模块的 `Router` 合并成一个 `/api` 子路由。
+
+pub mod approvals;
+pub mod chat;
+pub mod context;
+pub mod files;
+pub mod health;
+pub mod memory;
+pub mod personas;
+pub mod plugins;
+pub mod providers;
+pub mod search;
+pub mod sessions;
+pub mod settings;
+pub mod stats;
+pub mod tools;
+
+use std::sync::Arc;
+
+use axum::extract::OriginalUri;
+use axum::http::Method;
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// 需要令牌的 `/api` 路由集合。
+pub fn protected_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .merge(health::meta_router())
+        .merge(providers::router())
+        .merge(personas::router())
+        .merge(sessions::router())
+        .merge(chat::router())
+        .merge(context::router())
+        .merge(stats::router())
+        .merge(memory::router())
+        .merge(plugins::router())
+        .merge(tools::router())
+        .merge(settings::router())
+        .merge(search::router())
+        .merge(approvals::router())
+        .merge(files::router())
+}
+
+/// `/api` 下未匹配路径统一返回 JSON 404（不要落到前端 index.html）。
+pub async fn api_not_found(method: Method, OriginalUri(uri): OriginalUri) -> Response {
+    ApiError::not_found(format!("接口不存在：{method} {}", uri.path())).into_response()
+}

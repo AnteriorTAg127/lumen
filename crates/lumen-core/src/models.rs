@@ -1,0 +1,1098 @@
+//! 领域模型：会话、消息、人设、提供商、上下文块、记忆、用量。
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::ids;
+use crate::time::now_iso;
+
+pub const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
+
+// ---------------------------------------------------------------------------
+// 提供商 / 模型
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// OpenAI Chat Completions 兼容协议（OpenAI / DeepSeek / Moonshot / Groq / OpenRouter / Ollama / vLLM ...）
+    OpenAi,
+    /// Anthropic Messages API
+    Anthropic,
+    /// Google Gemini generateContent
+    Gemini,
+    /// 本地演示用，不需要任何密钥
+    Mock,
+}
+
+impl ProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderKind::OpenAi => "open_ai",
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::Gemini => "gemini",
+            ProviderKind::Mock => "mock",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "anthropic" => ProviderKind::Anthropic,
+            "gemini" => ProviderKind::Gemini,
+            "mock" => ProviderKind::Mock,
+            _ => ProviderKind::OpenAi,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ProviderKind::OpenAi => "OpenAI 兼容",
+            ProviderKind::Anthropic => "Anthropic",
+            ProviderKind::Gemini => "Google Gemini",
+            ProviderKind::Mock => "本地 Mock",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSpec {
+    /// 供应商侧的模型 key，例如 `gpt-5.2`、`claude-sonnet-4.5`。
+    pub id: String,
+    pub display_name: String,
+    #[serde(default = "default_context_window")]
+    pub context_window: u32,
+    #[serde(default = "default_max_output")]
+    pub max_output: u32,
+    /// 每百万 token 价格（美元）。
+    #[serde(default)]
+    pub price_in: f64,
+    #[serde(default)]
+    pub price_out: f64,
+    #[serde(default)]
+    pub price_cache_read: f64,
+    #[serde(default)]
+    pub price_cache_write: f64,
+    #[serde(default = "default_true")]
+    pub supports_tools: bool,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default)]
+    pub supports_cache: bool,
+    /// 是否推理模型（可输出 reasoning 内容）。
+    #[serde(default)]
+    pub reasoning: bool,
+    /// 是否发送 `stream_options.include_usage`。
+    #[serde(default = "default_true")]
+    pub stream_usage: bool,
+}
+
+fn default_context_window() -> u32 {
+    DEFAULT_CONTEXT_WINDOW
+}
+fn default_max_output() -> u32 {
+    8192
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ModelSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            display_name: String::new(),
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            max_output: 8192,
+            price_in: 0.0,
+            price_out: 0.0,
+            price_cache_read: 0.0,
+            price_cache_write: 0.0,
+            supports_tools: true,
+            supports_vision: false,
+            supports_cache: false,
+            reasoning: false,
+            stream_usage: true,
+        }
+    }
+}
+
+impl ModelSpec {
+    pub fn new(id: impl Into<String>, display_name: impl Into<String>) -> Self {
+        let id = id.into();
+        let display_name = display_name.into();
+        Self {
+            id,
+            display_name,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Provider {
+    pub id: String,
+    pub name: String,
+    pub kind: ProviderKind,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub models: Vec<ModelSpec>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl Provider {
+    pub fn model(&self, model_id: &str) -> Option<&ModelSpec> {
+        self.models.iter().find(|m| m.id == model_id)
+    }
+
+    pub fn default_model(&self) -> Option<&ModelSpec> {
+        self.models.first()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 消息
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "system" => Role::System,
+            "assistant" => Role::Assistant,
+            "tool" => Role::Tool,
+            _ => Role::User,
+        }
+    }
+}
+
+/// 消息内容分区：文本、思维链、图片、文件。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ContentPart {
+    Text {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    Image {
+        mime: String,
+        /// data URL 或纯 base64。
+        data: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    File {
+        name: String,
+        mime: String,
+        path: String,
+        #[serde(default)]
+        size: u64,
+        #[serde(default)]
+        extracted_text: Option<String>,
+    },
+}
+
+impl ContentPart {
+    pub fn text(text: impl Into<String>) -> Self {
+        ContentPart::Text { text: text.into() }
+    }
+    pub fn reasoning(text: impl Into<String>) -> Self {
+        ContentPart::Reasoning { text: text.into() }
+    }
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            ContentPart::Text { text } => Some(text),
+            ContentPart::Reasoning { text } => Some(text),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// 原始 JSON 字符串（流式增量拼接后即为完整参数）。
+    #[serde(default)]
+    pub arguments: String,
+}
+
+impl ToolCall {
+    pub fn args(&self) -> Value {
+        if self.arguments.trim().is_empty() {
+            Value::Object(Default::default())
+        } else {
+            serde_json::from_str(&self.arguments).unwrap_or(Value::Null)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageStatus {
+    Pending,
+    Streaming,
+    Complete,
+    Error,
+    Cancelled,
+}
+
+impl MessageStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MessageStatus::Pending => "pending",
+            MessageStatus::Streaming => "streaming",
+            MessageStatus::Complete => "complete",
+            MessageStatus::Error => "error",
+            MessageStatus::Cancelled => "cancelled",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "pending" => MessageStatus::Pending,
+            "streaming" => MessageStatus::Streaming,
+            "error" => MessageStatus::Error,
+            "cancelled" => MessageStatus::Cancelled,
+            _ => MessageStatus::Complete,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub id: String,
+    pub session_id: String,
+    /// 会话内单调递增序号，前端展示为 `m00012`。
+    pub seq: i64,
+    pub role: Role,
+    #[serde(default)]
+    pub parts: Vec<ContentPart>,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub status: MessageStatus,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub usage: Option<Usage>,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// 若该消息已被折叠进某个上下文块，这里是块 ID。
+    #[serde(default)]
+    pub folded_block_id: Option<String>,
+    #[serde(default)]
+    pub token_estimate: u32,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub meta: Value,
+}
+
+impl Message {
+    pub fn new(session_id: impl Into<String>, seq: i64, role: Role) -> Self {
+        let now = now_iso();
+        Self {
+            id: ids::new_id(),
+            session_id: session_id.into(),
+            seq,
+            role,
+            parts: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+            status: MessageStatus::Complete,
+            model: None,
+            usage: None,
+            error: None,
+            folded_block_id: None,
+            token_estimate: 0,
+            created_at: now.clone(),
+            updated_at: now,
+            meta: Value::Null,
+        }
+    }
+
+    pub fn text(&self) -> String {
+        self.parts
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    pub fn reasoning(&self) -> String {
+        self.parts
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::Reasoning { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    pub fn display_ref(&self) -> String {
+        ids::message_ref(self.seq)
+    }
+
+    /// 估算整条消息 token（含工具调用）。
+    pub fn estimate_tokens(&self) -> u32 {
+        let mut n = 0;
+        for p in &self.parts {
+            match p {
+                ContentPart::Text { text } | ContentPart::Reasoning { text } => {
+                    n += crate::tokens::estimate_tokens(text)
+                }
+                ContentPart::Image { name, .. } => {
+                    n += 800
+                        + name
+                            .as_deref()
+                            .map(crate::tokens::estimate_tokens)
+                            .unwrap_or(0)
+                }
+                ContentPart::File {
+                    name,
+                    extracted_text,
+                    ..
+                } => {
+                    n += crate::tokens::estimate_tokens(name);
+                    n += extracted_text
+                        .as_deref()
+                        .map(crate::tokens::estimate_tokens)
+                        .unwrap_or(0);
+                }
+            }
+        }
+        for tc in &self.tool_calls {
+            n += crate::tokens::estimate_tokens(&tc.name)
+                + crate::tokens::estimate_tokens(&tc.arguments);
+        }
+        n + 4
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 用量 / 计费
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    #[serde(default)]
+    pub prompt_tokens: u32,
+    #[serde(default)]
+    pub completion_tokens: u32,
+    /// 命中缓存的输入 token。
+    #[serde(default)]
+    pub cached_tokens: u32,
+    /// 写入缓存的 token（Anthropic cache_creation）。
+    #[serde(default)]
+    pub cache_write_tokens: u32,
+    #[serde(default)]
+    pub reasoning_tokens: u32,
+    #[serde(default)]
+    pub total_tokens: u32,
+    #[serde(default)]
+    pub cost_usd: f64,
+    /// 首 token 延迟（毫秒）。
+    #[serde(default)]
+    pub ttft_ms: Option<u64>,
+    /// 整轮耗时（毫秒）。
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    /// 输出速度（token/s），按首 token 之后的时间计算。
+    #[serde(default)]
+    pub tokens_per_sec: Option<f64>,
+}
+
+impl Usage {
+    pub fn finalize(&mut self) {
+        if self.total_tokens == 0 {
+            self.total_tokens = self.prompt_tokens + self.completion_tokens;
+        }
+        if let (Some(ttft), Some(duration)) = (self.ttft_ms, self.duration_ms) {
+            if duration > ttft {
+                let secs = (duration - ttft) as f64 / 1000.0;
+                if secs > 0.0 {
+                    self.tokens_per_sec = Some(self.completion_tokens as f64 / secs);
+                }
+            }
+        }
+    }
+
+    pub fn cache_hit_rate(&self) -> f64 {
+        if self.prompt_tokens == 0 {
+            0.0
+        } else {
+            self.cached_tokens as f64 / self.prompt_tokens as f64
+        }
+    }
+
+    pub fn price(&self, model: &ModelSpec) -> f64 {
+        let m = 1_000_000.0;
+        let uncached_in = self
+            .prompt_tokens
+            .saturating_sub(self.cached_tokens)
+            .saturating_sub(self.cache_write_tokens);
+        (uncached_in as f64 * model.price_in
+            + self.cached_tokens as f64 * model.price_cache_read
+            + self.cache_write_tokens as f64 * model.price_cache_write
+            + self.completion_tokens as f64 * model.price_out)
+            / m
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageEvent {
+    pub id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    pub provider_id: String,
+    pub model_id: String,
+    pub prompt_tokens: u32,
+    pub cached_tokens: u32,
+    pub cache_write_tokens: u32,
+    pub completion_tokens: u32,
+    pub reasoning_tokens: u32,
+    pub cost_usd: f64,
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub tokens_per_sec: Option<f64>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsPoint {
+    pub date: String,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub cost_usd: f64,
+    pub requests: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsage {
+    pub provider_id: String,
+    pub model_id: String,
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStats {
+    pub session_id: String,
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub completion_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cost_usd: f64,
+    pub cache_hit_rate: f64,
+    pub avg_ttft_ms: f64,
+    pub avg_tokens_per_sec: f64,
+    pub context_tokens: u64,
+    pub context_window: u32,
+    pub context_usage: f64,
+    pub timeline: Vec<StatsPoint>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageOverview {
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub completion_tokens: u64,
+    pub cost_usd: f64,
+    pub cache_hit_rate: f64,
+    pub avg_tokens_per_sec: f64,
+    pub timeline: Vec<StatsPoint>,
+    pub by_model: Vec<ModelUsage>,
+}
+
+// ---------------------------------------------------------------------------
+// 会话
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Active,
+    Archived,
+}
+
+impl SessionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionStatus::Active => "active",
+            SessionStatus::Archived => "archived",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "archived" => SessionStatus::Archived,
+            _ => SessionStatus::Active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub persona_id: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub system_prompt_override: Option<String>,
+    #[serde(default)]
+    pub workspace_dir: Option<String>,
+    pub status: SessionStatus,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub forked_from_seq: Option<i64>,
+    #[serde(default)]
+    pub message_count: i64,
+    #[serde(default)]
+    pub last_message_preview: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_message_at: Option<String>,
+    #[serde(default)]
+    pub meta: Value,
+}
+
+impl Session {
+    pub fn new(title: impl Into<String>) -> Self {
+        let now = now_iso();
+        Self {
+            id: ids::prefixed("s"),
+            title: title.into(),
+            persona_id: None,
+            provider_id: None,
+            model_id: None,
+            system_prompt_override: None,
+            workspace_dir: None,
+            status: SessionStatus::Active,
+            pinned: false,
+            parent_session_id: None,
+            forked_from_seq: None,
+            message_count: 0,
+            last_message_preview: None,
+            created_at: now.clone(),
+            updated_at: now,
+            last_message_at: None,
+            meta: Value::Null,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 人设
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// 读写工具都不询问。
+    #[default]
+    Auto,
+    /// 只读工具自动执行，写入/执行类工具需确认。
+    Ask,
+    /// 只允许只读工具。
+    ReadOnly,
+}
+
+impl ApprovalMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalMode::Auto => "auto",
+            ApprovalMode::Ask => "ask",
+            ApprovalMode::ReadOnly => "read_only",
+        }
+    }
+    /// 严格解析：无法识别的写法返回 `None`，由接口层给出 400，而不是悄悄降级成 Ask。
+    pub fn parse_checked(s: &str) -> Option<Self> {
+        match s.trim() {
+            "auto" | "Auto" | "AUTO" => Some(ApprovalMode::Auto),
+            "ask" | "Ask" | "ASK" => Some(ApprovalMode::Ask),
+            "read_only" | "readonly" | "readOnly" | "read-only" | "ReadOnly" => {
+                Some(ApprovalMode::ReadOnly)
+            }
+            _ => None,
+        }
+    }
+
+    /// 宽松解析：留给不经过接口层的内部调用，未知值按 `Ask` 处理（更保守）。
+    pub fn parse(s: &str) -> Self {
+        Self::parse_checked(s).unwrap_or(ApprovalMode::Ask)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryScope {
+    #[default]
+    Off,
+    Session,
+    Global,
+}
+
+impl MemoryScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MemoryScope::Off => "off",
+            MemoryScope::Session => "session",
+            MemoryScope::Global => "global",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "session" => MemoryScope::Session,
+            "global" => MemoryScope::Global,
+            _ => MemoryScope::Off,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Persona {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub system_prompt: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    pub temperature: f64,
+    pub top_p: f64,
+    pub max_tokens: u32,
+    pub approval: ApprovalMode,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub memory_scope: MemoryScope,
+    #[serde(default)]
+    pub time_awareness: bool,
+    #[serde(default)]
+    pub auto_compact: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_builtin: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl Persona {
+    pub fn builtin_default() -> Self {
+        let now = now_iso();
+        Self {
+            id: "persona_default".into(),
+            name: "Lumen".into(),
+            description: Some("通用对话与工作助手".into()),
+            system_prompt: DEFAULT_PERSONA_PROMPT.into(),
+            avatar: Some("✦".into()),
+            color: Some("#7c9cff".into()),
+            provider_id: None,
+            model_id: None,
+            temperature: 0.7,
+            top_p: 1.0,
+            max_tokens: 4096,
+            approval: ApprovalMode::Ask,
+            allowed_tools: vec![],
+            memory_scope: MemoryScope::Global,
+            time_awareness: true,
+            auto_compact: true,
+            is_default: true,
+            is_builtin: true,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+}
+
+pub const DEFAULT_PERSONA_PROMPT: &str = "你是 Lumen，一个可靠、直接、注重产出的 AI 工作伙伴。\n\
+- 默认使用用户的语言回答，代码、命令、日志保持原文。\n\
+- 先行动后解释：需要查资料、读写文件、运行命令时直接调用工具，不要空谈。\n\
+- 回答简洁、结构清晰，避免空洞的客套与免责声明。\n\
+- 不确定时明确说出假设；发现用户需求有问题时直接指出并给出更好的方案。\n\
+- 你有长期记忆：遇到值得记住的偏好、事实、决定时，用 memory_save 保存。";
+
+// ---------------------------------------------------------------------------
+// 上下文块（billion-context 风格）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextBlock {
+    pub id: String,
+    pub session_id: String,
+    /// 会话内块序号，展示为 `b1`、`b2`。
+    pub ordinal: i64,
+    /// 折叠层级：1=原始消息摘要，2=摘要的摘要。
+    pub level: i32,
+    pub title: String,
+    pub summary: String,
+    /// 覆盖的消息 seq 区间（含端点）。
+    pub start_seq: i64,
+    pub end_seq: i64,
+    pub token_estimate: u32,
+    pub source_count: i64,
+    #[serde(default)]
+    pub parent_block_id: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    /// 摘要来源：auto / manual。
+    pub origin: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl ContextBlock {
+    pub fn display_ref(&self) -> String {
+        format!("b{}", self.ordinal)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 记忆
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryEntry {
+    pub id: String,
+    /// global / session / project
+    pub scope: String,
+    /// session id 或 project 名；global 时为空。
+    #[serde(default)]
+    pub scope_ref: Option<String>,
+    /// fact / preference / decision / insight / task
+    pub kind: String,
+    pub content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub importance: f64,
+    #[serde(default)]
+    pub source_session_id: Option<String>,
+    #[serde(default)]
+    pub source_message_id: Option<String>,
+    pub hit_count: i64,
+    pub last_hit_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryHit {
+    #[serde(flatten)]
+    pub entry: MemoryEntry,
+    pub score: f64,
+}
+
+// ---------------------------------------------------------------------------
+// 待办
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+impl TodoStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TodoStatus::Pending => "pending",
+            TodoStatus::InProgress => "in_progress",
+            TodoStatus::Completed => "completed",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "in_progress" => TodoStatus::InProgress,
+            "completed" => TodoStatus::Completed,
+            _ => TodoStatus::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoItem {
+    pub id: String,
+    pub session_id: String,
+    pub content: String,
+    pub status: TodoStatus,
+    pub position: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+// ---------------------------------------------------------------------------
+// 工具 / 插件
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub dangerous: bool,
+    #[serde(default)]
+    pub source: ToolSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ToolSource {
+    #[default]
+    Builtin,
+    Plugin {
+        plugin_id: String,
+        plugin_name: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    pub path: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub tools: Vec<ToolSpec>,
+    #[serde(default)]
+    pub permissions: Value,
+    #[serde(default)]
+    pub manifest: Value,
+    pub status: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    pub installed_at: String,
+    pub updated_at: String,
+}
+
+// ---------------------------------------------------------------------------
+// 审批
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub session_id: String,
+    pub call_id: String,
+    pub tool: String,
+    pub arguments: Value,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Approve,
+    Deny,
+    AlwaysAllow,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalReply {
+    pub decision: ApprovalDecision,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 设置
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub default_provider_id: Option<String>,
+    pub default_model_id: Option<String>,
+    pub default_persona_id: Option<String>,
+    /// 上下文占用超过该比例自动折叠。
+    pub auto_compact_threshold: f64,
+    /// 自动折叠时保留最近消息条数。
+    pub compact_keep_recent: u32,
+    pub memory_enabled: bool,
+    /// 每轮结束后让模型自动提取记忆。
+    pub memory_auto_extract: bool,
+    pub time_awareness: bool,
+    pub timezone: String,
+    pub max_turn_steps: u32,
+    /// 工作区根目录（为空时使用数据目录下的 workspace）。
+    pub workspace_root: Option<String>,
+    pub theme: String,
+    pub language: String,
+    pub telemetry: bool,
+    pub show_reasoning: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            default_provider_id: None,
+            default_model_id: None,
+            default_persona_id: None,
+            auto_compact_threshold: 0.72,
+            compact_keep_recent: 12,
+            memory_enabled: true,
+            memory_auto_extract: true,
+            time_awareness: true,
+            timezone: "Asia/Shanghai".into(),
+            max_turn_steps: 12,
+            workspace_root: None,
+            theme: "dark".into(),
+            language: "zh-CN".into(),
+            telemetry: false,
+            show_reasoning: true,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 搜索
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageHit {
+    pub message_id: String,
+    pub session_id: String,
+    pub session_title: String,
+    pub seq: i64,
+    pub role: String,
+    pub snippet: String,
+    pub created_at: String,
+    /// 命中摘要块时的块引用（`bN`），消息命中为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSearchHit {
+    #[serde(flatten)]
+    pub session: Session,
+    #[serde(default)]
+    pub snippet: Option<String>,
+}
+
+#[cfg(test)]
+mod approval_mode_tests {
+    use super::ApprovalMode;
+
+    #[test]
+    fn parse_accepts_documented_and_camel_forms() {
+        assert_eq!(
+            ApprovalMode::parse_checked("auto"),
+            Some(ApprovalMode::Auto)
+        );
+        assert_eq!(ApprovalMode::parse_checked("ask"), Some(ApprovalMode::Ask));
+        assert_eq!(
+            ApprovalMode::parse_checked("read_only"),
+            Some(ApprovalMode::ReadOnly)
+        );
+        assert_eq!(
+            ApprovalMode::parse_checked("readonly"),
+            Some(ApprovalMode::ReadOnly)
+        );
+        assert_eq!(
+            ApprovalMode::parse_checked("readOnly"),
+            Some(ApprovalMode::ReadOnly)
+        );
+        assert_eq!(
+            ApprovalMode::parse_checked(" read-only "),
+            Some(ApprovalMode::ReadOnly)
+        );
+    }
+
+    #[test]
+    fn unknown_mode_is_rejected_and_falls_back_conservatively() {
+        assert_eq!(ApprovalMode::parse_checked("yolo"), None);
+        assert_eq!(ApprovalMode::parse("yolo"), ApprovalMode::Ask);
+    }
+}

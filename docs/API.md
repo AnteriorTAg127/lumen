@@ -1,0 +1,2010 @@
+# Lumen 前端联调契约
+
+本文以 Axum handler、Serde 序列化和 `127.0.0.1:7795` 的 Lumen 0.1.0 独立实例为准。OpenAPI 仅作路由索引。表中的 `/api` 路径已经包含基址，勿重复拼接。示例取自独立实例的实际响应；长对象、数组、文本和 SSE 流按需摘录，不代表字段可省略。
+
+## 通用约定
+
+- 同源前端直接调用 `/api`；开发联调可用 Vite 代理。服务端 CORS 为 `permissive`，允许任意来源、方法和请求头，不提供跨源凭据支持。
+- 启动令牌（`--token` 或 `LUMEN_TOKEN`）去掉首尾空白后为空则关闭认证。配置令牌后，公开接口为健康检查；已注册的其他 API 使用 `Authorization: Bearer <token>`，`Bearer` 大小写不敏感，值会去首尾空白。**仅 GET** 支持 `?token=`（URL 编码），可解析的 Bearer 头优先，头里的错误令牌不会回退到查询参数。POST SSE 必须传头。401 带 `WWW-Authenticate: Bearer realm="lumen"`。
+- JSON 请求使用 `Content-Type: application/json`，JSON 成功响应为裸对象/数组，不包 `data`。新建、更新、删除成功也是 **200**，不是 201/204。表中 `—` 表示该 handler 无请求体或查询参数；路径参数均为必填字符串，按路径段 URL 编码。服务端生成的时间戳是 ISO 8601 UTC、毫秒精度，例如 `2026-11-27T14:08:47.719Z`；统计日期是 `YYYY-MM-DD`。
+- ID 当作不透明字符串。生成 ID 以 32 位无连字符 UUID v4 为主体；会话 `s_`、提供商 `prov_`、人设 `persona_`、手动记忆 `mem_`、文件 `f_`（后接保留的扩展名）；消息和上下文块使用无前缀 ID。内置记录及调用方指定的 ID 不遵循生成规则。`m00012`/`b1` 是会话内显示引用，不等于主键。
+- `limit`/`offset`/`days` 用十进制整数；分页不是全局约定，只有标注的接口读取这些参数，也不返回总页数。`limit` 下限 1，默认及上限见表；`offset` 默认 0，负数按 0。查询布尔值仅写 `true`/`false`，`1` 实测 400。常规 `Option` 输入未传和 `null` 同义；输出里的可空字段通常明确返回 `null`。未知 JSON 字段通常被 Serde 忽略，拼错字段不等价于校验通过后生效。
+
+### HTTP 错误
+
+```json
+{
+  "error": "缺少访问令牌：请带上 Authorization: Bearer <token>（SSE 可用 ?token=）",
+  "code": "unauthorized",
+  "detail": null
+}
+```
+
+
+| HTTP | `code` | 来源 |
+| --- | --- | --- |
+| 400 | `bad_request` | 校验失败或核心 JSON 错误 |
+| 400 | `config_error` | 核心配置错误 |
+| 401 | `unauthorized` | 令牌缺失或不匹配 |
+| 404 | `not_found` | 资源不存在或 API 路径未匹配 |
+| 409 | `conflict` | 资源/操作冲突 |
+| 502 | `provider_error` | 核心提供商错误（流建立后走 SSE） |
+| 500 | `tool_error` | 核心工具错误 |
+| 500 | `io_error` | 核心 I/O 错误 |
+| 500 | `internal_error` | 核心内部错误，如数据库失败 |
+
+以上是 `ApiError`/认证层 JSON，`detail` 为 `string | null`。Axum 提取器不走该封装：坏查询或 JSON 语法为 400、JSON 与请求类型不匹配为 422、缺少 JSON 媒体类型为 415，实测均为纯文本。不支持的 HTTP 方法由路由层返回 405；非 API 静态错误也不是该 JSON。以下错误栏列业务错误；认证、提取器及内部错误另按本节处理。
+
+## 端点
+
+表中 `字段 : 类型`；所有省略默认值的可选 PATCH 字段默认保留原值，除非另行说明。响应类型见附录。
+
+### Meta
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/health` | 健康检查 | — | `Health` | — |
+| `GET /api/meta` | 功能、数量概览 | — | `Meta` | 计数失败归零 |
+| `GET /api/openapi.json` | OpenAPI 3.1 路由表 | — | OpenAPI 对象 | — |
+
+按上表顺序：
+
+**健康检查**
+
+```json
+{
+  "name": "lumen",
+  "ok": true,
+  "uptimeSecs": 161,
+  "version": "0.1.0"
+}
+```
+
+**元信息**
+
+```json
+{
+  "counts": {
+    "memories": 0,
+    "plugins": 0,
+    "providers": 2,
+    "sessions": 0
+  },
+  "features": {
+    "contextManagement": true,
+    "wasmPlugins": true
+  },
+  "name": "lumen",
+  "toolCount": 20,
+  "version": "0.1.0"
+}
+```
+
+**OpenAPI**
+
+```json
+{
+  "openapi": "3.1.0",
+  "servers": [
+    {
+      "url": "/api"
+    }
+  ],
+  "paths": {
+    "/api/health": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "JSON"
+          },
+          "400": {
+            "description": "请求参数错误"
+          },
+          "404": {
+            "description": "资源不存在"
+          }
+        },
+        "summary": "健康检查（唯一无需令牌的接口）",
+        "tags": [
+          "meta"
+        ]
+      }
+    }
+  }
+}
+```
+
+
+### Providers 和 models
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/providers` | 列出提供商（`apiKey` 已脱敏，只留尾 4 位） | — | `Provider[]` | — |
+| `POST /api/providers` | 新建或按 ID upsert | `ProviderInput` | `Provider` | 400 `bad_request`：模型为空 |
+| `PATCH /api/providers/{id}` | 局部更新 | `ProviderInput` | `Provider` | 404 `not_found`；400 `bad_request`：模型为空 |
+| `DELETE /api/providers/{id}` | 删除提供商 | — | `Deleted` | — |
+| `POST /api/providers/{id}/test` | 用首个模型探测（45 秒超时） | — | `{ok,latencyMs,message}` | 404 `not_found`；400 `bad_request`：无模型。探测失败仍是 200、`ok:false` |
+| `GET /api/models` | 扁平化模型列表（含停用提供商） | — | `ModelRow[]` | — |
+
+`ProviderInput`：
+
+| 字段 | 类型 | 必填 | 创建默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `id` | string | 否 | `prov_…` | PATCH 忽略 |
+| `name` | string | 否 | 协议名 + ` 提供商` | 空白不更新 |
+| `kind` | string | 否 | `open_ai` | `anthropic` / `gemini` / `mock` 精确匹配，其余回落 `open_ai`；PATCH 空白不更新 |
+| `baseUrl` | string | 否 | 按协议（见下） | 去首尾空白和末尾 `/`；PATCH 空白不更新 |
+| `apiKey` | string | 否 | null | PATCH 空串和 null 保留旧值；需要清空时重建记录。**响应里恒为脱敏值**（形如 `••••••••abcd`，短密钥为 `••••`），前端保存时不要把它回传 |
+| `headers` | `Record<string,string>` | 否 | `{}` | 整体替换 |
+| `enabled` | boolean | 否 | true | 是否启用 |
+| `models` | `ModelSpec[]` | POST 是 | — | 至少一个非空 ID；PATCH 传入则整体替换 |
+
+`baseUrl` 默认值：`open_ai` 为 `https://api.openai.com/v1`，`anthropic` 为 `https://api.anthropic.com`，`gemini` 为 `https://generativelanguage.googleapis.com/v1beta`，`mock` 为 `mock://local`。
+
+模型输入字段：
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `id` | string | 是 | — | 模型键；空白记录丢弃 |
+| `displayName` | string | 是 | — | 空白值回退到 `id` |
+| `contextWindow` / `maxOutput` | 无符号整数 | 否 | 128000 / 8192 | token 数 |
+| `priceIn` / `priceOut` / `priceCacheRead` / `priceCacheWrite` | number | 否 | 0 | 美元/百万 token |
+| `supportsTools` / `streamUsage` | boolean | 否 | true | 工具能力 / 请求流内用量 |
+| `supportsVision` / `supportsCache` / `reasoning` | boolean | 否 | false | 视觉 / 缓存 / 推理能力 |
+
+示例：列表、新建、更新、删除、探测、扁平模型。
+
+**提供商列表**
+
+```json
+[
+  {
+    "id": "prov_mock",
+    "name": "Lumen Mock",
+    "kind": "mock",
+    "baseUrl": "mock://local",
+    "apiKey": null,
+    "headers": {},
+    "enabled": true,
+    "models": [
+      {
+        "id": "lumen-mock",
+        "displayName": "Lumen Mock 1.0",
+        "contextWindow": 32768,
+        "maxOutput": 4096,
+        "priceIn": 0.0,
+        "priceOut": 0.0,
+        "priceCacheRead": 0.0,
+        "priceCacheWrite": 0.0,
+        "supportsTools": true,
+        "supportsVision": true,
+        "supportsCache": true,
+        "reasoning": true,
+        "streamUsage": true
+      }
+    ],
+    "createdAt": "2026-11-27T14:08:47.719Z",
+    "updatedAt": "2026-11-27T14:08:47.719Z"
+  }
+]
+```
+
+**新建提供商**
+
+```json
+{
+  "id": "prov_d82e73e6ed314a7094caa4202659394b",
+  "name": "Docs Mock",
+  "kind": "mock",
+  "baseUrl": "mock://local",
+  "apiKey": "dummy-docs-key",
+  "headers": {},
+  "enabled": true,
+  "models": [
+    {
+      "id": "mock-docs",
+      "displayName": "Docs Model",
+      "contextWindow": 128,
+      "maxOutput": 8192,
+      "priceIn": 0.0,
+      "priceOut": 0.0,
+      "priceCacheRead": 0.0,
+      "priceCacheWrite": 0.0,
+      "supportsTools": true,
+      "supportsVision": false,
+      "supportsCache": false,
+      "reasoning": false,
+      "streamUsage": true
+    }
+  ],
+  "createdAt": "2026-11-27T14:11:29.143Z",
+  "updatedAt": "2026-11-27T14:11:29.143Z"
+}
+```
+
+**更新提供商**
+
+```json
+{
+  "enabled": true,
+  "apiKey": "dummy-docs-key"
+}
+```
+
+**删除提供商**
+
+```json
+{
+  "deleted": "prov_d82e73e6ed314a7094caa4202659394b",
+  "ok": true
+}
+```
+
+**连通性测试**
+
+```json
+{
+  "latencyMs": 917,
+  "message": "连接成功：收到：「ping」。\n\n当前这条回复由 **Mock Provider** 生成，用来在没有任何 API Key 的情况下验证整条链路：流式输出、思维链、Token 计数、耗时与速度统计、上下文折叠、记忆检索，都是真实执行的。\n\n本次请求携…",
+  "ok": true
+}
+```
+
+**扁平模型列表**
+
+```json
+[
+  {
+    "enabled": true,
+    "kind": "mock",
+    "providerId": "prov_mock",
+    "providerName": "Lumen Mock",
+    "spec": {
+      "contextWindow": 32768,
+      "displayName": "Lumen Mock 1.0",
+      "id": "lumen-mock",
+      "maxOutput": 4096,
+      "priceCacheRead": 0.0,
+      "priceCacheWrite": 0.0,
+      "priceIn": 0.0,
+      "priceOut": 0.0,
+      "reasoning": true,
+      "streamUsage": true,
+      "supportsCache": true,
+      "supportsTools": true,
+      "supportsVision": true
+    }
+  }
+]
+```
+
+
+### Personas
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/personas` | 列出人设 | — | `Persona[]` | — |
+| `POST /api/personas` | 新建或按 ID upsert | `PersonaInput` | `Persona` | 400 `bad_request`：空名称 |
+| `PATCH /api/personas/{id}` | 局部更新 | `PersonaInput` | `Persona` | 404 `not_found` |
+| `DELETE /api/personas/{id}` | 删除人设 | — | `Deleted` | 400 `bad_request`：内置人设 |
+| `POST /api/personas/{id}/default` | 设为默认 | — | `{ok,defaultPersonaId}` | 不校验 ID 是否存在，见已知问题 |
+
+`PersonaInput`：
+
+| 字段 | 类型 | 必填 | 创建默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `id` | string | 否 | `persona_…` | PATCH 忽略 |
+| `name` | string | POST 是 | — | 非空；PATCH 空白不更新 |
+| `description` / `avatar` / `color` | string | 否 | null | 空白不更新 |
+| `providerId` / `modelId` | string | 否 | null | 空白不更新 |
+| `systemPrompt` | string | 否 | `""` | 去尾部空白，可传空串清除 |
+| `temperature` / `topP` | number | 否 | 0.7 / 1 | 分别裁到 [0,2] / [0,1] |
+| `maxTokens` | 无符号整数 | 否 | 4096 | 裁到 [1,200000] |
+| `approval` | string | 否 | `ask` | `auto` / `ask` / `read_only`，其它非空值映射 `ask` |
+| `allowedTools` | string[] | 否 | `[]` | 去空白和空项；空列表不限制工具 |
+| `memoryScope` | string | 否 | `session` | `session` / `global`，其它非空值映射 `off` |
+| `timeAwareness` / `autoCompact` | boolean | 否 | true | 时间感知 / 自动折叠 |
+
+创建时 `isDefault`、`isBuiltin` 均为 false，非输入字段。示例按上表顺序。
+
+**人设列表**
+
+```json
+[
+  {
+    "id": "persona_default",
+    "name": "Lumen",
+    "isDefault": true,
+    "isBuiltin": true
+  }
+]
+```
+
+**新建人设**
+
+```json
+{
+  "id": "persona_0775703d2d314f11aeae29d23eb20afb",
+  "name": "Docs Persona",
+  "description": null,
+  "systemPrompt": "",
+  "avatar": null,
+  "color": null,
+  "providerId": null,
+  "modelId": null,
+  "temperature": 0.7,
+  "topP": 1.0,
+  "maxTokens": 4096,
+  "approval": "ask",
+  "allowedTools": [],
+  "memoryScope": "session",
+  "timeAwareness": true,
+  "autoCompact": true,
+  "isDefault": false,
+  "isBuiltin": false,
+  "createdAt": "2026-11-27T14:11:30.117Z",
+  "updatedAt": "2026-11-27T14:11:30.117Z"
+}
+```
+
+**更新人设**
+
+```json
+{
+  "temperature": 0.4
+}
+```
+
+**删除人设**
+
+```json
+{
+  "deleted": "persona_0775703d2d314f11aeae29d23eb20afb",
+  "ok": true
+}
+```
+
+**设为默认**
+
+```json
+{
+  "defaultPersonaId": "persona_0775703d2d314f11aeae29d23eb20afb",
+  "ok": true
+}
+```
+
+
+### Sessions、todos、export
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/sessions` | 会话列表 | `SessionQuery` | `Session[]` | — |
+| `POST /api/sessions` | 创建会话 | `SessionInput` | `Session` | 路径仅归一化 |
+| `GET /api/sessions/{id}` | 会话详情 | — | `Session` | 404 `not_found` |
+| `PATCH /api/sessions/{id}` | 更新会话 | `SessionInput` | `Session` | 404 `not_found` |
+| `DELETE /api/sessions/{id}` | 删除会话 | — | `Deleted` | — |
+| `POST /api/sessions/{id}/fork` | 分叉 | 可无请求体；`ForkBody` | `Session` | 404 `not_found` |
+| `GET /api/sessions/{id}/todos` | 待办列表 | — | `TodoItem[]` | 不查会话存在性 |
+| `PUT /api/sessions/{id}/todos` | 完整替换待办 | `TodosBody` | `TodoItem[]` | 404 `not_found` |
+| `GET /api/sessions/{id}/export` | 导出会话及全部消息 | `ExportQuery` | `ExportJson` 或 Markdown 下载 | 404 `not_found`；400 `bad_request`：格式不支持 |
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `includeArchived` | boolean | 否 | false | `SessionQuery`；是否含归档 |
+| `query` | string | 否 | 无过滤 | `SessionQuery`；标题 LIKE，去空白 |
+| `limit` / `offset` | integer | 否 | 100 / 0 | `SessionQuery`；最多 500 |
+| `title` | string | 否 | `新对话` | CREATE 空白取默认；PATCH 空白不改、截到 120 字符 |
+| `personaId` / `providerId` / `modelId` | string | 否 | 设置中的各默认 ID | 空白不更新，PATCH 的 null 不清空 |
+| `workspaceDir` | string | 否 | 启动时工作区根 | 相对启动根解析；接受绝对路径，PATCH 空串重置到根 |
+| `systemPromptOverride` | string | 否 | null | PATCH 空串清除，null 不改 |
+| `archived` | boolean | 否 | PATCH 保留 | 仅 PATCH；写响应 `status: archived/active` |
+| `pinned` | boolean | 否 | PATCH 保留 | 仅 PATCH；新建为 false |
+| `uptoSeq` | integer | 否 | 全部 | `ForkBody`；复制到该 seq，含该消息 |
+| `items` | `TodoItemInput[]` | 否 | `[]` | `TodosBody`；省略即清空，不是增量合并 |
+| `items[].content` | string | 否 | `""` | 去空白；空项丢弃 |
+| `items[].status` | string | 否 | `pending` | `completed`/`done` → `completed`；`in_progress`/`inProgress`/`doing`/`active` → `in_progress`；其它 → `pending` |
+| `format` | string | 否 | `json` | `ExportQuery`；另支持 `markdown`/`md` |
+
+导出设 `Content-Disposition: attachment`，JSON 为 `application/json; charset=utf-8`，Markdown 为 `text/markdown; charset=utf-8`。编辑 `todos` 时用返回列表替换本地缓存，服务端重建位置及条目 ID。示例按端点表顺序；末尾另附 Markdown 摘录。
+
+**会话列表**
+
+```json
+[
+  {
+    "id": "s_6d66df52710245b18fb1dbdcb5153c0c",
+    "title": "新对话",
+    "personaId": "persona_0775703d2d314f11aeae29d23eb20afb",
+    "providerId": "prov_d82e73e6ed314a7094caa4202659394b",
+    "modelId": "mock-docs",
+    "systemPromptOverride": null,
+    "workspaceDir": "/tmp/lumen-docs/workspace",
+    "status": "active",
+    "pinned": false,
+    "parentSessionId": null,
+    "forkedFromSeq": null,
+    "messageCount": 0,
+    "lastMessagePreview": null,
+    "createdAt": "2026-11-27T14:11:30.158Z",
+    "updatedAt": "2026-11-27T14:11:30.158Z",
+    "lastMessageAt": null,
+    "meta": null
+  }
+]
+```
+
+**新建会话**
+
+```json
+{
+  "id": "s_6d66df52710245b18fb1dbdcb5153c0c",
+  "title": "新对话",
+  "personaId": "persona_0775703d2d314f11aeae29d23eb20afb",
+  "providerId": "prov_d82e73e6ed314a7094caa4202659394b",
+  "modelId": "mock-docs",
+  "systemPromptOverride": null,
+  "workspaceDir": "/tmp/lumen-docs/workspace",
+  "status": "active",
+  "pinned": false,
+  "parentSessionId": null,
+  "forkedFromSeq": null,
+  "messageCount": 0,
+  "lastMessagePreview": null,
+  "createdAt": "2026-11-27T14:11:30.158Z",
+  "updatedAt": "2026-11-27T14:11:30.158Z",
+  "lastMessageAt": null,
+  "meta": null
+}
+```
+
+**会话详情**
+
+```json
+{
+  "id": "s_6d66df52710245b18fb1dbdcb5153c0c",
+  "status": "active"
+}
+```
+
+**更新会话**
+
+```json
+{
+  "id": "s_6d66df52710245b18fb1dbdcb5153c0c",
+  "pinned": true
+}
+```
+
+**删除会话**
+
+```json
+{
+  "deleted": "s_839b4f622df44726abff4fe2accc9f81",
+  "ok": true
+}
+```
+
+**分叉**
+
+```json
+{
+  "id": "s_839b4f622df44726abff4fe2accc9f81",
+  "parentSessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+  "forkedFromSeq": 2,
+  "messageCount": 0
+}
+```
+
+**待办列表**
+
+```json
+[
+  {
+    "id": "f41f418a38a94187b3e4a094486c2197",
+    "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+    "content": "对齐契约",
+    "status": "in_progress",
+    "position": 0,
+    "createdAt": "2026-11-27T14:11:36.922Z",
+    "updatedAt": "2026-11-27T14:11:36.922Z"
+  }
+]
+```
+
+**替换待办**
+
+```json
+[
+  {
+    "id": "f41f418a38a94187b3e4a094486c2197",
+    "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+    "content": "对齐契约",
+    "status": "in_progress",
+    "position": 0,
+    "createdAt": "2026-11-27T14:11:36.922Z",
+    "updatedAt": "2026-11-27T14:11:36.922Z"
+  }
+]
+```
+
+**JSON 导出**
+
+```json
+{
+  "session": {
+    "id": "s_6d66df52710245b18fb1dbdcb5153c0c",
+    "title": "Docs message"
+  },
+  "messages": [
+    {
+      "createdAt": "2026-11-27T14:11:30.262Z",
+      "error": null,
+      "foldedBlockId": "21e6a37974834f3a8ccdce2c4bf6d7d9",
+      "id": "21656afdf0714482bfece143d147bcdc",
+      "meta": null,
+      "model": null,
+      "name": null,
+      "parts": [
+        {
+          "text": "Docs message",
+          "type": "text"
+        },
+        {
+          "extracted_text": "file excerpt",
+          "mime": "text/plain",
+          "name": "docs.txt",
+          "path": "docs.txt",
+          "size": 0,
+          "type": "file"
+        }
+      ],
+      "role": "user",
+      "seq": 1,
+      "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+      "status": "complete",
+      "tokenEstimate": 18,
+      "toolCallId": null,
+      "toolCalls": [],
+      "updatedAt": "2026-11-27T14:11:30.262Z",
+      "usage": null
+    }
+  ],
+  "exportedAt": "2026-11-27T14:11:32.269Z"
+}
+```
+
+**Markdown 导出**
+
+```markdown
+# Docs message
+
+- 会话 ID：`s_6d66df52710245b18fb1dbdcb5153c0c`
+- 创建时间：2026-11-27T14:11:30.158Z
+- 消息数：6
+```
+
+
+### Messages（含 SSE）
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/sessions/{id}/messages` | 读取按序排列的消息 | `visibleOnly` | `Message[]` | 404 `not_found` |
+| `POST /api/sessions/{id}/messages` | 发送消息 | `ChatBody` | 200 SSE | 404 `not_found`；400 `bad_request`：空输入；409 `conflict`：运行中 |
+| `DELETE /api/sessions/{id}/messages/{message_id}` | 删除该消息及之后的消息 | — | `{ok,deleted:number,fromSeq}` | 404 `not_found`；400 `bad_request`：消息不属此会话，或待删除的目标是已折叠用户消息 |
+| `POST /api/sessions/{id}/regenerate` | 对指定助手消息重新生成 | `ChatBody` | 200 SSE | 404 `not_found`；400 `bad_request`：缺 ID、跨会话或非助手消息；409 `conflict`：正在生成 |
+| `POST /api/sessions/{id}/cancel` | 标记取消并拒绝挂起审批 | — | `{ok,cancelled}` | 不查会话存在性；无运行回合时 `cancelled:false` |
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `visibleOnly` | boolean | 否 | false | GET 查询；true 仅返回未折叠消息 |
+| `text` | string | 条件 | `""` | 发送时与 `parts` 至少一个非空；重新生成时忽略 |
+| `parts` | `ContentPartInput[]` | 条件 | `[]` | 非空 `text` 也作为文本 part；重新生成时忽略 |
+| `providerId` / `modelId` | string | 否 | 无本轮覆盖 | 提供商/模型选择 |
+| `personaId` | string | 否 | 无本轮覆盖 | 未指定时走会话/默认人设 |
+| `approvalMode` | string | 否 | 人设审批；无人设为 `auto` | 解析 `auto`/`ask`/`read_only`（`readonly`、`readOnly`、`read-only` 同样接受）；**其它非空值返回 400**，`auto` 回落人设 |
+| `messageId` | string | 重新生成时是 | — | 目标 assistant 的 ID；发送消息时忽略 |
+
+**重新生成的语义（重要）**：服务端以 `messageId` 为锚点向前找到最近一条用户消息，删除「该用户消息及其之后的全部消息」（含目标助手消息、工具消息、后续回合），再用这条用户消息的文本与附件（图片/文件 part）重跑一个回合。所以：
+
+1. 客户端不需要（也不应该）为重新生成提供 `text` / `parts`，提供了也会被忽略；
+2. 重新生成后消息 `seq` 会重新编号，客户端应以 SSE 或重新拉取的消息列表为准；
+3. 锚点之前的消息与上下文块保持不变；
+4. `providerId` / `modelId` / `personaId` / `approvalMode` 可以覆盖本回合，用于「换个模型重答」；
+5. 目标消息之前没有用户消息时返回 400 `bad_request`。
+
+`parts[]` 为带 `type` 的联合：`text` / `reasoning` 必填 `text:string`；`image` 必填 `mime:string`、`data:string`（data URL 或 base64），`name:string` 可省略（默认 null）；`file` 必填 `name:string`、`mime:string`、`path:string`，`size` 无符号整数默认 0，**`extracted_text`** 可空字符串字段默认 null。对应输出见附录。响应示例：列表、发送流、删除、重新生成流、取消。
+
+**消息列表**
+
+```json
+[
+  {
+    "createdAt": "2026-11-27T14:11:30.262Z",
+    "error": null,
+    "foldedBlockId": "21e6a37974834f3a8ccdce2c4bf6d7d9",
+    "id": "21656afdf0714482bfece143d147bcdc",
+    "meta": null,
+    "model": null,
+    "name": null,
+    "parts": [
+      {
+        "text": "Docs message",
+        "type": "text"
+      },
+      {
+        "extracted_text": "file excerpt",
+        "mime": "text/plain",
+        "name": "docs.txt",
+        "path": "docs.txt",
+        "size": 0,
+        "type": "file"
+      }
+    ],
+    "role": "user",
+    "seq": 1,
+    "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+    "status": "complete",
+    "tokenEstimate": 18,
+    "toolCallId": null,
+    "toolCalls": [],
+    "updatedAt": "2026-11-27T14:11:30.262Z",
+    "usage": null
+  }
+]
+```
+
+**发送消息（单帧）**
+
+```text
+event: text_delta
+data: {"type":"textDelta","messageId":"7c130d2d195748b8a82c8f04c5a64d03","delta":"收到："}
+
+```
+
+**删除消息**
+
+```json
+{
+  "deleted": 5,
+  "fromSeq": 7,
+  "ok": true
+}
+```
+
+**重新生成（终止帧）**
+
+```text
+event: turn_finished
+data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","messageId":"9e1cfabf43fd4243be05c59ed3017d5d","status":"complete","usage":{"promptTokens":2896,"completionTokens":501,"cachedTokens":0,"cacheWriteTokens":0,"reasoningTokens":73,"totalTokens":3397,"costUsd":0.0,"ttftMs":null,"durationMs":null,"tokensPerSec":null},"error":null,"steps":1}
+
+```
+
+**无运行回合时取消**
+
+```json
+{
+  "cancelled": false,
+  "ok": true
+}
+```
+
+
+### Context
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/sessions/{id}/context` | 读取上下文状态 | — | `ContextStatus` | 404 `not_found` |
+| `POST /api/sessions/{id}/compact` | 手动折叠旧消息 | 可无请求体；`CompactBody` | `{block:CompactBlock,context:ContextStatus}` | 404 `not_found`；400 `bad_request`：没有可折叠消息 |
+| `POST /api/sessions/{id}/context/decompress` | 展开一个块 | `DecompressBody` | `{blockRef,restored,context}` | 404 `not_found`；400 `bad_request`：缺 `blockRef` |
+| `GET /api/sessions/{id}/context/search` | 搜摘要和消息 | `ContextSearchQuery` | `{query,count,results:ContextHit[]}` | 404 `not_found`；400 `bad_request`：空 `q` |
+| `GET /api/sessions/{id}/blocks` | 列出完整上下文块 | `activeOnly` | `ContextBlock[]` | 404 `not_found` |
+| `GET /api/blocks/{blockId}` | 单块及内部消息 | — | `{block:ContextBlock,messages:Message[]}` | 404 `not_found` |
+| `GET /api/sessions/{id}/system-prompt` | 预览系统提示词 | — | `{prompt:string}` | 404 `not_found` |
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `focus` | string | 否 | 无 | 摘要关注点；空白忽略 |
+| `keepRecent` | 非负整数 | 否 | 设置 `compactKeepRecent`（初始 12） | 保留最近 N 条可见消息；0 折叠所有可见消息 |
+| `blockRef` | string | 是 | — | `bN` 或块 ID，去空白 |
+| `q` | string | 是 | — | 查询，去空白后非空 |
+| `limit` | integer | 否 | 20 | 路由上限 200，搜索层实际裁到 50 |
+| `activeOnly` | boolean | 否 | false | true 仅活动块 |
+
+`tokens.percent` 是百分数而非比例、可大于 100；状态 GET 估算 system token，折叠/展开响应里的 `context.tokens.system` 固定为 0。`ContextStatus.blocks`、`CompactBlock`、`ContextBlock` 不是同一形状。展开恢复消息并删除块；块详情用主键，不用 `bN`。示例按上表顺序。
+
+**上下文状态**
+
+```json
+{
+  "autoCompact": {
+    "enabled": true,
+    "keepRecent": 12,
+    "threshold": 0.72
+  },
+  "blocks": [
+    {
+      "createdAt": "2026-11-27T14:11:31.822Z",
+      "endSeq": 4,
+      "level": 1,
+      "ref": "b1",
+      "startSeq": 1,
+      "summary": "## 目标",
+      "tokens": 141
+    }
+  ],
+  "contextWindow": 128,
+  "memory": {
+    "count": 0
+  },
+  "messages": {
+    "folded": 4,
+    "total": 6,
+    "visible": 2
+  },
+  "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+  "tokens": {
+    "blocks": 141,
+    "messages": 183,
+    "percent": 2085.94,
+    "system": 2346,
+    "total": 2670
+  }
+}
+```
+
+**手动折叠**
+
+```json
+{
+  "block": {
+    "id": "1b8ae9ae7e8640358750be93533548b6",
+    "ref": "b2",
+    "tokens": 117,
+    "sourceCount": 2,
+    "origin": "manual",
+    "active": true
+  },
+  "context": {
+    "tokens": {
+      "blocks": 258,
+      "messages": 0,
+      "percent": 201.56,
+      "system": 0,
+      "total": 258
+    },
+    "messages": {
+      "folded": 6,
+      "total": 6,
+      "visible": 0
+    }
+  }
+}
+```
+
+**展开**
+
+```json
+{
+  "blockRef": "b2",
+  "restored": 2,
+  "context": {
+    "tokens": {
+      "blocks": 141,
+      "messages": 183,
+      "percent": 253.13,
+      "system": 0,
+      "total": 324
+    },
+    "messages": {
+      "folded": 4,
+      "total": 6,
+      "visible": 2
+    }
+  }
+}
+```
+
+**上下文搜索**
+
+```json
+{
+  "count": 4,
+  "query": "Docs",
+  "results": [
+    {
+      "endSeq": 4,
+      "ref": "b1",
+      "seq": 1,
+      "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+      "snippet": "## 目标",
+      "type": "block"
+    },
+    {
+      "ref": "m00001",
+      "seq": 1,
+      "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+      "snippet": "## 目标 （自动降级摘要：模型摘要生成失败，以下为原始消息首行）  ## 已完成 - m00001 用户: Docs message[文件 docs.txt] - m00002 助手: 收到：「Docs message」。 - m00003 用户: 现在几点？ - m00004 助手: [调用工具 time_now {}]  ## 关键决策与理由 （无）  ## 产物（文件路径 / 命令 / 结…",
+      "type": "message"
+    },
+    {
+      "ref": "m00001",
+      "seq": 1,
+      "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+      "snippet": "Docs message file excerpt",
+      "type": "message"
+    },
+    {
+      "ref": "m00002",
+      "seq": 2,
+      "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+      "snippet": "这是 Mock 提供商的演示回合。用户问的是「Docs message」，我先说明当前运行状态，再给出可以继续做什么。 收到：「Docs message」。  当前这条回复由 **Mock Provider** 生成，用来在没有任何 API Key 的情况下验证整条链路：流式输出、思维链、Token 计数、耗时与速度统计、上下文折叠、记忆检索，都是真实执行的。  本次请求携带了 **20** 个工…",
+      "type": "message"
+    }
+  ]
+}
+```
+
+**块列表**
+
+```json
+[
+  {
+    "id": "21e6a37974834f3a8ccdce2c4bf6d7d9",
+    "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+    "ordinal": 1,
+    "active": true,
+    "tokenEstimate": 141
+  }
+]
+```
+
+**单块详情**
+
+```json
+{
+  "block": {
+    "id": "1b8ae9ae7e8640358750be93533548b6",
+    "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+    "ordinal": 2,
+    "tokenEstimate": 117
+  },
+  "messages": [
+    {
+      "createdAt": "2026-11-27T14:11:31.271Z",
+      "error": null,
+      "foldedBlockId": "1b8ae9ae7e8640358750be93533548b6",
+      "id": "cba9d57941bc4e83b63dc225bbe4d49e",
+      "meta": null,
+      "model": null,
+      "name": "time_now",
+      "parts": [
+        {
+          "text": "[time_now 结果]\n当前时间：2026-11-27 22:11:31（星期五，UTC+08:00）\n时区：Asia/Shanghai\nUnix 时间戳：1795788691\nISO：2026-11-27T14:11:31.270Z",
+          "type": "text"
+        }
+      ],
+      "role": "tool",
+      "seq": 5,
+      "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+      "status": "complete",
+      "tokenEstimate": 54,
+      "toolCallId": "call_mock_time",
+      "toolCalls": [],
+      "updatedAt": "2026-11-27T14:11:31.271Z",
+      "usage": null
+    }
+  ]
+}
+```
+
+**系统提示第一行**
+
+```json
+{
+  "prompt": "你是 Lumen，一个可靠、直接、注重产出的 AI 工作伙伴。"
+}
+```
+
+
+### Memory
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/memory` | 列出记忆 | `MemoryQuery` | `MemoryItem[]` | — |
+| `POST /api/memory` | 新增记忆 | `MemoryInput` | `MemoryItem` | 400 `bad_request`：空内容 |
+| `PATCH /api/memory/{id}` | 修改记忆 | `MemoryInput` | `MemoryItem` | 404 `not_found`；400 `bad_request`：显式空内容 |
+| `DELETE /api/memory/{id}` | 删除记忆 | — | `Deleted` | — |
+| `GET /api/memory/search` | 按相关性检索并记录命中 | `MemorySearchQuery` | `MemoryHit[]` | 400 `bad_request`：空 `q` |
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `scope` / `scopeRef` / `kind` | string | 否 | 无过滤 | `MemoryQuery`；去空白后精确过滤 |
+| `query` | string | 否 | 无过滤 | `MemoryQuery`；内容/标签 LIKE |
+| `limit` / `offset` | integer | 否 | 200 / 0 | `MemoryQuery`；最多 500 |
+| `q` | string | 是 | — | `MemorySearchQuery`；去空白后非空 |
+| `limit` | integer | 否 | 20 | `MemorySearchQuery`；路由最多 200、实际最多 50 |
+| `sessionId` | string | 否 | 无会话限定值 | `MemorySearchQuery`；只匹配指定会话的 `session` 记忆，`project` 仍可匹配 |
+| `includeGlobal` | boolean | 否 | true | `MemorySearchQuery`；是否纳入 `global` |
+
+| `MemoryInput` 字段 | 类型 | 必填 | 创建默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `id` | string | 否 | `mem_…` | PATCH 忽略 |
+| `content` | string | POST 是 | — | 去空白后非空 |
+| `scope` | string | 否 | `global` | 去空白转小写，无枚举校验；常见 `global` / `session` / `project` |
+| `scopeRef` | string | 否 | null | 作用域引用；PATCH 空串清除 |
+| `kind` | string | 否 | `fact` | 示例类别 `fact` / `preference` / `decision` / `insight` / `task`，不做枚举校验 |
+| `tags` | string[] | 否 | `[]` | 去空白和空项，整组替换 |
+| `importance` | number | 否 | 0.5 | 裁到 [0,1] |
+| `sourceSessionId` / `sourceMessageId` | string | 否 | null | PATCH 忽略 |
+| `expiresAt` | string | 否 | null | PATCH 空串清除；不校验时间格式 |
+
+搜索返回平铺的记忆内容与 `score`，不是 `{entry,score}`；命中计数在取出响应快照后更新。示例按上表顺序。
+
+**记忆列表**
+
+```json
+[
+  {
+    "id": "mem_4261e4f4f56d4d6b9b4d6c34142e14b5",
+    "scope": "global",
+    "scopeRef": null,
+    "kind": "fact",
+    "content": "Docs fact",
+    "tags": [],
+    "importance": 0.5,
+    "sourceSessionId": null,
+    "sourceMessageId": null,
+    "hitCount": 0,
+    "lastHitAt": null,
+    "createdAt": "2026-11-27T14:11:32.040Z",
+    "updatedAt": "2026-11-27T14:11:32.040Z",
+    "expiresAt": null
+  }
+]
+```
+
+**新增记忆**
+
+```json
+{
+  "id": "mem_4261e4f4f56d4d6b9b4d6c34142e14b5",
+  "scope": "global",
+  "scopeRef": null,
+  "kind": "fact",
+  "content": "Docs fact",
+  "tags": [],
+  "importance": 0.5,
+  "sourceSessionId": null,
+  "sourceMessageId": null,
+  "hitCount": 0,
+  "lastHitAt": null,
+  "createdAt": "2026-11-27T14:11:32.040Z",
+  "updatedAt": "2026-11-27T14:11:32.040Z",
+  "expiresAt": null
+}
+```
+
+**修改记忆**
+
+```json
+{
+  "tags": [
+    "docs"
+  ],
+  "hitCount": 1,
+  "lastHitAt": "2026-11-27T14:11:32.069Z"
+}
+```
+
+**删除记忆**
+
+```json
+{
+  "deleted": "mem_4261e4f4f56d4d6b9b4d6c34142e14b5",
+  "ok": true
+}
+```
+
+**记忆检索**
+
+```json
+[
+  {
+    "id": "mem_4261e4f4f56d4d6b9b4d6c34142e14b5",
+    "scope": "global",
+    "scopeRef": null,
+    "kind": "fact",
+    "content": "Docs fact",
+    "tags": [],
+    "importance": 0.5,
+    "sourceSessionId": null,
+    "sourceMessageId": null,
+    "hitCount": 0,
+    "lastHitAt": null,
+    "createdAt": "2026-11-27T14:11:32.040Z",
+    "updatedAt": "2026-11-27T14:11:32.040Z",
+    "expiresAt": null,
+    "score": 2.5
+  }
+]
+```
+
+
+### Plugins
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/plugins` | 插件列表 | — | `PluginInfo[]` | — |
+| `GET /api/plugins/{id}` | 插件详情 | — | `PluginInfo` | 404 `not_found` |
+| `POST /api/plugins/scan` | 扫描插件目录 | — | `PluginInfo[]` | 见宿主错误 |
+| `POST /api/plugins/install` | 安装服务端本地插件 | `InstallBody` | `PluginInfo` | 400 `bad_request`/`config_error`；500 `io_error`/`internal_error`/`tool_error` |
+| `POST /api/plugins/{id}/enabled` | 启用或停用 | `EnabledBody` | `PluginInfo` | 400 `bad_request`/`config_error`；404 `not_found`；500 宿主错误 |
+| `DELETE /api/plugins/{id}` | 卸载插件 | — | `Deleted` | 404 `not_found`；500 宿主错误 |
+| `POST /api/plugins/reload` | 重载插件 | — | `PluginInfo[]` | 见宿主错误 |
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `path` | string | 是 | — | `InstallBody`；服务端绝对路径或相对插件目录的路径，必须存在 |
+| `enabled` | boolean | 是 | — | `EnabledBody`；false 是有效值 |
+
+示例按端点表顺序，安装例展示插件工具的嵌套 `source`。
+
+**插件列表**
+
+```json
+[]
+```
+
+**插件详情**
+
+```json
+{
+  "id": "hello",
+  "status": "loaded"
+}
+```
+
+**扫描插件**
+
+```json
+[]
+```
+
+**安装插件**
+
+```json
+{
+  "id": "hello",
+  "name": "Hello 插件",
+  "version": "0.1.0",
+  "enabled": true,
+  "kind": "wasm",
+  "tools": [
+    {
+      "name": "hello_greet",
+      "description": "向指定名字打招呼",
+      "parameters": {
+        "properties": {
+          "name": {
+            "description": "名字",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "readOnly": true,
+      "dangerous": false,
+      "source": {
+        "type": "plugin",
+        "plugin_id": "hello",
+        "plugin_name": "Hello 插件"
+      }
+    }
+  ],
+  "status": "loaded"
+}
+```
+
+**停用插件**
+
+```json
+{
+  "id": "hello",
+  "enabled": false,
+  "status": "disabled"
+}
+```
+
+**卸载插件**
+
+```json
+{
+  "deleted": "hello",
+  "ok": true
+}
+```
+
+**重载插件**
+
+```json
+[]
+```
+
+
+### Tools
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/tools` | 列出进程工具 registry | — | `ToolSpec[]` | — |
+| `POST /api/tools/{name}/call` | 直接调用工具 | `ToolCallBody` | `{content,isError,display}` | 404 `not_found`：工具名不存在；404 仍会出现在传了不存在的 `sessionId` 时；500 `tool_error`。工具以输出报告错误时仍是 200、`isError:true` |
+| `GET /api/sessions/{id}/tool-calls` | 按开始时间倒序查执行日志 | `limit` | `ToolLog[]` | 不查会话存在性 |
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `sessionId` | string | 否 | 空串 | `ToolCallBody`；省略时按临时调用执行（工作区为全局根）。需要会话上下文的工具（memory/todo/context_*）会返回 `isError:true` 并说明原因 |
+| `arguments` | JSON 值 | 否 | `{}` | `ToolCallBody`；工具参数依其 schema，不是序列化后的字符串 |
+| `limit` | integer | 否 | 100 | 日志查询，最多 200 |
+
+直接调用走工具 registry，不走会话回合的审批或日志编排。示例按端点表顺序。
+
+**内置工具列表**
+
+```json
+[
+  {
+    "name": "fs_read",
+    "description": "读取工作区内文本文件，返回带行号的内容。大文件请用 offset/limit 分段读取。",
+    "parameters": {
+      "additionalProperties": true,
+      "properties": {
+        "limit": {
+          "description": "最多读取行数，默认 300",
+          "type": "integer"
+        },
+        "offset": {
+          "description": "起始行号（1 开始），默认 1",
+          "type": "integer"
+        },
+        "path": {
+          "description": "相对工作区的路径，例如 src/main.rs",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "readOnly": true,
+    "dangerous": false,
+    "source": {
+      "type": "builtin"
+    }
+  }
+]
+```
+
+**直接调用**
+
+```json
+{
+  "content": "当前时间：2026-11-27 22:11:32（星期五，UTC+08:00）\n时区：Asia/Shanghai\nUnix 时间戳：1795788692\nISO：2026-11-27T14:11:32.229Z",
+  "display": {
+    "iso": "2026-11-27T14:11:32.229Z",
+    "local": "2026-11-27 22:11:32",
+    "offset": "+08:00",
+    "timezone": "Asia/Shanghai",
+    "unix": 1795788692,
+    "weekday": "星期五"
+  },
+  "isError": false
+}
+```
+
+**回合工具日志**
+
+```json
+[
+  {
+    "args": {
+      "content": "我喜欢书",
+      "importance": 0.7,
+      "kind": "fact"
+    },
+    "callId": "call_mock_memory",
+    "durationMs": 1,
+    "finishedAt": "2026-11-27T14:11:32.362Z",
+    "id": "bf27409e694840d3ba498bb46e701e8d",
+    "isError": false,
+    "name": "memory_save",
+    "result": "已保存记忆 id=63cb7ccbedd748e8a4ad46508b9589ff（scope=session，kind=fact，重要度 0.70）\n内容：我喜欢书",
+    "startedAt": "2026-11-27T14:11:32.361Z",
+    "status": "ok"
+  }
+]
+```
+
+
+### Settings
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/settings` | 读取应用设置 | — | `AppSettings` | — |
+| `PATCH /api/settings` | 深合并应用设置 | JSON 对象，字段均可省略 | `AppSettings` | 400 `bad_request`：非对象、字段类型错误 |
+
+以下是初始化默认值；PATCH 中省略键保留当前值，`null` 仅用于可空字段。`workspaceRoot` 会调用路径解析函数，但没有边界校验或运行时重绑定，见已知问题。
+
+| 字段 | 类型 | 必填 | 初始默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `defaultProviderId` / `defaultModelId` / `defaultPersonaId` | string / null | 否 | null | 数据初始化可写内置默认 ID |
+| `autoCompactThreshold` | number | 否 | 0.72 | 折叠触发比例 |
+| `compactKeepRecent` | 无符号整数 | 否 | 12 | 保留消息数 |
+| `memoryEnabled` / `memoryAutoExtract` | boolean | 否 | true | 记忆与自动提取 |
+| `timeAwareness` / `showReasoning` | boolean | 否 | true | 时间感知与展示推理 |
+| `timezone` | string | 否 | `Asia/Shanghai` | 时区 |
+| `maxTurnSteps` | 无符号整数 | 否 | 12 | 回合步数设置 |
+| `workspaceRoot` | string / null | 否 | null | 工作区根设置 |
+| `theme` / `language` | string | 否 | `dark` / `zh-CN` | 外观与语言 |
+| `telemetry` | boolean | 否 | false | 遥测设置 |
+
+**读取设置**
+
+```json
+{
+  "defaultProviderId": "prov_mock",
+  "defaultModelId": "lumen-mock",
+  "defaultPersonaId": "persona_default",
+  "autoCompactThreshold": 0.72,
+  "compactKeepRecent": 12,
+  "memoryEnabled": true,
+  "memoryAutoExtract": false,
+  "timeAwareness": true,
+  "timezone": "Asia/Shanghai",
+  "maxTurnSteps": 12,
+  "workspaceRoot": null,
+  "theme": "dark",
+  "language": "zh-CN",
+  "telemetry": false,
+  "showReasoning": true
+}
+```
+
+**更新设置**
+
+```json
+{
+  "autoCompactThreshold": 0.72,
+  "compactKeepRecent": 12,
+  "memoryAutoExtract": false
+}
+```
+
+
+### Stats 和 search
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/sessions/{id}/stats` | 会话统计和上下文用量 | `days` | `SessionStats` | 404 `not_found` |
+| `GET /api/stats` | 全局统计，含按模型汇总 | `days` | `StatsReport`（Rust `UsageOverview`） | — |
+| `GET /api/search` | 跨会话消息搜索 | `q`、`limit` | `MessageHit[]` | 400 `bad_request`：空 `q` |
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `days` | integer | 否 | 7 | 时间序列天数，裁到 [1,365] |
+| `q` | string | 是 | — | 搜索词，去空白后非空 |
+| `limit` | integer | 否 | 30 | 搜索返回数，上限 200 |
+
+统计的 `cacheHitRate`、`contextUsage` 为比例（与上下文的 `tokens.percent` 不同）。示例按端点表顺序（时间线仅保留最后一日）。
+
+**会话统计**
+
+```json
+{
+  "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+  "requests": 2,
+  "promptTokens": 7730,
+  "cachedTokens": 0,
+  "cacheWriteTokens": 0,
+  "completionTokens": 590,
+  "reasoningTokens": 47,
+  "costUsd": 0.0,
+  "cacheHitRate": 0.0,
+  "avgTtftMs": 0.0,
+  "avgTokensPerSec": 0.0,
+  "contextTokens": 324,
+  "contextWindow": 128,
+  "contextUsage": 2.53125,
+  "timeline": [
+    {
+      "date": "2026-11-27",
+      "promptTokens": 7730,
+      "cachedTokens": 0,
+      "completionTokens": 590,
+      "costUsd": 0.0,
+      "requests": 2
+    }
+  ]
+}
+```
+
+**全局统计**
+
+```json
+{
+  "requests": 2,
+  "promptTokens": 7730,
+  "cachedTokens": 0,
+  "cacheWriteTokens": 0,
+  "completionTokens": 590,
+  "costUsd": 0.0,
+  "cacheHitRate": 0.0,
+  "avgTokensPerSec": 0.0,
+  "timeline": [
+    {
+      "date": "2026-11-27",
+      "promptTokens": 7730,
+      "cachedTokens": 0,
+      "completionTokens": 590,
+      "costUsd": 0.0,
+      "requests": 2
+    }
+  ],
+  "byModel": [
+    {
+      "providerId": "prov_d82e73e6ed314a7094caa4202659394b",
+      "modelId": "mock-docs",
+      "requests": 2,
+      "promptTokens": 7730,
+      "cachedTokens": 0,
+      "completionTokens": 590,
+      "costUsd": 0.0
+    }
+  ]
+}
+```
+
+**全局搜索**
+
+```json
+[
+  {
+    "messageId": "7c130d2d195748b8a82c8f04c5a64d03",
+    "sessionId": "s_6d66df52710245b18fb1dbdcb5153c0c",
+    "sessionTitle": "Docs message",
+    "seq": 2,
+    "role": "assistant",
+    "snippet": "这是 Mock 提供商的演示回合。用户问的是「Docs message」，我先说明当前运行状态，再给出可以继续做什么。 收到：「Docs message」。  当前这条回复由 **Mock Provider** 生…",
+    "createdAt": "2026-11-27T14:11:30.269Z"
+  }
+]
+```
+
+
+### Files
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `POST /api/files` | 单文件上传 | `multipart/form-data` | `UploadedFile` | 400 `bad_request`：无文件字段、空内容、解析失败或超限；500 `io_error` |
+| `GET /api/files/{id}` | 读取/下载文件字节 | `download` | 200 字节流、按扩展名推导 MIME | 400 `bad_request`：非法 ID；404 `not_found`；500 `io_error` |
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `file`（推荐字段名） | multipart part | 是 | — | 读取第一段，与字段名无关；缺文件名时 `upload.bin`；上传 MIME 取声明值或猜测 |
+| `download` | boolean | 否 | false | GET 查询；true 为 attachment，否则 inline；两者都用文件 ID 作文件名 |
+
+浏览器用 `FormData.append('file', file)`，让浏览器生成含 boundary 的 `Content-Type`。单文件上限 64 MiB：`/files` 路由用 `DefaultBodyLimit::max(64 MiB + 1 MiB)` 解开 Axum 默认的 2 MiB 请求体限制（multipart 边界开销留了 1 MiB 余量），超限返回 400 `bad_request`。下载有 `Cache-Control: public, max-age=31536000, immutable`。下载响应不是 JSON。
+
+**上传响应**
+
+```json
+{
+  "id": "f_8fceae1dd4d44260b8fc86b982766523.txt",
+  "mime": "text/plain",
+  "name": "upload.txt",
+  "size": 8,
+  "url": "/api/files/f_8fceae1dd4d44260b8fc86b982766523.txt"
+}
+```
+
+**下载响应**
+
+```http
+HTTP/1.1 200 OK
+content-type: text/plain
+content-disposition: attachment; filename="f_8fceae1dd4d44260b8fc86b982766523.txt"
+cache-control: public, max-age=31536000, immutable
+
+fixture
+```
+
+
+### Approvals
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/approvals` | 当前进程中等待决定的审批 | — | `ApprovalRequest[]` | — |
+| `POST /api/approvals/{id}` | 提交审批决定 | `DecisionBody` | `{ok,resolved,id,decision,note}` | 400 `bad_request`：缺失或未知决定；404 `not_found`：不存在或已处理 |
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `decision` | string | 是 | — | `approve`/`allow`；`deny`/`reject`；`always_allow`/`alwaysAllow`/`always`。响应返回规范值；`always_allow` 仅记在当前进程内的会话 + 工具维度 |
+| `note` | string | 否 | null | 去空白；仅回显，不传给工具 |
+
+**活跃审批列表**
+
+```json
+[
+  {
+    "id": "dec25d732739409c81dd891931e1f287",
+    "sessionId": "s_1f18657ace834046ad540a6c82fd75fe",
+    "callId": "docs_call",
+    "tool": "fs_write",
+    "arguments": {
+      "content": "fixture",
+      "path": "docs-fixture.txt"
+    },
+    "reason": "把内容完整写入工作区内的文件（覆盖），目录不存在会自动创建。",
+    "createdAt": "2026-11-27T14:13:04.486Z"
+  }
+]
+```
+
+**提交决定**
+
+```json
+{
+  "decision": "deny",
+  "id": "92fb3b1eb113468d949717f1dd29dc44",
+  "note": "docs",
+  "ok": true,
+  "resolved": true
+}
+```
+
+
+### 静态资源和 SPA
+
+这不是 OpenAPI 业务端点。API 前缀之外，GET/HEAD 进入前端资源服务：站点根返回 `index.html`；命中嵌入文件按 MIME 返回，Vite 哈希资源缓存一年且 `immutable`，其它普通资源缓存一小时，入口 `no-cache`。未命中时，最后一段有文件扩展名必须 404（纯文本），无扩展名回退到入口 HTML；若入口资源未构建，回退返回 404 HTML。其它方法返回 405、`Allow: GET, HEAD`。未匹配的 API 路径始终是 JSON 404，不回退 SPA。静态响应没有 JSON 成功结构。
+
+```http
+HTTP/1.1 404 Not Found
+content-type: text/plain; charset=utf-8
+
+资源不存在：assets/docs-missing.js
+```
+
+
+## SSE 接入
+
+使用 `fetch` **POST JSON**（而非只能 GET 的 `EventSource`）。先判断 HTTP 状态和 `Content-Type: text/event-stream`，再读取 `response.body`；连接成功后的业务错误走 `error` 帧，不再改变 HTTP 200。响应头含 `Cache-Control: no-cache, no-transform`、`Connection: keep-alive`、`X-Accel-Buffering: no`。帧按空行分隔，`event:` 写 snake_case，`data:` 是可解析为 JSON 的字符串。静默 15 秒发送一帧 `heartbeat`，是普通事件，不是 SSE 注释。以下均为实际帧（每个片段保留一个完整帧）。
+
+```text
+event: tool_call_delta
+data: {"type":"toolCallDelta","messageId":"77e6b403397b4bd3bc6cf7173af79340","index":0,"id":"call_mock_time","name":"time_now","argumentsDelta":""}
+
+```
+
+```text
+event: heartbeat
+data: {"type":"heartbeat"}
+
+```
+
+```text
+event: approval_required
+data: {"type":"approvalRequired","request":{"id":"92fb3b1eb113468d949717f1dd29dc44","sessionId":"s_1f18657ace834046ad540a6c82fd75fe","callId":"docs_call","tool":"fs_write","arguments":{"content":"fixture","path":"docs-fixture.txt"},"reason":"把内容完整写入工作区内的文件（覆盖），目录不存在会自动创建。","createdAt":"2026-11-27T14:12:49.052Z"}}
+
+```
+
+```text
+event: turn_finished
+data: {"type":"turnFinished","sessionId":"s_1f18657ace834046ad540a6c82fd75fe","messageId":"5ff9533720614cfcab24d93e2affe7cc","status":"canceled","usage":{"promptTokens":0,"completionTokens":0,"cachedTokens":0,"cacheWriteTokens":0,"reasoningTokens":0,"totalTokens":0,"costUsd":0.0,"ttftMs":null,"durationMs":null,"tokensPerSec":null},"error":null,"steps":1}
+
+```
+
+```text
+event: error
+data: {"type":"error","message":"请求无效: 提供商不可用：未找到: 提供商 does-not-exist","code":"bad_request"}
+
+```
+
+
+### 事件名与字段表
+
+所有列出的字段均存在；可空字段写为 null，而不是省略。`data.type` 是联合类型的判别键。
+
+| `event:` | `data.type` | `data` 的其余字段 |
+| --- | --- | --- |
+| `turn_started` | `turnStarted` | `turnId:string`、`sessionId:string`、`userMessage:Message` 或 null、`assistantMessageId:string` |
+| `message_created` | `messageCreated` | `message:Message` |
+| `reasoning_delta` | `reasoningDelta` | `messageId:string`、`delta:string` |
+| `text_delta` | `textDelta` | `messageId:string`、`delta:string` |
+| `tool_call_delta` | `toolCallDelta` | `messageId:string`、`index:number`、`id:string`、`name:string`、`argumentsDelta:string` |
+| `approval_required` | `approvalRequired` | `request:ApprovalRequest` |
+| `approval_resolved` | `approvalResolved` | `approvalId:string`、`decision:ApprovalDecision` |
+| `tool_started` | `toolStarted` | `callId:string`、`name:string`、`arguments:Json` |
+| `tool_finished` | `toolFinished` | `callId:string`、`name:string`、`content:string`、`isError:boolean`、`durationMs:number`、`truncated:boolean` |
+| `message_updated` | `messageUpdated` | `message:Message` |
+| `usage` | `usage` | `messageId:string`、`usage:Usage` |
+| `context_updated` | `contextUpdated` | `usedTokens:number`、`contextWindow:number`、`blocks:number`（块数量） |
+| `block_created` | `blockCreated` | `block:ContextBlock` |
+| `session_updated` | `sessionUpdated` | `session:Session` |
+| `turn_finished` | `turnFinished` | `sessionId:string`、`messageId:string`、`status:TurnStatus`、`usage:Usage` 或 null、`error:string` 或 null、`steps:number` |
+| `error` | `error` | `message:string`、`code:string` |
+| `heartbeat` | `heartbeat` | 无 |
+
+### 事件顺序、断线与取消
+
+1. 普通回合：`turnStarted → messageCreated(user) → messageCreated(assistant)`，随后 `reasoningDelta` / `textDelta` 按供应商帧到达，由 `messageId` 归并。`turnStarted.userMessage` 与后续用户快照可指同一条消息，使用 ID 去重。
+2. 工具分支：`toolCallDelta` 可多次发出，同一助手消息的同一 `index` 下拼接 `argumentsDelta`；标识帧或后续帧的部分字符串可为空。**实际**每步的助手 `messageUpdated → usage` 可以先于工具执行。需审批时先 `approvalRequired → approvalResolved`，通过后才 `toolStarted → messageCreated(tool) → toolFinished`；决定为拒绝时该调用没有 `toolStarted`，但仍有失败工具结果。`ask` 只询问标为 `dangerous` 的工具；审批超时为 300 秒，按拒绝处理。后续模型步可再创建助手消息。
+3. 回合收尾：最后一条助手 `messageUpdated → usage → contextUpdated`；触发自动折叠后另发 `blockCreated → contextUpdated`，自动命名成功时另发 `sessionUpdated`，最后是 `turnFinished`。增量中也会有落库快照，快照应替换同 ID 消息而不是再追加；用量可重发且有分步统计，展示回合总量以 `turnFinished.usage` 为准，不叠加所有 `usage` 帧。
+4. 验证阶段错误走 HTTP；流内失败可从 `error → turnFinished(status=error)` 开始，后者的 `messageId` 可为空。正常 `status=complete`；取消时回合为 `canceled`，持久化消息为 `cancelled`。只把 `turnFinished` 当作终止帧，发送端都关闭时连接也会结束。
+5. 无 SSE `id:`、重放、`Last-Event-ID` 或自动恢复。关闭读取端后，agent 在发现事件接收端关闭时将该回合按取消处理；已写库的消息不会因断线回滚。不要把重发 POST 当作续流：重连先重新 GET 消息/会话，避免重复创建用户消息。显式停止用取消端点，`cancelled:true` 表示已请求停止而非定稿完成；在连接可读时等 `turnFinished`，否则刷新消息确认状态。
+
+### TypeScript 读取示例
+
+将下列函数与附录 `ChatBody` / `ChatEvent` 放在同一模块或导入类型。适用于两个 POST SSE 端点；明确抛出无结束帧的截断错误，不自动重发。回调收到 `event:` 名及 JSON 事件。
+
+```ts
+export async function readLumenTurn(
+  url: string,
+  body: ChatBody,
+  onEvent: (event: ChatEvent, eventName: string) => void,
+  options: { token?: string; signal?: AbortSignal } = {},
+): Promise<Extract<ChatEvent, { type: 'turnFinished' }>> {
+  const headers = new Headers({
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  });
+  if (options.token) headers.set('Authorization', `Bearer ${options.token}`);
+  const res = await fetch(url, {
+    method: 'POST', headers, body: JSON.stringify(body), signal: options.signal,
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    let message = raw;
+    if (res.headers.get('content-type')?.includes('application/json')) {
+      try { message = (JSON.parse(raw) as { error?: string }).error ?? raw; }
+      catch { /* 保留原始错误体 */ }
+    }
+    throw new Error(`HTTP ${res.status}: ${message}`);
+  }
+  if (!res.body || !res.headers.get('content-type')?.startsWith('text/event-stream')) {
+    throw new Error('响应不是可读 SSE');
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let eventName = 'message';
+  let data: string[] = [];
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      for (;;) {
+        const i = buffer.search(/[\r\n]/);
+        if (i < 0 || (!done && buffer[i] === '\r' && i === buffer.length - 1)) break;
+        const line = buffer.slice(0, i);
+        const eol = buffer.startsWith('\r\n', i) ? 2 : 1;
+        buffer = buffer.slice(i + eol);
+        if (line === '') {
+          const name = eventName;
+          const payload = data;
+          eventName = 'message';
+          data = [];
+          if (!payload.length) continue;
+          const event = JSON.parse(payload.join('\n')) as ChatEvent;
+          onEvent(event, name);
+          if (event.type === 'turnFinished') return event;
+          continue;
+        }
+        if (line.startsWith(':')) continue;
+        const colon = line.indexOf(':');
+        const field = colon < 0 ? line : line.slice(0, colon);
+        const content = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
+        if (field === 'event') eventName = content;
+        if (field === 'data') data.push(content);
+      }
+      if (done) throw new Error('SSE 已关闭，但未收到 turnFinished；请刷新会话');
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* abort 时连接已关闭 */ }
+    reader.releaseLock();
+  }
+}
+```
+
+## TypeScript 类型附录
+
+字段名以 **线上 JSON** 为准。外层模型使用 camelCase，`ContentPart` / `ToolSource` 的嵌套枚举字段实际保留 snake_case，`PluginInfo.manifest` 和工具参数等自由 JSON 也不会做自动大小写转换。输出中 `null` 字段不要写成必然缺席；`MessageHit.blockRef` 是显式省略的例外。
+
+```ts
+export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+export type IsoUtc = string;
+export type ProviderKind = 'open_ai' | 'anthropic' | 'gemini' | 'mock';
+export type ApprovalMode = 'auto' | 'ask' | 'read_only';
+export type ApprovalDecision = 'approve' | 'deny' | 'always_allow';
+export type MemoryScope = 'off' | 'session' | 'global';
+export type Role = 'system' | 'user' | 'assistant' | 'tool';
+export type MessageStatus = 'pending' | 'streaming' | 'complete' | 'error' | 'cancelled';
+export type TurnStatus = 'complete' | 'error' | 'canceled';
+export type TodoStatus = 'pending' | 'in_progress' | 'completed';
+export interface Health { ok: boolean; name: string; version: string; uptimeSecs: number }
+export interface Meta {
+  name: string; version: string;
+  features: { wasmPlugins: boolean; contextManagement: boolean };
+  counts: { sessions: number; memories: number; plugins: number; providers: number };
+  toolCount: number;
+}
+export interface Deleted { ok: boolean; deleted: string }
+export interface Session {
+  id: string; title: string; personaId: string | null; providerId: string | null;
+  modelId: string | null; systemPromptOverride: string | null; workspaceDir: string | null;
+  status: 'active' | 'archived'; pinned: boolean; parentSessionId: string | null;
+  forkedFromSeq: number | null; messageCount: number; lastMessagePreview: string | null;
+  createdAt: IsoUtc; updatedAt: IsoUtc; lastMessageAt: IsoUtc | null; meta: Json;
+}
+export type ContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'reasoning'; text: string }
+  | { type: 'image'; mime: string; data: string; name: string | null }
+  | { type: 'file'; name: string; mime: string; path: string; size: number; extracted_text: string | null };
+export type ContentPartInput =
+  | Extract<ContentPart, { type: 'text' | 'reasoning' }>
+  | { type: 'image'; mime: string; data: string; name?: string | null }
+  | { type: 'file'; name: string; mime: string; path: string; size?: number; extracted_text?: string | null };
+export interface ChatBody {
+  text?: string | null; parts?: ContentPartInput[] | null;
+  providerId?: string | null; modelId?: string | null; personaId?: string | null;
+  approvalMode?: ApprovalMode | null; messageId?: string | null;
+}
+export interface ToolCall { id: string; name: string; arguments: string }
+export interface Message {
+  id: string; sessionId: string; seq: number; role: Role; parts: ContentPart[];
+  toolCalls: ToolCall[]; toolCallId: string | null; name: string | null;
+  status: MessageStatus; model: string | null; usage: Usage | null; error: string | null;
+  foldedBlockId: string | null; tokenEstimate: number; createdAt: IsoUtc; updatedAt: IsoUtc; meta: Json;
+}
+export interface Usage {
+  promptTokens: number; completionTokens: number; cachedTokens: number;
+  cacheWriteTokens: number; reasoningTokens: number; totalTokens: number; costUsd: number;
+  ttftMs: number | null; durationMs: number | null; tokensPerSec: number | null;
+}
+export interface Provider {
+  id: string; name: string; kind: ProviderKind; baseUrl: string; apiKey: string | null;
+  headers: Record<string, string>; enabled: boolean; models: ModelSpec[];
+  createdAt: IsoUtc; updatedAt: IsoUtc;
+}
+export interface ModelSpec {
+  id: string; displayName: string; contextWindow: number; maxOutput: number;
+  priceIn: number; priceOut: number; priceCacheRead: number; priceCacheWrite: number;
+  supportsTools: boolean; supportsVision: boolean; supportsCache: boolean;
+  reasoning: boolean; streamUsage: boolean;
+}
+export interface ModelRow {
+  providerId: string; providerName: string; kind: ProviderKind; enabled: boolean; spec: ModelSpec;
+}
+export interface Persona {
+  id: string; name: string; description: string | null; systemPrompt: string;
+  avatar: string | null; color: string | null; providerId: string | null; modelId: string | null;
+  temperature: number; topP: number; maxTokens: number; approval: ApprovalMode;
+  allowedTools: string[]; memoryScope: MemoryScope; timeAwareness: boolean; autoCompact: boolean;
+  isDefault: boolean; isBuiltin: boolean; createdAt: IsoUtc; updatedAt: IsoUtc;
+}
+export interface ContextBlock {
+  id: string; sessionId: string; ordinal: number; level: number; title: string;
+  summary: string; startSeq: number; endSeq: number; tokenEstimate: number; sourceCount: number;
+  parentBlockId: string | null; active: boolean; origin: string; createdAt: IsoUtc; updatedAt: IsoUtc;
+}
+export interface ContextBlockPreview {
+  ref: string; level: number; startSeq: number; endSeq: number;
+  summary: string; tokens: number; createdAt: IsoUtc;
+}
+export type CompactBlock = Omit<ContextBlock, 'tokenEstimate' | 'parentBlockId' | 'updatedAt'> & {
+  ref: string; tokens: number;
+};
+export interface ContextStatus {
+  sessionId: string; contextWindow: number;
+  tokens: { system: number; messages: number; blocks: number; total: number; percent: number };
+  messages: { total: number; visible: number; folded: number };
+  blocks: ContextBlockPreview[];
+  autoCompact: { enabled: boolean; threshold: number; keepRecent: number };
+  memory: { count: number };
+}
+export type ContextHit = { ref: string; snippet: string; seq: number; sessionId: string } & (
+  { type: 'block'; endSeq: number } | { type: 'message' }
+);
+export interface MemoryItem {
+  id: string; scope: string; scopeRef: string | null; kind: string; content: string;
+  tags: string[]; importance: number; sourceSessionId: string | null; sourceMessageId: string | null;
+  hitCount: number; lastHitAt: IsoUtc | null; createdAt: IsoUtc; updatedAt: IsoUtc; expiresAt: string | null;
+}
+export type MemoryHit = MemoryItem & { score: number };
+export interface TodoItem {
+  id: string; sessionId: string; content: string; status: TodoStatus; position: number;
+  createdAt: IsoUtc; updatedAt: IsoUtc;
+}
+export type ToolSource = { type: 'builtin' } | { type: 'plugin'; plugin_id: string; plugin_name: string };
+export interface ToolSpec {
+  name: string; description: string; parameters: Json; readOnly: boolean; dangerous: boolean; source: ToolSource;
+}
+export interface ToolLog {
+  id: string; callId: string; name: string; args: Json; result: string | null;
+  isError: boolean; status: string; startedAt: IsoUtc; finishedAt: IsoUtc | null; durationMs: number | null;
+}
+export interface PluginInfo {
+  id: string; name: string; version: string; description: string | null; author: string | null;
+  path: string; enabled: boolean; kind: string; tools: ToolSpec[]; permissions: Json; manifest: Json;
+  status: string; lastError: string | null; installedAt: IsoUtc; updatedAt: IsoUtc;
+}
+export interface ApprovalRequest {
+  id: string; sessionId: string; callId: string; tool: string; arguments: Json; reason: string | null; createdAt: IsoUtc;
+}
+export interface StatsPoint {
+  date: string; promptTokens: number; cachedTokens: number; completionTokens: number; costUsd: number; requests: number;
+}
+export interface ModelUsage {
+  providerId: string; modelId: string; requests: number; promptTokens: number;
+  cachedTokens: number; completionTokens: number; costUsd: number;
+}
+interface StatsBase {
+  requests: number; promptTokens: number; cachedTokens: number; cacheWriteTokens: number;
+  completionTokens: number; costUsd: number; cacheHitRate: number; avgTokensPerSec: number; timeline: StatsPoint[];
+}
+export interface StatsReport extends StatsBase { byModel: ModelUsage[] }
+export interface SessionStats extends StatsBase {
+  sessionId: string; reasoningTokens: number; avgTtftMs: number;
+  contextTokens: number; contextWindow: number; contextUsage: number;
+}
+export interface AppSettings {
+  defaultProviderId: string | null; defaultModelId: string | null; defaultPersonaId: string | null;
+  autoCompactThreshold: number; compactKeepRecent: number; memoryEnabled: boolean; memoryAutoExtract: boolean;
+  timeAwareness: boolean; timezone: string; maxTurnSteps: number; workspaceRoot: string | null;
+  theme: string; language: string; telemetry: boolean; showReasoning: boolean;
+}
+export interface MessageHit {
+  messageId: string; sessionId: string; sessionTitle: string; seq: number; role: string;
+  snippet: string; createdAt: IsoUtc; blockRef?: string;
+}
+export interface ExportJson { session: Session; messages: Message[]; exportedAt: IsoUtc }
+export interface UploadedFile { id: string; name: string; size: number; mime: string; url: string }
+export type ChatEvent =
+  | { type: 'turnStarted'; turnId: string; sessionId: string; userMessage: Message | null; assistantMessageId: string }
+  | { type: 'messageCreated'; message: Message }
+  | { type: 'messageUpdated'; message: Message }
+  | { type: 'reasoningDelta'; messageId: string; delta: string }
+  | { type: 'textDelta'; messageId: string; delta: string }
+  | { type: 'toolCallDelta'; messageId: string; index: number; id: string; name: string; argumentsDelta: string }
+  | { type: 'usage'; messageId: string; usage: Usage }
+  | { type: 'toolStarted'; callId: string; name: string; arguments: Json }
+  | { type: 'toolFinished'; callId: string; name: string; content: string; isError: boolean; durationMs: number; truncated: boolean }
+  | { type: 'approvalRequired'; request: ApprovalRequest }
+  | { type: 'approvalResolved'; approvalId: string; decision: ApprovalDecision }
+  | { type: 'blockCreated'; block: ContextBlock }
+  | { type: 'contextUpdated'; usedTokens: number; contextWindow: number; blocks: number }
+  | { type: 'sessionUpdated'; session: Session }
+  | { type: 'turnFinished'; sessionId: string; messageId: string; status: TurnStatus; usage: Usage | null; error: string | null; steps: number }
+  | { type: 'error'; message: string; code: string }
+  | { type: 'heartbeat' };
+```
+
+## 前端接入与现有类型差异
+
+以下对照 [前端 `types.ts`](<../web/src/lib/types.ts>)；附录是网络层类型，UI 若保留自己的视图模型，请在边界显式转换。
+
+| 前端现状 | 后端联调契约 |
+| --- | --- |
+| `SendMessage.content/attachments`；附件 `mimeType` | 请求用 `text`/`parts`，附件是 `type:image/file` 的 part、字段 `mime`；文件上传走 multipart，上传响应不是一条完整 `file` part |
+| `ApprovalMode` 大写；`Session.approvalMode` | 线上 `auto`/`ask`/`read_only`；会话无此字段，回合请求为 `approvalMode`，人设为 `approval` |
+| `Session.archived` | 读取 `status`；PATCH 才传 `archived`。另外 DTO 有计数、时间、父分支、工作区及覆盖提示等字段，ID/时间部分明确可空 |
+| `MessagePart` 仅文本和推理；`Message.attachments` | 图片、文件在 `parts`；无独立 `attachments` 字段 |
+| `Message.status: done`、缺 `cancelled`；若干字段建模为可缺席 | 消息用 `complete` / `cancelled`；补 `sessionId`、`name`、`model`、`error`、`tokenEstimate`、`updatedAt`、`meta`，区分数组与 null |
+| `ToolCall.arguments?: unknown`、`result`、`status` | 消息里的 `arguments` 是必有字符串；该结构无结果或状态，读取 tool 消息、SSE 或日志 |
+| `Usage` 全部字段可选、含 `cacheHitRate` | 各计数字段必有，速率/时延显式可空；比率属于 stats DTO |
+| `Provider.kind: openai`；`ModelSpec.name` | `open_ai`；模型用 `displayName`；模型列表每项还包在 `spec`，并附提供商信息。`Provider` 有 `apiKey`、`headers`、时间戳 |
+| `Persona` 是简化对象 | 网络 DTO 还有描述、头像、颜色、绑定模型、采样参数、审批、工具、记忆和时间设置，见附录 |
+| 前端 `ContextBlock.ref/tokens` 通用于所有响应 | 完整块用 `id/ordinal/tokenEstimate`，`ref/tokens` 属于状态预览和手动折叠投影 |
+| `ContextStatus.tokens.limit`、`memoryHits` | 顶层 `contextWindow`、`memory.count`；补 `sessionId`、`messages`、`autoCompact` |
+| `MemoryItem.text`、scope 只有全局/会话 | 用 `content`，`scope` 是 string（包括 `project`），另有 `scopeRef`、`kind`、标签、命中、来源及过期字段 |
+| `ToolSpec` 缺 `source`；`Plugin` 仅有列表卡片字段 | `source` 是带 `type` 的对象；插件 DTO 包含版本、元数据、工具、权限、清单、状态和时间 |
+| `GeneralSettings.timeZone/foldThreshold/keepMessages` | `timezone/autoCompactThreshold/compactKeepRecent`；服务端 `theme` 是字符串而非仅 dark/light；PATCH 按键深合并，不包 `general` |
+| `Approval.toolName`、`ApprovalDecision.always` | `tool`，还有会话/调用 ID、原因、时间；请求允许 `always`，规范返回值是 `always_allow` |
+| `StatsReport.totals/models`；`StatsPoint.tokens`；模型项 `model/turns` | 汇总计数平铺、模型数组 `byModel`；时间点有 `promptTokens/cachedTokens/completionTokens/requests`；模型项 `providerId/modelId/requests` |
+| SSE `turnStarted` 无字段；工具事件共用 `messageId/toolCall` | 开始事件带回合/会话/助手 ID 和用户快照；仅工具增量带 `messageId`，执行事件按 `callId` 关联 |
+| SSE `approvalRequired.approval`、`approvalResolved` 无决定 | 分别为 `request`、`approvalId` 与 `decision` |
+| SSE `contextUpdated.context`、简化的 `turnFinished` 和 `error` | 直接读 `usedTokens/contextWindow/blocks`；终止有 `sessionId/messageId/status/usage/error/steps`；`error` 有 `code` 而非 `messageId` |
+
+联调时：消息提交勿用 `content`；压缩参数用 `keepRecent`、展开用 `blockRef`；批量更新待办用 PUT 全量列表；上传务必用 `FormData`。静态资源带扩展名缺失时应按 404 处理，不要将其解析为 SPA 入口。
+
+## 已知问题
+
+1. **插件热加载（已修）**：registry 现在挂了动态工具源，`POST /api/plugins/install`、`/plugins/{id}/enabled`、DELETE 之后 `/api/tools` 与直接调用**立刻生效**，无需重启（实测安装后工具数 20 → 22、`hello_greet` 返回 `你好，YG！`）。插件删除另有一个运行时别名（给同一路径追加 `/delete`），不在 OpenAPI 表，前端用标准 DELETE 即可。OpenAPI 的 `servers.url` 与 `paths` 都包含 `/api`，生成客户端时勿拼成双前缀；块路径占位名写 `blockId`，handler 用 `block_id`，不改变实际 URL。
+2. **审批与取消（代码核对 / 实测）**：显式 `approvalMode: auto` 到 agent 后仍被替换为生效人设的 `approval`，不要把它当作强制跳过确认。审批等待超时走 `deny`，但 `ApprovalHub::wait` 不清理挂起条目；超时后查询仍可出现旧条目，提交时接收端已关闭而返回 404。实测活跃的审批、心跳、提交决定和取消成功；`memory_save` 并未标为 `dangerous`，实测 `ask` 仍直接执行。
+   `read_only` 下危险工具不弹审批，直接以 `toolFinished.isError=true` 回传「当前为只读模式，已拒绝执行写入类工具 shell」；`scripts/smoke.sh` 覆盖了 ask 下 `approvalRequired → resolve(allow) → approvalResolved → 命令输出回传` 的完整链路。
+3. **断线语义（实测）**：运行中主动断开读取端，重新 GET 时用户消息保留、助手消息为 `cancelled`；与 handler 文件注释所说的“断开不影响回合”不同。
+4. **非统一错误体（实测）**：错误字段类型 422、JSON 语法错误 400、缺少 JSON `Content-Type` 415，均为纯文本（Axum 提取器直接产出，未过 `ApiError`）；前端解析失败时按状态码兜底。解压不存在的块返回 JSON 404；缺失静态 JS 返回纯文本 404，SPA 路由仍返回 200 HTML。
+5. **提供商密钥脱敏策略**：`GET /api/providers` 与创建/更新响应统一回 `••••••••<尾4位>`。PATCH 传空串或省略 `apiKey` 表示保留原密钥；目前没有“清空密钥”接口，需要清空时删除记录重建。
+6. **工作区与默认人设（已部分修复）**：新建会话在未显式传 `workspaceDir` 时改为跟随设置里的 `workspaceRoot`（仍以启动参数为根做相对路径解析，目录不存在会自动创建）；绝对路径仍被接受，路径归一化不是访问控制。`POST /api/personas/{id}/default` 现在先校验人设存在，不存在返回 404 `not_found`。该操作只改人设表的 `isDefault`，不更新 `AppSettings.defaultPersonaId`（创建会话用后者，前端保存默认人设时请同时 PATCH `/settings`）。
+7. **上下文与分支快照（实测）**：同一个块在状态、手动折叠和块列表中的字段不同；手动折叠/展开的 `context` 忽略 system token；全局搜索的消息命中省略 `blockRef`。分叉响应实测 `forkedFromSeq:2`、`messageCount:0`，需按消息列表/会话详情刷新派生字段。
+
+## 端到端集成流程
+
+按顺序串起来的最短路径（`api()` 指你封装好的 fetch，`readLumenTurn()` 见上文示例）。
+
+### 1. 建会话
+
+```ts
+const settings = await api<AppSettings>("/api/settings");
+const session = await api<Session>("/api/sessions", {
+  method: "POST",
+  body: JSON.stringify({
+    title: "新对话",
+    personaId: settings.defaultPersonaId,
+    providerId: settings.defaultProviderId,
+    modelId: settings.defaultModelId,
+    // workspaceDir 省略 → 跟随 settings.workspaceRoot / 启动参数
+  }),
+});
+```
+
+拿到 `session.id` 后立刻 `GET /api/sessions/{id}/messages?visibleOnly=true` 拉历史；`messageCount` / `lastMessagePreview` 只用于列表卡片，不要拿来当消息源。
+
+### 2. 发消息 + 消费 SSE
+
+```ts
+const controller = new AbortController();
+await readLumenTurn(
+  `/api/sessions/${session.id}/messages`,
+  { text: "帮我看看这个仓库的结构", approvalMode: "ask" },
+  (eventName, ev) => {
+    switch (ev.type) {
+      case "turnStarted":
+        setStreaming({ messageId: ev.assistantMessageId, text: "", tools: [] });
+        break;
+      case "messageCreated":
+        upsertMessage(ev.message);        // 按 id 去重，快照替换而不是追加
+        break;
+      case "textDelta":
+        appendDelta(ev.messageId, ev.delta);
+        break;
+      case "reasoningDelta":
+        appendReasoning(ev.messageId, ev.delta);
+        break;
+      case "toolCallDelta":
+        upsertToolCall(ev.id, { name: ev.name, rawArgs: (prev) => prev + ev.argumentsDelta });
+        break;
+      case "toolStarted":
+        markToolRunning(ev.callId, ev.arguments);
+        break;
+      case "toolFinished":
+        markToolDone(ev.callId, ev.content, ev.isError, ev.durationMs);
+        break;
+      case "approvalRequired":
+        queueApproval(ev.request);
+        break;
+      case "approvalResolved":
+        clearApproval(ev.approvalId, ev.decision);
+        break;
+      case "messageUpdated":
+        replaceMessage(ev.message);
+        break;
+      case "usage":
+        setStepUsage(ev.messageId, ev.usage);
+        break;
+      case "blockCreated":
+        refreshContext();                  // 或直接用 ev.block 插入列表
+        break;
+      case "contextUpdated":
+        setContextUsage(ev.usedTokens, ev.contextWindow, ev.blocks);
+        break;
+      case "sessionUpdated":
+        upsertSession(ev.session);          // 自动命名会让标题变化
+        break;
+      case "error":
+        toast.error(ev.message);
+        break;
+      case "turnFinished":
+        finalizeTurn(ev);                   // 只有它代表终止
+        break;
+      case "heartbeat":
+        break;
+    }
+  },
+  controller.signal,
+);
+```
+
+要点：
+
+- 发送按钮在 `turnFinished` 之前保持 disabled；重复提交会 409。
+- 所有 `messageCreated` / `messageUpdated` 都是**完整快照**，用 id 覆盖本地即可，避免增量拼接错乱。
+- `usage` 帧可以有多条，展示「本轮总量」以 `turnFinished.usage` 为准。
+- `error` 之后仍会收到终止帧；不要把 `error` 当结束条件。
+- 取消：`POST /api/sessions/{id}/cancel`（也可以 `controller.abort()` 断开；断开后服务端按取消处理，重连请重新 GET 消息）。
+
+### 3. 工具调用渲染
+
+统一视图模型（历史回放与实时事件都收敛到它）：
+
+```ts
+interface ToolCallView {
+  callId: string;
+  name: string;
+  args: unknown;          // 由 argumentsDelta 拼接后 JSON.parse；失败则保留原文
+  content?: string;
+  isError?: boolean;
+  durationMs?: number;
+  status: "pending" | "running" | "done";
+}
+```
+
+- 历史回放来自 `message.toolCalls[]`（`arguments` 是 JSON 字符串）与工具消息（`role: "tool"`，带 `toolCallId`）。
+- 实时来自 `toolCallDelta` → `toolStarted` → `toolFinished`，按 `callId` 关联。
+- `toolFinished.truncated=true` 表示输出被截断，UI 提醒“已截断”。
+- 想给某个工具画自定义卡片（表格/图片），可先 `GET /api/tools` 取 `ToolSpec`，`readOnly` / `dangerous` 用于提示，`parameters`（JSON Schema）用于生成参数表单。
+- 需要「重放一次工具调用」时用 `POST /api/tools/{name}/call`（同步返回，不走 SSE）。
+
+### 4. 审批
+
+```ts
+// 队列由 approvalRequired 填充，也可 GET /api/approvals 兜底轮询（建议 2s）
+await api(`/api/approvals/${request.id}`, {
+  method: "POST",
+  body: JSON.stringify({ decision: "always_allow" }), // approve / deny / always_allow
+});
+```
+
+- 审批会阻塞该回合；超时按拒绝处理（服务端把挂起条目置为已解决）。
+- `always_allow` 的记忆粒度是「会话 + 工具」。
+- 提交后服务端会发 `approvalResolved`，本地队列同步出队；提交返回 404 说明已超时/已处理，直接出队即可。
+- 注意：显式传 `approvalMode: "auto"` 时仍以人设的 `approval` 为准，不要用它当“强制跳过审批”的开关。
+
+### 5. 上下文面板
+
+```ts
+const status = await api<ContextStatus>(`/api/sessions/${id}/context`);
+// 占用条：status.tokens.percent（0–100），或自己算 total/contextWindow
+
+const blocks = await api<ContextBlock[]>(`/api/sessions/${id}/blocks`);
+// 块内原文：GET /api/blocks/{block.id} → { block, messages }
+
+await api(`/api/sessions/${id}/compact`, {
+  method: "POST",
+  body: JSON.stringify({ keepRecent: 12, focus: "保留与部署相关的结论" }), // 都可省略
+});
+
+await api(`/api/sessions/${id}/context/decompress`, {
+  method: "POST",
+  body: JSON.stringify({ blockRef: "b3" }), // 也接受 "3" / 块 id
+});
+
+const hits = await api<ContextSearchHit[]>(`/api/sessions/${id}/context/search?q=部署&limit=20`);
+```
+
+- 状态、折叠、块列表三处的字段投影不同：状态用 `ref`/`tokens`，完整块用 `id`/`tokenEstimate`。
+- 自动折叠由 `autoCompactThreshold` / `autoCompact` 触发，收到 `blockCreated` 后刷新即可。
+- 被折叠的消息 `foldedBlockId != null`，主对话流里隐藏；`DELETE .../messages/{id}` 对已折叠消息返回 400，先解压。
+
+### 6. 统计与搜索面板
+
+```ts
+const overview = await api<UsageOverview>("/api/stats?days=30");
+const sessionStats = await api<SessionStats>(`/api/sessions/${id}/stats?days=7`);
+const hits = await api<MessageHit[]>("/api/search?q=部署&limit=30");
+```
+
+- `timeline` 已补齐连续日期，直接喂图表；`days` 1–365。
+- `cacheHitRate` 是 0–1 小数，展示乘 100。
+- 搜索命中点击后用 `sessionId + seq` 定位：`GET /api/sessions/{id}/messages` 后在本地按 `seq` 滚动。
+
+### 7. 上下文 / 工具 / 记忆 / 插件如何互相影响
+
+- **人设**决定采样参数、审批模式、允许的工具集、记忆范围、是否自动压缩；会话可以覆盖 provider/model，但人设仍生效。
+- **上下文**：一轮对话发给模型的是「系统提示词 + 可见消息 + 生效中的上下文块摘要」。压缩后原文仍在库里（`foldedBlockId` 指向块），解压即恢复。
+- **工具**：内置工具与 WASM 插件工具共用 `ToolSpec`；`dangerous` 的工具在 `ask` 模式下弹审批，执行结果写入工具消息与 `/tool-calls` 日志。
+- **记忆**：`memoryScope=global` 的记忆跨会话共享并在提示词里注入；`session` 只作用于当前会话（`scopeRef=sessionId`）；`off` 关闭。`memoryEnabled=false` 时不再注入/写入。
+- **插件**：安装/启用/禁用会热更新工具表（实测无需重启）；`GET /api/tools` 里 `source.type="plugin"` 的条目即来自插件。插件自身能力受 manifest 权限限制（kv / http / time / random）。
+- **分支**：`fork` 复制到指定 seq 的消息，新的消息计数与预览需要重新拉详情；父会话删除不影响分支（`parentSessionId` 只作展示）。

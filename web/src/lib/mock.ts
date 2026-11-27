@@ -1,0 +1,205 @@
+import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
+import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
+import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
+import type { AppSettings, BlockDetails, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+
+const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
+const files = new Map<string, File>();
+const find = <T extends { id: string }>(items: T[], id: string, label: string) => {
+  const result = items.find(item => item.id === id);
+  if (!result) throw new Error(`找不到${label}`);
+  return result;
+};
+const textOf = (message: Message) => message.parts.map(part => 'text' in part ? part.text : part.name ?? '').join(' ');
+function sessionSnapshot(session: Session): Session {
+  const messages = db.messages[session.id] ?? [];
+  return { ...clone(session), messageCount: messages.length, lastMessageAt: messages.at(-1)?.createdAt ?? null, lastMessagePreview: messages.at(-1) ? textOf(messages[messages.length - 1]).slice(0, 120) : null };
+}
+function applySessionInput(session: Session, input: SessionInput) {
+  const { archived, title, personaId, providerId, modelId, systemPromptOverride, workspaceDir, pinned } = input;
+  if (title?.trim()) session.title = title.trim().slice(0, 120);
+  if (personaId?.trim()) session.personaId = personaId.trim();
+  if (providerId?.trim()) session.providerId = providerId.trim();
+  if (modelId?.trim()) session.modelId = modelId.trim();
+  if (systemPromptOverride !== null && systemPromptOverride !== undefined) session.systemPromptOverride = systemPromptOverride;
+  if (workspaceDir !== null && workspaceDir !== undefined) session.workspaceDir = workspaceDir.trim() || db.settings.workspaceRoot;
+  if (typeof archived === 'boolean') session.status = archived ? 'archived' : 'active';
+  if (typeof pinned === 'boolean') session.pinned = pinned;
+}
+function saveProvider(input: ProviderInput, id = input.id ?? makeId('prov_'), isUpdate = false): Provider {
+  const current = isUpdate ? find(db.providers, id, '提供商') : db.providers.find(item => item.id === id);
+  const kind = input.kind ?? current?.kind ?? 'open_ai';
+  const bases = { open_ai: 'https://api.openai.com/v1', anthropic: 'https://api.anthropic.com', gemini: 'https://generativelanguage.googleapis.com/v1beta', mock: 'mock://local' };
+  const models = input.models ? input.models.filter(model => model.id.trim()).map(model => makeModel({ ...model, id: model.id.trim(), displayName: model.displayName.trim() || model.id.trim() })) : current?.models;
+  if (!models?.length) throw new Error('至少保留一个有效的模型');
+  const key = input.apiKey?.trim();
+  const entry: Provider = {
+    id, name: input.name?.trim() || current?.name || `${kind} 提供商`, kind, models,
+    baseUrl: input.baseUrl?.trim().replace(/\/+$/, '') || current?.baseUrl || bases[kind],
+    apiKey: key ? (key.length <= 4 ? '••••' : `••••••••${key.slice(-4)}`) : current?.apiKey ?? null,
+    headers: input.headers ?? current?.headers ?? {}, enabled: input.enabled ?? current?.enabled ?? true,
+    createdAt: current?.createdAt ?? date(), updatedAt: date(),
+  };
+  db.providers = [...db.providers.filter(item => item.id !== id), clone(entry)];
+  persist('providers', db.providers);
+  return clone(entry);
+}
+function savePersona(input: PersonaInput, id = input.id ?? makeId('persona_'), isUpdate = false) {
+  const current = isUpdate ? find(db.personas, id, '人设') : db.personas.find(item => item.id === id);
+  const name = input.name?.trim() || current?.name;
+  if (!name) throw new Error('请填写人设名称');
+  const entry = { ...(current ?? makePersona(id, name, input.systemPrompt ?? '')), ...clone(input), id, name, updatedAt: date() };
+  db.personas = [...db.personas.filter(item => item.id !== id), entry];
+  persist('personas', db.personas);
+  return clone(entry);
+}
+function saveMemory(input: MemoryInput, id = input.id ?? makeId('mem_'), isUpdate = false) {
+  const current = isUpdate ? find(db.memory, id, '记忆') : db.memory.find(item => item.id === id);
+  const content = input.content?.trim() ?? current?.content;
+  if (!content) throw new Error('请填写记忆内容');
+  const item = { ...(current ?? makeMemory(content)), ...clone(input), id, content, updatedAt: date() };
+  db.memory = [item, ...db.memory.filter(entry => entry.id !== id)];
+  persist('memory', db.memory);
+  return clone(item);
+}
+const tools = () => [...clone(builtinTools), ...db.plugins.filter(plugin => plugin.enabled).flatMap(plugin => clone(plugin.tools))];
+
+export const mock = {
+  meta: (): Meta => ({ name: 'lumen', version: '0.1.0 (Mock)', features: { wasmPlugins: true, contextManagement: true },
+    counts: { sessions: db.sessions.length, memories: db.memory.length, plugins: db.plugins.length, providers: db.providers.length }, toolCount: tools().length }),
+  sessions: (includeArchived: boolean) => db.sessions.filter(session => includeArchived || session.status === 'active').map(sessionSnapshot),
+  session: (id: string) => sessionSnapshot(requireSession(id)),
+  createSession: (input: SessionInput) => {
+    const session = makeSession(makeId('s_'), '新对话', db.settings);
+    applySessionInput(session, input);
+    db.sessions.unshift(session); persist('sessions', db.sessions);
+    return sessionSnapshot(session);
+  },
+  updateSession: (id: string, input: SessionInput) => {
+    const session = requireSession(id);
+    applySessionInput(session, input); session.updatedAt = date(); persist('sessions', db.sessions);
+    return sessionSnapshot(session);
+  },
+  deleteSession: (id: string) => {
+    db.sessions = db.sessions.filter(item => item.id !== id);
+    delete db.messages[id]; delete db.blocks[id];
+    persist('sessions', db.sessions); persist('messages', db.messages); persist('blocks', db.blocks);
+    return deleted(id);
+  },
+  forkSession: (id: string, uptoSeq?: number) => {
+    const original = requireSession(id);
+    const messages = (db.messages[id] ?? []).filter(message => uptoSeq === undefined || message.seq <= uptoSeq);
+    const fork = { ...clone(original), id: makeId('s_'), title: `${original.title} · 分支`, pinned: false, status: 'active' as const,
+      parentSessionId: id, forkedFromSeq: messages.at(-1)?.seq ?? null, updatedAt: date(), createdAt: date() };
+    db.messages[fork.id] = messages.map(message => ({ ...clone(message), id: makeId(), sessionId: fork.id, foldedBlockId: null }));
+    db.sessions.unshift(fork); persist('sessions', db.sessions); persist('messages', db.messages);
+    return sessionSnapshot(fork);
+  },
+  search: (q: string): MessageHit[] => db.sessions.flatMap(session => (db.messages[session.id] ?? []).flatMap(message => {
+    const snippet = textOf(message);
+    return snippet.toLowerCase().includes(q.toLowerCase()) ? [{ messageId: message.id, sessionId: session.id, sessionTitle: session.title,
+      seq: message.seq, role: message.role, snippet: snippet.slice(0, 220), createdAt: message.createdAt }] : [];
+  })),
+  exportSession: (id: string, format: ExportFormat) => {
+    const session = sessionSnapshot(requireSession(id));
+    const messages = db.messages[id] ?? [];
+    return format === 'json' ? new Blob([JSON.stringify({ session, messages, exportedAt: date() }, null, 2)], { type: 'application/json' })
+      : new Blob([`# ${session.title}\n\n${messages.map(message => `## ${message.role}\n\n${textOf(message)}`).join('\n\n')}`], { type: 'text/markdown' });
+  },
+  messages: (id: string, visibleOnly: boolean) => { requireSession(id); return clone((db.messages[id] ?? []).filter(message => !visibleOnly || !message.foldedBlockId)); },
+  stream: (id: string, input: ChatBody, emit: (event: ChatEvent) => void, signal?: AbortSignal) => mockStream(requireSession(id), input, emit, context, signal),
+  deleteMessage: (id: string, messageId: string) => {
+    requireSession(id);
+    const messages = db.messages[id] ?? [];
+    const goal = find(messages, messageId, '消息');
+    if (goal.foldedBlockId && goal.role === 'user') throw new Error('请先展开折叠的用户消息');
+    const removed = messages.splice(messages.indexOf(goal)).length;
+    persist('messages', db.messages);
+    return { ok: true, deleted: removed, fromSeq: goal.seq };
+  },
+  uploadFile: (file: File): UploadedFile => {
+    if (!file.size) throw new Error('空文件无法上传');
+    if (file.size > 64 * 1024 * 1024) throw new Error('单个文件不能超过 64 MiB');
+    const id = `${makeId('f_')}${file.name.match(/\.[a-z0-9]{1,12}$/i)?.[0] ?? ''}`;
+    files.set(id, file);
+    return { id, mime: file.type || 'application/octet-stream', name: file.name, size: file.size, url: `/api/files/${id}` };
+  },
+  downloadFile: (id: string) => {
+    const file = files.get(id);
+    if (!file) throw new Error('演示附件仅在当前页面有效');
+    return file;
+  },
+  context, compact, decompress, searchContext,
+  blocks: (id: string, activeOnly: boolean) => { requireSession(id); return clone((db.blocks[id] ?? []).filter(block => !activeOnly || block.active)); },
+  block: (id: string): BlockDetails => {
+    const block = find(Object.values(db.blocks).flat(), id, '摘要块');
+    return clone({ block, messages: (db.messages[block.sessionId] ?? []).filter(message => message.foldedBlockId === block.id) });
+  },
+  systemPrompt: (id: string) => {
+    const session = requireSession(id);
+    return { prompt: session.systemPromptOverride ?? db.personas.find(persona => persona.id === session.personaId)?.systemPrompt ?? '' };
+  },
+  tools,
+  callTool: (name: string, input: ToolCallInput): ToolCallResult => {
+    const tool = tools().find(item => item.name === name);
+    if (!tool) throw new Error('未找到该工具');
+    if (input.sessionId) requireSession(input.sessionId);
+    if (name === 'time_now') return { content: `当前时间：${new Date().toLocaleString('zh-CN')}`, isError: false, display: { iso: date() } };
+    if (tool.source.type === 'plugin') {
+      const args = input.arguments;
+      const value = args && !Array.isArray(args) && typeof args === 'object' ? args.name : null;
+      return typeof value === 'string' && value.trim() ? { content: `你好，${value}！`, isError: false, display: null }
+        : { content: '请填写 name 参数', isError: true, display: null };
+    }
+    return { content: 'README.md\nsrc\ndocs', isError: false, display: null };
+  },
+  toolLogs: mockLogs, stats, sessionStats, cancel: mockCancel, approvals: mockApprovals, decideApproval: mockResolve,
+  memories: () => clone(db.memory),
+  createMemory: (input: MemoryInput) => saveMemory(input),
+  updateMemory: (id: string, input: MemoryInput) => saveMemory(input, id, true),
+  deleteMemory: (id: string) => { db.memory = db.memory.filter(item => item.id !== id); persist('memory', db.memory); return deleted(id); },
+  searchMemory: (q: string, sid?: string): MemoryHit[] => {
+    const results = db.memory.filter(item => (!sid || item.scope !== 'session' || item.scopeRef === sid) && `${item.content} ${item.tags.join(' ')}`.toLowerCase().includes(q.toLowerCase()));
+    const hits = results.map(item => ({ ...clone(item), score: 1 + item.importance }));
+    for (const item of results) { item.hitCount++; item.lastHitAt = date(); }
+    persist('memory', db.memory);
+    return hits;
+  },
+  providers: () => clone(db.providers),
+  createProvider: (input: ProviderInput) => saveProvider(input),
+  updateProvider: (id: string, input: ProviderInput) => saveProvider(input, id, true),
+  deleteProvider: (id: string) => { db.providers = db.providers.filter(item => item.id !== id); persist('providers', db.providers); return deleted(id); },
+  testProvider: (id: string) => {
+    const ok = find(db.providers, id, '提供商').kind === 'mock';
+    return { ok, latencyMs: 0, message: ok ? '演示提供商可用' : '浏览器演示模式未连接外部提供商' };
+  },
+  models: (): ModelRow[] => db.providers.flatMap(provider => provider.models.map(spec => ({ providerId: provider.id, providerName: provider.name, enabled: provider.enabled, kind: provider.kind, spec: clone(spec) }))),
+  personas: () => clone(db.personas),
+  createPersona: (input: PersonaInput) => savePersona(input),
+  updatePersona: (id: string, input: PersonaInput) => savePersona(input, id, true),
+  deletePersona: (id: string) => {
+    if (db.personas.find(item => item.id === id)?.isBuiltin) throw new Error('内置人设不可删除');
+    db.personas = db.personas.filter(item => item.id !== id); persist('personas', db.personas); return deleted(id);
+  },
+  setDefaultPersona: (id: string) => {
+    find(db.personas, id, '人设');
+    db.personas = db.personas.map(item => ({ ...item, isDefault: item.id === id })); persist('personas', db.personas);
+    return { ok: true, defaultPersonaId: id };
+  },
+  settings: () => clone(db.settings),
+  updateSettings: (input: Partial<AppSettings>) => { db.settings = { ...db.settings, ...clone(input) }; persist('settings', db.settings); return clone(db.settings); },
+  plugins: () => clone(db.plugins),
+  plugin: (id: string) => clone(find(db.plugins, id, '插件')),
+  installPlugin: (path: string) => {
+    const id = path.trim().split(/[\\/]+/).filter(Boolean).at(-1)?.replace(/\.wasm$/i, '');
+    if (!id) throw new Error('请填写插件安装路径');
+    const item = makePlugin(id, path, true);
+    db.plugins = [...db.plugins.filter(entry => entry.id !== id), item]; persist('plugins', db.plugins); return clone(item);
+  },
+  enablePlugin: (id: string, enabled: boolean) => {
+    const item = find(db.plugins, id, '插件');
+    Object.assign(item, { enabled, status: enabled ? 'loaded' : 'disabled', updatedAt: date() });
+    persist('plugins', db.plugins); return clone(item);
+  },
+  deletePlugin: (id: string) => { db.plugins = db.plugins.filter(item => item.id !== id); persist('plugins', db.plugins); return deleted(id); },
+};

@@ -1,0 +1,171 @@
+import { mock } from './mock';
+import { readSse } from './sse';
+import type {
+  AppSettings, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
+  ChatBody, ChatEvent, CompactInput, CompactResult, ContextBlock, ContextResult, ContextStatus,
+  DecompressResult, Deleted, ExportFormat, Health, MemoryHit, MemoryInput, MemoryItem, Message,
+  MessageDeletion, MessageHit, Meta, ModelRow, Persona, PersonaInput, PluginInfo, Provider,
+  ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats, StatsReport, ToolCallInput,
+  ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
+} from './types';
+
+const base = '/api';
+const explicitMock = import.meta.env.VITE_MOCK === '1';
+type Mode = 'mock' | 'live';
+let probe: Promise<Mode> | undefined;
+const segment = encodeURIComponent;
+const sessionRoute = (id: string) => `/sessions/${segment(id)}`;
+const query = (params: Record<string, string | number | boolean | undefined>) => {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) if (value !== undefined) search.set(key, String(value));
+  return search.size ? `?${search}` : '';
+};
+
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string, readonly code?: string, readonly detail?: string | null) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+export class TurnInterruptedError extends Error {
+  constructor() {
+    super('SSE 已关闭，但未收到 turnFinished；已持久化的消息可刷新查看');
+    this.name = 'TurnInterruptedError';
+  }
+}
+
+function readToken() {
+  try { return localStorage.getItem('lumen_token')?.trim(); } catch { return undefined; }
+}
+
+async function request(method: string, route: string, data?: unknown, signal?: AbortSignal, accept = 'application/json') {
+  const headers = new Headers({ Accept: accept });
+  const token = readToken();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  let body: BodyInit | undefined;
+  if (data instanceof FormData) body = data;
+  else if (data !== undefined) {
+    headers.set('Content-Type', 'application/json');
+    body = JSON.stringify(data);
+  }
+  const response = await fetch(`${base}${route}`, { method, headers, body, signal });
+  if (response.ok) return response;
+
+  const raw = (await response.text()).trim();
+  let message = raw && !/^\s*</.test(raw) ? raw.slice(0, 1200) : `请求失败（HTTP ${response.status}）`;
+  let code: string | undefined;
+  let detail: string | null | undefined;
+  if (response.headers.get('content-type')?.includes('application/json')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: unknown; code?: unknown; detail?: unknown } | null;
+      if (typeof parsed?.error === 'string') message = parsed.error;
+      if (typeof parsed?.code === 'string') code = parsed.code;
+      if (typeof parsed?.detail === 'string' || parsed?.detail === null) detail = parsed.detail;
+    } catch { /* Keep the extractor/proxy error body. */ }
+  }
+  throw new ApiError(response.status, message, code, detail);
+}
+
+async function json<T>(method: string, route: string, data?: unknown, signal?: AbortSignal): Promise<T> {
+  const result = await request(method, route, data, signal);
+  if (!result.headers.get('content-type')?.includes('application/json')) throw new Error('API 未返回 JSON');
+  return result.json() as Promise<T>;
+}
+export const get = <T,>(route: string, signal?: AbortSignal) => json<T>('GET', route, undefined, signal);
+export const post = <T,>(route: string, body?: unknown) => json<T>('POST', route, body);
+export const patch = <T,>(route: string, body: unknown) => json<T>('PATCH', route, body);
+export const del = <T,>(route: string) => json<T>('DELETE', route);
+
+function getMode(): Promise<Mode> {
+  if (explicitMock) return Promise.resolve('mock');
+  // Decide once per load. Never reissue a mutation against the demo after a live request fails.
+  return probe ??= get<Health>('/health', AbortSignal.timeout(3500)).then(
+    () => 'live',
+    error => error instanceof ApiError && error.status < 500 ? 'live' : 'mock',
+  );
+}
+async function via<T>(live: () => Promise<T>, demo: () => T | Promise<T>): Promise<T> {
+  return (await getMode()) === 'live' ? live() : demo();
+}
+
+async function stream(route: string, body: ChatBody, onEvent: (event: ChatEvent) => void, signal?: AbortSignal) {
+  const response = await request('POST', route, body, signal, 'text/event-stream');
+  if (!response.headers.get('content-type')?.startsWith('text/event-stream')) throw new Error('API 未返回 SSE 响应');
+  let finished: TurnFinished | undefined;
+  await readSse(response, data => {
+    const event = JSON.parse(data) as ChatEvent;
+    onEvent(event);
+    if (event.type === 'turnFinished') { finished = event; return true; }
+  });
+  if (!finished) throw new TurnInterruptedError();
+  return finished;
+}
+
+function providerPayload(input: ProviderInput): ProviderInput {
+  const { apiKey, ...rest } = input;
+  const key = apiKey?.trim();
+  return key && !/^•{4,}/u.test(key) ? { ...rest, apiKey: key } : rest;
+}
+
+export const api = {
+  mode: getMode,
+  meta: () => via(() => get<Meta>('/meta'), mock.meta),
+  sessions: (includeArchived = true) => via(() => get<Session[]>(`/sessions${query({ includeArchived })}`), () => mock.sessions(includeArchived)),
+  session: (id: string) => via(() => get<Session>(sessionRoute(id)), () => mock.session(id)),
+  createSession: (input: SessionInput = {}) => via(() => post<Session>('/sessions', input), () => mock.createSession(input)),
+  updateSession: (id: string, input: SessionInput) => via(() => patch<Session>(sessionRoute(id), input), () => mock.updateSession(id, input)),
+  deleteSession: (id: string) => via(() => del<Deleted>(sessionRoute(id)), () => mock.deleteSession(id)),
+  forkSession: (id: string, uptoSeq?: number) => via(() => post<Session>(`${sessionRoute(id)}/fork`, { uptoSeq }), () => mock.forkSession(id, uptoSeq)),
+  search: (q: string) => via(() => get<MessageHit[]>(`/search${query({ q })}`), () => mock.search(q)),
+  exportSession: (id: string, format: ExportFormat) => via(async () => {
+    const response = await request('GET', `${sessionRoute(id)}/export${query({ format })}`, undefined, undefined, format === 'json' ? 'application/json' : 'text/markdown');
+    return response.blob();
+  }, () => mock.exportSession(id, format)),
+  messages: (id: string, visibleOnly = true, signal?: AbortSignal) => via(() => get<Message[]>(`${sessionRoute(id)}/messages${query({ visibleOnly })}`, signal), () => mock.messages(id, visibleOnly)),
+  send: (id: string, body: ChatBody, onEvent: (event: ChatEvent) => void, signal?: AbortSignal) => via(() => stream(`${sessionRoute(id)}/messages`, body, onEvent, signal), () => mock.stream(id, body, onEvent, signal)),
+  regenerate: (id: string, body: ChatBody, onEvent: (event: ChatEvent) => void, signal?: AbortSignal) => via(() => stream(`${sessionRoute(id)}/regenerate`, body, onEvent, signal), () => mock.stream(id, body, onEvent, signal)),
+  cancel: (id: string) => via(() => post<CancelResult>(`${sessionRoute(id)}/cancel`), () => mock.cancel(id)),
+  deleteMessage: (id: string, messageId: string) => via(() => del<MessageDeletion>(`${sessionRoute(id)}/messages/${segment(messageId)}`), () => mock.deleteMessage(id, messageId)),
+  uploadFile: (file: File) => via(() => { const form = new FormData(); form.append('file', file); return post<UploadedFile>('/files', form); }, () => mock.uploadFile(file)),
+  downloadFile: (id: string) => via(async () => (await request('GET', `/files/${segment(id)}?download=true`, undefined, undefined, '*/*')).blob(), () => mock.downloadFile(id)),
+  context: (id: string, signal?: AbortSignal) => via(() => get<ContextStatus>(`${sessionRoute(id)}/context`, signal), () => mock.context(id)),
+  blocks: (id: string, activeOnly = true) => via(() => get<ContextBlock[]>(`${sessionRoute(id)}/blocks${query({ activeOnly })}`), () => mock.blocks(id, activeOnly)),
+  block: (id: string) => via(() => get<BlockDetails>(`/blocks/${segment(id)}`), () => mock.block(id)),
+  decompress: (id: string, blockRef: string) => via(() => post<DecompressResult>(`${sessionRoute(id)}/context/decompress`, { blockRef }), () => mock.decompress(id, blockRef)),
+  compact: (id: string, input: CompactInput = {}) => via(() => post<CompactResult>(`${sessionRoute(id)}/compact`, input), () => mock.compact(id, input)),
+  searchContext: (id: string, q: string) => via(() => get<ContextResult>(`${sessionRoute(id)}/context/search${query({ q })}`), () => mock.searchContext(id, q)),
+  systemPrompt: (id: string) => via(() => get<{ prompt: string }>(`${sessionRoute(id)}/system-prompt`), () => mock.systemPrompt(id)),
+  tools: () => via(() => get<ToolSpec[]>('/tools'), mock.tools),
+  callTool: (name: string, input: ToolCallInput) => via(() => post<ToolCallResult>(`/tools/${segment(name)}/call`, input), () => mock.callTool(name, input)),
+  toolLogs: (id: string) => via(() => get<ToolLog[]>(`${sessionRoute(id)}/tool-calls`), () => mock.toolLogs(id)),
+  stats: (days: number, signal?: AbortSignal) => via(() => get<StatsReport>(`/stats${query({ days })}`, signal), () => mock.stats(days)),
+  sessionStats: (id: string, days = 7, signal?: AbortSignal) => via(() => get<SessionStats>(`${sessionRoute(id)}/stats${query({ days })}`, signal), () => mock.sessionStats(id, days)),
+  memories: () => via(() => get<MemoryItem[]>('/memory'), mock.memories),
+  createMemory: (input: MemoryInput) => via(() => post<MemoryItem>('/memory', input), () => mock.createMemory(input)),
+  updateMemory: (id: string, input: MemoryInput) => via(() => patch<MemoryItem>(`/memory/${segment(id)}`, input), () => mock.updateMemory(id, input)),
+  deleteMemory: (id: string) => via(() => del<Deleted>(`/memory/${segment(id)}`), () => mock.deleteMemory(id)),
+  searchMemory: (q: string, sessionId?: string) => via(() => get<MemoryHit[]>(`/memory/search${query({ q, sessionId })}`), () => mock.searchMemory(q, sessionId)),
+  providers: () => via(() => get<Provider[]>('/providers'), mock.providers),
+  createProvider: (input: ProviderInput) => via(() => post<Provider>('/providers', providerPayload(input)), () => mock.createProvider(providerPayload(input))),
+  updateProvider: (id: string, input: ProviderInput) => via(() => patch<Provider>(`/providers/${segment(id)}`, providerPayload(input)), () => mock.updateProvider(id, providerPayload(input))),
+  deleteProvider: (id: string) => via(() => del<Deleted>(`/providers/${segment(id)}`), () => mock.deleteProvider(id)),
+  testProvider: (id: string) => via(() => post<ProviderTestResult>(`/providers/${segment(id)}/test`), () => mock.testProvider(id)),
+  models: () => via(() => get<ModelRow[]>('/models'), mock.models),
+  personas: () => via(() => get<Persona[]>('/personas'), mock.personas),
+  createPersona: (input: PersonaInput) => via(() => post<Persona>('/personas', input), () => mock.createPersona(input)),
+  updatePersona: (id: string, input: PersonaInput) => via(() => patch<Persona>(`/personas/${segment(id)}`, input), () => mock.updatePersona(id, input)),
+  deletePersona: (id: string) => via(() => del<Deleted>(`/personas/${segment(id)}`), () => mock.deletePersona(id)),
+  setDefaultPersona: (id: string) => via(() => post<{ ok: boolean; defaultPersonaId: string }>(`/personas/${segment(id)}/default`), () => mock.setDefaultPersona(id)),
+  settings: () => via(() => get<AppSettings>('/settings'), mock.settings),
+  updateSettings: (input: Partial<AppSettings>) => via(() => patch<AppSettings>('/settings', input), () => mock.updateSettings(input)),
+  plugins: () => via(() => get<PluginInfo[]>('/plugins'), mock.plugins),
+  plugin: (id: string) => via(() => get<PluginInfo>(`/plugins/${segment(id)}`), () => mock.plugin(id)),
+  installPlugin: (path: string) => via(() => post<PluginInfo>('/plugins/install', { path }), () => mock.installPlugin(path)),
+  scanPlugins: () => via(() => post<PluginInfo[]>('/plugins/scan'), mock.plugins),
+  reloadPlugins: () => via(() => post<PluginInfo[]>('/plugins/reload'), mock.plugins),
+  enablePlugin: (id: string, enabled: boolean) => via(() => post<PluginInfo>(`/plugins/${segment(id)}/enabled`, { enabled }), () => mock.enablePlugin(id, enabled)),
+  deletePlugin: (id: string) => via(() => del<Deleted>(`/plugins/${segment(id)}`), () => mock.deletePlugin(id)),
+  approvals: () => via(() => get<ApprovalRequest[]>('/approvals'), mock.approvals),
+  decideApproval: (id: string, decision: ApprovalInputDecision) => via(() => post<ApprovalResult>(`/approvals/${segment(id)}`, { decision }), () => mock.decideApproval(id, decision)),
+};

@@ -1,0 +1,331 @@
+//! `lumen` 可执行程序：解析启动参数、初始化日志与数据库、装配插件/工具/agent，
+//! 最后交给 `lumen-api` 提供 HTTP 服务。
+//!
+//! 优先级：命令行参数 > `LUMEN_*` 环境变量 > 内置默认值。
+
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::Parser;
+use lumen_agent::AgentService;
+use lumen_api::AppState;
+use lumen_core::config::{resolve_workspace_path, AppConfig};
+use lumen_core::Result;
+use lumen_plugins::PluginHost;
+use lumen_store::Store;
+use lumen_tools::ToolRegistry;
+use tracing_subscriber::EnvFilter;
+
+const DEFAULT_LOG: &str = "lumen=info,tower_http=warn";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "lumen",
+    version,
+    about = "Lumen — 本地优先的 AI 对话 / 工作服务",
+    long_about = None
+)]
+struct Cli {
+    /// 监听地址（默认 127.0.0.1，只给本机用）
+    #[arg(long, value_name = "HOST")]
+    host: Option<String>,
+
+    /// 监听端口（默认 7787）
+    #[arg(long, value_name = "PORT")]
+    port: Option<u16>,
+
+    /// 数据目录（默认系统用户数据目录下的 lumen）
+    #[arg(long, value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+
+    /// 工作区根目录（文件工具的沙箱边界，默认 <data-dir>/workspace）
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<PathBuf>,
+
+    /// 插件目录（默认 <data-dir>/plugins）
+    #[arg(long, value_name = "DIR")]
+    plugins_dir: Option<PathBuf>,
+
+    /// 启动后自动用浏览器打开界面（也可用 LUMEN_OPEN=1）
+    #[arg(long)]
+    open: bool,
+
+    /// 访问令牌：设置后除 /api/health 外都需要 Bearer 认证
+    #[arg(long, value_name = "TOKEN")]
+    token: Option<String>,
+
+    /// 日志过滤规则（等价于 RUST_LOG，例如 "lumen=debug,tower_http=warn"）
+    #[arg(long, value_name = "FILTER")]
+    log: Option<String>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    // 单独的运行时，方便在出错时干净地打印并返回退出码。
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("启动失败：创建 tokio 运行时出错：{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match runtime.block_on(run(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("启动失败：{err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let config = build_config(&cli)?;
+    init_tracing(&config.log_level);
+    config.ensure_dirs()?;
+
+    let addr = listen_addr(&config)?;
+    tracing::debug!(
+        host = %config.host,
+        port = config.port,
+        data_dir = %config.data_dir.display(),
+        "配置已解析"
+    );
+
+    // 1) 存储
+    let store = Store::open(config.db_path())?;
+
+    // 2) 插件宿主 + 扫描
+    let plugins = PluginHost::new(store.clone(), config.clone())?;
+    let plugin_infos = match plugins.scan().await {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(error = %err, "插件扫描失败，继续使用已入库的插件");
+            plugins.list().await.unwrap_or_default()
+        }
+    };
+
+    // 3) 工具注册表：内置 + 插件
+    let mut registry = ToolRegistry::with_builtins();
+    // 插件工具走动态源：安装/启用/卸载插件后立刻生效，无需重启。
+    registry.set_dynamic(Arc::clone(&plugins) as Arc<dyn lumen_tools::DynamicTools>);
+    let tool_count = registry.len();
+    let plugin_count = plugin_infos.len();
+
+    // 4) agent
+    let agent = AgentService::new(store.clone(), config.clone(), registry);
+    let state = Arc::new(AppState::new(store, config.clone(), agent, plugins.clone()));
+
+    print_banner(&config, &addr, plugin_count, tool_count);
+
+    if config.open_browser {
+        open_browser(&format!("http://{}", display_addr(&addr)));
+    }
+
+    lumen_api::serve(state, addr).await?;
+    tracing::info!("已退出");
+    Ok(())
+}
+
+/// 合并 CLI / 环境变量 / 默认值，得到最终运行配置。
+fn build_config(cli: &Cli) -> Result<AppConfig> {
+    // None 时 AppConfig::resolve 会读 LUMEN_DATA_DIR 或回落到默认目录。
+    let data_dir = cli.data_dir.clone().map(absolute);
+
+    let mut config = AppConfig::resolve(data_dir, None)?;
+
+    if let Some(host) = cli.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+        config.host = host.to_string();
+    } else if let Some(host) = env_non_empty("LUMEN_HOST") {
+        config.host = host;
+    }
+
+    if let Some(port) = cli.port {
+        config.port = port;
+    }
+
+    if let Some(token) = cli.token.as_deref() {
+        let token = token.trim();
+        config.token = if token.is_empty() {
+            None
+        } else {
+            Some(token.to_string())
+        };
+    }
+
+    // 工作区：CLI > LUMEN_WORKSPACE > <data-dir>/workspace
+    let workspace = cli
+        .workspace
+        .clone()
+        .or_else(|| env_non_empty("LUMEN_WORKSPACE").map(PathBuf::from));
+    if let Some(workspace) = workspace {
+        let workspace = absolute(workspace);
+        std::fs::create_dir_all(&workspace).map_err(|err| {
+            lumen_core::Error::config(format!(
+                "创建工作区目录 {} 失败：{err}",
+                workspace.display()
+            ))
+        })?;
+        config.workspace_root = workspace;
+    }
+    // 相对路径拒绝：工作区必须是绝对路径，避免“文件工具跑在奇怪目录”。
+    if !config.workspace_root.is_absolute() {
+        config.workspace_root =
+            resolve_workspace_path(&config.data_dir, &config.workspace_root.to_string_lossy())?;
+    }
+
+    // 插件目录：CLI > LUMEN_PLUGINS_DIR > <data-dir>/plugins
+    let plugins_dir = cli
+        .plugins_dir
+        .clone()
+        .or_else(|| env_non_empty("LUMEN_PLUGINS_DIR").map(PathBuf::from));
+    if let Some(dir) = plugins_dir {
+        config.plugins_dir = absolute(dir);
+    }
+
+    // 打开浏览器是 opt-in：CLI 或 LUMEN_OPEN 真值才开（覆盖 AppConfig 的默认 true）。
+    config.open_browser = cli.open || env_truthy("LUMEN_OPEN");
+
+    // 日志：CLI --log > LUMEN_LOG > 默认
+    config.log_level = cli
+        .log
+        .as_deref()
+        .map(str::trim)
+        .filter(|filter| !filter.is_empty())
+        .map(str::to_string)
+        .or_else(|| env_non_empty("LUMEN_LOG"))
+        .unwrap_or_else(|| DEFAULT_LOG.to_string());
+
+    Ok(config)
+}
+
+fn init_tracing(filter: &str) {
+    let env_filter = EnvFilter::try_from_default_env()
+        .or_else(|_| EnvFilter::try_new(filter))
+        .unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG));
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_target(false)
+        .compact()
+        .try_init();
+}
+
+fn listen_addr(config: &AppConfig) -> Result<SocketAddr> {
+    let host = config.host.trim();
+    let target = (host, config.port);
+    target
+        .to_socket_addrs()
+        .map_err(|err| {
+            lumen_core::Error::config(format!(
+                "无法解析监听地址 {host}:{}：{err}（检查 --host 是否写对）",
+                config.port
+            ))
+        })?
+        .next()
+        .ok_or_else(|| {
+            lumen_core::Error::config(format!("监听地址 {host}:{} 没有任何可用的 IP", config.port))
+        })
+}
+
+fn display_addr(addr: &SocketAddr) -> String {
+    // IPv6 需要方括号
+    if addr.is_ipv6() {
+        format!("[{}]:{}", addr.ip(), addr.port())
+    } else {
+        addr.to_string()
+    }
+}
+
+fn print_banner(config: &AppConfig, addr: &SocketAddr, plugins: usize, tools: usize) {
+    let url = format!("http://{}", display_addr(addr));
+    println!("Lumen {}", lumen_api::VERSION);
+    println!("  监听地址 : {url}");
+    println!("  数据目录 : {}", config.data_dir.display());
+    println!("  工作区   : {}", config.workspace_root.display());
+    println!("  插件目录 : {}", config.plugins_dir.display());
+    println!("  插件     : {plugins} 个");
+    println!("  工具     : {tools} 个");
+    if config.token.is_some() {
+        println!("  认证     : 已开启（Authorization: Bearer <token>）");
+    } else {
+        println!("  认证     : 未设置 token（仅建议本机使用）");
+    }
+    println!("  Ctrl-C   : 优雅退出");
+}
+
+fn open_browser(url: &str) {
+    let url = url.to_string();
+    tokio::spawn(async move {
+        let result = open_command(&url).await;
+        if let Err(err) = result {
+            tracing::warn!(%url, error = %err, "自动打开浏览器失败，请手动访问");
+        }
+    });
+}
+
+async fn open_command(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        tokio::process::Command::new("open")
+            .arg(url)
+            .status()
+            .await?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        tokio::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .status()
+            .await?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        tokio::process::Command::new("xdg-open")
+            .arg(url)
+            .status()
+            .await?;
+        Ok(())
+    }
+}
+
+fn absolute(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::path::absolute(&path).unwrap_or(path)
+    }
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn env_truthy(key: &str) -> bool {
+    match env_non_empty(key) {
+        Some(value) => matches!(
+            value.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        None => false,
+    }
+}
+
+/// 让 `Path` 的导入在非 Unix 平台上也被使用（避免 cfg 差异导致告警）。
+#[allow(dead_code)]
+fn _assert_path_type(path: &Path) -> &Path {
+    path
+}

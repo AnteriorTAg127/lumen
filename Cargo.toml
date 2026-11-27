@@ -1,0 +1,76 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lumen-core",
+    "crates/lumen-store",
+    "crates/lumen-llm",
+    "crates/lumen-tools",
+    "crates/lumen-plugins",
+    "crates/lumen-agent",
+    "crates/lumen-api",
+    "crates/lumen-webui",
+    "crates/lumen-server",
+    "sdk/lumen-plugin-sdk",
+]
+exclude = ["plugins/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+# internal
+lumen-core = { path = "crates/lumen-core" }
+lumen-store = { path = "crates/lumen-store" }
+lumen-llm = { path = "crates/lumen-llm" }
+lumen-tools = { path = "crates/lumen-tools" }
+lumen-plugins = { path = "crates/lumen-plugins" }
+lumen-agent = { path = "crates/lumen-agent" }
+lumen-api = { path = "crates/lumen-api" }
+lumen-webui = { path = "crates/lumen-webui" }
+
+# runtime / web
+axum = { version = "0.8", features = ["macros", "json", "query", "tokio", "multipart"] }
+tokio = { version = "1.47", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "limit"] }
+http = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "charset", "http2", "gzip"] }
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+mime_guess = "2"
+base64 = "0.22"
+toml = "0.9"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+# serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+# storage
+rusqlite = { version = "0.43", features = ["bundled", "serde_json", "functions", "backup"] }
+
+# time / ids
+chrono = { version = "0.4", features = ["serde", "clock"] }
+chrono-tz = "0.10"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# wasm
+wasmi = "2.0"
+
+# util
+async-trait = "0.1"
+async-stream = "0.3"
+futures-util = "0.3"
+bytes = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "time"] }
+parking_lot = "0.12"
+regex = "1"
+globset = "0.4"
+walkdir = "2"
+dirs = "6"
+clap = { version = "4.5", features = ["derive", "env"] }

@@ -1,0 +1,199 @@
+name: Release
+
+# 打 tag 即发布：v0.1.0、v1.2.3-rc.1 都会触发。
+on:
+  push:
+    tags:
+      - 'v*'
+
+# softprops/action-gh-release 需要写权限才能创建 Release 并上传产物。
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 正式产物：Linux glibc + Windows MSVC
+  # 注意：web/dist 必须在 cargo build 之前生成（rust-embed 编译期内嵌）
+  # ---------------------------------------------------------------------------
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            platform: linux
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            platform: windows
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: 安装 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        shell: bash
+        run: |
+          if [ -f web/pnpm-lock.yaml ]; then
+            pnpm --dir web install --frozen-lockfile
+          else
+            pnpm --dir web install
+          fi
+
+      # 先构建前端，否则 lumen-webui 在编译期读不到 web/dist
+      - name: 构建前端（web/dist）
+        run: pnpm --dir web build
+
+      - name: 安装 Rust stable（含目标平台）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust 增量缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: 构建 lumen-server
+        run: cargo build --release -p lumen-server --target ${{ matrix.target }}
+
+      # ---------------- Linux：打包 tar.gz （含二进制 + README + LICENSE） ----------------
+      - name: 打包（Linux · tar.gz）
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          NAME="lumen-${VERSION}-x86_64-linux"
+          mkdir -p "dist/${NAME}"
+          cp "target/${TARGET}/release/lumen" "dist/${NAME}/lumen"
+          cp README.md LICENSE "dist/${NAME}/"
+          tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
+          ls -lh "dist/${NAME}.tar.gz"
+
+      # ---------------- Windows：打包 zip （含 exe + README + LICENSE） ----------------
+      - name: 打包（Windows · zip）
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $name = "lumen-$version-x86_64-windows"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item "target/$env:TARGET/release/lumen.exe" "dist/$name/lumen.exe"
+          Copy-Item README.md, LICENSE "dist/$name/"
+          Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip" -Force
+          Get-Item "dist/$name.zip" | Select-Object Name, Length
+
+      - name: 上传 Linux 产物到 Release
+        if: matrix.platform == 'linux'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.tar.gz
+          generate_release_notes: true
+
+      - name: 上传 Windows 产物到 Release
+        if: matrix.platform == 'windows'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+
+  # ---------------------------------------------------------------------------
+  # 实验性产物：musl 静态链接（无 glibc 依赖，可在 Alpine / 老发行版直接跑）
+  # 允许失败：musl 工具链与 bundled SQLite 的组合在部分环境会出问题，
+  # 失败不影响 glibc / Windows 正式产物发布。
+  # ---------------------------------------------------------------------------
+  musl:
+    name: x86_64-unknown-linux-musl（实验性）
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      TARGET: x86_64-unknown-linux-musl
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: 安装 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        shell: bash
+        run: |
+          if [ -f web/pnpm-lock.yaml ]; then
+            pnpm --dir web install --frozen-lockfile
+          else
+            pnpm --dir web install
+          fi
+
+      - name: 构建前端（web/dist）
+        run: pnpm --dir web build
+
+      - name: 安装 Rust stable 与 musl 目标
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: 安装 musl 工具链
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Rust 增量缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-musl
+
+      - name: 构建 musl 版 lumen-server
+        env:
+          # rusqlite bundled 需要 C 编译器：把 CC 指到 musl-gcc
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          AR_x86_64_unknown_linux_musl: ar
+        run: cargo build --release -p lumen-server --target "$TARGET"
+
+      - name: 打包（musl · tar.gz）
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          NAME="lumen-${VERSION}-x86_64-linux-musl"
+          mkdir -p "dist/${NAME}"
+          cp "target/${TARGET}/release/lumen" "dist/${NAME}/lumen"
+          cp README.md LICENSE "dist/${NAME}/"
+          tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
+          ls -lh "dist/${NAME}.tar.gz"
+
+      - name: 上传 musl 产物到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.tar.gz

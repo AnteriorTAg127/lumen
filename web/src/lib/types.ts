@@ -1,0 +1,191 @@
+// Wire DTOs: docs/API.md, TypeScript 类型附录。
+export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+export type IsoUtc = string;
+export type ProviderKind = 'open_ai' | 'anthropic' | 'gemini' | 'mock';
+export type ApprovalMode = 'auto' | 'ask' | 'read_only';
+export type ApprovalDecision = 'approve' | 'deny' | 'always_allow';
+export type MemoryScope = 'off' | 'session' | 'global';
+export type Role = 'system' | 'user' | 'assistant' | 'tool';
+export type MessageStatus = 'pending' | 'streaming' | 'complete' | 'error' | 'cancelled';
+export type TurnStatus = 'complete' | 'error' | 'canceled';
+export type TodoStatus = 'pending' | 'in_progress' | 'completed';
+export interface Health { ok: boolean; name: string; version: string; uptimeSecs: number }
+export interface Meta {
+  name: string; version: string;
+  features: { wasmPlugins: boolean; contextManagement: boolean };
+  counts: { sessions: number; memories: number; plugins: number; providers: number };
+  toolCount: number;
+}
+export interface Deleted { ok: boolean; deleted: string }
+export interface Session {
+  id: string; title: string; personaId: string | null; providerId: string | null;
+  modelId: string | null; systemPromptOverride: string | null; workspaceDir: string | null;
+  status: 'active' | 'archived'; pinned: boolean; parentSessionId: string | null;
+  forkedFromSeq: number | null; messageCount: number; lastMessagePreview: string | null;
+  createdAt: IsoUtc; updatedAt: IsoUtc; lastMessageAt: IsoUtc | null; meta: Json;
+}
+export type ContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'reasoning'; text: string }
+  | { type: 'image'; mime: string; data: string; name: string | null }
+  | { type: 'file'; name: string; mime: string; path: string; size: number; extracted_text: string | null };
+export type ContentPartInput =
+  | Extract<ContentPart, { type: 'text' | 'reasoning' }>
+  | { type: 'image'; mime: string; data: string; name?: string | null }
+  | { type: 'file'; name: string; mime: string; path: string; size?: number; extracted_text?: string | null };
+export interface ChatBody {
+  text?: string | null; parts?: ContentPartInput[] | null;
+  providerId?: string | null; modelId?: string | null; personaId?: string | null;
+  approvalMode?: ApprovalMode | null; messageId?: string | null;
+}
+export interface ToolCall { id: string; name: string; arguments: string }
+export interface Message {
+  id: string; sessionId: string; seq: number; role: Role; parts: ContentPart[];
+  toolCalls: ToolCall[]; toolCallId: string | null; name: string | null;
+  status: MessageStatus; model: string | null; usage: Usage | null; error: string | null;
+  foldedBlockId: string | null; tokenEstimate: number; createdAt: IsoUtc; updatedAt: IsoUtc; meta: Json;
+}
+export interface Usage {
+  promptTokens: number; completionTokens: number; cachedTokens: number;
+  cacheWriteTokens: number; reasoningTokens: number; totalTokens: number; costUsd: number;
+  ttftMs: number | null; durationMs: number | null; tokensPerSec: number | null;
+}
+export interface Provider {
+  id: string; name: string; kind: ProviderKind; baseUrl: string; apiKey: string | null;
+  headers: Record<string, string>; enabled: boolean; models: ModelSpec[];
+  createdAt: IsoUtc; updatedAt: IsoUtc;
+}
+export interface ModelSpec {
+  id: string; displayName: string; contextWindow: number; maxOutput: number;
+  priceIn: number; priceOut: number; priceCacheRead: number; priceCacheWrite: number;
+  supportsTools: boolean; supportsVision: boolean; supportsCache: boolean;
+  reasoning: boolean; streamUsage: boolean;
+}
+export interface ModelRow {
+  providerId: string; providerName: string; kind: ProviderKind; enabled: boolean; spec: ModelSpec;
+}
+export interface Persona {
+  id: string; name: string; description: string | null; systemPrompt: string;
+  avatar: string | null; color: string | null; providerId: string | null; modelId: string | null;
+  temperature: number; topP: number; maxTokens: number; approval: ApprovalMode;
+  allowedTools: string[]; memoryScope: MemoryScope; timeAwareness: boolean; autoCompact: boolean;
+  isDefault: boolean; isBuiltin: boolean; createdAt: IsoUtc; updatedAt: IsoUtc;
+}
+export interface ContextBlock {
+  id: string; sessionId: string; ordinal: number; level: number; title: string;
+  summary: string; startSeq: number; endSeq: number; tokenEstimate: number; sourceCount: number;
+  parentBlockId: string | null; active: boolean; origin: string; createdAt: IsoUtc; updatedAt: IsoUtc;
+}
+export interface ContextBlockPreview {
+  ref: string; level: number; startSeq: number; endSeq: number;
+  summary: string; tokens: number; createdAt: IsoUtc;
+}
+export type CompactBlock = Omit<ContextBlock, 'tokenEstimate' | 'parentBlockId' | 'updatedAt'> & {
+  ref: string; tokens: number;
+};
+export interface ContextStatus {
+  sessionId: string; contextWindow: number;
+  tokens: { system: number; messages: number; blocks: number; total: number; percent: number };
+  messages: { total: number; visible: number; folded: number };
+  blocks: ContextBlockPreview[];
+  autoCompact: { enabled: boolean; threshold: number; keepRecent: number };
+  memory: { count: number };
+}
+export type ContextHit = { ref: string; snippet: string; seq: number; sessionId: string } & (
+  { type: 'block'; endSeq: number } | { type: 'message' }
+);
+export interface MemoryItem {
+  id: string; scope: string; scopeRef: string | null; kind: string; content: string;
+  tags: string[]; importance: number; sourceSessionId: string | null; sourceMessageId: string | null;
+  hitCount: number; lastHitAt: IsoUtc | null; createdAt: IsoUtc; updatedAt: IsoUtc; expiresAt: string | null;
+}
+export type MemoryHit = MemoryItem & { score: number };
+export interface TodoItem {
+  id: string; sessionId: string; content: string; status: TodoStatus; position: number;
+  createdAt: IsoUtc; updatedAt: IsoUtc;
+}
+export type ToolSource = { type: 'builtin' } | { type: 'plugin'; plugin_id: string; plugin_name: string };
+export interface ToolSpec {
+  name: string; description: string; parameters: Json; readOnly: boolean; dangerous: boolean; source: ToolSource;
+}
+export interface ToolLog {
+  id: string; callId: string; name: string; args: Json; result: string | null;
+  isError: boolean; status: string; startedAt: IsoUtc; finishedAt: IsoUtc | null; durationMs: number | null;
+}
+export interface PluginInfo {
+  id: string; name: string; version: string; description: string | null; author: string | null;
+  path: string; enabled: boolean; kind: string; tools: ToolSpec[]; permissions: Json; manifest: Json;
+  status: string; lastError: string | null; installedAt: IsoUtc; updatedAt: IsoUtc;
+}
+export interface ApprovalRequest {
+  id: string; sessionId: string; callId: string; tool: string; arguments: Json; reason: string | null; createdAt: IsoUtc;
+}
+export interface StatsPoint {
+  date: string; promptTokens: number; cachedTokens: number; completionTokens: number; costUsd: number; requests: number;
+}
+export interface ModelUsage {
+  providerId: string; modelId: string; requests: number; promptTokens: number;
+  cachedTokens: number; completionTokens: number; costUsd: number;
+}
+interface StatsBase {
+  requests: number; promptTokens: number; cachedTokens: number; cacheWriteTokens: number;
+  completionTokens: number; costUsd: number; cacheHitRate: number; avgTokensPerSec: number; timeline: StatsPoint[];
+}
+export interface StatsReport extends StatsBase { byModel: ModelUsage[] }
+export interface SessionStats extends StatsBase {
+  sessionId: string; reasoningTokens: number; avgTtftMs: number;
+  contextTokens: number; contextWindow: number; contextUsage: number;
+}
+export interface AppSettings {
+  defaultProviderId: string | null; defaultModelId: string | null; defaultPersonaId: string | null;
+  autoCompactThreshold: number; compactKeepRecent: number; memoryEnabled: boolean; memoryAutoExtract: boolean;
+  timeAwareness: boolean; timezone: string; maxTurnSteps: number; workspaceRoot: string | null;
+  theme: string; language: string; telemetry: boolean; showReasoning: boolean;
+}
+export interface MessageHit {
+  messageId: string; sessionId: string; sessionTitle: string; seq: number; role: string;
+  snippet: string; createdAt: IsoUtc; blockRef?: string;
+}
+export interface ExportJson { session: Session; messages: Message[]; exportedAt: IsoUtc }
+export interface UploadedFile { id: string; name: string; size: number; mime: string; url: string }
+export type ChatEvent =
+  | { type: 'turnStarted'; turnId: string; sessionId: string; userMessage: Message | null; assistantMessageId: string }
+  | { type: 'messageCreated'; message: Message }
+  | { type: 'messageUpdated'; message: Message }
+  | { type: 'reasoningDelta'; messageId: string; delta: string }
+  | { type: 'textDelta'; messageId: string; delta: string }
+  | { type: 'toolCallDelta'; messageId: string; index: number; id: string; name: string; argumentsDelta: string }
+  | { type: 'usage'; messageId: string; usage: Usage }
+  | { type: 'toolStarted'; callId: string; name: string; arguments: Json }
+  | { type: 'toolFinished'; callId: string; name: string; content: string; isError: boolean; durationMs: number; truncated: boolean }
+  | { type: 'approvalRequired'; request: ApprovalRequest }
+  | { type: 'approvalResolved'; approvalId: string; decision: ApprovalDecision }
+  | { type: 'blockCreated'; block: ContextBlock }
+  | { type: 'contextUpdated'; usedTokens: number; contextWindow: number; blocks: number }
+  | { type: 'sessionUpdated'; session: Session }
+  | { type: 'turnFinished'; sessionId: string; messageId: string; status: TurnStatus; usage: Usage | null; error: string | null; steps: number }
+  | { type: 'error'; message: string; code: string }
+  | { type: 'heartbeat' };
+
+// Request shapes; omit unchanged PATCH fields.
+export type Theme = 'dark' | 'light';
+export type TurnFinished = Extract<ChatEvent, { type: 'turnFinished' }>;
+export type ApprovalInputDecision = 'allow' | 'deny' | 'always_allow';
+export type ExportFormat = 'json' | 'markdown';
+export type ProviderInput = Partial<Pick<Provider, 'id' | 'name' | 'kind' | 'baseUrl' | 'apiKey' | 'headers' | 'enabled'>> & {
+  models?: (Pick<ModelSpec, 'id' | 'displayName'> & Partial<ModelSpec>)[];
+};
+export type PersonaInput = Partial<Omit<Persona, 'isDefault' | 'isBuiltin' | 'createdAt' | 'updatedAt'>>;
+export type SessionInput = Partial<Pick<Session, 'title' | 'personaId' | 'providerId' | 'modelId' | 'workspaceDir' | 'systemPromptOverride' | 'pinned'>> & { archived?: boolean };
+export type MemoryInput = Partial<Pick<MemoryItem, 'id' | 'content' | 'scope' | 'scopeRef' | 'kind' | 'tags' | 'importance' | 'sourceSessionId' | 'sourceMessageId' | 'expiresAt'>>;
+export interface CompactInput { focus?: string; keepRecent?: number }
+export interface CompactResult { block: CompactBlock; context: ContextStatus }
+export interface DecompressResult { blockRef: string; restored: number; context: ContextStatus }
+export interface ContextResult { query: string; count: number; results: ContextHit[] }
+export interface BlockDetails { block: ContextBlock; messages: Message[] }
+export interface ToolCallInput { sessionId?: string; arguments?: Json }
+export interface ToolCallResult { content: string; isError: boolean; display: Json }
+export interface ProviderTestResult { ok: boolean; latencyMs: number; message: string }
+export interface ApprovalResult { ok: boolean; resolved: boolean; id: string; decision: ApprovalDecision; note: string | null }
+export interface MessageDeletion { ok: boolean; deleted: number; fromSeq: number }
+export interface CancelResult { ok: boolean; cancelled: boolean }

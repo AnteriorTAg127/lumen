@@ -1,0 +1,16 @@
+# 独立 workspace：plugins/* 已从主 workspace exclude，插件自己编译到 wasm32。
+[package]
+name = "lumen-plugin-hello"
+version = "0.1.0"
+edition = "2021"
+description = "Lumen 示例插件：打招呼、读取宿主时间之外的 KV 计数器"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+lumen-plugin-sdk = { path = "../../sdk/lumen-plugin-sdk" }
+
+[workspace]

@@ -1,0 +1,123 @@
+name: CI
+
+# 触发：任意分支 push 与所有 pull_request。
+# 说明：前端必须在任何 cargo 编译之前构建完成，因为 lumen-webui 通过 rust-embed
+# 在**编译期**读取 `web/dist`，目录缺失会直接编译失败。
+on:
+  push:
+  pull_request:
+
+# 同一分支的旧任务自动取消，节省 CI 分钟数。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 主检查：Linux + Windows 双平台，完整走一遍「前端 → 检查 → 测试 → release 构建」
+  # ---------------------------------------------------------------------------
+  check:
+    name: check · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust stable（rustfmt + clippy）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust 增量缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: 安装 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        shell: bash
+        run: |
+          if [ -f web/pnpm-lock.yaml ]; then
+            pnpm --dir web install --frozen-lockfile
+          else
+            # 还没有 lockfile 时退回普通安装，避免首次提交因缺 lockfile 直接红灯
+            pnpm --dir web install
+          fi
+
+      # 必须在 cargo 编译之前：rust-embed 编译期读取 web/dist
+      - name: 构建前端（web/dist）
+        run: pnpm --dir web build
+
+      - name: 格式检查（cargo fmt）
+        # 先不阻塞主干，等代码风格收敛后再去掉 continue-on-error
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Clippy（-D warnings）
+        # 同上：先观察，不阻塞
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 单元测试
+        run: cargo test --workspace
+
+      - name: 构建 release 二进制
+        run: cargo build --release -p lumen-server
+
+  # ---------------------------------------------------------------------------
+  # WASM 目标检查：确认插件 SDK / 示例插件能编译到 wasm32-unknown-unknown
+  # 插件 crate 独立于主 workspace（根 Cargo.toml 里 exclude = ["plugins/*"]），
+  # 所以要在 plugins/hello 目录内单独 cargo build。
+  # ---------------------------------------------------------------------------
+  wasm:
+    name: wasm32 · 插件示例
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 添加 wasm32 目标
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Rust 增量缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32
+
+      - name: 构建示例插件 plugins/hello
+        shell: bash
+        run: |
+          if [ -f plugins/hello/Cargo.toml ]; then
+            # 走官方脚本，与本地构建路径保持一致（脚本自己会 rustup target add）
+            bash scripts/build-plugins.sh hello
+            ls -l plugins/hello/*.wasm
+          else
+            echo "plugins/hello 还不存在，跳过（示例插件落地后本步骤会真正构建）"
+          fi

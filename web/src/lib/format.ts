@@ -1,0 +1,6 @@
+const numberFormat = new Intl.NumberFormat('zh-CN');
+export const number = (n?: number) => n === undefined ? '—' : numberFormat.format(n);
+export const percent = (n?: number) => n === undefined ? '—' : `${(n * 100).toFixed(1)}%`;
+export const money = (n?: number) => n === undefined ? '—' : `$${n.toFixed(n < 0.1 ? 4 : 2)}`;
+export const time = (date: string) => new Date(date).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+export const localDay = (date: Date) => `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;

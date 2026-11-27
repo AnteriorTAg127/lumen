@@ -1,0 +1,24 @@
+[package]
+name = "lumen-llm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lumen 提供商适配层：OpenAI 兼容 / Anthropic / Gemini / Mock 流式协议"
+
+[dependencies]
+lumen-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+futures-util = { workspace = true }
+bytes = { workspace = true }
+async-stream = { workspace = true }
+eventsource-stream = "0.2"
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio.workspace = true
+futures-util.workspace = true

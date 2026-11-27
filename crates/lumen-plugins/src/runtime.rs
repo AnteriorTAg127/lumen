@@ -1,0 +1,404 @@
+//! wasmi 侧的插件实例：编译、实例化、调用。
+//!
+//! # 资源与超时
+//!
+//! wasmi 2.x 没有内置超时，宿主用三层限制兜底：
+//!
+//! 1. **燃料**：`Config::consume_fuel(true)`，每次调用前把燃料重置为 [`FUEL_PER_CALL`]，
+//!    插件里的死循环会因为燃料耗尽被抓成 trap。
+//! 2. **软截止时间**：调用前把 `Instant::now() + timeout` 写进 [`HostState::deadline`]，
+//!    每次 `host_call` 检查一次，超时后把错误写回 guest 并中止后续宿主调用。
+//! 3. **外层硬超时**：调用在独立线程里执行，[`crate::PluginHost::call_tool`] 用
+//!    `recv_timeout` 等待，超过 [`DEFAULT_CALL_TIMEOUT`] 直接返回错误（线程被弃置）。
+//!
+//! # 内存
+//!
+//! guest 通过 `lumen_alloc` 分配，宿主通过 `Memory::write` 写入 op / args，调用
+//! `lumen_invoke` 之后按 `(ptr << 32) | len` 解码返回值，再从 guest 内存读取 JSON。
+//! guest 侧内存不做回收（wasm 的生命周期随实例结束），这是 ABI 的既定取舍。
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use serde_json::Value;
+use wasmi::{Engine, Extern, Linker, Memory, Module, Store as WasmStore, TypedFunc};
+
+use lumen_core::models::{PluginInfo, ToolSpec};
+use lumen_core::{Error, Result};
+use lumen_store::Store;
+
+use crate::abi::{
+    self, DbRuntime, HostState, HOST_ERR, MAX_ARGS_BYTES, MAX_OP_BYTES, MAX_RESULT_BYTES,
+};
+use crate::manifest::{path_within, PluginManifest};
+
+/// 单次调用的默认软超时（8s）。
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// 单次调用允许消耗的 wasm 燃料（约几千万条指令，足够正常插件，能拦住死循环）。
+pub const FUEL_PER_CALL: u64 = 200_000_000;
+
+/// 单个 wasm 文件大小上限（32 MiB）。
+pub const MAX_WASM_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 等待插件实例空闲锁的时间。
+const LOCK_WAIT: Duration = Duration::from_millis(500);
+
+/// 构造 wasmi 引擎（开启燃料计量）。
+pub fn build_engine() -> Engine {
+    let mut config = wasmi::Config::default();
+    config.consume_fuel(true);
+    Engine::new(&config)
+}
+
+struct PluginInstance {
+    store: WasmStore<HostState>,
+    memory: Memory,
+    alloc: TypedFunc<i32, i32>,
+    invoke: TypedFunc<(i32, i32, i32, i32), i64>,
+}
+
+/// 一个已加载（实例化成功）的插件。
+///
+/// 内部实例包在 `Mutex` 里：一次只跑一个调用（与 wasm 单实例语义一致），
+/// 调用不跨 `await` 持锁。
+pub struct LoadedPlugin {
+    pub info: PluginInfo,
+    pub manifest: PluginManifest,
+    pub specs: Vec<ToolSpec>,
+    timeout: Duration,
+    instance: Mutex<PluginInstance>,
+}
+
+impl LoadedPlugin {
+    /// 编译并实例化插件。
+    ///
+    /// `dir` 必须已经规范化，wasm 路径必须落在 `dir` 内部。
+    pub fn open(
+        engine: &Engine,
+        manifest: PluginManifest,
+        dir: &Path,
+        info: PluginInfo,
+        store: Store,
+        runtime: Arc<DbRuntime>,
+    ) -> Result<Self> {
+        let wasm_path = manifest.wasm_path(dir);
+        if !path_within(dir, &wasm_path) {
+            return Err(Error::bad_request(format!(
+                "插件 `{}` 的 wasm 路径逃出了插件目录：{}",
+                manifest.id,
+                wasm_path.display()
+            )));
+        }
+        let meta = std::fs::metadata(&wasm_path).map_err(|e| {
+            Error::bad_request(format!("读取插件 wasm {} 失败: {e}", wasm_path.display()))
+        })?;
+        if meta.len() > MAX_WASM_BYTES {
+            return Err(Error::bad_request(format!(
+                "插件 `{}` 的 wasm 过大（{} 字节，上限 {}）",
+                manifest.id,
+                meta.len(),
+                MAX_WASM_BYTES
+            )));
+        }
+        let bytes = std::fs::read(&wasm_path)?;
+        // wasmi 默认开启 `wat` 特性：这里既能吃 wasm 二进制，也能吃 WAT 文本（测试用）。
+        let module = Module::new(engine, &bytes[..]).map_err(|e| {
+            Error::bad_request(format!("编译插件 `{}` 的 wasm 失败: {e}", manifest.id))
+        })?;
+
+        let state = HostState::new(manifest.id.clone(), manifest.permissions(), store, runtime);
+        let mut store = WasmStore::new(engine, state);
+        store.limiter(|state: &mut HostState| &mut state.limits);
+        store
+            .set_fuel(FUEL_PER_CALL)
+            .map_err(|e| Error::internal(format!("初始化 wasm 燃料失败: {e}")))?;
+
+        let mut linker = Linker::new(engine);
+        linker
+            .func_wrap("lumen", "host_call", host_call_guest)
+            .map_err(|e| Error::internal(format!("注册 host_call 失败: {e}")))?;
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .map_err(|e| Error::bad_request(format!("实例化插件 `{}` 失败: {e}", manifest.id)))?;
+
+        let memory = instance.get_memory(&store, "memory").ok_or_else(|| {
+            Error::bad_request(format!("插件 `{}` 没有导出 `memory`", manifest.id))
+        })?;
+        let alloc = instance
+            .get_typed_func::<i32, i32>(&store, "lumen_alloc")
+            .map_err(|e| {
+                Error::bad_request(format!(
+                    "插件 `{}` 缺少 `lumen_alloc(len: i32) -> i32`: {e}",
+                    manifest.id
+                ))
+            })?;
+        let invoke = instance
+            .get_typed_func::<(i32, i32, i32, i32), i64>(&store, "lumen_invoke")
+            .map_err(|e| {
+                Error::bad_request(format!(
+                    "插件 `{}` 缺少 `lumen_invoke(op_ptr, op_len, args_ptr, args_len) -> i64`: {e}",
+                    manifest.id
+                ))
+            })?;
+
+        tracing::debug!(plugin = %manifest.id, wasm = %wasm_path.display(), "插件已实例化");
+        Ok(Self {
+            specs: manifest.tool_specs(),
+            info,
+            manifest,
+            timeout: DEFAULT_CALL_TIMEOUT,
+            instance: Mutex::new(PluginInstance {
+                store,
+                memory,
+                alloc,
+                invoke,
+            }),
+        })
+    }
+
+    /// 同步执行一次工具调用。**不要从 tokio worker 线程直接调用**（`host_call` 会 `block_on`）。
+    pub fn invoke(&self, tool: &str, args: &Value) -> Result<Value> {
+        let mut guard = self.instance.try_lock_for(LOCK_WAIT).ok_or_else(|| {
+            Error::tool(format!(
+                "插件 `{}` 正忙（上一次调用尚未返回，可能已超时）",
+                self.info.id
+            ))
+        })?;
+        let instance = &mut *guard;
+
+        let deadline = Instant::now() + self.timeout;
+        instance.store.data_mut().deadline = Some(deadline);
+        // 每次调用重置燃料预算，避免一次长任务把后续调用饿死。
+        if let Err(e) = instance.store.set_fuel(FUEL_PER_CALL) {
+            tracing::warn!(plugin = %self.info.id, error = %e, "重置 wasm 燃料失败");
+        }
+
+        let result = self.invoke_inner(instance, tool, args);
+        instance.store.data_mut().deadline = None;
+        result
+    }
+
+    fn invoke_inner(
+        &self,
+        instance: &mut PluginInstance,
+        tool: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        let op = tool.as_bytes();
+        if op.len() > MAX_OP_BYTES {
+            return Err(Error::bad_request(format!(
+                "工具名超过 {MAX_OP_BYTES} 字节"
+            )));
+        }
+        let args_bytes = serde_json::to_vec(args)?;
+        if args_bytes.len() > MAX_ARGS_BYTES {
+            return Err(Error::bad_request(format!(
+                "工具 `{tool}` 的参数超过 {MAX_ARGS_BYTES} 字节"
+            )));
+        }
+
+        let op_ptr = self.write_guest(instance, op)?;
+        let args_ptr = self.write_guest(instance, &args_bytes)?;
+
+        let packed = instance
+            .invoke
+            .call(
+                &mut instance.store,
+                (op_ptr, op.len() as i32, args_ptr, args_bytes.len() as i32),
+            )
+            .map_err(|e| self.exec_error(tool, e))?;
+
+        let packed = packed as u64;
+        let ptr = (packed >> 32) as u32 as usize;
+        let len = (packed & 0xFFFF_FFFF) as u32 as usize;
+        if len > MAX_RESULT_BYTES {
+            return Err(Error::tool(format!(
+                "插件 `{}` 工具 `{tool}` 的返回值 {len} 字节，超过 {MAX_RESULT_BYTES} 字节上限",
+                self.info.id
+            )));
+        }
+        let mut buf = vec![0u8; len];
+        if len > 0 {
+            instance
+                .memory
+                .read(&instance.store, ptr, &mut buf)
+                .map_err(|e| {
+                    Error::tool(format!(
+                        "读取插件 `{}` 返回值失败（ptr={ptr}, len={len}）: {e}",
+                        self.info.id
+                    ))
+                })?;
+        }
+        let text = String::from_utf8(buf).map_err(|e| {
+            Error::tool(format!(
+                "插件 `{}` 工具 `{tool}` 返回的不是 UTF-8: {e}",
+                self.info.id
+            ))
+        })?;
+        let value: Value = serde_json::from_str(&text).map_err(|e| {
+            let preview: String = text.chars().take(200).collect();
+            Error::tool(format!(
+                "插件 `{}` 工具 `{tool}` 返回的不是合法 JSON: {e}（原文：{preview}）",
+                self.info.id
+            ))
+        })?;
+
+        // SDK 约定：处理器返回 Err 时回 `{"error": "..."}`。
+        if let Some(msg) = value.get("error").and_then(|v| v.as_str()) {
+            return Err(Error::tool(format!(
+                "插件 `{}` 工具 `{tool}` 执行失败: {msg}",
+                self.info.id
+            )));
+        }
+        Ok(value)
+    }
+
+    fn write_guest(&self, instance: &mut PluginInstance, bytes: &[u8]) -> Result<i32> {
+        let len = i32::try_from(bytes.len())
+            .map_err(|_| Error::bad_request("参数过大，无法放进 wasm i32"))?;
+        let ptr = instance
+            .alloc
+            .call(&mut instance.store, len)
+            .map_err(|e| self.exec_error("lumen_alloc", e))?;
+        if ptr < 0 {
+            return Err(Error::tool(format!(
+                "插件 `{}` 的 `lumen_alloc({len})` 返回非法指针 {ptr}（guest 内存不足？）",
+                self.info.id
+            )));
+        }
+        if !bytes.is_empty() {
+            instance
+                .memory
+                .write(&mut instance.store, ptr as usize, bytes)
+                .map_err(|e| {
+                    Error::tool(format!(
+                        "写入插件 `{}` 内存失败（ptr={ptr}, len={len}）: {e}",
+                        self.info.id
+                    ))
+                })?;
+        }
+        Ok(ptr)
+    }
+
+    fn exec_error(&self, tool: &str, err: wasmi::Error) -> Error {
+        let text = err.to_string();
+        let hint = if text.contains("fuel") {
+            "（wasm 燃料耗尽：插件可能死循环或计算量过大）"
+        } else if text.contains("timeout") {
+            "（调用超时）"
+        } else {
+            ""
+        };
+        Error::tool(format!(
+            "插件 `{}` 执行 `{tool}` 失败{hint}: {text}",
+            self.info.id
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// host_call 桥
+// ---------------------------------------------------------------------------
+
+fn host_call_guest(
+    mut caller: wasmi::Caller<'_, HostState>,
+    op_ptr: i32,
+    op_len: i32,
+    args_ptr: i32,
+    args_len: i32,
+    out_ptr: i32,
+    out_cap: i32,
+) -> i32 {
+    let Some(memory) = caller.get_export("memory").and_then(Extern::into_memory) else {
+        tracing::error!("插件没有导出 `memory`，host_call 无法回写结果");
+        return HOST_ERR;
+    };
+
+    let result: std::result::Result<Vec<u8>, String> = (|| {
+        let op_bytes = read_guest(&caller, memory, op_ptr, op_len, MAX_OP_BYTES, "op")?;
+        let op = String::from_utf8(op_bytes).map_err(|_| "host op 不是合法 UTF-8".to_string())?;
+        let args_bytes = read_guest(&caller, memory, args_ptr, args_len, MAX_ARGS_BYTES, "args")?;
+        let args: Value = if args_bytes.is_empty() {
+            Value::Object(Default::default())
+        } else {
+            serde_json::from_slice(&args_bytes)
+                .map_err(|e| format!("host op `{op}` 的 args 不是合法 JSON: {e}"))?
+        };
+        let out = abi::dispatch(caller.data(), &op, &args)?;
+        serde_json::to_vec(&out).map_err(|e| format!("序列化 host 返回值失败: {e}"))
+    })();
+
+    match &result {
+        Ok(bytes) => match write_guest(&mut caller, memory, out_ptr, out_cap, bytes) {
+            Ok(n) => n as i32,
+            Err(needed) => capacity_ret(needed),
+        },
+        Err(message) => {
+            tracing::debug!(
+                plugin = %caller.data().plugin_id,
+                error = %message,
+                "host_call 失败"
+            );
+            match write_guest(&mut caller, memory, out_ptr, out_cap, message.as_bytes()) {
+                Ok(_) => HOST_ERR,
+                Err(needed) => capacity_ret(needed),
+            }
+        }
+    }
+}
+
+fn capacity_ret(needed: usize) -> i32 {
+    let needed = needed.max(2).min(i32::MAX as usize) as i32;
+    -needed
+}
+
+fn read_guest(
+    caller: &wasmi::Caller<'_, HostState>,
+    memory: Memory,
+    ptr: i32,
+    len: i32,
+    max: usize,
+    what: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    if ptr < 0 || len < 0 {
+        return Err(format!("`{what}` 指针 / 长度非法（ptr={ptr}, len={len}）"));
+    }
+    let len = len as usize;
+    if len > max {
+        return Err(format!("`{what}` 超过上限 {max} 字节（实际 {len}）"));
+    }
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        memory
+            .read(caller, ptr as usize, &mut buf)
+            .map_err(|e| format!("读取 guest 内存失败（{what}）: {e}"))?;
+    }
+    Ok(buf)
+}
+
+/// 写入 out 缓冲区：`Ok(written)` 表示容量够，`Err(needed)` 表示容量不足。
+fn write_guest(
+    caller: &mut wasmi::Caller<'_, HostState>,
+    memory: Memory,
+    ptr: i32,
+    cap: i32,
+    data: &[u8],
+) -> std::result::Result<usize, usize> {
+    if ptr < 0 || cap < 0 {
+        return Err(data.len().max(2));
+    }
+    let cap = cap as usize;
+    let n = data.len().min(cap);
+    if n > 0 && memory.write(caller, ptr as usize, &data[..n]).is_err() {
+        tracing::warn!(ptr, cap, len = data.len(), "写入 guest out 缓冲区失败");
+        return Err(data.len().max(2));
+    }
+    if data.len() <= cap {
+        Ok(n)
+    } else {
+        Err(data.len().max(2))
+    }
+}

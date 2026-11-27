@@ -1,0 +1,30 @@
+[package]
+name = "lumen-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lumen HTTP API：REST + SSE"
+
+[dependencies]
+lumen-core = { workspace = true }
+lumen-store = { workspace = true }
+lumen-llm = { workspace = true }
+lumen-tools = { workspace = true }
+lumen-plugins = { workspace = true }
+lumen-agent = { workspace = true }
+lumen-webui = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+http = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+futures-util = { workspace = true }
+async-trait = { workspace = true }
+async-stream = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+mime_guess = { workspace = true }

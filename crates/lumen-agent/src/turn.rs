@@ -1,0 +1,1153 @@
+//! 一个回合的完整编排：读上下文 → 调模型 → 执行工具 → 落库 → 发事件。
+//!
+//! 事件顺序（API 层按此渲染）：
+//! `TurnStarted` → `MessageCreated`(用户) →
+//! 每步：`MessageCreated`(助手, streaming) → `TextDelta`/`ReasoningDelta`/`ToolCallDelta`* →
+//! `MessageUpdated` → `Usage`；如有工具：`ToolStarted` →（可能 `ApprovalRequired` → `ApprovalResolved`）→
+//! `ToolFinished` → `MessageCreated`(tool) →
+//! 定稿：`MessageUpdated` + `Usage` → `ContextUpdated` →（`BlockCreated` + `ContextUpdated`）→
+//! （记忆变化后再一次 `ContextUpdated`）→（`SessionUpdated`）→ `TurnFinished`。
+//!
+//! 约定：
+//! - `tx.send` 失败视为前端断开，等同一个取消信号，不再向外抛错；
+//! - 步数上限来自 `settings.max_turn_steps`；
+//! - 所有错误都走 `lumen_core::Error`，由外层统一发 `Error` 事件。
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use lumen_core::events::ChatEvent;
+use lumen_core::models::{
+    AppSettings, ApprovalDecision, ApprovalMode, ApprovalRequest, ContentPart, Message,
+    MessageStatus, Persona, Provider, ProviderKind, Role, Session, ToolCall, Usage,
+};
+use lumen_core::{ids, time, tokens, Error, Result};
+use lumen_llm::{resolve_model, stream_chat, ChatRequest, StreamEvent};
+use lumen_store::Store;
+use lumen_tools::{ToolContext, ToolOutput};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::context::ContextManager;
+use crate::prompt;
+use crate::{AgentContextOps, AgentService, ApprovalHub, TurnOutcome, TurnRequest};
+
+/// 等待用户审批的最长时间；超时按拒绝处理。
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+/// 流式落库节流：时间间隔。
+const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+/// 流式落库节流：累计字符数。
+const FLUSH_CHARS: usize = 800;
+/// 步数硬上限，防止配置写错导致死循环。
+const MAX_STEPS_CAP: usize = 64;
+/// 自动标题的默认标题集合。
+const DEFAULT_TITLES: [&str; 3] = ["新会话", "新对话", "New chat"];
+
+/// 执行一个完整回合。
+pub async fn run_turn(
+    svc: &AgentService,
+    req: TurnRequest,
+    tx: mpsc::Sender<ChatEvent>,
+) -> Result<TurnOutcome> {
+    let session_id = req.session_id.clone();
+    match drive(svc, &req, &tx).await {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            tracing::warn!(session = %session_id, error = %err, "回合失败");
+            let _ = tx
+                .send(ChatEvent::Error {
+                    message: err.to_string(),
+                    code: err.code().to_string(),
+                })
+                .await;
+            let _ = tx
+                .send(ChatEvent::TurnFinished {
+                    session_id: session_id.clone(),
+                    message_id: String::new(),
+                    status: "error".to_string(),
+                    usage: None,
+                    error: Some(err.to_string()),
+                    steps: 0,
+                })
+                .await;
+            mark_streaming_failed(svc, &session_id, &err).await;
+            Err(err)
+        }
+    }
+}
+
+/// 把中断时仍处于 streaming 的消息标记为错误，避免前端一直转圈。
+async fn mark_streaming_failed(svc: &AgentService, session_id: &str, err: &Error) {
+    let Ok(messages) = svc.store.all_messages(session_id).await else {
+        return;
+    };
+    for mut message in messages {
+        if message.status != MessageStatus::Streaming {
+            continue;
+        }
+        message.status = MessageStatus::Error;
+        message.error = Some(err.to_string());
+        message.token_estimate = message.estimate_tokens();
+        let _ = svc.store.update_message(message).await;
+    }
+}
+
+/// 事件发送器：把「前端断开」降级为取消，而不是错误。
+struct Sink<'a> {
+    tx: &'a mpsc::Sender<ChatEvent>,
+    closed: bool,
+}
+
+impl<'a> Sink<'a> {
+    fn new(tx: &'a mpsc::Sender<ChatEvent>) -> Self {
+        Self { tx, closed: false }
+    }
+
+    async fn send(&mut self, event: ChatEvent) {
+        if self.closed {
+            return;
+        }
+        if self.tx.send(event).await.is_err() {
+            self.closed = true;
+            tracing::debug!("事件通道已关闭，按取消处理");
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
+/// 工具执行结果（含耗时，供 `ToolFinished` 使用）。
+struct ToolExec {
+    output: ToolOutput,
+    duration_ms: u64,
+}
+
+async fn drive(
+    svc: &AgentService,
+    req: &TurnRequest,
+    tx: &mpsc::Sender<ChatEvent>,
+) -> Result<TurnOutcome> {
+    let mut sink = Sink::new(tx);
+    let turn_id = ids::new_id();
+    let session_id = req.session_id.trim().to_string();
+    if session_id.is_empty() {
+        return Err(Error::bad_request("缺少 sessionId"));
+    }
+
+    // ---- 1. 读取会话、设置、人设、提供商、模型 -------------------------
+    let mut session = svc.store.get_session(&session_id).await?;
+    let settings = svc.store.app_settings().await?;
+    let persona = resolve_persona(svc, req, &session, &settings).await?;
+    let provider = resolve_provider(svc, req, &session, &settings).await?;
+    if !provider.enabled {
+        return Err(Error::bad_request(format!(
+            "提供商「{}」已禁用，请先在设置中启用",
+            provider.name
+        )));
+    }
+    if provider.kind != ProviderKind::Mock
+        && provider.api_key.as_deref().unwrap_or("").trim().is_empty()
+    {
+        return Err(Error::bad_request(format!(
+            "提供商「{}」未配置 API Key",
+            provider.name
+        )));
+    }
+    let model_id = req
+        .model_id
+        .clone()
+        .or_else(|| session.model_id.clone())
+        .or_else(|| settings.default_model_id.clone())
+        .unwrap_or_default();
+    let model = resolve_model(&provider, &model_id)?;
+    let approval_mode = effective_approval_mode(req.approval_mode, &persona);
+
+    // ---- 2. 重新生成：先删掉目标消息及其之后的内容 ---------------------
+    if let Some(message_id) = req.regenerate_message_id.as_deref() {
+        let target = svc.store.get_message(message_id).await?;
+        if target.session_id != session_id {
+            return Err(Error::bad_request("要重新生成的消息不属于该会话"));
+        }
+        svc.store
+            .delete_messages_from(&session_id, target.seq)
+            .await?;
+    }
+
+    // ---- 3. 写入用户消息 ----------------------------------------------
+    let user_seq = svc.store.next_message_seq(&session_id).await?;
+    let mut user_message = Message::new(&session_id, user_seq, Role::User);
+    if !req.text.trim().is_empty() {
+        user_message.parts.push(ContentPart::text(req.text.clone()));
+    }
+    for part in &req.parts {
+        user_message.parts.push(part.clone());
+    }
+    if user_message.parts.is_empty() {
+        return Err(Error::bad_request("消息内容为空"));
+    }
+    user_message.token_estimate = user_message.estimate_tokens();
+    let user_message = svc.store.insert_message(user_message).await?;
+    svc.store
+        .touch_session(&session_id, &time::now_iso())
+        .await?;
+
+    let assistant_id = ids::new_id();
+    sink.send(ChatEvent::TurnStarted {
+        turn_id: turn_id.clone(),
+        session_id: session_id.clone(),
+        user_message: Some(user_message.clone()),
+        assistant_message_id: assistant_id.clone(),
+    })
+    .await;
+    sink.send(ChatEvent::MessageCreated {
+        message: user_message.clone(),
+    })
+    .await;
+
+    // ---- 4. 组装 system prompt ---------------------------------------
+    let system = prompt::build_system_prompt(
+        &svc.store,
+        &svc.config,
+        &session,
+        &persona,
+        &settings,
+        &svc.registry,
+    )
+    .await?;
+    let tool_specs = svc.registry.specs_for(&persona.allowed_tools);
+
+    // ---- 5. 工具循环 --------------------------------------------------
+    let max_steps = (settings.max_turn_steps as usize).clamp(1, MAX_STEPS_CAP);
+    let mut usage = Usage::default();
+    let mut steps = 0usize;
+    let mut canceled = false;
+    let mut created_blocks: Vec<String> = Vec::new();
+    let mut last_assistant: Option<Message> = None;
+
+    for step in 0..max_steps {
+        if sink.is_closed() || req.is_canceled() {
+            canceled = true;
+            break;
+        }
+
+        // 每步重新读取可见历史：上一轮的工具结果已经落库。
+        let history = svc.store.visible_messages(&session_id).await?;
+        let request = ChatRequest {
+            provider: provider.clone(),
+            model: model.clone(),
+            system: system.clone(),
+            messages: history,
+            tools: tool_specs.clone(),
+            temperature: persona.temperature,
+            top_p: persona.top_p,
+            max_tokens: persona.max_tokens,
+            enable_cache: true,
+        };
+
+        // assistant 占位消息
+        let seq = svc.store.next_message_seq(&session_id).await?;
+        let mut assistant = Message::new(&session_id, seq, Role::Assistant);
+        if step == 0 {
+            assistant.id = assistant_id.clone();
+        }
+        assistant.status = MessageStatus::Streaming;
+        assistant.model = Some(model.id.clone());
+        let mut assistant = svc.store.insert_message(assistant).await?;
+        sink.send(ChatEvent::MessageCreated {
+            message: assistant.clone(),
+        })
+        .await;
+
+        // 消费流
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut step_usage = Usage::default();
+        let mut last_flush = Instant::now();
+        let mut pending_chars = 0usize;
+        let mut stream = stream_chat(request);
+        // 本地计时：提供商没报 ttft/duration 时（例如 Mock）也能算出真实吞吐。
+        let stream_started = Instant::now();
+        let mut first_token_at: Option<Instant> = None;
+
+        while let Some(item) = stream.next().await {
+            if sink.is_closed() || req.is_canceled() {
+                canceled = true;
+                break;
+            }
+            match item {
+                Ok(StreamEvent::Text(delta)) => {
+                    first_token_at.get_or_insert_with(Instant::now);
+                    pending_chars += delta.chars().count();
+                    text.push_str(&delta);
+                    sink.send(ChatEvent::TextDelta {
+                        message_id: assistant.id.clone(),
+                        delta,
+                    })
+                    .await;
+                }
+                Ok(StreamEvent::Reasoning(delta)) => {
+                    first_token_at.get_or_insert_with(Instant::now);
+                    reasoning.push_str(&delta);
+                    sink.send(ChatEvent::ReasoningDelta {
+                        message_id: assistant.id.clone(),
+                        delta,
+                    })
+                    .await;
+                }
+                Ok(StreamEvent::ToolCallStart {
+                    index,
+                    id: call_id,
+                    name,
+                }) => {
+                    ensure_calls(&mut calls, index);
+                    if let Some(slot) = calls.get_mut(index) {
+                        slot.id = call_id.clone();
+                        slot.name = name.clone();
+                    }
+                    sink.send(ChatEvent::ToolCallDelta {
+                        message_id: assistant.id.clone(),
+                        index,
+                        id: call_id,
+                        name,
+                        arguments_delta: String::new(),
+                    })
+                    .await;
+                }
+                Ok(StreamEvent::ToolCallArgs { index, delta }) => {
+                    ensure_calls(&mut calls, index);
+                    if let Some(slot) = calls.get_mut(index) {
+                        slot.arguments.push_str(&delta);
+                    }
+                    let (call_id, name) = calls
+                        .get(index)
+                        .map(|call| (call.id.clone(), call.name.clone()))
+                        .unwrap_or_default();
+                    sink.send(ChatEvent::ToolCallDelta {
+                        message_id: assistant.id.clone(),
+                        index,
+                        id: call_id,
+                        name,
+                        arguments_delta: delta,
+                    })
+                    .await;
+                }
+                Ok(StreamEvent::Usage(mut reported)) => {
+                    reported.finalize();
+                    accumulate_usage(&mut step_usage, &reported);
+                }
+                Ok(StreamEvent::Finish { reason }) => {
+                    tracing::debug!(reason = %reason, step, "模型流结束");
+                    break;
+                }
+                Err(err) => {
+                    // 已产出的内容保留下来，标记为错误消息后向上返回。
+                    assistant.parts = parts_from(&reasoning, &text);
+                    assistant.tool_calls = calls.clone();
+                    assistant.status = MessageStatus::Error;
+                    assistant.error = Some(err.to_string());
+                    assistant.token_estimate = assistant.estimate_tokens();
+                    let saved = svc.store.update_message(assistant.clone()).await?;
+                    sink.send(ChatEvent::MessageUpdated { message: saved })
+                        .await;
+                    return Err(err);
+                }
+            }
+
+            // 节流落库，前端能看到进度又不会写爆库。
+            if pending_chars >= FLUSH_CHARS || last_flush.elapsed() >= FLUSH_INTERVAL {
+                flush_message(svc, &mut assistant, &reasoning, &text, &calls).await?;
+                sink.send(ChatEvent::MessageUpdated {
+                    message: assistant.clone(),
+                })
+                .await;
+                pending_chars = 0;
+                last_flush = Instant::now();
+            }
+        }
+
+        steps = step + 1;
+
+        // 补上本地测得的耗时与首 token 时间，保证 Mock 也有吞吐数字。
+        let elapsed_ms = stream_started.elapsed().as_millis() as u64;
+        if step_usage.duration_ms.unwrap_or(0) == 0 {
+            step_usage.duration_ms = Some(elapsed_ms);
+        }
+        if step_usage.ttft_ms.is_none() {
+            step_usage.ttft_ms =
+                first_token_at.map(|at| at.duration_since(stream_started).as_millis() as u64);
+        }
+        step_usage.finalize();
+
+        // 收尾本步：落库 + 发事件
+        assistant.parts = parts_from(&reasoning, &text);
+        assistant.tool_calls = calls.clone();
+        assistant.token_estimate = assistant.estimate_tokens();
+        assistant.usage = Some(step_usage.clone());
+        if canceled {
+            assistant.status = MessageStatus::Cancelled;
+            let saved = svc.store.update_message(assistant.clone()).await?;
+            sink.send(ChatEvent::MessageUpdated {
+                message: saved.clone(),
+            })
+            .await;
+            last_assistant = Some(saved);
+            break;
+        }
+        assistant.status = MessageStatus::Complete;
+        let saved = svc.store.update_message(assistant.clone()).await?;
+        assistant = saved;
+        sink.send(ChatEvent::MessageUpdated {
+            message: assistant.clone(),
+        })
+        .await;
+        sink.send(ChatEvent::Usage {
+            message_id: assistant.id.clone(),
+            usage: step_usage.clone(),
+        })
+        .await;
+        accumulate_usage(&mut usage, &step_usage);
+        last_assistant = Some(assistant.clone());
+
+        if calls.is_empty() {
+            break;
+        }
+
+        // ---- 执行工具 ----
+        for call in calls.iter().filter(|call| !call.name.trim().is_empty()) {
+            if sink.is_closed() || req.is_canceled() {
+                canceled = true;
+                break;
+            }
+            let exec = execute_tool(
+                svc,
+                &session,
+                &persona,
+                approval_mode,
+                &mut sink,
+                &assistant.id,
+                call,
+            )
+            .await?;
+
+            let tool_seq = svc.store.next_message_seq(&session_id).await?;
+            let mut tool_message = Message::new(&session_id, tool_seq, Role::Tool);
+            tool_message.tool_call_id = Some(call.id.clone());
+            tool_message.name = Some(call.name.clone());
+            let content = if exec.output.content.trim().is_empty() {
+                "（无输出）".to_string()
+            } else {
+                exec.output.content.clone()
+            };
+            tool_message.parts.push(ContentPart::text(format!(
+                "[{} 结果]\n{}",
+                call.name, content
+            )));
+            tool_message.token_estimate = tool_message.estimate_tokens();
+            tool_message.status = MessageStatus::Complete;
+            let tool_message = svc.store.insert_message(tool_message).await?;
+            sink.send(ChatEvent::MessageCreated {
+                message: tool_message,
+            })
+            .await;
+            sink.send(ChatEvent::ToolFinished {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                content,
+                is_error: exec.output.is_error,
+                duration_ms: exec.duration_ms,
+                truncated: false,
+            })
+            .await;
+        }
+        if canceled {
+            break;
+        }
+    }
+
+    // ---- 6. 定稿 ------------------------------------------------------
+    // 极端情况（一开始就被取消 / 断开）下仍然补一条助手消息，保证前端有落点。
+    if last_assistant.is_none() {
+        let seq = svc.store.next_message_seq(&session_id).await?;
+        let mut placeholder = Message::new(&session_id, seq, Role::Assistant);
+        placeholder.status = if canceled {
+            MessageStatus::Cancelled
+        } else {
+            MessageStatus::Complete
+        };
+        placeholder.model = Some(model.id.clone());
+        last_assistant = Some(svc.store.insert_message(placeholder).await?);
+    }
+    let mut final_message = last_assistant
+        .clone()
+        .ok_or_else(|| Error::internal("回合没有产生任何助手消息"))?;
+
+    usage.finalize();
+    usage.cost_usd = usage.price(&model);
+    if usage.total_tokens == 0 {
+        usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+    }
+    final_message.usage = Some(usage.clone());
+    final_message.token_estimate = final_message.estimate_tokens();
+    if canceled {
+        final_message.status = MessageStatus::Cancelled;
+    } else if final_message.status != MessageStatus::Error {
+        final_message.status = MessageStatus::Complete;
+    }
+    let final_message = svc.store.update_message(final_message.clone()).await?;
+    sink.send(ChatEvent::MessageUpdated {
+        message: final_message.clone(),
+    })
+    .await;
+    sink.send(ChatEvent::Usage {
+        message_id: final_message.id.clone(),
+        usage: usage.clone(),
+    })
+    .await;
+
+    let event = svc
+        .store
+        .new_usage_event(
+            &session_id,
+            Some(final_message.id.clone()),
+            &provider.id,
+            &model.id,
+            &usage,
+        )
+        .await;
+    if let Err(err) = svc.store.insert_usage_event(event).await {
+        tracing::warn!(error = %err, "写入用量事件失败");
+    }
+
+    // ---- 7. 上下文状态 -------------------------------------------------
+    let manager = ContextManager::new(svc.store.clone(), svc.config.clone());
+    let system_tokens = tokens::estimate_tokens(&system);
+    if let Ok(status) = manager
+        .status_with_system(&session_id, Some(system_tokens))
+        .await
+    {
+        sink.send(context_event(&status)).await;
+    }
+
+    // ---- 8. 自动折叠 ---------------------------------------------------
+    let auto_block = manager
+        .auto_compact_if_needed(&session_id, &model, &persona, &settings)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "自动折叠失败");
+            None
+        });
+    if let Some(block) = auto_block {
+        created_blocks.push(block.id.clone());
+        sink.send(ChatEvent::BlockCreated {
+            block: block.clone(),
+        })
+        .await;
+        if let Ok(status) = manager
+            .status_with_system(&session_id, Some(system_tokens))
+            .await
+        {
+            sink.send(context_event(&status)).await;
+        }
+    }
+
+    // ---- 9. 记忆提取 ---------------------------------------------------
+    if settings.memory_auto_extract && provider.kind != ProviderKind::Mock {
+        let assistant_text = final_message.text();
+        match crate::memory::extract_memories(
+            &svc.store,
+            &provider,
+            &model,
+            &session_id,
+            &user_message.text(),
+            &assistant_text,
+        )
+        .await
+        {
+            Ok(count) if count > 0 => {
+                if let Ok(status) = manager
+                    .status_with_system(&session_id, Some(system_tokens))
+                    .await
+                {
+                    sink.send(context_event(&status)).await;
+                }
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!(error = %err, "记忆提取失败"),
+        }
+    }
+
+    // ---- 10. 自动标题 --------------------------------------------------
+    if DEFAULT_TITLES.contains(&session.title.as_str()) || session.title.trim().is_empty() {
+        let first_text = {
+            let text = user_message.text();
+            if text.trim().is_empty() {
+                req.text.clone()
+            } else {
+                text
+            }
+        };
+        let title = lumen_store::auto_title(&first_text);
+        if !title.trim().is_empty() && title != session.title {
+            if let Err(err) = svc.store.rename_session(&session_id, &title).await {
+                tracing::warn!(error = %err, "自动标题失败");
+            } else if let Ok(updated) = svc.store.get_session(&session_id).await {
+                session = updated;
+                sink.send(ChatEvent::SessionUpdated {
+                    session: session.clone(),
+                })
+                .await;
+            }
+        }
+    }
+
+    // ---- 11. 结束 ------------------------------------------------------
+    let status = if canceled { "canceled" } else { "complete" };
+    sink.send(ChatEvent::TurnFinished {
+        session_id: session_id.clone(),
+        message_id: final_message.id.clone(),
+        status: status.to_string(),
+        usage: Some(usage.clone()),
+        error: None,
+        steps: steps as u32,
+    })
+    .await;
+
+    Ok(TurnOutcome {
+        message_id: final_message.id,
+        usage,
+        steps,
+        canceled,
+        created_blocks,
+    })
+}
+
+// ----------------------------------------------------------------------
+// 工具执行
+// ----------------------------------------------------------------------
+
+async fn execute_tool(
+    svc: &AgentService,
+    session: &Session,
+    persona: &Persona,
+    approval_mode: ApprovalMode,
+    sink: &mut Sink<'_>,
+    message_id: &str,
+    call: &ToolCall,
+) -> Result<ToolExec> {
+    let name = call.name.trim().to_string();
+    let args = call.args();
+
+    let Some(spec) = svc
+        .registry
+        .specs()
+        .into_iter()
+        .find(|spec| spec.name == name)
+    else {
+        return Ok(ToolExec {
+            output: ToolOutput::err(format!("未知工具：{name}，请改用可用工具列表中的工具")),
+            duration_ms: 0,
+        });
+    };
+
+    // 人设白名单
+    if !persona.allowed_tools.is_empty()
+        && !persona.allowed_tools.iter().any(|allowed| allowed == &name)
+    {
+        return Ok(ToolExec {
+            output: ToolOutput::err(format!("工具 {name} 不在当前人设的允许列表中，已跳过")),
+            duration_ms: 0,
+        });
+    }
+
+    // 只读模式
+    if approval_mode == ApprovalMode::ReadOnly && !spec.read_only {
+        return Ok(ToolExec {
+            output: ToolOutput::err(format!("当前为只读模式，已拒绝执行写入类工具 {name}")),
+            duration_ms: 0,
+        });
+    }
+
+    // 危险工具审批
+    if approval_mode == ApprovalMode::Ask
+        && spec.dangerous
+        && !svc.approvals.is_always_allowed(&session.id, &name)
+    {
+        let request = ApprovalRequest {
+            id: ids::new_id(),
+            session_id: session.id.clone(),
+            call_id: call.id.clone(),
+            tool: name.clone(),
+            arguments: args.clone(),
+            reason: Some(truncate_reason(&spec.description)),
+            created_at: time::now_iso(),
+        };
+        let rx = svc.approvals.register(request.clone());
+        sink.send(ChatEvent::ApprovalRequired {
+            request: request.clone(),
+        })
+        .await;
+        let decision = ApprovalHub::wait(rx, APPROVAL_TIMEOUT).await;
+        sink.send(ChatEvent::ApprovalResolved {
+            approval_id: request.id.clone(),
+            decision,
+        })
+        .await;
+        if matches!(decision, ApprovalDecision::Deny) {
+            return Ok(ToolExec {
+                output: ToolOutput::err(format!(
+                    "用户拒绝执行工具 {name}，请说明原因或换一种不需要该工具的做法"
+                )),
+                duration_ms: 0,
+            });
+        }
+    }
+
+    sink.send(ChatEvent::ToolStarted {
+        call_id: call.id.clone(),
+        name: name.clone(),
+        arguments: args.clone(),
+    })
+    .await;
+    let log_id = svc
+        .store
+        .log_tool_start(&session.id, Some(message_id), &call.id, &name, &args)
+        .await
+        .ok();
+
+    let started = Instant::now();
+    let mut ctx = ToolContext::new(svc.store.clone(), svc.config.clone(), session.id.clone());
+    ctx.message_id = Some(message_id.to_string());
+    ctx.workspace = prompt::workspace_for(&svc.config, session);
+    ctx.context_ops = Some(Arc::new(AgentContextOps::new(
+        svc.clone(),
+        session.id.clone(),
+    )));
+
+    let output = match svc.registry.call(&ctx, &name, args).await {
+        Ok(output) => output,
+        Err(err) => ToolOutput::err(format!("工具执行失败：{err}")),
+    };
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if let Some(log_id) = log_id {
+        let _ = svc
+            .store
+            .log_tool_finish(&log_id, &output.content, output.is_error, duration_ms)
+            .await;
+    }
+    Ok(ToolExec {
+        output,
+        duration_ms,
+    })
+}
+
+// ----------------------------------------------------------------------
+// 辅助
+// ----------------------------------------------------------------------
+
+async fn resolve_persona(
+    svc: &AgentService,
+    req: &TurnRequest,
+    session: &Session,
+    settings: &AppSettings,
+) -> Result<Persona> {
+    let candidate = req
+        .persona_id
+        .clone()
+        .or_else(|| session.persona_id.clone())
+        .or_else(|| settings.default_persona_id.clone());
+    if let Some(id) = candidate {
+        if let Ok(persona) = svc.store.get_persona(&id).await {
+            return Ok(persona);
+        }
+        tracing::warn!(persona = %id, "会话人设不存在，回退默认人设");
+    }
+    Ok(svc
+        .store
+        .default_persona()
+        .await
+        .unwrap_or_else(|_| Persona::builtin_default()))
+}
+
+async fn resolve_provider(
+    svc: &AgentService,
+    req: &TurnRequest,
+    session: &Session,
+    settings: &AppSettings,
+) -> Result<Provider> {
+    let candidate = req
+        .provider_id
+        .clone()
+        .or_else(|| session.provider_id.clone())
+        .or_else(|| settings.default_provider_id.clone());
+    let Some(id) = candidate else {
+        return Err(Error::bad_request(
+            "未配置提供商：请先在设置中添加并启用一个提供商",
+        ));
+    };
+    svc.store
+        .get_provider(&id)
+        .await
+        .map_err(|err| Error::bad_request(format!("提供商不可用：{err}")))
+}
+
+/// 生效的审批模式：请求未显式指定（Auto）时沿用会话人设的配置。
+fn effective_approval_mode(requested: ApprovalMode, persona: &Persona) -> ApprovalMode {
+    match requested {
+        ApprovalMode::Auto => persona.approval,
+        other => other,
+    }
+}
+
+fn ensure_calls(calls: &mut Vec<ToolCall>, index: usize) {
+    while calls.len() <= index {
+        calls.push(ToolCall {
+            id: String::new(),
+            name: String::new(),
+            arguments: String::new(),
+        });
+    }
+}
+
+fn parts_from(reasoning: &str, text: &str) -> Vec<ContentPart> {
+    let mut parts = Vec::new();
+    if !reasoning.trim().is_empty() {
+        parts.push(ContentPart::reasoning(reasoning.to_string()));
+    }
+    if !text.is_empty() {
+        parts.push(ContentPart::text(text.to_string()));
+    }
+    parts
+}
+
+async fn flush_message(
+    svc: &AgentService,
+    message: &mut Message,
+    reasoning: &str,
+    text: &str,
+    calls: &[ToolCall],
+) -> Result<()> {
+    message.parts = parts_from(reasoning, text);
+    if !calls.is_empty() {
+        message.tool_calls = calls.to_vec();
+    }
+    message.token_estimate = message.estimate_tokens();
+    let saved = svc.store.update_message(message.clone()).await?;
+    *message = saved;
+    Ok(())
+}
+
+fn accumulate_usage(total: &mut Usage, step: &Usage) {
+    total.prompt_tokens += step.prompt_tokens;
+    total.completion_tokens += step.completion_tokens;
+    total.cached_tokens += step.cached_tokens;
+    total.cache_write_tokens += step.cache_write_tokens;
+    total.reasoning_tokens += step.reasoning_tokens;
+    total.total_tokens += step.total_tokens;
+    total.cost_usd += step.cost_usd;
+    if let Some(ttft) = step.ttft_ms {
+        total.ttft_ms = Some(total.ttft_ms.unwrap_or(0) + ttft);
+    }
+    if let Some(duration) = step.duration_ms {
+        total.duration_ms = Some(total.duration_ms.unwrap_or(0) + duration);
+    }
+}
+
+fn context_event(status: &Value) -> ChatEvent {
+    ChatEvent::ContextUpdated {
+        used_tokens: status["tokens"]["total"].as_u64().unwrap_or(0),
+        context_window: status["contextWindow"].as_u64().unwrap_or(0) as u32,
+        blocks: status["blocks"]
+            .as_array()
+            .map(|blocks| blocks.len())
+            .unwrap_or(0),
+    }
+}
+
+fn truncate_reason(description: &str) -> String {
+    let text = description.trim();
+    if text.chars().count() <= 200 {
+        return text.to_string();
+    }
+    let clipped: String = text.chars().take(199).collect();
+    format!("{clipped}…")
+}
+
+/// 取消标志的原子读取（供外部取消入口使用）。
+pub fn is_cancel_requested(cancel: &Option<Arc<std::sync::atomic::AtomicBool>>) -> bool {
+    cancel
+        .as_ref()
+        .map(|flag| flag.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+/// 估算一轮对话的历史 token（供 API 层探测，不落库）。
+pub async fn estimate_history_tokens(store: &Store, session_id: &str) -> Result<u64> {
+    store.visible_token_total(session_id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_core::config::AppConfig;
+    use lumen_tools::ToolRegistry;
+
+    #[test]
+    fn ensure_calls_pads_missing_indices() {
+        let mut calls = Vec::new();
+        ensure_calls(&mut calls, 2);
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].name.is_empty());
+        calls[1].name = "fs_read".into();
+        assert_eq!(calls[1].name, "fs_read");
+    }
+
+    #[test]
+    fn parts_from_keeps_reasoning_first() {
+        let parts = parts_from("思考", "答案");
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(parts[0], ContentPart::Reasoning { .. }));
+        assert!(matches!(parts[1], ContentPart::Text { .. }));
+        assert!(parts_from("  ", "").is_empty());
+    }
+
+    #[test]
+    fn accumulate_sums_steps_and_finalize_fills_total() {
+        let mut total = Usage::default();
+        let step = Usage {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            cached_tokens: 40,
+            total_tokens: 120,
+            cost_usd: 0.001,
+            ..Default::default()
+        };
+        accumulate_usage(&mut total, &step);
+        accumulate_usage(&mut total, &step);
+        total.finalize();
+        assert_eq!(total.prompt_tokens, 200);
+        assert_eq!(total.completion_tokens, 40);
+        assert_eq!(total.cached_tokens, 80);
+        assert_eq!(total.total_tokens, 240);
+        assert!((total.cost_usd - 0.002).abs() < 1e-9);
+    }
+
+    async fn fixture() -> (AgentService, Session, AppConfig) {
+        let dir = std::env::temp_dir().join(format!("lumen-agent-turn-{}", ids::new_id()));
+        let config = AppConfig::resolve(Some(dir), None).expect("配置");
+        let store = Store::open(config.db_path()).expect("库");
+        let session = store
+            .create_session(Session::new("新会话"))
+            .await
+            .expect("会话");
+        let svc = AgentService::new(store, config.clone(), ToolRegistry::with_builtins());
+        (svc, session, config)
+    }
+
+    async fn drain(mut rx: mpsc::Receiver<ChatEvent>) -> Vec<ChatEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn plain_turn_emits_ordered_events_and_auto_title() {
+        let (svc, session, _config) = fixture().await;
+        let (tx, rx) = mpsc::channel(512);
+        let req = TurnRequest::new(&session.id, "你好，介绍一下你能做什么");
+
+        let outcome = svc.run_turn(req, tx).await.expect("回合成功");
+        assert!(!outcome.canceled);
+        assert_eq!(outcome.steps, 1);
+        assert!(!outcome.message_id.is_empty());
+
+        let events = drain(rx).await;
+        assert!(matches!(
+            events.first(),
+            Some(ChatEvent::TurnStarted { .. })
+        ));
+        assert!(matches!(
+            events.last(),
+            Some(ChatEvent::TurnFinished { .. })
+        ));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::TextDelta { .. })));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ChatEvent::MessageCreated { message } if message.role == Role::User
+        )));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::ContextUpdated { .. })));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::SessionUpdated { .. })));
+
+        // 消息永久保留，最后一条助手消息为 complete。
+        let all = svc.store.all_messages(&session.id).await.expect("消息");
+        assert_eq!(all.len(), 2);
+        let assistant = all.last().expect("助手消息");
+        assert_eq!(assistant.status, MessageStatus::Complete);
+        assert!(!assistant.text().trim().is_empty());
+
+        // 自动标题不再是占位标题。
+        let updated = svc.store.get_session(&session.id).await.expect("会话");
+        assert_ne!(updated.title, "新会话");
+        assert!(!updated.title.is_empty());
+
+        // 用量事件落库。
+        let usage = svc
+            .store
+            .usage_for_message(&outcome.message_id)
+            .await
+            .expect("查询用量");
+        assert!(usage.is_some());
+    }
+
+    #[tokio::test]
+    async fn tool_turn_runs_tool_and_keeps_tool_message() {
+        let (svc, session, _config) = fixture().await;
+        let (tx, rx) = mpsc::channel(1024);
+        let req = TurnRequest::new(&session.id, "现在几点了？帮我看看今天星期几");
+
+        let outcome = svc.run_turn(req, tx).await.expect("回合成功");
+        assert!(
+            outcome.steps >= 2,
+            "应当先调工具再回答，steps={}",
+            outcome.steps
+        );
+
+        let events = drain(rx).await;
+        let started = events
+            .iter()
+            .filter(|event| matches!(event, ChatEvent::ToolStarted { .. }))
+            .count();
+        let finished = events
+            .iter()
+            .filter(|event| matches!(event, ChatEvent::ToolFinished { .. }))
+            .count();
+        assert_eq!(started, 1, "应当有一次 ToolStarted");
+        assert_eq!(finished, 1, "应当有一次 ToolFinished");
+        assert!(events.iter().any(
+            |event| matches!(event, ChatEvent::ToolCallDelta { arguments_delta, .. } if arguments_delta.is_empty())
+        ));
+
+        let all = svc.store.all_messages(&session.id).await.expect("消息");
+        assert!(all.iter().any(|message| message.role == Role::Tool));
+        assert!(all
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .all(|message| message.status == MessageStatus::Complete));
+        // 工具调用记录已写入 tool_call_log。
+        let logs = svc
+            .store
+            .list_tool_calls(&session.id, 10)
+            .await
+            .expect("日志");
+        assert_eq!(logs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn canceled_turn_marks_message_cancelled() {
+        let (svc, session, _config) = fixture().await;
+        let (tx, rx) = mpsc::channel(256);
+        let mut req = TurnRequest::new(&session.id, "讲个长故事");
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        req.cancel = Some(flag);
+
+        let outcome = svc.run_turn(req, tx).await.expect("取消也要正常返回");
+        assert!(outcome.canceled);
+        assert_eq!(outcome.steps, 0);
+        assert!(!outcome.message_id.is_empty());
+
+        let events = drain(rx).await;
+        assert!(matches!(
+            events.last(),
+            Some(ChatEvent::TurnFinished { status, .. }) if status == "canceled"
+        ));
+        let message = svc
+            .store
+            .get_message(&outcome.message_id)
+            .await
+            .expect("消息");
+        assert_eq!(message.status, MessageStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn ask_mode_asks_for_dangerous_tool_and_honors_deny() {
+        let (svc, session, _config) = fixture().await;
+        let (tx, rx) = mpsc::channel(64);
+        let mut sink = Sink::new(&tx);
+        let persona = Persona::builtin_default();
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "shell".into(),
+            arguments: "{\"command\":\"echo hi\"}".into(),
+        };
+
+        // 后台等审批出现后拒绝。
+        let hub = svc.approvals.clone();
+        let resolver = tokio::spawn(async move {
+            for _ in 0..200 {
+                if let Some(pending) = hub.pending().first() {
+                    let id = pending.request.id.clone();
+                    if hub.resolve(&id, ApprovalDecision::Deny) {
+                        return true;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        });
+
+        let exec = execute_tool(
+            &svc,
+            &session,
+            &persona,
+            ApprovalMode::Ask,
+            &mut sink,
+            "m00001",
+            &call,
+        )
+        .await
+        .expect("工具执行不报错");
+        assert!(resolver.await.expect("审批线程"), "应当出现过待审批请求");
+        assert!(exec.output.is_error);
+        assert!(
+            exec.output.content.contains("拒绝"),
+            "{}",
+            exec.output.content
+        );
+
+        let events = drain(rx).await;
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::ApprovalRequired { .. })));
+        assert!(events.iter().any(
+            |event| matches!(event, ChatEvent::ApprovalResolved { decision, .. } if *decision == ApprovalDecision::Deny)
+        ));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::ToolStarted { .. })));
+    }
+
+    #[test]
+    fn approval_mode_falls_back_to_persona() {
+        let persona = Persona::builtin_default();
+        assert_eq!(
+            effective_approval_mode(ApprovalMode::Auto, &persona),
+            persona.approval
+        );
+        assert_eq!(
+            effective_approval_mode(ApprovalMode::ReadOnly, &persona),
+            ApprovalMode::ReadOnly
+        );
+    }
+}

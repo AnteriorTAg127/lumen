@@ -1,0 +1,483 @@
+//! 会话（Session）：CRUD、分支、消息读取/删除、待办、工具调用日志、导出。
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use lumen_core::models::{Session, SessionStatus, TodoItem, TodoStatus};
+use lumen_core::time::now_iso;
+use lumen_store::SessionFilter;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::error::{ApiError, ApiResult, IntoApi};
+use crate::state::AppState;
+use crate::util;
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/sessions", get(list_sessions).post(create_session))
+        .route(
+            "/sessions/{id}",
+            get(get_session)
+                .patch(update_session)
+                .delete(delete_session),
+        )
+        .route("/sessions/{id}/fork", post(fork_session))
+        .route("/sessions/{id}/messages", get(list_messages))
+        .route(
+            "/sessions/{id}/messages/{message_id}",
+            delete(delete_message),
+        )
+        .route("/sessions/{id}/todos", get(list_todos).put(replace_todos))
+        .route("/sessions/{id}/tool-calls", get(list_tool_calls))
+        .route("/sessions/{id}/export", get(export_session))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListQuery {
+    #[serde(default)]
+    pub include_archived: Option<bool>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSessionBody {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub persona_id: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub workspace_dir: Option<String>,
+    #[serde(default)]
+    pub system_prompt_override: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSessionBody {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub persona_id: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub system_prompt_override: Option<String>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub workspace_dir: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkBody {
+    #[serde(default)]
+    pub upto_seq: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessagesQuery {
+    /// `true` 时只返回未折叠的消息（上下文压缩后仍可见的部分）。
+    #[serde(default)]
+    pub visible_only: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitQuery {
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportQuery {
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoItemInput {
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodosBody {
+    #[serde(default)]
+    pub items: Vec<TodoItemInput>,
+}
+
+// ---------------------------------------------------------------------------
+// CRUD
+// ---------------------------------------------------------------------------
+
+async fn list_sessions(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListQuery>,
+) -> ApiResult<Json<Vec<Session>>> {
+    let filter = SessionFilter {
+        include_archived: query.include_archived.unwrap_or(false),
+        query: util::non_empty(query.query),
+        limit: util::clamp_limit(query.limit, 100, 500),
+        offset: query.offset.unwrap_or(0).max(0),
+    };
+    let sessions = state.store.list_sessions(filter).await.api()?;
+    Ok(Json(sessions))
+}
+
+async fn create_session(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<CreateSessionBody>,
+) -> ApiResult<Json<Session>> {
+    let settings = state.store.app_settings().await.api()?;
+    let mut session =
+        Session::new(util::non_empty(body.title).unwrap_or_else(|| "新对话".to_string()));
+    session.persona_id = util::non_empty(body.persona_id).or(settings.default_persona_id.clone());
+    session.provider_id =
+        util::non_empty(body.provider_id).or(settings.default_provider_id.clone());
+    session.model_id = util::non_empty(body.model_id).or(settings.default_model_id.clone());
+    session.system_prompt_override = util::non_empty(body.system_prompt_override);
+    // 未显式指定时跟随设置里的 workspaceRoot（而不是永远用启动参数）。
+    let requested = util::non_empty(body.workspace_dir)
+        .or_else(|| util::non_empty(settings.workspace_root.clone()));
+    let workspace = util::resolve_workspace(&state.config, requested.as_deref())?;
+    // 目录不存在就建出来，避免工具一上手就报“路径不存在”。
+    if let Err(err) = std::fs::create_dir_all(&workspace) {
+        return Err(ApiError::bad_request(format!(
+            "工作区目录不可用：{}（{err}）",
+            workspace.display()
+        )));
+    }
+    session.workspace_dir = Some(workspace.to_string_lossy().to_string());
+
+    let saved = state.store.create_session(session).await.api()?;
+    Ok(Json(saved))
+}
+
+async fn get_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Session>> {
+    let session = state.store.get_session(&id).await.api()?;
+    Ok(Json(session))
+}
+
+async fn update_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateSessionBody>,
+) -> ApiResult<Json<Session>> {
+    let mut session = state.store.get_session(&id).await.api()?;
+    if let Some(title) = util::non_empty(body.title) {
+        session.title = if title.chars().count() > 120 {
+            title.chars().take(120).collect()
+        } else {
+            title
+        };
+    }
+    if let Some(persona_id) = util::non_empty(body.persona_id) {
+        session.persona_id = Some(persona_id);
+    }
+    if let Some(provider_id) = util::non_empty(body.provider_id) {
+        session.provider_id = Some(provider_id);
+    }
+    if let Some(model_id) = util::non_empty(body.model_id) {
+        session.model_id = Some(model_id);
+    }
+    if let Some(prompt) = body.system_prompt_override {
+        let prompt = prompt.trim().to_string();
+        session.system_prompt_override = if prompt.is_empty() {
+            None
+        } else {
+            Some(prompt)
+        };
+    }
+    if let Some(artived) = body.archived {
+        session.status = if artived {
+            SessionStatus::Archived
+        } else {
+            SessionStatus::Active
+        };
+    }
+    if let Some(pinned) = body.pinned {
+        session.pinned = pinned;
+    }
+    if let Some(dir) = body.workspace_dir {
+        let workspace = util::resolve_workspace(&state.config, Some(dir.as_str()))?;
+        session.workspace_dir = Some(workspace.to_string_lossy().to_string());
+    }
+    session.updated_at = now_iso();
+    let saved = state.store.update_session(session).await.api()?;
+    Ok(Json(saved))
+}
+
+async fn delete_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    state.store.delete_session(&id).await.api()?;
+    Ok(Json(json!({ "ok": true, "deleted": id })))
+}
+
+async fn fork_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Option<Json<ForkBody>>,
+) -> ApiResult<Json<Session>> {
+    let upto_seq = body.and_then(|Json(body)| body.upto_seq);
+    let forked = state.store.fork_session(&id, upto_seq).await.api()?;
+    Ok(Json(forked))
+}
+
+// ---------------------------------------------------------------------------
+// 消息
+// ---------------------------------------------------------------------------
+
+async fn list_messages(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<MessagesQuery>,
+) -> ApiResult<Json<Value>> {
+    // 先确认会话存在，避免把 404 混成“空列表”。
+    state.store.get_session(&id).await.api()?;
+    let messages = if query.visible_only.unwrap_or(false) {
+        state.store.visible_messages(&id).await
+    } else {
+        state.store.all_messages(&id).await
+    }
+    .api()?;
+    Ok(Json(json!(messages)))
+}
+
+async fn delete_message(
+    State(state): State<Arc<AppState>>,
+    Path((id, message_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let message = state.store.get_message(&message_id).await.api()?;
+    util::ensure_same_session(&id, &message)?;
+    if message.role == lumen_core::models::Role::User && !message.folded_block_id.is_none() {
+        // 折叠中的消息属于上下文块，直接删会让块引用悬空；先解压再删。
+        return Err(ApiError::bad_request(
+            "该消息已被压缩进上下文块，请先解压对应块再删除",
+        ));
+    }
+    let deleted = state
+        .store
+        .delete_messages_from(&id, message.seq)
+        .await
+        .api()?;
+    Ok(Json(
+        json!({ "ok": true, "deleted": deleted, "fromSeq": message.seq }),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// 待办
+// ---------------------------------------------------------------------------
+
+async fn list_todos(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<TodoItem>>> {
+    let todos = state.store.list_todos(&id).await.api()?;
+    Ok(Json(todos))
+}
+
+async fn replace_todos(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<TodosBody>,
+) -> ApiResult<Json<Vec<TodoItem>>> {
+    state.store.get_session(&id).await.api()?;
+    let mut items = Vec::new();
+    for item in body.items {
+        let content = item.content.trim().to_string();
+        if content.is_empty() {
+            continue;
+        }
+        let status = match item.status.as_deref().unwrap_or("pending") {
+            "completed" | "done" => TodoStatus::Completed,
+            "in_progress" | "inProgress" | "doing" | "active" => TodoStatus::InProgress,
+            _ => TodoStatus::Pending,
+        };
+        items.push((content, status));
+    }
+    let todos = state.store.replace_todos(&id, &items).await.api()?;
+    Ok(Json(todos))
+}
+
+// ---------------------------------------------------------------------------
+// 工具调用日志
+// ---------------------------------------------------------------------------
+
+async fn list_tool_calls(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<LimitQuery>,
+) -> ApiResult<Json<Value>> {
+    let limit = util::clamp_limit(query.limit, 100, 200);
+    let calls = state.store.list_tool_calls(&id, limit).await.api()?;
+    Ok(Json(Value::Array(calls)))
+}
+
+// ---------------------------------------------------------------------------
+// 导出
+// ---------------------------------------------------------------------------
+
+async fn export_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<ExportQuery>,
+) -> ApiResult<Response> {
+    let session = state.store.get_session(&id).await.api()?;
+    let messages = state.store.all_messages(&id).await.api()?;
+    let format = query.format.unwrap_or_else(|| "json".to_string());
+    let filename_base = sanitize_filename(&session.title, &session.id);
+
+    match format.as_str() {
+        "json" => {
+            let body = json!({
+                "session": session,
+                "messages": messages,
+                "exportedAt": now_iso(),
+            });
+            let text = serde_json::to_string_pretty(&body).map_err(ApiError::from)?;
+            Ok(download(
+                text,
+                "application/json; charset=utf-8",
+                &format!("{filename_base}.json"),
+            ))
+        }
+        "markdown" | "md" => {
+            let text = render_markdown(&session, &messages);
+            Ok(download(
+                text,
+                "text/markdown; charset=utf-8",
+                &format!("{filename_base}.md"),
+            ))
+        }
+        other => Err(ApiError::bad_request(format!(
+            "不支持的导出格式：{other}（可选 json | markdown）"
+        ))),
+    }
+}
+
+fn sanitize_filename(title: &str, id: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' | '\t' => '-',
+            ch => ch,
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('-').to_string();
+    if cleaned.is_empty() {
+        id.to_string()
+    } else {
+        format!("{}-{}", cleaned.chars().take(40).collect::<String>(), id)
+    }
+}
+
+fn download(body: String, mime: &str, filename: &str) -> Response {
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(mime) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    if let Ok(value) = HeaderValue::from_str(&disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    (headers, body).into_response()
+}
+
+fn render_markdown(session: &Session, messages: &[lumen_core::models::Message]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "# {}", session.title);
+    let _ = writeln!(
+        out,
+        "\n- 会话 ID：`{}`\n- 创建时间：{}\n- 消息数：{}",
+        session.id,
+        session.created_at,
+        messages.len()
+    );
+    if let Some(model) = &session.model_id {
+        let _ = writeln!(out, "- 模型：`{model}`");
+    }
+    out.push('\n');
+
+    for message in messages {
+        let (label, role) = match message.role {
+            lumen_core::models::Role::User => ("你", "user"),
+            lumen_core::models::Role::Assistant => ("Lumen", "assistant"),
+            lumen_core::models::Role::System => ("系统", "system"),
+            lumen_core::models::Role::Tool => ("工具", "tool"),
+        };
+        let _ = writeln!(out, "## {} · {} · m{:05}\n", label, role, message.seq);
+        if let Some(folded) = &message.folded_block_id {
+            let _ = writeln!(out, "> 已压缩进上下文块 `{folded}`\n");
+        }
+        for part in &message.parts {
+            match part {
+                lumen_core::models::ContentPart::Text { text } => {
+                    let _ = writeln!(out, "{text}\n");
+                }
+                lumen_core::models::ContentPart::Reasoning { text } => {
+                    let _ = writeln!(
+                        out,
+                        "<details><summary>思考</summary>\n\n{text}\n\n</details>\n"
+                    );
+                }
+                lumen_core::models::ContentPart::Image { name, mime, .. } => {
+                    let _ = writeln!(
+                        out,
+                        "_[图片 {} · {}]_\n",
+                        name.clone().unwrap_or_else(|| "image".into()),
+                        mime
+                    );
+                }
+                lumen_core::models::ContentPart::File { name, mime, .. } => {
+                    let _ = writeln!(out, "_[文件 {name} · {mime}]_\n");
+                }
+            }
+        }
+        for call in &message.tool_calls {
+            let _ = writeln!(
+                out,
+                "**调用工具** `{}`：\n\n```json\n{}\n```\n",
+                call.name, call.arguments
+            );
+        }
+        if let Some(error) = &message.error {
+            let _ = writeln!(out, "**错误**：{error}\n");
+        }
+    }
+    out
+}

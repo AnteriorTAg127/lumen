@@ -1,0 +1,293 @@
+//! 数据库结构与迁移。
+
+use lumen_core::models::{
+    AppSettings, ApprovalMode, MemoryScope, ModelSpec, Persona, Provider, ProviderKind,
+};
+use lumen_core::{time, Error, Result};
+use rusqlite::{params, Connection};
+
+use crate::db::json;
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS settings (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS providers (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    base_url    TEXT NOT NULL,
+    api_key     TEXT,
+    headers     TEXT NOT NULL DEFAULT '{}',
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    models      TEXT NOT NULL DEFAULT '[]',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS personas (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    description     TEXT,
+    system_prompt   TEXT NOT NULL,
+    avatar          TEXT,
+    color           TEXT,
+    provider_id     TEXT,
+    model_id        TEXT,
+    temperature     REAL NOT NULL DEFAULT 0.7,
+    top_p           REAL NOT NULL DEFAULT 1.0,
+    max_tokens      INTEGER NOT NULL DEFAULT 4096,
+    approval        TEXT NOT NULL DEFAULT 'ask',
+    allowed_tools   TEXT NOT NULL DEFAULT '[]',
+    memory_scope    TEXT NOT NULL DEFAULT 'off',
+    time_awareness  INTEGER NOT NULL DEFAULT 1,
+    auto_compact    INTEGER NOT NULL DEFAULT 1,
+    is_default      INTEGER NOT NULL DEFAULT 0,
+    is_builtin      INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id                      TEXT PRIMARY KEY,
+    title                   TEXT NOT NULL,
+    persona_id              TEXT,
+    provider_id             TEXT,
+    model_id                TEXT,
+    system_prompt_override  TEXT,
+    workspace_dir           TEXT,
+    status                  TEXT NOT NULL DEFAULT 'active',
+    pinned                  INTEGER NOT NULL DEFAULT 0,
+    parent_session_id       TEXT,
+    forked_from_seq         INTEGER,
+    created_at              TEXT NOT NULL,
+    updated_at              TEXT NOT NULL,
+    last_message_at         TEXT,
+    meta                    TEXT NOT NULL DEFAULT 'null'
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id              TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seq             INTEGER NOT NULL,
+    role            TEXT NOT NULL,
+    parts           TEXT NOT NULL DEFAULT '[]',
+    tool_calls      TEXT NOT NULL DEFAULT '[]',
+    tool_call_id    TEXT,
+    name            TEXT,
+    status          TEXT NOT NULL DEFAULT 'complete',
+    model           TEXT,
+    usage           TEXT,
+    error           TEXT,
+    folded_block_id TEXT,
+    token_estimate  INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    meta            TEXT NOT NULL DEFAULT 'null',
+    UNIQUE(session_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_messages_session_seq ON messages(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_folded ON messages(session_id, folded_block_id);
+
+CREATE TABLE IF NOT EXISTS context_blocks (
+    id              TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    ordinal         INTEGER NOT NULL,
+    level           INTEGER NOT NULL DEFAULT 1,
+    title           TEXT NOT NULL,
+    summary         TEXT NOT NULL,
+    start_seq       INTEGER NOT NULL,
+    end_seq         INTEGER NOT NULL,
+    token_estimate  INTEGER NOT NULL DEFAULT 0,
+    source_count    INTEGER NOT NULL DEFAULT 0,
+    parent_block_id TEXT,
+    active          INTEGER NOT NULL DEFAULT 1,
+    origin          TEXT NOT NULL DEFAULT 'auto',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    UNIQUE(session_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS idx_blocks_session ON context_blocks(session_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS memory_entries (
+    id                  TEXT PRIMARY KEY,
+    scope               TEXT NOT NULL,
+    scope_ref           TEXT,
+    kind                TEXT NOT NULL,
+    content             TEXT NOT NULL,
+    tags                TEXT NOT NULL DEFAULT '[]',
+    importance          REAL NOT NULL DEFAULT 0.5,
+    source_session_id   TEXT,
+    source_message_id   TEXT,
+    hit_count           INTEGER NOT NULL DEFAULT 0,
+    last_hit_at         TEXT,
+    created_at          TEXT NOT NULL,
+    updated_at          TEXT NOT NULL,
+    expires_at          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_memory_scope ON memory_entries(scope, scope_ref);
+CREATE INDEX IF NOT EXISTS idx_memory_updated ON memory_entries(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS todos (
+    id          TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    content     TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'pending',
+    position    INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_todos_session ON todos(session_id, position);
+
+CREATE TABLE IF NOT EXISTS usage_events (
+    id                  TEXT PRIMARY KEY,
+    session_id          TEXT NOT NULL,
+    message_id          TEXT,
+    provider_id         TEXT NOT NULL,
+    model_id            TEXT NOT NULL,
+    prompt_tokens       INTEGER NOT NULL DEFAULT 0,
+    cached_tokens       INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens  INTEGER NOT NULL DEFAULT 0,
+    completion_tokens   INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens    INTEGER NOT NULL DEFAULT 0,
+    cost_usd            REAL NOT NULL DEFAULT 0,
+    ttft_ms             INTEGER,
+    duration_ms         INTEGER,
+    tokens_per_sec      REAL,
+    created_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_events(session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_events(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS tool_call_log (
+    id          TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL,
+    message_id  TEXT,
+    call_id     TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    args        TEXT NOT NULL DEFAULT '{}',
+    result      TEXT,
+    is_error    INTEGER NOT NULL DEFAULT 0,
+    status      TEXT NOT NULL DEFAULT 'running',
+    started_at  TEXT NOT NULL,
+    finished_at TEXT,
+    duration_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_tool_log_session ON tool_call_log(session_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS plugins (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    version         TEXT NOT NULL,
+    description     TEXT,
+    path            TEXT NOT NULL,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    kind            TEXT NOT NULL DEFAULT 'wasm',
+    manifest        TEXT NOT NULL DEFAULT '{}',
+    status          TEXT NOT NULL DEFAULT 'loaded',
+    last_error      TEXT,
+    installed_at    TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plugin_kv (
+    plugin_id   TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    PRIMARY KEY (plugin_id, key)
+);
+"#;
+
+pub fn migrate(conn: &Connection) -> Result<()> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| Error::internal(format!("读取 schema 版本失败: {e}")))?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    conn.execute_batch(SCHEMA)
+        .map_err(|e| Error::internal(format!("初始化数据库表失败: {e}")))?;
+    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+        .map_err(|e| Error::internal(format!("写入 schema 版本失败: {e}")))?;
+    tracing::info!(version = SCHEMA_VERSION, "数据库 schema 已初始化");
+    Ok(())
+}
+
+/// 首次启动填充：Mock 提供商 + 默认人设 + 默认设置。
+pub fn seed_defaults(conn: &mut Connection) -> Result<()> {
+    let now = time::now_iso();
+
+    let provider_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM providers", [], |r| r.get(0))
+        .map_err(|e| Error::internal(e.to_string()))?;
+    if provider_count == 0 {
+        let provider = Provider {
+            id: "prov_mock".into(),
+            name: "Lumen Mock".into(),
+            kind: ProviderKind::Mock,
+            base_url: "mock://local".into(),
+            api_key: None,
+            headers: Default::default(),
+            enabled: true,
+            models: vec![ModelSpec {
+                id: "lumen-mock".into(),
+                display_name: "Lumen Mock 1.0".into(),
+                context_window: 32_768,
+                max_output: 4096,
+                price_in: 0.0,
+                price_out: 0.0,
+                price_cache_read: 0.0,
+                price_cache_write: 0.0,
+                supports_tools: true,
+                supports_vision: true,
+                supports_cache: true,
+                reasoning: true,
+                stream_usage: true,
+            }],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        crate::providers::insert_provider(conn, &provider)?;
+    }
+
+    let persona_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM personas", [], |r| r.get(0))
+        .map_err(|e| Error::internal(e.to_string()))?;
+    if persona_count == 0 {
+        let mut persona = Persona::builtin_default();
+        persona.created_at = now.clone();
+        persona.updated_at = now.clone();
+        crate::personas::insert_persona(conn, &persona)?;
+    }
+
+    let settings_exists: i64 = conn
+        .query_row("SELECT COUNT(*) FROM settings WHERE key = 'app'", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| Error::internal(e.to_string()))?;
+    if settings_exists == 0 {
+        let settings = AppSettings {
+            default_provider_id: Some("prov_mock".into()),
+            default_model_id: Some("lumen-mock".into()),
+            default_persona_id: Some("persona_default".into()),
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO settings(key, value, updated_at) VALUES ('app', ?1, ?2)",
+            params![json(&settings), now],
+        )
+        .map_err(|e| Error::internal(e.to_string()))?;
+        // 人设的默认审批模式保持 ask，首次使用即可体验审批流程。
+        let _ = ApprovalMode::Ask;
+        let _ = MemoryScope::Global;
+    }
+    Ok(())
+}

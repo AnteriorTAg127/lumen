@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# Lumen 端到端冒烟：起一个临时实例，跑一遍关键接口与 SSE 流程。
+#
+# 用法：
+#   bash scripts/smoke.sh                # 用 target/debug/lumen
+#   BIN=target/release/lumen bash scripts/smoke.sh
+#   PORT=7810 bash scripts/smoke.sh
+#
+# 依赖：curl、python3。退出码非 0 表示有断言失败。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BIN="${BIN:-$ROOT/target/debug/lumen}"
+PORT="${PORT:-7810}"
+DATA_DIR="${DATA_DIR:-$(mktemp -d /tmp/lumen-smoke-XXXXXX)}"
+TOKEN="${TOKEN:-}"
+BASE="http://127.0.0.1:$PORT/api"
+AUTH=()
+[[ -n "$TOKEN" ]] && AUTH=(-H "Authorization: Bearer $TOKEN")
+
+PASS=0
+FAIL=0
+say() { printf '\033[36m▸ %s\033[0m\n' "$*"; }
+ok() { PASS=$((PASS + 1)); printf '  \033[32m✓\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL + 1)); printf '  \033[31m✗\033[0m %s\n' "$*"; }
+check() { if [[ "$1" == "$2" ]]; then ok "$3"; else bad "$3（期望 $2，实际 $1）"; fi; }
+
+[[ -x "$BIN" ]] || { echo "找不到可执行文件：$BIN（先 cargo build -p lumen-server）" >&2; exit 1; }
+
+export LUMEN_DATA_DIR="$DATA_DIR" LUMEN_PORT="$PORT" LUMEN_HOST=127.0.0.1
+[[ -n "$TOKEN" ]] && export LUMEN_TOKEN="$TOKEN"
+"$BIN" >"$DATA_DIR/server.log" 2>&1 &
+PID=$!
+cleanup() { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
+trap cleanup EXIT
+
+say "等待 $BASE 就绪（数据目录 $DATA_DIR）"
+for _ in $(seq 1 100); do
+  curl -fsS "$BASE/health" >/dev/null 2>&1 && break
+  sleep 0.2
+done
+curl -fsS "$BASE/health" >/dev/null || { echo "服务没起来，日志：" >&2; tail -40 "$DATA_DIR/server.log" >&2; exit 1; }
+
+json() { python3 -c 'import json,sys;d=json.load(sys.stdin);print(eval(sys.argv[1],{"d":d}))' "$1"; }
+
+# ---------- meta ----------
+say "健康检查与元信息"
+HEALTH_OK=$(curl -fsS "$BASE/health" | json 'd["ok"]')
+check "$HEALTH_OK" "True" "GET /health"
+META=$(curl -fsS "${AUTH[@]}" "$BASE/meta")
+TOOLS=$(echo "$META" | json 'd["toolCount"]')
+[[ "$TOOLS" -ge 20 ]] && ok "内置工具 $TOOLS 个" || bad "工具数量异常：$TOOLS"
+echo "$META" | grep -q '"contextManagement":true' && ok "上下文管理能力已开启" || bad "缺少 contextManagement"
+
+# ---------- 会话 ----------
+say "会话生命周期"
+SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"冒烟测试"}' | json 'd["id"]')
+[[ "$SID" == s_* ]] && ok "创建会话 $SID" || bad "会话 ID 异常：$SID"
+TITLE=$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/sessions/$SID" -H 'content-type: application/json' \
+  -d '{"title":"冒烟测试·改"}' | json 'd["title"]')
+check "$TITLE" "冒烟测试·改" "重命名会话"
+
+# ---------- 流式回合 ----------
+say "发送消息（SSE）"
+SSE1="$DATA_DIR/turn1.sse"
+curl -fsS -N "${AUTH[@]}" -X POST "$BASE/sessions/$SID/messages" -H 'content-type: application/json' \
+  -d '{"text":"现在几点了？"}' >"$SSE1"
+grep -q 'event: turn_started' "$SSE1" && ok "收到 turn_started" || bad "缺少 turn_started"
+grep -q 'event: turn_finished' "$SSE1" && ok "收到 turn_finished" || bad "缺少 turn_finished"
+grep -q '"type":"usage"' "$SSE1" && ok "收到 usage 事件" || bad "缺少 usage 事件"
+grep -q 'time_now' "$SSE1" && ok "内置工具 time_now 被调用" || bad "未看到 time_now 工具调用"
+
+MSGS=$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$SID/messages")
+ROLES=$(echo "$MSGS" | json '",".join(m["role"] for m in d)')
+case "$ROLES" in
+  user,assistant*) ok "消息序列 $ROLES" ;;
+  *) bad "消息序列异常：$ROLES" ;;
+esac
+
+say "重新生成：复用最后一条用户消息"
+AID=$(echo "$MSGS" | json '[m["id"] for m in d if m["role"]=="assistant"][-1]')
+curl -fsS -N "${AUTH[@]}" -X POST "$BASE/sessions/$SID/regenerate" -H 'content-type: application/json' \
+  -d "{\"messageId\":\"$AID\"}" >"$DATA_DIR/turn2.sse"
+AFTER=$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$SID/messages")
+USERS=$(echo "$AFTER" | json 'sum(1 for m in d if m["role"]=="user")')
+check "$USERS" "1" "重新生成没有复制用户消息"
+DUP=$(echo "$AFTER" | json 'sum(1 for m in d if m["role"]=="user" and "工具" in (m["parts"][0].get("text") or ""))')
+check "$DUP" "0" "没有把助手回答当成用户输入"
+
+# ---------- 上下文 ----------
+say "上下文管理"
+curl -fsS -N "${AUTH[@]}" -X POST "$BASE/sessions/$SID/messages" -H 'content-type: application/json' \
+  -d '{"text":"记住我喜欢深色主题"}' >"$DATA_DIR/turn3.sse"
+CTX=$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$SID/context")
+echo "$CTX" | grep -q '"percent"' && ok "GET /context 返回用量百分比" || bad "context 缺少 percent"
+BLOCK=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$SID/compact" -H 'content-type: application/json' \
+  -d '{"keepRecent":1,"focus":"冒烟"}' | json 'd["block"]["ref"]')
+[[ "$BLOCK" == b* ]] && ok "手动折叠生成 $BLOCK" || bad "折叠失败：$BLOCK"
+BLOCKS=$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$SID/blocks" | json 'len(d)')
+check "$BLOCKS" "1" "块列表返回 1 个块"
+curl -fsS "${AUTH[@]}" "$BASE/sessions/$SID/blocks" | grep -q '"ordinal":1' && ok "块序号正确" || bad "块序号异常"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$SID/context/decompress" -H 'content-type: application/json' \
+  -d "{\"blockRef\":\"$BLOCK\"}" | grep -q '"restored"' && ok "解压 $BLOCK" || bad "解压失败"
+curl -fsS "${AUTH[@]}" "$BASE/sessions/$SID/system-prompt" | grep -q '"prompt"' && ok "系统提示可取" || bad "system-prompt 异常"
+
+# ---------- 记忆 ----------
+say "记忆"
+MID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/memory" -H 'content-type: application/json' \
+  -d '{"content":"冒烟测试偏好：深色主题","scope":"global","kind":"preference","importance":0.8}' | json 'd["id"]')
+[[ "$MID" == mem_* ]] && ok "写入记忆 $MID" || bad "记忆 ID 异常：$MID"
+curl -fsS "${AUTH[@]}" "$BASE/memory/search?q=深色主题" | grep -q "冒烟测试偏好" && ok "记忆检索命中" || bad "记忆检索未命中"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/memory/$MID" >/dev/null && ok "删除记忆" || bad "删除记忆失败"
+
+# ---------- 工具与插件 ----------
+say "工具与插件"
+curl -fsS "${AUTH[@]}" "$BASE/tools" | grep -q '"fs_read"' && ok "工具列表含 fs_read" || bad "工具列表异常"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/tools/time_now/call" -H 'content-type: application/json' \
+  -d '{"arguments":{}}' | grep -q '"isError":false' && ok "试运行 time_now" || bad "time_now 试运行失败"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null && ok "插件扫描可用" || bad "插件扫描失败"
+
+# 插件热加载：把仓库里的示例插件拷进临时插件目录，扫描后应当能直接调用。
+PLUGIN_SRC="$ROOT/plugins/hello"
+if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
+  mkdir -p "$DATA_DIR/plugins/hello"
+  cp "$PLUGIN_SRC/plugin.toml" "$PLUGIN_SRC/hello.wasm" "$DATA_DIR/plugins/hello/"
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null
+  curl -fsS "${AUTH[@]}" "$BASE/tools" | grep -q '"hello_greet"' && ok "插件工具已注册" || bad "插件工具没有注册"
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/tools/hello_greet/call" -H 'content-type: application/json' \
+    -d '{"arguments":{"name":"YG"}}' | grep -q 'YG' && ok "插件工具调用成功" || bad "插件工具调用失败"
+else
+  ok "跳过插件调用（未构建 hello.wasm）"
+fi
+
+# ---------- 审批 ----------
+say "工具审批（Ask / ReadOnly）"
+APPROVE_SSE="$DATA_DIR/approve.sse"
+AID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' -d '{"title":"审批测试"}' | json 'd["id"]')
+curl -sS -N --max-time 40 "${AUTH[@]}" -X POST "$BASE/sessions/$AID/messages" -H 'content-type: application/json' \
+  -d '{"text":"跑个命令：echo lumen-approval","approvalMode":"ask"}' >"$APPROVE_SSE" 2>&1 &
+CURL_PID=$!
+REQ_ID=""
+for _ in $(seq 1 50); do
+  REQ_ID=$(curl -fsS "${AUTH[@]}" "$BASE/approvals" | json '(d[0]["id"] if d else "")')
+  [[ -n "$REQ_ID" ]] && break
+  sleep 0.2
+done
+[[ -n "$REQ_ID" ]] && ok "Ask 模式挂起审批 $REQ_ID" || bad "没有等到审批请求"
+if [[ -n "$REQ_ID" ]]; then
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/approvals/$REQ_ID" -H 'content-type: application/json' \
+    -d '{"decision":"allow"}' | grep -q '"resolved":true' && ok "审批放行" || bad "审批放行失败"
+fi
+wait $CURL_PID 2>/dev/null || true
+grep -q '"type":"approvalRequired"' "$APPROVE_SSE" && ok "SSE 下发 approvalRequired" || bad "SSE 缺少 approvalRequired"
+grep -q '"type":"approvalResolved"' "$APPROVE_SSE" && ok "SSE 下发 approvalResolved" || bad "SSE 缺少 approvalResolved"
+grep -q 'lumen-approval' "$APPROVE_SSE" && ok "命令真实执行（输出回传）" || bad "命令没有执行"
+grep -q '"type":"turnFinished"' "$APPROVE_SSE" && ok "审批后回合正常收尾" || bad "回合未收尾"
+
+RO_SSE="$DATA_DIR/readonly.sse"
+RID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' -d '{"title":"只读测试"}' | json 'd["id"]')
+curl -sS -N --max-time 40 "${AUTH[@]}" -X POST "$BASE/sessions/$RID/messages" -H 'content-type: application/json' \
+  -d '{"text":"跑个命令：echo nope","approvalMode":"readonly"}' >"$RO_SSE" 2>&1
+grep -q '"type":"toolFinished"' "$RO_SSE" && ok "ReadOnly 模式走到工具收尾事件" || bad "ReadOnly 模式缺少 toolFinished"
+grep -q '"isError":true' "$RO_SSE" && ok "ReadOnly 拒绝执行写操作" || bad "ReadOnly 没有拒绝危险工具"
+grep -qE '只读|审批模式|不允许' "$RO_SSE" && ok "拒绝原因已回传" || bad "没有说明拒绝原因"
+
+curl -fsS "${AUTH[@]}" "$BASE/plugins" | grep -q '\[' && ok "插件列表可取" || bad "插件列表异常"
+
+# ---------- 文件 ----------
+say "文件"
+printf 'lumen smoke' >"$DATA_DIR/note.txt"
+FID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/files" -F "file=@$DATA_DIR/note.txt" | json 'd["id"]')
+[[ "$FID" == f_* ]] && ok "上传 $FID" || bad "上传失败：$FID"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/files/$FID")" "lumen smoke" "下载内容一致"
+
+# ---------- 统计 / 搜索 / 导出 ----------
+say "统计、搜索、导出"
+curl -fsS "${AUTH[@]}" "$BASE/stats?days=7" | grep -q '"cacheHitRate"' && ok "全局统计含缓存命中率" || bad "统计异常"
+curl -fsS "${AUTH[@]}" "$BASE/sessions/$SID/stats" | grep -q '"requests"' && ok "会话统计" || bad "会话统计异常"
+HITS=$(curl -fsS "${AUTH[@]}" "$BASE/search?q=%E5%87%A0%E7%82%B9" | json 'len(d)')
+[[ "$HITS" -ge 1 ]] && ok "跨会话搜索命中 $HITS 条" || bad "搜索没有命中"
+curl -fsS "${AUTH[@]}" "$BASE/sessions/$SID/export?format=markdown" | grep -q '几点' && ok "导出 markdown" || bad "导出异常"
+FORK=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$SID/fork" -H 'content-type: application/json' -d '{}' | json 'd["id"]')
+[[ "$FORK" == s_* ]] && ok "分叉会话 $FORK" || bad "分叉失败"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/sessions/$FORK" >/dev/null && ok "删除分叉" || bad "删除分叉失败"
+
+# ---------- 设置与 404 ----------
+say "设置与错误处理"
+curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' \
+  -d '{"theme":"dark","compactKeepRecent":8}' | grep -q '"compactKeepRecent":8' && ok "PATCH 设置生效" || bad "设置未生效"
+CODE=$(curl -s -o "$DATA_DIR/404.json" -w '%{http_code}' "${AUTH[@]}" "$BASE/nope")
+check "$CODE" "404" "未知接口返回 404"
+grep -q '"code":"not_found"' "$DATA_DIR/404.json" && ok "404 是 JSON 错误体" || bad "404 不是 JSON 错误体"
+
+# ---------- SPA ----------
+say "内嵌前端"
+CODE=$(curl -s -o "$DATA_DIR/index.html" -w '%{http_code}' "http://127.0.0.1:$PORT/")
+check "$CODE" "200" "GET / 返回 SPA"
+grep -qi '<div id="root"' "$DATA_DIR/index.html" && ok "index.html 含挂载点" || bad "index.html 异常"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/assets/missing-file.js")
+check "$CODE" "404" "缺失静态资源返回 404（不回退 index.html）"
+
+printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR"
+[[ "$FAIL" -eq 0 ]]

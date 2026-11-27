@@ -1,0 +1,519 @@
+# Lumen
+
+**本地优先的 AI 对话与工作服务。一个二进制、内嵌前端、数据只留在你自己的机器上。**
+
+Lumen 把「对话」「工具调用」「上下文管理」「长期记忆」做进同一个本地服务：Rust 后端自带 REST + SSE 接口，前端由 `rust-embed` 编译进可执行文件。运行时不依赖 Node、不需要单独的数据库服务或任何账号体系——拿到二进制、启动、打开浏览器就能用。
+
+![License](https://img.shields.io/badge/license-MIT-blue.svg)
+![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)
+![Platforms](https://img.shields.io/badge/platform-linux%20%7C%20windows-lightgrey.svg)
+
+![Lumen 主界面 · 浅色](docs/screenshot.png)
+
+浅色是默认外观；深色在右上角切换，也可以选择「跟随系统」。界面只用了很少的鼠尾草绿做点缀，其余是暖白纸面与低饱和石墨。
+
+| 深色 | 手机 |
+| --- | --- |
+| ![Lumen 深色主题](docs/screenshot-dark.png) | ![Lumen 手机布局](docs/screenshot-mobile.png) |
+
+![用量统计](docs/screenshot-stats.png)
+
+统计页把 Token、成本、缓存命中率与生成速度分开呈现；每条回复下面也会标出本次的 token 数、首字延迟、tok/s 与缓存命中率。
+
+---
+
+## 特性
+
+| 能力 | 说明 |
+| --- | --- |
+| **提供商自由切换** | OpenAI 兼容（OpenAI / DeepSeek / Moonshot / Groq / OpenRouter / Ollama / vLLM…）、Anthropic、Google Gemini，外加零密钥的内置 **Mock**；每个会话可独立选提供商与模型 |
+| **真流式** | SSE 逐字推送正文与思维链，工具调用参数同样流式拼接；生成中可随时中断 |
+| **工具调用与审批** | 内置与插件工具走同一张注册表；`Auto` / `Ask` / `ReadOnly` 三档审批，写文件、跑命令前先问你 |
+| **上下文折叠** | 占用超过阈值时把旧消息折成 `b1`、`b2`… 摘要块，支持检索与还原；提示词前缀保持稳定，缓存持续命中 |
+| **长期记忆** | `global` / `session` 两种作用域，`fact` / `preference` / `decision` / `insight` / `task` 五类，可自动抽取、按相关度注入 |
+| **时间感知** | 内置 IANA 时区（默认 `Asia/Shanghai`），`time_now` 给出本地时间、星期、UTC 偏移与时间戳 |
+| **Token 与缓存统计** | 输入 / 输出 / 缓存读 / 缓存写 / 推理 token、首 token 延迟、tokens/s、成本、缓存命中率，按会话与模型汇总 |
+| **人设** | 系统提示、默认模型、温度、审批模式、记忆作用域、工具白名单，一套人设一套配置 |
+| **WASM 插件** | 插件跑在 wasmi 沙箱里，`kv` / `time` / `http` / `log` 能力需在清单中显式声明 |
+| **单二进制跨平台** | 前端内嵌；Linux（glibc / musl）与 Windows（MSVC）各一个可执行文件。rustls 不依赖 OpenSSL，rusqlite `bundled` 自带 SQLite |
+
+---
+
+## 快速开始
+
+### 前置依赖
+
+- **Rust 1.85+**（`rustup toolchain install stable`）
+- **Node.js 20+** 与 **pnpm 9+**（仅"从源码构建前端"时需要）
+- Linux 需要 C 工具链（`build-essential` 或 `gcc`，`rusqlite` 的 bundled SQLite 要编译 C）
+- Windows 需要 **MSVC Build Tools**（Visual Studio Build Tools 里的 "C++ 生成工具"）
+
+### 从源码运行
+
+```bash
+# 1) 先构建前端：lumen-webui 通过 rust-embed 在【编译期】读取 web/dist
+pnpm --dir web install
+pnpm --dir web build
+
+# 2) 启动服务（release 模式，wasmi 与 SQLite 在 debug 下会明显变慢）
+cargo run -p lumen-server --release
+```
+
+默认监听 `http://127.0.0.1:7787`，浏览器打开即可。也可以直接用脚本一键跑：
+
+```bash
+scripts/dev.sh            # Linux / macOS
+.\scripts\dev.ps1         # Windows PowerShell
+```
+
+### 直接运行二进制
+
+```bash
+./lumen --open                # Linux
+.\lumen.exe --open            # Windows PowerShell
+```
+
+`--open` 是**显式开关**：不传它、也没有设置 `LUMEN_OPEN` 时，程序不会自动拉起浏览器（适合服务器部署）。
+
+### 命令行参数
+
+命令行参数**优先于**同名环境变量：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--host <HOST>` | `127.0.0.1` | 监听地址；改成 `0.0.0.0` 可局域网访问（请同时设置 `--token`） |
+| `--port <PORT>` | `7787` | 监听端口 |
+| `--data-dir <DIR>` | 系统数据目录下的 `lumen/` | SQLite、会话、文件、插件都在这 |
+| `--workspace <DIR>` | `<数据目录>/workspace` | 工具可读写的根目录，文件工具无法越界 |
+| `--plugins-dir <DIR>` | `<数据目录>/plugins` | WASM 插件安装目录 |
+| `--token <TOKEN>` | 空（不鉴权） | 设置后，除 `GET /api/health` 外所有请求都要 `Authorization: Bearer <TOKEN>` |
+| `--log <FILTER>` | `lumen=info,tower_http=warn` | 日志过滤，语法同 `RUST_LOG`（如 `--log lumen=debug,tower_http=warn`）；环境里已有 `RUST_LOG` 时以它为准 |
+| `--open` | 关闭 | 启动后打开默认浏览器 |
+
+`lumen --help` 可查看完整参数列表。
+
+### 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `LUMEN_HOST` | `127.0.0.1` | 监听地址 |
+| `LUMEN_PORT` | `7787` | 监听端口 |
+| `LUMEN_DATA_DIR` | `dirs::data_dir()/lumen` | 数据根目录。Linux 通常是 `~/.local/share/lumen`，macOS `~/Library/Application Support/lumen`，Windows `%APPDATA%\lumen`；解析不到时回退到当前目录的 `.lumen/` |
+| `LUMEN_WORKSPACE` | `<数据目录>/workspace` | 工作区根目录 |
+| `LUMEN_PLUGINS_DIR` | `<数据目录>/plugins` | 插件目录 |
+| `LUMEN_OPEN` | 未设置（不打开） | 设成 `1` / `true` 等真值时，启动后打开浏览器；`--open` 等价 |
+| `LUMEN_TOKEN` | 空 | 访问 token；为空时仅靠"只监听回环地址"提供保护 |
+| `LUMEN_LOG` | `lumen=info,tower_http=warn` | 日志过滤；`--log` 优先于它 |
+
+### 首次使用
+
+**零密钥体验。** 第一次启动会自动写入一个内置 **Mock** 提供商与默认人设「Lumen」：不需要任何 API Key 就能完整体验流式输出、工具调用、审批弹窗、上下文折叠和统计面板。Mock 按固定节奏吐字，用来验证前后端链路是否通畅；它的 token 数、缓存命中率与 tok/s 都是本地估算的（多轮对话会模拟约 60% 前缀缓存命中），换成真实提供商后这些数字全部来自服务端 `usage`。
+
+**接入真实模型。** 打开「设置 → 提供商 → 新建」，按类型填写 Base URL 与 API Key：
+
+| 提供商类型 | Base URL 示例 | 常见模型 |
+| --- | --- | --- |
+| OpenAI 兼容 | `https://api.openai.com/v1` | `gpt-4o`、`o4-mini` |
+| OpenAI 兼容（DeepSeek） | `https://api.deepseek.com/v1` | `deepseek-chat`、`deepseek-reasoner` |
+| OpenAI 兼容（本地 Ollama） | `http://127.0.0.1:11434/v1` | 按 `ollama list` 填 |
+| Anthropic | `https://api.anthropic.com` | `claude-sonnet-4.5` |
+| Google Gemini | `https://generativelanguage.googleapis.com` | `gemini-2.5-pro` |
+
+每个模型条目可以单独设置上下文窗口、最大输出、单价（美元 / 百万 token）、是否支持工具 / 视觉 / 缓存 / 推理。统计面板的**成本估算**与**上下文占用比例**都基于这些字段，填准了数字才可信。
+
+API Key 保存在本地 `lumen.db`（明文，单机自用足够）。如果把端口暴露到局域网或公网，请务必设置 `--token`。
+
+---
+
+## 架构
+
+```mermaid
+flowchart TB
+  subgraph Browser["浏览器"]
+    UI["web/ · React SPA（构建后内嵌进二进制）"]
+  end
+
+  SRV["lumen-server<br/>CLI · 日志 · 生命周期"]
+  API["lumen-api<br/>REST + SSE + Bearer 鉴权"]
+  AG["lumen-agent<br/>回合编排 · 工具循环 · 折叠 · 记忆"]
+  LLM["lumen-llm<br/>OpenAI 兼容 / Anthropic / Gemini / Mock"]
+  TOOLS["lumen-tools<br/>工具注册表 + 内置工具"]
+  PLG["lumen-plugins<br/>wasmi WASM 宿主"]
+  STORE["lumen-store<br/>SQLite：会话 / 消息 / 块 / 记忆 / 用量"]
+  CORE["lumen-core<br/>模型 · 配置 · 时区 · token 估算"]
+  WEBUI["lumen-webui<br/>rust-embed 内嵌 web/dist"]
+
+  UI -->|HTTP / SSE| API
+  SRV --> API
+  SRV --> WEBUI
+  WEBUI -.静态资源.-> UI
+  API --> AG
+  AG --> LLM
+  AG --> TOOLS
+  AG --> PLG
+  AG --> STORE
+  TOOLS --> STORE
+  PLG --> STORE
+  LLM --> EXT[("模型供应商")]
+  PLG --> W[("plugins/*.wasm")]
+  STORE --> DB[("lumen.db")]
+  CORE -.被所有 crate 复用.-> API
+```
+
+### crate 职责
+
+| crate / 目录 | 职责 |
+| --- | --- |
+| `lumen-core` | 领域模型（Provider / Message / Persona / ContextBlock / MemoryEntry / Usage）、配置解析、时区与 token 估算；不依赖数据库、HTTP 或具体供应商，被所有层复用 |
+| `lumen-store` | SQLite 存储层（`rusqlite` bundled）：会话、消息、上下文块、记忆、用量事件、设置 |
+| `lumen-llm` | 提供商适配：OpenAI 兼容、Anthropic Messages、Gemini generateContent、本地 Mock，统一成一套流式事件 |
+| `lumen-tools` | 统一工具注册表 `ToolRegistry` 与内置工具：`fs_*`、`shell`、`web_fetch`、`time_now`、`memory_*`、`context_*`、`session_search`、`todo_*` |
+| `lumen-plugins` | WASM 插件宿主：清单解析与校验、能力（permissions）检查、wasmi 执行、把插件工具适配进工具注册表 |
+| `lumen-agent` | 回合编排：提示词组装、工具循环、审批、自动折叠、记忆抽取 |
+| `lumen-api` | axum HTTP 层：REST + SSE、鉴权中间件、静态资源回退到前端 |
+| `lumen-webui` | `rust-embed` 在编译期内嵌 `web/dist`，产物是 `lumen` 这一个文件 |
+| `lumen-server` | 可执行入口：clap CLI、tracing 初始化、优雅退出 |
+| `sdk/lumen-plugin-sdk` | 插件作者 SDK，编译到 `wasm32-unknown-unknown` |
+| `plugins/*` | 独立于主 workspace 的插件 crate（根 `Cargo.toml` 中 `exclude = ["plugins/*"]`），示例：`plugins/hello` |
+
+接口细节（REST 路由、SSE 事件、TypeScript 类型、前端集成方式）见 **[docs/API.md](docs/API.md)**；构建与发布见 **[docs/BUILD.md](docs/BUILD.md)**。
+
+---
+
+## 内置工具
+
+工具对模型来说只是"函数"，但 `read_only` / `dangerous` 标记决定了审批强度：
+
+| 分组 | 工具 | 说明 |
+| --- | --- | --- |
+| 文件 | `fs_read` `fs_write` `fs_edit` `fs_list` `fs_glob` `fs_grep` | 只能在工作区内操作，路径越界直接拒绝 |
+| 执行 | `shell` | 执行命令并回传 stdout/stderr，属于危险工具 |
+| 网络 | `web_fetch` | 抓取网页并转成可读文本 |
+| 时间 | `time_now` | 当前时间、星期、UTC 偏移、时区、时间戳 |
+| 记忆 | `memory_save` `memory_search` `memory_list` `memory_delete` | 长期记忆的增删查 |
+| 上下文 | `context_status` `context_compress` `context_decompress` `context_search` | 查看占用、手动折叠、还原块、检索已折叠历史 |
+| 检索 | `session_search` | 跨会话搜索历史消息 |
+| 待办 | `todo_write` `todo_read` | 会话内的任务清单 |
+
+审批模式：
+
+- **Auto** — 读写工具都不询问（只在你完全信任的场景用）
+- **Ask** — 只读工具自动执行，写入 / 执行类工具弹窗确认（默认人设用这个）
+- **ReadOnly** — 只允许只读工具
+
+---
+
+## WASM 插件开发
+
+插件就是一个目录：`plugin.toml` 清单 + 一个 `wasm32-unknown-unknown` 的 `.wasm` 文件。
+
+### plugin.toml
+
+```toml
+# plugins/hello/plugin.toml（仓库里的真实示例）
+id = "hello"                       # [A-Za-z0-9_-]{1,64}，同时是安装目录名与工具名前缀
+name = "Hello 插件"
+version = "0.1.0"                  # 必须是合法 semver
+description = "示例插件：打招呼、KV 计数器"
+author = "Lumen"
+homepage = ""
+wasm = "hello.wasm"                # 相对 plugin.toml 的文件名，禁止绝对路径与 ..
+permissions = ["kv", "log"]        # 只认 kv / time / http / log
+
+[[tools]]
+name = "hello_greet"
+description = "向指定名字打招呼"
+read_only = true
+dangerous = false
+parameters = { type = "object", properties = { name = { type = "string", description = "名字" } }, required = ["name"] }
+
+[[tools]]
+name = "hello_counter"
+description = "把插件私有 KV 里的计数器加一并返回次数"
+read_only = false
+dangerous = false
+parameters = { type = "object", properties = {}, required = [] }
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `id` | ✅ | 插件标识，`[A-Za-z0-9_-]`，最长 64 |
+| `name` | ✅ | 展示名 |
+| `version` | ✅ | 合法 semver，加载时校验 |
+| `wasm` | ✅ | 相对 `plugin.toml` 的 wasm 文件名；绝对路径与 `..` 会被拒绝 |
+| `description` / `author` / `homepage` | ❌ | 展示信息 |
+| `permissions` | ❌ | 能力白名单，默认 `[]`；未声明就调用对应 host 能力会直接失败 |
+| `[[tools]]` | ❌ | 每个工具需要 `name`、`description`、`read_only`、`dangerous`、`parameters`（JSON Schema） |
+
+能力与宿主接口的对应关系：
+
+| 能力 | 允许的 host op |
+| --- | --- |
+| `kv` | `kv_get` `kv_set` `kv_delete` `kv_list` |
+| `time` | `now` |
+| `http` | `http_request`（`body` 上限 1 MB） |
+| `log` | `log` |
+| （总是可用） | `random_hex` |
+
+### ABI
+
+插件与宿主之间只传 UTF-8 JSON：
+
+| 方向 | 符号 | 约定 |
+| --- | --- | --- |
+| guest 导出 | `memory` | wasm 线性内存 |
+| guest 导出 | `lumen_alloc(len: i32) -> i32` | 分配 `len` 字节，返回指针 |
+| guest 导出 | `lumen_invoke(op_ptr, op_len, args_ptr, args_len) -> i64` | 执行一个工具；返回 `i64`：**高 32 位 = 结果指针，低 32 位 = 结果长度**，内容是 UTF-8 JSON |
+| guest 导入 | `lumen.host_call(op_ptr, op_len, args_ptr, args_len, out_ptr, out_cap) -> i32` | 调用宿主能力。`>= 0` 表示写入 `out_ptr` 的字节数；`-1` 表示出错（错误文本同样写进 `out_ptr`，按首个 NUL 截断）；`<= -2` 表示容量不足，绝对值就是需要的容量，SDK 会自动扩容重试（最多 4 次） |
+
+沙箱的资源上限（都是硬限制，超了直接报错而不是静默截断）：
+
+| 限制项 | 上限 |
+| --- | --- |
+| 单次返回值（JSON） | 512 KiB |
+| 单次入参 | 1 MiB |
+| 工具名 | 512 B |
+| 插件 wasm 文件 | 32 MiB |
+| guest 线性内存 | 64 MiB |
+| 每次调用的燃料 | 2 亿（死循环会被 trap） |
+| 单次调用耗时 | 8 秒软超时（deadline）+ 8.5 秒硬超时（线程被弃置） |
+| HTTP 请求 | 10 秒超时，响应体 1 MiB |
+| KV | 键 256 B，值 256 KiB |
+
+宿主 op：
+
+| op | 参数 | 返回 |
+| --- | --- | --- |
+| `log` | `{ level, message }` | 空 |
+| `kv_get` / `kv_set` / `kv_delete` / `kv_list` | `{ key }` / `{ key, value }` / `{ key }` / `{}` | 值 / 空 / 空 / 键数组 |
+| `http_request` | `{ method, url, headers?, body? 或 body_base64? }` | `{ status, headers, body }` |
+| `now` | `{ timezone? }` | 时间信息 JSON |
+| `random_hex` | `{ bytes? }` | 十六进制随机串 |
+
+### SDK 用法
+
+SDK 只做三件事：把处理器接进 `lumen_invoke`、管理内存、封装 `host_call`。处理器签名固定为 `fn(&str, Value) -> Result<Value, String>`，返回 `Err` 会被包成 `{"error": "..."}` 交给宿主，最终变成一次工具调用失败。
+
+```rust
+// plugins/hello/src/lib.rs（真实示例，节选）
+use lumen_plugin_sdk as sdk;
+
+fn handle(op: &str, args: sdk::Value) -> Result<sdk::Value, String> {
+    match op {
+        "hello_greet" => {
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("世界");
+            sdk::log("info", &format!("hello_greet name={name}"))?;   // 需要 log 权限
+            Ok(sdk::json!({ "message": format!("你好，{name}！") }))
+        }
+        "hello_counter" => {
+            let prev = sdk::kv_get("counter")?                          // 需要 kv 权限
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let count = prev + 1;
+            sdk::kv_set("counter", &count.to_string())?;
+            Ok(sdk::json!({ "count": count, "previous": prev }))
+        }
+        other => Err(format!("未知工具: {other}")),
+    }
+}
+
+sdk::lumen_plugin!(handle);   // 展开 memory / lumen_alloc / lumen_invoke
+```
+
+```toml
+# plugins/hello/Cargo.toml
+[package]
+name = "lumen-plugin-hello"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[workspace]        # 插件 crate 独立于主 workspace
+
+[dependencies]
+lumen-plugin-sdk = { path = "../../sdk/lumen-plugin-sdk" }
+```
+
+SDK 还提供便捷函数：`host_call(op, args)`、`kv_get` / `kv_set` / `kv_delete` / `kv_list`、`log(level, msg)`、`now(timezone)`、`random_hex(n)`、`http_request(method, url, headers, body)`，并重导出 `Value` 与 `json!`——插件只依赖 SDK，不必直接依赖 `serde_json`。
+
+### 构建与安装
+
+```bash
+# 构建全部插件（脚本内部会 rustup target add wasm32-unknown-unknown）
+scripts/build-plugins.sh
+
+# 只构建一个
+scripts/build-plugins.sh hello
+#   -> plugins/hello/hello.wasm（约 127 KB，文件名取自 plugin.toml 的 wasm 字段）
+```
+
+脚本把中间产物统一收在 `target/plugins-wasm/`（不会污染各插件自己的 `target/`），再按清单拷回插件目录。手动等价操作：
+
+```bash
+rustup target add wasm32-unknown-unknown
+cd plugins/hello
+cargo build --release --target wasm32-unknown-unknown --target-dir ../../target/plugins-wasm
+# 产物：target/plugins-wasm/wasm32-unknown-unknown/release/lumen_plugin_hello.wasm
+cp ../../target/plugins-wasm/wasm32-unknown-unknown/release/lumen_plugin_hello.wasm hello.wasm
+```
+
+安装：把整个插件目录放到 `<数据目录>/plugins/<id>/`（`plugin.toml` 与 wasm 文件同级），重启 Lumen 后在「设置 → 插件」里确认状态并启用。仓库自带的 `plugins/hello` 本身就是合法插件目录，开发时可以直接 `./lumen --plugins-dir ./plugins` 指向它。
+
+注意：`plugins/**/*.wasm` 被 `.gitignore` 忽略，所以全新 clone 后需要先跑一次构建脚本。
+
+注意事项：
+
+- 插件工具与内置工具重名时，插件侧工具名会自动加前缀 `{plugin_id}__`
+- 单次调用 8 秒软超时 / 8.5 秒硬超时，单次返回值上限 512 KiB，单次入参上限 1 MiB；重活请拆成多次调用
+- 每次调用重置 2 亿燃料，死循环会被抓成 trap；插件 wasm 最大 32 MiB，guest 内存上限 64 MiB
+- 插件加载失败时 `last_error` 会给出原因（清单不合法、wasm 路径越界、semver 错误、缺少导入等），也可以 `LUMEN_LOG=lumen=debug` 看详细日志
+
+---
+
+## 上下文管理与记忆
+
+### 消息序号与折叠块
+
+每条消息在会话内有一个单调递增的 `seq`，界面上显示为 `m00012`；被折叠起来的消息区间变成**上下文块**，显示为 `b1`、`b2`…（界面里点块就能看到它覆盖了哪些消息）。
+
+### 折叠什么时候发生
+
+- 上下文占用超过 `auto_compact_threshold`（默认 `0.72` × 模型上下文窗口）
+- 折叠时保留最近 `compact_keep_recent` 条消息原文（默认 12 条）
+- 单轮最多 `max_turn_steps` 个工具步骤（默认 12），防止工具循环失控
+
+### 块里有什么
+
+| 字段 | 含义 |
+| --- | --- |
+| `level` | `1` = 原始消息摘要；`2` = 摘要的摘要（更早的历史） |
+| `startSeq` / `endSeq` | 覆盖的消息区间（闭区间） |
+| `summary` | 摘要正文，进提示词的就是它 |
+| `tokenEstimate` | 块的 token 估算，参与上下文占用计算 |
+| `origin` | `auto`（自动折叠）/ `manual`（手动 `context_compress`） |
+| `parentBlock` | 二级块的上游块 ID |
+
+### 可还原，不丢信息
+
+折叠不是删除：原文一直在 SQLite 里。
+
+- `context_decompress` 传入 `b3`，就能把这个块的原文取回来
+- `context_search` 在已折叠的历史里按关键词检索细节
+- `context_status` 看当前占用了多少 token、有多少块
+
+### 为什么缓存命中率高
+
+提示词前缀按固定顺序拼装：**系统提示 → 人设 → 记忆 → 上下文块摘要 → 最近消息**。折叠只在尾部把旧消息换成块摘要，不重排、不改写已经发出去的前缀，因此供应商侧的 prompt cache 能持续命中。统计面板里的 `cachedTokens` 与「缓存命中率」就是这个收益的度量。
+
+### 记忆
+
+记忆条目有 `scope`（`global` / `session`）与 `kind`（`fact` / `preference` / `decision` / `insight` / `task`），还带 `importance` 与标签。每轮结束后可以让模型自动抽取值得记的内容（`memory_auto_extract`，可在设置里关掉），下一轮按相关度挑高分的条目注入前缀。工具侧对应 `memory_save` / `memory_search` / `memory_list` / `memory_delete`。
+
+---
+
+## 跨平台构建
+
+| 目标三元组 | 平台 | 产物 | 说明 |
+| --- | --- | --- | --- |
+| `x86_64-unknown-linux-gnu` | Linux (glibc) | `lumen-<版本>-x86_64-linux.tar.gz` | CI 在 `ubuntu-latest` 上构建，最低 glibc 版本跟着 runner 走 |
+| `x86_64-unknown-linux-musl` | Linux (静态) | `lumen-<版本>-x86_64-linux-musl.tar.gz` | 实验性；需要 `musl-gcc`（或 `cross` / `cargo zigbuild`），可在 Alpine 与老发行版直接跑 |
+| `x86_64-pc-windows-msvc` | Windows | `lumen-<版本>-x86_64-windows.zip` | 需要 MSVC Build Tools；默认动态链接 CRT，目标机需装 VC++ 运行库 |
+| `x86_64-pc-windows-gnu` | Windows（Linux 上交叉编译） | `lumen.exe` | `sudo apt install mingw-w64` 后跑 `scripts/cross-windows.sh`；只依赖系统 DLL，可拷贝即跑，适合临时验证 |
+
+几个关键点：
+
+- **rustls**：HTTP/TLS 走 rustls，不依赖 OpenSSL，交叉编译不用折腾系统 TLS 库
+- **rusqlite bundled**：SQLite C 源码随 crate 编译进来，运行时不依赖 `libsqlite3`，但编译时必须有 C 编译器
+- **wasmi**：纯 Rust 解释器，无 JIT、无平台相关依赖
+- **前端必须先构建**：`rust-embed` 在编译期读 `web/dist`，目录缺失时 `cargo build` 会直接报错；CI 与脚本都保证了这个顺序
+
+Linux 上产出的 Windows 交叉编译产物已经实测：`PE32+ executable for MS Windows 5.02 (console), x86-64`，release 39.6 MB，动态依赖只有 `KERNEL32` / `WS2_32` / `bcrypt` / `crypt32` / `ntdll` / `msvcrt` 等系统 DLL（不需要 `libgcc_s_seh-1.dll`、`libwinpthread-1.dll`），内嵌前端与 wasm 插件加载都已打包进同一个 `.exe`。
+
+完整的构建 / 交叉编译 / 排错说明见 **[docs/BUILD.md](docs/BUILD.md)**。发布只需打 tag：
+
+```bash
+scripts/release.sh 0.2.0      # 创建本地 tag v0.2.0，提示 push
+git push origin v0.2.0        # 推送后 .github/workflows/release.yml 自动出产物
+```
+
+---
+
+## 开发
+
+```bash
+# 一次性：生成 web/dist（rust-embed 编译期需要）
+pnpm --dir web build
+
+# 终端 A：后端
+cargo run -p lumen-server
+
+# 终端 B：前端热更新（Vite 把 /api 代理到 http://127.0.0.1:7787）
+pnpm --dir web dev
+```
+
+质量门禁：
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# 插件宿主与 SDK（含 1 个需要真 wasm 的端到端用例，默认 ignore）
+cargo test -p lumen-plugins -p lumen-plugin-sdk
+cargo test -p lumen-plugins --test host -- --ignored
+```
+
+脚本：
+
+| 脚本 | 作用 |
+| --- | --- |
+| `scripts/dev.sh` / `scripts/dev.ps1` | 缺 `web/dist` 时先构建前端，然后 `cargo run -p lumen-server`；`--no-web` 跳过前端 |
+| `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
+| `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
+| `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
+
+CI（`.github/workflows/ci.yml`）在 `ubuntu-latest` 与 `windows-latest` 双矩阵跑：前端构建 → `fmt` → `clippy` → `test` → release 构建；另有独立的 wasm 目标检查 job。`fmt` 与 `clippy` 目前是"允许失败"，等代码风格收敛后再收紧。
+
+---
+
+## 常见问题
+
+**端口被占用（`Address already in use`）**
+换端口：`LUMEN_PORT=8088 ./lumen` 或 `./lumen --port 8088`。`lsof -i :7787`（Windows：`netstat -ano | findstr 7787`）可以查占用进程。
+
+**数据到底存在哪？想重置怎么办？**
+默认在系统数据目录下的 `lumen/`（Linux `~/.local/share/lumen`，Windows `%APPDATA%\lumen`），里面有 `lumen.db`、`sessions/`、`files/`、`workspace/`、`plugins/`。想彻底重置就停掉进程、删掉整个目录（或只删 `lumen.db` 保留工作区文件）。用 `--data-dir ./data` 可以把数据放到当前目录，方便便携使用。
+
+**开了 `--token` 之后前端/接口 401**
+除 `GET /api/health` 外所有请求都要带 `Authorization: Bearer <TOKEN>`，例如：
+
+```bash
+curl -H "Authorization: Bearer $LUMEN_TOKEN" http://127.0.0.1:7787/api/sessions
+```
+
+`GET` 请求还可以把令牌放进查询参数（`?token=<TOKEN>`），方便 `EventSource` 这类没法自定义请求头的客户端；写操作仍必须走 `Authorization` 头。
+
+**插件加载失败**
+先看「设置 → 插件」里的 `last_error`，再 `LUMEN_LOG=lumen=debug ./lumen` 看日志。常见原因：`version` 不是合法 semver、`wasm` 字段指向了目录外的文件、wasm 不是 `wasm32-unknown-unknown` 目标产物、调用了未在 `permissions` 里声明的能力。另外 `plugins/**/*.wasm` 不入库，全新 clone 后先跑 `scripts/build-plugins.sh`。
+
+**插件调用报“返回值超过 512 KiB”或“燃料耗尽”**
+沙箱是硬限制：单次返回值 512 KiB、单次入参 1 MiB、每次调用 2 亿燃料、8 秒软超时（8.5 秒硬超时）、插件 wasm 32 MiB、guest 内存 64 MiB。把重活拆成多次调用即可，完整上限表见上文「WASM 插件开发 → ABI」。
+
+**`cargo build` 报找不到 `web/dist`**
+`lumen-webui` 用 `rust-embed` 在编译期内嵌前端，先执行 `pnpm --dir web build`（或直接用 `scripts/build.sh`）。
+
+**Windows 上双击 `lumen.exe` 提示缺少 `VCRUNTIME140.dll`**
+安装 VC++ 运行库（Microsoft Visual C++ Redistributable），或自行用静态 CRT（`+crt-static`）重新构建。
+
+**改了前端但界面没变**
+二进制里的前端是编译期快照：改完 `web/` 需要重新 `pnpm --dir web build` 再 `cargo build`。开发期请用 `pnpm --dir web dev` 走 Vite 热更新。
+
+---
+
+## License
+
+[MIT](LICENSE) © Lumen Contributors
+
+第三方依赖各自遵循其许可证；分发二进制时请一并保留依赖的许可声明。

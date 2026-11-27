@@ -1,0 +1,40 @@
+:root {
+  color-scheme: light dark;
+  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft Yahei', sans-serif;
+  --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
+  --bg: light-dark(#fafbf8, #161a18);
+  --sidebar: light-dark(#f3f6f1, #1a201d);
+  --aside: light-dark(#f6f8f4, #1b211e);
+  --surface: light-dark(#ffffff, #242b27);
+  --surface-hover: light-dark(#e9f0e8, #303832);
+  --field: light-dark(#f9faf7, #202723);
+  --text: light-dark(#202923, #edf2ee);
+  --body: light-dark(#354238, #d6e0d8);
+  --muted: light-dark(#526155, #aab9ae);
+  --heading-muted: light-dark(#425448, #c0cec4);
+  --dim: light-dark(#59675c, #a1b0a5);
+  --line: light-dark(#dce4db, #39443c);
+  --soft-line: light-dark(#e7ece5, #2f3932);
+  --glass-layer: light-dark(rgb(255 255 255 / .84), rgb(36 43 39 / .84));
+  --accent: light-dark(#39674e, #a6ceb0);
+  --accent-alt: light-dark(#406c70, #a4c8c6);
+  --accent-third: light-dark(#6d613e, #d7c596);
+  /* Semantic aliases retained for existing badges and chart series. */
+  --violet: var(--accent); --cyan: var(--accent-alt); --indigo: var(--accent-third);
+  --danger: light-dark(#a33c4b, #f19ca3);
+  --green: light-dark(#437c58, #a3c7a7);
+  --spectrum: linear-gradient(105deg, var(--accent), var(--accent-alt));
+  --primary-bg: light-dark(#3c654e, #b4d3b9);
+  --primary-text: light-dark(#ffffff, #18291e);
+  --selection: light-dark(#d5e9d8, #3c5c49);
+  --veil: light-dark(rgb(23 38 29 / .31), rgb(8 13 10 / .62));
+  --hero-tint: light-dark(#e5f0e4, #2b4235);
+  --hero-tint-alt: light-dark(#f1ebd9, #3a3c30);
+  --hero-trace: light-dark(#9db5a1, #6b9279);
+  --hero-line: light-dark(#467658, #b4d7ba);
+  --shadow: 0 8px 24px light-dark(rgb(41 60 45 / .08), rgb(4 12 7 / .22));
+  --radius: 16px; --ease: 150ms ease;
+  --space: 4px; --chat-max: 880px;
+}
+:root[data-theme='light'] { color-scheme: light; }
+:root[data-theme='dark'] { color-scheme: dark; }

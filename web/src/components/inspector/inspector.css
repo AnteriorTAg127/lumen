@@ -1,0 +1,107 @@
+/* Contained inspector surfaces; shared dialog content uses the ri- prefix. */
+.lumen-inspector {
+  --ri-panel: var(--surface);
+  --ri-outline: var(--line);
+  --ri-hover: var(--surface-hover);
+  isolation: isolate;
+  background: var(--aside);
+  border-color: var(--ri-outline);
+}
+.lumen-inspector .inspector-title { min-height: 56px; padding-inline: 16px; gap: 8px; }
+.lumen-inspector .inspector-title h2 { font-size: 14px; }
+.lumen-inspector .inspect-icon { border-radius: 10px; }
+.lumen-inspector .inspector-tabs { padding-inline: 12px; gap: 4px; border-color: var(--ri-outline); }
+.lumen-inspector .inspector-tabs button { min-width: 0; min-height: 44px; border-top: 2px solid transparent; }
+.lumen-inspector .inspector-tabs button[aria-selected='true'] { border-top-color: transparent; }
+.lumen-inspector .inspector-body { flex: 1; padding: 16px; overscroll-behavior: contain; }
+.lumen-inspector .inspector-body:focus-visible { outline-offset: -2px; }
+.lumen-inspector .inspector-section + .inspector-section { margin-top: 24px; }
+.lumen-inspector .inspector-section h3 { font-size: 12px; margin-bottom: 8px; gap: 8px; }
+.lumen-inspector .ri-context-card,
+.lumen-inspector .ri-disclosure,
+.lumen-inspector .panel-empty,
+.lumen-inspector .ri-search-hit,
+.lumen-inspector .ri-round-metrics,
+.lumen-inspector .ri-memory-item {
+  background: var(--ri-panel);
+  border: 1px solid var(--ri-outline);
+  border-radius: 14px;
+  min-width: 0;
+}
+.lumen-inspector .ri-context-card { padding: 16px 12px 12px; }
+.lumen-inspector .ri-context-card .ring { width: 112px; height: 112px; margin-bottom: 12px; }
+.lumen-inspector .ri-context-card .ring b { font-size: 17px; }
+.lumen-inspector .ri-ring-over small { color: var(--danger); }
+.lumen-inspector .ri-context-card .context-lines { border-color: var(--ri-outline); padding-top: 8px; margin-top: 12px; }
+.lumen-inspector .ri-total-row { margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--ri-outline); font-weight: 650; color: var(--text); }
+.ri-meter { position: relative; margin: 12px 0 8px; height: 5px; background: var(--line); border-radius: 10px; }
+.ri-meter span { display: block; height: 100%; background: var(--spectrum); border-radius: inherit; transition: width 160ms ease; }
+.ri-meter i { position: absolute; top: -2px; width: 2px; height: 9px; border-radius: 5px; background: var(--muted); transform: translateX(-50%); }
+.ri-caption, .ri-context-caption { margin: 4px 0 8px; color: var(--muted); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.ri-context-caption { margin: 4px 0 0; }
+.ri-caption code { color: var(--body); }
+.ri-actions { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.ri-actions .button { flex: 1 1 auto; justify-content: center; }
+.lumen-inspector .button.secondary { min-height: 28px; border-radius: 8px; font-size: 11px; }
+.lumen-inspector .compact-form { border-color: var(--ri-outline); background: var(--ri-panel); border-radius: 10px; padding-inline: 8px 4px; }
+.lumen-inspector .compact-form:focus-within { border-color: var(--violet); }
+.lumen-inspector .compact-form input { min-height: 32px; }
+.lumen-inspector .ri-disclosure { margin: 8px 0 0; }
+.lumen-inspector .ri-disclosure summary { padding: 8px; min-height: 36px; border-radius: 13px; transition: background var(--ease); }
+.lumen-inspector .ri-disclosure[open] summary { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.lumen-inspector .ri-disclosure summary:hover { background: var(--ri-hover); }
+.lumen-inspector :is(.ri-summary-text, .memory-item p) { white-space: pre-wrap; overflow-wrap: anywhere; }
+.lumen-inspector .ri-summary-text { max-height: 196px; overflow: auto; margin: 4px 8px 8px; }
+.ri-list, .ri-tag-list { list-style: none; margin: 0; padding: 0; }
+.ri-list { display: grid; gap: 8px; }
+.ri-search-hit { padding: 8px; }
+.ri-search-hit > div, .ri-tool-flags, .ri-tag-list { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.ri-search-hit code { color: var(--violet); }
+.ri-search-hit small { color: var(--muted); font-size: 10px; }
+.ri-search-hit p { margin: 4px 0 8px; font-size: 11px; line-height: 1.55; color: var(--body); overflow-wrap: anywhere; }
+.ri-notice { display: flex; align-items: start; justify-content: space-between; gap: 8px; padding: 8px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--danger), transparent 75%); color: var(--danger); font-size: 11px; margin: 8px 0; overflow-wrap: anywhere; }
+.ri-notice .button { flex-shrink: 0; }
+.ri-success { color: var(--green); font-size: 11px; margin: 8px 0; }
+.ri-danger { color: var(--danger) !important; }
+.ri-skeleton { display: grid; gap: 8px; padding: 12px 8px; }
+.ri-skeleton .skeleton:first-child { width: 40%; }
+.ri-skeleton .skeleton:last-child { width: 55%; }
+.ri-pre, .lumen-inspector .tool-body .ri-pre { max-height: min(44dvh, 320px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.6 var(--mono); background: var(--field); border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin: 4px 0 8px; color: var(--body); }
+.ri-form { display: grid; gap: 12px; }
+.ri-form .modal-actions { margin-top: 0; }
+.ri-form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.ri-form .field .ri-json-input { font: 12px/1.6 var(--mono); }
+.ri-form .field > :is(textarea, input, select):focus-visible { outline-offset: 1px; }
+.ri-confirm { align-items: baseline; }
+.ri-raw-messages { font-size: 12px; color: var(--muted); }
+.ri-raw-messages > summary { cursor: pointer; padding: 4px 0; }
+.ri-message-preview { margin-top: 8px; padding: 8px; border: 1px solid var(--line); background: var(--field); border-radius: 8px; }
+.ri-message-preview h4, .ri-tool-log h4, .ri-tool-card h4 { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 11px; margin: 8px 0 4px; }
+.ri-message-preview h4 { margin: 0 0 4px; }
+.ri-message-preview p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 170px; overflow: auto; margin: 4px 0; }
+.lumen-inspector .tools-timeline { border-color: var(--ri-outline); }
+.lumen-inspector .ri-tool-log summary code, .lumen-inspector .ri-tool-card summary code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.lumen-inspector .tool-body > p:not(.ri-caption) { color: var(--body); margin: 4px 0 8px; overflow-wrap: anywhere; font-size: 11px; }
+.lumen-inspector .ri-tool-flags .badge { display: inline-flex; align-items: center; gap: 4px; overflow-wrap: anywhere; max-width: 100%; }
+.ri-trial-result strong { font-size: 12px; }
+.ri-stats-switch { margin-bottom: 8px; }
+.ri-stats-switch button { min-height: 28px; padding-inline: 8px; }
+.lumen-inspector .ri-round-metrics { padding-inline: 4px; }
+.lumen-inspector .ri-round-metrics > div { padding: 8px; border-color: var(--ri-outline); }
+.lumen-inspector .ri-round-metrics > div:last-child { border: 0; }
+.ri-memory-filters { display: flex; justify-content: space-between; gap: 4px; align-items: end; margin-bottom: 8px; }
+.ri-memory-filters .field { flex: 1; }
+.ri-memory-item { padding: 8px; margin: 8px 0 0; }
+.ri-memory-meta, .ri-memory-buttons, .ri-memory-item footer { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.ri-memory-meta { min-width: 0; overflow-wrap: anywhere; }
+.ri-memory-buttons { flex: 0 0 auto; }
+.ri-memory-buttons .icon-button { width: 24px; height: 24px; }
+.ri-tag-list { margin: 8px 0; }
+.ri-tag-list .badge { min-width: 0; overflow-wrap: anywhere; }
+.ri-memory-item footer { margin-top: 8px; padding-top: 8px; gap: 8px; border-top: 1px solid var(--ri-outline); color: var(--muted); font-size: 10px; }
+.ri-memory-item footer b, .ri-range-field output { color: var(--text); font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.ri-range-field span { display: flex; gap: 8px; }
+.ri-range-field output { margin-left: auto; }
+.ri-range-field input { accent-color: var(--violet); }
+.ri-memory-excerpt { margin: 8px 0; padding: 8px; max-height: 120px; overflow: auto; border-left: 2px solid var(--violet); color: var(--body); white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) { .ri-meter span, .lumen-inspector .ri-disclosure summary { transition: none; } }

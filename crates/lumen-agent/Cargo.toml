@@ -1,0 +1,22 @@
+[package]
+name = "lumen-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lumen 回合编排：提示词组装、工具循环、上下文折叠、记忆提取"
+
+[dependencies]
+lumen-core = { workspace = true }
+lumen-store = { workspace = true }
+lumen-llm = { workspace = true }
+lumen-tools = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+futures-util = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+parking_lot = { workspace = true }
+regex = { workspace = true }

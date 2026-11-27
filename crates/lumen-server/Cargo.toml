@@ -1,0 +1,28 @@
+[package]
+name = "lumen-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Lumen 可执行程序（Linux / Windows）"
+
+[[bin]]
+name = "lumen"
+path = "src/main.rs"
+
+[dependencies]
+lumen-core = { workspace = true }
+lumen-store = { workspace = true }
+lumen-llm = { workspace = true }
+lumen-tools = { workspace = true }
+lumen-plugins = { workspace = true }
+lumen-agent = { workspace = true }
+lumen-api = { workspace = true }
+lumen-webui = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dirs = { workspace = true }
+serde_json = { workspace = true }

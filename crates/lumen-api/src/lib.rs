@@ -1,0 +1,140 @@
+//! Lumen HTTP API：axum 0.8 REST + SSE。
+//!
+//! 对外只有两个入口：
+//! - [`router`]：把整个应用（`/api` + 内嵌前端 + SPA 回退）组装成一个 `Router`；
+//! - [`serve`]：绑定地址并启动（含 Ctrl-C / SIGTERM 优雅退出）。
+//!
+//! 约定：
+//! - 成功响应是裸对象/数组（不包 `data`）；
+//! - 失败响应固定为 `{ error, code, detail }`，状态码来自 `Error::status_code()`；
+//! - `config.token` 非空时，除 `GET /api/health` 外都需要 `Authorization: Bearer <token>`，
+//!   SSE 允许 `?token=` 兜底；
+//! - 开发期 CORS 全放开（`CorsLayer::permissive()`）。
+
+pub mod auth;
+pub mod error;
+pub mod openapi;
+pub mod plugins_bridge;
+pub mod routes;
+pub mod sse;
+pub mod state;
+pub mod util;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::extract::{OriginalUri, Request};
+use axum::http::Method;
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+use tower_http::cors::CorsLayer;
+use tower_http::trace::TraceLayer;
+
+pub use error::{ApiError, ApiResult};
+pub use state::AppState;
+
+/// 版本号（与 workspace 一致）。
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// SPA 兜底：非 `/api` 的 GET/HEAD 交给内嵌前端，其余方法 405。
+async fn spa_fallback(method: Method, OriginalUri(uri): OriginalUri) -> Response {
+    if method == Method::GET || method == Method::HEAD {
+        lumen_webui::serve_path(uri.path())
+    } else {
+        (
+            axum::http::StatusCode::METHOD_NOT_ALLOWED,
+            [(axum::http::header::ALLOW, "GET, HEAD")],
+            "Method Not Allowed",
+        )
+            .into_response()
+    }
+}
+
+/// 组装完整应用。
+pub fn router(state: Arc<AppState>) -> Router {
+    let public: Router<Arc<AppState>> = routes::health::public_router();
+    let protected = routes::protected_router().layer(middleware::from_fn_with_state(
+        state.clone(),
+        auth::require_token,
+    ));
+    let api = public.merge(protected).fallback(routes::api_not_found);
+
+    Router::new()
+        .nest("/api", api)
+        .fallback(spa_fallback)
+        .layer(TraceLayer::new_for_http())
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+/// 绑定地址并启动服务；地址被占用时返回可读的错误（由 `lumen-server` 打印后退出）。
+pub async fn serve(state: Arc<AppState>, addr: SocketAddr) -> lumen_core::Result<()> {
+    let app = router(state);
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            return Err(lumen_core::Error::config(format!(
+                "端口已被占用：{addr} 无法监听（换个 --port，或先停掉占用该端口的进程）"
+            )))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(lumen_core::Error::config(format!(
+                "无权监听 {addr}（1024 以下端口需要特权；把 --port 改大一点，或把 --host 设为 127.0.0.1）"
+            )))
+        }
+        Err(err) => return Err(lumen_core::Error::Io(err)),
+    };
+
+    tracing::info!(%addr, "HTTP 服务已就绪");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .map_err(lumen_core::Error::Io)?;
+    tracing::info!("HTTP 服务已退出");
+    Ok(())
+}
+
+/// 等待 Ctrl-C（或 Unix 的 SIGTERM）。
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("收到退出信号，正在优雅关闭…");
+}
+
+/// 供 `lumen-server` 打印路由表用。
+pub fn route_summary() -> Vec<String> {
+    openapi::routes()
+        .into_iter()
+        .map(|(method, path, _, summary, sse)| {
+            if sse {
+                format!("{method:<6} {path:<46} {summary} [SSE]")
+            } else {
+                format!("{method:<6} {path:<46} {summary}")
+            }
+        })
+        .collect()
+}
+
+/// 保留 `Request` 的类型引用（中间件签名变化时减少连锁改动）。
+#[allow(dead_code)]
+pub(crate) type ApiRequest = Request;

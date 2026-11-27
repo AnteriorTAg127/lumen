@@ -1,0 +1,18 @@
+[package]
+name = "lumen-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Lumen SQLite 存储层：会话、消息、记忆、上下文块、用量"
+
+[dependencies]
+lumen-core.workspace = true
+rusqlite.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+[dev-dependencies]
+lumen-core = { workspace = true }
