@@ -1099,8 +1099,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
       "dangerous": false,
       "source": {
         "type": "plugin",
-        "plugin_id": "hello",
-        "plugin_name": "Hello 插件"
+        "pluginId": "hello",
+        "pluginName": "Hello 插件"
       }
     }
   ],
@@ -1727,7 +1727,10 @@ export interface TodoItem {
   id: string; sessionId: string; content: string; status: TodoStatus; position: number;
   createdAt: IsoUtc; updatedAt: IsoUtc;
 }
-export type ToolSource = { type: 'builtin' } | { type: 'plugin'; plugin_id: string; plugin_name: string };
+export type ToolSource =
+  | { type: 'builtin' }
+  | { type: 'plugin'; pluginId: string; pluginName: string }
+  | { type: 'mcp'; server: string; tool: string };
 export interface ToolSpec {
   name: string; description: string; parameters: Json; readOnly: boolean; dangerous: boolean; source: ToolSource;
 }
