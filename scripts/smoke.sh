@@ -321,5 +321,61 @@ DOC_DEL=$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/
 check "$([[ "$DOC_DEL" == 200 || "$DOC_DEL" == 204 ]] && echo ok)" "ok" "删除文档（$DOC_DEL）"
 check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/documents/$DOC")" "404" "删除后文档 404"
 
+# ---------- 成本与可靠性 ----------
+say "成本与可靠性：路由、预算、Prompt、Trace"
+RULE=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/routing-rules" -H 'content-type: application/json' \
+  -d '{"name":"冒烟规则","enabled":true,"priority":10,"sessionId":null,"personaId":null,"taskTags":["smoke"],
+       "minInputTokens":null,"maxInputTokens":null,"maxAttemptMicrousd":null,
+       "strategy":{"primary":{"providerId":"prov_mock","modelId":"lumen-mock"},"fallbacks":[]}}' | json 'd["id"]')
+check "$([[ "$RULE" == route_* ]] && echo yes)" "yes" "创建路由规则"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/routing-rules" | json 'any(r["id"] == "'"$RULE"'" for r in d)')" "True" "规则出现在列表"
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/routing-rules/resolve" -H 'content-type: application/json' \
+  -d '{"taskTags":["smoke"]}' | json 'd["rule"]["id"] == "'"$RULE"'" and d["candidates"][0]["modelId"] == "lumen-mock"')" "True" "规则解析命中主候选"
+RULE_PATCH=$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X PATCH "$BASE/routing-rules/$RULE" \
+  -H 'content-type: application/json' -d '{"priority":20,"enabled":false}')
+check "$RULE_PATCH" "200" "更新规则"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/routing-rules/$RULE")" "200" "删除规则"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/routing-rules/$RULE")" "404" "删除后规则 404"
+
+BUDGET=$(curl -fsS "${AUTH[@]}" -X PUT "$BASE/budgets/session" -H 'content-type: application/json' \
+  -d '{"sessionId":"'"$SID"'","enabled":true,"limitUsd":2,"limitTokens":200000,"warnPercent":80,"action":"warn"}')
+check "$(printf '%s' "$BUDGET" | json 'd["scope"] == "session" and d["limitMicrousd"] == 2000000')" "True" "写入会话预算（1 USD = 1e6 microUSD）"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/budgets?sessionId=$SID" | json 'len(d["items"]) >= 1')" "True" "预算列表含水位数"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/budgets?sessionId=$SID" | json 'any(i["scope"] == "session" and i["sessionId"] == "'"$SID"'" for i in d["items"])')" "True" "预算状态按会话可读"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X PUT "$BASE/budgets/session" \
+  -H 'content-type: application/json' -d '{"enabled":true}')" "400" "session 预算缺 sessionId 回 400"
+
+curl -fsS "${AUTH[@]}" -X POST "$BASE/prompt-templates" -H 'content-type: application/json' \
+  -d '{"name":"smoke-tpl","content":"你是 {{persona_name}}，今天是 {{today}}。请用中文回答。","variables":[{"name":"persona_name","kind":"string","required":false,"default":null},{"name":"today","kind":"string","required":false,"default":null}]}' > "$DATA_DIR/tpl.json"
+TPL_V=$(json 'd["version"]' < "$DATA_DIR/tpl.json")
+check "$([[ "${TPL_V:-0}" -ge 1 ]] 2>/dev/null && echo yes)" "yes" "创建模板版本（v$TPL_V）"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/prompt-templates/smoke-tpl/$TPL_V" | json 'd["name"] == "smoke-tpl"')" "True" "读取模板版本"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X PATCH "$BASE/prompt-templates/smoke-tpl/$TPL_V" \
+  -H 'content-type: application/json' -d '{"enabled":true}')" "200" "启用模板版本"
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/prompt-templates/preview" -H 'content-type: application/json' \
+  -d '{"name":"smoke-tpl","version":'"$TPL_V"',"vars":{},"sessionId":"'"$SID"'"}' | json '"今天" in d["rendered"]')" "True" "模板预览渲染系统变量"
+check "$(curl -fsS "${AUTH[@]}" -X PUT "$BASE/prompt-templates/smoke-tpl/release" -H 'content-type: application/json' \
+  -d '{"stableVersion":'"$TPL_V"',"canaryVersion":null,"canaryPercent":0,"expectedRevision":0}' | json 'str(d["stableVersion"]) == "'"$TPL_V"'" and d["revision"] == 1')" "True" "发布模板"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X PUT "$BASE/prompt-templates/smoke-tpl/release" \
+  -H 'content-type: application/json' -d '{"stableVersion":'"$TPL_V"',"canaryVersion":null,"canaryPercent":0,"expectedRevision":0}')" "409" "发布 revision 冲突回 409"
+check "$(curl -fsS "${AUTH[@]}" -X PUT "$BASE/prompt-bindings/sessions/$SID" -H 'content-type: application/json' \
+  -d '{"templateName":"smoke-tpl","version":null,"vars":{}}' | json 'd["templateName"] == "smoke-tpl"')" "True" "绑定会话模板"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/prompt-bindings?scope=sessions&id=$SID" | json 'len(d) == 1')" "True" "绑定列表按目标过滤"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$SID/system-prompt" | json '"你是 " in d["prompt"] and "smoke-tpl" not in d["prompt"]')" "True" "模板参与 system prompt 渲染"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/prompt-bindings/sessions/$SID")" "200" "解绑模板"
+
+check "$(curl -fsS "${AUTH[@]}" "$BASE/traces?sessionId=$SID&limit=10" | json '"items" in d')" "True" "Trace 列表可分页"
+TRACE=$(curl -fsS "${AUTH[@]}" "$BASE/traces?sessionId=$SID&limit=1" | json 'd["items"][0]["id"] if d["items"] else ""')
+check "$([[ -n "$TRACE" ]] && echo yes)" "yes" "存在本会话 trace"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/traces/$TRACE" | json '"trace" in d and "spans" in d and len(d["spans"]) >= 1')" "True" "Trace 详情含 span"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/traces/$TRACE" | json 'all(s["name"] in ("route","admit","backoff","dispatch","first_token","stream","settle","tool","compact","memory") for s in d["spans"])')" "True" "span 都在白名单内"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/stats/reliability?days=7" | json 'all(k in d for k in ("window","providers","turns","budgets","slowTraces"))')" "True" "可靠性统计字段齐全"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/traces?status=nope")" "400" "非法 trace 状态回 400"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/provider-health" | json 'len(d) >= 1')" "True" "提供商健康列表"
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/maintenance/recover" | json '"traces" in d and "health" in d and "inflight" in d')" "True" "维护恢复返回计数"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/attempts/att_missing")" "404" "未知尝试 404"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/attempts?sessionId=$SID&limit=5" | json 'isinstance(d, list)')" "True" "尝试账本列表"
+
+
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR"
 [[ "$FAIL" -eq 0 ]]

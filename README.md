@@ -41,6 +41,7 @@ Lumen 把「对话」「工具调用」「上下文管理」「长期记忆」�
 | **多智能体编排** | 工作流 + 任务板 + 队友子会话：任务按依赖与写范围分轮调度，预算按回合预占结算，支持取消与运行事件回放 |
 | **知识库与语义记忆** | 文档（pdf / md / txt / docx）入库 → 分片 → 向量化 → 混合检索，检索结果带 `[doc:id#序]` 引用；记忆之间可建关联并按邻居补召回 |
 | **计划调度** | 五段 cron + IANA 时区，到期自动建运行；`(scheduleId, scheduledAt)` 唯一，重启不漏跑也不重复跑 |
+| **成本与可靠性** | 路由规则 + 候选回退、结构化错误重试与熔断、日/月/会话预算水位、Prompt 模板版本与灰度、每回合 Trace（span 白名单，不记录提示词） |
 | **桌面应用（可选）** | Linux / Windows 的 Tauri 壳，提供托盘、全局快捷键与后台回合完成通知 |
 
 ---
@@ -579,6 +580,74 @@ score = wV·V + wK·K + 0.10·I + 0.05·F      R(rank) = 21 / (20 + rank)
 
 ---
 
+## 成本与可靠性
+
+模型会换、会限流、会失败，钱也会花超。这一层把"用哪个模型""失败了怎么办""还剩多少额度""这次为什么慢"都变成可配置、可观测的东西。
+
+| 浅色 | 深色 | 手机 |
+| --- | --- | --- |
+| ![成本与可靠性 · 浅色](docs/screenshot-cost-light.png) | ![成本与可靠性 · 深色](docs/screenshot-cost-dark.png) | ![成本与可靠性 · 手机](docs/screenshot-cost-mobile.png) |
+
+### 路由：先定候选链，再谈回退
+
+`routing_rules` 决定一次请求的首选模型与备选顺序。规则按 `priority DESC → 会话指定 → 人设指定 → 标签命中数多 → 输入 token 区间窄 → id` 排序，第一条命中即生效。
+
+- 每条规则给出 `strategy.primary` 与 `fallbacks[]`，可在候选上覆盖 `maxTokens` / `temperature` / `reasoningEffort` / 工具开关；
+- 会话或单次请求可以选 `fixed`（锁死当前模型，不自动切换）或 `auto`（按规则切）；
+- 切换发生时 SSE 会推 `routeChanged`，正文旁标注"已从 X 切到 Y，原因：限流"。
+
+### 重试、熔断与降级
+
+| 情况 | 默认行为 |
+| --- | --- |
+| 429 / 5xx / 网络 / 超时 / 流中断 | 同模型再试 2 次（退避 250ms、500ms，带抖动），失败后再换候选 |
+| 401 / 402（鉴权、余额） | 不重试，直接换候选，并跳过同提供商其它模型 |
+| 400 / 404 / 协议错误 | 不重试也不切换，把原始信息交回给你 |
+| 同一提供商连续 3 次可重试失败（间隔 ≤60 秒） | 冷却 30 秒，期间只放行 1 个探测请求 |
+| 每步最多远程尝试 | 5 次；整步最多 180 秒；首事件 20 秒；事件间隔 30 秒 |
+
+所有回退都写进 `llm_attempts` 账本（`reserved` → `settled`），并映射成 `attemptFailed` 事件，前端直接显示"第 2 次尝试，限流，700ms 后重试"。
+
+### 预算：三道闸
+
+`budgets` 支持 `day` / `month` / `session` 三个作用域，同时管金额（micro-USD）与 token，取两者中更高比例作为水位。
+
+- 默认阈值：日 `$5 / 50 万`、月 `$50 / 500 万`、单会话 `$2 / 20 万`，到 80% 推一次 `budgetWarning`；
+- 超限动作默认 `warn`（只提示不拦），可改成 `block`（拒绝新尝试并提示换模型）；
+- 准入在**同一个 IMMEDIATE 事务**里完成"熔断检查 → 预算评估 → 预占记账"，并发请求不会一起穿透；
+- 结算按真实 usage 回填，多退少补，`usedMicrousd` 只增不减。
+
+### Prompt 模板：版本、灰度与绑定
+
+模板正文用 `{{变量}}` 占位，可用变量包括用户声明变量与四个系统键 `session_id` / `persona_name` / `today` / `timezone`（用户变量撞系统键会被拒绝）。
+
+- 每个模板有递增版本，`enabled` 后才可用于发布；
+- 发布指针 `stableVersion` + `canaryVersion` + `canaryPercent` 由 `expectedRevision` 做 CAS，冲突返回 409；
+- 灰度桶 = `SHA256("lumen-prompt-v1" | name | session)[0..8] % 10000`，同一会话始终落在同一侧；
+- 绑定优先级：会话绑定 > 人设绑定 > 人设正文；绑定到模板后，system prompt 里那段人设文字被渲染结果替换，其余章节边界保持不变；
+- 模板缺失或渲染失败时**退回原文**并记一条 warn，不会让一次对话直接失败（除非是模板语法错误这类本身就该报的错）。
+
+### Trace：慢在哪，一眼看到
+
+每个回合一条 `traces`，下挂白名单 span：`route` / `admit` / `backoff` / `dispatch` / `first_token` / `stream` / `settle` / `tool` / `compact` / `memory`。
+
+- span 属性只有 `provider` / `model` / `step` / `attempt` / `status` / `retryInMs` / `tokensIn` / `tokensOut` / `cacheRead` / `costMicrousd` / `tool` / `reason`——**不记录提示词与正文**；
+- 最多 512 个 span/条、保留 30 天、总量超 10 万条先删最旧的；进程异常退出后 `POST /api/maintenance/recover` 会把悬挂的 trace 与尝试账本收尾；
+- 界面在右侧检查器「追踪」标签里：按耗时倒序列出，点开看阶段瀑布与每次尝试的用量。
+
+### 相关端点
+
+| 分组 | 端点 |
+| --- | --- |
+| 路由 | `GET/POST /api/routing-rules`、`GET/PATCH/DELETE /api/routing-rules/{id}`、`POST /api/routing-rules/resolve` |
+| 预算 | `GET /api/budgets`、`PUT /api/budgets/{scope}` |
+| 健康 | `GET /api/provider-health`、`POST /api/provider-health/{providerId}/recover` |
+| 尝试 | `GET /api/attempts`、`GET /api/attempts/{id}` |
+| 模板 | `GET/POST /api/prompt-templates`、`GET/PATCH /api/prompt-templates/{name}/{version}`、`PUT /api/prompt-templates/{name}/release`、`GET /api/prompt-templates/{name}/diff`、`POST /api/prompt-templates/preview`、`GET /api/prompt-bindings`、`PUT/DELETE /api/prompt-bindings/{scope}/{id}` |
+| 观测 | `GET /api/traces`、`GET /api/traces/{id}`、`GET /api/stats/reliability`、`POST /api/maintenance/{purge,recover}` |
+
+---
+
 ## 跨平台构建
 
 | 目标三元组 | 平台 | 产物 | 说明 |
@@ -598,7 +667,7 @@ score = wV·V + wK·K + 0.10·I + 0.05·F      R(rank) = 21 / (20 + rank)
 - **wasmi**：纯 Rust 解释器，无 JIT、无平台相关依赖
 - **前端必须先构建**：`rust-embed` 在编译期读 `web/dist`，目录缺失时 `cargo build` 会直接报错；CI 与脚本都保证了这个顺序
 
-Linux 上产出的 Windows 交叉编译产物已经实测：`PE32+ executable for MS Windows 5.02 (console), x86-64`，release 39.6 MB，动态依赖只有 `KERNEL32` / `WS2_32` / `bcrypt` / `crypt32` / `ntdll` / `msvcrt` 等系统 DLL（不需要 `libgcc_s_seh-1.dll`、`libwinpthread-1.dll`），内嵌前端与 wasm 插件加载都已打包进同一个 `.exe`。
+Linux 上产出的 Windows 交叉编译产物已经实测：`PE32+ executable for MS Windows 5.02 (console), x86-64`，release 40 MB，动态依赖只有 `KERNEL32` / `WS2_32` / `bcrypt` / `crypt32` / `ntdll` / `msvcrt` 等系统 DLL（不需要 `libgcc_s_seh-1.dll`、`libwinpthread-1.dll`），内嵌前端与 wasm 插件加载都已打包进同一个 `.exe`。
 
 完整的构建 / 交叉编译 / 排错说明见 **[docs/BUILD.md](docs/BUILD.md)**。发布只需打 tag：
 
@@ -642,6 +711,8 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **113 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
 
 CI（`.github/workflows/ci.yml`）在 `ubuntu-latest` 与 `windows-latest` 双矩阵跑：前端构建 → `fmt` → `clippy` → `test` → release 构建；另有独立的 wasm 目标检查 job。`fmt` 与 `clippy` 目前是"允许失败"，等代码风格收敛后再收紧。
 

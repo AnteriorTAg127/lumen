@@ -25,16 +25,16 @@ D（插件生态深化）、F（协作与多设备）、G（工程化收尾）�
 | M1 桌面壳 + MCP + 两阶段写文件 | ✅ 完成（`v0.2.0-m1`） | `crates/lumen-mcp`、`desktop/`、`scripts/smoke.sh` 64 项、`docs/API.md` |
 | M2 编排（B） | ✅ 完成 | 8 表 + `lumen-agent/src/teams`、25 个端到端接口、30 秒调度器、`/teams` 页面、smoke 编排 12 项 |
 | M3 记忆与知识库（C） | ✅ 完成 | 5 表 + `knowledge` 存储/服务、13 个接口、5 个知识工具、`/knowledge` 页面、smoke 知识 7 项 |
-| M4 成本与可靠性（E） | ⏳ 未开始 | 设计见 [cost-reliability.md](cost-reliability.md) |
+| M4 成本与可靠性（E） | ✅ 完成（`v0.4.0-m4`） | 迁移 v4（8 表）+ `governance`、31 个端到端接口、27 个 API 端点、`/cost` 页面与追踪 Tab、smoke 成本可靠性 31 项 |
 
-`SCHEMA_VERSION` 当前为 3（v1 + B + C）；E 落地时按既定编号直接用 4，不重排已发布条目。
+`SCHEMA_VERSION` 当前为 4（v1 + B + C + E）；新里程碑继续按顺序占号，不重排已发布条目。
 
 ## 里程碑
 
 - **M1 桌面壳可用**：Tauri 2 壳 + 托盘 + 全局快捷键 + 单实例 + 自动拉起内嵌服务；`lumen` 二进制作为 sidecar。
 - **M2 工具生态接入**：MCP 客户端（stdio + Streamable HTTP），MCP 工具并入同一张工具注册表，审批与插件一致；同时落下工具结果的 diff 预览与应用（写文件前先看再确认）。
 - **M3 编排**：任务板（共享任务列表 + 依赖 + 认领/完成）+ 并行子代理 + 工作流脚本（fan-out/pipeline）+ 长任务续跑 + 定时任务。
-- **M4 记忆与成本**：嵌入检索与文档库、记忆图谱；模型路由/预算/prompt 版本/trace 面板。
+- **M4 记忆与成本**：嵌入检索与文档库、记忆图谱；模型路由/预算/prompt 版本/trace 面板。已全部落地。
 
 每个里程碑内部按「可编译 + 可提交」切成小步，一步一个 git 提交。
 

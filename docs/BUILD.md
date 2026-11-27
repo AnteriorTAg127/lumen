@@ -93,7 +93,7 @@ cargo build --release -p lumen-server
 
 ## 4. 体积说明
 
-- 单个二进制大约 **20–50 MB**。实测：`x86_64-unknown-linux-gnu` release 构建为 **32 MB**（未 strip / 未 LTO），主要来自 `wasmi` 解释器、内嵌 SQLite、`reqwest`+`rustls`（含根证书）以及内嵌的前端资源
+- 单个二进制大约 **20–50 MB**。实测：`x86_64-unknown-linux-gnu` release 构建 0.4.0 为 **35 MB**（`[profile.release] strip = true`；0.3.0 未 strip 时 32 MB、开启成本与可靠性后未 strip 为 49 MB），主要来自 `wasmi` 解释器、内嵌 SQLite、`reqwest`+`rustls`（含根证书）以及内嵌的前端资源
 - 前端 `web/dist` 已打进二进制（本项目当前约 470 KB JS + 30 KB CSS），分发时只需要那一个可执行文件
 - 仓库当前**没有**自定义 `[profile.release]`。想更小可以在根 `Cargo.toml` 里加：
 
@@ -166,7 +166,7 @@ scripts/cross-windows.sh                   # 内部设置 CC/AR/LINKER，并先�
 | 项 | 结果 |
 | --- | --- |
 | debug 产物 | `lumen.exe` 363 MB，`PE32+ executable for MS Windows 5.02 (console), x86-64` |
-| release 产物 | **39.6 MB**，`PE32+ ... (console), x86-64 (stripped to external PDB)` |
+| release 产物 | **40 MB**，`PE32+ ... (console), x86-64 (stripped to external PDB)` |
 | 动态依赖 | 只依赖系统 DLL（`KERNEL32`、`WS2_32`、`bcrypt`、`crypt32`、`ntdll`、`msvcrt`、`combase`、`ADVAPI32`、`USERENV`、`shell32`），**没有** `libgcc_s_seh-1.dll` / `libwinpthread-1.dll`，拷过去就能跑 |
 | 内嵌前端 | 产物里能 grep 到 `assets/index-*.js`，说明 rust-embed 在交叉编译时同样打进了 `web/dist` |
 | 插件 | `.wasm` 与平台无关，Linux 编的插件 Windows 版可直接加载 |
