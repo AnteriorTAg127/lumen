@@ -2054,3 +2054,175 @@ MCP 配置默认保存在 `<data-dir>/mcp.json`；环境变量 `LUMEN_MCP_CONFIG
 - 状态字段：`name`、`transport`（`stdio` / `http`）、`enabled`、`status`（`connecting` / `connected` / `failed` / `disabled`）、`toolCount`、`lastError`（无错误为 `null`），以及可选的 `stderrTail`（最近 20 行）。连接状态通过此接口查询；内部广播 `mcpServerChanged`，本里程碑未增加对外 SSE 订阅端点。
 - 工具采用 `mcp__{server}__{tool}` 命名，特殊字符替换为 `_`，冲突加数字后缀。示例响应为 `{"name":"mcp__echo__ping","description":"MCP 工具 ping","parameters":{"type":"object"},"readOnly":true,"dangerous":false,"source":{"type":"mcp","server":"echo","tool":"ping"}}`；`parameters` 是服务返回的 `inputSchema` 原文。用 `POST /api/tools/mcp__echo__ping/call` 和 `{"arguments":{}}` 调用；成功示例 `{"content":"pong","isError":false,"display":null}`。
 - 配置错误返回 `400`（`config_error` 或 `bad_request`），未知服务返回 `404`（`not_found`）；错误响应沿用全局 JSON 错误结构。运行时连接失败不回滚配置，通过 `lastError` 和 `stderrTail` 排查。
+
+## 编排 API
+
+所有成功响应为 `200` 裸 JSON，启动运行例外（SSE）。集合查询要求 `root` 为根会话 ID；创建工作流、计划、运行和任务支持通过 `?root=` 或 `rootSessionId` 指定根会话，同时给出时必须一致。单条工作流、任务及依赖接口可以直接使用路径 ID，或显式带 `root` 以限定根会话。HTTP 上的任务写操作固定记为用户。
+
+| 方法 | 路径 | 请求 / 查询 | 响应 |
+| --- | --- | --- | --- |
+| GET | `/api/workflows` | `root` | `Workflow[]` |
+| POST | `/api/workflows` | `{rootSessionId?,name,source}` | `Workflow` |
+| GET | `/api/workflows/{id}` | `root?` | `Workflow` |
+| PATCH | `/api/workflows/{id}` | `root?`；`{rootSessionId?,expectedRevision,name?,source?}` | `Workflow` |
+| GET | `/api/schedules` | `root` | `Schedule[]` |
+| POST | `/api/schedules` | `{rootSessionId?,workflowId,cron,timezone,input?,nextAt}`；`nextAt` 为 RFC 3339 时间 | `Schedule` |
+| PATCH | `/api/schedules` | 完整 `Schedule`；`revision` 是当前版本 | `Schedule` |
+| POST | `/api/teams/roots` | `{title,workspaceDir}` | `Session` |
+| GET | `/api/teams/runs` | `root,status?` | `Run[]` |
+| POST | `/api/teams/runs` | `root?`；`CreateRun` | `Run`，初始状态 `queued` |
+| GET | `/api/teams/runs/{id}` | — | `RunDetail` |
+| POST | `/api/teams/runs/{id}/start` | 无请求体；Bearer 或 `?token=` | `text/event-stream` |
+| POST | `/api/teams/runs/{id}/cancel` | — | `{ok:true}`，停止已终止运行是幂等操作 |
+| GET | `/api/teams/runs/{id}/tasks` | — | 根会话当前的 `TeamTask[]`，不是该运行的历史快照 |
+| GET | `/api/teams/runs/{id}/events` | `after=0`，排除该序号 | `{events:RunEvent[],mailbox:TeamMessage[]}` |
+| GET | `/api/teams/runs/{id}/mailbox` | `after=0`，排除该序号 | `TeamMessage[]`，最多 500 条 |
+| GET | `/api/teams/tasks` | `root,status?,owner?` | `TeamTask[]` |
+| POST | `/api/teams/tasks` | `{rootSessionId?,title,description?,blockedBy?,writeScopes?}` | `TeamTask` |
+| GET | `/api/teams/tasks/{id}` | `root?` | `TeamTask` |
+| PATCH | `/api/teams/tasks/{id}` | `root?`；`TaskPatch` | `TeamTask` |
+| GET | `/api/teams/tasks/{id}/dependencies` | `root?` | `TaskDependency[]` |
+| POST | `/api/teams/tasks/{id}/dependencies` | `root?`；`{rootSessionId?,blockedBy,expectedRevision}` | 更新后的 `TeamTask` |
+| GET | `/api/teams/tasks/conflicts` | `root` | `ScopeConflict[]`；跨根命中不公开另一任务的 ID 和范围 |
+| GET | `/api/teammates` | `root` | `Teammate[]` |
+| GET | `/api/teammates/{id}` | — | `Teammate` |
+
+计划接口持久化计划定义及 `nextAt`；当前服务没有自动触发计划的执行器。CAS 失败返回 `409 conflict`；刷新资源后再提交新版本。任务 `claim` 需 `owner`（队友 ID），`block` 需 `blockReason`。依赖、状态转换及作用域冲突由存储层校验。运行事件与信箱共用递增序号：对组合响应可取两数组中最大的已收到 `seq` 作为下次 `after`。内部运行配置不会回传。
+
+启动流使用 15 秒心跳，原生 `ChatEvent` 帧名与聊天 SSE 相同；`run_started` / `run_finished` 另以 `{type:"runStarted"|"runFinished",runEvent}` 发出，最后发送 `turn_finished` 并关闭。子回合事件和持久运行通知由 `session_updated` 的 `session.meta.event` / `session.meta.runEvent` 封装。慢客户端可能漏掉实时增量，可用持久事件查询补齐。断开启动流会请求取消运行。流建立后的异常通过 `error` 事件和终止帧传递；未知运行和重复启动分别在建立流前返回 `404`、`409`（同一运行已有 HTTP 启动流时）。
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"title":"编排示例","workspaceDir":"."}' "$BASE/api/teams/roots"
+
+curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"检查","source":"export default async function (input) { return input; }"}' \
+  "$BASE/api/workflows?root=$ROOT_ID"
+
+curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"workflowId\":\"$WORKFLOW_ID\",\"input\":{}}" "$BASE/api/teams/runs?root=$ROOT_ID"
+
+curl -N -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/teams/runs/$RUN_ID/start"
+```
+
+```ts
+type RootRecord = { id: string; rootSessionId: string; createdAt: string; updatedAt: string };
+type Workflow = RootRecord & { name: string; source: string; revision: number };
+type Schedule = RootRecord & {
+  workflowId: string; cron: string; timezone: string; input: unknown;
+  nextAt: string; paused: boolean; revision: number;
+};
+type CreateRun = {
+  rootSessionId?: string; workflowId: string; input?: unknown; workspaceDir?: string;
+  maxRounds?: number; budgetMicrousd?: number; providerId?: string; modelId?: string;
+  personaId?: string; allowedTools?: string[]; approvalMode?: "read_only";
+};
+type RunStatus = "queued" | "running" | "completed" | "blocked" | "failed" | "cancelled";
+type RunSpec =
+  | { kind: "workflow"; source: string; workflowRevision: number; input: unknown }
+  | { kind: "teammate"; prompt: string; opts: Record<string, unknown> }
+  | { kind: "goal"; objective: string; acceptance: Array<Record<string, unknown>> };
+type Run = RootRecord & {
+  workflowId: string | null; scheduleId: string | null; scheduledAt: string | null;
+  kind: RunSpec["kind"]; status: RunStatus; workspaceDir: string; spec: RunSpec;
+  result: unknown; reasonCode: string | null; round: number; maxRounds: number;
+  budgetMicrousd: number; spentMicrousd: number; reservedMicrousd: number;
+};
+type TaskStatus = "pending" | "in_progress" | "completed" | "blocked" | "failed" | "cancelled";
+type RunEvent = { runId: string; seq: number; kind: string; payload: unknown; createdAt: string; updatedAt: string };
+type RunDetail = {
+  run: Run; tasks: Record<"total" | "pending" | "inProgress" | "completed" | "blocked" | "failed" | "cancelled", number>;
+  budget: Pick<Run, "budgetMicrousd" | "spentMicrousd" | "reservedMicrousd"> & { runId: string; availableMicrousd: number };
+  events: RunEvent[];
+};
+type TeamMessage = Omit<RunEvent, "kind" | "payload"> & {
+  senderId: string | null; recipientId: string | null; clientMessageId: string;
+  text: string; deliveredAt: string | null;
+};
+type TeamTask = RootRecord & {
+  title: string; description: string; owner: string | null; status: TaskStatus;
+  writeScopes: string[]; blockedBy: string[]; blockReason: string | null; revision: number;
+};
+type TaskPatch = { rootSessionId?: string; expectedRevision: number } & (
+  | { action: "claim"; owner: string }
+  | { action: "block"; blockReason: string }
+  | { action: "edit"; title?: string; description?: string; blockedBy?: string[]; writeScopes?: string[] }
+  | { action: "release" | "complete" | "unblock" | "fail" | "cancel" }
+);
+type TaskDependency = Omit<RootRecord, "id"> & { taskId: string; blockedBy: string };
+type ScopeConflict = { taskId: string; scope: string; otherTaskId?: string; otherScope?: string };
+type Teammate = RootRecord & {
+  runId: string; parentId: string | null; sessionId: string; name: string; description: string;
+  status: "running" | "inactive" | "failed"; providerId: string; modelId: string;
+  allowedTools: string[]; approvalMode: "auto" | "ask" | "read_only";
+};
+```
+
+## 知识库 API
+
+会话级文档和记忆须显式提供匹配的 `sessionId`；未提供时默认只能访问实例级资源。项目记忆关系需要匹配 `projectRef`，过期端点不可视。检索可同时包含全局文档和指定会话的文档。`documentIds` 是逗号分隔的 ID，最多 16 项；省略表示不按 ID 筛选，空串表示显式空集，不可见的显式 ID 返回 `404`。
+
+| 方法 | 路径 | 请求 / 查询 | 响应 |
+| --- | --- | --- | --- |
+| POST | `/api/documents` | multipart：`file` 或 `text` + `title`；可选 `sessionId,format,sourceUrl,keepContent` | `Document`；大文档通常先返回 `pending` |
+| GET | `/api/documents` | `sessionId?,includeGlobal=true,status?,limit=50,offset=0`；`limit` 1–200 | `Document[]` |
+| GET | `/api/documents/{id}` | `sessionId?` | `Document`，含分片进度和错误 |
+| DELETE | `/api/documents/{id}` | `sessionId?` | `{ok:true,deleted:id}` |
+| GET | `/api/documents/{id}/chunks` | `sessionId?,from=1,limit=5`；`from` 为片段序号，`limit` 1–50 | `DocumentChunks` |
+| GET | `/api/knowledge/search` | `q,sessionId?,topK=10,documentIds?`；`topK` 1–50 | `RetrievedChunk[]`（文档 ID 在 `chunk.documentId`） |
+| GET | `/api/knowledge/stats` | — | `KnowledgeStats` |
+| POST | `/api/knowledge/embed-pending` | `{limit?}`，默认 64，范围 1–256 | `{embedded:number}`，本批写入本地嵌入的条数 |
+| POST | `/api/knowledge/cleanup` | — | `KnowledgeJob`；清理排队，由后台执行 |
+| GET | `/api/memory/{id}/links` | `sessionId?,projectRef?` | `MemoryLink[]` |
+| POST | `/api/memory/links` | `sessionId?,projectRef?`；`{fromMemoryId,toMemoryId,kind}` | `MemoryLink`；重复关系幂等 |
+| DELETE | `/api/memory/links/{id}` | `sessionId?,projectRef?` | `{ok:true,deleted:id}` |
+| GET | `/api/memory/{id}/neighbors` | `sessionId?,projectRef?,depth=1`；`depth` 1–5 | `MemoryNeighbor[]`，按最短深度去重，最多 200 项 |
+
+上传文件时标题默认用文件名，格式可用 `md`、`txt`、`pdf` 或 `docx` 显式指定，省略时按扩展名推断；纯文本默认为 `txt`。`keepContent` 默认 `false`，`sourceUrl` 仅标记网页来源，服务不会请求该 URL。上传体上限为 65 MiB（含 multipart 开销），单文档还受 `settings.knowledge.maxDocumentBytes` 与 64 MiB 硬上限约束；超限或无效表单返回 `400 bad_request`。远程嵌入沿用知识服务里的启用和来源授权判定，默认离线。
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  -F 'title=数据库回归笔记' -F 'text=数据库按确定性检查点恢复。' "$BASE/api/documents"
+
+curl -sS -G -H "Authorization: Bearer $TOKEN" \
+  --data-urlencode 'q=检查点' --data-urlencode "documentIds=$DOCUMENT_ID" "$BASE/api/knowledge/search"
+
+curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"fromMemoryId\":\"$MEMORY_A\",\"toMemoryId\":\"$MEMORY_B\",\"kind\":\"supports\"}" \
+  "$BASE/api/memory/links"
+```
+
+```ts
+type DocumentStatus = "pending" | "parsing" | "embedding" | "ready" | "degraded" | "failed" | "deleted";
+type Document = {
+  id: string; sessionId: string | null; name: string; format: "md" | "txt" | "pdf" | "docx";
+  source: "upload" | "workspace_file" | "pasted_text" | "web_page";
+  sizeBytes: number; contentHash: string; parserVersion: string; status: DocumentStatus;
+  totalChunks: number; indexedChunks: number; errorCode: string | null; errorMessage: string | null;
+  createdAt: string; updatedAt: string;
+};
+type Chunk = {
+  id: string; documentId: string; ordinal: number; text: string; tokenEstimate: number;
+  page: number | null; headingPath: string[] | null; paragraphStart: number; paragraphEnd: number;
+  createdAt: string; updatedAt: string;
+};
+type DocumentChunks = { documentId: string; documentTitle: string; from: number; nextFrom: number | null; chunks: Chunk[] };
+type RetrievedChunk = { chunk: Chunk; score: number; method: "keyword" | "vector" | "hybrid" };
+type KnowledgeStats = {
+  documentCount: number; chunkCount: number; embeddingCount: number; queueLength: number;
+  embeddingDimensions: Record<string, number>; documentStatuses: Record<string, number>; jobStatuses: Record<string, number>;
+};
+type KnowledgeJob = {
+  id: string; documentId: string | null; kind: "ingest" | "reindex";
+  status: "queued" | "running" | "done" | "failed" | "canceled";
+  targetSpace: string; attempts: number; availableAt: string; progressDone: number;
+  progressTotal: number | null; cursor: string | null;
+  errorCode: string | null; errorMessage: string | null; createdAt: string; updatedAt: string;
+};
+type MemoryLink = {
+  id: string; fromMemoryId: string; toMemoryId: string;
+  kind: "related" | "supports" | "supersedes" | "duplicate"; origin: "manual" | "auto";
+  weight: number; createdAt: string; updatedAt: string;
+};
+type MemoryNeighbor = { memory: MemoryItem; depth: number; via: MemoryLink };
+```

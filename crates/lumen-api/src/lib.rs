@@ -58,13 +58,41 @@ async fn spa_fallback(
     }
 }
 
+/// 只给编排启动流增加 POST 查询令牌，其他写接口仍须使用请求头。
+async fn api_token(
+    State(state): State<Arc<AppState>>,
+    mut request: Request,
+    next: middleware::Next,
+) -> Response {
+    let start = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|path| path.as_str() == "/api/teams/runs/{id}/start");
+    let header = axum::http::header::AUTHORIZATION;
+    if start && request.method() == Method::POST && !request.headers().contains_key(&header) {
+        #[derive(serde::Deserialize)]
+        struct StreamToken {
+            token: String,
+        }
+        if let Ok(axum::extract::Query(query)) =
+            axum::extract::Query::<StreamToken>::try_from_uri(request.uri())
+        {
+            if let Ok(mut value) =
+                axum::http::HeaderValue::from_str(&format!("Bearer {}", query.token))
+            {
+                value.set_sensitive(true);
+                request.headers_mut().insert(header, value);
+            }
+        }
+    }
+    auth::require_token(State(state), request, next).await
+}
+
 /// 组装完整应用。
 pub fn router(state: Arc<AppState>) -> Router {
     let public: Router<Arc<AppState>> = routes::health::public_router();
-    let protected = routes::protected_router().layer(middleware::from_fn_with_state(
-        state.clone(),
-        auth::require_token,
-    ));
+    let protected =
+        routes::protected_router().layer(middleware::from_fn_with_state(state.clone(), api_token));
     let api = public.merge(protected).fallback(routes::api_not_found);
 
     Router::new()
@@ -77,7 +105,6 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 /// 绑定地址并启动服务；地址被占用时返回可读的错误（由 `lumen-server` 打印后退出）。
 pub async fn serve(state: Arc<AppState>, addr: SocketAddr) -> lumen_core::Result<()> {
-    let app = router(state);
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
@@ -93,6 +120,10 @@ pub async fn serve(state: Arc<AppState>, addr: SocketAddr) -> lumen_core::Result
         Err(err) => return Err(lumen_core::Error::Io(err)),
     };
 
+    // 绑定成功再启动后台任务；仅构造 Router 的测试不会启动工作线程。
+    let knowledge = Arc::clone(&state.knowledge);
+    tokio::spawn(async move { knowledge.start().await });
+    let app = router(state);
     tracing::info!(%addr, "HTTP 服务已就绪");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

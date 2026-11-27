@@ -1,11 +1,11 @@
 //! 全局共享状态。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use lumen_agent::AgentService;
+use lumen_agent::{knowledge::KnowledgeService, teams::TeamService, AgentService};
 use lumen_core::{config::AppConfig, events::GlobalEvent};
 use lumen_mcp::McpManager;
 use lumen_plugins::PluginHost;
@@ -19,6 +19,10 @@ pub struct AppState {
     pub store: Store,
     pub config: AppConfig,
     pub agent: AgentService,
+    pub teams: Arc<TeamService>,
+    pub knowledge: Arc<KnowledgeService>,
+    /// 防止同一运行被两个 HTTP 流同时启动或互相取消。
+    pub(crate) team_streams: Mutex<HashSet<String>>,
     pub plugins: Arc<PluginHost>,
     pub mcp: Arc<McpManager>,
     pub global_events: broadcast::Sender<GlobalEvent>,
@@ -35,10 +39,21 @@ impl AppState {
         plugins: Arc<PluginHost>,
         mcp: Arc<McpManager>,
     ) -> Self {
+        let knowledge = KnowledgeService::new(store.clone(), config.clone());
+        agent.attach_knowledge(Arc::clone(&knowledge));
+        let teams = TeamService::new(
+            store.clone(),
+            config.clone(),
+            Arc::new(agent.registry.clone()),
+            Arc::clone(&agent.approvals),
+        );
         Self {
             store,
             config,
             agent,
+            teams,
+            knowledge,
+            team_streams: Mutex::new(HashSet::new()),
             plugins,
             global_events: mcp.event_sender(),
             mcp,
