@@ -6,20 +6,28 @@
 //! - 思维链增量是 `thinking_delta`；
 //! - `message_start` / `message_delta` 里带完整 usage（含缓存命中与写入）。
 
+use std::collections::BTreeMap;
+
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
+use lumen_core::error::FailureKind;
 use lumen_core::models::{ContentPart, Role, Usage};
-use lumen_core::{Error, Result};
+use lumen_core::Result;
 use serde_json::{json, Value};
 
-use crate::util::{apply_headers, ensure_ok, http_client, split_data_url, trim_base, truncate};
+use crate::util::{
+    apply_headers, ensure_ok, finish_usage, http_client, parse_stream_event, send_with_deadline,
+    split_data_url, stream_failure, stream_read_failure, token_count, trim_base, truncate,
+    valid_tool_args,
+};
 use crate::{ChatRequest, StreamEvent};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<StreamEvent>> + Send {
     async_stream::stream! {
-        let model = req.model.clone();
+        let model = &req.model;
+        let provider = &req.provider.id;
         let base = if req.provider.base_url.trim().is_empty() {
             crate::util::default_base_url(req.provider.kind).to_string()
         } else {
@@ -44,68 +52,79 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
         }
         rb = apply_headers(rb, &req.provider);
 
-        let resp = match rb.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                yield Err(Error::provider(format!("连接 {} 失败: {e}", req.provider.name)));
-                return;
-            }
-        };
-        let resp = match ensure_ok(resp, &req.provider.name).await {
+        let mut resp = match send_with_deadline(rb, provider, &model.id).await {
             Ok(r) => r,
             Err(e) => {
                 yield Err(e);
                 return;
             }
         };
+        if let Err(err) = ensure_ok(&mut resp, provider, &model.id).await {
+            yield Err(err);
+            return;
+        }
 
         let mut stream = resp.bytes_stream().eventsource();
         let mut usage = Usage::default();
         let mut finish: Option<String> = None;
-        let mut tool_index: Option<usize> = None;
+        let mut input_tokens = 0u32;
+        let mut saw_stop = false;
+        let mut tool_args = BTreeMap::<usize, String>::new();
 
         while let Some(item) = stream.next().await {
             let event = match item {
                 Ok(e) => e,
                 Err(e) => {
-                    yield Err(Error::provider(format!("流式读取失败: {e}")));
+                    yield Err(stream_read_failure(&e, provider, &model.id));
                     return;
                 }
             };
-            let data = event.data.trim();
-            if data.is_empty() {
+            if event.data.trim().is_empty() && event.event != "error" {
                 continue;
             }
-            let v: Value = match serde_json::from_str(data) {
+            let v = match parse_stream_event(&event, provider, &model.id) {
                 Ok(v) => v,
-                Err(_) => continue,
-            };
-            match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
-                "message_start" => {
-                    if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
-                        usage.prompt_tokens = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                        usage.cached_tokens = u
-                            .get("cache_read_input_tokens")
-                            .and_then(|x| x.as_u64())
-                            .unwrap_or(0) as u32;
-                        usage.cache_write_tokens = u
-                            .get("cache_creation_input_tokens")
-                            .and_then(|x| x.as_u64())
-                            .unwrap_or(0) as u32;
-                        usage.completion_tokens =
-                            u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                    }
+                Err(err) => {
+                    yield Err(err);
+                    return;
                 }
+            };
+            let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "message_stop" {
+                saw_stop = true;
+                break;
+            }
+            let reported_usage = match kind {
+                "message_start" => &v["message"]["usage"],
+                "message_delta" => &v["usage"],
+                _ => &Value::Null,
+            };
+            if reported_usage.is_object() {
+                update_usage(&mut usage, &mut input_tokens, reported_usage);
+                finish_usage(&mut usage, None, model);
+                yield Ok(StreamEvent::UsageSnapshot(usage.clone()));
+            }
+            match kind {
                 "content_block_start" => {
                     let index = v.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
                     let block = v.get("content_block").cloned().unwrap_or(Value::Null);
                     if block.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
-                        tool_index = Some(index);
+                        let input = &block["input"];
+                        if !input.is_null() && !input.is_object() {
+                            yield Err(stream_failure(FailureKind::Protocol, "Anthropic 工具参数不是 JSON 对象", provider, &model.id));
+                            return;
+                        }
+                        tool_args.entry(index).or_default();
                         yield Ok(StreamEvent::ToolCallStart {
                             index,
                             id: block.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                             name: block.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                         });
+                        if input.as_object().is_some_and(|obj| !obj.is_empty()) {
+                            let delta = input.to_string();
+                            tool_args.insert(index, delta.clone());
+                            yield Ok(StreamEvent::ToolCallArgs { index, delta });
+                        }
                     }
                 }
                 "content_block_delta" => {
@@ -129,8 +148,9 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
                         "input_json_delta" => {
                             if let Some(part) = delta.get("partial_json").and_then(|t| t.as_str()) {
                                 if !part.is_empty() {
+                                    tool_args.entry(index).or_default().push_str(part);
                                     yield Ok(StreamEvent::ToolCallArgs {
-                                        index: tool_index.unwrap_or(index),
+                                        index,
                                         delta: part.to_string(),
                                     });
                                 }
@@ -140,33 +160,50 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
                     }
                 }
                 "message_delta" => {
-                    if let Some(u) = v.get("usage") {
-                        if let Some(out) = u.get("output_tokens").and_then(|x| x.as_u64()) {
-                            usage.completion_tokens = out as u32;
+                    if let Some(reason) = v["delta"]["stop_reason"].as_str() {
+                        if reason == "error" {
+                            yield Err(stream_failure(FailureKind::Unknown, "Anthropic stop_reason=error", provider, &model.id));
+                            return;
                         }
-                    }
-                    if let Some(reason) = v.get("delta").and_then(|d| d.get("stop_reason")).and_then(|x| x.as_str()) {
                         finish = Some(map_stop_reason(reason));
                     }
-                }
-                "error" => {
-                    let msg = v
-                        .get("error")
-                        .and_then(|e| e.get("message"))
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("未知错误");
-                    yield Err(Error::provider(format!("{}: {msg}", req.provider.name)));
-                    return;
                 }
                 _ => {}
             }
         }
 
-        usage.cost_usd = usage.price(&model);
+        if !saw_stop {
+            yield Err(stream_failure(FailureKind::StreamBroken, "缺少 message_stop", provider, &model.id));
+            return;
+        }
+        if tool_args.values().any(|args| !valid_tool_args(args)) {
+            yield Err(stream_failure(FailureKind::Protocol, "Anthropic 工具参数不是有效的 JSON 对象", provider, &model.id));
+            return;
+        }
+        finish_usage(&mut usage, None, model);
         yield Ok(StreamEvent::Usage(usage));
         yield Ok(StreamEvent::Finish {
             reason: finish.unwrap_or_else(|| "stop".to_string()),
         });
+    }
+}
+
+fn update_usage(usage: &mut Usage, input_tokens: &mut u32, u: &Value) {
+    if let Some(count) = token_count(&u["input_tokens"]) {
+        *input_tokens = count;
+    }
+    if let Some(count) = token_count(&u["cache_read_input_tokens"]) {
+        usage.cached_tokens = count;
+    }
+    if let Some(count) = token_count(&u["cache_creation_input_tokens"]) {
+        usage.cache_write_tokens = count;
+    }
+    usage.prompt_tokens = input_tokens
+        .saturating_add(usage.cached_tokens)
+        .saturating_add(usage.cache_write_tokens);
+    if let Some(count) = token_count(&u["output_tokens"]) {
+        // Anthropic 只提供含推理的累计输出，不逐帧求和。
+        usage.completion_tokens = count;
     }
 }
 

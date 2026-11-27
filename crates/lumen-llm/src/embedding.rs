@@ -11,7 +11,7 @@ use reqwest::{Client, Url};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 
-use crate::util::{apply_headers, default_base_url, ensure_ok, trim_base};
+use crate::util::{apply_headers, default_base_url, trim_base};
 
 const BATCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BATCH_SIZE: usize = 32;
@@ -260,7 +260,6 @@ async fn post<T: DeserializeOwned>(provider: &Provider, url: Url, body: &Value) 
             Error::provider("嵌入 HTTP 请求失败")
         }
     })?;
-    // ensure_ok 在失败时无界地读正文，且其错误可能包含供应商回显的原文或密钥。
     // 错误路径只保留可诊断的状态码，不读取任何失败体。
     let status = response.status();
     if !status.is_success() {
@@ -269,7 +268,6 @@ async fn post<T: DeserializeOwned>(provider: &Provider, url: Url, body: &Value) 
             status.as_u16()
         )));
     }
-    response = ensure_ok(response, "嵌入服务").await?;
     if response
         .content_length()
         .is_some_and(|n| n > max_bytes as u64)

@@ -57,7 +57,8 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
                 usage.completion_tokens = produced.max(1);
                 usage.cost_usd = usage.price(&model);
                 usage.finalize();
-        yield Ok(StreamEvent::Usage(usage));
+                yield Ok(StreamEvent::UsageSnapshot(usage.clone()));
+                yield Ok(StreamEvent::Usage(usage));
                 yield Ok(StreamEvent::Finish { reason: "stop".to_string() });
                 return;
             }
@@ -87,7 +88,8 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
             });
             usage.cost_usd = usage.price(&model);
             usage.finalize();
-        yield Ok(StreamEvent::Usage(usage));
+            yield Ok(StreamEvent::UsageSnapshot(usage.clone()));
+            yield Ok(StreamEvent::Usage(usage));
             yield Ok(StreamEvent::Finish { reason: "tool_calls".to_string() });
             return;
         }
@@ -119,7 +121,8 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
             }
             usage.cost_usd = usage.price(&model);
             usage.finalize();
-        yield Ok(StreamEvent::Usage(usage));
+            yield Ok(StreamEvent::UsageSnapshot(usage.clone()));
+            yield Ok(StreamEvent::Usage(usage));
             yield Ok(StreamEvent::Finish { reason: "tool_calls".to_string() });
             return;
         }
@@ -142,6 +145,7 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
             usage.completion_tokens = tokens::estimate_tokens(&args) as u32 + 8;
             usage.cost_usd = usage.price(&model);
             usage.finalize();
+            yield Ok(StreamEvent::UsageSnapshot(usage.clone()));
             yield Ok(StreamEvent::Usage(usage));
             yield Ok(StreamEvent::Finish { reason: "tool_calls".to_string() });
             return;
@@ -165,6 +169,7 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
             usage.completion_tokens = tokens::estimate_tokens(&args) as u32 + 10;
             usage.cost_usd = usage.price(&model);
             usage.finalize();
+            yield Ok(StreamEvent::UsageSnapshot(usage.clone()));
             yield Ok(StreamEvent::Usage(usage));
             yield Ok(StreamEvent::Finish { reason: "tool_calls".to_string() });
             return;
@@ -188,6 +193,7 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
             usage.completion_tokens = tokens::estimate_tokens(&args) as u32 + 10;
             usage.cost_usd = usage.price(&model);
             usage.finalize();
+            yield Ok(StreamEvent::UsageSnapshot(usage.clone()));
             yield Ok(StreamEvent::Usage(usage));
             yield Ok(StreamEvent::Finish {
                 reason: "tool_calls".to_string(),
@@ -221,6 +227,7 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
         usage.reasoning_tokens = tokens::estimate_tokens(&reasoning) as u32;
         usage.cost_usd = usage.price(&model);
         usage.finalize();
+        yield Ok(StreamEvent::UsageSnapshot(usage.clone()));
         yield Ok(StreamEvent::Usage(usage));
         yield Ok(StreamEvent::Finish { reason: "stop".to_string() });
     }

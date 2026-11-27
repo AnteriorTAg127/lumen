@@ -71,9 +71,11 @@ pub enum StreamEvent {
     },
     /// 工具调用参数 JSON 片段。
     ToolCallArgs { index: usize, delta: String },
-    /// 用量（通常只在流末尾出现一次）。
+    /// 同一次尝试的累计用量；新快照覆盖旧值，不按帧相加。
+    UsageSnapshot(lumen_core::models::Usage),
+    /// 正常结束时，同一次尝试的末次用量快照。
     Usage(lumen_core::models::Usage),
-    /// 结束原因：stop / tool_calls / length / content_filter / error。
+    /// 正常结束原因，如 stop / tool_calls / length / content_filter。
     Finish { reason: String },
 }
 

@@ -2,16 +2,21 @@
 
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
+use lumen_core::error::FailureKind;
 use lumen_core::models::{ContentPart, Role, Usage};
-use lumen_core::{Error, Result};
+use lumen_core::Result;
 use serde_json::{json, Value};
 
-use crate::util::{apply_headers, ensure_ok, http_client, split_data_url, trim_base};
+use crate::util::{
+    apply_headers, ensure_ok, finish_usage, http_client, parse_stream_event, send_with_deadline,
+    split_data_url, stream_failure, stream_read_failure, token_count, trim_base,
+};
 use crate::{ChatRequest, StreamEvent};
 
 pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<StreamEvent>> + Send {
     async_stream::stream! {
-        let model = req.model.clone();
+        let model = &req.model;
+        let provider = &req.provider.id;
         let base = if req.provider.base_url.trim().is_empty() {
             crate::util::default_base_url(req.provider.kind).to_string()
         } else {
@@ -31,59 +36,47 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
         }
         rb = apply_headers(rb, &req.provider);
 
-        let resp = match rb.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                yield Err(Error::provider(format!("连接 {} 失败: {e}", req.provider.name)));
-                return;
-            }
-        };
-        let resp = match ensure_ok(resp, &req.provider.name).await {
+        let mut resp = match send_with_deadline(rb, provider, &model.id).await {
             Ok(r) => r,
             Err(e) => {
                 yield Err(e);
                 return;
             }
         };
+        if let Err(err) = ensure_ok(&mut resp, provider, &model.id).await {
+            yield Err(err);
+            return;
+        }
 
         let mut stream = resp.bytes_stream().eventsource();
         let mut usage = Usage::default();
         let mut call_index = 0usize;
-        let mut finish = "stop".to_string();
+        let mut finish = None;
+        let mut candidate_tokens = 0u32;
+        let mut reported_total = None;
 
         while let Some(item) = stream.next().await {
             let event = match item {
                 Ok(e) => e,
                 Err(e) => {
-                    yield Err(Error::provider(format!("流式读取失败: {e}")));
+                    yield Err(stream_read_failure(&e, provider, &model.id));
                     return;
                 }
             };
-            let data = event.data.trim();
-            if data.is_empty() {
+            if event.data.trim().is_empty() && event.event != "error" {
                 continue;
             }
-            let v: Value = match serde_json::from_str(data) {
+            let v = match parse_stream_event(&event, provider, &model.id) {
                 Ok(v) => v,
-                Err(_) => continue,
-            };
-            if let Some(err) = v.get("error") {
-                let msg = err.get("message").and_then(|m| m.as_str()).unwrap_or("未知错误");
-                yield Err(Error::provider(format!("{}: {msg}", req.provider.name)));
-                return;
-            }
-            if let Some(u) = v.get("usageMetadata") {
-                usage.prompt_tokens = u.get("promptTokenCount").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                usage.completion_tokens =
-                    u.get("candidatesTokenCount").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                usage.cached_tokens = u
-                    .get("cachedContentTokenCount")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0) as u32;
-                usage.reasoning_tokens = u.get("thoughtsTokenCount").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                if let Some(total) = u.get("totalTokenCount").and_then(|x| x.as_u64()) {
-                    usage.total_tokens = total as u32;
+                Err(err) => {
+                    yield Err(err);
+                    return;
                 }
+            };
+            if let Some(u) = v.get("usageMetadata").filter(|v| v.is_object()) {
+                update_usage(&mut usage, &mut candidate_tokens, &mut reported_total, u);
+                finish_usage(&mut usage, reported_total, model);
+                yield Ok(StreamEvent::UsageSnapshot(usage.clone()));
             }
             let Some(candidates) = v.get("candidates").and_then(|c| c.as_array()) else {
                 continue;
@@ -91,13 +84,21 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
             let Some(cand) = candidates.first() else {
                 continue;
             };
-            if let Some(reason) = cand.get("finishReason").and_then(|r| r.as_str()) {
-                finish = match reason {
+            if let Some(reason) = cand["finishReason"].as_str().filter(|v| !v.is_empty() && *v != "FINISH_REASON_UNSPECIFIED") {
+                if reason.eq_ignore_ascii_case("error") {
+                    yield Err(stream_failure(FailureKind::Unknown, "Gemini finishReason=ERROR", provider, &model.id));
+                    return;
+                }
+                if matches!(reason, "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL") {
+                    yield Err(stream_failure(FailureKind::Protocol, reason, provider, &model.id));
+                    return;
+                }
+                finish = Some(match reason {
                     "STOP" => "stop".to_string(),
                     "MAX_TOKENS" => "length".to_string(),
                     "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" => "content_filter".to_string(),
                     other => other.to_lowercase(),
-                };
+                });
             }
             let Some(parts) = cand
                 .get("content")
@@ -118,27 +119,66 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
                     }
                 }
                 if let Some(call) = part.get("functionCall") {
-                    let name = call.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+                    let Some(name) = call["name"].as_str().filter(|name| !name.trim().is_empty()) else {
+                        yield Err(stream_failure(FailureKind::Protocol, "Gemini 工具调用缺少函数名", provider, &model.id));
+                        return;
+                    };
                     let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                    if !args.is_object() {
+                        yield Err(stream_failure(FailureKind::Protocol, "Gemini 工具参数不是 JSON 对象", provider, &model.id));
+                        return;
+                    }
                     let index = call_index;
                     call_index += 1;
                     yield Ok(StreamEvent::ToolCallStart {
                         index,
                         id: format!("gemini_call_{index}"),
-                        name,
+                        name: name.to_owned(),
                     });
                     yield Ok(StreamEvent::ToolCallArgs {
                         index,
                         delta: args.to_string(),
                     });
-                    finish = "tool_calls".to_string();
                 }
             }
         }
 
-        usage.cost_usd = usage.price(&model);
+        let finish = match (finish, call_index > 0) {
+            (None, false) => {
+                yield Err(stream_failure(FailureKind::StreamBroken, "缺少 finishReason 或完整函数调用", provider, &model.id));
+                return;
+            }
+            (None, true) => "tool_calls".to_owned(),
+            (Some(reason), true) if reason == "stop" => "tool_calls".to_owned(),
+            (Some(reason), _) => reason,
+        };
+        finish_usage(&mut usage, reported_total, model);
         yield Ok(StreamEvent::Usage(usage));
         yield Ok(StreamEvent::Finish { reason: finish });
+    }
+}
+
+fn update_usage(
+    usage: &mut Usage,
+    candidate_tokens: &mut u32,
+    reported_total: &mut Option<u32>,
+    u: &Value,
+) {
+    if let Some(count) = token_count(&u["promptTokenCount"]) {
+        usage.prompt_tokens = count;
+    }
+    if let Some(count) = token_count(&u["cachedContentTokenCount"]) {
+        usage.cached_tokens = count;
+    }
+    if let Some(count) = token_count(&u["candidatesTokenCount"]) {
+        *candidate_tokens = count;
+    }
+    if let Some(count) = token_count(&u["thoughtsTokenCount"]) {
+        usage.reasoning_tokens = count;
+    }
+    usage.completion_tokens = candidate_tokens.saturating_add(usage.reasoning_tokens);
+    if let Some(total) = token_count(&u["totalTokenCount"]) {
+        *reported_total = Some(total);
     }
 }
 

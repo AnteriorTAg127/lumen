@@ -3,18 +3,25 @@
 //! 覆盖 OpenAI、Azure OpenAI（兼容路径）、DeepSeek、Moonshot、智谱、Groq、
 //! OpenRouter、xAI、Together、Fireworks、Ollama、vLLM、LM Studio 等。
 
+use std::collections::BTreeMap;
+
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
+use lumen_core::error::FailureKind;
 use lumen_core::models::{ContentPart, Message, Role, Usage};
-use lumen_core::{Error, Result};
+use lumen_core::Result;
 use serde_json::{json, Value};
 
-use crate::util::{apply_headers, ensure_ok, http_client, split_data_url, trim_base};
+use crate::util::{
+    apply_headers, ensure_ok, finish_usage, http_client, parse_stream_event, send_with_deadline,
+    split_data_url, stream_failure, stream_read_failure, token_count, trim_base,
+};
 use crate::{ChatRequest, StreamEvent};
 
 pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<StreamEvent>> + Send {
     async_stream::stream! {
-        let model = req.model.clone();
+        let model = &req.model;
+        let provider = &req.provider.id;
         let base = if req.provider.base_url.trim().is_empty() {
             crate::util::default_base_url(req.provider.kind).to_string()
         } else {
@@ -35,23 +42,22 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
         }
         rb = apply_headers(rb, &req.provider);
 
-        let resp = match rb.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                yield Err(Error::provider(format!("连接 {} 失败: {e}", req.provider.name)));
-                return;
-            }
-        };
-        let resp = match ensure_ok(resp, &req.provider.name).await {
+        let mut resp = match send_with_deadline(rb, provider, &model.id).await {
             Ok(r) => r,
             Err(e) => {
                 yield Err(e);
                 return;
             }
         };
+        if let Err(err) = ensure_ok(&mut resp, provider, &model.id).await {
+            yield Err(err);
+            return;
+        }
 
         let mut stream = resp.bytes_stream().eventsource();
-        let mut usage: Option<Usage> = None;
+        let mut usage = Usage::default();
+        let mut reported_total = None;
+        let mut tool_args = BTreeMap::<usize, String>::new();
         let mut finish: Option<String> = None;
         let mut saw_done = false;
 
@@ -59,33 +65,30 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
             let event = match item {
                 Ok(e) => e,
                 Err(e) => {
-                    yield Err(Error::provider(format!("流式读取失败: {e}")));
+                    yield Err(stream_read_failure(&e, provider, &model.id));
                     return;
                 }
             };
-            let data = event.data.trim().to_string();
-            if data.is_empty() {
+            let data = event.data.trim();
+            if data.is_empty() && event.event != "error" {
                 continue;
             }
-            if data == "[DONE]" {
+            if data == "[DONE]" && event.event != "error" {
                 saw_done = true;
                 break;
             }
-            let chunk: Value = match serde_json::from_str(&data) {
-                Ok(v) => v,
-                Err(_) => continue,
+            let chunk = match parse_stream_event(&event, provider, &model.id) {
+                Ok(chunk) => chunk,
+                Err(err) => {
+                    yield Err(err);
+                    return;
+                }
             };
-            if let Some(err) = chunk.get("error") {
-                let msg = err
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("未知错误");
-                yield Err(Error::provider(format!("{}: {msg}", req.provider.name)));
-                return;
-            }
 
-            if let Some(u) = chunk.get("usage").filter(|v| !v.is_null()) {
-                usage = Some(parse_usage(u));
+            if let Some(u) = chunk.get("usage").filter(|v| v.is_object()) {
+                update_usage(&mut usage, &mut reported_total, u);
+                finish_usage(&mut usage, reported_total, model);
+                yield Ok(StreamEvent::UsageSnapshot(usage.clone()));
             }
 
             let Some(choices) = chunk.get("choices").and_then(|c| c.as_array()) else {
@@ -94,6 +97,13 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
             let Some(choice) = choices.first() else {
                 continue;
             };
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                if reason == "error" {
+                    yield Err(stream_failure(FailureKind::Unknown, "OpenAI finish_reason=error", provider, &model.id));
+                    return;
+                }
+                finish = Some(reason.to_owned());
+            }
             let delta = choice.get("delta").cloned().unwrap_or(Value::Null);
 
             if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
@@ -121,6 +131,7 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
                         .and_then(|f| f.get("name"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
+                    let full_args = tool_args.entry(index).or_default();
                     if !id.is_empty() || !name.is_empty() {
                         yield Ok(StreamEvent::ToolCallStart {
                             index,
@@ -134,6 +145,7 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
                         .and_then(|v| v.as_str())
                     {
                         if !args.is_empty() {
+                            full_args.push_str(args);
                             yield Ok(StreamEvent::ToolCallArgs {
                                 index,
                                 delta: args.to_string(),
@@ -142,23 +154,19 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
                     }
                 }
             }
-            if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-                if !reason.is_empty() {
-                    finish = Some(reason.to_string());
-                }
-            }
         }
 
-        let mut usage = usage.unwrap_or_default();
-        usage.cost_usd = usage.price(&model);
+        if !saw_done && finish.is_none() {
+            yield Err(stream_failure(FailureKind::StreamBroken, "缺少 [DONE] 或 finish_reason", provider, &model.id));
+            return;
+        }
+        if tool_args.values().any(|args| !crate::util::valid_tool_args(args)) {
+            yield Err(stream_failure(FailureKind::Protocol, "OpenAI 工具参数不是有效的 JSON 对象", provider, &model.id));
+            return;
+        }
+        finish_usage(&mut usage, reported_total, model);
         yield Ok(StreamEvent::Usage(usage));
-        yield Ok(StreamEvent::Finish {
-            reason: if finish.is_none() && !saw_done {
-                "error".to_string()
-            } else {
-                finish.unwrap_or_else(|| "stop".to_string())
-            },
-        });
+        yield Ok(StreamEvent::Finish { reason: finish.unwrap_or_else(|| "stop".to_owned()) });
     }
 }
 
@@ -259,34 +267,23 @@ fn wire_message(msg: &Message) -> Option<Value> {
     }
 }
 
-fn parse_usage(u: &Value) -> Usage {
-    let prompt = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let completion = u
-        .get("completion_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let cached = u
-        .get("prompt_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(|v| v.as_u64())
-        .or_else(|| u.get("cache_read_input_tokens").and_then(|v| v.as_u64()))
-        .unwrap_or(0) as u32;
-    let reasoning = u
-        .get("completion_tokens_details")
-        .and_then(|d| d.get("reasoning_tokens"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let total = u
-        .get("total_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or((prompt + completion) as u64) as u32;
-    Usage {
-        prompt_tokens: prompt,
-        completion_tokens: completion,
-        cached_tokens: cached,
-        cache_write_tokens: 0,
-        reasoning_tokens: reasoning,
-        total_tokens: total,
-        ..Default::default()
+fn update_usage(usage: &mut Usage, reported_total: &mut Option<u32>, u: &Value) {
+    // 主计数已包含缓存和推理；部分帧省略的字段沿用旧快照。
+    if let Some(count) = token_count(&u["prompt_tokens"]) {
+        usage.prompt_tokens = count;
+    }
+    if let Some(count) = token_count(&u["completion_tokens"]) {
+        usage.completion_tokens = count;
+    }
+    if let Some(count) = token_count(&u["prompt_tokens_details"]["cached_tokens"])
+        .or_else(|| token_count(&u["cache_read_input_tokens"]))
+    {
+        usage.cached_tokens = count;
+    }
+    if let Some(count) = token_count(&u["completion_tokens_details"]["reasoning_tokens"]) {
+        usage.reasoning_tokens = count;
+    }
+    if let Some(total) = token_count(&u["total_tokens"]) {
+        *reported_total = Some(total);
     }
 }

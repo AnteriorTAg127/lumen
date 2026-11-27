@@ -97,6 +97,11 @@ async fn mock_streams_reasoning_text_and_usage() {
             _ => None,
         })
         .expect("必须返回 usage");
+    assert!(matches!(
+        &events[events.len() - 3..],
+        [StreamEvent::UsageSnapshot(snapshot), StreamEvent::Usage(_), StreamEvent::Finish { .. }]
+            if snapshot.total_tokens == usage.total_tokens
+    ));
     assert!(usage.prompt_tokens > 0);
     assert!(usage.completion_tokens > 0);
     assert!(usage.total_tokens >= usage.prompt_tokens + usage.completion_tokens);
