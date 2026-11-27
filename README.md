@@ -36,6 +36,7 @@ Lumen 把「对话」「工具调用」「上下文管理」「长期记忆」�
 | **人设** | 系统提示、默认模型、温度、审批模式、记忆作用域、工具白名单，一套人设一套配置 |
 | **WASM 插件** | 插件跑在 wasmi 沙箱里，`kv` / `time` / `http` / `log` 能力需在清单中显式声明 |
 | **单二进制跨平台** | 前端内嵌；Linux（glibc / musl）与 Windows（MSVC）各一个可执行文件。rustls 不依赖 OpenSSL，rusqlite `bundled` 自带 SQLite |
+| **桌面应用（可选）** | Linux / Windows 的 Tauri 壳，提供托盘、全局快捷键与后台回合完成通知 |
 
 ---
 
