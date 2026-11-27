@@ -22,6 +22,9 @@ tower-http = { workspace = true }
 http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+similar = "2"
+base64 = { workspace = true }
+regex = { workspace = true }
 futures-util = { workspace = true }
 async-trait = { workspace = true }
 async-stream = { workspace = true }

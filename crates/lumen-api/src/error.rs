@@ -19,6 +19,7 @@ pub type ApiResult<T> = Result<T, ApiError>;
 pub struct ApiError {
     pub err: Error,
     pub detail: Option<String>,
+    code_override: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -29,8 +30,32 @@ pub struct ErrorPayload {
 }
 
 impl ApiError {
-    pub fn new(err: Error) -> Self {
-        Self { err, detail: None }
+    pub fn new(mut err: Error) -> Self {
+        const PREFIXES: &[(&str, &str)] = &[
+            ("prompt_invalid: ", "prompt_invalid"),
+            ("budget_exceeded: ", "budget_exceeded"),
+            ("no_route: ", "no_route"),
+        ];
+        let mut code_override = None;
+        if let Error::BadRequest(message) = &mut err {
+            for &(prefix, code) in PREFIXES {
+                if let Some(text) = message.strip_prefix(prefix) {
+                    *message = text.to_owned();
+                    code_override = Some(code);
+                    break;
+                }
+            }
+        }
+        Self {
+            err,
+            detail: None,
+            code_override,
+        }
+    }
+
+    pub fn with_code(mut self, code: &'static str) -> Self {
+        self.code_override = Some(code);
+        self
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
@@ -64,7 +89,7 @@ impl ApiError {
     }
 
     pub fn code(&self) -> &'static str {
-        self.err.code()
+        self.code_override.unwrap_or_else(|| self.err.code())
     }
 
     /// 去掉 `Error` 的中文前缀，只保留人类可读的消息本体。
@@ -78,6 +103,7 @@ impl ApiError {
             | Error::Tool(m)
             | Error::Config(m)
             | Error::Internal(m) => m.clone(),
+            Error::Upstream(failure) => failure.message.clone(),
             Error::Io(e) => e.to_string(),
             Error::Json(e) => e.to_string(),
         }

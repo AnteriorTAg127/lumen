@@ -2,14 +2,17 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
-use axum::routing::get;
+use axum::extract::{
+    rejection::{PathRejection, QueryRejection},
+    Path, Query, State,
+};
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use lumen_core::models::ProviderHealth;
 use serde_json::{json, Value};
 
 use crate::plugins_bridge;
-use crate::state::AppState;
-use crate::VERSION;
+use crate::{path, query, ApiResult, AppState, CostPage, VERSION};
 
 /// 公开路由（不需要令牌）。
 pub fn public_router() -> Router<Arc<AppState>> {
@@ -66,4 +69,30 @@ async fn meta(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 async fn openapi() -> Json<Value> {
     Json(crate::openapi::document())
+}
+
+pub(crate) fn provider_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/provider-health", get(list))
+        .route("/provider-health/{providerId}/recover", post(recover))
+}
+
+async fn list(
+    State(s): State<Arc<AppState>>,
+    args: Result<Query<CostPage>, QueryRejection>,
+) -> ApiResult<Json<Vec<ProviderHealth>>> {
+    Ok(Json(
+        query(args)?.apply(s.store.list_provider_health().await?),
+    ))
+}
+
+async fn recover(
+    State(s): State<Arc<AppState>>,
+    id: Result<Path<String>, PathRejection>,
+) -> ApiResult<Json<ProviderHealth>> {
+    Ok(Json(
+        s.store
+            .recover_provider(&path(id)?, chrono::Utc::now().timestamp_millis())
+            .await?,
+    ))
 }

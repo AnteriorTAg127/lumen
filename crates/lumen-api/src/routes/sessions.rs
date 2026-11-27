@@ -87,6 +87,9 @@ pub struct UpdateSessionBody {
     pub pinned: Option<bool>,
     #[serde(default)]
     pub workspace_dir: Option<String>,
+    /// 路由模式：`fixed` 或 `auto`（写入 `session.meta.routing`）。
+    #[serde(default)]
+    pub routing_mode: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -229,6 +232,27 @@ async fn update_session(
     }
     if let Some(pinned) = body.pinned {
         session.pinned = pinned;
+    }
+    if let Some(mode) = body.routing_mode.as_deref().map(str::trim) {
+        if mode.is_empty() {
+            if let Some(meta) = session.meta.as_object_mut() {
+                meta.remove("routing");
+            }
+        } else {
+            let parsed = mode
+                .parse::<lumen_core::models::RoutingMode>()
+                .map_err(|_| {
+                    ApiError::bad_request(format!("未知的路由模式：{mode}（可选 fixed / auto）"))
+                })?;
+            let meta = session
+                .meta
+                .as_object_mut()
+                .ok_or_else(|| ApiError::internal("会话 meta 不是对象"))?;
+            meta.insert(
+                "routing".to_string(),
+                serde_json::Value::String(parsed.as_str().to_string()),
+            );
+        }
     }
     if let Some(dir) = body.workspace_dir {
         let workspace = util::resolve_workspace(&state.config, Some(dir.as_str()))?;

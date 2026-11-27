@@ -29,6 +29,8 @@ pub struct AppState {
     pub started_at: Instant,
     /// 每个会话当前正在跑的 turn 的取消标志。
     pub cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    // 排斥新 HTTP 回合登记与维护恢复；已有回合由 cancels 跟踪。
+    pub(crate) recovery_gate: tokio::sync::RwLock<()>,
 }
 
 impl AppState {
@@ -59,6 +61,7 @@ impl AppState {
             mcp,
             started_at: Instant::now(),
             cancels: Mutex::new(HashMap::new()),
+            recovery_gate: tokio::sync::RwLock::new(()),
         }
     }
 
@@ -75,6 +78,10 @@ impl AppState {
         self.cancels
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn has_active_turns(&self) -> bool {
+        !self.cancels_guard().is_empty()
     }
 
     /// 开始一轮对话：登记（并替换）该会话的取消标志。

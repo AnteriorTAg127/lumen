@@ -20,6 +20,71 @@ pub mod sse;
 pub mod state;
 pub mod util;
 
+#[path = "routes/attempts.rs"]
+mod attempts;
+#[path = "routes/budgets.rs"]
+mod budgets;
+#[path = "routes/maintenance.rs"]
+mod maintenance;
+#[path = "routes/prompts.rs"]
+mod prompts;
+#[path = "routes/routing.rs"]
+mod routing;
+#[path = "routes/traces.rs"]
+mod traces;
+
+// Match the existing teams extractors' JSON rejection contract.
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{Path, Query};
+use axum::Json;
+
+fn query<T>(value: Result<Query<T>, QueryRejection>) -> ApiResult<T> {
+    value
+        .map(|Query(value)| value)
+        .map_err(|e| ApiError::bad_request("查询参数无效").with_detail(e.body_text()))
+}
+
+fn path<T>(value: Result<Path<T>, PathRejection>) -> ApiResult<T> {
+    value
+        .map(|Path(value)| value)
+        .map_err(|e| ApiError::bad_request("路径参数无效").with_detail(e.body_text()))
+}
+
+fn body<T>(value: Result<Json<T>, JsonRejection>) -> ApiResult<T> {
+    value
+        .map(|Json(value)| value)
+        .map_err(|e| ApiError::bad_request("JSON 请求体无效").with_detail(e.body_text()))
+}
+
+#[derive(serde::Deserialize)]
+struct CostPage {
+    limit: Option<i64>,
+    offset: Option<usize>,
+}
+
+fn cost_limit(limit: Option<i64>) -> usize {
+    util::clamp_limit(limit, 50, 200) as usize
+}
+
+impl CostPage {
+    fn apply<T>(self, items: Vec<T>) -> Vec<T> {
+        items
+            .into_iter()
+            .skip(self.offset.unwrap_or(0))
+            .take(cost_limit(self.limit))
+            .collect()
+    }
+}
+
+// Distinguish omitted PATCH properties from explicit nulls.
+fn nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -91,8 +156,15 @@ async fn api_token(
 /// 组装完整应用。
 pub fn router(state: Arc<AppState>) -> Router {
     let public: Router<Arc<AppState>> = routes::health::public_router();
-    let protected =
-        routes::protected_router().layer(middleware::from_fn_with_state(state.clone(), api_token));
+    let protected = routes::protected_router()
+        .merge(routing::router())
+        .merge(budgets::router())
+        .merge(routes::health::provider_router())
+        .merge(prompts::router())
+        .merge(traces::router())
+        .merge(attempts::router())
+        .merge(maintenance::router())
+        .layer(middleware::from_fn_with_state(state.clone(), api_token));
     let api = public.merge(protected).fallback(routes::api_not_found);
 
     Router::new()

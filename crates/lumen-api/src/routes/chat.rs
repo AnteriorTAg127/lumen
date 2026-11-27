@@ -45,6 +45,12 @@ pub struct ChatBody {
     pub persona_id: Option<String>,
     #[serde(default)]
     pub approval_mode: Option<String>,
+    /// 路由模式：`fixed` 用显式 provider/model，`auto` 交给路由规则。
+    #[serde(default)]
+    pub routing_mode: Option<String>,
+    /// 任务标签，用于匹配路由规则。
+    #[serde(default)]
+    pub task_tags: Vec<String>,
     /// 仅 `/regenerate` 使用：要重新生成的 assistant 消息 id。
     #[serde(default)]
     pub message_id: Option<String>,
@@ -57,8 +63,8 @@ async fn send_message(
 ) -> ApiResult<Response> {
     let session = state.store.get_session(&id).await.api()?;
 
-    let text = body.text.unwrap_or_default();
-    let parts = body.parts.unwrap_or_default();
+    let text = body.text.clone().unwrap_or_default();
+    let parts = body.parts.clone().unwrap_or_default();
     if text.trim().is_empty() && parts.is_empty() {
         return Err(ApiError::bad_request("text 与 parts 至少提供一个"));
     }
@@ -73,10 +79,11 @@ async fn send_message(
 
     let mut request = TurnRequest::new(&id, text);
     request.parts = parts;
-    request.provider_id = util::non_empty(body.provider_id);
-    request.model_id = util::non_empty(body.model_id);
-    request.persona_id = util::non_empty(body.persona_id);
+    request.provider_id = util::non_empty(body.provider_id.clone());
+    request.model_id = util::non_empty(body.model_id.clone());
+    request.persona_id = util::non_empty(body.persona_id.clone());
     request.approval_mode = approval_mode;
+    apply_routing(&mut request, &body, &session)?;
 
     start_turn(state, id, request).await
 }
@@ -130,13 +137,50 @@ async fn regenerate(
         })
         .cloned()
         .collect();
-    request.provider_id = util::non_empty(body.provider_id);
-    request.model_id = util::non_empty(body.model_id);
-    request.persona_id = util::non_empty(body.persona_id);
+    request.provider_id = util::non_empty(body.provider_id.clone());
+    request.model_id = util::non_empty(body.model_id.clone());
+    request.persona_id = util::non_empty(body.persona_id.clone());
     request.approval_mode = approval_mode;
     request.regenerate_message_id = Some(anchor.id.clone());
+    apply_routing(&mut request, &body, &session)?;
 
     start_turn(state, id, request).await
+}
+
+/// 把 `routingMode` / `taskTags` 应用到回合请求上（未知模式 400）。
+fn apply_routing(
+    request: &mut TurnRequest,
+    body: &ChatBody,
+    session: &lumen_core::models::Session,
+) -> ApiResult<()> {
+    request.task_tags = body
+        .task_tags
+        .iter()
+        .map(|tag| tag.trim())
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_string)
+        .collect();
+    let from_body = body
+        .routing_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty());
+    let from_session = session
+        .meta
+        .get("routing")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty());
+    request.routing_mode = match from_body.or(from_session) {
+        None => None,
+        Some(raw) => Some(
+            raw.parse::<lumen_core::models::RoutingMode>()
+                .map_err(|_| {
+                    ApiError::bad_request(format!("未知的路由模式：{raw}（可选 fixed / auto）"))
+                })?,
+        ),
+    };
+    Ok(())
 }
 
 async fn cancel(
@@ -171,6 +215,8 @@ async fn start_turn(
     session_id: String,
     mut request: TurnRequest,
 ) -> ApiResult<Response> {
+    // 与维护性恢复互斥：登记新回合前先拿读锁，恢复端点拿写锁。
+    let gate = state.recovery_gate.read().await;
     if state.is_running(&session_id) {
         return Err(ApiError::conflict(
             "该会话已有正在进行的回复：先等待完成，或调用 POST /api/sessions/{id}/cancel",
@@ -178,6 +224,7 @@ async fn start_turn(
     }
 
     let cancel = state.begin_turn(&session_id);
+    drop(gate);
     request.cancel = Some(cancel);
 
     let (tx, rx) = mpsc::channel::<ChatEvent>(256);
@@ -205,6 +252,7 @@ async fn start_turn(
                 // 兜底终止事件：确保前端一定收到 turn_finished 而不是挂着。
                 let _ = tx
                     .send(ChatEvent::TurnFinished {
+                        trace_id: String::new(),
                         session_id: task_session.clone(),
                         message_id: String::new(),
                         status: "error".to_string(),

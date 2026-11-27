@@ -2226,3 +2226,176 @@ type MemoryLink = {
 };
 type MemoryNeighbor = { memory: MemoryItem; depth: number; via: MemoryLink };
 ```
+
+## 成本与可靠性
+
+以下接口需要 `Authorization: Bearer <token>`。成功响应为 HTTP 200；错误返回 `{error,code,detail}`。省略可分页列表的 `limit` 时默认 50，上限 200；Trace 列表例外，上限 100。路由规则、提供商健康、模板列表和绑定列表支持 `offset`（默认 0）；尝试账本只支持 `limit`，Trace 使用游标而非 `offset`。预算按固定作用域返回，无分页。
+
+### 路由、预算与尝试账本
+
+| 方法与路径 | 请求或查询 | 200 响应 |
+| --- | --- | --- |
+| `GET /api/routing-rules` | `limit?`, `offset?` | 排序后的 `RoutingRule[]` |
+| `POST /api/routing-rules` | 规则字段（不含 `id` 和时间），`strategy.primary` 指定 `providerId`、`modelId` | 新建 `RoutingRule` |
+| `GET /api/routing-rules/{id}` | — | `RoutingRule`；不存在为 404 |
+| `PATCH /api/routing-rules/{id}` | 部分规则字段；标签和策略整组替换；可空字段传 `null` 清除 | 更新后的 `RoutingRule` |
+| `DELETE /api/routing-rules/{id}` | — | `{ok,deleted}` |
+| `POST /api/routing-rules/resolve` | `{sessionId?,personaId?,taskTags?,inputTokens?}` | `{rule,candidates,toolLoop,finalAnswer}`；只读预览，不做预算准入、健康探针或模型请求 |
+| `GET /api/budgets` | `sessionId?` | `{items:BudgetView[]}`；不指定会话时只返回日、月预算 |
+| `PUT /api/budgets/{scope}` | `{sessionId?,enabled?,limitUsd?,limitTokens?,warnPercent?,action?}`；`session` 必须带 `sessionId` | `BudgetView`；作用域和会话唯一，重复写入保留 ID；至少提供一种上限 |
+| `GET /api/provider-health` | `limit?`, `offset?` | `ProviderHealth[]`（仅有健康记录的提供商） |
+| `POST /api/provider-health/{providerId}/recover` | 无请求体 | `ProviderHealth`；仅将目标提供商已到期的 `open` 转 `halfOpen`，不干预活跃探针 |
+| `GET /api/attempts` | `sessionId?`, `turnId?`, `limit?` | `AttemptRecord[]`，按创建时间、ID 倒序 |
+| `GET /api/attempts/{id}` | — | `AttemptRecord`，精确 ID 查询 |
+
+### Prompt 模板与绑定
+
+| 方法与路径 | 请求或查询 | 200 响应 |
+| --- | --- | --- |
+| `GET /api/prompt-templates` | `name?`, `limit?`, `offset?` | `{versions,releases}`；模板元数据不含 `content`，发布指针按本页出现的名称返回 |
+| `POST /api/prompt-templates` | `{name,content,variables?}` | `PromptTemplate`；服务端分配版本，初始为草稿（`enabled:false`） |
+| `GET /api/prompt-templates/{name}/{version}` | 版本为正整数 | `PromptTemplate`（含 `content`） |
+| `PATCH /api/prompt-templates/{name}/{version}` | `{enabled}` | `PromptTemplate`；被发布或绑定引用的版本不可禁用，返回 409 |
+| `PUT /api/prompt-templates/{name}/release` | `{stableVersion,canaryVersion?,canaryPercent?,expectedRevision}` | `PromptRelease`；首次发布传 `expectedRevision:0`，以后使用上次返回的 `revision`；冲突返回 409 |
+| `GET /api/prompt-templates/{name}/diff` | `from`, `to`（正整数版本） | `{hunks,variablesAdded,variablesRemoved,variablesChanged}`；变量数组为名称，`hunks` 含 `header` 与 `lines` |
+| `POST /api/prompt-templates/preview` | `{name,version,sessionId?,vars?}` | `{rendered}`；可预览草稿，不写入模板、绑定或会话 |
+| `GET /api/prompt-bindings` | `scope?`, `id?`, `limit?`, `offset?`；前两个参数成对提供 | `PromptBinding[]` |
+| `PUT /api/prompt-bindings/{scope}/{id}` | `{templateName,version?,vars?}`；不指定版本则跟随发布指针 | `PromptBinding` |
+| `DELETE /api/prompt-bindings/{scope}/{id}` | `id` 是会话或人设 ID | `{ok,deleted}`；`deleted` 是绑定 ID |
+
+模板校验失败返回 400 `prompt_invalid`，包括未声明变量或参数值与变量类型不符。`vars` 不可覆盖 `session_id`、`persona_name`、`today`、`timezone` 等系统变量。
+
+### Trace、可靠性报表与维护
+
+| 方法与路径 | 请求或查询 | 200 响应 |
+| --- | --- | --- |
+| `GET /api/traces` | `sessionId?`, `status?`, `from?`, `to?`, `cursor?`, `limit?` | `{items:TraceSummary[],nextCursor:string\|null}` |
+| `GET /api/traces/{id}` | — | `{trace,spans,attempts}`；尝试按同一回合查找，最多 200 条；缺失 Trace 为 404 |
+| `GET /api/stats/reliability` | `days?=7`（1–30），`top?=10`（1–50），`sessionId?` | `{window,providers,turns,budgets,queue,slowTraces}` |
+| `POST /api/maintenance/purge` | 无请求体 | `{traces,inflight,health}`；本操作只清理 Trace，后两项为 0 |
+| `POST /api/maintenance/recover` | 无请求体 | `{traces,inflight,health}`；分别计数孤立 Trace、账本遗留项和到期熔断；存在进行中的 HTTP 对话时返回 409 |
+
+Trace 按 `createdAt`、`id` 倒序；`from` 含、`to` 不含（ISO 8601 UTC），查询最早为最近 30 天。游标是无填充 base64url 编码的 JSON `{createdAt,id}`；无下一页时为 `null`。调整过滤条件应清空游标。清理保留策略为 30 天/10 万条，每次最多删除 500 条已终止 Trace，不删除进行中的回合。
+
+报表 `turns` 按窗口内有尝试记录的回合聚合：`total`、`completed`（样本内尝试均已结算）、`successes`（已完成且至少一次成功）、`successRate`（0–1，无分母为 `null`）、`averageRetries`、`averageAttempts`、`byModel`（`providerId,modelId,attempts,tokens,costMicrousd`）。`providers` 每项含 `providerId,health,attempts,successes,failures,retries`。最多读最近 1,000 条匹配尝试，`window.partial=true` 表示可能截断。`slowTraces` 取同窗口、同会话筛选下有耗时的已完成 Trace；`queue` 当前是 `{queued:0,capacity:null,note:"队列限制尚未启用"}`。
+
+### 字段单位与枚举
+
+| 字段或类型 | 单位或可选值 |
+| --- | --- |
+| `*Microusd`, `costMicrousd` | 整数 micro-USD；`1 USD = 1_000_000` micro-USD |
+| `limitUsd` | USD 数字，非负，最多六位小数；写入时转为整数 micro-USD |
+| `*Tokens`, `tokens` | 整数 token 数 |
+| `canaryPercent` | 整数 percent，0–100；未配置金丝雀时为 0 |
+| `warnPercent` | 整数 percent，1–99，默认 80 |
+| `percentMicrousd`, `percentTokens` | 预算使用率，百分数（100 表示用满，超支可超过 100）；不可计算时为 `null` |
+| `createdAt`, `updatedAt`, `finishedAt`, `from`, `to` | ISO 8601 UTC 时间 |
+| `durationMs`, `startOffsetMs` | 持续时间及相对于 Trace 起点的偏移，整数毫秒 |
+| `lastFailureAtMs`, `openUntilMs` | Store 健康 DTO 的 Unix 时间戳，毫秒；缺失为 `null` |
+| 预算 `scope` / `action` | `day`, `month`, `session` / `block`, `downgrade`, `warn` |
+| 熔断 `state` | `closed`, `open`, `halfOpen` |
+| Prompt 变量 `kind` / 绑定 `scope` | `string`, `integer`, `boolean` / `personas`, `sessions` |
+| Trace `status` | `queued`, `running`, `complete`, `error`, `canceled`, `degraded`；Span `status` 为自由文本 |
+| 尝试 `phaseState` / `billSource` | `reserved`, `dispatched`, `settled` / `reported`, `estimated`, `notBilled`（或 `null`）；`phase`、`outcome` 为文本 |
+| diff 行 `kind` | `context`, `added`, `removed` |
+
+预算 `spent*` 采用 Store 的占用口径：已结算用量，加未结算尝试中「预留值与已知用量」的较大者。Store 尚无独立预留/估算汇总，`reservedMicrousd`、`reservedTokens`、`accountingSince`、`estimated` 为 `null`，不是零值。`window` 和 `windowKey` 同义，为 UTC 日/月或会话 ID。
+
+### TypeScript 类型
+
+```typescript
+type Maybe<T> = T | null;
+type ISO8601 = string;
+type Json = null | string | boolean | number | Json[] | { [key: string]: Json };
+interface Timestamped { createdAt: ISO8601; updatedAt: ISO8601 }
+interface ModelRef { providerId: string; modelId: string }
+interface CandidateChain { primary: ModelRef; fallbacks: ModelRef[] }
+interface RoutingStrategy extends CandidateChain {
+  toolLoop: Maybe<CandidateChain>; finalAnswer: Maybe<CandidateChain>;
+}
+interface RoutingRule extends Timestamped {
+  id: string; name: string; enabled: boolean; priority: number;
+  sessionId: Maybe<string>; personaId: Maybe<string>; taskTags: string[];
+  minInputTokens: Maybe<number>; maxInputTokens: Maybe<number>;
+  maxAttemptMicrousd: Maybe<number>; strategy: RoutingStrategy;
+}
+type BudgetScope = 'day' | 'month' | 'session';
+type BudgetAction = 'block' | 'downgrade' | 'warn';
+interface Budget extends Timestamped {
+  id: string; scope: BudgetScope; sessionId: Maybe<string>; enabled: boolean;
+  limitMicrousd: Maybe<number>; limitTokens: Maybe<number>;
+  warnPercent: number; action: BudgetAction;
+}
+interface BudgetStatus {
+  scope: BudgetScope; window: string; limitMicrousd: Maybe<number>; limitTokens: Maybe<number>;
+  spentMicrousd: number; spentTokens: number; percentMicrousd: Maybe<number>;
+  percentTokens: Maybe<number>; action: BudgetAction; exceeded: boolean; warn: boolean;
+}
+interface BudgetView extends BudgetStatus {
+  id: Maybe<string>; sessionId: Maybe<string>; enabled: boolean; windowKey: string;
+  warnPercent: number; reservedMicrousd: Maybe<number>; reservedTokens: Maybe<number>;
+  accountingSince: Maybe<ISO8601>; estimated: Maybe<boolean>; note: string;
+}
+interface ProviderHealth extends Timestamped {
+  providerId: string; state: 'closed' | 'open' | 'halfOpen'; generation: number;
+  consecutiveFailures: number; lastFailureAtMs: Maybe<number>; openUntilMs: Maybe<number>;
+  probeAttemptId: Maybe<string>;
+}
+interface PromptVariable { name: string; kind: 'string' | 'integer' | 'boolean'; required: boolean; default: Maybe<string> }
+interface PromptTemplate extends Timestamped {
+  name: string; version: number; content: string; variables: PromptVariable[]; enabled: boolean;
+}
+type PromptTemplateMeta = Omit<PromptTemplate, 'content'>;
+interface PromptRelease {
+  name: string; stableVersion: number; canaryVersion: Maybe<number>; canaryPercent: number; revision: number;
+}
+interface PromptBinding extends Timestamped {
+  id: string; sessionId: Maybe<string>; personaId: Maybe<string>;
+  templateName: string; version: Maybe<number>; vars: Record<string, Json>;
+}
+type TraceStatus = 'queued' | 'running' | 'complete' | 'error' | 'canceled' | 'degraded';
+interface TraceSummary extends Timestamped {
+  id: string; sessionId: string; status: TraceStatus; detailKept: boolean;
+  durationMs: Maybe<number>; errorCode: Maybe<string>; summary: Json; finishedAt: Maybe<ISO8601>;
+}
+interface TraceSpan extends Timestamped {
+  id: string; traceId: string; parentId: Maybe<string>; name: string;
+  startOffsetMs: number; durationMs: number; status: string; attrs: Json;
+}
+interface AttemptRecord extends Timestamped {
+  id: string; turnId: Maybe<string>; sessionId: string; providerId: string; modelId: string;
+  step: number; phase: string; retryOf: Maybe<string>; phaseState: 'reserved' | 'dispatched' | 'settled';
+  billSource: Maybe<'reported' | 'estimated' | 'notBilled'>;
+  usage: Json; quote: Json; outcome: Maybe<string>; errorCode: Maybe<string>;
+  dayKey: string; monthKey: string; reservedTokens: number; reservedMicrousd: number;
+  usedTokens: number; usedMicrousd: number;
+}
+```
+
+### curl 实测
+
+所有下列响应片段来自隔离数据目录真实服务；请求携带 `Authorization: Bearer <token>`，写入 JSON 时加 `Content-Type: application/json`。对较大的响应，下表只保留部分实际字段。
+
+| 实测请求 | HTTP | JSON 片段 |
+| --- | --- | --- |
+| `POST /api/routing-rules` | 200 | `{"id":"route_e50c204f184f4c7ebdbbace8a465bbfd","name":"Cost smoke","priority":10,"strategy":{"primary":{"providerId":"prov_mock","modelId":"lumen-mock"},"fallbacks":[],"toolLoop":null,"finalAnswer":null}}` |
+| `PATCH /api/routing-rules/route_e50c204f184f4c7ebdbbace8a465bbfd` | 200 | `{"id":"route_e50c204f184f4c7ebdbbace8a465bbfd","priority":11}` |
+| `POST /api/routing-rules/resolve` | 200 | `{"candidates":[{"providerId":"prov_mock","modelId":"lumen-mock"}],"toolLoop":null,"finalAnswer":null}` |
+| `GET /api/routing-rules/route_e50c204f184f4c7ebdbbace8a465bbfd` | 404 | `{"error":"未知的路由规则：route_e50c204f184f4c7ebdbbace8a465bbfd","code":"not_found","detail":null}` |
+| `PUT /api/budgets/session` | 200 | `{"scope":"session","limitMicrousd":1250000,"limitTokens":100000,"spentTokens":0,"reservedMicrousd":null}` |
+| `POST /api/prompt-templates` | 200 | `{"name":"cost-smoke","version":1,"enabled":false,"variables":[{"name":"who","kind":"string","required":true,"default":null}]}` |
+| `PATCH /api/prompt-templates/cost-smoke/2` | 200 | `{"name":"cost-smoke","version":2,"enabled":true}` |
+| `PUT /api/prompt-templates/cost-smoke/release` | 200 | `{"name":"cost-smoke","stableVersion":2,"revision":1}` |
+| `PUT /api/prompt-templates/cost-smoke/release` | 409 | `{"error":"模板发布 revision 不匹配","code":"conflict","detail":null}` |
+| `GET /api/prompt-templates/cost-smoke/diff?from=1&to=2` | 200 | `{"hunks":[{"header":"@@ -1 +1 @@","lines":[{"kind":"removed","text":"Hi {{who}}"},{"kind":"added","text":"Hello {{who}}"}]}]}` |
+| `POST /api/prompt-templates/preview` | 200 | `{"rendered":"Hello 世界"}` |
+| `PUT /api/prompt-bindings/sessions/s_c8aba411373d44d2841e57d3fb2fd21e` | 200 | `{"id":"pbind_3b7dc193b899411f9cb3c83afe43dc3e","templateName":"cost-smoke","version":null,"vars":{"who":"世界"}}` |
+| `DELETE /api/prompt-bindings/sessions/s_c8aba411373d44d2841e57d3fb2fd21e` | 200 | `{"ok":true,"deleted":"pbind_3b7dc193b899411f9cb3c83afe43dc3e"}` |
+| `GET /api/traces?sessionId=s_c8aba411373d44d2841e57d3fb2fd21e` | 200 | `{"nextCursor":null,"items":[{"id":"218f89b296b444718c4a76967fe1c74b","status":"complete","durationMs":943}]}` |
+| `GET /api/traces/218f89b296b444718c4a76967fe1c74b` | 200 | `{"trace":{"id":"218f89b296b444718c4a76967fe1c74b","status":"complete"},"spans":[{"name":"route","startOffsetMs":11}],"attempts":[{"id":"f223e17dd3c645448cee698a825e97f4","phaseState":"settled"}]}` |
+| `GET /api/traces?status=unknown` | 400 | `{"error":"status 须为 queued、running、complete、error、canceled 或 degraded","code":"bad_request","detail":null}` |
+| `GET /api/attempts/f223e17dd3c645448cee698a825e97f4` | 200 | `{"id":"f223e17dd3c645448cee698a825e97f4","phaseState":"settled","billSource":"reported","outcome":"ok","usedTokens":2971,"usedMicrousd":0}` |
+| `POST /api/provider-health/prov_mock/recover` | 200 | `{"providerId":"prov_mock","state":"closed","consecutiveFailures":0}` |
+| `GET /api/stats/reliability?days=7&top=10&sessionId=s_c8aba411373d44d2841e57d3fb2fd21e` | 200 | `{"turns":{"averageAttempts":1.0,"averageRetries":0.0,"byModel":[{"attempts":1,"costMicrousd":0,"modelId":"lumen-mock","providerId":"prov_mock","tokens":2971}],"completed":1,"successRate":1.0,"successes":1,"total":1}}` |
+| `POST /api/maintenance/purge` | 200 | `{"traces":0,"inflight":0,"health":0}` |
+| `POST /api/maintenance/recover` | 200 | `{"traces":0,"inflight":0,"health":0}` |

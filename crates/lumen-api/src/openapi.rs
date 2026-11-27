@@ -14,6 +14,195 @@ pub fn routes() -> Vec<Route> {
     vec![
         (
             "GET",
+            "/api/routing-rules",
+            "costReliability",
+            "列出路由规则",
+            false,
+        ),
+        (
+            "POST",
+            "/api/routing-rules",
+            "costReliability",
+            "建立路由规则",
+            false,
+        ),
+        (
+            "GET",
+            "/api/routing-rules/{id}",
+            "costReliability",
+            "查看规则详情",
+            false,
+        ),
+        (
+            "PATCH",
+            "/api/routing-rules/{id}",
+            "costReliability",
+            "更新路由规则",
+            false,
+        ),
+        (
+            "DELETE",
+            "/api/routing-rules/{id}",
+            "costReliability",
+            "删除路由规则",
+            false,
+        ),
+        (
+            "POST",
+            "/api/routing-rules/resolve",
+            "costReliability",
+            "预览路由匹配",
+            false,
+        ),
+        (
+            "GET",
+            "/api/budgets",
+            "costReliability",
+            "查询预算水位",
+            false,
+        ),
+        (
+            "PUT",
+            "/api/budgets/{scope}",
+            "costReliability",
+            "写入预算并返回水位",
+            false,
+        ),
+        (
+            "GET",
+            "/api/provider-health",
+            "costReliability",
+            "查询提供商熔断状态",
+            false,
+        ),
+        (
+            "POST",
+            "/api/provider-health/{providerId}/recover",
+            "costReliability",
+            "恢复已到期的提供商熔断",
+            false,
+        ),
+        (
+            "GET",
+            "/api/attempts",
+            "costReliability",
+            "查询尝试账本",
+            false,
+        ),
+        (
+            "GET",
+            "/api/attempts/{id}",
+            "costReliability",
+            "查看单条尝试记录",
+            false,
+        ),
+        (
+            "GET",
+            "/api/prompt-templates",
+            "costReliability",
+            "查询模板元数据及发布指针",
+            false,
+        ),
+        (
+            "POST",
+            "/api/prompt-templates",
+            "costReliability",
+            "建立模板草稿版本",
+            false,
+        ),
+        (
+            "POST",
+            "/api/prompt-templates/preview",
+            "costReliability",
+            "渲染模板预览",
+            false,
+        ),
+        (
+            "GET",
+            "/api/prompt-templates/{name}/{version}",
+            "costReliability",
+            "查看模板版本",
+            false,
+        ),
+        (
+            "PATCH",
+            "/api/prompt-templates/{name}/{version}",
+            "costReliability",
+            "设置模板版本启用状态",
+            false,
+        ),
+        (
+            "PUT",
+            "/api/prompt-templates/{name}/release",
+            "costReliability",
+            "比较修订号并更新发布指针",
+            false,
+        ),
+        (
+            "GET",
+            "/api/prompt-templates/{name}/diff",
+            "costReliability",
+            "比较两版模板",
+            false,
+        ),
+        (
+            "GET",
+            "/api/prompt-bindings",
+            "costReliability",
+            "查询模板绑定",
+            false,
+        ),
+        (
+            "PUT",
+            "/api/prompt-bindings/{scope}/{id}",
+            "costReliability",
+            "设置模板绑定",
+            false,
+        ),
+        (
+            "DELETE",
+            "/api/prompt-bindings/{scope}/{id}",
+            "costReliability",
+            "删除模板绑定",
+            false,
+        ),
+        (
+            "GET",
+            "/api/traces",
+            "costReliability",
+            "分页查询回合 Trace",
+            false,
+        ),
+        (
+            "GET",
+            "/api/traces/{id}",
+            "costReliability",
+            "查看 Trace、Span 和尝试",
+            false,
+        ),
+        (
+            "GET",
+            "/api/stats/reliability",
+            "costReliability",
+            "查看成本与可靠性汇总",
+            false,
+        ),
+        (
+            "POST",
+            "/api/maintenance/purge",
+            "costReliability",
+            "清理超过保留阈值的 Trace",
+            false,
+        ),
+        (
+            "POST",
+            "/api/maintenance/recover",
+            "costReliability",
+            "恢复遗留账本、熔断与 Trace",
+            false,
+        ),
+        (
+            "GET",
             "/api/health",
             "meta",
             "健康检查（唯一无需令牌的接口）",
@@ -453,6 +642,14 @@ pub fn document() -> Value {
                 "404": json!({"description": "资源不存在"})
             }
         });
+        if matches!(
+            (method, path),
+            ("PUT", "/api/prompt-templates/{name}/release")
+                | ("PATCH", "/api/prompt-templates/{name}/{version}")
+                | ("POST", "/api/maintenance/recover")
+        ) {
+            op["responses"]["409"] = json!({"description": "状态冲突"});
+        }
         if sse {
             op["x-sse"] = json!(true);
         }

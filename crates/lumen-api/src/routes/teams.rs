@@ -477,6 +477,7 @@ async fn drive_stream(guard: RunStream, run: Run, client: mpsc::Sender<Event>) {
         }
     };
     let terminal = ChatEvent::TurnFinished {
+        trace_id: run.root_session_id.clone(),
         session_id: run.root_session_id,
         message_id: String::new(),
         status: status.into(),
