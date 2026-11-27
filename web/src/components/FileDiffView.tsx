@@ -15,7 +15,7 @@ export function getCommittedDiff(display?: Json): CommittedFileDiff | undefined 
 export function DiffTitle({ path, added, removed, expiry }: DiffSummary & { expiry?: string }) {
   return <span className="file-diff-title">
     <code className="file-diff-path" title={path}>{path}</code>
-    <span className="file-diff-counts">{!expiry && <span aria-hidden="true">· </span>}<span className="file-diff-add">+{added}</span> <span className="file-diff-del">−{removed}</span></span>
+    <span className="file-diff-counts">{!expiry && <span aria-hidden="true">· </span>}<span className="file-diff-add">+{added}</span> <span className="file-diff-del"><span className="file-diff-minus">−</span>{removed}</span></span>
     {expiry && <span className="file-diff-expiry">{expiry}</span>}
   </span>;
 }

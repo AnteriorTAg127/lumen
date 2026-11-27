@@ -30,6 +30,8 @@
 .file-diff-counts { font: 600 12px var(--mono); white-space: nowrap; }
 .file-diff-add { color: var(--accent); }
 .file-diff-del { color: var(--danger); }
+.file-diff-minus { display: inline-block; position: relative; width: .58em; color: transparent; }
+.file-diff-minus::after { position: absolute; inset: .51em .06em auto; border-top: 1px solid var(--danger); content: ''; }
 .file-diff-expiry { margin-inline-start: auto; color: var(--muted); white-space: nowrap; }
 .file-diff { min-width: 0; }
 .file-diff-scroll { max-height: min(45dvh, 400px); overflow: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
