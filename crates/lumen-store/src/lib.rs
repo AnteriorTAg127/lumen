@@ -12,6 +12,7 @@ mod migrate_v3;
 pub mod schema;
 
 mod context;
+pub mod embeddings;
 pub mod knowledge;
 mod memory;
 mod messages;

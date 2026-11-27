@@ -24,8 +24,10 @@ use tokio::sync::mpsc;
 
 pub mod approvals;
 pub mod context;
+pub mod knowledge;
 pub mod memory;
 pub mod prompt;
+pub mod teams;
 pub mod turn;
 
 pub use approvals::{ApprovalHub, PendingApproval};

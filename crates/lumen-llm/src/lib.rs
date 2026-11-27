@@ -16,7 +16,8 @@ use futures_util::Stream;
 use lumen_core::models::{Message, ModelSpec, Provider, ProviderKind, ToolSpec};
 use lumen_core::Result;
 
-pub mod anthropic;
+mod anthropic;
+pub mod embedding;
 pub mod gemini;
 pub mod mock;
 pub mod openai;

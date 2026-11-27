@@ -14,5 +14,9 @@ serde_json.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
+pulldown-cmark = { version = "0.13.6", features = ["serde"] }
+lopdf = "0.42.0"
+zip = "7.3.0"
+quick-xml = "0.41.0"
 [dev-dependencies]
 lumen-core = { workspace = true }

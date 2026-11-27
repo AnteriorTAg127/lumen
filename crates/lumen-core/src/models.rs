@@ -1,5 +1,8 @@
 //! 领域模型：会话、消息、人设、提供商、上下文块、记忆、用量。
 
+pub mod knowledge;
+pub mod teams;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -913,7 +916,11 @@ pub struct ToolSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ToolSource {
     #[default]
     Builtin,
