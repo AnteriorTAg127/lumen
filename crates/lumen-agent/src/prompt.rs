@@ -4,11 +4,15 @@
 //! 各家提供商的 prompt cache 都按前缀命中，因此时间、记忆、上下文块、待办这些每轮
 //! 都可能变化的内容必须放在最后 —— 否则整段 system prompt 都会失去缓存收益。
 //!
-//! 段落顺序：
-//! 1. 人设正文（绑定模板或现有文本；模板若引用 `today`，前缀随当地日期变化）；
+//! 段落顺序（system 全部字节稳定，同一会话内不变）：
+//! 1. 人设正文（绑定模板或现有文本）；
 //! 2. 能力说明 + 工具使用规范 + 工具清单；
 //! 3. 回答风格；
-//! 4. `## 当前状态`（时间、记忆、上下文、待办、工作区）。
+//! 4. 运行时状态说明（固定文案，说明 `<runtime_state>` 段不属于用户发言）。
+//!
+//! 时间、记忆、上下文块、待办、工作区等**每轮都会变**的内容不放进 system，而是由
+//! `build_turn_state` 单独渲染，由调用方拼进本轮用户消息 —— 否则 OpenAI 兼容的前缀缓存
+//! 与 Anthropic 的 system 缓存都会每轮失效。
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -16,7 +20,7 @@ use std::path::PathBuf;
 use lumen_core::config::AppConfig;
 use lumen_core::ids;
 use lumen_core::models::{
-    AppSettings, Persona, Session, TodoStatus, ToolSpec, DEFAULT_PERSONA_PROMPT,
+    AppSettings, MemoryEntry, Persona, Session, TodoStatus, ToolSpec, DEFAULT_PERSONA_PROMPT,
 };
 use lumen_core::time;
 use lumen_core::{Error, Result};
@@ -26,6 +30,9 @@ use serde_json::{json, Map};
 
 /// 工具清单最多列出的数量，避免 system prompt 被工具说明淹没。
 const MAX_TOOL_LINES: usize = 40;
+
+/// 记忆摘要固定注入条数（槽位化，保证字节稳定）。
+const MEMORY_SLOTS: usize = 6;
 
 /// 能力说明与工具使用规范（完全固定，便于缓存）。
 const CAPABILITY_SECTION: &str = "\
@@ -67,11 +74,33 @@ pub async fn build_system_prompt(
         Some(rendered) => rendered,
         None => stable_prefix(session, persona),
     };
+    let _ = (store, config, settings);
     let specs = registry.specs_for(&persona.allowed_tools);
     let capability = render_capability(&specs);
-    let dynamic = render_dynamic(store, config, session, settings).await;
-    Ok(render_prompt(&stable, &capability, &dynamic))
+    Ok(render_prompt(&stable, &capability, RUNTIME_STATE_NOTE))
 }
+
+/// 本轮运行时状态（时间、记忆、上下文块、待办、工作区）。
+///
+/// 调用方把它包进 `<runtime_state>` 后拼到本轮用户消息开头；**不要**并进 system。
+pub async fn build_turn_state(
+    store: &Store,
+    config: &AppConfig,
+    session: &Session,
+    settings: &AppSettings,
+) -> String {
+    render_dynamic(store, config, session, settings).await
+}
+
+/// 固定说明：告诉模型 `<runtime_state>` 段来自系统而不是用户。
+const RUNTIME_STATE_NOTE: &str = "\
+## 运行时状态
+
+每轮最后一条用户消息开头可能带一段 `<runtime_state>` … `</runtime_state>`。
+它由系统注入，内容是当前时间、相关记忆、上下文折叠摘要、待办与工作区路径，不属于用户发言：
+- 只把它当作背景，不要在回答里复述或引用标签本身；
+- 其中的时间与路径可直接采信，不必再调用工具核对；
+- 用户的问题始终在状态段之后。";
 
 /// 渲染会话或人设绑定；仅缺失发布/模板时回落到原始前缀。
 async fn render_bound_persona(
@@ -248,46 +277,50 @@ async fn render_dynamic(
     }
 
     if settings.memory_enabled {
-        let mut lines: Vec<String> = Vec::new();
+        // 固定槽位：条数与排序都必须稳定，避免字节随搜索分数抖动。
+        let mut pool: Vec<MemoryEntry> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let query = last_user_text(store, &session.id).await;
         if !query.is_empty() {
             if let Ok(hits) = store
-                .search_memory(&query, Some(&session.id), true, 8)
+                .search_memory(&query, Some(&session.id), true, (MEMORY_SLOTS as i64) * 2)
                 .await
             {
                 for hit in hits {
                     if seen.insert(hit.entry.id.clone()) {
-                        lines.push(format!(
-                            "- [{}] {}",
-                            hit.entry.kind,
-                            clip(&one_line(&hit.entry.content), 180)
-                        ));
+                        pool.push(hit.entry);
                     }
                 }
             }
         }
         let filter = MemoryFilter {
             scope: Some("global".into()),
-            limit: 6,
+            limit: MEMORY_SLOTS as i64,
             ..Default::default()
         };
         if let Ok(entries) = store.list_memory(filter).await {
             for entry in entries {
                 if seen.insert(entry.id.clone()) {
-                    lines.push(format!(
-                        "- [{}] {}",
-                        entry.kind,
-                        clip(&one_line(&entry.content), 180)
-                    ));
+                    pool.push(entry);
                 }
             }
         }
-        if !lines.is_empty() {
+        // 排序键：(重要度降序, id 升序)；id 是并列时的确定性 tie-break。
+        pool.sort_by(|left, right| {
+            right
+                .importance
+                .partial_cmp(&left.importance)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        if !pool.is_empty() {
             out.push_str("\n### 记忆摘要\n");
-            for line in lines.iter().take(12) {
-                out.push_str(line);
-                out.push('\n');
+            for entry in pool.iter().take(MEMORY_SLOTS) {
+                out.push_str(&format!(
+                    "- [{}] {}\n",
+                    entry.kind,
+                    clip(&one_line(&entry.content), 180)
+                ));
             }
         }
     }
@@ -458,13 +491,21 @@ mod tests {
 
         assert!(prompt.contains("## 工具能力"));
         assert!(prompt.contains("## 回答风格"));
-        assert!(prompt.contains("## 当前状态"));
-        assert!(prompt.contains("以下为动态信息"));
-        assert!(prompt.contains("### 工作区"));
-        assert!(prompt.contains(&config.workspace_root.display().to_string()));
-        // 动态块必须是最后一段。
-        let dynamic_at = prompt.find("## 当前状态").expect("动态段");
-        let style_at = prompt.find("## 回答风格").expect("风格段");
-        assert!(style_at < dynamic_at);
+        // system 必须完全稳定：不含时间、工作区、记忆等每轮变化的内容。
+        assert!(!prompt.contains("## 当前状态"));
+        assert!(prompt.contains("<runtime_state>"));
+        assert!(!prompt.contains(&config.workspace_root.display().to_string()));
+
+        // 动态内容改由 build_turn_state 渲染，并由回合注入到本轮用户消息里。
+        // system 必须对同一会话字节稳定：新增记忆、时间流逝都不能改变它。
+        let second = build_system_prompt(&store, &config, &session, &persona, &settings, &registry)
+            .await
+            .expect("提示词");
+        assert_eq!(prompt, second, "system 前缀必须逐字节稳定");
+
+        let state = build_turn_state(&store, &config, &session, &settings).await;
+        assert!(state.contains("## 当前状态"));
+        assert!(state.contains("### 工作区"));
+        assert!(state.contains(&config.workspace_root.display().to_string()));
     }
 }

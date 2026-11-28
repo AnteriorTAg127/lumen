@@ -1,4 +1,4 @@
-use lumen_agent::prompt::build_system_prompt;
+use lumen_agent::prompt::{build_system_prompt, build_turn_state};
 use lumen_core::config::AppConfig;
 use lumen_core::models::cost::{PromptRelease, PromptTemplate, PromptVariable, VarType};
 use lumen_core::models::{AppSettings, Persona, Session};
@@ -105,6 +105,10 @@ impl Fixture {
         .await
     }
 
+    async fn turn_state(&self, session: &Session) -> String {
+        build_turn_state(&self.store, &self.config, session, &self.settings).await
+    }
+
     async fn corrupt_text(&self, sql: &'static str, value: &str) {
         // The public writes reject bad inputs. Simulate stale/corrupt persisted data.
         let value = value.to_owned();
@@ -155,9 +159,14 @@ async fn published_session_binding_renders_and_preserves_section_boundaries() {
     assert!(!prompt.contains(ORIGINAL));
     let capability = prompt.find("\n## 工具能力\n").unwrap();
     let style = prompt.find("\n## 回答风格\n").unwrap();
-    let dynamic = prompt.find("\n## 当前状态\n").unwrap();
-    let workspace = prompt.find("\n### 工作区\n").unwrap();
-    assert!(capability < style && style < dynamic && dynamic < workspace);
+    // system 保持字节稳定：动态状态不再出现在 system 里。
+    assert!(!prompt.contains("\n## 当前状态\n"));
+    assert!(capability < style);
+
+    let state = fixture.turn_state(&session).await;
+    let dynamic = state.find("## 当前状态").unwrap();
+    let workspace = state.find("### 工作区").unwrap();
+    assert!(dynamic < workspace);
 }
 
 #[tokio::test]

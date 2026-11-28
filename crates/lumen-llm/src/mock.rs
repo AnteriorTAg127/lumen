@@ -23,13 +23,12 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
             .iter()
             .map(|m| m.estimate_tokens())
             .sum();
-        // 多轮对话时模拟前缀缓存命中：真实提供商由服务端返回 cached_tokens，
-        // 这里按历史长度估一个比例，让离线演示也能看到缓存命中率与成本曲线。
-        let cached_tokens = if req.messages.len() > 2 {
-            ((system_tokens + history_tokens) * 3) / 5
-        } else {
-            0
-        };
+        // 模拟真实的前缀缓存：按「与本会话上一次请求的公共前缀」计算命中 token。
+        //
+        // 这一步不是随便估比例：它真的会随前缀稳定性变化——system 里塞了时间/记忆
+        // 的话会话键每轮都变，命中率立刻归零；system 稳定、历史只追加时命中率很高。
+        // 真实提供商由服务端返回 cached_tokens，这里只是让离线演示也有可验证的行为。
+        let cached_tokens = simulate_prefix_cache(&req, system_tokens);
         let mut usage = Usage {
             prompt_tokens: system_tokens + history_tokens,
             cached_tokens,
@@ -69,7 +68,7 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
             .iter()
             .rev()
             .find(|m| m.role == Role::User)
-            .map(|m| m.text())
+            .map(|m| strip_runtime_state(&m.text()))
             .unwrap_or_default();
 
         // 2. 时间感知演示。
@@ -265,6 +264,55 @@ fn image_digest(req: &ChatRequest) -> Option<String> {
     ))
 }
 
+/// 逐会话记录上一条请求的消息哈希，用于估算前缀缓存命中。
+fn simulate_prefix_cache(req: &ChatRequest, system_tokens: u32) -> u32 {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static TABLE: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    // 会话键 = system 指纹 + 第一条消息（会话的第一个用户输入）。
+    let system_hash = fnv1a(req.system.as_bytes());
+    let first = req
+        .messages
+        .first()
+        .map(|message| strip_runtime_state(&message.text()))
+        .unwrap_or_default();
+    let key = format!("{system_hash:016x}:{:016x}", fnv1a(first.as_bytes()));
+
+    let current: Vec<String> = req
+        .messages
+        .iter()
+        .map(|message| format!("{}:{}", message.role.as_str(), message.text()))
+        .collect();
+
+    let mut guard = table.lock().unwrap_or_else(|poison| poison.into_inner());
+    let previous = guard.insert(key, current.clone());
+    let Some(previous) = previous else {
+        return 0;
+    };
+    // 公共前缀（不含最后一条：它是本轮新内容，不可能已被缓存）。
+    let limit = current.len().saturating_sub(1);
+    let mut cached = system_tokens;
+    for index in 0..limit.min(previous.len()) {
+        if previous[index] != current[index] {
+            break;
+        }
+        cached += req.messages[index].estimate_tokens();
+    }
+    cached
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 fn compose_reply(req: &ChatRequest, user_text: &str) -> String {
     let tool_count = req.tools.len();
     let mut out = String::new();
@@ -301,6 +349,24 @@ fn compose_reply(req: &ChatRequest, user_text: &str) -> String {
 
 fn has_tool(req: &ChatRequest, name: &str) -> bool {
     req.tools.iter().any(|t| t.name == name)
+}
+
+/// 去掉系统注入的 `<runtime_state>` 段：那是背景信息，不是用户发言。
+fn strip_runtime_state(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<runtime_state>") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find("</runtime_state>") {
+            Some(end) => rest = &rest[start + end + "</runtime_state>".len()..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
 }
 
 fn wants_time(text: &str) -> bool {

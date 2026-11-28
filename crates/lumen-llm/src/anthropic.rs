@@ -277,6 +277,12 @@ fn build_body(req: &ChatRequest) -> Value {
         }
     }
 
+    if req.enable_cache {
+        // 滚动断点：打在「上一条消息」的末尾，下一轮之前的内容全部命中缓存，
+        // 只有本轮新增的尾部需要重算。
+        add_rolling_breakpoint(&mut messages);
+    }
+
     let mut body = json!({
         "model": req.model.id,
         "messages": messages,
@@ -320,6 +326,29 @@ fn build_body(req: &ChatRequest) -> Value {
     }
 
     body
+}
+
+/// 把缓存断点打在倒数第二条消息的最后一个可缓存块上（三断点策略的第三个）。
+fn add_rolling_breakpoint(messages: &mut [Value]) {
+    let Some(index) = messages.len().checked_sub(2) else {
+        return;
+    };
+    let Some(blocks) = messages[index]
+        .get_mut("content")
+        .and_then(|content| content.as_array_mut())
+    else {
+        return;
+    };
+    for block in blocks.iter_mut().rev() {
+        let kind = block
+            .get("type")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        if matches!(kind, "text" | "tool_result" | "tool_use" | "image") {
+            block["cache_control"] = json!({ "type": "ephemeral" });
+            return;
+        }
+    }
 }
 
 /// Anthropic 要求 user/assistant 交替；把连续同角色消息的 content 块合并。

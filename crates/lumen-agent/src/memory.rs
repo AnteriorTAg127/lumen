@@ -22,9 +22,12 @@ const EXTRACT_SYSTEM: &str = "\
 
 规则：
 - 只抽稳定、可复用、对后续工作有用的信息；寒暄、临时状态、对本次回答的复述都不要。
+- **不要记录一次性的观察**：目录当前为空、命令输出、某次查询结果、工具调用过程——这些下轮就可能失效，一律跳过。
+- **不要记录助手自己的身份设定或自我介绍**（人设里已经写了）。
+- 同一件事只输出一条；同义改写不要重复输出。
 - fact=客观事实，preference=用户偏好，decision=已定方案，insight=结论/经验，task=待办。
-- importance 取 0.0-1.0：长期偏好和关键决定高，一次性的小事实低。
-- 最多 6 条；没有值得记的就输出 []。";
+- importance 取 0.0-1.0：长期偏好和关键决定高（≥0.6），一次性小事实低（<0.4 就别输出）。
+- 最多 4 条；没有值得记的就输出 []。";
 
 /// LLM 返回的单条记忆（宽松解析）。
 #[derive(Debug, Clone, Deserialize)]
@@ -43,7 +46,26 @@ fn default_importance() -> f64 {
     0.5
 }
 
-/// 从对话中抽取记忆，返回写入条数；解析失败返回 0。
+/// 从一段对话片段中抽取记忆（多轮拼接后的文本），返回写入条数。
+///
+/// `min_importance` 用于丢弃低价值碎片（默认取设置里的 `memory_min_importance`）。
+pub async fn extract_transcript(
+    store: &Store,
+    provider: &Provider,
+    model: &ModelSpec,
+    session_id: &str,
+    transcript: &str,
+    min_importance: f64,
+) -> Result<usize> {
+    let transcript = transcript.trim();
+    if transcript.is_empty() {
+        return Ok(0);
+    }
+    let body = tokens::truncate_middle(transcript, 4000, "…");
+    persist_memories(store, provider, model, session_id, &body, min_importance).await
+}
+
+/// 从单轮问答中抽取记忆（保留给测试与单轮场景）。
 pub async fn extract_memories(
     store: &Store,
     provider: &Provider,
@@ -67,8 +89,20 @@ pub async fn extract_memories(
         tokens::truncate_middle(user_text, 1200, "…"),
         tokens::truncate_middle(assistant_text, 1200, "…")
     );
+    persist_memories(store, provider, model, session_id, &body, 0.0).await
+}
+
+/// 真正发请求并把结果写库。
+async fn persist_memories(
+    store: &Store,
+    provider: &Provider,
+    model: &ModelSpec,
+    session_id: &str,
+    body: &str,
+    min_importance: f64,
+) -> Result<usize> {
     let mut message = Message::new(session_id, 1, Role::User);
-    message.parts.push(ContentPart::text(body));
+    message.parts.push(ContentPart::text(body.to_string()));
     message.token_estimate = message.estimate_tokens();
 
     let request = ChatRequest {
@@ -106,7 +140,11 @@ pub async fn extract_memories(
     let mut written = 0usize;
     for item in memories {
         let content = item.content.trim();
-        if content.is_empty() {
+        if content.chars().count() < 6 {
+            continue;
+        }
+        let importance = item.importance.clamp(0.0, 1.0);
+        if importance < min_importance {
             continue;
         }
         let entry = MemoryEntry {
@@ -122,7 +160,7 @@ pub async fn extract_memories(
                 .filter(|tag| !tag.is_empty())
                 .take(8)
                 .collect(),
-            importance: item.importance.clamp(0.0, 1.0),
+            importance,
             source_session_id: Some(session_id.to_string()),
             source_message_id: None,
             hit_count: 0,

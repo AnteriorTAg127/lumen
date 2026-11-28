@@ -211,6 +211,16 @@ async fn drive(
         &svc.registry,
     )
     .await?;
+    // 运行时状态不进 system：拼到本轮第一条用户消息最前面，保持 system 与历史前缀字节稳定。
+    let turn_state = prompt::build_turn_state(&svc.store, &svc.config, &session, &settings).await;
+    let state_block = if turn_state.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<runtime_state>\n{}\n</runtime_state>\n\n",
+            turn_state.trim()
+        )
+    };
     let tool_specs = svc.registry.specs_for(&persona.allowed_tools);
 
     let max_steps = (settings.max_turn_steps as usize).clamp(1, MAX_STEPS_CAP);
@@ -265,11 +275,20 @@ async fn drive(
         let history = svc.store.visible_messages(&session_id).await?;
         let tools_available = !force_final && !tool_specs.is_empty() && step + 1 < max_steps;
         let (_, model) = plan.first(ChainPlan::phase(step, tools_available))?;
+        let used_provider_id = last_target.0.id.clone();
+        let used_model_id = model.id.clone();
+        let mut outbound = history;
+        if step == 0 && !state_block.is_empty() {
+            if let Some(last) = outbound.last_mut() {
+                last.parts.insert(0, ContentPart::text(state_block.clone()));
+                last.token_estimate = last.estimate_tokens();
+            }
+        }
         let request = ChatRequest {
             provider: last_target.0.clone(),
             model: model.clone(),
             system: system.clone(),
-            messages: history,
+            messages: outbound,
             tools: if tools_available {
                 tool_specs.clone()
             } else {
@@ -462,6 +481,20 @@ async fn drive(
             usage: step_usage.clone(),
         })
         .await;
+        // 统计口径：每个远程步都记一条，供 /api/stats 与预算复盘使用。
+        let event = svc
+            .store
+            .new_usage_event(
+                &session_id,
+                Some(assistant.id.clone()),
+                &used_provider_id,
+                &used_model_id,
+                &step_usage,
+            )
+            .await;
+        if let Err(err) = svc.store.insert_usage_event(event).await {
+            tracing::warn!(error = %err, "用量事件写入失败");
+        }
         last_assistant = Some(assistant.clone());
 
         if calls.is_empty() {
@@ -621,36 +654,95 @@ async fn drive(
         }
     }
 
-    // ---- 9. 记忆提取 ---------------------------------------------------
+    // ---- 9. 记忆提取（降频：累计 N 轮 / 空闲 5 分钟 / 刚折叠过）---------
     if !canceled && settings.memory_auto_extract && provider.kind != ProviderKind::Mock {
-        let started = tokio::time::Instant::now();
-        let assistant_text = final_message.text();
-        let result = crate::memory::extract_memories(
-            &svc.store,
-            &provider,
-            &model,
-            &session_id,
-            &user_message.text(),
-            &assistant_text,
-        )
-        .await;
-        trace.span(
-            "memory",
-            started,
-            if result.is_ok() { "ok" } else { "error" },
-            serde_json::json!({}),
-        );
-        match result {
-            Ok(count) if count > 0 => {
-                if let Ok(status) = manager
-                    .status_with_system(&session_id, Some(system_tokens))
-                    .await
-                {
-                    sink.send(context_event(&status)).await;
+        let memory_seq = session
+            .meta
+            .get("memorySeq")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let idle_secs = session
+            .last_message_at
+            .as_deref()
+            .and_then(time::parse_iso)
+            .map(|at| (chrono::Utc::now() - at).num_seconds().max(0))
+            .unwrap_or(0);
+
+        let backlog: Vec<lumen_core::models::Message> = svc
+            .store
+            .visible_messages(&session_id)
+            .await?
+            .into_iter()
+            .filter(|message| message.seq > memory_seq)
+            .collect();
+        let user_turns = backlog
+            .iter()
+            .filter(|message| message.role == lumen_core::models::Role::User)
+            .count() as i64;
+
+        let folded = !created_blocks.is_empty();
+        let due = memory_due(user_turns, idle_secs, folded, settings.memory_extract_every);
+        if due {
+            let mut transcript = String::new();
+            for message in &backlog {
+                let text = message.text();
+                if text.trim().is_empty() {
+                    continue;
+                }
+                let speaker = match message.role {
+                    lumen_core::models::Role::User => "用户",
+                    lumen_core::models::Role::Assistant => "助手",
+                    lumen_core::models::Role::System => "系统",
+                    lumen_core::models::Role::Tool => "工具",
+                };
+                transcript.push_str(&format!("【{speaker}】{text}\n"));
+                if transcript.chars().count() > 4000 {
+                    break;
                 }
             }
-            Ok(_) => {}
-            Err(err) => tracing::warn!(error = %err, "记忆提取失败"),
+
+            let started = tokio::time::Instant::now();
+            let result = crate::memory::extract_transcript(
+                &svc.store,
+                &provider,
+                &model,
+                &session_id,
+                &transcript,
+                settings.memory_min_importance,
+            )
+            .await;
+            trace.span(
+                "memory",
+                started,
+                if result.is_ok() { "ok" } else { "error" },
+                serde_json::json!({ "turns": user_turns, "idleSecs": idle_secs, "folded": folded }),
+            );
+            match result {
+                Ok(count) => {
+                    if let Some(last_user) = backlog
+                        .iter()
+                        .rev()
+                        .find(|message| message.role == lumen_core::models::Role::User)
+                    {
+                        let mut updated_session = session.clone();
+                        updated_session.meta["memorySeq"] = Value::from(last_user.seq);
+                        updated_session.meta["memoryAt"] = Value::from(time::now_iso());
+                        if let Ok(updated) = svc.store.update_session(updated_session).await {
+                            sink.send(ChatEvent::SessionUpdated { session: updated })
+                                .await;
+                        }
+                    }
+                    if count > 0 {
+                        if let Ok(status) = manager
+                            .status_with_system(&session_id, Some(system_tokens))
+                            .await
+                        {
+                            sink.send(context_event(&status)).await;
+                        }
+                    }
+                }
+                Err(err) => tracing::warn!(error = %err, "记忆提取失败"),
+            }
         }
     }
 
@@ -1513,5 +1605,46 @@ mod tests {
             effective_approval_mode(ApprovalMode::ReadOnly, &persona),
             ApprovalMode::ReadOnly
         );
+    }
+}
+
+/// 记忆抽取的触发判定：攒够轮数、空闲够久、或刚发生折叠时整理一次。
+///
+/// 旧实现每回合都调用一次模型抽取，长会话下这部分开销能占到总消耗的三成；
+/// 现在默认每 4 轮一次，并在「用户离开一会儿回来」或「刚折叠过上下文」时补一次。
+pub fn memory_due(user_turns: i64, idle_secs: i64, folded: bool, every: u32) -> bool {
+    let every = i64::from(every.max(1));
+    if user_turns <= 0 {
+        return false;
+    }
+    user_turns >= every || idle_secs >= MEMORY_IDLE_SECS || folded
+}
+
+/// 空闲多久算「上一个话题告一段落」。
+pub const MEMORY_IDLE_SECS: i64 = 300;
+
+#[cfg(test)]
+mod memory_cadence_tests {
+    use super::{memory_due, MEMORY_IDLE_SECS};
+
+    #[test]
+    fn waits_for_enough_turns() {
+        assert!(!memory_due(1, 0, false, 4));
+        assert!(!memory_due(3, 0, false, 4));
+        assert!(memory_due(4, 0, false, 4));
+        assert!(memory_due(9, 0, false, 4));
+    }
+
+    #[test]
+    fn idle_break_triggers_early() {
+        assert!(memory_due(1, MEMORY_IDLE_SECS, false, 4));
+        assert!(!memory_due(1, MEMORY_IDLE_SECS - 1, false, 4));
+        // 没有任何新内容时不该抽取。
+        assert!(!memory_due(0, 10_000, true, 4));
+    }
+
+    #[test]
+    fn compaction_triggers_consolidation() {
+        assert!(memory_due(2, 0, true, 4));
     }
 }
