@@ -153,11 +153,7 @@ async fn create_memory(
         expires_at: util::non_empty(input.expires_at),
     };
     // 走合并写入：同一事实（近义改写）落成一条，避免列表里出现多条近似记忆。
-    let saved = state
-        .store
-        .upsert_memory_by_content(entry)
-        .await
-        .api()?;
+    let saved = state.store.upsert_memory_by_content(entry).await.api()?;
     Ok(Json(saved))
 }
 
