@@ -152,7 +152,12 @@ async fn create_memory(
         updated_at: now,
         expires_at: util::non_empty(input.expires_at),
     };
-    let saved = state.store.insert_memory(entry).await.api()?;
+    // 走合并写入：同一事实（近义改写）落成一条，避免列表里出现多条近似记忆。
+    let saved = state
+        .store
+        .upsert_memory_by_content(entry)
+        .await
+        .api()?;
     Ok(Json(saved))
 }
 
