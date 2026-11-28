@@ -17,12 +17,14 @@ use lumen_core::models::{Message, ModelSpec, Provider, ProviderKind, ToolSpec};
 use lumen_core::Result;
 
 mod anthropic;
+pub mod discover;
 pub mod embedding;
 pub mod gemini;
 pub mod mock;
 pub mod openai;
 pub mod util;
 
+pub use discover::{discover_models, DiscoveredModel};
 pub use util::{default_base_url, http_client};
 
 /// 一次补全请求。系统提示单独传递，便于维持稳定前缀（缓存命中）。
