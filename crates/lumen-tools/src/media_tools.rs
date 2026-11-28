@@ -1,4 +1,4 @@
-//! 生成类工具：图像 / 音乐 / 视频。
+//! 生成类工具：图像 / 音乐 / 语音 / 视频。
 //!
 //! 三者都是「读能力模型绑定 → 调适配器 → 落盘 → 排版返回」，差别只在参数与文案，
 //! 所以共用一套骨架（[`binding_for`] / [`save_asset`]），避免三份几乎相同的胶水代码。
@@ -14,11 +14,12 @@ use lumen_core::models::{ModelModality, Provider, ToolSource, ToolSpec};
 use lumen_core::{Error, Result};
 use lumen_llm::image::{generate_images, ImageRequest};
 use lumen_llm::media::{generate_media, GeneratedMedia, MediaKind, MediaRequest};
+use lumen_llm::speech::{generate_speech, SpeechRequest};
 use serde_json::{json, Value};
 
 use crate::{
-    arg_i64, arg_str, integer_prop, object_schema, require_str, string_prop, Tool, ToolContext,
-    ToolOutput, ToolRegistry,
+    arg_i64, arg_str, bool_prop, integer_prop, object_schema, require_str, string_prop, Tool,
+    ToolContext, ToolOutput, ToolRegistry,
 };
 
 /// 图像张数上限：一次 4 张已经够排版，再多只是烧钱。
@@ -30,6 +31,7 @@ pub fn register(reg: &mut ToolRegistry) {
     reg.register(Arc::new(ImageGenerate));
     reg.register(Arc::new(MusicGenerate));
     reg.register(Arc::new(VideoGenerate));
+    reg.register(Arc::new(AudioGenerate));
 }
 
 // ---------------------------------------------------------------------------
@@ -46,6 +48,8 @@ fn image_spec() -> ToolSpec {
             json!({
                 "prompt": string_prop("画面描述：主体、风格、构图、光线，越具体越好"),
                 "size": string_prop("尺寸，例如 1024x1024；留空由模型决定"),
+                "aspect_ratio": string_prop("画幅比例，例如 16:9 / 1:1 / 9:16；留空由模型决定"),
+                "format": string_prop("输出格式：png 或 jpeg；留空由模型决定"),
                 "count": integer_prop("生成张数，1–4，默认 1"),
             }),
             &["prompt"],
@@ -71,7 +75,9 @@ impl Tool for ImageGenerate {
                 "count 只支持 1–{MAX_IMAGES}，收到 {count}"
             )));
         }
-        let size = clean_opt(arg_str(&args, &["size", "resolution"]));
+        let size = clean_opt(arg_str(&args, &["size"]));
+        let aspect_ratio = clean_opt(arg_str(&args, &["aspect_ratio", "ratio"]));
+        let format = clean_opt(arg_str(&args, &["format"]));
 
         let (provider, model_id) = binding_for(ctx, ModelModality::Image).await?;
         let images = generate_images(
@@ -81,6 +87,8 @@ impl Tool for ImageGenerate {
                 prompt: prompt.clone(),
                 size,
                 count: u32::try_from(count).unwrap_or(1),
+                aspect_ratio,
+                format,
             },
         )
         .await?;
@@ -94,7 +102,7 @@ impl Tool for ImageGenerate {
         for (index, image) in images.into_iter().enumerate() {
             if let Some(bytes) = image.bytes {
                 let mime = image.mime.unwrap_or_else(|| "image/png".to_string());
-                let path = save_asset(ctx, &bytes, &mime, &prompt, index).await?;
+                let path = save_asset(ctx, &bytes, &mime, None, &prompt, index).await?;
                 lines.push(format!(
                     "{}. 保存到 {path}（{}）",
                     index + 1,
@@ -162,6 +170,7 @@ impl Tool for MusicGenerate {
                 duration_secs: duration,
                 size: None,
                 lyrics,
+                ..Default::default()
             },
         )
         .await?;
@@ -179,7 +188,11 @@ fn video_spec() -> ToolSpec {
             json!({
                 "prompt": string_prop("画面描述：镜头运动、主体、场景、风格"),
                 "duration": integer_prop("时长（秒），1–60；留空由模型决定"),
-                "size": string_prop("分辨率，例如 1280x720；留空由模型决定"),
+                "size": string_prop("分辨率，例如 1280x720；留空由模型决定（MiniMax 认 480P / 768P / 2K）"),
+                "resolution": string_prop("清晰度档位：480P / 768P / 2K（MiniMax H3 用这个而不是 size）"),
+                "ratio": string_prop("画幅比例，例如 16:9 / 9:16 / 1:1；文生视频不能留 adaptive"),
+                "image_url": string_prop("首帧图片 URL：给了就是图生视频"),
+                "generate_audio": bool_prop("是否带音轨（MiniMax 默认 true）"),
             }),
             &["prompt"],
         ),
@@ -198,7 +211,11 @@ impl Tool for VideoGenerate {
     async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let prompt = require_str(&args, &["prompt"])?;
         let duration = duration_arg(&args, 1, 60)?;
-        let size = clean_opt(arg_str(&args, &["size", "resolution"]));
+        let size = clean_opt(arg_str(&args, &["size"]));
+        let resolution = clean_opt(arg_str(&args, &["resolution"]));
+        let ratio = clean_opt(arg_str(&args, &["ratio", "aspect_ratio"]));
+        let image_url = clean_opt(arg_str(&args, &["image_url", "first_frame_url"]));
+        let generate_audio = args.get("generate_audio").and_then(Value::as_bool);
 
         let (provider, model_id) = binding_for(ctx, ModelModality::Video).await?;
         let media = generate_media(
@@ -210,10 +227,78 @@ impl Tool for VideoGenerate {
                 duration_secs: duration,
                 size,
                 lyrics: None,
+                ratio,
+                resolution,
+                image_url,
+                generate_audio,
             },
         )
         .await?;
         render_media(ctx, MediaKind::Video, &provider, &model_id, media, &prompt).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 语音
+// ---------------------------------------------------------------------------
+
+struct AudioGenerate;
+
+fn audio_spec() -> ToolSpec {
+    ToolSpec {
+        name: "audio_generate".to_string(),
+        description: "用「设置 → 能力模型 → 语音模型」里绑定的模型把文字读成音频（TTS）。音频保存到工作区 generated/ 目录，返回文件路径。".to_string(),
+        parameters: object_schema(
+            json!({
+                "text": string_prop("要朗读的文字：句子之间用标点断句，长文会被上游截断"),
+                "voice": string_prop("音色 id，例如 MiniMax 的 female-shaonv / male-qn-qingse，或 OpenAI 的 alloy / verse；留空用上游默认"),
+                "format": string_prop("音频格式：mp3 / wav / flac / ogg；留空用上游默认"),
+            }),
+            &["text"],
+        ),
+        read_only: false,
+        dangerous: false,
+        source: ToolSource::Builtin,
+    }
+}
+
+#[async_trait]
+impl Tool for AudioGenerate {
+    fn spec(&self) -> ToolSpec {
+        audio_spec()
+    }
+
+    async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let text = require_str(&args, &["text", "prompt"])?;
+        if text.trim().is_empty() {
+            return Err(Error::bad_request("text 不能为空白"));
+        }
+        let voice = clean_opt(arg_str(&args, &["voice", "voice_id"]));
+        let format = clean_opt(arg_str(&args, &["format"]));
+
+        let (provider, model_id) = binding_for(ctx, ModelModality::Audio).await?;
+        let media = generate_speech(
+            &provider,
+            &model_id,
+            SpeechRequest {
+                text: text.clone(),
+                voice,
+                format,
+            },
+        )
+        .await?;
+        // 文件名用正文前若干字做种子，方便在 generated/ 里认出是哪一句。
+        let seed: String = text.chars().take(24).collect();
+        render_asset(
+            ctx,
+            "语音",
+            "audio/mpeg",
+            &provider,
+            &model_id,
+            media,
+            &seed,
+        )
+        .await
     }
 }
 
@@ -258,6 +343,28 @@ async fn render_media(
         MediaKind::Music => "音乐",
         MediaKind::Video => "视频",
     };
+    render_asset(
+        ctx,
+        label,
+        kind.default_mime(),
+        provider,
+        model_id,
+        media,
+        prompt,
+    )
+    .await
+}
+
+/// 落盘 + 排版：图像/音乐/语音/视频共用。`fallback_mime` 只在裸字节没带类型时兜底。
+async fn render_asset(
+    ctx: &ToolContext,
+    label: &str,
+    fallback_mime: &str,
+    provider: &Provider,
+    model_id: &str,
+    media: GeneratedMedia,
+    prompt: &str,
+) -> Result<ToolOutput> {
     let mut lines = vec![format!("已生成{label}（{} / {model_id}）", provider.name)];
     let mut display = json!({
         "model": model_id,
@@ -265,10 +372,9 @@ async fn render_media(
         "meta": media.meta,
     });
     if let Some(bytes) = media.bytes {
-        let mime = media
-            .mime
-            .unwrap_or_else(|| kind.default_mime().to_string());
-        let path = save_asset(ctx, &bytes, &mime, prompt, 0).await?;
+        let mime = media.mime.unwrap_or_else(|| fallback_mime.to_string());
+        let ext = media.ext.clone();
+        let path = save_asset(ctx, &bytes, &mime, ext.as_deref(), prompt, 0).await?;
         lines.push(format!("保存到 {path}（{}）", human_size(bytes.len())));
         display["path"] = json!(path);
         display["mime"] = json!(mime);
@@ -291,6 +397,7 @@ async fn save_asset(
     ctx: &ToolContext,
     bytes: &[u8],
     mime: &str,
+    ext: Option<&str>,
     seed: &str,
     index: usize,
 ) -> Result<String> {
@@ -298,7 +405,9 @@ async fn save_asset(
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|err| Error::tool(format!("无法创建生成目录 {}：{err}", dir.display())))?;
-    let ext = extension_for(mime);
+    let ext = ext
+        .map(sanitize_ext)
+        .unwrap_or_else(|| extension_for(mime).to_string());
     let file = dir.join(format!(
         "{}-{}.{ext}",
         timestamp(),
@@ -315,6 +424,23 @@ fn relative_path(root: &Path, file: &Path) -> String {
         .unwrap_or(file)
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+/// 上游给的扩展名来自 JSON，落盘前只放行 `[a-z0-9]{1,5}`。
+fn sanitize_ext(ext: &str) -> String {
+    let trimmed: String = ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(5)
+        .collect();
+    if trimmed.is_empty() {
+        "bin".to_string()
+    } else {
+        trimmed
+    }
 }
 
 /// MIME → 扩展名；认不出来就 `.bin`，宁可给个奇怪后缀也不要瞎猜格式。
@@ -434,13 +560,37 @@ mod tests {
 
     #[test]
     fn specs_are_write_tools_with_required_prompt() {
-        for spec in [image_spec(), music_spec(), video_spec()] {
+        for spec in [image_spec(), music_spec(), video_spec(), audio_spec()] {
             assert!(!spec.read_only, "{} 会写文件", spec.name);
             assert!(!spec.dangerous, "{} 不碰系统", spec.name);
             assert!(matches!(spec.source, ToolSource::Builtin));
             let required = spec.parameters["required"].as_array().expect("required");
-            assert_eq!(required, &vec![json!("prompt")], "{}", spec.name);
+            // 语音的必填参数叫 text（它不是「描述」而是正文），其余三个是 prompt。
+            let expected = if spec.name == "audio_generate" {
+                json!("text")
+            } else {
+                json!("prompt")
+            };
+            assert_eq!(required, &vec![expected], "{}", spec.name);
         }
+    }
+
+    #[tokio::test]
+    async fn unbound_audio_capability_points_to_settings() {
+        let err = AudioGenerate
+            .call(&ctx(), json!({ "text": "你好，世界" }))
+            .await
+            .expect_err("未绑定语音模型必须报错");
+        assert_eq!(err.code(), "config_error");
+        assert!(err.to_string().contains("语音"), "文案：{err}");
+    }
+
+    #[test]
+    fn upstream_extension_is_sanitized() {
+        assert_eq!(sanitize_ext(".MP3"), "mp3");
+        assert_eq!(sanitize_ext("../../etc/passwd"), "etcpa");
+        assert_eq!(sanitize_ext("   "), "bin");
+        assert_eq!(sanitize_ext("mp4"), "mp4");
     }
 
     #[test]

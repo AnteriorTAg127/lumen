@@ -1,4 +1,9 @@
-//! 图像生成适配器：OpenAI 兼容的 `POST /images/generations`。
+//! 图像生成适配器：两种协议，一条结果归一化路径。
+//!
+//! | 协议 | 端点 | 差异 |
+//! | --- | --- | --- |
+//! | OpenAI 兼容 | `{base}/images/generations` | 默认要 `b64_json`：外链会过期、还带防盗链 |
+//! | MiniMax 原生 | `{root}/v1/images/generations` | `size` 支持 `auto`，另有 `aspect_ratio` |
 //!
 //! 只做「一次请求拿到图」这一层：不重试、不排队，落盘与命名交给工具层。
 //! 结果允许两种形态——内联 base64（主流：图不会过期）与外链 URL（部分聚合站
@@ -11,9 +16,10 @@ use lumen_core::models::{Provider, ProviderKind};
 use lumen_core::{Error, Result};
 use serde_json::{json, Value};
 
+use crate::media::{minimax_guard, protocol, GenProtocol};
 use crate::util::{
-    apply_headers, classify_reqwest_error, default_base_url, ensure_ok, http_client,
-    split_data_url, trim_base,
+    apply_headers, classify_reqwest_error, clean_text, default_base_url, ensure_ok, http_client,
+    split_data_url, trim_base, vendor_url,
 };
 
 /// 生图比对话慢得多：1024×1024 常见要几十秒，高峰期更久，所以给 180 秒。
@@ -22,12 +28,16 @@ const IMAGE_TIMEOUT: Duration = Duration::from_secs(180);
 const DEFAULT_MIME: &str = "image/png";
 
 /// 一次生图请求。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ImageRequest {
     pub prompt: String,
     /// 例如 `1024x1024`；留空交给模型决定默认尺寸。
     pub size: Option<String>,
     pub count: u32,
+    /// 画面比例，例如 `16:9`（MiniMax 原生支持；OpenAI 兼容分支忽略）。
+    pub aspect_ratio: Option<String>,
+    /// 输出格式 `jpeg` / `png`；只对声明了该参数的上游生效。
+    pub format: Option<String>,
 }
 
 /// 一张生成结果：字节与外链至少有一个。
@@ -46,8 +56,19 @@ pub async fn generate_images(
     model: &str,
     req: ImageRequest,
 ) -> Result<Vec<GeneratedImage>> {
-    let url = endpoint(provider)?;
+    let (url, body) = match protocol(provider) {
+        GenProtocol::OpenAi => (endpoint(provider)?, openai_body(model, &req)),
+        GenProtocol::MiniMax => (
+            vendor_url(provider, "/v1/images/generations", "图像生成")?,
+            minimax_body(model, &req),
+        ),
+    };
+    let raw = post_images(url, provider, model, &body).await?;
+    collect(&raw)
+}
 
+/// OpenAI 兼容请求体：显式要 base64。
+fn openai_body(model: &str, req: &ImageRequest) -> Value {
     let mut body = json!({
         "model": model,
         "prompt": req.prompt,
@@ -55,10 +76,37 @@ pub async fn generate_images(
         // 显式要 base64：不写这一项时多数站点默认回外链，而外链会过期、也带防盗链。
         "response_format": "b64_json",
     });
-    if let Some(size) = req.size.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(size) = clean_text(req.size.as_deref()) {
         body["size"] = json!(size);
     }
+    body
+}
 
+/// MiniMax 请求体：`size` 缺省是 `auto`，比例单独走 `aspect_ratio`。
+fn minimax_body(model: &str, req: &ImageRequest) -> Value {
+    let size = clean_text(req.size.as_deref()).unwrap_or("auto");
+    let mut body = json!({
+        "model": model,
+        "prompt": req.prompt,
+        "n": req.count.max(1),
+        "size": size,
+        // 外链更省上下文：hex/base64 塞进 JSON 会让响应大几十倍。
+        "response_format": "url",
+    });
+    if let Some(ratio) = clean_text(req.aspect_ratio.as_deref()) {
+        body["aspect_ratio"] = json!(ratio);
+    }
+    // `format` 这类上游没有对应参数的字段直接忽略，不拼进去换 400。
+    body
+}
+
+/// 发送并解析：超时与 HTTP 归类共用，两条协议只在端点与请求体上不同。
+async fn post_images(
+    url: reqwest::Url,
+    provider: &Provider,
+    model: &str,
+    body: &Value,
+) -> Result<Value> {
     let response = tokio::time::timeout(
         IMAGE_TIMEOUT,
         apply_headers(
@@ -66,7 +114,7 @@ pub async fn generate_images(
                 .post(url)
                 .header("content-type", "application/json")
                 .bearer_auth(provider.api_key.as_deref().unwrap_or_default().trim())
-                .json(&body),
+                .json(body),
             provider,
         )
         .send(),
@@ -77,17 +125,20 @@ pub async fn generate_images(
 
     let mut response = response;
     ensure_ok(&mut response, &provider.name, model).await?;
-    let raw: Value = response
+    response
         .json()
         .await
-        .map_err(|err| Error::provider(format!("图像生成响应不是合法 JSON：{err}")))?;
+        .map_err(|err| Error::provider(format!("图像生成响应不是合法 JSON：{err}")))
+}
 
+fn collect(raw: &Value) -> Result<Vec<GeneratedImage>> {
     // 有些站点 200 里塞 error 信封（限流、内容审核），比「没有图片」有用得多。
-    if let Some(message) = upstream_error(&raw) {
+    if let Some(message) = upstream_error(raw) {
         return Err(Error::provider(format!("图像生成失败：{message}")));
     }
+    minimax_guard(raw, "图像")?;
 
-    let images = collect_images(&raw)?;
+    let images = collect_images(raw)?;
     if images.is_empty() {
         return Err(Error::provider("图像生成响应里没有图片"));
     }
@@ -96,9 +147,9 @@ pub async fn generate_images(
 
 /// 生图端点：`{base}/images/generations`。base 已经写到 `/images/generations` 时不重复拼。
 fn endpoint(provider: &Provider) -> Result<reqwest::Url> {
-    if !matches!(provider.kind, ProviderKind::OpenAi) {
+    if !matches!(provider.kind, ProviderKind::OpenAi | ProviderKind::MiniMax) {
         return Err(Error::config(format!(
-            "提供商「{}」是 {}，图像生成只支持 OpenAI 兼容类别：到「设置 → 提供商」新建一个类别为 open_ai 的提供商",
+            "提供商「{}」是 {}，图像生成只支持 open_ai 兼容或 minimax 类别：到「设置 → 提供商」改一下类别",
             provider.name,
             provider.kind.label()
         )));

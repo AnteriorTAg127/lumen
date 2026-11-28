@@ -345,10 +345,10 @@ async fn cumulative_usage_exceeding_budget_stops_before_text_and_settles() {
     let model = provider(&svc, &upstream, "stream-budget").await;
     // 预算要比「准入报价」高、又比「上游自报用量」低，才测得到「生成中途停」。
     // 报价 = 输入估算 × 1.2 + max_output(256)；输入估算里含全部内置工具的 schema，
-    // 工具一多就上万（27 个工具时约 10.1k → 报价 12.4k），所以预算取 13k 留余量，
+    // 工具一多就上万（28 个工具时约 10.4k → 报价 12.7k），所以预算取 16k 留余量，
     // 判据交给下面自报的 20k tokens。若哪天准入就直接拒绝，断言里的「实际错误」
     // 会打出 `预算已用尽：session:tokens`，届时按新的报价抬预算即可。
-    scope_budget(&svc, &session, 13_000).await;
+    scope_budget(&svc, &session, 16_000).await;
     let mock = tokio::spawn(async move {
         let mut client = next_client(&upstream).await;
         // Deliberately leave the body open. A correct hard stop does not await [DONE].

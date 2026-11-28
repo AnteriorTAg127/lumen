@@ -4,6 +4,19 @@
 //! 提交后直接给结果，或给一个任务 id 再查状态。这里按这个共识实现，
 //! 不绑定任何一家；字段别名只是容错，不改变提交请求的形状。
 //!
+//! # 协议维度
+//!
+//! 适配器按 [`protocol`] 分成两套：
+//!
+//! | 协议 | 音乐 | 视频 |
+//! | --- | --- | --- |
+//! | [`GenProtocol::OpenAi`] | `POST {base}/music/generations` | `POST {base}/videos/generations` + 轮询 |
+//! | [`GenProtocol::MiniMax`] | `POST {root}/v1/music_generation`（hex 音频） | `POST {root}/v2/video_generation` + `GET {root}/v2/query/video_generation/{id}` |
+//!
+//! `root` 是去掉末尾 `/v1` 的厂商根地址（[`crate::util::root`]）：MiniMax 的 base
+//! 默认带 `/v1`，视频却在 `/v2` 下，所以不能拿 base 直接拼。OpenAI 分支的历史行为
+//! （字段容错、5xx 重试、轮询节奏）一字未改。
+//!
 //! # 支持的字段形状
 //!
 //! 结果字段按下面的优先级依次尝试，全部缺失才报「无法识别的生成响应」：
@@ -48,8 +61,8 @@ use lumen_core::{Error, Result};
 use serde_json::{json, Value};
 
 use crate::util::{
-    apply_headers, classify_reqwest_error, default_base_url, ensure_ok, http_client,
-    split_data_url, trim_base, truncate,
+    apply_headers, classify_reqwest_error, clean_text, default_base_url, ensure_ok, hex_decode,
+    http_client, split_data_url, trim_base, truncate, vendor_url,
 };
 
 /// 提交阶段：任务入队通常很快，但上游排队时会慢一会儿。
@@ -179,8 +192,25 @@ impl MediaKind {
     }
 }
 
+/// 生成类能力走的线上协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenProtocol {
+    /// OpenAI 兼容形状：`{base}/{kind}/generations`。
+    OpenAi,
+    /// MiniMax 原生形状：`/v1/music_generation`、`/v2/video_generation`。
+    MiniMax,
+}
+
+/// 按提供商类别选协议：MiniMax 走原生接口，其它仍按 OpenAI 兼容处理。
+pub fn protocol(provider: &Provider) -> GenProtocol {
+    match provider.kind {
+        ProviderKind::MiniMax => GenProtocol::MiniMax,
+        _ => GenProtocol::OpenAi,
+    }
+}
+
 /// 一次媒体生成请求。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MediaRequest {
     pub prompt: String,
     /// 时长（秒）。上游多数字段名就叫 `duration`。
@@ -189,6 +219,14 @@ pub struct MediaRequest {
     pub size: Option<String>,
     /// 音乐歌词；多数模型支持「给词作曲」。
     pub lyrics: Option<String>,
+    /// 画面比例，例如 `16:9`；MiniMax 视频用它。
+    pub ratio: Option<String>,
+    /// 分辨率档位，例如 `768P`；MiniMax 视频只认 `480P` / `768P` / `2K`。
+    pub resolution: Option<String>,
+    /// 图生视频的首帧图地址；MiniMax 视频会用 `role:"first_frame"` 送上去。
+    pub image_url: Option<String>,
+    /// 是否让上游生成音轨；`None` 表示交给协议默认值。
+    pub generate_audio: Option<bool>,
 }
 
 /// 生成结果。
@@ -197,6 +235,8 @@ pub struct GeneratedMedia {
     pub url: Option<String>,
     pub bytes: Option<Vec<u8>>,
     pub mime: Option<String>,
+    /// 落盘用的扩展名（`mp3` / `mp4` …）；上游没说明时为 `None`。
+    pub ext: Option<String>,
     /// 上游响应（base64 等大字段已替换成占位），供前端展示任务 id、状态等。
     pub meta: Value,
 }
@@ -208,21 +248,33 @@ pub async fn generate_media(
     model: &str,
     req: MediaRequest,
 ) -> Result<GeneratedMedia> {
+    match protocol(provider) {
+        GenProtocol::OpenAi => openai_media(provider, kind, model, req).await,
+        GenProtocol::MiniMax => minimax_media(provider, kind, model, req).await,
+    }
+}
+
+/// OpenAI 兼容分支：历史行为原样保留（含厂商字段容错与轮询重试）。
+async fn openai_media(
+    provider: &Provider,
+    kind: MediaKind,
+    model: &str,
+    req: MediaRequest,
+) -> Result<GeneratedMedia> {
     let submit_url = endpoint(provider, kind)?;
+
+    // `resolution` 是 MiniMax 的档位名：OpenAI 兼容站点多数只认 `size`，能顶就顶。
+    let size = clean_text(req.size.as_deref().or(req.resolution.as_deref()));
+    let lyrics = clean_text(req.lyrics.as_deref());
 
     let mut body = json!({ "model": model, "prompt": req.prompt });
     if let Some(duration) = req.duration_secs {
         body["duration"] = json!(duration);
     }
-    if let Some(size) = req.size.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(size) = size {
         body["size"] = json!(size);
     }
-    if let Some(lyrics) = req
-        .lyrics
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(lyrics) = lyrics {
         body["lyrics"] = json!(lyrics);
     }
 
@@ -245,7 +297,344 @@ pub async fn generate_media(
     poll(provider, kind, model, &submit_url, &task_id).await
 }
 
-/// 提交端点：`{base}/music/generations`、`{base}/videos/generations`。
+/// MiniMax 视频时长区间：只接受 4–15 秒的整数。
+const MINIMAX_MIN_DURATION: u32 = 4;
+const MINIMAX_MAX_DURATION: u32 = 15;
+/// 没给时长时的默认值（官方示例就是 6 秒）。
+const MINIMAX_DEFAULT_DURATION: u32 = 6;
+/// 没给分辨率时的默认档位。
+const MINIMAX_DEFAULT_RESOLUTION: &str = "768P";
+/// 纯文生视频不能用 `adaptive`，默认按 16:9。
+const MINIMAX_DEFAULT_RATIO: &str = "16:9";
+
+/// MiniMax 分支：音乐一次拿 hex 音频，视频提交任务后轮询。
+async fn minimax_media(
+    provider: &Provider,
+    kind: MediaKind,
+    model: &str,
+    req: MediaRequest,
+) -> Result<GeneratedMedia> {
+    match kind {
+        MediaKind::Music => minimax_music(provider, model, &req).await,
+        MediaKind::Video => minimax_video(provider, model, &req).await,
+    }
+}
+
+/// `POST {root}/v1/music_generation`：`data.audio` 默认是 hex 编码的 mp3。
+async fn minimax_music(
+    provider: &Provider,
+    model: &str,
+    req: &MediaRequest,
+) -> Result<GeneratedMedia> {
+    let url = vendor_url(provider, "/v1/music_generation", "音乐生成")?;
+    let format = "mp3";
+    let body = json!({
+        "model": model,
+        "prompt": req.prompt,
+        // 空歌词也发：这个键缺省时上游按缺参数处理。
+        "lyrics": req.lyrics.clone().unwrap_or_default(),
+        // 默认 hex：音频直接进 JSON，省一次外链下载（链接也会过期）。
+        "output_format": "hex",
+        "audio_setting": {
+            "sample_rate": 44_100,
+            "bitrate": 256_000,
+            "format": format,
+        },
+    });
+
+    let raw = post_json(&url, provider, model, &body).await?;
+    minimax_guard(&raw, "音乐")?;
+    let (bytes, link) = audio_payload(&raw, "音乐")?;
+    let mut meta = meta_of(&raw);
+    scrub_inline_audio(&mut meta);
+    Ok(GeneratedMedia {
+        url: link,
+        bytes,
+        mime: Some(audio_mime(format).to_string()),
+        ext: Some(audio_ext(format)),
+        meta,
+    })
+}
+
+/// `POST {root}/v2/video_generation` + `GET {root}/v2/query/video_generation/{id}`。
+async fn minimax_video(
+    provider: &Provider,
+    model: &str,
+    req: &MediaRequest,
+) -> Result<GeneratedMedia> {
+    let submit_url = vendor_url(provider, "/v2/video_generation", "视频生成")?;
+
+    let mut content = vec![json!({ "type": "text", "text": req.prompt })];
+    if let Some(image) = clean_text(req.image_url.as_deref()) {
+        // 图生视频：首帧图按 `first_frame` 角色送，ratio 允许 adaptive。
+        content.push(json!({
+            "type": "image_url",
+            "image_url": { "url": image },
+            "role": "first_frame",
+        }));
+    }
+
+    let body = json!({
+        "model": model,
+        "content": content,
+        "resolution": minimax_resolution(req),
+        "duration": req
+            .duration_secs
+            .unwrap_or(MINIMAX_DEFAULT_DURATION)
+            .clamp(MINIMAX_MIN_DURATION, MINIMAX_MAX_DURATION),
+        "ratio": minimax_ratio(req),
+        "generate_audio": req.generate_audio.unwrap_or(true),
+    });
+
+    let raw = post_json(&submit_url, provider, model, &body).await?;
+    minimax_guard(&raw, "视频")?;
+    let task = task_node(&raw);
+    let task_id = clean_text(task.get("task_id").and_then(Value::as_str))
+        .or_else(|| clean_text(task.get("id").and_then(Value::as_str)))
+        .ok_or_else(|| unknown_shape(&raw))?;
+    minimax_poll(provider, model, task_id).await
+}
+
+/// 轮询视频任务：`queued|running` 继续等，`succeeded` 取 `content.url`。
+async fn minimax_poll(provider: &Provider, model: &str, task_id: &str) -> Result<GeneratedMedia> {
+    let mut url = vendor_url(provider, "/v2/query/video_generation", "视频生成")?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| Error::config("视频查询端点不是层级路径，无法拼接任务 id"))?;
+        segments.push(task_id);
+    }
+
+    let mut last_status = String::new();
+    for _ in 0..MAX_POLLS {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        let raw = get_json(&url, provider, model).await?;
+        minimax_guard(&raw, "视频")?;
+        let task = task_node(&raw);
+        let status = task
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if SUCCESS_STATES.contains(&status.as_str()) {
+            let link = video_link(task).ok_or_else(|| {
+                Error::provider(format!(
+                    "视频生成完成但响应里没有视频地址：{}",
+                    truncate(&raw.to_string(), 300)
+                ))
+            })?;
+            return Ok(GeneratedMedia {
+                url: Some(link),
+                bytes: None,
+                mime: Some("video/mp4".to_string()),
+                ext: Some("mp4".to_string()),
+                meta: meta_of(&raw),
+            });
+        }
+        if FAILURE_STATES.contains(&status.as_str()) {
+            return Err(Error::provider(format!(
+                "视频生成失败：{}",
+                minimax_failure_text(&raw, task)
+            )));
+        }
+        if status.is_empty() {
+            tracing::debug!(
+                task = task_id,
+                "MiniMax 视频查询没有状态字段，按进行中继续轮询"
+            );
+        }
+        last_status = status;
+    }
+    let status = if last_status.is_empty() {
+        "未完成"
+    } else {
+        last_status.as_str()
+    };
+    Err(Error::provider(format!(
+        "视频生成超时：约 5 分钟内任务 {task_id} 一直是 {status}，稍后到服务商控制台查看结果"
+    )))
+}
+
+/// MiniMax 的视频结果有两种形状：`{"task":{...}}` 与摊平的顶层字段。
+fn task_node(raw: &Value) -> &Value {
+    raw.get("task")
+        .filter(|node| node.is_object())
+        .unwrap_or(raw)
+}
+
+fn video_link(task: &Value) -> Option<String> {
+    ["video_url", "url", "download_url"]
+        .iter()
+        .find_map(|key| clean_text(task.get(*key).and_then(Value::as_str)))
+        .or_else(|| clean_text(task.pointer("/content/url").and_then(Value::as_str)))
+        .or_else(|| clean_text(task.pointer("/content/video_url").and_then(Value::as_str)))
+        .map(str::to_string)
+}
+
+fn minimax_failure_text(raw: &Value, task: &Value) -> String {
+    let detail = ["error", "message", "failure_reason", "detail", "status_msg"]
+        .iter()
+        .find_map(|key| task.get(*key).and_then(text_of))
+        .or_else(|| {
+            raw.pointer("/base_resp/status_msg")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        });
+    match detail {
+        Some(text) => truncate(text, 300),
+        None => "上游未说明原因".to_string(),
+    }
+}
+
+/// MiniMax 只认 `480P` / `768P` / `2K`：给了别的档位就近映射，别让上游 400。
+fn minimax_resolution(req: &MediaRequest) -> String {
+    if let Some(resolution) = clean_text(req.resolution.as_deref()) {
+        return normalize_resolution(resolution);
+    }
+    // 用户给的是 `1280x720` 这类尺寸时按高度归到最近的档位。
+    if let Some(size) = clean_text(req.size.as_deref()) {
+        let height = size
+            .split(['x', 'X'])
+            .nth(1)
+            .and_then(|height| height.trim().parse::<u32>().ok())
+            .unwrap_or_default();
+        return match height {
+            0 => MINIMAX_DEFAULT_RESOLUTION.to_string(),
+            h if h >= 1440 => "2K".to_string(),
+            h if h >= 720 => MINIMAX_DEFAULT_RESOLUTION.to_string(),
+            _ => "480P".to_string(),
+        };
+    }
+    MINIMAX_DEFAULT_RESOLUTION.to_string()
+}
+
+fn normalize_resolution(text: &str) -> String {
+    match text.trim().to_ascii_uppercase().as_str() {
+        "480" | "480P" => "480P".to_string(),
+        // 720p 不在官方档位里，取最近的 768P。
+        "720" | "720P" | "768" | "768P" => MINIMAX_DEFAULT_RESOLUTION.to_string(),
+        "1080" | "1080P" | "1440" | "1440P" | "2160" | "2160P" | "2K" => "2K".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn minimax_ratio(req: &MediaRequest) -> String {
+    let explicit = clean_text(req.ratio.as_deref());
+    let image_to_video = clean_text(req.image_url.as_deref()).is_some();
+    match explicit {
+        // 纯文生视频不能 adaptive：给了图才允许交给上游按首帧决定。
+        Some("adaptive") | Some("ADAPTIVE") if !image_to_video => MINIMAX_DEFAULT_RATIO.to_string(),
+        Some(ratio) => ratio.to_string(),
+        None if image_to_video => "adaptive".to_string(),
+        None => MINIMAX_DEFAULT_RATIO.to_string(),
+    }
+}
+
+/// MiniMax 的错误有三种来源：OpenAI 信封（`type:"error"`）、`error` 对象、
+/// 以及老式的 `base_resp.status_code != 0`；最后都归一成 Provider 错误。
+pub(crate) fn minimax_guard(raw: &Value, label: &str) -> Result<()> {
+    let envelope = raw.get("type").and_then(Value::as_str) == Some("error")
+        || raw.get("error").is_some_and(|error| !error.is_null());
+    if envelope {
+        return Err(Error::provider(format!(
+            "{label}生成失败：{}",
+            envelope_error(raw)
+        )));
+    }
+    if let Some(base) = raw.get("base_resp") {
+        let code = base.get("status_code").map(|value| match value {
+            Value::Number(number) => number.to_string(),
+            Value::String(text) => text.trim().to_string(),
+            other => other.to_string(),
+        });
+        if let Some(code) = code.filter(|code| !matches!(code.as_str(), "0" | "0.0" | "200")) {
+            let message = base
+                .get("status_msg")
+                .and_then(text_of)
+                .unwrap_or("上游未说明原因");
+            return Err(Error::provider(format!(
+                "{label}生成失败：status_code={code}，{}",
+                truncate(message, 300)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn envelope_error(raw: &Value) -> String {
+    let message = raw
+        .get("error")
+        .and_then(text_of)
+        .or_else(|| raw.get("message").and_then(text_of))
+        .unwrap_or("上游未说明原因");
+    let code = raw
+        .get("error")
+        .and_then(|error| error.get("http_code").or_else(|| error.get("code")))
+        .and_then(Value::as_str);
+    match code {
+        Some(code) => format!("{}（code={code}）", truncate(message, 240)),
+        None => truncate(message, 300),
+    }
+}
+
+/// MiniMax 音频结果：`data.audio` 在 `output_format:"hex"` 时是 hex，
+/// 显式要 url 时是链接；两种都收，别把链接当 hex 解。
+pub(crate) fn audio_payload(raw: &Value, label: &str) -> Result<(Option<Vec<u8>>, Option<String>)> {
+    let audio = raw.pointer("/data/audio");
+    let text = match audio {
+        Some(Value::String(text)) => clean_text(Some(text)),
+        Some(other) => clean_text(other.get("url").and_then(Value::as_str)),
+        None => None,
+    };
+    let Some(text) = text else {
+        return Err(Error::provider(format!("{label}生成响应里没有音频数据")));
+    };
+    if text.starts_with("http://") || text.starts_with("https://") {
+        return Ok((None, Some(text.to_string())));
+    }
+    Ok((Some(hex_decode(text)?), None))
+}
+
+/// hex 音频可达几百 KB：meta 里只留占位，链接原样保留。
+pub(crate) fn scrub_inline_audio(meta: &mut Value) {
+    if let Some(audio) = meta.pointer_mut("/data/audio") {
+        if audio
+            .as_str()
+            .is_some_and(|text| !text.starts_with("http://") && !text.starts_with("https://"))
+        {
+            *audio = json!("<音频数据已省略>");
+        }
+    }
+}
+
+/// 音频格式 → MIME。
+pub(crate) fn audio_mime(format: &str) -> &'static str {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "mp3" | "mpeg" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/opus",
+        "aac" => "audio/aac",
+        "pcm" => "audio/pcm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 音频格式 → 落盘扩展名；认不出来就照抄用户给的格式。
+pub(crate) fn audio_ext(format: &str) -> String {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "mp3" | "mpeg" => "mp3".to_string(),
+        "wav" => "wav".to_string(),
+        "flac" => "flac".to_string(),
+        "ogg" => "ogg".to_string(),
+        "opus" => "opus".to_string(),
+        "aac" => "aac".to_string(),
+        "pcm" => "pcm".to_string(),
+        other => other.to_string(),
+    }
+}
 fn endpoint(provider: &Provider, kind: MediaKind) -> Result<reqwest::Url> {
     if !matches!(provider.kind, ProviderKind::OpenAi) {
         return Err(Error::config(format!(
@@ -495,6 +884,7 @@ fn media_from_link(link: &str, node: &Value, raw: &Value) -> Result<GeneratedMed
             url: None,
             bytes: Some(decode_base64(&payload)?),
             mime,
+            ext: None,
             meta: meta_of(raw),
         });
     }
@@ -502,6 +892,7 @@ fn media_from_link(link: &str, node: &Value, raw: &Value) -> Result<GeneratedMed
         url: Some(link.to_string()),
         bytes: None,
         mime: None,
+        ext: None,
         meta: meta_of(raw),
     })
 }
@@ -521,6 +912,7 @@ fn media_from_base64(payload: &str, node: &Value, raw: &Value) -> Result<Option<
         url: None,
         bytes: Some(bytes),
         mime,
+        ext: None,
         meta: meta_of(raw),
     }))
 }
@@ -679,7 +1071,7 @@ fn is_transient(err: &Error) -> bool {
     }
 }
 
-async fn post_json(
+pub(crate) async fn post_json(
     url: &reqwest::Url,
     provider: &Provider,
     model: &str,

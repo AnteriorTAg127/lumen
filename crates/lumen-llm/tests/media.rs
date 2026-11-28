@@ -94,6 +94,7 @@ fn request(prompt: &str) -> MediaRequest {
         duration_secs: None,
         size: None,
         lyrics: None,
+        ..Default::default()
     }
 }
 
@@ -112,6 +113,7 @@ async fn music_submit_returns_result_immediately() {
             duration_secs: Some(30),
             size: None,
             lyrics: Some("霓虹下的街".into()),
+            ..Default::default()
         },
     )
     .await
@@ -153,6 +155,7 @@ async fn video_pending_is_polled_until_completed() {
             duration_secs: Some(5),
             size: Some("1280x720".into()),
             lyrics: None,
+            ..Default::default()
         },
     )
     .await

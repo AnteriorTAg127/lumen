@@ -1,7 +1,6 @@
 //! 公共 HTTP 工具。
 
 use std::error::Error as _;
-use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use eventsource_stream::EventStreamError;
@@ -12,19 +11,12 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, RETRY_AF
 use reqwest::RequestBuilder;
 use serde_json::Value;
 
-static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-
-/// 全局复用的 HTTP 客户端（连接池复用对流式请求很重要）。
-pub fn http_client() -> &'static reqwest::Client {
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(format!("Lumen/{}", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(20))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .build()
-            .unwrap_or_default()
-    })
+/// 当前出网客户端：连接池复用对流式请求很重要，代理配置由 [`crate::net`] 管。
+///
+/// 返回的是 `reqwest::Client`（内部 `Arc`，clone 只加一个引用计数），
+/// 这样设置里换了代理就自然换到新的连接池，进行中的请求不受影响。
+pub fn http_client() -> reqwest::Client {
+    crate::net::client()
 }
 
 pub fn default_base_url(kind: ProviderKind) -> &'static str {
@@ -34,12 +26,97 @@ pub fn default_base_url(kind: ProviderKind) -> &'static str {
         ProviderKind::Gemini => "https://generativelanguage.googleapis.com/v1beta",
         ProviderKind::Mock => "mock://local",
         ProviderKind::Jev => "https://jevapi.net/api/v1",
+        ProviderKind::MiniMax => "https://api.minimax.io/v1",
     }
 }
 
 /// 去掉末尾斜杠。
 pub fn trim_base(base: &str) -> String {
     base.trim().trim_end_matches('/').to_string()
+}
+
+/// 去掉 base 末尾的 API 版本段（目前只认 `/v1`），得到厂商根地址。
+///
+/// MiniMax 的 base 默认带 `/v1`，但视频接口在 `/v2/...` 下，所以拼原生端点前
+/// 必须先把版本段退掉一层再统一补，否则会出现 `/v1/v2/video_generation`。
+pub fn root(base: &str) -> String {
+    let base = trim_base(base);
+    let base = base.strip_suffix("/v1").unwrap_or(&base);
+    base.trim_end_matches('/').to_string()
+}
+
+/// 提供商实际使用的 base：没填就退回该类别的默认地址。
+pub fn base_of(provider: &Provider) -> String {
+    if provider.base_url.trim().is_empty() {
+        default_base_url(provider.kind).to_owned()
+    } else {
+        trim_base(&provider.base_url)
+    }
+}
+
+/// 在 base 后面拼一个端点段（`suffix` 以 `/` 开头）；base 已包含该段时不重复拼。
+pub fn api_url(provider: &Provider, suffix: &str, what: &str) -> Result<reqwest::Url> {
+    join_url(&base_of(provider), suffix, what)
+}
+
+/// 由厂商根地址（[`root`]）拼原生端点：MiniMax 的 `/v1/...`、`/v2/...` 都走这里。
+pub fn vendor_url(provider: &Provider, path: &str, what: &str) -> Result<reqwest::Url> {
+    join_url(&root(&base_of(provider)), path, what)
+}
+
+fn join_url(base: &str, suffix: &str, what: &str) -> Result<reqwest::Url> {
+    let invalid = || {
+        Error::config(format!(
+            "{what}端点 URL 无效：请在「设置 → 提供商」检查 Base URL"
+        ))
+    };
+    let mut url = reqwest::Url::parse(base).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err(invalid());
+    }
+    url.set_fragment(None);
+    url.set_query(None);
+    let prefix = url.path().trim_end_matches('/').to_string();
+    let path = if prefix.ends_with(suffix) {
+        prefix
+    } else {
+        format!("{prefix}{suffix}")
+    };
+    url.set_path(&path);
+    Ok(url)
+}
+
+/// 去空白；空串当「没给」。
+pub fn clean_text(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// 严格十六进制解码（忽略内部空白），用于 MiniMax 的 hex 音频结果。
+pub fn hex_decode(text: &str) -> Result<Vec<u8>> {
+    let clean: Vec<u8> = text
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 2 != 0 {
+        return Err(Error::provider("音频 hex 解码失败：字符数为奇数"));
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for pair in clean.chunks(2) {
+        let (Some(high), Some(low)) = (hex_value(pair[0]), hex_value(pair[1])) else {
+            return Err(Error::provider("音频 hex 解码失败：含非十六进制字符"));
+        };
+        out.push(high << 4 | low);
+    }
+    Ok(out)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub fn apply_headers(mut rb: RequestBuilder, provider: &Provider) -> RequestBuilder {

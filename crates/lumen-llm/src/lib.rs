@@ -24,7 +24,9 @@ pub mod gemini;
 pub mod image;
 pub mod media;
 pub mod mock;
+pub mod net;
 pub mod openai;
+pub mod speech;
 pub mod util;
 
 pub use discover::{discover_models, DiscoveredModel};
@@ -98,6 +100,7 @@ pub fn stream_chat(req: ChatRequest) -> LlmStream {
                 "Jev 决策 API 不提供对话流；请在「设置 → 能力模型」里把它绑成决策模型",
             ))
         })),
+        ProviderKind::MiniMax => Box::pin(openai::stream(req)),
     }
 }
 

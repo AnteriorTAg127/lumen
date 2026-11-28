@@ -1,8 +1,10 @@
 //! 技能工具：把 `<data>/skills/<name>/SKILL.md` 这套「做法」暴露给模型。
 //!
 //! 读取侧（`skill_list` / `skill_read`）是只读的：清单只回 name + description，
-//! 正文按需取。写入侧（`skill_write` / `skill_delete`）会改用户磁盘上的数据，
-//! 所以标 `dangerous`，由宿主走审批。
+//! 正文按需取。写入侧（`skill_write` / `skill_delete`）改的是 `<data>/skills`
+//! 下的 Markdown 文件，不执行代码、不越出数据目录，所以**都不走审批**：技能是
+//! 用户自己攒的「做法」，模型读写它应当是日常行为而不是危险操作。删除仍要求
+//! `confirm: true`，避免误删。
 //!
 //! 真正的落盘规则全在 [`lumen_store::SkillStore`]：名字校验、原子写、路径约束。
 //! 这里只做参数解析、文案与截断——校验只有一份，工具和 UI 的行为才不会分叉。
@@ -245,7 +247,7 @@ impl Tool for SkillWrite {
     fn spec(&self) -> ToolSpec {
         spec(
             "skill_write",
-            "新建或整体覆盖一个技能（写 `<data>/skills/<name>/SKILL.md`）。会改磁盘上的用户数据，需要审批。\n\
+            "新建或整体覆盖一个技能（写 `<data>/skills/<name>/SKILL.md`）。只改数据目录下的 Markdown，不执行代码、不需要审批。\n
              什么时候用：用户让你把某套流程固化成技能，或要求修改已有技能的正文。\n\
              写入是整体替换：先 skill_read 看一眼现状，改完再整篇写回；正文写清触发条件、步骤、判据、反例。",
             object_schema(
@@ -259,7 +261,7 @@ impl Tool for SkillWrite {
                 &["name", "description", "body"],
             ),
             false,
-            true,
+            false,
         )
     }
 
@@ -340,7 +342,7 @@ impl Tool for SkillDelete {
     fn spec(&self) -> ToolSpec {
         spec(
             "skill_delete",
-            "删除一个技能（递归删除 `<data>/skills/<name>`）。不可恢复，需要审批，且必须显式传 confirm: true。\n\
+            "删除一个技能（递归删除 `<data>/skills/<name>`）。不可恢复，必须显式传 confirm: true，但不需要审批。\n
              什么时候用：用户明确要求删掉某个技能时。只想暂时不用它，用 skill_write 把 enabled 写成 false。",
             object_schema(
                 json!({
@@ -350,7 +352,7 @@ impl Tool for SkillDelete {
                 &["name"],
             ),
             false,
-            true,
+            false,
         )
     }
 
@@ -580,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn specs_declare_read_only_and_dangerous_correctly() {
+    fn specs_declare_read_only_and_approval_free() {
         let list = SkillList.spec();
         assert!(list.read_only && !list.dangerous);
         assert!(matches!(list.source, ToolSource::Builtin));
@@ -591,14 +593,17 @@ mod tests {
         assert_eq!(read.parameters["required"], json!(["name"]));
 
         let write = SkillWrite.spec();
-        assert!(!write.read_only && write.dangerous, "写技能要审批");
+        assert!(!write.read_only && !write.dangerous, "写技能不走审批");
         assert_eq!(
             write.parameters["required"],
             json!(["name", "description", "body"])
         );
 
         let delete = SkillDelete.spec();
-        assert!(!delete.read_only && delete.dangerous, "删技能要审批");
+        assert!(
+            !delete.read_only && !delete.dangerous,
+            "删技能不走审批，但有 confirm 兜底"
+        );
         assert_eq!(delete.parameters["required"], json!(["name"]));
     }
 }

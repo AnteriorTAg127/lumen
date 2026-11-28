@@ -78,7 +78,54 @@ pub async fn discover_models(provider: &Provider) -> Result<Vec<DiscoveredModel>
         ProviderKind::Gemini => discover_gemini(provider).await,
         // Jev 只提供决策协议，没有可对话的模型清单；能力模型由用户手填。
         ProviderKind::Jev => Ok(Vec::new()),
+        // MiniMax 的模型清单不在 OpenAI 兼容面上，这里按原生目录拉。
+        ProviderKind::MiniMax => discover_minimax(provider).await,
     }
+}
+
+/// MiniMax 原生模型目录：`GET {root}/v1/models` 之外还有固定几张能力模型，
+/// 这里只列官方文档给出的文本/图像/语音/音乐/视频模型，方便用户直接勾选。
+async fn discover_minimax(provider: &Provider) -> Result<Vec<DiscoveredModel>> {
+    const CHAT: &[(&str, &str)] = &[
+        ("MiniMax-M3.1-Flash", "MiniMax M3.1 Flash"),
+        ("MiniMax-M3", "MiniMax M3"),
+        ("MiniMax-M2.7", "MiniMax M2.7"),
+    ];
+    const MEDIA: &[(&str, &str)] = &[
+        ("MiniMax-H3-Image", "MiniMax H3 Image"),
+        ("MiniMax-H3-Image-Highspeed", "MiniMax H3 Image Highspeed"),
+        ("MiniMax-H3", "MiniMax H3 Video"),
+        ("MiniMax-H3-Highspeed", "MiniMax H3 Highspeed"),
+        ("MiniMax-H3-Lite", "MiniMax H3 Lite"),
+        ("MiniMax-H3-Max", "MiniMax H3 Max"),
+        ("MiniMax-H3-Max-Turbo", "MiniMax H3 Max Turbo"),
+        ("MiniMax-H3-MG", "MiniMax H3 MG"),
+        ("MiniMax-H3-NC", "MiniMax H3 NC"),
+        ("speech-2.8-hd", "MiniMax Speech 2.8 HD"),
+        ("speech-2.8-turbo", "MiniMax Speech 2.8 Turbo"),
+        ("music-3.0", "MiniMax Music 3.0"),
+        ("music-2.6", "MiniMax Music 2.6"),
+        ("music-cover", "MiniMax Music Cover"),
+    ];
+
+    // 先试 OpenAI 兼容的 /models：能拉到就用上游真实清单，拉不到再退回固定表。
+    let mut out = Vec::new();
+    if let Ok(remote) = discover_openai(provider).await {
+        out.extend(remote);
+    }
+    for (id, name) in CHAT.iter().chain(MEDIA.iter()) {
+        if out.iter().any(|m: &DiscoveredModel| m.id == *id) {
+            continue;
+        }
+        out.push(DiscoveredModel::new(
+            *id,
+            *name,
+            None,
+            None,
+            Some("minimax"),
+        ));
+    }
+    Ok(out)
 }
 
 /// 已配置的密钥；空串与纯空白都视为未配置。

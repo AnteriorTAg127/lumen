@@ -75,6 +75,7 @@ fn request(prompt: &str, size: Option<&str>, count: u32) -> ImageRequest {
         prompt: prompt.to_string(),
         size: size.map(str::to_string),
         count,
+        ..Default::default()
     }
 }
 

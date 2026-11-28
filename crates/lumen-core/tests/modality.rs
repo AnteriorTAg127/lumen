@@ -88,3 +88,33 @@ fn capability_settings_round_trip_and_slots() {
     let legacy: AppSettings = serde_json::from_value(value).expect("旧设置");
     assert_eq!(legacy.capabilities, CapabilitySettings::default());
 }
+
+#[test]
+fn guess_places_minimax_h3_family() {
+    use lumen_core::models::ModelModality;
+    for id in [
+        "MiniMax-H3",
+        "MiniMax-H3-Lite",
+        "MiniMax-H3-Max",
+        "MiniMax-H3-Max-Turbo",
+        "MiniMax-H3-MG",
+        "MiniMax-H3-NC",
+        "MiniMax-H3-Highspeed",
+    ] {
+        assert_eq!(ModelModality::guess(id), ModelModality::Video, "{id}");
+    }
+    assert_eq!(
+        ModelModality::guess("MiniMax-H3-Image"),
+        ModelModality::Image
+    );
+    assert_eq!(
+        ModelModality::guess("MiniMax-H3-Image-Highspeed"),
+        ModelModality::Image
+    );
+    assert_eq!(ModelModality::guess("speech-2.8-hd"), ModelModality::Audio);
+    assert_eq!(ModelModality::guess("music-3.0"), ModelModality::Music);
+    assert_eq!(
+        ModelModality::guess("MiniMax-M3.1-Flash"),
+        ModelModality::Chat
+    );
+}

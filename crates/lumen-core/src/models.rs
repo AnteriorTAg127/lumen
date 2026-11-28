@@ -33,6 +33,8 @@ pub enum ProviderKind {
     Mock,
     /// Jev 决策 API（一次请求回答一组问题，不产出对话流）
     Jev,
+    /// MiniMax：对话走 OpenAI 兼容入口，图像/音乐/语音/视频走 MiniMax 原生接口
+    MiniMax,
 }
 
 impl ProviderKind {
@@ -43,6 +45,7 @@ impl ProviderKind {
             ProviderKind::Gemini => "gemini",
             ProviderKind::Mock => "mock",
             ProviderKind::Jev => "jev",
+            ProviderKind::MiniMax => "minimax",
         }
     }
     pub fn parse(s: &str) -> Self {
@@ -51,6 +54,7 @@ impl ProviderKind {
             "gemini" => ProviderKind::Gemini,
             "mock" => ProviderKind::Mock,
             "jev" => ProviderKind::Jev,
+            "minimax" => ProviderKind::MiniMax,
             _ => ProviderKind::OpenAi,
         }
     }
@@ -61,6 +65,7 @@ impl ProviderKind {
             ProviderKind::Gemini => "Google Gemini",
             ProviderKind::Mock => "本地 Mock",
             ProviderKind::Jev => "Jev 决策 API",
+            ProviderKind::MiniMax => "MiniMax",
         }
     }
 }
@@ -124,10 +129,6 @@ impl ModelModality {
         } else if has(&["music", "suno", "udio", "ace-step", "song"]) {
             ModelModality::Music
         } else if has(&[
-            "video", "veo", "sora", "kling", "runway", "pika", "hailuo", "seedance", "wan2",
-        ]) {
-            ModelModality::Video
-        } else if has(&[
             "dall-e",
             "dalle",
             "flux",
@@ -139,6 +140,22 @@ impl ModelModality {
             "image",
         ]) {
             ModelModality::Image
+        } else if has(&[
+            "video",
+            "veo",
+            "sora",
+            "kling",
+            "runway",
+            "pika",
+            "hailuo",
+            "seedance",
+            "wan2",
+            // MiniMax H3 家族：`MiniMax-H3` / `-Lite` / `-Max` / `-MG` / `-NC` /
+            // `-Highspeed` 都是视频模型；带 `image` 的兄弟型号会先被图像分支接住。
+            "minimax-h3",
+            "h3-",
+        ]) {
+            ModelModality::Video
         } else if has(&["tts", "whisper", "speech", "audio", "voice", "asr"]) {
             ModelModality::Audio
         } else if has(&["decision", "judge", "jev-"]) {
@@ -1173,9 +1190,72 @@ pub struct AppSettings {
     /// 各类非对话能力各自指定用哪个模型。
     #[serde(default)]
     pub capabilities: CapabilitySettings,
+    /// 出网设置：代理、直连域与连接超时。
+    #[serde(default)]
+    pub network: NetworkSettings,
 }
 
-/// 能力模型：把「决策 / 音乐 / 视频 / 图像 / 嵌入 / 重排」分别绑到一个模型上。
+/// 出网设置。国内直连 api.minimax.io / api.openai.com 常常不通，
+/// 这里给一个显式代理开关，而不是只依赖环境变量。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NetworkSettings {
+    /// `None`/空 = 跟随环境变量；`direct` = 强制直连（忽略环境变量）；否则是代理 URL，
+    /// 支持 `http://`、`https://`、`socks5://`、`socks5h://`。
+    pub proxy: Option<String>,
+    /// 直连域名（逗号或空格分隔，支持 `example.com`、`.example.com`、`10.0.0.0/8`）。
+    pub no_proxy: Option<String>,
+    /// 连接超时（秒）；`None` 用内置默认 20 秒。
+    pub connect_timeout_secs: Option<u32>,
+}
+
+impl NetworkSettings {
+    /// 代理模式：跟随环境 / 直连 / 显式代理。
+    pub fn proxy_mode(&self) -> ProxyMode {
+        match self.proxy.as_deref().map(str::trim) {
+            None | Some("") => ProxyMode::Environment,
+            Some(mode)
+                if mode.eq_ignore_ascii_case("direct") || mode.eq_ignore_ascii_case("none") =>
+            {
+                ProxyMode::Direct
+            }
+            Some(url) => ProxyMode::Explicit(url.to_string()),
+        }
+    }
+
+    /// 连接超时（秒），非法值回落 20。
+    pub fn connect_timeout(&self) -> u64 {
+        match self.connect_timeout_secs {
+            Some(secs) if secs > 0 => u64::from(secs),
+            _ => 20,
+        }
+    }
+
+    /// 直连域列表，已去掉空项与两端的逗号。
+    pub fn no_proxy_list(&self) -> Vec<String> {
+        self.no_proxy
+            .as_deref()
+            .unwrap_or_default()
+            .split([',', ' ', ';'])
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// 代理来源。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyMode {
+    /// 读 `HTTPS_PROXY` / `ALL_PROXY` 等环境变量。
+    Environment,
+    /// 强制直连。
+    Direct,
+    /// 使用显式配置的代理 URL。
+    Explicit(String),
+}
+
+/// 能力模型：把「决策 / 音乐 / 视频 / 图像 / 语音 / 嵌入 / 重排」分别绑到一个模型上。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CapabilitySettings {
@@ -1184,6 +1264,8 @@ pub struct CapabilitySettings {
     pub music: Option<crate::models::cost::ModelRef>,
     pub video: Option<crate::models::cost::ModelRef>,
     pub image: Option<crate::models::cost::ModelRef>,
+    /// 语音合成（TTS）：文字转音频。
+    pub audio: Option<crate::models::cost::ModelRef>,
     pub embedding: Option<crate::models::cost::ModelRef>,
     pub rerank: Option<crate::models::cost::ModelRef>,
 }
@@ -1196,6 +1278,7 @@ impl CapabilitySettings {
             ModelModality::Music => self.music.as_ref(),
             ModelModality::Video => self.video.as_ref(),
             ModelModality::Image => self.image.as_ref(),
+            ModelModality::Audio => self.audio.as_ref(),
             ModelModality::Embedding => self.embedding.as_ref(),
             ModelModality::Rerank => self.rerank.as_ref(),
             _ => None,
@@ -1210,6 +1293,7 @@ impl CapabilitySettings {
             ModelModality::Music => Some(&mut self.music),
             ModelModality::Video => Some(&mut self.video),
             ModelModality::Image => Some(&mut self.image),
+            ModelModality::Audio => Some(&mut self.audio),
             ModelModality::Embedding => Some(&mut self.embedding),
             ModelModality::Rerank => Some(&mut self.rerank),
             _ => None,
@@ -1320,6 +1404,7 @@ impl Default for AppSettings {
             knowledge: KnowledgeSettings::default(),
             teams: TeamSettings::default(),
             capabilities: CapabilitySettings::default(),
+            network: NetworkSettings::default(),
         }
     }
 }
