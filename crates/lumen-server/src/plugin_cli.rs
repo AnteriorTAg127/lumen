@@ -1,0 +1,345 @@
+//! `lumen plugin` 子命令：发现、校验、安装、启停、卸载插件。
+//!
+//! 这些操作直接读写数据目录里的插件表与插件目录，不启动 HTTP 服务；
+//! 服务在跑时也能用（SQLite 走 IMMEDIATE 事务），但装完要在界面里点
+//! 「重载插件」或重启才会生效。
+
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+
+use clap::Subcommand;
+use lumen_core::config::AppConfig;
+use lumen_plugins::registry::{describe_permission, verify_entry, RegistryIndex};
+use lumen_plugins::{PluginHost, PluginManifest};
+
+/// `lumen plugin ...` 的动作。
+#[derive(Debug, Subcommand)]
+pub enum PluginAction {
+    /// 列出已安装插件
+    List {
+        /// 输出 JSON（便于脚本处理）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 查看插件详情
+    Info { id: String },
+    /// 安装插件（本地目录，或 --repo 指定的仓库里的 id）
+    Install {
+        /// 插件 id 或本地目录路径
+        target: String,
+        /// 仓库目录（含 index.json）；给出时 target 解释为插件 id
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+        /// 跳过确认
+        #[arg(long)]
+        yes: bool,
+        /// 允许版本降级 / 覆盖已安装版本
+        #[arg(long)]
+        force: bool,
+        /// 允许 wasm 摘要与索引不一致（确认来源可信再用）
+        #[arg(long)]
+        allow_hash_mismatch: bool,
+    },
+    /// 卸载插件
+    Remove {
+        id: String,
+        /// 跳过确认
+        #[arg(long)]
+        yes: bool,
+    },
+    /// 启用插件（下次启动 / 重载后生效）
+    Enable { id: String },
+    /// 停用插件
+    Disable { id: String },
+    /// 只校验不安装：清单、wasm、权限、工具
+    Verify { path: PathBuf },
+    /// 扫描目录生成仓库索引 index.json
+    Index {
+        /// 仓库目录（每个含 plugin.toml 的子目录算一个插件）
+        dir: PathBuf,
+        /// 输出路径，默认 <dir>/index.json
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+        /// 仓库名，默认取目录名
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+/// 执行一个插件子命令，返回进程退出码。
+pub fn run(action: PluginAction, data_dir: Option<PathBuf>) -> i32 {
+    match run_inner(action, data_dir) {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("✗ {message}");
+            1
+        }
+    }
+}
+
+fn run_inner(action: PluginAction, data_dir: Option<PathBuf>) -> std::result::Result<(), String> {
+    // `index` 完全不碰数据库，先处理，避免为了生成索引而去建库。
+    if let PluginAction::Index { dir, out, name } = action {
+        let index = RegistryIndex::build(&dir, name).map_err(|e| e.to_string())?;
+        let out = out.unwrap_or_else(|| dir.join("index.json"));
+        index.write(&out).map_err(|e| e.to_string())?;
+        println!(
+            "✓ 已生成索引 {}（{} 个插件）",
+            out.display(),
+            index.plugins.len()
+        );
+        for entry in &index.plugins {
+            println!(
+                "  · {:<24} {:<8} {} 工具  sha256 {}…",
+                entry.id,
+                entry.version,
+                entry.tools.len(),
+                entry.sha256.chars().take(12).collect::<String>()
+            );
+        }
+        return Ok(());
+    }
+
+    let config = AppConfig::resolve(data_dir, None).map_err(|e| e.to_string())?;
+    config.ensure_dirs().map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("创建运行时失败：{e}"))?;
+    runtime.block_on(async move { dispatch(action, &config).await })
+}
+
+async fn dispatch(
+    action: PluginAction,
+    config: &AppConfig,
+) -> std::result::Result<(), String> {
+    let store = lumen_store::Store::open(config.db_path()).map_err(|e| e.to_string())?;
+    let host = PluginHost::new(store, config.clone()).map_err(|e| e.to_string())?;
+    // 先扫描一次，让「已装但库里没有」的目录也能被 list/info 看到。
+    let _ = host.scan().await;
+
+    match action {
+        PluginAction::List { json } => {
+            let mut plugins = host.list().await.map_err(|e| e.to_string())?;
+            plugins.sort_by(|a, b| a.id.cmp(&b.id));
+            if json {
+                let value = serde_json::to_string_pretty(&plugins).map_err(|e| e.to_string())?;
+                println!("{value}");
+                return Ok(());
+            }
+            if plugins.is_empty() {
+                println!(
+                    "（还没有插件）把插件目录放到 {}，或 `lumen plugin install <目录>`",
+                    host.plugins_dir().display()
+                );
+                return Ok(());
+            }
+            println!(
+                "{:<24} {:<10} {:<8} {:<6} {:<5} {}",
+                "ID", "版本", "状态", "启用", "工具", "权限"
+            );
+            for plugin in plugins {
+                let perms = permission_list(&plugin.permissions);
+                println!(
+                    "{:<24} {:<10} {:<8} {:<6} {:<5} {}",
+                    plugin.id,
+                    plugin.version,
+                    plugin.status,
+                    if plugin.enabled { "是" } else { "否" },
+                    plugin.tools.len(),
+                    perms
+                );
+            }
+            Ok(())
+        }
+        PluginAction::Info { id } => {
+            let plugin = host.get(&id).await.map_err(|e| e.to_string())?;
+            println!("{} {}", plugin.name, plugin.version);
+            println!("  id          {}", plugin.id);
+            if let Some(author) = plugin.author.as_deref() {
+                println!("  作者        {author}");
+            }
+            if let Some(desc) = plugin.description.as_deref() {
+                println!("  描述        {desc}");
+            }
+            println!("  路径        {}", plugin.path);
+            println!(
+                "  状态        {}（{}）",
+                plugin.status,
+                if plugin.enabled { "已启用" } else { "已停用" }
+            );
+            println!("  权限        {}", permission_list(&plugin.permissions));
+            if let Some(err) = plugin.last_error.as_deref() {
+                println!("  上次错误    {err}");
+            }
+            println!("  工具（{}）", plugin.tools.len());
+            for tool in &plugin.tools {
+                println!(
+                    "    · {:<24} {}",
+                    tool.name,
+                    tool.description.lines().next().unwrap_or("")
+                );
+            }
+            println!("  安装于      {}", plugin.installed_at);
+            Ok(())
+        }
+        PluginAction::Install {
+            target,
+            repo,
+            yes,
+            force,
+            allow_hash_mismatch,
+        } => {
+            let dir = match repo {
+                Some(repo) => {
+                    let index = RegistryIndex::load(&repo).map_err(|e| e.to_string())?;
+                    let entry = index.entry(&target).map_err(|e| e.to_string())?;
+                    let (manifest, dir) =
+                        verify_entry(&repo, entry, env!("CARGO_PKG_VERSION"), allow_hash_mismatch)
+                            .map_err(|e| e.to_string())?;
+                    println!(
+                        "仓库 {} · {} {}（sha256 ✓）",
+                        index.name, manifest.name, manifest.version
+                    );
+                    dir
+                }
+                None => {
+                    let dir = PathBuf::from(&target);
+                    let manifest = PluginManifest::from_dir(&dir).map_err(|e| e.to_string())?;
+                    println!("本地目录 · {} {}", manifest.name, manifest.version);
+                    dir
+                }
+            };
+            let manifest = PluginManifest::from_dir(&dir).map_err(|e| e.to_string())?;
+            print_permissions(&manifest);
+            check_version_policy(&host, &manifest, force).await?;
+            confirm(yes, "继续安装？")?;
+
+            let info = host.install(&dir).await.map_err(|e| e.to_string())?;
+            println!(
+                "✓ 已安装 {} {}（{} 个工具）",
+                info.name,
+                info.version,
+                info.tools.len()
+            );
+            println!("  重启服务或点「重载插件」后生效");
+            Ok(())
+        }
+        PluginAction::Remove { id, yes } => {
+            let plugin = host.get(&id).await.map_err(|e| e.to_string())?;
+            confirm(yes, &format!("卸载 {} {} 并删除它的 KV？", plugin.name, plugin.version))?;
+            host.remove(&id).await.map_err(|e| e.to_string())?;
+            println!("✓ 已卸载 {id}");
+            Ok(())
+        }
+        PluginAction::Enable { id } => {
+            let info = host.set_enabled(&id, true).await.map_err(|e| e.to_string())?;
+            println!("✓ {} 已启用（{}）", info.id, info.status);
+            Ok(())
+        }
+        PluginAction::Disable { id } => {
+            let info = host.set_enabled(&id, false).await.map_err(|e| e.to_string())?;
+            println!("✓ {} 已停用", info.id);
+            Ok(())
+        }
+        PluginAction::Verify { path } => {
+            let manifest = PluginManifest::from_dir(&path).map_err(|e| e.to_string())?;
+            let wasm = path.join(&manifest.wasm);
+            let sha256 = lumen_plugins::registry::file_sha256(&wasm).map_err(|e| e.to_string())?;
+            let bytes = std::fs::metadata(&wasm)
+                .map(|meta| meta.len())
+                .unwrap_or_default();
+            println!("清单 ✓  {} {}（id {}）", manifest.name, manifest.version, manifest.id);
+            println!("wasm  ✓  {}（{} 字节）", wasm.display(), bytes);
+            println!("摘要     {sha256}");
+            print_permissions(&manifest);
+            println!("工具（{}）", manifest.tools.len());
+            for tool in &manifest.tools {
+                println!(
+                    "  · {:<24} {}",
+                    tool.name,
+                    tool.description.lines().next().unwrap_or("")
+                );
+            }
+            println!("提示：真正的实例化检查发生在安装/重载时（宿主会用 wasmi 校验导入导出）");
+            Ok(())
+        }
+        PluginAction::Index { .. } => unreachable!("index 已在 run_inner 里提前处理"),
+    }
+}
+
+fn permission_list(raw: &serde_json::Value) -> String {
+    let caps: Vec<String> = match raw {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if caps.is_empty() {
+        "（无）".into()
+    } else {
+        caps.join(", ")
+    }
+}
+
+fn print_permissions(manifest: &PluginManifest) {
+    if manifest.permissions.is_empty() {
+        println!("权限：无（只能做纯计算）");
+        return;
+    }
+    println!("权限（{} 项）：", manifest.permissions.len());
+    for cap in &manifest.permissions {
+        println!("  · {cap:<6} {}", describe_permission(cap));
+    }
+}
+
+/// 已装同 id 时：新版本必须更高，除非 `--force`。
+async fn check_version_policy(
+    host: &PluginHost,
+    manifest: &PluginManifest,
+    force: bool,
+) -> std::result::Result<(), String> {
+    let existing = match host.get(&manifest.id).await {
+        Ok(info) => info,
+        Err(_) => return Ok(()),
+    };
+    if force {
+        println!(
+            "已安装 {} {}，按 --force 覆盖为 {}",
+            existing.id, existing.version, manifest.version
+        );
+        return Ok(());
+    }
+    let old = semver::Version::parse(existing.version.trim())
+        .map_err(|e| format!("已安装版本不是合法 semver：{e}"))?;
+    let new = semver::Version::parse(manifest.version.trim())
+        .map_err(|e| format!("插件版本不是合法 semver：{e}"))?;
+    if new <= old {
+        return Err(format!(
+            "已安装 {} {}，新版本 {} 不更高；确认要覆盖/降级请加 --force",
+            existing.id, existing.version, manifest.version
+        ));
+    }
+    println!("升级：{} {} → {}", existing.id, existing.version, manifest.version);
+    Ok(())
+}
+
+fn confirm(yes: bool, prompt: &str) -> std::result::Result<(), String> {
+    if yes {
+        return Ok(());
+    }
+    print!("{prompt} [y/N] ");
+    std::io::stdout().flush().ok();
+    if !std::io::stdin().is_terminal() {
+        return Err("非交互环境请加 --yes".into());
+    }
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| format!("读取输入失败：{e}"))?;
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Ok(()),
+        _ => Err("已取消".into()),
+    }
+}

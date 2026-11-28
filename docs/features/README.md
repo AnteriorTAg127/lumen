@@ -16,7 +16,14 @@ Web 版已经把「对话 + 工具 + 上下文 + 记忆 + 会话 + wasm 插件�
 | C | 记忆与知识库语义化 | [memory-knowledge.md](memory-knowledge.md) | P1 |
 | E | 成本与可靠性治理 | [cost-reliability.md](cost-reliability.md) | P1 |
 
-D（插件生态深化）、F（协作与多设备）、G（工程化收尾）本轮不做独立文档，但 A 的桌面壳会给 D 留出前端扩展点，G 的 CI 产包会随 A 一起落地。
+第二轮追加（用户 m02608「继续做完」、m02618「GH = 选项 G + 选项 H」之后）：
+
+| 编号 | 方向 | 文档 | 状态 |
+| --- | --- | --- | --- |
+| G | 工程化护城河 | [engineering.md](engineering.md) | ✅ `v0.5.0-g` |
+| H | 交互深化 | [interaction.md](interaction.md) | 🚧 后端完成，前端验收中 |
+| D | 插件生态 | [plugin-ecosystem.md](plugin-ecosystem.md) | 🚧 后端完成 |
+| F | 协作与远程 | （待写） | ⏳ |
 
 ## 进度（2026-11-28）
 
@@ -27,6 +34,9 @@ D（插件生态深化）、F（协作与多设备）、G（工程化收尾）�
 | M3 记忆与知识库（C） | ✅ 完成 | 5 表 + `knowledge` 存储/服务、13 个接口、5 个知识工具、`/knowledge` 页面、smoke 知识 7 项 |
 | M4 成本与可靠性（E） | ✅ 完成（`v0.4.0-m4`） | 迁移 v4（8 表）+ `governance`、31 个端到端接口、27 个 API 端点、`/cost` 页面与追踪 Tab、smoke 成本可靠性 31 项 |
 | M5 工程化（G） | ✅ 完成（`v0.5.0-g`） | `docs/features/engineering.md`、`/api/diagnostics`、SSE 事件快照、`scripts/bench.sh` + `docs/bench.md`、CI 六 job（fmt/clippy/wasm 转硬门禁）、smoke 121→122 项 |
+| M6 交互深化（H） | 🚧 进行中 | `docs/features/interaction.md`；后端已落：32 MB 聊天体、6 张图 / 8 MB 单图校验、Mock 图片回显、smoke 图片 4 项；前端命令面板/快捷键/灯箱/语音/引用待验收 |
+| M7 插件生态（D） | 🚧 后端完成、待发布 | `docs/features/plugin-ecosystem.md`、`crates/lumen-plugins/src/registry.rs`（仓库索引 + sha256 + 版本策略）、`lumen plugin` 七个子命令、`plugins/index.json`、smoke 插件 CLI 7 项（总 132 项） |
+| M8 协作与远程（F） | ⏳ 未开始 | 设备配对、跨机同步、远程执行 |
 
 `SCHEMA_VERSION` 当前为 4（v1 + B + C + E）；新里程碑继续按顺序占号，不重排已发布条目。
 

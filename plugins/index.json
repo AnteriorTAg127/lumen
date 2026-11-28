@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "name": "plugins",
+  "generatedAt": "2026-11-28T03:11:55.947Z",
+  "plugins": [
+    {
+      "id": "hello",
+      "name": "Hello 插件",
+      "version": "0.1.0",
+      "description": "示例插件：打招呼、KV 计数器",
+      "author": "Lumen",
+      "permissions": [
+        "kv",
+        "log"
+      ],
+      "tools": [
+        "hello_greet",
+        "hello_counter"
+      ],
+      "minLumen": null,
+      "sha256": "ff43881f10f2d2eafaa4f2bf7127eccc782ab9fc0bff3a054e79eb2b1da06ab8",
+      "path": "hello"
+    }
+  ]
+}
