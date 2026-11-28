@@ -648,6 +648,73 @@ score = wV·V + wK·K + 0.10·I + 0.05·F      R(rank) = 21 / (20 + rank)
 
 ---
 
+## 插件仓库与 CLI
+
+插件目录可以组成一个"仓库"：仓库根放一份 `index.json`，里面登记每个插件的 id、版本、权限、工具与 **wasm 的 sha256**。安装时先校验摘要，再装进数据目录。
+
+```bash
+# 生成索引（扫描仓库里含插件清单直接子目录）
+lumen plugin index plugins
+
+# 只校验不安装：清单、wasm 大小、摘要、权限中文说明、工具列表
+lumen plugin verify plugins/hello
+
+# 从仓库安装（target 是仓库里的插件 id）
+lumen plugin install hello --repo plugins
+
+# 直接装本地目录
+lumen plugin install ./plugins/hello --yes
+
+# 日常管理
+lumen plugin list            # 表格：ID / 版本 / 状态 / 启用 / 工具数 / 权限
+lumen plugin list --json     # 给脚本用
+lumen plugin info hello
+lumen plugin disable hello
+lumen plugin enable hello
+lumen plugin remove hello --yes
+```
+
+| 子命令 | 作用 | 关键参数 |
+| --- | --- | --- |
+| `list` | 列出已安装插件 | `--json` |
+| `info <id>` | 清单、路径、权限、工具、上次错误 | — |
+| `install <target>` | 从仓库 id 或本地目录安装 | `--repo DIR`、`--yes`、`--force`、`--allow-hash-mismatch` |
+| `remove <id>` | 卸载并清理它自己的 KV | `--yes` |
+| `enable` / `disable <id>` | 启停（重启或界面「重载插件」后生效） | — |
+| `verify <dir>` | 只校验不安装 | — |
+| `index <dir>` | 生成 `index.json` | `--out FILE`、`--name NAME` |
+
+`index.json` 长这样（`plugins/index.json` 是仓库里的真实产物）：
+
+```json
+{
+  "schema": 1,
+  "name": "plugins",
+  "generatedAt": "2026-11-28T03:11:55.947Z",
+  "plugins": [
+    {
+      "id": "hello",
+      "name": "Hello 插件",
+      "version": "0.1.0",
+      "permissions": ["kv", "log"],
+      "tools": ["hello_greet", "hello_counter"],
+      "sha256": "ff43881f10f2d2eafaa4f2bf7127eccc782ab9fc0bff3a054e79eb2b1da06ab8",
+      "path": "hello"
+    }
+  ]
+}
+```
+
+安装时的三道检查：
+
+1. **摘要**：`sha256` 必须与仓库索引一致，否则拒绝（`--allow-hash-mismatch` 可强制，仅在确认来源可信时用）；
+2. **版本**：同 id 已装时新版本必须更高，降级/覆盖要显式 `--force`；`minLumen` 高于当前版本直接拒绝；
+3. **权限**：安装前把 `kv` / `http` / `log` / `time` 逐条翻译成中文说明并要求确认（非交互环境加 `--yes`）。
+
+索引文件可以入库，也可以由发布流水线生成；CLI 与服务共用同一套插件表，所以可以在服务运行时安装，再点界面上的「重载插件」让工具立刻可用。
+
+---
+
 ## 跨平台构建
 
 | 目标三元组 | 平台 | 产物 | 说明 |

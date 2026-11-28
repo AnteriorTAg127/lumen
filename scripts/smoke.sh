@@ -409,6 +409,21 @@ PYMANY
 check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/sessions/$SID/messages" -H 'content-type: application/json' -d "$MANY_IMGS")" "400" "超过 6 张图片被拒"
 
 # ---------------------------------------------------------------------------
+# 插件生态（里程碑 D）：仓库索引、校验、安装、列表、卸载
+# ---------------------------------------------------------------------------
+say "插件 CLI：索引、校验、安装、列表、卸载"
+PLUGIN_DATA=$(mktemp -d)
+check "$("$BIN" plugin index plugins --out "$PLUGIN_DATA/index.json" 2>/dev/null | grep -c '已生成索引')" "1" "CLI 生成仓库索引"
+check "$(grep -c '"sha256"' "$PLUGIN_DATA/index.json")" "1" "索引含 wasm 摘要"
+check "$("$BIN" plugin verify plugins/hello 2>/dev/null | grep -c 'hello_greet')" "1" "CLI 校验插件清单与工具"
+cp -r plugins "$PLUGIN_DATA/repo"
+check "$("$BIN" plugin install hello --repo "$PLUGIN_DATA/repo" --yes --data-dir "$PLUGIN_DATA/data" 2>/dev/null | grep -c '已安装')" "1" "CLI 从仓库安装插件"
+check "$("$BIN" plugin list --json --data-dir "$PLUGIN_DATA/data" 2>/dev/null | json 'any(p["id"] == "hello" for p in d)')" "True" "CLI 列表含已装插件"
+check "$("$BIN" plugin disable hello --data-dir "$PLUGIN_DATA/data" >/dev/null 2>&1; "$BIN" plugin list --data-dir "$PLUGIN_DATA/data" 2>/dev/null | grep -c '否')" "1" "CLI 停用后列表显示未启用"
+check "$("$BIN" plugin remove hello --yes --data-dir "$PLUGIN_DATA/data" 2>/dev/null | grep -c '已卸载')" "1" "CLI 卸载插件"
+rm -rf "$PLUGIN_DATA"
+
+# ---------------------------------------------------------------------------
 # 运行诊断（里程碑 G）：表规模、悬挂任务、体积与健康判据
 # ---------------------------------------------------------------------------
 DIAG=$(curl -fsS "${AUTH[@]}" "$BASE/diagnostics")

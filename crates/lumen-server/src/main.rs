@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use lumen_agent::AgentService;
 use lumen_api::AppState;
 use lumen_core::config::{resolve_workspace_path, AppConfig};
@@ -18,6 +18,8 @@ use lumen_plugins::PluginHost;
 use lumen_store::Store;
 use lumen_tools::ToolRegistry;
 use tracing_subscriber::EnvFilter;
+
+mod plugin_cli;
 
 const DEFAULT_LOG: &str = "lumen=info,tower_http=warn";
 
@@ -38,7 +40,7 @@ struct Cli {
     port: Option<u16>,
 
     /// 数据目录（默认系统用户数据目录下的 lumen）
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
 
     /// 工作区根目录（文件工具的沙箱边界，默认 <data-dir>/workspace）
@@ -46,7 +48,7 @@ struct Cli {
     workspace: Option<PathBuf>,
 
     /// 插件目录（默认 <data-dir>/plugins）
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, global = true, value_name = "DIR")]
     plugins_dir: Option<PathBuf>,
 
     /// 启动后自动用浏览器打开界面（也可用 LUMEN_OPEN=1）
@@ -64,10 +66,35 @@ struct Cli {
     /// 前端静态目录（默认用编译期内嵌的 web/dist；开发时指向 web/dist 可免重编）
     #[arg(long, value_name = "DIR")]
     web_dir: Option<PathBuf>,
+
+    /// 子命令；不给则启动服务
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// 显式启动 HTTP 服务（与不带子命令等价）
+    Serve,
+    /// 插件管理：列表、详情、安装、卸载、启停、校验、仓库索引
+    Plugin {
+        #[command(subcommand)]
+        action: plugin_cli::PluginAction,
+    },
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+
+    // 插件子命令不启动服务，直接做完即退出；`take` 保住 cli 的完整性，
+    // 下面的启动路径继续按原样读参数。
+    match cli.command.take() {
+        Some(Command::Plugin { action }) => {
+            let data_dir = cli.data_dir.clone();
+            return ExitCode::from(plugin_cli::run(action, data_dir) as u8);
+        }
+        Some(Command::Serve) | None => {}
+    }
 
     // 单独的运行时，方便在出错时干净地打印并返回退出码。
     let runtime = match tokio::runtime::Builder::new_multi_thread()
