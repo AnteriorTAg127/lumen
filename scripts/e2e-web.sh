@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走五个页面做 DOM 断言。
+#
+# 用法：
+#   bash scripts/e2e-web.sh
+#   BIN=target/release/lumen PORT=7811 OUT=/tmp/lumen-e2e bash scripts/e2e-web.sh
+#   CHROME_BIN=/usr/bin/chromium bash scripts/e2e-web.sh
+#
+# 默认不联网：只用内置的 mock 提供商。退出码透传 scripts/e2e-web.mjs。
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BIN="${BIN:-$ROOT/target/debug/lumen}"
+PORT="${PORT:-7811}"
+DATA_DIR="${DATA_DIR:-$(mktemp -d /tmp/lumen-e2e-XXXXXX)}"
+OUT="${OUT:-/tmp/lumen-e2e}"
+BASE_URL="http://127.0.0.1:$PORT"
+BASE="$BASE_URL/api"
+
+PASS=0
+FAIL=0
+say() { printf '\033[36m▸ %s\033[0m\n' "$*"; }
+ok() { PASS=$((PASS + 1)); printf '  \033[32m✓\033[0m %s\n' "$*"; }
+bad() { FAIL=$((FAIL + 1)); printf '  \033[31m✗\033[0m %s\n' "$*"; }
+die() { printf '\033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
+
+[[ -x "$BIN" ]] || die "找不到可执行文件：$BIN（先 cargo build -p lumen-server）"
+command -v node >/dev/null 2>&1 || die "找不到 node（e2e-web.mjs 需要 Node 24+）"
+
+json() { python3 -c 'import json,sys;d=json.load(sys.stdin);print(eval(sys.argv[1],{"d":d}))' "$1"; }
+
+mkdir -p "$OUT"
+export LUMEN_DATA_DIR="$DATA_DIR" LUMEN_PORT="$PORT" LUMEN_HOST=127.0.0.1
+"$BIN" >"$DATA_DIR/server.log" 2>&1 &
+PID=$!
+cleanup() { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
+trap cleanup EXIT
+
+# 本机没有外网：Chromium 的库与字体配置都在 /tmp 下，存在才加。
+if [[ -z "${FONTCONFIG_FILE:-}" && -f /tmp/fc-lumen.conf ]]; then export FONTCONFIG_FILE=/tmp/fc-lumen.conf; fi
+LIB_DIR=/tmp/lumen-browser.JMKYfy/lib/usr/lib/x86_64-linux-gnu
+if [[ -d "$LIB_DIR" ]]; then
+  export LD_LIBRARY_PATH="$LIB_DIR:$LIB_DIR/nss:${LD_LIBRARY_PATH:-}"
+fi
+
+say "等待 $BASE 就绪（数据目录 $DATA_DIR）"
+for _ in $(seq 1 100); do
+  curl -fsS "$BASE/health" >/dev/null 2>&1 && break
+  sleep 0.2
+done
+curl -fsS "$BASE/health" >/dev/null || { echo "服务没起来，日志：" >&2; tail -40 "$DATA_DIR/server.log" >&2; exit 1; }
+
+# ---------- 播种 ----------
+say "播种：提供商 / 技能 / 一轮会话"
+PROVIDERS=$(curl -fsS "$BASE/providers")
+printf '%s' "$PROVIDERS" | grep -q '"id":"prov_mock"' && ok "内置 mock 提供商存在" || die "没有 prov_mock，无法离线播种"
+
+SKILL_BODY=$(python3 - <<'PY'
+import json
+print(json.dumps({
+    "description": "E2E 演示技能",
+    "body": "## E2E 步骤\n1. 打开页面。\n2. 断言正文与类名。",
+    "allowedTools": "fs_read",
+}, ensure_ascii=False))
+PY
+)
+curl -fsS -X PUT "$BASE/skills/e2e-demo" -H 'content-type: application/json' --data-binary "$SKILL_BODY" >"$DATA_DIR/skill.json"
+grep -q '"name":"e2e-demo"' "$DATA_DIR/skill.json" && ok "写入技能 e2e-demo" || die "写入技能失败"
+
+SID=$(curl -fsS -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"e2e","providerId":"prov_mock"}' | json 'd["id"]')
+[[ "$SID" == s_* ]] && ok "创建会话 $SID" || die "创建会话失败：$SID"
+curl -fsS -N -X POST "$BASE/sessions/$SID/messages" -H 'content-type: application/json' \
+  -d '{"text":"ping","providerId":"prov_mock"}' | tail -2 >"$DATA_DIR/turn.sse"
+grep -q 'turnFinished' "$DATA_DIR/turn.sse" && ok "mock 回合收尾" || die "回合没有收尾，见 $DATA_DIR/turn.sse"
+
+curl -fsS "$BASE/traces?limit=5" | json 'len(d["items"]) >= 1' | grep -q True \
+  && ok "GET /traces 有记录" || die "trace 没有落库"
+curl -fsS "$BASE/stats?days=7" | json '"lifetime" in d' | grep -q True \
+  && ok "GET /stats 有 lifetime" || die "stats 缺少 lifetime"
+
+printf '\n\033[1m播种：通过 %d 项，失败 %d 项\033[0m\n' "$PASS" "$FAIL"
+
+# ---------- 浏览器 ----------
+say "真实浏览器：五个页面"
+CHROME_ARGS=(--base "$BASE_URL" --out "$OUT")
+[[ -n "${CHROME_BIN:-}" ]] && CHROME_ARGS+=(--chrome "$CHROME_BIN")
+set +e
+node "$ROOT/scripts/e2e-web.mjs" "${CHROME_ARGS[@]}"
+STATUS=$?
+set -e
+exit "$STATUS"

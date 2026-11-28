@@ -1,0 +1,410 @@
+#!/usr/bin/env node
+/**
+ * Lumen 真实浏览器端到端：用 CDP 驱动 headless Chromium，逐页做 DOM 断言并截图。
+ *
+ * 用法：
+ *   node scripts/e2e-web.mjs --base http://127.0.0.1:7811 --out /tmp/lumen-e2e
+ *   CHROME_BIN=/usr/bin/chromium node scripts/e2e-web.mjs
+ *
+ * 零第三方依赖：Node 24 自带 fetch 与 WebSocket。
+ * 退出码非 0 表示有断言失败；失败时 console / exception 记在 <out>/runtime.log。
+ */
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const c = { cyan: '\u001b[36m', green: '\u001b[32m', red: '\u001b[31m', bold: '\u001b[1m', reset: '\u001b[0m' };
+const say = text => console.log(`${c.cyan}▸ ${text}${c.reset}`);
+const ok = text => console.log(`  ${c.green}✓${c.reset} ${text}`);
+const bad = text => console.log(`  ${c.red}✗${c.reset} ${text}`);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// ---------- 参数 ----------
+function parseArgs(argv) {
+  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '' };
+  for (let index = 0; index < argv.length; index += 1) {
+    const key = argv[index];
+    const value = argv[index + 1];
+    if (key === '--base' && value) { args.base = value.replace(/\/$/, ''); index += 1; }
+    else if (key === '--out' && value) { args.out = value; index += 1; }
+    else if (key === '--chrome' && value) { args.chrome = value; index += 1; }
+    else if (key === '--help' || key === '-h') {
+      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH]');
+      process.exit(0);
+    }
+  }
+  return args;
+}
+
+// ---------- Chromium 探测 ----------
+function which(binary) {
+  for (const dir of (process.env.PATH ?? '').split(':')) {
+    if (!dir) continue;
+    const candidate = join(dir, binary);
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/** 顺序：显式参数 → CHROME_BIN → playwright headless shell（版本号最高）→ PATH 上的 chromium。 */
+function findChrome(explicit) {
+  if (explicit && existsSync(explicit)) return explicit;
+  if (process.env.CHROME_BIN && existsSync(process.env.CHROME_BIN)) return process.env.CHROME_BIN;
+  const cache = join(homedir(), '.cache', 'ms-playwright');
+  if (existsSync(cache)) {
+    const versions = readdirSync(cache)
+      .map(name => ({ name, match: /^chromium_headless_shell-(\d+)$/.exec(name) }))
+      .filter(entry => entry.match)
+      .sort((left, right) => Number(right.match[1]) - Number(left.match[1]));
+    for (const { name } of versions) {
+      const binary = join(cache, name, 'chrome-headless-shell-linux64', 'chrome-headless-shell');
+      if (existsSync(binary)) return binary;
+    }
+  }
+  for (const name of ['chromium', 'google-chrome', 'chromium-browser']) {
+    const found = which(name);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+// ---------- 启动 / CDP ----------
+const profiles = [];
+process.on('exit', () => {
+  for (const dir of profiles) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* 临时目录，忽略 */ }
+  }
+});
+
+async function launchChrome(binary) {
+  // 目录名带 pid：并发的另一次运行不会互相踩。
+  const profile = mkdtempSync(join(tmpdir(), `lumen-e2e-chrome-${process.pid}-`));
+  profiles.push(profile);
+  const child = spawn(binary, [
+    '--headless=new', '--no-sandbox', '--disable-dev-shm-usage',
+    '--remote-debugging-port=0', `--user-data-dir=${profile}`,
+    '--hide-scrollbars', '--mute-audio', '--no-first-run', 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+  const endpoint = await new Promise((resolve, reject) => {
+    let buffer = '';
+    const timer = setTimeout(() => reject(new Error('Chromium 20 秒内没有打印 DevTools 地址')), 20000);
+    child.stderr.on('data', chunk => {
+      buffer += chunk.toString();
+      const match = /DevTools listening on (ws:\/\/\S+)/.exec(buffer);
+      if (match) { clearTimeout(timer); resolve(match[1]); }
+    });
+    child.once('exit', code => { clearTimeout(timer); reject(new Error(`Chromium 提前退出（code ${code}）`)); });
+  });
+  const port = new URL(endpoint).port;
+  const close = async () => {
+    const removeProfile = () => {
+      const index = profiles.indexOf(profile);
+      if (index >= 0) profiles.splice(index, 1);
+      try { rmSync(profile, { recursive: true, force: true }); } catch { /* 临时目录，忽略 */ }
+    };
+    if (child.exitCode !== null || child.signalCode !== null) { removeProfile(); return; }
+    const exited = new Promise(resolve => child.once('exit', resolve));
+    // detached：杀整个进程组，连带 zygote / renderer 一起走，profile 才不会被补写。
+    try { process.kill(-child.pid, 'SIGKILL'); }
+    catch { try { child.kill('SIGKILL'); } catch { /* 已经退出 */ } }
+    await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 2000))]);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    removeProfile();
+  };
+  return { child, endpoint, port, profile, close };
+}
+
+class Cdp {
+  constructor(socket) {
+    this.socket = socket;
+    this.seq = 0;
+    this.pending = new Map();
+    this.handlers = new Map();
+    socket.onmessage = event => {
+      const message = JSON.parse(event.data);
+      if (message.id && this.pending.has(message.id)) {
+        const settle = this.pending.get(message.id);
+        this.pending.delete(message.id);
+        settle(message);
+        return;
+      }
+      if (!message.method) return;
+      for (const handler of this.handlers.get(message.method) ?? []) {
+        try { handler(message.params ?? {}); } catch { /* 监听器自身的问题不该中断流程 */ }
+      }
+    };
+  }
+  static async connect(url) {
+    const socket = new WebSocket(url);
+    await new Promise((resolve, reject) => {
+      socket.onopen = resolve;
+      socket.onerror = () => reject(new Error(`连不上 CDP：${url}`));
+    });
+    return new Cdp(socket);
+  }
+  on(method, handler) {
+    const list = this.handlers.get(method) ?? [];
+    list.push(handler);
+    this.handlers.set(method, list);
+  }
+  send(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      const id = ++this.seq;
+      this.pending.set(id, message => message.error
+        ? reject(new Error(`${method}: ${message.error.message}`))
+        : resolve(message.result));
+      this.socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  close() {
+    try { this.socket.close(); } catch { /* 已经断开 */ }
+  }
+}
+
+async function openPage(port, url) {
+  // 新版本 Chromium 要求 PUT 才会新建标签页。
+  const response = await fetch(`http://127.0.0.1:${port}/json/new?${url}`, { method: 'PUT' });
+  const target = await response.json();
+  const cdp = await Cdp.connect(target.webSocketDebuggerUrl);
+  return { cdp, targetId: target.id };
+}
+
+async function evaluate(cdp, expression) {
+  const result = await cdp.send('Runtime.evaluate', {
+    expression, awaitPromise: true, returnByValue: true, userGesture: true,
+  });
+  if (result.exceptionDetails) {
+    const detail = result.exceptionDetails.exception?.description ?? result.exceptionDetails.text ?? '未知异常';
+    throw new Error(`页面脚本异常：${detail}`);
+  }
+  return result.result?.value;
+}
+
+async function waitForDom(cdp, timeout = 15000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const ready = await evaluate(cdp,
+      "document.readyState === 'complete' && !!document.querySelector('main, .section-page, .chat-page')");
+    if (ready === true) return true;
+    await sleep(150);
+  }
+  return false;
+}
+
+/** 数据是异步拉的：轮询断言表达式，直到全部通过或超时，返回最后一次快照。 */
+async function pollChecks(cdp, expression, timeout = 15000) {
+  const deadline = Date.now() + timeout;
+  let snapshot = { checks: [] };
+  while (true) {
+    const value = await evaluate(cdp, expression);
+    if (value && Array.isArray(value.checks)) {
+      snapshot = value;
+      if (value.checks.length > 0 && value.checks.every(check => check.pass)) return snapshot;
+    }
+    if (Date.now() >= deadline) return snapshot;
+    await sleep(250);
+  }
+}
+
+// ---------- 五个页面的断言 ----------
+// 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
+const pageChecks = (providerName) => [
+  {
+    key: 'skills',
+    path: '/skills',
+    title: '技能页',
+    expression: `(() => {
+      const text = document.body.innerText.replace(/\\s+/g, ' ');
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const textarea = document.querySelector('textarea');
+      const save = [...document.querySelectorAll('button')].find(button => (button.textContent || '').includes('保存'));
+      add('正文含「技能」', text.includes('技能'));
+      add('列出已播种技能 e2e-demo', text.includes('e2e-demo'));
+      add('.skills-layout 存在', !!document.querySelector('.skills-layout'));
+      add('编辑器 textarea 含「E2E 步骤」', textarea && textarea.value.includes('E2E 步骤'),
+        textarea ? '' : '没有找到 textarea');
+      add('保存按钮初始 disabled', save ? save.disabled === true : false,
+        save ? \`disabled=\${save.disabled}\` : '没有找到保存按钮');
+      return { checks };
+    })()`,
+  },
+  {
+    key: 'models',
+    path: '/models',
+    title: '模型与能力页',
+    expression: `(() => {
+      const text = document.body.innerText.replace(/\\s+/g, ' ');
+      const providerName = ${JSON.stringify(providerName)};
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const cards = document.querySelectorAll('.models-card, .model-card').length
+        ? document.querySelectorAll('.models-card, .model-card')
+        : document.querySelectorAll('[class*=model-card]');
+      const chips = [...(document.querySelectorAll('.models-chip').length
+        ? document.querySelectorAll('.models-chip')
+        : document.querySelectorAll('[class*=models-chip]'))].map(chip => (chip.textContent || '').trim());
+      add('正文含「提供商」', text.includes('提供商'));
+      add(\`正文含提供商名 \${providerName}\`, text.includes(providerName));
+      add('模型卡片数量 ≥ 1', cards.length >= 1, \`\${cards.length} 张\`);
+      add('至少一个模态 chip 含「对话」', chips.some(chip => chip.includes('对话')), chips.join(' / ') || '没有 chip');
+      return { checks };
+    })()`,
+  },
+  {
+    key: 'traces',
+    path: '/traces',
+    title: '回合轨迹页',
+    expression: `(() => {
+      const text = document.body.innerText.replace(/\\s+/g, ' ');
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const items = document.querySelectorAll('.traces-item').length
+        ? document.querySelectorAll('.traces-item')
+        : document.querySelectorAll('[class*=traces-item]');
+      const kpis = document.querySelectorAll('.trace-kpi').length
+        ? document.querySelectorAll('.trace-kpi')
+        : document.querySelectorAll('[class*=trace-kpi]:not(.trace-kpis)');
+      add('正文含「回合轨迹」', text.includes('回合轨迹'));
+      add('轨迹列表项数量 ≥ 1', items.length >= 1, \`\${items.length} 条\`);
+      add('trace-kpi 数量 ≥ 6', kpis.length >= 6, \`\${kpis.length} 个\`);
+      return { checks };
+    })()`,
+  },
+  {
+    key: 'stats',
+    path: '/stats',
+    title: '用量统计页',
+    expression: `(() => {
+      const text = document.body.innerText.replace(/\\s+/g, ' ');
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      add('正文含「缓存」', text.includes('缓存'));
+      add('正文含缓存命中率百分比', text.includes('%'), (text.match(/\\d+(\\.\\d+)?%/g) || []).slice(0, 3).join(' '));
+      return { checks };
+    })()`,
+  },
+  {
+    key: 'knowledge',
+    path: '/knowledge',
+    title: '知识库页',
+    expression: `(() => {
+      const text = document.body.innerText.replace(/\\s+/g, ' ');
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      add('.knowledge-page 或 .page-inner 存在', !!document.querySelector('.knowledge-page, .page-inner'));
+      add('正文含「知识库」', text.includes('知识库'));
+      return { checks };
+    })()`,
+  },
+];
+
+// ---------- 主流程 ----------
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  mkdirSync(args.out, { recursive: true });
+
+  const chrome = findChrome(args.chrome);
+  if (!chrome) {
+    console.error('找不到 Chromium：设置 CHROME_BIN，或安装 chromium / google-chrome。');
+    process.exit(2);
+  }
+  say(`浏览器：${chrome}`);
+
+  let providerName = 'Lumen Mock';
+  try {
+    const response = await fetch(`${args.base}/api/providers`);
+    const providers = await response.json();
+    const picked = providers.find(provider => provider.id !== 'prov_mock')
+      ?? providers.find(provider => provider.id === 'prov_mock')
+      ?? providers[0];
+    if (picked?.name) providerName = picked.name;
+  } catch (error) {
+    console.error(`读取 ${args.base}/api/providers 失败：${error.message}`);
+    process.exit(2);
+  }
+
+  const browser = await launchChrome(chrome);
+  const logLines = [`# Lumen e2e-web 运行时日志 ${new Date().toISOString()}`, `base=${args.base} chrome=${chrome}`, ''];
+  let pass = 0;
+  let fail = 0;
+  let stopped = false;
+  const stop = async () => { if (stopped) return; stopped = true; await browser.close(); };
+  process.on('SIGINT', () => { stop().finally(() => process.exit(130)); });
+  process.on('SIGTERM', () => { stop().finally(() => process.exit(143)); });
+
+  try {
+    for (const page of pageChecks(providerName)) {
+      say(`${page.path} · ${page.title}`);
+      const errors = [];
+      const seen = new Set();
+      const record = line => { if (!seen.has(line)) { seen.add(line); errors.push(line); } };
+      const { cdp, targetId } = await openPage(browser.port, `${args.base}${page.path}`);
+      try {
+        cdp.on('Runtime.exceptionThrown', params => {
+          const details = params.exceptionDetails ?? {};
+          record(`exception: ${details.exception?.description ?? details.text ?? '未知异常'}`);
+        });
+        cdp.on('Log.entryAdded', params => {
+          if (params.entry?.level === 'error') record(`log[${params.entry.source}]: ${params.entry.text}`);
+        });
+        cdp.on('Runtime.consoleAPICalled', params => {
+          if (params.type !== 'error') return;
+          const text = (params.args ?? []).map(arg => arg.value ?? arg.description ?? arg.unserializableValue ?? '').join(' ');
+          record(`console.error: ${text}`);
+        });
+        await cdp.send('Runtime.enable');
+        await cdp.send('Page.enable');
+        await cdp.send('Log.enable');
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false,
+        });
+        await cdp.send('Page.navigate', { url: `${args.base}${page.path}` });
+
+        const ready = await waitForDom(cdp);
+        if (!ready) record('页面 15 秒内没有进入可断言状态（readyState / 主容器）');
+
+        const snapshot = await pollChecks(cdp, page.expression);
+        const checks = [...(snapshot.checks ?? [])];
+        if (!ready) checks.push({ name: '页面就绪', pass: false, detail: '超时' });
+
+        let shot = '';
+        try {
+          const capture = await cdp.send('Page.captureScreenshot', { format: 'png' });
+          const file = join(args.out, `${page.key}.png`);
+          writeFileSync(file, Buffer.from(capture.data, 'base64'));
+          shot = file;
+        } catch (error) {
+          checks.push({ name: '截图', pass: false, detail: error.message });
+        }
+
+        for (const check of checks) {
+          if (check.pass) { pass += 1; ok(check.name + (check.detail ? `（${check.detail}）` : '')); }
+          else { fail += 1; bad(`${check.name}${check.detail ? `（${check.detail}）` : ''}`); }
+        }
+        if (errors.length === 0) { pass += 1; ok('无 console / 异常错误'); }
+        else {
+          fail += 1;
+          bad(`控制台或异常发出 ${errors.length} 条错误`);
+          for (const line of errors) console.log(`      ${c.red}·${c.reset} ${line}`);
+        }
+        logLines.push(`## ${page.path}`, `screenshot=${shot || '（无）'}`,
+          ...checks.map(check => `${check.pass ? 'PASS' : 'FAIL'} ${check.name}${check.detail ? ` | ${check.detail}` : ''}`),
+          ...errors.map(line => `ERROR ${line}`), '');
+      } finally {
+        cdp.close();
+        try { await fetch(`http://127.0.0.1:${browser.port}/json/close/${targetId}`); } catch { /* 标签页已关 */ }
+      }
+    }
+  } finally {
+    await stop();
+  }
+
+  writeFileSync(join(args.out, 'runtime.log'),
+    [...logLines, `通过 ${pass} 项，失败 ${fail} 项`, `截图目录：${args.out}`, ''].join('\n'));
+  console.log(`\n${c.bold}通过 ${pass} 项，失败 ${fail} 项${c.reset}（截图：${args.out}，日志：${join(args.out, 'runtime.log')}）`);
+  process.exit(fail === 0 ? 0 : 1);
+}
+
+await main();
