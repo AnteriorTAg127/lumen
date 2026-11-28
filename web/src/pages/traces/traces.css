@@ -1,0 +1,132 @@
+/* 轨迹页：全宽工作台。左侧轨迹列表，右侧瀑布 + 尝试账本。 */
+.traces-page .page-inner { max-width: 1480px; }
+.traces-shell { display: grid; gap: 16px; min-width: 0; }
+
+.traces-hero { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 16px; padding: clamp(18px, 3vw, 30px); background: linear-gradient(115deg, var(--hero-tint), var(--field)); border: 1px solid var(--line); border-radius: var(--radius); }
+.traces-kicker { display: flex; align-items: center; gap: 7px; color: var(--accent); font-size: 13px; font-weight: 650; }
+.traces-hero h1 { margin: 8px 0; font-size: clamp(24px, 3vw, 34px); letter-spacing: -.035em; }
+.traces-hero p { margin: 0; max-width: 62ch; color: var(--muted); }
+.traces-controls { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 10px; }
+.traces-controls .field { min-width: 0; }
+.traces-controls select { min-width: 170px; max-width: 260px; }
+
+.traces-error { margin: 0; padding: 9px 12px; color: var(--danger); background: var(--diff-del-bg); border: 1px solid var(--line); border-radius: 10px; font-size: 13px; }
+
+.traces-grid { display: grid; grid-template-columns: minmax(240px, 300px) minmax(0, 1fr); gap: 16px; align-items: start; }
+
+/* ---- 左侧列表 ---- */
+.traces-list { display: grid; gap: 6px; align-content: start; max-height: calc(100vh - 210px); padding: 10px; overflow: auto; background: var(--aside); border: 1px solid var(--line); border-radius: var(--radius); }
+.traces-list-head { display: grid; gap: 2px; padding: 2px 4px 6px; border-bottom: 1px solid var(--soft-line); }
+.traces-list-head span { font-weight: 650; font-size: 13px; }
+.traces-list-head small { color: var(--dim); font-size: 11.5px; }
+.traces-item { display: grid; gap: 5px; width: 100%; padding: 9px 10px; text-align: start; color: var(--body); background: transparent; border: 1px solid transparent; border-radius: 12px; cursor: pointer; transition: background var(--ease), border-color var(--ease); }
+.traces-item:hover { background: var(--surface-hover); }
+.traces-item[data-active='true'] { background: var(--surface); border-color: var(--accent); box-shadow: var(--shadow); }
+.traces-item-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.traces-item-top strong { font-size: 12.5px; font-weight: 650; }
+.traces-item-top small { margin-inline-start: auto; color: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.trace-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.traces-item[data-status='complete'] .trace-dot { background: var(--green); }
+.traces-item[data-status='running'] .trace-dot { background: var(--accent); animation: trace-pulse 1.6s ease-in-out infinite; }
+.traces-item[data-status='error'] .trace-dot { background: var(--danger); }
+.traces-item[data-status='degraded'] .trace-dot { background: var(--accent-third); }
+.traces-item[data-status='canceled'] .trace-dot { background: var(--dim); }
+@keyframes trace-pulse { 50% { opacity: .35; } }
+.traces-item-mid { display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 11.5px; }
+.traces-item-mid span { display: inline-flex; align-items: center; gap: 3px; font-variant-numeric: tabular-nums; }
+.traces-item-foot { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 11px; }
+.traces-item-foot code, .trace-id code, .trace-table code, .trace-note code { font-family: var(--mono); font-size: 11px; }
+.traces-item-foot > :last-child { margin-inline-start: auto; }
+.trace-switched { padding: 1px 5px; color: var(--accent); background: var(--hero-tint); border-radius: 6px; }
+
+/* ---- 右侧工作台 ---- */
+.traces-workbench { min-width: 0; }
+.trace-board { display: grid; gap: 14px; padding: clamp(14px, 2vw, 20px); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.trace-board-head { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.trace-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; font-size: 11.5px; font-weight: 650; border-radius: 999px; color: var(--muted); background: var(--field); border: 1px solid var(--line); }
+.trace-badge[data-trace-status='complete'] { color: var(--green); border-color: color-mix(in oklab, var(--green) 45%, var(--line)); }
+.trace-badge[data-trace-status='running'] { color: var(--accent); border-color: color-mix(in oklab, var(--accent) 45%, var(--line)); }
+.trace-badge[data-trace-status='error'] { color: var(--danger); border-color: color-mix(in oklab, var(--danger) 45%, var(--line)); }
+.trace-id { display: inline-flex; align-items: center; gap: 5px; margin-inline-start: 8px; padding: 2px 6px; color: var(--muted); background: transparent; border: 1px dashed var(--line); border-radius: 7px; cursor: pointer; }
+.trace-id:hover { color: var(--accent); border-color: var(--accent); }
+.trace-id em { color: var(--green); font-size: 11px; font-style: normal; }
+.trace-meta { margin: 6px 0 0; color: var(--dim); font-size: 12px; }
+.trace-board-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.trace-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 8px; }
+.trace-kpi { display: grid; gap: 2px; min-width: 0; padding: 9px 10px; background: var(--field); border: 1px solid var(--soft-line); border-radius: 10px; }
+.trace-kpi span { color: var(--muted); font-size: 11.5px; }
+.trace-kpi strong { font-size: clamp(15px, 1.6vw, 18px); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.trace-kpi small { color: var(--dim); font-size: 11px; }
+
+.trace-section { display: grid; gap: 8px; }
+.trace-section h2 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; }
+.trace-section h2 small { color: var(--muted); font-weight: 500; font-size: 12px; }
+
+/* ---- 瀑布 ---- */
+.waterfall { display: grid; gap: 6px; padding: 10px; background: var(--field); border: 1px solid var(--soft-line); border-radius: 12px; overflow: hidden; }
+.waterfall-axis { display: grid; grid-template-columns: minmax(140px, 220px) minmax(0, 1fr) 74px; align-items: end; gap: 10px; }
+.waterfall-axis-label { color: var(--dim); font-size: 11px; }
+.waterfall-axis-track { position: relative; height: 18px; }
+.waterfall-axis-track i { position: absolute; top: 0; padding-inline-start: 2px; color: var(--dim); font-size: 10.5px; font-style: normal; font-variant-numeric: tabular-nums; transform: translateX(-1px); }
+.waterfall-axis-track i::before { content: ''; position: absolute; top: 14px; left: 0; width: 1px; height: 4px; background: var(--line); }
+.waterfall-rows { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.waterfall-row { display: grid; grid-template-columns: minmax(140px, 220px) minmax(0, 1fr) 74px; align-items: center; gap: 10px; padding: 3px 2px; border-radius: 8px; }
+.waterfall-row:hover { background: var(--surface-hover); }
+.waterfall-row[data-selected='true'] { background: var(--hero-tint); outline: 1px solid color-mix(in oklab, var(--accent) 50%, transparent); }
+.waterfall-label { display: flex; align-items: center; gap: 3px; min-width: 0; }
+.waterfall-twisty { flex: none; width: 18px; height: 18px; color: var(--muted); background: transparent; border: 0; font-size: 10px; cursor: pointer; }
+.waterfall-pick { display: grid; gap: 0; min-width: 0; padding: 2px 4px; text-align: start; color: var(--body); background: transparent; border: 0; border-radius: 6px; cursor: pointer; }
+.waterfall-pick strong { font-size: 12.5px; font-weight: 600; }
+.waterfall-pick small { overflow: hidden; color: var(--dim); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
+.waterfall-track { position: relative; height: 18px; background: linear-gradient(90deg, var(--soft-line) 1px, transparent 1px) 0 0 / 25% 100%; border-radius: 6px; cursor: pointer; }
+.waterfall-bar { position: absolute; top: 3px; height: 12px; min-width: 3px; background: var(--accent); border-radius: 5px; box-shadow: inset 0 0 0 1px rgb(0 0 0 / .08); }
+.waterfall-row[data-tone='violet'] .waterfall-bar { background: var(--violet); }
+.waterfall-row[data-tone='cyan'] .waterfall-bar { background: var(--cyan); }
+.waterfall-row[data-tone='amber'] .waterfall-bar { background: var(--accent-third); }
+.waterfall-row[data-tone='indigo'] .waterfall-bar { background: var(--indigo); }
+.waterfall-row[data-tone='green'] .waterfall-bar { background: var(--green); }
+.waterfall-row[data-tone='slate'] .waterfall-bar { background: var(--dim); }
+.waterfall-row[data-tone='tool'] .waterfall-bar { background: var(--hero-trace); }
+.waterfall-time { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; text-align: end; }
+.waterfall-legend { display: flex; flex-wrap: wrap; gap: 10px; padding-top: 6px; border-top: 1px solid var(--soft-line); color: var(--muted); font-size: 11px; }
+.waterfall-legend span { display: inline-flex; align-items: center; gap: 4px; }
+.waterfall-legend i { width: 8px; height: 8px; background: var(--accent); border-radius: 3px; }
+.waterfall-legend span[data-tone='violet'] i { background: var(--violet); }
+.waterfall-legend span[data-tone='cyan'] i { background: var(--cyan); }
+.waterfall-legend span[data-tone='amber'] i { background: var(--accent-third); }
+.waterfall-legend span[data-tone='indigo'] i { background: var(--indigo); }
+.waterfall-legend span[data-tone='green'] i { background: var(--green); }
+.waterfall-legend span[data-tone='slate'] i { background: var(--dim); }
+.waterfall-legend span[data-tone='tool'] i { background: var(--hero-trace); }
+
+/* ---- 属性与尝试表 ---- */
+.trace-attrs { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px; }
+.trace-attrs > div { display: grid; gap: 1px; min-width: 0; padding: 7px 9px; background: var(--field); border: 1px solid var(--soft-line); border-radius: 9px; }
+.trace-attrs span { color: var(--muted); font-size: 11px; }
+.trace-attrs code { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+.trace-note { margin: 0; color: var(--muted); font-size: 12px; }
+.trace-table-wrap { overflow-x: auto; border: 1px solid var(--soft-line); border-radius: 10px; }
+.trace-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.trace-table th, .trace-table td { padding: 6px 9px; text-align: start; white-space: nowrap; }
+.trace-table thead th { position: sticky; top: 0; color: var(--muted); font-weight: 600; background: var(--field); border-bottom: 1px solid var(--line); }
+.trace-table tbody tr { border-bottom: 1px solid var(--soft-line); }
+.trace-table tbody tr:last-child { border-bottom: 0; }
+.trace-table tbody tr:hover { background: var(--surface-hover); }
+.trace-table td { font-variant-numeric: tabular-nums; }
+.trace-table tr[data-outcome='ok'] td:nth-child(5) { color: var(--green); }
+.trace-table tr[data-outcome='error'] td:nth-child(5), .trace-table tr[data-outcome='failed'] td:nth-child(5) { color: var(--danger); }
+.trace-model { display: inline-flex; align-items: center; gap: 4px; color: var(--body); }
+
+.traces-empty { margin: 0; padding: 18px 12px; color: var(--muted); font-size: 13px; text-align: center; }
+
+@media (max-width: 1080px) {
+  .traces-grid { grid-template-columns: minmax(0, 1fr); }
+  .traces-list { max-height: 260px; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); }
+  .traces-list-head { grid-column: 1 / -1; }
+}
+@media (max-width: 720px) {
+  .waterfall-axis, .waterfall-row { grid-template-columns: minmax(96px, 132px) minmax(0, 1fr) 56px; gap: 6px; }
+  .trace-kpis { grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); }
+  .waterfall-pick small { display: none; }
+}

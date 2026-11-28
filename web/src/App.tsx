@@ -18,6 +18,7 @@ import './pages/chat.css';
 
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then(module => ({ default: module.SettingsPage })));
 const CostPage = lazy(() => import('./pages/cost/CostPage').then(module => ({ default: module.CostPage })));
+const TracesPage = lazy(() => import('./pages/traces/TracesPage').then(module => ({ default: module.TracesPage })));
 const StatsPage = lazy(() => import('./pages/StatsPage').then(module => ({ default: module.StatsPage })));
 const TeamsPage = lazy(() => import('./pages/teams/TeamsPage').then(module => ({ default: module.TeamsPage })));
 const KnowledgePage = lazy(() => import('./pages/knowledge/KnowledgePage').then(module => ({ default: module.KnowledgePage })));
@@ -28,10 +29,11 @@ const getPage = (): Page => /^\/teams\/?$/.test(location.pathname) ? 'teams'
   : /^\/knowledge\/?$/.test(location.pathname) ? 'knowledge'
   : /^\/collab\/?$/.test(location.pathname) ? 'collab'
   : /^\/cost\/?$/.test(location.pathname) ? 'cost'
+  : /^\/traces\/?$/.test(location.pathname) ? 'traces'
   : /^\/stats\/?$/.test(location.pathname) ? 'stats'
   : /^\/settings\/?$/.test(location.pathname) ? 'settings'
   : 'chat';
-const pageTitles: Record<Page, string> = { chat: '工作台', teams: '多智能体编排', knowledge: '知识库', collab: '协作与远程', stats: '用量统计', cost: '成本与可靠性', settings: '工作台设置' };
+const pageTitles: Record<Page, string> = { chat: '工作台', teams: '多智能体编排', knowledge: '知识库', collab: '协作与远程', stats: '用量统计', cost: '成本与可靠性', traces: '回合轨迹', settings: '工作台设置' };
 
 function ApprovalDialog({ request, session, onResolved }: { request: ApprovalRequest; session?: Session; onResolved: () => void }) {
   const pending = useRef(false);
@@ -248,7 +250,7 @@ export default function App() {
       <header className="topbar"><div className="topbar-left"><button className="icon-button sidebar-toggle" title={left ? '收起会话侧栏' : '打开会话侧栏'} aria-expanded={left} onClick={() => showLeft(!left)}>{left ? <PanelLeft size={17}/> : <Menu size={18}/>}</button><span className="topbar-divider"/><span className="breadcrumb">{page === 'chat' ? '工作台' : '管理'}</span><span className="breadcrumb slash">/</span><strong>{page === 'chat' ? sessions.active?.title ?? '对话' : pageTitles[page]}</strong></div><div className="topbar-end">{demo && <span className="badge top-demo"><span className="online-dot"/> 演示模式</span>}<ThemeControl theme={theme} onChange={setTheme}/></div></header>
       {page === 'chat' && <ChatPage key={sessions.active?.id ?? 'empty'} session={sessions.active} chat={chat} right={right} onRight={showRight} models={models} personas={personas} settings={settings} configurationError={configError} onRetryConfiguration={configurationChanged} onSession={sessions.upsert} onCreate={create} creating={creating} approvalOpen={!!approval || !!dialog} loading={sessions.loading} initialError={sessions.error} onRetry={sessions.reload} focusSeq={focus?.id === sessions.active?.id ? focus?.seq : undefined} onConsumeFocus={() => setFocus(undefined)} onNotice={setNotice}/>}
       {page !== 'chat' && <Suspense fallback={<div className="page-inner muted" role="status">正在加载…</div>}>
-        {page === 'teams' ? <TeamsPage/> : page === 'knowledge' ? <KnowledgePage/> : page === 'collab' ? <CollabPage/> : page === 'stats' ? <StatsPage/> : page === 'cost' ? <CostPage/> : <SettingsPage theme={theme} onTheme={setTheme} settings={settings} onSettingsChange={setSettings} onConfigurationChange={configurationChanged} onAuthChange={authChanged}/>}
+        {page === 'teams' ? <TeamsPage/> : page === 'knowledge' ? <KnowledgePage settings={settings} onSettingsChange={setSettings}/> : page === 'collab' ? <CollabPage/> : page === 'stats' ? <StatsPage/> : page === 'cost' ? <CostPage/> : page === 'traces' ? <TracesPage/> : <SettingsPage theme={theme} onTheme={setTheme} settings={settings} onSettingsChange={setSettings} onConfigurationChange={configurationChanged} onAuthChange={authChanged}/>}
       </Suspense>}
     </main>
     {notice && <div className="toast" role="status">{notice}<button className="icon-button" title="关闭提示" onClick={() => setNotice('')}><X size={15}/></button></div>}

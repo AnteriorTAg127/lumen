@@ -95,9 +95,13 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const [requestedTrace, setRequestedTrace] = useState<{ id: string; sessionId?: string }>();
   const traceSelection = requestedTrace?.sessionId === id ? requestedTrace : undefined;
   const selectTrace = useCallback((traceId: string | undefined) => {
-    setRequestedTrace(traceId ? { id: traceId, sessionId: id } : undefined);
-    if (traceId) onRight(true);
-  }, [id, onRight]);
+    if (!traceId) return;
+    setRequestedTrace({ id: traceId, sessionId: id });
+    const search = new URLSearchParams({ trace: traceId });
+    if (id) search.set('session', id);
+    history.pushState({}, '', `/traces?${search.toString()}`);
+    dispatchEvent(new PopStateEvent('popstate'));
+  }, [id]);
   const [readingFiles, setReadingFiles] = useState(false);
   // 底部粘附的界面状态：up = 用户已脱离底部（显示「回到底部」），unread = 上滚后新增的助手内容条数。
   const [flowUi, setFlowUi] = useState({ up: false, unread: 0 });
