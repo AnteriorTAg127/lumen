@@ -347,3 +347,36 @@ fn migration_reaches_v5_and_is_idempotent() {
         .unwrap();
     assert_eq!(version_again, lumen_store::schema::SCHEMA_VERSION);
 }
+
+#[tokio::test]
+async fn resolve_sync_conflict_accepts_all_four_verdicts() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.db()).unwrap();
+    let session = store
+        .create_session(lumen_core::models::Session::new("冲突裁决"))
+        .await
+        .unwrap();
+    for (index, verdict) in ["local", "remote", "merged", "dismissed"]
+        .iter()
+        .enumerate()
+    {
+        let item = conflict(&session.id, &format!("seq:{index}"));
+        store.insert_sync_conflict(&item).await.unwrap();
+        assert_eq!(store.count_sync_conflicts(&session.id).await.unwrap(), 1);
+        let resolved = store
+            .resolve_sync_conflict(&item.id, verdict)
+            .await
+            .unwrap();
+        assert_eq!(resolved.resolution, *verdict);
+        assert!(resolved.resolved_at.is_some());
+        assert_eq!(store.count_sync_conflicts(&session.id).await.unwrap(), 0);
+    }
+    // 非法值仍然拒绝
+    let item = conflict(&session.id, "seq:99");
+    store.insert_sync_conflict(&item).await.unwrap();
+    let err = store
+        .resolve_sync_conflict(&item.id, "bogus")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "bad_request");
+}

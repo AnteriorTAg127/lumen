@@ -647,9 +647,9 @@ impl Store {
     }
 
     pub async fn resolve_sync_conflict(&self, id: &str, resolution: &str) -> Result<SyncConflict> {
-        if !matches!(resolution, "local" | "remote" | "merged") {
+        if !matches!(resolution, "local" | "remote" | "merged" | "dismissed") {
             return Err(Error::bad_request(format!(
-                "未知的冲突处理方式：{resolution}（可选 local / remote / merged）"
+                "未知的冲突处理方式：{resolution}（可选 local / remote / merged / dismissed）"
             )));
         }
         let id_owned = id.to_string();

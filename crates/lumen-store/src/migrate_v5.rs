@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS sync_conflicts (
     local_json  TEXT NOT NULL CHECK (json_valid(local_json)),
     remote_json TEXT NOT NULL CHECK (json_valid(remote_json)),
     resolution  TEXT NOT NULL DEFAULT 'pending'
-                CHECK (resolution IN ('pending','local','remote','merged')),
+                CHECK (resolution IN ('pending','local','remote','merged','dismissed')),
     created_at  TEXT NOT NULL,
     resolved_at TEXT
 );

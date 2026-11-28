@@ -492,6 +492,21 @@ PYMERGE
 check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/import" -H 'content-type: application/json' -d "$MERGE_BODY" | json 'd["skipped"] > 0 and d["conflicts"] == 0')" "True" "重复导入全部跳过"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/sync/bundles?sessionId=$SID&limit=5" | json 'isinstance(d, list) and len(d) >= 1')" "True" "同步包列表"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/sync/conflicts?pendingOnly=true" | json 'isinstance(d, list)')" "True" "冲突列表"
+CONFLICT_ID=$(python3 - "$DATA_DIR" "$SID" <<'PYCONFLICT'
+import sqlite3, sys, uuid
+db = sqlite3.connect(sys.argv[1] + "/lumen.db")
+cid = "cf_" + uuid.uuid4().hex
+db.execute(
+    "INSERT INTO sync_conflicts (id, session_id, entity, entity_id, local_json, remote_json, resolution, created_at)"
+    " VALUES (?,?,?,?,?,?, 'pending', '2026-11-28T00:00:00.000Z')",
+    (cid, sys.argv[2], "message", "seq:2", '{"text":"本地"}', '{"text":"远端"}'),
+)
+db.commit()
+print(cid)
+PYCONFLICT
+)
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/conflicts/$CONFLICT_ID/resolve" -H 'content-type: application/json' -d '{"resolution":"dismissed"}' | json 'd["resolution"] == "dismissed"')" "True" "冲突可标记为忽略"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/sync/conflicts/$CONFLICT_ID/resolve" -H 'content-type: application/json' -d '{"resolution":"bogus"}')" "400" "非法裁决被拒"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/device-events?limit=10" | json 'isinstance(d, list) and len(d) >= 2')" "True" "设备审计事件"
 check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/devices/$PEER_ID/revoke" | json 'd["device"]["revokedAt"] is not None')" "True" "撤销对端设备"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/devices" | json 'len(d["devices"]) == 1')" "True" "撤销后对端从列表消失"

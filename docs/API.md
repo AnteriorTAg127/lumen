@@ -2556,7 +2556,7 @@ interface AttemptRecord extends Timestamped {
 | POST | `/api/sync/push` | `{bundleId, deviceId}`：推送到对端 `/api/sync/import` |
 | GET | `/api/sync/bundles?sessionId=&limit=` | 导出/导入历史 |
 | GET | `/api/sync/conflicts?sessionId=&pendingOnly=` | 冲突列表 |
-| POST | `/api/sync/conflicts/{id}/resolve` | `{resolution: "local"|"remote"|"merged"|"dismissed"}` |
+| POST | `/api/sync/conflicts/{id}/resolve` | `{resolution: "local"\|"remote"\|"merged"\|"dismissed"}`；`dismissed` 只把记录移出待处理，不改动任何一边 |
 
 包格式：`b"LMNSYNC1"` + 12 字节 nonce + AES-256-GCM 密文，密钥 `HKDF-SHA256(共享密钥, "lumen-sync-v1")`，AAD 为魔数；单包上限 64 MiB，请求体上限 96 MiB。
 

@@ -74,7 +74,7 @@ CREATE TABLE sync_conflicts (
   entity_id   TEXT NOT NULL,
   local_json  TEXT NOT NULL,
   remote_json TEXT NOT NULL,
-  resolution  TEXT NOT NULL DEFAULT 'pending', -- pending | local | remote | merged
+  resolution  TEXT NOT NULL DEFAULT 'pending', -- pending | local | remote | merged | dismissed
   created_at  TEXT NOT NULL,
   resolved_at TEXT
 );

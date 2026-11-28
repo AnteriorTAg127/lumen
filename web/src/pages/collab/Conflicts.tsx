@@ -33,9 +33,9 @@ export function Conflicts({ onNotice, onResolved }: { onNotice: (text: string) =
     if (busy) return;
     setBusy(`${conflict.id}:${resolution}`); setError('');
     try {
-      const updated = await collabApi.resolveConflict(conflict.id, resolution);
+      await collabApi.resolveConflict(conflict.id, resolution);
       setHandled(previous => [...previous, conflict.id]);
-      onNotice(resolution === 'local' ? '冲突已按本地内容裁决' : resolution === 'remote' ? '冲突已按远端内容裁决' : `冲突已忽略（后端按 ${updated.resolution} 记录）`);
+      onNotice(resolution === 'local' ? '冲突已按本地内容裁决' : resolution === 'remote' ? '冲突已按远端内容裁决' : '冲突已忽略，两边内容都保留');
       onResolved();
       conflicts.reload();
     } catch (cause) {
@@ -90,7 +90,7 @@ export function Conflicts({ onNotice, onResolved }: { onNotice: (text: string) =
           <button type="button" className="button secondary" disabled={!!busy} onClick={() => void resolve(conflict, 'remote')}>
             {busy === `${conflict.id}:remote` ? '处理中…' : '用远端'}
           </button>
-          <button type="button" className="button secondary" disabled={!!busy} onClick={() => void resolve(conflict, 'dismissed')} title="当前后端不支持 dismissed：会退化成两边都保留（merged）">
+          <button type="button" className="button secondary" disabled={!!busy} onClick={() => void resolve(conflict, 'dismissed')} title="标记为忽略：不改动任何一边的消息，仅从待处理列表移除">
             {busy === `${conflict.id}:dismissed` ? '处理中…' : '忽略'}
           </button>
           {handled.length > 0 && handled.includes(conflict.id) && <span className="collab-ok"><CheckCircle2 size={14}/>已处理</span>}
