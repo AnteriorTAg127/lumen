@@ -39,7 +39,9 @@ Web 版已经把「对话 + 工具 + 上下文 + 记忆 + 会话 + wasm 插件�
 | M9 缓存与记忆（P） | ✅ 已完成（`v0.9.0-p`） | 前缀稳定化（system 只留稳定段 + `<runtime_state>` 注入本轮消息 + Anthropic 三断点）、记忆抽取节奏（每 4 轮/空闲 5 分钟/折叠时，`memorySeq` 增量）、写入合并（`content_key` + Dice 0.85）、`usage_events` 落库与 `/api/stats` 的 `lifetime`、统计页「总平均缓存命中率」、`/api/providers/*/discover-models`、对话区滚动不再抢手；实测真实上游命中率 38% → 95%+；smoke 160 项 |
 | M8 协作与远程（F） | ✅ 已完成（`v0.8.0-f`） | `docs/features/collaboration.md`；迁移 v5 五表、设备配对（6 位一次性码）、AES-256-GCM 同步包（新建/合并导入 + 冲突裁决）、远程工具代理（HMAC 票据 + 只读 allowlist + 逐次审批）、`lumen pair`/`lumen device` CLI、前端「协作与远程」页；smoke 153 项（协作 21 项，含冲突裁决） |
 
-`SCHEMA_VERSION` 当前为 4（v1 + B + C + E）；新里程碑继续按顺序占号，不重排已发布条目。
+| M10 模型与能力（Q） | ✅ 已完成（`v0.10.0-q`） | 模型模态（`ModelSpec.modality` 8 种 + 关键词猜测）、`/models` 模型管理页（按模态筛选/搜索/拉取/设为默认）、`AppSettings.capabilities` 六槽位能力绑定与设置页「能力模型」、`ProviderKind::jev` 决策适配器（`POST {base}/decisions`）、`decision_ask` 工具（noul/choice/score/text 四题型）；smoke 168 项 |
+
+`SCHEMA_VERSION` 当前为 6（v1 + B + C + E + F + `memory_entries.content_key`）；新里程碑继续按顺序占号，不重排已发布条目。
 
 ## 里程碑
 

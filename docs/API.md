@@ -283,6 +283,8 @@
 
 #### 拉取远程模型列表
 
+`kind` 取 `open_ai` / `anthropic` / `gemini` / `jev` / `mock`。`jev` 是 Jev 决策 API（`POST {base}/decisions`），没有对话流、也没有模型清单接口，所以对它调用 `discover-models` 会返回 `{count:0}`，决策模型 id 由用户手填。
+
 两个端点都只读上游、不写库；`POST /api/providers/{id}/discover-models` 复用已保存配置，`POST /api/providers/discover-models` 用于「还没保存」的新建表单。请求体各字段都可省略（省略即用已保存值或协议默认基址），传 `apiKey` 时前端不要回传脱敏值（`••••…` 会被当作未填写）。
 
 上游地址拼接：
@@ -1268,6 +1270,17 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 ```
 
 
+**决策工具：`decision_ask`**
+
+`GET /api/tools` 里能看到它，`parameters` 是 `{state, questions}`：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `state` | object / string | 要做判断的状态快照；字符串会被包成 `{"note": …}` |
+| `questions` | object | 键是问题 id，值是 `{type, instructions, criteria?}`；`type` 取 `noul`（是非）/ `choice`（单选）/ `score`（1–5 打分）/ `text`（自由文本），后两者必须带 `criteria` 数组（≥2 项） |
+
+题数上限 40、id 不能重复、整体请求体 ≤96 KB。工具走 `settings.capabilities.decision` 绑定的提供商（必须是 `jev` 类别），返回上游 `data` 原文；未绑定时报 `config` 错误并提示去设置里绑。它只读、无副作用，可在 `approvalMode: read_only` 下直接调用。
+
 ### Settings
 
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
@@ -1285,6 +1298,7 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `memoryEnabled` / `memoryAutoExtract` | boolean | 否 | true | 记忆与自动提取 |
 | `memoryExtractEvery` | integer | 否 | 4 | 攒够几个用户回合才抽取一次记忆（1–20） |
 | `memoryMinImportance` | number | 否 | 0.45 | 低于此重要度的抽取结果直接丢弃 |
+| `capabilities` | object | 否 | 全空 | 能力模型绑定：`{decision,music,video,image,embedding,rerank}`，每项 `{providerId,modelId}` 或 `null`；`PATCH` 时逐键深合并，传 `null` 即解绑 |
 | `timeAwareness` / `showReasoning` | boolean | 否 | true | 时间感知与展示推理 |
 | `timezone` | string | 否 | `Asia/Shanghai` | 时区 |
 | `maxTurnSteps` | 无符号整数 | 否 | 12 | 回合步数设置 |
@@ -1678,7 +1692,8 @@ export async function readLumenTurn(
 ```ts
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type IsoUtc = string;
-export type ProviderKind = 'open_ai' | 'anthropic' | 'gemini' | 'mock';
+export type ProviderKind = 'open_ai' | 'anthropic' | 'gemini' | 'jev' | 'mock';
+export type ModelModality = 'chat' | 'embedding' | 'image' | 'audio' | 'music' | 'video' | 'decision' | 'rerank';
 export type ApprovalMode = 'auto' | 'ask' | 'read_only';
 export type ApprovalDecision = 'approve' | 'deny' | 'always_allow';
 export type MemoryScope = 'off' | 'session' | 'global';
@@ -1737,6 +1752,12 @@ export interface ModelSpec {
   priceIn: number; priceOut: number; priceCacheRead: number; priceCacheWrite: number;
   supportsTools: boolean; supportsVision: boolean; supportsCache: boolean;
   reasoning: boolean; streamUsage: boolean;
+  modality?: ModelModality; // 缺省按 'chat' 处理
+}
+export interface ModelBinding { providerId: string; modelId: string }
+export interface CapabilitySettings {
+  decision: ModelBinding | null; music: ModelBinding | null; video: ModelBinding | null;
+  image: ModelBinding | null; embedding: ModelBinding | null; rerank: ModelBinding | null;
 }
 export interface ModelRow {
   providerId: string; providerName: string; kind: ProviderKind; enabled: boolean; spec: ModelSpec;
@@ -1820,6 +1841,7 @@ export interface AppSettings {
   defaultProviderId: string | null; defaultModelId: string | null; defaultPersonaId: string | null;
   autoCompactThreshold: number; compactKeepRecent: number; memoryEnabled: boolean; memoryAutoExtract: boolean;
   memoryExtractEvery: number; memoryMinImportance: number;
+  capabilities?: CapabilitySettings;
   timeAwareness: boolean; timezone: string; maxTurnSteps: number; workspaceRoot: string | null;
   theme: string; language: string; telemetry: boolean; showReasoning: boolean;
 }

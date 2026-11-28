@@ -212,6 +212,7 @@ flowchart TB
 | 上下文 | `context_status` `context_compress` `context_decompress` `context_search` | 查看占用、手动折叠、还原块、检索已折叠历史 |
 | 检索 | `session_search` | 跨会话搜索历史消息 |
 | 待办 | `todo_write` `todo_read` | 会话内的任务清单 |
+| 决策 | `decision_ask` | 用绑定好的决策模型（如 Jev）做一次结构化判断，不占对话上下文 |
 
 审批模式：
 
@@ -804,6 +805,63 @@ lumen device revoke dev_ca51d12f80ee4c62bef8935416b10645 --yes
 
 ---
 
+---
+
+## 模型与能力
+
+一个提供商可以挂很多模型，不是每个模型都能对话：`embedding`、`image`、`music`、`video`、`decision`、`rerank`、`audio` 各管一摊。Lumen 把它们分成两层——**对话路由**只挑 `chat` 模态的模型，**能力绑定**把非对话的活分派给专门的模型。
+
+### 模态：模型自己带标签
+
+每个 `ModelSpec` 有一个 `modality` 字段（`chat` 是默认值，旧配置反序列化时自动补上）。新建提供商、拉远程模型列表时，Lumen 会按模型 id 猜一次：
+
+| 模态 | 关键词（猜的时候看这些） |
+| --- | --- |
+| `embedding` | `text-embedding`、`bge-`、`gte-`、`e5-`、`nomic` |
+| `music` | `suno`、`udio`、`ace-step`、`song` |
+| `video` | `veo`、`sora`、`kling`、`runway`、`pika`、`hailuo`、`seedance`、`wan2` |
+| `image` | `dall-e`、`dalle`、`flux`、`sdxl`、`stable-diffusion`、`imagen`、`seedream`、`gpt-image` |
+| `audio` | `tts`、`whisper`、`speech`、`voice`、`asr` |
+| `rerank` | `rerank` |
+| `decision` | `decision`、`judge`、`jev-` |
+| `chat` | 其它全部 |
+
+猜错可以手改——「模型与能力」页（`/models`）能按模态筛选、搜索、拉取远程清单、设为默认、移除；卡片上的徽标就是模态。
+
+### 能力绑定：把活分派出去
+
+`AppSettings.capabilities` 保存六个槽位的绑定（`decision`、`image`、`music`、`video`、`embedding`、`rerank`），每项是 `{providerId, modelId}` 或 `null`。设置里「能力模型」一节就是这张表：
+
+- 有对应模态的模型时优先列出（标注数量），没有就列别的模型兜底，方便你先用对话模型顶上；
+- 空槽 = 不启用该能力；
+- 能力模型**不参与对话回合选路**，只影响对应工具与后台任务。
+
+### 决策模型：一次判断，不占上下文
+
+「一次性判断」跟聊天是两件事：给定状态快照，问几道结构化的题，拿回答案就走。Jev 的决策 API 就按这个形状设计（`POST {base}/decisions`，Bearer 鉴权，响应 `{code,message,data}`，`code==0` 成功，单次 1–40 问、≤96 KB、5 并发 / 60 次每分钟）。
+
+配法：
+
+1. 「设置 → 提供商」新建一个提供商，类别选 **Jev 决策 API**，`baseUrl` 填 `https://jevapi.net/api/v1`，填 API Key；
+2. 模型 id 手填（如 `typesafe/jev-1.13`）；
+3. 「设置 → 能力模型 → 决策模型」绑上它。
+
+然后用 `decision_ask` 工具：
+
+```json
+{"state": {"title": "导出 CSV 时表头丢了", "logs": "…"},
+ "questions": {
+   "is_bug":  {"type": "noul",   "instructions": "这是不是一个缺陷？"},
+   "team":    {"type": "choice", "instructions": "该由谁处理？", "criteria": ["billing", "infra"]},
+   "urgency": {"type": "score",  "instructions": "有多急？", "criteria": ["Low", "Medium", "High"]}}}
+```
+
+四种题型：`noul`（是非）、`choice`（单选，要 `criteria`）、`score`（1–5 打分，要 `criteria`）、`text`（自由文本）。工具把 `data` 原样回灌给模型，并带一行业务摘要；它只读、不写库，也没有副作用。没绑决策模型时会给一条明确的指引而不是静默失败。
+
+> 决策模型不产出对话流：把一个 Jev 提供商当 chat 模型用，会直接报「Jev 决策 API 不提供对话流」。音乐、视频、图像生成同理——它们各自需要对应的工具来实现（本轮先把模态、绑定与决策链路打通）。
+
+---
+
 ## 跨平台构建
 
 | 目标三元组 | 平台 | 产物 | 说明 |
@@ -867,7 +925,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **160 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **168 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏、模型模态与能力绑定），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
 
@@ -877,7 +935,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（160 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（168 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |
