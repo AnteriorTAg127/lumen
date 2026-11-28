@@ -42,6 +42,7 @@ Lumen 把「对话」「工具调用」「上下文管理」「长期记忆」�
 | **知识库与语义记忆** | 文档（pdf / md / txt / docx）入库 → 分片 → 向量化 → 混合检索，检索结果带 `[doc:id#序]` 引用；记忆之间可建关联并按邻居补召回 |
 | **计划调度** | 五段 cron + IANA 时区，到期自动建运行；`(scheduleId, scheduledAt)` 唯一，重启不漏跑也不重复跑 |
 | **成本与可靠性** | 路由规则 + 候选回退、结构化错误重试与熔断、日/月/会话预算水位、Prompt 模板版本与灰度、每回合 Trace（span 白名单，不记录提示词） |
+| **协作与远程** | 两台机器用 6 位配对码互信；会话以 AES-256-GCM 同步包跨机搬运（新建或按 seq 合并、冲突逐条裁决）；对端只读工具以 `remote__device__tool` 挂进本机工具表，HMAC 票据 + 逐次审批 |
 | **桌面应用（可选）** | Linux / Windows 的 Tauri 壳，提供托盘、全局快捷键与后台回合完成通知 |
 
 ---
@@ -712,6 +713,60 @@ lumen plugin remove hello --yes
 3. **权限**：安装前把 `kv` / `http` / `log` / `time` 逐条翻译成中文说明并要求确认（非交互环境加 `--yes`）。
 
 索引文件可以入库，也可以由发布流水线生成；CLI 与服务共用同一套插件表，所以可以在服务运行时安装，再点界面上的「重载插件」让工具立刻可用。
+
+---
+
+## 协作与远程
+
+两台（或多台）Lumen 可以互相配对，然后做三件事：**同步会话**、**互调只读工具**、**留审计**。所有跨机流量都是显式的——默认什么都不开放。
+
+### 配对
+
+```bash
+# 机器 A：生成 6 位一次性配对码（10 分钟有效）
+lumen pair code
+# 配对码：772395
+
+# 机器 B：用配对码加入 A；--base-url 是告诉 A「怎么回连我」
+lumen pair join http://192.168.1.20:7787 --code 772395 --base-url http://192.168.1.30:7787
+
+lumen device list          # 两台机器上都能看到对方
+```
+
+也可以完全在界面里做：侧栏「协作与远程」→「配对」页，左边出码、右边填码。配对协商出一个 48 位共享密钥，双方各存一份（对端只存 `sha256`）；配对码一次性、错 5 次作废、`admin` 能力不会随配对下发。
+
+### 同步会话
+
+```bash
+curl -X POST localhost:7787/api/sync/export -H 'content-type: application/json' \
+  -d '{"sessionId":"s_9f0c…"}'                       # 得到 bundleId + sha256
+curl -OJ localhost:7787/api/sync/bundles/<bundleId>/download   # 下载 .lumen 包
+```
+
+包体是 `LMNSYNC1 | nonce | AES-256-GCM(密文)`，密钥由共享密钥经 `HKDF-SHA256(…,"lumen-sync-v1")` 派生，明文包含会话、消息、上下文块、记忆与附件元数据（文件只带名字/大小/已提取文本，**不带本地绝对路径**）。
+
+导入有两条路：
+
+- **新建会话**（不传 `mergeInto`）：保留源会话标题与 `parentSessionId`，适合把另一台机器的会话搬过来；
+- **合并**（传 `mergeInto`）：按 `seq` 对齐，完全相同的消息跳过；同 `seq` 内容不同的写一条冲突记录，在「协作 → 冲突」里逐条选「用本地 / 用远端 / 忽略」。
+
+### 远程工具
+
+配对设备默认获得 `fs_read / fs_list / fs_glob / fs_grep / time_now` 这几个只读能力（可在「设备」卡片里增删）。对端工具会以 `remote__{deviceId}__{tool}` 的形式出现在本机工具表里，调用时：
+
+1. 走审批（每次都要点允许，或对该工具选「总是允许」）；
+2. 带 `x-lumen-device` / `x-lumen-timestamp` / `x-lumen-signature`（`HMAC-SHA256(共享密钥, "{ts}\n{body}")`）票据，5 分钟时间窗；
+3. 被调方再次校验：设备未撤销、有 `remote_tools` 能力、工具在 allowlist 内，否则 401 并写 `denied` 审计。
+
+写类工具（`fs_write`、`shell` 等）不在默认 allowlist 里；要让对端能写，得两边都显式放开——这是故意留的摩擦。
+
+### 撤销
+
+```bash
+lumen device revoke dev_ca51d12f80ee4c62bef8935416b10645 --yes
+```
+
+撤销后对端立即失去同步与远程调用能力（已导出的 `.lumen` 包不受影响，重新配对即可恢复）。所有配对、同步、远程调用、撤销都会落到 `device_events`，界面上「设备」页底部可以直接看到最近 20 条。
 
 ---
 

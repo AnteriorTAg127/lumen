@@ -2502,3 +2502,96 @@ interface AttemptRecord extends Timestamped {
 - Mock 提供商会回执收到几张图片（不解码画面），用于无密钥时验证链路。
 
 前端建议：贴图前用 canvas 把长边压到 2048px 再编码，体积通常能降一个数量级；发送前本地校验，避免走到 413。
+
+## 协作与远程（Devices / Sync / Remote）
+
+跨机协作分三块：**设备配对**（互相信任的两台 Lumen）、**会话同步**（加密同步包导出/导入）、**远程工具**（把对端只读工具挂进本机工具表）。
+
+### 设备与配对
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/devices` | 设备列表；同时回 `pendingConflicts` |
+| GET | `/api/devices/self` | 本机身份（含 `serverUrl`，用于告诉别人怎么连你） |
+| POST | `/api/devices` | 手动登记一台对端（配对双方都登记时设备 ID 必须一致） |
+| PATCH | `/api/devices/{id}` | 改名、改能力、改地址或 `meta` |
+| POST | `/api/devices/{id}/revoke` | 撤销：对端立即失去同步与远程调用能力 |
+| DELETE | `/api/devices/{id}` | 删除记录（本机身份 400） |
+| GET | `/api/device-events?deviceId=&limit=` | 审计事件（配对、同步、远程调用、撤销） |
+| POST | `/api/pair/codes` | 生成 6 位一次性配对码，body 可带 `ttlSecs`（60–3600，默认 600） |
+| POST | `/api/pair/claim` | **免令牌**：对端拿配对码来换取设备身份 |
+
+`POST /api/pair/codes` 响应：
+
+```json
+{ "code": "772395", "expiresAt": "2026-11-28T04:05:11.367Z", "ttlSecs": 600 }
+```
+
+`POST /api/pair/claim` 请求与响应：
+
+```json
+// 请求
+{ "code": "772395", "name": "笔记本", "platform": "linux-x86_64",
+  "secretHash": "<sha256(共享密钥) 的 64 位十六进制>",
+  "baseUrl": "http://192.168.1.20:7787", "syncKey": "<48 位共享密钥>" }
+// 响应
+{ "deviceId": "dev_ca51d12f80ee4c62bef8935416b10645",
+  "scopes": ["sync", "remote_tools"],
+  "peer": { "id": "dev_5a94a0c5ab2a49528d153d11e084b428", "name": "本机",
+            "platform": "linux-x86_64", "scopes": ["sync", "remote_tools", "admin"],
+            "baseUrl": "http://127.0.0.1:7787" },
+  "pairedAt": "2026-11-28T03:55:11.420Z" }
+```
+
+规则：配对码一次性、10 分钟过期、错 5 次作废；`admin` 能力不会通过配对下发；`syncKey` 双方各存一份，是本机与对端之间同步包的密钥来源。
+
+### 同步包
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/sync/info` | `{schema, device, secretFingerprint, peers, pendingConflicts}` |
+| POST | `/api/sync/export` | `{sessionId, peerId?}` → `{bundleId, bytes, sha256, path, createdAt}` |
+| GET | `/api/sync/bundles/{id}/download` | 下载 `.lumen` 二进制（`application/octet-stream`） |
+| POST | `/api/sync/import` | `{bundleBase64, mergeInto?, titleSuffix?}` → 统计 |
+| POST | `/api/sync/push` | `{bundleId, deviceId}`：推送到对端 `/api/sync/import` |
+| GET | `/api/sync/bundles?sessionId=&limit=` | 导出/导入历史 |
+| GET | `/api/sync/conflicts?sessionId=&pendingOnly=` | 冲突列表 |
+| POST | `/api/sync/conflicts/{id}/resolve` | `{resolution: "local"|"remote"|"merged"|"dismissed"}` |
+
+包格式：`b"LMNSYNC1"` + 12 字节 nonce + AES-256-GCM 密文，密钥 `HKDF-SHA256(共享密钥, "lumen-sync-v1")`，AAD 为魔数；单包上限 64 MiB，请求体上限 96 MiB。
+
+导入语义：
+
+- 不传 `mergeInto` → **新建会话**（标题加 ` · 导入`，`parentSessionId` 指回源会话，`meta.importedFrom`）。
+- 传 `mergeInto` → 按 `seq` 对齐：内容相同计 `skipped`；同 `seq` 但内容不同写一条 `syncConflicts`（`entity="message"`, `entityId="seq:N"`）并保留本地，新 `seq` 追加。
+- 记忆按内容去重写为 global；`ContentPart::File` 只保留 `name/mime/size/extracted_text`，不携带本地绝对路径。
+
+导入响应示例：
+
+```json
+{ "sessionId": "s_9f0c…", "created": true, "messages": 4, "skipped": 0,
+  "blocks": 0, "memories": 1, "conflicts": 0, "source": "bundle" }
+```
+
+### 远程工具
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/remote/tools` | `{defaults, available, note}`：默认只读清单与全部可选工具 |
+| PUT | `/api/devices/{id}/remote-tools` | `{tools:[…]}`，写进对端 `meta.remoteTools` |
+| POST | `/api/remote/tools/{tool}/call` | **免令牌**，靠票据鉴权，供对端调用本机工具 |
+
+请求头（调用方发给被调用方）：`x-lumen-device`（**调用方自己的**设备 ID）、`x-lumen-timestamp`（Unix 秒，±300 s）、`x-lumen-signature`（`HMAC-SHA256(syncKey, "{ts}\n{body}")` 十六进制）。失败统一 401，并写入 `denied` 审计。
+
+对端工具在本机工具表里长这样：`remote__{deviceId}__{tool}`（例如 `remote__dev_ca51…__time_now`），来源标记 `{type:"mcp", server:"remote:笔记本", tool:"time_now"}`，调用一律走审批（`ask`），默认 allowlist 为 `fs_read/fs_list/fs_glob/fs_grep/time_now`。
+
+### CLI
+
+```bash
+lumen pair code                      # 生成本机配对码（默认 10 分钟）
+lumen pair join http://host:7787 --code 772395 [--base-url http://本机:7787]
+lumen device list [--json] [--all]
+lumen device revoke dev_xxx --yes
+```
+
+`pair join` 会在本机登记对端设备并保存共享密钥；`--base-url` 用于告诉对端怎么回连你（默认按 `--host/--port` 或 `LUMEN_PORT` 推断）。
