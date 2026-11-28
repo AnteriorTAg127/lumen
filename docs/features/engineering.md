@@ -21,7 +21,7 @@
 | `cargo clippy --all-targets -D warnings` | 允许失败 | **必须通过** |
 | `cargo test --workspace` | 必须通过 | 必须通过（基线 200 用例） |
 | `tsc --noEmit` | 只在本机跑 | CI 独立 job，**必须通过** |
-| `scripts/smoke.sh` | 只在本机跑 | CI 独立 job（153 项断言），**必须通过** |
+| `scripts/smoke.sh` | 只在本机跑 | CI 独立 job（160 项断言），**必须通过** |
 | wasm 插件构建 | 允许失败 | **必须通过** |
 | 覆盖率 | 无 | 生成 `lcov`，报告进 PR summary（阈值暂不强制） |
 | 基准 | 无 | 每次 push 跑一次轻量基准，产物可下载（不比较阈值） |

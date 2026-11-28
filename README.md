@@ -484,13 +484,40 @@ curl -sS -X POST localhost:7787/api/tools/mcp__echo__ping/call -H 'content-type:
 - `context_search` 在已折叠的历史里按关键词检索细节
 - `context_status` 看当前占用了多少 token、有多少块
 
-### 为什么缓存命中率高
+### 提示词结构与缓存命中率
 
-提示词前缀按固定顺序拼装：**系统提示 → 人设 → 记忆 → 上下文块摘要 → 最近消息**。折叠只在尾部把旧消息换成块摘要，不重排、不改写已经发出去的前缀，因此供应商侧的 prompt cache 能持续命中。统计面板里的 `cachedTokens` 与「缓存命中率」就是这个收益的度量。
+命中率的敌人是"前缀每轮都在变"。所以 system 里**只放字节稳定的内容**：
+
+```
+L0  system     人设 + 能力/工具说明 + 回答风格 + 运行时状态的使用说明   ← 永不变
+L1  messages   历史消息（只追加，不重写；折叠只在尾部替换成块摘要）
+L2  最后一条   本轮用户输入，开头附一段 <runtime_state>：时间/记忆/折叠块/待办/工作区
+```
+
+时间、记忆、待办这些每轮都会变的动态信息，全部塞进**本轮用户消息的头部**——它天然位于前缀末尾，改它不会伤到前面的缓存。Anthropic 侧再打三个 `cache_control` 断点：稳定 system 末尾、最后一个 tool 定义、倒数第二条消息尾部（滚动断点），于是"上一轮已经读过的全部内容"都能被复用。
+
+实测（DeepSeek/OpenAI 兼容真实上游，同一会话三轮）：
+
+| 轮次 | promptTokens | cachedTokens | 命中率 |
+| --- | --- | --- | --- |
+| 第 1 轮 | 7,418 | 2,816 | 38.0% |
+| 第 2 轮 | 7,475 | 7,168 | **95.9%** |
+| 第 3 轮 | 7,507 | 7,168 | **95.5%** |
+
+改造前同样的对话是 15%–38%（system 里混入时间与记忆，前缀每轮变化）。统计页顶部新增「总平均缓存命中率」大卡，是全生命周期累计，不受时间区间筛选影响；`/api/stats` 的 `lifetime` 字段提供同一份数字。
+
+写文件类工具的产物、折叠块摘要、记忆列表都按**固定槽位 + 稳定排序**渲染（记忆按 `importance` 降序、`id` 升序取前 6 条），避免浮点分数抖动导致字节变化。
 
 ### 记忆
 
-记忆条目有 `scope`（`global` / `session`）与 `kind`（`fact` / `preference` / `decision` / `insight` / `task`），还带 `importance` 与标签。每轮结束后可以让模型自动抽取值得记的内容（`memory_auto_extract`，可在设置里关掉），下一轮按相关度挑高分的条目注入前缀。工具侧对应 `memory_save` / `memory_search` / `memory_list` / `memory_delete`。
+记忆条目有 `scope`（`global` / `session`）与 `kind`（`fact` / `preference` / `decision` / `insight` / `task`），还带 `importance` 与标签。
+
+- **抽取节奏**：不是每轮都抽。默认每 4 轮（`memoryExtractEvery`）、或距上一轮超过 5 分钟（用户离开又回来）、或刚发生上下文折叠时，才用一次模型调用整理增量消息；`memorySeq` 记录已消化的位置，不会重复阅读
+- **重要度门槛**：`memoryMinImportance`（默认 0.45）以下的碎片直接丢弃；抽取提示词明确禁止记录"目录为空""命令输出""查询结果"这类一次性观察
+- **写入合并**：手动 `memory_save` 与自动抽取都走同一条合并路径——先按规范化内容（`content_key`）精确命中，再在最近 300 条里按字符 bigram 的 Dice 相似度（≥0.85）找近邻，命中就合并标签/重要度/作用域，而不是再插一条
+- **注入**：下一轮按相关度召回，固定槽位取 6 条写进 `<runtime_state>`，不进 system
+
+工具侧对应 `memory_save` / `memory_search` / `memory_list` / `memory_delete`。
 
 ---
 
@@ -840,7 +867,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **153 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **160 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
 
@@ -850,7 +877,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（153 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（160 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |

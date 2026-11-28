@@ -36,6 +36,7 @@ Web 版已经把「对话 + 工具 + 上下文 + 记忆 + 会话 + wasm 插件�
 | M5 工程化（G） | ✅ 完成（`v0.5.0-g`） | `docs/features/engineering.md`、`/api/diagnostics`、SSE 事件快照、`scripts/bench.sh` + `docs/bench.md`、CI 六 job（fmt/clippy/wasm 转硬门禁）、smoke 121→122 项 |
 | M6 交互深化（H） | ✅ 已完成（`v0.6.0-h`） | `docs/features/interaction.md`；命令面板（四组 + 前缀直达 + Tab 分组）、平台化快捷键、贴图三通道与灯箱、语音输入/朗读、引用与消息操作条；后端 32 MB 聊天体、6 张图 / 8 MB 单图校验、Mock 图片回显；smoke 132 项含图片 4 项 |
 | M7 插件生态（D） | ✅ 已完成（`v0.7.0-d`） | `docs/features/plugin-ecosystem.md`、`crates/lumen-plugins/src/registry.rs`（仓库索引 + sha256 + 版本策略）、`lumen plugin` 七个子命令、`plugins/index.json`、smoke 插件 CLI 7 项（总 132 项） |
+| M9 缓存与记忆（P） | ✅ 已完成（`v0.9.0-p`） | 前缀稳定化（system 只留稳定段 + `<runtime_state>` 注入本轮消息 + Anthropic 三断点）、记忆抽取节奏（每 4 轮/空闲 5 分钟/折叠时，`memorySeq` 增量）、写入合并（`content_key` + Dice 0.85）、`usage_events` 落库与 `/api/stats` 的 `lifetime`、统计页「总平均缓存命中率」、`/api/providers/*/discover-models`、对话区滚动不再抢手；实测真实上游命中率 38% → 95%+；smoke 160 项 |
 | M8 协作与远程（F） | ✅ 已完成（`v0.8.0-f`） | `docs/features/collaboration.md`；迁移 v5 五表、设备配对（6 位一次性码）、AES-256-GCM 同步包（新建/合并导入 + 冲突裁决）、远程工具代理（HMAC 票据 + 只读 allowlist + 逐次审批）、`lumen pair`/`lumen device` CLI、前端「协作与远程」页；smoke 153 项（协作 21 项，含冲突裁决） |
 
 `SCHEMA_VERSION` 当前为 4（v1 + B + C + E）；新里程碑继续按顺序占号，不重排已发布条目。

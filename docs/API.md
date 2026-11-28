@@ -124,6 +124,8 @@
 | `PATCH /api/providers/{id}` | 局部更新 | `ProviderInput` | `Provider` | 404 `not_found`；400 `bad_request`：模型为空 |
 | `DELETE /api/providers/{id}` | 删除提供商 | — | `Deleted` | — |
 | `POST /api/providers/{id}/test` | 用首个模型探测（45 秒超时） | — | `{ok,latencyMs,message}` | 404 `not_found`；400 `bad_request`：无模型。探测失败仍是 200、`ok:false` |
+| `POST /api/providers/{id}/discover-models` | 用已保存的 `kind`/`baseUrl`/`apiKey` 拉远程模型列表（15 秒超时） | 可选 `{apiKey?, baseUrl?, kind?}` 覆盖 | `{providerId,count,models}` | 404 `not_found`；502 `provider_error`：`拉取模型列表失败：…` |
+| `POST /api/providers/discover-models` | 不落库，用请求体里的临时配置拉列表 | `{kind?, baseUrl?, apiKey?, name?}` | `{providerId:null,count,models}` | 502 `provider_error`：`拉取模型列表失败：…` |
 | `GET /api/models` | 扁平化模型列表（含停用提供商） | — | `ModelRow[]` | — |
 
 `ProviderInput`：
@@ -276,6 +278,42 @@
     }
   }
 ]
+```
+
+
+#### 拉取远程模型列表
+
+两个端点都只读上游、不写库；`POST /api/providers/{id}/discover-models` 复用已保存配置，`POST /api/providers/discover-models` 用于「还没保存」的新建表单。请求体各字段都可省略（省略即用已保存值或协议默认基址），传 `apiKey` 时前端不要回传脱敏值（`••••…` 会被当作未填写）。
+
+上游地址拼接：
+
+| 协议 | 请求 | 鉴权 |
+| --- | --- | --- |
+| `open_ai` | `{base}/models`（`base` 已含 `/v1` 则直接 `{base}/models`，否则 `{base}/v1/models`） | `Authorization: Bearer` |
+| `anthropic` | `{base}/v1/models?limit=1000` | `anthropic-version: 2023-06-01` + `x-api-key` |
+| `gemini` | `{base}/v1beta/models` | `x-goog-api-key` |
+| `mock` | 不打网络，固定回一个 `lumen-mock` | — |
+
+响应里的 `models` 是 `DiscoveredModel[]`：`{id, displayName, contextWindow|null, maxOutput|null, ownedBy|null}`。Gemini 的 `name` 会去掉 `models/` 前缀，只保留可 `generateContent` 的模型（embedding 之类被过滤）；上游没给容量时为 `null`，前端按协议默认值补齐。
+
+```json
+// POST /api/providers/prov_mock/discover-models
+{"providerId":"prov_mock","count":1,"models":[{"id":"lumen-mock","displayName":"Lumen Mock 1.0","contextWindow":32768,"maxOutput":4096,"ownedBy":"lumen"}]}
+```
+
+```json
+// POST /api/providers/discover-models
+// {"kind":"open_ai","baseUrl":"http://127.0.0.1:7932","apiKey":"sk-local"}
+{"providerId":null,"count":2,"models":[
+  {"id":"gpt-x","displayName":"gpt-x","contextWindow":null,"maxOutput":null,"ownedBy":null},
+  {"id":"gpt-y","displayName":"gpt-y","contextWindow":null,"maxOutput":null,"ownedBy":null}
+]}
+```
+
+失败示例（密钥错误，`502`）：
+
+```json
+{"error":"拉取模型列表失败：模型提供商鉴权失败（HTTP 401）：Incorrect API key provided: sk-bad-key","code":"provider_error","detail":null}
 ```
 
 
@@ -911,7 +949,7 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
 | --- | --- | --- | --- | --- |
 | `GET /api/memory` | 列出记忆 | `MemoryQuery` | `MemoryItem[]` | — |
-| `POST /api/memory` | 新增记忆 | `MemoryInput` | `MemoryItem` | 400 `bad_request`：空内容 |
+| `POST /api/memory` | 新增记忆（近似内容会合并） | `MemoryInput` | `MemoryItem` | 400 `bad_request`：空内容 |
 | `PATCH /api/memory/{id}` | 修改记忆 | `MemoryInput` | `MemoryItem` | 404 `not_found`；400 `bad_request`：显式空内容 |
 | `DELETE /api/memory/{id}` | 删除记忆 | — | `Deleted` | — |
 | `GET /api/memory/search` | 按相关性检索并记录命中 | `MemorySearchQuery` | `MemoryHit[]` | 400 `bad_request`：空 `q` |
@@ -939,6 +977,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `expiresAt` | string | 否 | null | PATCH 空串清除；不校验时间格式 |
 
 搜索返回平铺的记忆内容与 `score`，不是 `{entry,score}`；命中计数在取出响应快照后更新。示例按上表顺序。
+
+**写入会合并，不会重复堆叠**：`POST /api/memory` 与自动抽取走同一条路径——先按规范化内容（`content_key`，去掉空白与中英标点、转小写）精确命中；未命中则在最近 300 条里按字符 bigram 的 Dice 相似度找近邻，`≥ 0.85` 视为同一件事：合并标签（并集，最多 8 个）、`importance` 取较大值、`scope` 取更宽者（`global` 优先并清空 `scopeRef`），只有新内容比旧的长 8 个字符以上才替换正文。所以对同一事实反复 `memory_save`（或模型抽取重复）不会产生多条记录。
 
 **记忆列表**
 
@@ -1243,6 +1283,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `autoCompactThreshold` | number | 否 | 0.72 | 折叠触发比例 |
 | `compactKeepRecent` | 无符号整数 | 否 | 12 | 保留消息数 |
 | `memoryEnabled` / `memoryAutoExtract` | boolean | 否 | true | 记忆与自动提取 |
+| `memoryExtractEvery` | integer | 否 | 4 | 攒够几个用户回合才抽取一次记忆（1–20） |
+| `memoryMinImportance` | number | 否 | 0.45 | 低于此重要度的抽取结果直接丢弃 |
 | `timeAwareness` / `showReasoning` | boolean | 否 | true | 时间感知与展示推理 |
 | `timezone` | string | 否 | `Asia/Shanghai` | 时区 |
 | `maxTurnSteps` | 无符号整数 | 否 | 12 | 回合步数设置 |
@@ -1299,6 +1341,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 
 统计的 `cacheHitRate`、`contextUsage` 为比例（与上下文的 `tokens.percent` 不同）。示例按端点表顺序（时间线仅保留最后一日）。
 
+`GET /api/stats` 的顶层字段受 `days` 约束（`days` 参与 SQL 的日期过滤，`timeline` 按日补零）；`lifetime` 是**全生命周期累计**、不受 `days` 影响，用于「总平均缓存命中率」这类长期指标。用量数据来自 `usage_events` 表：每个 LLM 步骤在收到提供商 `usage` 后写一行，因此 `requests` 是"步骤数"而不是"会话数"。
+
 **会话统计**
 
 ```json
@@ -1352,6 +1396,16 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
       "requests": 2
     }
   ],
+  "lifetime": {
+    "requests": 2,
+    "promptTokens": 7730,
+    "cachedTokens": 0,
+    "cacheWriteTokens": 0,
+    "completionTokens": 590,
+    "costUsd": 0.0,
+    "cacheHitRate": 0.0,
+    "avgTokensPerSec": 0.0
+  },
   "byModel": [
     {
       "providerId": "prov_d82e73e6ed314a7094caa4202659394b",
@@ -1765,6 +1819,7 @@ export interface SessionStats extends StatsBase {
 export interface AppSettings {
   defaultProviderId: string | null; defaultModelId: string | null; defaultPersonaId: string | null;
   autoCompactThreshold: number; compactKeepRecent: number; memoryEnabled: boolean; memoryAutoExtract: boolean;
+  memoryExtractEvery: number; memoryMinImportance: number;
   timeAwareness: boolean; timezone: string; maxTurnSteps: number; workspaceRoot: string | null;
   theme: string; language: string; telemetry: boolean; showReasoning: boolean;
 }

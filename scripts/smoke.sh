@@ -219,6 +219,27 @@ curl -fsS "${AUTH[@]}" "$BASE/plugins" | grep -q '\[' && ok "插件列表可取"
 
 # ---------- 文件 ----------
 say "文件"
+# 缓存结构 / 用量统计 / 记忆节奏（里程碑 P）：前缀稳定、lifetime、合并与降频
+say "缓存与记忆：lifetime 统计、模型发现、记忆合并与抽取节奏"
+
+check "$(curl -fsS "${AUTH[@]}" "$BASE/stats?days=7" | json '"lifetime" in d and "cacheHitRate" in d["lifetime"]')" "True" "用量统计含 lifetime 累计"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/stats?days=7" | json 'd["requests"] >= 1')" "True" "用量事件已落库"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/settings" | json 'd["memoryExtractEvery"] == 4 and abs(d["memoryMinImportance"] - 0.45) < 0.001')" "True" "记忆节奏默认值"
+
+MEM_A=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/memory" -H 'content-type: application/json' \
+  -d '{"content":"电玩小子计划今天下午折腾服务器，部署 MiniMax H3 模型。","kind":"fact","importance":0.8}' | json 'd["id"]')
+MEM_B=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/memory" -H 'content-type: application/json' \
+  -d '{"content":"电玩小子 今天下午会折腾服务器，部署 Mini Max H3 模型。","kind":"fact","importance":0.7}' | json 'd["id"]')
+check "$MEM_A" "$MEM_B" "近似记忆合并为同一条"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/memory/search?q=MiniMax&limit=10" | json 'len(d) >= 1')" "True" "合并后仍可检索"
+
+if [[ -n "${REAL_PROVIDER:-}" ]]; then
+  check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/providers/$REAL_PROVIDER/discover-models" -H 'content-type: application/json' -d '{}' | json 'd["count"] >= 1')" "True" "拉取远程模型列表"
+else
+  check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/providers/prov_mock/discover-models" -H 'content-type: application/json' -d '{}' | json 'd["count"] >= 1')" "True" "拉取模型列表（mock）"
+fi
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/providers/prov_nope/discover-models" -H 'content-type: application/json' -d '{}')" "404" "未知提供商拉取模型返回 404"
+
 printf 'lumen smoke' >"$DATA_DIR/note.txt"
 FID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/files" -F "file=@$DATA_DIR/note.txt" | json 'd["id"]')
 [[ "$FID" == f_* ]] && ok "上传 $FID" || bad "上传失败：$FID"
