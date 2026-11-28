@@ -33,6 +33,7 @@ pub fn default_base_url(kind: ProviderKind) -> &'static str {
         ProviderKind::Anthropic => "https://api.anthropic.com",
         ProviderKind::Gemini => "https://generativelanguage.googleapis.com/v1beta",
         ProviderKind::Mock => "mock://local",
+        ProviderKind::Jev => "https://jevapi.net/api/v1",
     }
 }
 

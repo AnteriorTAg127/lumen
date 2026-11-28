@@ -38,6 +38,9 @@ pub struct DiscoveredModel {
     pub max_output: Option<i64>,
     #[serde(default)]
     pub owned_by: Option<String>,
+    /// 按 id 猜出来的模态，前端添加时作为默认值。
+    #[serde(default)]
+    pub modality: lumen_core::models::ModelModality,
 }
 
 impl DiscoveredModel {
@@ -48,8 +51,10 @@ impl DiscoveredModel {
         max_output: Option<i64>,
         owned_by: Option<&str>,
     ) -> Self {
+        let id = id.into();
         Self {
-            id: id.into(),
+            modality: lumen_core::models::ModelModality::guess(&id),
+            id,
             display_name: display_name.into(),
             context_window,
             max_output,
@@ -71,6 +76,8 @@ pub async fn discover_models(provider: &Provider) -> Result<Vec<DiscoveredModel>
         ProviderKind::OpenAi => discover_openai(provider).await,
         ProviderKind::Anthropic => discover_anthropic(provider).await,
         ProviderKind::Gemini => discover_gemini(provider).await,
+        // Jev 只提供决策协议，没有可对话的模型清单；能力模型由用户手填。
+        ProviderKind::Jev => Ok(Vec::new()),
     }
 }
 

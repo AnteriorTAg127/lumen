@@ -534,5 +534,17 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/devices" | json 'len(d["devices"]) == 1')
 SELF_ID=$(curl -fsS "${AUTH[@]}" "$BASE/devices/self" | json 'd["device"]["id"]')
 check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/devices/$SELF_ID")" "400" "本机身份不可删除"
 
+# ---- 模型模态与能力模型 ----------------------------------------------------
+check "$(curl -fsS "${AUTH[@]}" "$BASE/models" | json 'len(d) > 0 and "modality" in d[0]["spec"] and d[0]["spec"]["modality"] == "chat"')" "True" "模型清单带 modality"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/tools" | json 'any(t["name"] == "decision_ask" for t in d)')" "True" "内置决策工具已注册"
+check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' -d '{"capabilities":{"decision":{"providerId":"prov_smoke","modelId":"typesafe/jev-1.13"},"video":{"providerId":"prov_smoke","modelId":"veo-3.1"}}}' | json 'd["capabilities"]["decision"]["modelId"] == "typesafe/jev-1.13" and d["capabilities"]["video"]["modelId"] == "veo-3.1" and d["capabilities"]["music"] is None')" "True" "能力模型可绑定并保留空槽"
+JEV=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/providers" -H 'content-type: application/json' -d '{"name":"Jev 冒烟","kind":"jev","models":[{"id":"typesafe/jev-1.13","displayName":"Jev 1.13","contextWindow":128000,"maxOutput":2048,"modality":"decision"}]}')
+JEV_ID=$(printf '%s' "$JEV" | json 'd["id"]')
+check "$(printf '%s' "$JEV" | json 'd["kind"] == "jev" and d["models"][0]["modality"] == "decision"')" "True" "Jev 提供商与决策模型落库"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/providers/$JEV_ID/discover-models" -H 'content-type: application/json' -d '{}')" "200" "Jev 提供商可拉取（空清单）"
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/providers/$JEV_ID/discover-models" -H 'content-type: application/json' -d '{}' | json 'd["count"] == 0')" "True" "Jev 无对话模型清单"
+check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' -d '{"capabilities":{"decision":null,"video":null}}' | json 'd["capabilities"]["decision"] is None')" "True" "能力模型可清空"
+check "$(curl -fsS "${AUTH[@]}" -X DELETE "$BASE/providers/$JEV_ID" | json 'd["ok"]')" "True" "清理 Jev 提供商"
+
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR"
 [[ "$FAIL" -eq 0 ]]

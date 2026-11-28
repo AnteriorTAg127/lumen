@@ -29,7 +29,7 @@ function applySessionInput(session: Session, input: SessionInput) {
 function saveProvider(input: ProviderInput, id = input.id ?? makeId('prov_'), isUpdate = false): Provider {
   const current = isUpdate ? find(db.providers, id, '提供商') : db.providers.find(item => item.id === id);
   const kind = input.kind ?? current?.kind ?? 'open_ai';
-  const bases = { open_ai: 'https://api.openai.com/v1', anthropic: 'https://api.anthropic.com', gemini: 'https://generativelanguage.googleapis.com/v1beta', mock: 'mock://local' };
+  const bases = { open_ai: 'https://api.openai.com/v1', anthropic: 'https://api.anthropic.com', gemini: 'https://generativelanguage.googleapis.com/v1beta', jev: 'https://jevapi.net/api/v1', mock: 'mock://local' };
   const models = input.models ? input.models.filter(model => model.id.trim()).map(model => makeModel({ ...model, id: model.id.trim(), displayName: model.displayName.trim() || model.id.trim() })) : current?.models;
   if (!models?.length) throw new Error('至少保留一个有效的模型');
   const key = input.apiKey?.trim();

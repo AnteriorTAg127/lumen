@@ -31,6 +31,8 @@ pub enum ProviderKind {
     Gemini,
     /// 本地演示用，不需要任何密钥
     Mock,
+    /// Jev 决策 API（一次请求回答一组问题，不产出对话流）
+    Jev,
 }
 
 impl ProviderKind {
@@ -40,6 +42,7 @@ impl ProviderKind {
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::Gemini => "gemini",
             ProviderKind::Mock => "mock",
+            ProviderKind::Jev => "jev",
         }
     }
     pub fn parse(s: &str) -> Self {
@@ -47,6 +50,7 @@ impl ProviderKind {
             "anthropic" => ProviderKind::Anthropic,
             "gemini" => ProviderKind::Gemini,
             "mock" => ProviderKind::Mock,
+            "jev" => ProviderKind::Jev,
             _ => ProviderKind::OpenAi,
         }
     }
@@ -56,8 +60,119 @@ impl ProviderKind {
             ProviderKind::Anthropic => "Anthropic",
             ProviderKind::Gemini => "Google Gemini",
             ProviderKind::Mock => "本地 Mock",
+            ProviderKind::Jev => "Jev 决策 API",
         }
     }
+}
+
+/// 模型输出的模态/用途。决定它出现在哪一类选择器里，以及能不能当对话模型路由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelModality {
+    /// 对话与工具调用（默认）。
+    #[default]
+    Chat,
+    /// 文本嵌入向量。
+    Embedding,
+    /// 图像生成 / 编辑。
+    Image,
+    /// 语音合成与识别。
+    Audio,
+    /// 音乐生成。
+    Music,
+    /// 视频生成。
+    Video,
+    /// 一次性判断：给状态与问题，返回是非 / 分类 / 评分。
+    Decision,
+    /// 重排（cross-encoder）。
+    Rerank,
+}
+
+impl ModelModality {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelModality::Chat => "chat",
+            ModelModality::Embedding => "embedding",
+            ModelModality::Image => "image",
+            ModelModality::Audio => "audio",
+            ModelModality::Music => "music",
+            ModelModality::Video => "video",
+            ModelModality::Decision => "decision",
+            ModelModality::Rerank => "rerank",
+        }
+    }
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "embedding" | "embed" | "vector" => ModelModality::Embedding,
+            "image" | "vision_gen" | "picture" => ModelModality::Image,
+            "audio" | "speech" | "tts" | "asr" => ModelModality::Audio,
+            "music" | "song" => ModelModality::Music,
+            "video" | "movie" => ModelModality::Video,
+            "decision" | "judge" | "classify" => ModelModality::Decision,
+            "rerank" | "reranker" => ModelModality::Rerank,
+            _ => ModelModality::Chat,
+        }
+    }
+    /// 从模型 id 猜模态：上游的 `/models` 只给名字，只能按关键词归类。
+    pub fn guess(id: &str) -> Self {
+        let id = id.to_ascii_lowercase();
+        let has = |needles: &[&str]| needles.iter().any(|needle| id.contains(needle));
+        if has(&["rerank", "re-rank"]) {
+            ModelModality::Rerank
+        } else if has(&["embed", "bge-", "gte-", "e5-", "text-embedding", "nomic"]) {
+            ModelModality::Embedding
+        } else if has(&["music", "suno", "udio", "ace-step", "song"]) {
+            ModelModality::Music
+        } else if has(&[
+            "video", "veo", "sora", "kling", "runway", "pika", "hailuo", "seedance", "wan2",
+        ]) {
+            ModelModality::Video
+        } else if has(&[
+            "dall-e",
+            "dalle",
+            "flux",
+            "sdxl",
+            "stable-diffusion",
+            "imagen",
+            "seedream",
+            "midjourney",
+            "image",
+        ]) {
+            ModelModality::Image
+        } else if has(&["tts", "whisper", "speech", "audio", "voice", "asr"]) {
+            ModelModality::Audio
+        } else if has(&["decision", "judge", "jev-"]) {
+            ModelModality::Decision
+        } else {
+            ModelModality::Chat
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ModelModality::Chat => "对话",
+            ModelModality::Embedding => "嵌入",
+            ModelModality::Image => "图像",
+            ModelModality::Audio => "语音",
+            ModelModality::Music => "音乐",
+            ModelModality::Video => "视频",
+            ModelModality::Decision => "决策",
+            ModelModality::Rerank => "重排",
+        }
+    }
+    /// 能挂到对话回合上做路由的只有对话模型。
+    pub fn is_chat(self) -> bool {
+        matches!(self, ModelModality::Chat)
+    }
+    pub const ALL: [ModelModality; 8] = [
+        ModelModality::Chat,
+        ModelModality::Embedding,
+        ModelModality::Image,
+        ModelModality::Audio,
+        ModelModality::Music,
+        ModelModality::Video,
+        ModelModality::Decision,
+        ModelModality::Rerank,
+    ];
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -91,6 +206,9 @@ pub struct ModelSpec {
     /// 是否发送 `stream_options.include_usage`。
     #[serde(default = "default_true")]
     pub stream_usage: bool,
+    /// 模态与用途；旧数据缺省为对话。
+    #[serde(default)]
+    pub modality: ModelModality,
 }
 
 fn default_context_window() -> u32 {
@@ -119,6 +237,7 @@ impl Default for ModelSpec {
             supports_cache: false,
             reasoning: false,
             stream_usage: true,
+            modality: ModelModality::Chat,
         }
     }
 }
@@ -1051,6 +1170,51 @@ pub struct AppSettings {
     pub knowledge: KnowledgeSettings,
     #[serde(default)]
     pub teams: TeamSettings,
+    /// 各类非对话能力各自指定用哪个模型。
+    #[serde(default)]
+    pub capabilities: CapabilitySettings,
+}
+
+/// 能力模型：把「决策 / 音乐 / 视频 / 图像 / 嵌入 / 重排」分别绑到一个模型上。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CapabilitySettings {
+    /// 一次性判断模型：给状态与问题，返回是非 / 分类 / 评分。
+    pub decision: Option<crate::models::cost::ModelRef>,
+    pub music: Option<crate::models::cost::ModelRef>,
+    pub video: Option<crate::models::cost::ModelRef>,
+    pub image: Option<crate::models::cost::ModelRef>,
+    pub embedding: Option<crate::models::cost::ModelRef>,
+    pub rerank: Option<crate::models::cost::ModelRef>,
+}
+
+impl CapabilitySettings {
+    /// 按模态取对应绑定，便于路由与设置面板复用。
+    pub fn slot(&self, modality: ModelModality) -> Option<&crate::models::cost::ModelRef> {
+        match modality {
+            ModelModality::Decision => self.decision.as_ref(),
+            ModelModality::Music => self.music.as_ref(),
+            ModelModality::Video => self.video.as_ref(),
+            ModelModality::Image => self.image.as_ref(),
+            ModelModality::Embedding => self.embedding.as_ref(),
+            ModelModality::Rerank => self.rerank.as_ref(),
+            _ => None,
+        }
+    }
+    pub fn slot_mut(
+        &mut self,
+        modality: ModelModality,
+    ) -> Option<&mut Option<crate::models::cost::ModelRef>> {
+        match modality {
+            ModelModality::Decision => Some(&mut self.decision),
+            ModelModality::Music => Some(&mut self.music),
+            ModelModality::Video => Some(&mut self.video),
+            ModelModality::Image => Some(&mut self.image),
+            ModelModality::Embedding => Some(&mut self.embedding),
+            ModelModality::Rerank => Some(&mut self.rerank),
+            _ => None,
+        }
+    }
 }
 
 /// 知识库与语义记忆相关设置。
@@ -1155,6 +1319,7 @@ impl Default for AppSettings {
             desktop: DesktopSettings::default(),
             knowledge: KnowledgeSettings::default(),
             teams: TeamSettings::default(),
+            capabilities: CapabilitySettings::default(),
         }
     }
 }

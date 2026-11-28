@@ -17,6 +17,7 @@ use lumen_core::models::{Message, ModelSpec, Provider, ProviderKind, ToolSpec};
 use lumen_core::Result;
 
 mod anthropic;
+pub mod decision;
 pub mod discover;
 pub mod embedding;
 pub mod gemini;
@@ -90,6 +91,11 @@ pub fn stream_chat(req: ChatRequest) -> LlmStream {
         ProviderKind::Anthropic => Box::pin(anthropic::stream(req)),
         ProviderKind::Gemini => Box::pin(gemini::stream(req)),
         ProviderKind::Mock => Box::pin(mock::stream(req)),
+        ProviderKind::Jev => Box::pin(futures_util::stream::once(async {
+            Err(lumen_core::Error::config(
+                "Jev 决策 API 不提供对话流；请在「设置 → 能力模型」里把它绑成决策模型",
+            ))
+        })),
     }
 }
 

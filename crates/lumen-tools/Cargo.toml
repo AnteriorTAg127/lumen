@@ -8,6 +8,7 @@ description = "Lumen 工具层：统一工具注册表 + 内置工具"
 
 [dependencies]
 lumen-core = { workspace = true }
+lumen-llm = { workspace = true }
 lumen-store = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

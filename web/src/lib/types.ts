@@ -1,7 +1,7 @@
 // Wire DTOs: docs/API.md, TypeScript 类型附录。
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type IsoUtc = string;
-export type ProviderKind = 'open_ai' | 'anthropic' | 'gemini' | 'mock';
+export type ProviderKind = 'open_ai' | 'anthropic' | 'gemini' | 'jev' | 'mock';
 export type ApprovalMode = 'auto' | 'ask' | 'read_only';
 export type ApprovalDecision = 'approve' | 'deny' | 'always_allow';
 export type MemoryScope = 'off' | 'session' | 'global';
@@ -55,11 +55,12 @@ export interface Provider {
   headers: Record<string, string>; enabled: boolean; models: ModelSpec[];
   createdAt: IsoUtc; updatedAt: IsoUtc;
 }
+export type ModelModality = 'chat' | 'embedding' | 'image' | 'audio' | 'music' | 'video' | 'decision' | 'rerank';
 export interface ModelSpec {
   id: string; displayName: string; contextWindow: number; maxOutput: number;
   priceIn: number; priceOut: number; priceCacheRead: number; priceCacheWrite: number;
   supportsTools: boolean; supportsVision: boolean; supportsCache: boolean;
-  reasoning: boolean; streamUsage: boolean;
+  reasoning: boolean; streamUsage: boolean; modality?: ModelModality;
 }
 export interface ModelRow {
   providerId: string; providerName: string; kind: ProviderKind; enabled: boolean; spec: ModelSpec;
@@ -172,6 +173,11 @@ export interface KnowledgeSettings {
   remoteEmbed: boolean; chunkChars: number; chunkOverlap: number; maxDocumentBytes: number;
   retentionDays: number; autoLinkMemory: boolean;
 }
+export interface ModelBinding { providerId: string; modelId: string }
+export interface CapabilitySettings {
+  decision: ModelBinding | null; music: ModelBinding | null; video: ModelBinding | null;
+  image: ModelBinding | null; embedding: ModelBinding | null; rerank: ModelBinding | null;
+}
 export interface AppSettings {
   defaultProviderId: string | null; defaultModelId: string | null; defaultPersonaId: string | null;
   autoCompactThreshold: number; compactKeepRecent: number; memoryEnabled: boolean; memoryAutoExtract: boolean;
@@ -179,6 +185,7 @@ export interface AppSettings {
   timeAwareness: boolean; timezone: string; maxTurnSteps: number; workspaceRoot: string | null;
   theme: string; language: string; telemetry: boolean; showReasoning: boolean;
   knowledge?: KnowledgeSettings;
+  capabilities?: CapabilitySettings;
 }
 export interface MessageHit {
   messageId: string; sessionId: string; sessionTitle: string; seq: number; role: string;
@@ -236,6 +243,7 @@ export interface ProviderTestResult { ok: boolean; latencyMs: number; message: s
 /** 提供商远程模型列表里的一项；容量为 null 表示上游没给。 */
 export interface DiscoveredModel {
   id: string; displayName: string; contextWindow: number | null; maxOutput: number | null; ownedBy: string | null;
+  modality?: ModelModality;
 }
 export interface DiscoverModelsResult { providerId: string | null; count: number; models: DiscoveredModel[] }
 /** 拉取模型列表的请求体：可覆盖基址与密钥，便于「还没保存」时先看清单。 */

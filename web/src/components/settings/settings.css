@@ -54,3 +54,14 @@
   color: var(--text-muted);
   max-width: 62ch;
 }
+
+/* 能力模型：把非对话能力分别绑到模型上 */
+.capability-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(240px, .9fr); align-items: center; gap: 12px; padding: 10px 12px; background: var(--field); border: 1px solid var(--soft-line); border-radius: 12px; }
+.capability-lead { display: flex; align-items: flex-start; gap: 9px; min-width: 0; }
+.capability-icon { display: grid; place-items: center; flex: none; width: 28px; height: 28px; color: var(--accent); background: var(--hero-tint); border: 1px solid var(--line); border-radius: 9px; }
+.capability-lead strong { display: block; font-size: .86rem; }
+.capability-lead small { display: block; margin-top: 2px; color: var(--muted); font-size: .76rem; line-height: 1.45; }
+.capability-pick select { width: 100%; }
+.capability-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding-top: 6px; border-top: 1px solid var(--soft-line); }
+.capability-foot .settings-hint { margin: 0; flex: 1; min-width: 220px; }
+@media (max-width: 760px) { .capability-row { grid-template-columns: minmax(0, 1fr); } }

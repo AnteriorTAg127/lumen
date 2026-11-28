@@ -138,6 +138,8 @@ const demoCatalog: Record<ProviderKind, DiscoveredModel[]> = {
     { id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', contextWindow: 1048576, maxOutput: 65536, ownedBy: 'google' },
     { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', contextWindow: 1048576, maxOutput: 65536, ownedBy: 'google' },
   ],
+  // Jev 没有模型清单接口，决策模型由用户手填（如 typesafe/jev-1.13）。
+  jev: [],
   mock: [{ id: 'lumen-mock', displayName: 'Lumen Mock 1.0', contextWindow: 32768, maxOutput: 4096, ownedBy: 'lumen' }],
 };
 function demoDiscover(input: DiscoverModelsInput): DiscoverModelsResult {

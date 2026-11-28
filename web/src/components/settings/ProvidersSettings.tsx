@@ -8,6 +8,7 @@ const kinds: Record<ProviderKind, { name: string; url: string }> = {
   open_ai: { name: 'OpenAI 兼容', url: 'https://api.openai.com/v1' },
   anthropic: { name: 'Anthropic', url: 'https://api.anthropic.com' },
   gemini: { name: 'Gemini', url: 'https://generativelanguage.googleapis.com/v1beta' },
+  jev: { name: 'Jev 决策 API', url: 'https://jevapi.net/api/v1' },
   mock: { name: '本地 Mock', url: 'mock://local' },
 };
 const defaults: ModelSpec = { id: '', displayName: '', contextWindow: 128000, maxOutput: 8192, priceIn: 0, priceOut: 0, priceCacheRead: 0, priceCacheWrite: 0, supportsTools: true, supportsVision: false, supportsCache: false, reasoning: false, streamUsage: true };
@@ -30,7 +31,7 @@ const contextLabel = (value: number | null) => (typeof value === 'number' && val
 
 /** 把拉回来的候选模型补成完整 ModelSpec：缺什么就用当前协议的合理默认值。 */
 function specFor(model: DiscoveredModel, kind: ProviderKind): ModelSpec {
-  const compatible = kind === 'open_ai';
+  const compatible = kind === 'open_ai' || kind === 'jev';
   return {
     ...defaults,
     id: model.id,

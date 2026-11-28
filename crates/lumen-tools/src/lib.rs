@@ -19,6 +19,7 @@ use lumen_store::Store;
 use serde_json::{json, Value};
 
 pub mod context_tools;
+pub mod decision_tools;
 pub mod fs_tools;
 pub mod memory_tools;
 pub mod search_tools;
@@ -161,6 +162,7 @@ impl ToolRegistry {
         #[path = "knowledge_tools.rs"]
         mod knowledge_tools;
         knowledge_tools::register(&mut reg);
+        decision_tools::register(&mut reg);
         reg
     }
 
