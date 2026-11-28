@@ -128,3 +128,4 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 | agent-teams.md | 待确认 |
 | memory-knowledge.md | 待确认 |
 | cost-reliability.md | 待确认 |
+| M11 技能与生成能力（R） | ✅ 已完成（`v0.11.0-r`） | 磁盘型技能库（`<data_dir>/skills/<name>/SKILL.md`、frontmatter、原子写、路径穿越拦截、256 KiB 上限）、`skill_list`/`skill_read`/`skill_write`/`skill_delete` 四工具（写删走审批）、技能清单注入 `<runtime_state>`（不击穿前缀缓存）、`/skills` 页面、图像/音乐/视频生成适配器与三个工具（按能力槽位绑定、b64 落盘 `workspace/generated/`）；smoke 178 项 |

@@ -807,6 +807,52 @@ lumen device revoke dev_ca51d12f80ee4c62bef8935416b10645 --yes
 
 ---
 
+## 技能（Skills）
+
+工具告诉模型「能做什么」，技能告诉它「该怎么做」：一段可被 `git diff`、能被用户直接编辑的
+提示词流程，放在磁盘上，不进数据库。
+
+```
+<data_dir>/skills/release-notes/SKILL.md
+---
+name: "release-notes"
+description: "按提交历史整理发版说明"
+enabled: true
+allowed-tools: "fs_read, shell"
+---
+## 何时用
+准备发版时。
+## 步骤
+1. `git log --oneline` 看这一段提交。
+2. 按 feat/fix/docs 归类，先写用户能感知的变化。
+```
+
+- **清单每轮注入，全文按需读取**。`<runtime_state>` 里只有 `- name：description`（按名字升序、
+  最多 12 条），全文靠 `skill_read` 取。所以增删技能不会改动 system 前缀，缓存命中率不受影响。
+- **自我管理**：`skill_list` / `skill_read` / `skill_write` / `skill_delete` 四个内置工具让模型
+  自己维护技能库；写与删标了 `dangerous`，走审批弹窗，删除还要求显式 `confirm: true`。
+- **页面**：侧栏「技能」→ 左列表右编辑器，名字即时校验（`^[a-z0-9][a-z0-9_-]{0,63}$`）、
+  字符数与 256 KiB 上限、启用开关即时生效（`PATCH` 只改 `enabled`，正文与其它 frontmatter 键原样保留）、
+  `Ctrl/⌘+S` 保存、`frontmatter` 折叠区可查、三个模板一键起稿。
+- **原子写**：同目录 `.tmp` + `rename`（Windows 下退化为「先删再换」并重试一次），不会出现半个文件。
+- **边界**：技能只是提示词，不能绕过工具审批，也不会执行目录里的脚本；要真正的代码用一个 wasm 插件。
+
+## 生成能力（图像 / 音乐 / 视频）
+
+非对话的活按「能力模型」分派，工具只认槽位、不认提供商：
+
+| 工具 | 绑定槽位 | 协议 |
+| --- | --- | --- |
+| `image_generate` | `capabilities.image` | `POST {base}/images/generations`，兼容 `b64_json` / `url` / 聚合站 `images[]` 三种响应 |
+| `music_generate` | `capabilities.music` | `POST {base}/music/generations`，一次返回，或 `id + status` 后轮询 `GET {base}/music/generations/{id}`（3 秒 × 100 次） |
+| `video_generate` | `capabilities.video` | 同上，路径换成 `videos/generations`；可带 `duration` / `size` |
+
+- 上游只回 base64 时，文件落到 `workspace/generated/<YYYYmmdd-HHMMSS>-<8位哈希>.<ext>` 并返回路径；
+  只回外链时直接返回 URL（外链会过期，要留档就让上游回 base64）。
+- 没绑定槽位时工具会明确说「到「设置 → 能力模型 → 图像模型」里选一个」，而不是静默失败。
+- 音乐/视频目前是**通用形状**：各家字段不统一（Suno 的 `audio_url`、Veo 的任务态），
+  真正接某个厂商时只要在适配器里补一层字段映射，工具与页面不用改。
+
 ## 模型与能力
 
 一个提供商可以挂很多模型，不是每个模型都能对话：`embedding`、`image`、`music`、`video`、`decision`、`rerank`、`audio` 各管一摊。Lumen 把它们分成两层——**对话路由**只挑 `chat` 模态的模型，**能力绑定**把非对话的活分派给专门的模型。
@@ -925,7 +971,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **168 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏、模型模态与能力绑定），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **178 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
 
@@ -935,7 +981,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（168 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（178 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |

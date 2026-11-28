@@ -2672,3 +2672,51 @@ lumen device revoke dev_xxx --yes
 ```
 
 `pair join` 会在本机登记对端设备并保存共享密钥；`--base-url` 用于告诉对端怎么回连你（默认按 `--host/--port` 或 `LUMEN_PORT` 推断）。
+
+## 技能库（Skills）
+
+技能是**磁盘上的提示词流程**，不是数据库记录：`<data_dir>/skills/<name>/SKILL.md`。
+目录名即身份（`^[a-z0-9][a-z0-9_-]{0,63}$`），正文上限 256 KiB，写入走
+「同目录 `.tmp` → `rename`」的原子替换。
+
+提示词侧只注入「名字 + 一行描述」到每轮的 `<runtime_state>`（按 name 升序、最多 12 条），
+全文由 `skill_read` 按需取——**增删技能不会改动 system 前缀**，缓存照旧命中。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/skills?query=&enabledOnly=` | `{items: SkillSummary[], root}`；顺带 `ensure` 出根目录 |
+| GET | `/api/skills/{name}` | `{summary, frontmatter, body}` |
+| PUT | `/api/skills/{name}` | 新建或覆盖：`{description?, body, enabled?, allowedTools?}` |
+| PATCH | `/api/skills/{name}` | 只改启用位：`{enabled: bool}`，正文与其它 frontmatter 键原样保留 |
+| DELETE | `/api/skills/{name}` | 递归删目录 |
+
+```ts
+interface SkillSummary {
+  name: string;
+  description: string;
+  enabled: boolean;
+  bytes: number;
+  updatedAt: string;   // 文件 mtime 的 RFC3339；取不到时退回读取时刻
+  path: string;        // SKILL.md 的绝对路径
+  warnings: string[];  // frontmatter 名不一致、enabled 写法不认识等软问题
+}
+interface Skill {
+  summary: SkillSummary;
+  frontmatter: Record<string, string>;
+  body: string;        // 去掉 frontmatter 的正文
+}
+```
+
+`PUT` 的 body 里 `description` 缺省时由后端按正文首行回落；`allowedTools` 写进
+frontmatter 的 `allowed-tools`（逗号分隔，留空表示不限制）。值统一加双引号并转义，
+所以描述里带冒号、中文引号都不会破坏下一次解析。
+
+```bash
+curl -sS -X PUT http://127.0.0.1:7787/api/skills/release-notes \
+  -H 'content-type: application/json' \
+  -d '{"description":"按提交历史整理发版说明","body":"## 何时用\n准备发版时。","allowedTools":"fs_read, shell"}'
+curl -sS http://127.0.0.1:7787/api/skills | jq '.items[] | {name, enabled, bytes}'
+```
+
+错误口径与其它接口一致：名字非法或正文超限 → 400（文案带实际大小与规则），
+技能不存在 → 404（`没有技能「x」`），坏了但能读的条目在列表里带 `warnings`。
