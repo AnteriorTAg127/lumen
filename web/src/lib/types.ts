@@ -167,12 +167,18 @@ export interface SessionStats extends StatsBase {
   sessionId: string; reasoningTokens: number; avgTtftMs: number;
   contextTokens: number; contextWindow: number; contextUsage: number;
 }
+export interface KnowledgeSettings {
+  enabled: boolean; embedProviderId: string | null; embedModelId: string | null; embedDims: number;
+  remoteEmbed: boolean; chunkChars: number; chunkOverlap: number; maxDocumentBytes: number;
+  retentionDays: number; autoLinkMemory: boolean;
+}
 export interface AppSettings {
   defaultProviderId: string | null; defaultModelId: string | null; defaultPersonaId: string | null;
   autoCompactThreshold: number; compactKeepRecent: number; memoryEnabled: boolean; memoryAutoExtract: boolean;
   memoryExtractEvery: number; memoryMinImportance: number;
   timeAwareness: boolean; timezone: string; maxTurnSteps: number; workspaceRoot: string | null;
   theme: string; language: string; telemetry: boolean; showReasoning: boolean;
+  knowledge?: KnowledgeSettings;
 }
 export interface MessageHit {
   messageId: string; sessionId: string; sessionTitle: string; seq: number; role: string;

@@ -1,10 +1,8 @@
+.knowledge-page .page-inner { max-width: 1440px; }
 .kb-page {
-  width: min(100%, 1330px);
-  margin: 0 auto;
-  padding: clamp(14px, 3vw, 36px);
   display: grid;
   align-content: start;
-  gap: 18px;
+  gap: 16px;
   color: var(--text);
   overflow-wrap: anywhere;
 }
@@ -154,3 +152,31 @@
   .kb-upload { margin-left: 0; }
   .kb-field-grid, .kb-graph-groups { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* 向量模型面板 */
+.kb-status-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; color: var(--muted); background: var(--field); border: 1px solid var(--line); border-radius: 999px; font-size: .74rem; white-space: nowrap; }
+.kb-status-chip[data-ready='true'] { color: var(--green); background: var(--diff-add-bg); border-color: color-mix(in oklab, var(--green) 40%, var(--line)); }
+.kb-embed-body { display: grid; gap: 10px; padding: 14px 18px 16px; }
+.kb-embed-toggle { align-items: center; font-size: .84rem; }
+.kb-embed-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.kb-embed-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding-top: 10px; border-top: 1px solid var(--soft-line); }
+.kb-embed-foot .kb-muted { flex: 1; min-width: 200px; }
+.kb-hint { color: var(--muted); font-size: .76rem; }
+.kb-warn { color: var(--accent-third); }
+
+/* 上传队列 */
+.kb-queue { display: grid; gap: 7px; padding: 10px; background: var(--field); border: 1px solid var(--soft-line); border-radius: 10px; }
+.kb-queue > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); font-size: .75rem; }
+.kb-queue ul { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; max-height: 190px; overflow: auto; }
+.kb-queue li { display: flex; align-items: center; gap: 7px; padding: 6px 7px; background: var(--surface); border: 1px solid var(--soft-line); border-radius: 8px; }
+.kb-queue li[data-status='done'] { border-color: color-mix(in oklab, var(--green) 40%, var(--line)); }
+.kb-queue li[data-status='error'] { border-color: color-mix(in oklab, var(--danger) 45%, var(--line)); }
+.kb-queue-icon { display: inline-flex; color: var(--muted); }
+.kb-queue li[data-status='done'] .kb-queue-icon { color: var(--green); }
+.kb-queue li[data-status='error'] .kb-queue-icon { color: var(--danger); }
+.kb-queue-name { display: grid; flex: 1; min-width: 0; font-size: .78rem; }
+.kb-queue-name small { color: var(--muted); font-size: .71rem; overflow-wrap: anywhere; }
+.kb-spin { animation: kb-spin 900ms linear infinite; }
+@keyframes kb-spin { to { transform: rotate(360deg); } }
+@media (max-width: 900px) { .kb-embed-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 620px) { .kb-embed-grid { grid-template-columns: minmax(0, 1fr); } }
