@@ -26,6 +26,7 @@ D（插件生态深化）、F（协作与多设备）、G（工程化收尾）�
 | M2 编排（B） | ✅ 完成 | 8 表 + `lumen-agent/src/teams`、25 个端到端接口、30 秒调度器、`/teams` 页面、smoke 编排 12 项 |
 | M3 记忆与知识库（C） | ✅ 完成 | 5 表 + `knowledge` 存储/服务、13 个接口、5 个知识工具、`/knowledge` 页面、smoke 知识 7 项 |
 | M4 成本与可靠性（E） | ✅ 完成（`v0.4.0-m4`） | 迁移 v4（8 表）+ `governance`、31 个端到端接口、27 个 API 端点、`/cost` 页面与追踪 Tab、smoke 成本可靠性 31 项 |
+| M5 工程化（G） | ✅ 完成（`v0.5.0-g`） | `docs/features/engineering.md`、`/api/diagnostics`、SSE 事件快照、`scripts/bench.sh` + `docs/bench.md`、CI 六 job（fmt/clippy/wasm 转硬门禁）、smoke 121→122 项 |
 
 `SCHEMA_VERSION` 当前为 4（v1 + B + C + E）；新里程碑继续按顺序占号，不重排已发布条目。
 

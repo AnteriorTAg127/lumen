@@ -377,5 +377,21 @@ check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/attempts/at
 check "$(curl -fsS "${AUTH[@]}" "$BASE/attempts?sessionId=$SID&limit=5" | json 'isinstance(d, list)')" "True" "尝试账本列表"
 
 
+# ---------------------------------------------------------------------------
+# 运行诊断（里程碑 G）：表规模、悬挂任务、体积与健康判据
+# ---------------------------------------------------------------------------
+DIAG=$(curl -fsS "${AUTH[@]}" "$BASE/diagnostics")
+check "$(printf '%s' "$DIAG" | json 'd["counts"]["schemaVersion"] >= 4')" "True" "诊断：schema 版本"
+check "$(printf '%s' "$DIAG" | json 'd["counts"]["sessions"] >= 3 and d["counts"]["messages"] > 0')" "True" "诊断：会话与消息计数"
+check "$(printf '%s' "$DIAG" | json 'd["counts"]["contextBlocks"] >= 0 and d["counts"]["memories"] >= 1')" "True" "诊断：上下文块与记忆计数"
+check "$(printf '%s' "$DIAG" | json 'd["storage"]["dbBytes"] > 0 and d["storage"]["dataDir"] != ""')" "True" "诊断：存储体积"
+check "$(printf '%s' "$DIAG" | json 'd["integrations"]["tools"] >= 27 and d["integrations"]["plugins"] >= 0')" "True" "诊断：集成状态"
+check "$(printf '%s' "$DIAG" | json '"residentBytes" in d["process"] and "threads" in d["process"]')" "True" "诊断：进程指标"
+check "$(printf '%s' "$DIAG" | json 'd["counts"]["tracesRunning"] == 0 and d["counts"]["attemptsOpen"] == 0')" "True" "健康：无悬挂回合与尝试"
+check "$(printf '%s' "$DIAG" | json 'd["counts"]["healthOpen"] == 0')" "True" "健康：无熔断中的提供商"
+if [[ -n "$TOKEN" ]]; then
+  check "$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/diagnostics")" "401" "诊断端点需要令牌"
+fi
+
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR"
 [[ "$FAIL" -eq 0 ]]

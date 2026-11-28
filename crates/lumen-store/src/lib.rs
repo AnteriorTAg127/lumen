@@ -15,6 +15,7 @@ pub mod schema;
 mod attempts;
 mod budgets;
 mod context;
+pub mod diagnostics;
 pub mod embeddings;
 pub mod knowledge;
 mod memory;

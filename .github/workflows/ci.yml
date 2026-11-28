@@ -71,13 +71,9 @@ jobs:
         run: pnpm --dir web build
 
       - name: 格式检查（cargo fmt）
-        # 先不阻塞主干，等代码风格收敛后再去掉 continue-on-error
-        continue-on-error: true
         run: cargo fmt --all -- --check
 
       - name: Clippy（-D warnings）
-        # 同上：先观察，不阻塞
-        continue-on-error: true
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: 单元测试
@@ -94,7 +90,6 @@ jobs:
   wasm:
     name: wasm32 · 插件示例
     runs-on: ubuntu-latest
-    continue-on-error: true
 
     steps:
       - name: 检出代码
@@ -121,3 +116,177 @@ jobs:
           else
             echo "plugins/hello 还不存在，跳过（示例插件落地后本步骤会真正构建）"
           fi
+  # ---------------------------------------------------------------------------
+  # 前端类型检查：单独一个 job，失败就是失败（不再只在本地跑）
+  # ---------------------------------------------------------------------------
+  web:
+    name: web · tsc + build
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: 安装 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: 类型检查
+        run: pnpm --dir web exec tsc --noEmit
+
+      - name: 构建前端
+        run: pnpm --dir web build
+
+  # ---------------------------------------------------------------------------
+  # 端到端冒烟：release 二进制 + 118 项断言（会话/工具/审批/插件/MCP/折叠/记忆/
+  # 编排/知识库/路由/预算/模板/Trace/维护/诊断）
+  # ---------------------------------------------------------------------------
+  smoke:
+    name: smoke · e2e
+    runs-on: ubuntu-latest
+    needs: check
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust 增量缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: smoke
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: 安装 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: 构建前端与后端
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+          cargo build --release -p lumen-server
+
+      - name: 端到端冒烟
+        run: BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh
+
+  # ---------------------------------------------------------------------------
+  # 性能基准：产出 docs 表格并作为构建产物保留（不设阈值，只抓趋势）
+  # ---------------------------------------------------------------------------
+  bench:
+    name: bench · 性能基线
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust 增量缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bench
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: 安装 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 构建
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+          cargo build --release -p lumen-server
+
+      - name: 跑基准
+        run: ROUNDS=3 PORT=7899 OUT=docs/bench.md bash scripts/bench.sh
+
+      - name: 保留基准表格
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ github.sha }}
+          path: docs/bench.md
+
+  # ---------------------------------------------------------------------------
+  # 覆盖率：生成 lcov 并写进 job summary（暂不设硬阈值，先积累基线）
+  # ---------------------------------------------------------------------------
+  coverage:
+    name: coverage · llvm-cov
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust stable（含 llvm-tools）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: 安装 cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Rust 增量缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: 安装 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 构建前端（rust-embed 编译期依赖）
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: 统计覆盖率
+        run: cargo llvm-cov --workspace --lcov --output-path lcov.info --summary-only
+
+      - name: 写入 job summary
+        run: |
+          {
+            echo '## 覆盖率'
+            echo '```'
+            cat lcov.info | head -5
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 保留 lcov
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcov-${{ github.sha }}
+          path: lcov.info

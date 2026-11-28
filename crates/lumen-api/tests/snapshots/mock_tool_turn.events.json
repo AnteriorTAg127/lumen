@@ -1,0 +1,23 @@
+[
+  "turnStarted",
+  "messageCreated role=user status=complete parts=1",
+  "messageCreated role=assistant status=streaming parts=0",
+  "routeChosen",
+  "toolCallDelta",
+  "toolCallDelta",
+  "messageUpdated role=assistant status=complete parts=1",
+  "usage",
+  "toolStarted name=time_now isError=false",
+  "messageCreated role=tool status=complete parts=1",
+  "toolFinished name=time_now isError=false",
+  "messageCreated role=assistant status=streaming parts=0",
+  "routeChosen",
+  "messageUpdated role=assistant status=streaming parts=1",
+  "messageUpdated role=assistant status=streaming parts=1",
+  "messageUpdated role=assistant status=complete parts=1",
+  "usage",
+  "messageUpdated role=assistant status=complete parts=1",
+  "usage",
+  "contextUpdated",
+  "turnFinished status=complete steps=2"
+]

@@ -209,6 +209,13 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         ("GET", "/api/meta", "meta", "服务元信息与计数", false),
+        (
+            "GET",
+            "/api/diagnostics",
+            "meta",
+            "运行诊断：表规模、悬挂任务、存储体积与集成状态",
+            false,
+        ),
         ("GET", "/api/openapi.json", "meta", "路由表", false),
         ("GET", "/api/mcp/servers", "mcp", "列出 MCP 服务状态", false),
         (

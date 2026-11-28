@@ -2399,3 +2399,68 @@ interface AttemptRecord extends Timestamped {
 | `GET /api/stats/reliability?days=7&top=10&sessionId=s_c8aba411373d44d2841e57d3fb2fd21e` | 200 | `{"turns":{"averageAttempts":1.0,"averageRetries":0.0,"byModel":[{"attempts":1,"costMicrousd":0,"modelId":"lumen-mock","providerId":"prov_mock","tokens":2971}],"completed":1,"successRate":1.0,"successes":1,"total":1}}` |
 | `POST /api/maintenance/purge` | 200 | `{"traces":0,"inflight":0,"health":0}` |
 | `POST /api/maintenance/recover` | 200 | `{"traces":0,"inflight":0,"health":0}` |
+
+## 运行诊断（Diagnostics）
+
+`GET /api/diagnostics` 需要令牌。一次返回"这台实例现在怎么样"：表规模、悬挂任务、存储体积、集成状态与进程资源。它是给运维、`scripts/smoke.sh` 和排查问题用的，不是给页面轮询的高频接口（体积统计会遍历数据目录，建议 ≥30 秒一次或手动触发）。
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `version` | string | 程序版本 |
+| `uptimeSecs` | number | 进程已运行秒数 |
+| `schemaVersion` | number | 数据库 schema 版本（应为 4） |
+| `counts.sessions` / `messages` / `contextBlocks` | number | 会话、消息、上下文块总量 |
+| `counts.memories` / `documents` / `chunks` / `embeddings` | number | 记忆、知识文档、分片、向量总量 |
+| `counts.plugins` | number | 已安装插件数 |
+| `counts.traces` / `tracesRunning` | number | Trace 总数 / 仍在运行的 Trace 数 |
+| `counts.attemptsOpen` | number | 未结算的模型尝试（>0 说明回合卡住） |
+| `counts.jobsPending` | number | 待处理的知识库任务 |
+| `counts.healthOpen` | number | 处于熔断（open）的提供商数 |
+| `counts.sessionsArchivedActive` | number | 非归档会话数 |
+| `counts.maxMessageSeq` | number | 全库最大消息序号 |
+| `storage.dataDir` | string | 数据目录绝对路径 |
+| `storage.dbBytes` / `walBytes` / `shmBytes` | number | 数据库与 WAL/SHM 体积 |
+| `storage.dataDirBytes` | number | 数据目录总占用（含会话文件、暂存、插件） |
+| `integrations.tools` | number | 当前可用工具数（内置 + 插件 + MCP） |
+| `integrations.plugins` / `pluginsEnabled` | number | 插件总数 / 启用数 |
+| `integrations.mcpServers` / `mcpConnected` | number | MCP 服务器总数 / 已连接数 |
+| `integrations.pendingApprovals` | number | 等待用户决定的审批数 |
+| `process.residentBytes` | number \| null | 常驻内存；仅 Linux 提供 |
+| `process.threads` | number \| null | 线程数；仅 Linux 提供 |
+
+实测响应（空库，`lumen 0.4.0`）：
+
+```json
+{
+  "version": "0.4.0",
+  "uptimeSecs": 1,
+  "schemaVersion": 4,
+  "counts": {
+    "sessions": 0, "messages": 0, "contextBlocks": 0,
+    "memories": 0, "documents": 0, "chunks": 0, "embeddings": 0,
+    "plugins": 0, "traces": 0, "tracesRunning": 0,
+    "attemptsOpen": 0, "jobsPending": 0, "healthOpen": 0,
+    "sessionsArchivedActive": 0, "maxMessageSeq": 0
+  },
+  "storage": {
+    "dataDir": "/home/you/.lumen",
+    "dbBytes": 4096, "walBytes": 749872, "shmBytes": 32768,
+    "dataDirBytes": 787373
+  },
+  "integrations": {
+    "tools": 27, "plugins": 0, "pluginsEnabled": 0,
+    "mcpServers": 0, "mcpConnected": 0, "pendingApprovals": 0
+  },
+  "process": { "residentBytes": 22110208, "threads": 28 }
+}
+```
+
+健康判据（与 `docs/features/engineering.md` 一致）：
+
+| 信号 | 正常 | 异常时怎么办 |
+| --- | --- | --- |
+| `counts.tracesRunning` | 0 | 跑 `POST /api/maintenance/recover` 收掉悬挂记录 |
+| `counts.attemptsOpen` | 0 | 同上；若持续 >0 说明回合被强杀 |
+| `counts.jobsPending` | 会周期下降 | 一直不降看 `GET /api/documents/{id}` 的 `status`/`errorMessage` |
+| `counts.healthOpen` | 0 或短暂 >0 | 等冷却（30 秒）或 `POST /api/provider-health/{providerId}/recover` |
+| `storage.dbBytes` | 平稳增长 | 突然翻倍通常是 trace/attempt 未清理，跑 `POST /api/maintenance/purge` |

@@ -1,0 +1,16 @@
+[
+  "turnStarted",
+  "messageCreated role=user status=complete parts=1",
+  "messageCreated role=assistant status=streaming parts=0",
+  "routeChosen",
+  "messageUpdated role=assistant status=streaming parts=2",
+  "messageUpdated role=assistant status=streaming parts=2",
+  "messageUpdated role=assistant status=streaming parts=2",
+  "messageUpdated role=assistant status=streaming parts=2",
+  "messageUpdated role=assistant status=complete parts=2",
+  "usage",
+  "messageUpdated role=assistant status=complete parts=2",
+  "usage",
+  "contextUpdated",
+  "turnFinished status=complete steps=1"
+]
