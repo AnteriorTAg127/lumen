@@ -1,11 +1,14 @@
-import { ArrowUpRight, ChevronDown, Folder, Menu, MessageSquare, Monitor, Moon, PanelLeft, Search, ShieldAlert, Sun, X } from 'lucide-react';
+import { ChevronDown, Folder, Menu, Monitor, Moon, PanelLeft, ShieldAlert, Sun, X } from 'lucide-react';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { DiffTitle, FileDiffView } from './components/FileDiffView';
 import { Modal } from './components/Modal';
 import { Sidebar, urlFor, type Page, type SessionAction } from './components/Sidebar';
 import { api, ApiError } from './lib/api';
+import type { PaletteActionId } from './components/CommandPalette';
+import { insertDraft } from './lib/composer';
 import { demoRequested } from './lib/mock-data';
-import type { AppSettings, ApprovalInputDecision, ApprovalRequest, ChatBody, ExportFormat, MessageHit, ModelRow, Persona, Session } from './lib/types';
+import { useShortcuts } from './lib/shortcuts';
+import type { AppSettings, ApprovalInputDecision, ApprovalRequest, ChatBody, ExportFormat, ModelRow, Persona, Session } from './lib/types';
 import { ChatPage, saveDownload } from './pages/ChatPage';
 
 import { errorText, useChat } from './store/useChat';
@@ -18,6 +21,8 @@ const CostPage = lazy(() => import('./pages/cost/CostPage').then(module => ({ de
 const StatsPage = lazy(() => import('./pages/StatsPage').then(module => ({ default: module.StatsPage })));
 const TeamsPage = lazy(() => import('./pages/teams/TeamsPage').then(module => ({ default: module.TeamsPage })));
 const KnowledgePage = lazy(() => import('./pages/knowledge/KnowledgePage').then(module => ({ default: module.KnowledgePage })));
+const CommandPalette = lazy(() => import('./components/CommandPalette').then(module => ({ default: module.CommandPalette })));
+const ShortcutHelp = lazy(() => import('./components/ShortcutHelp').then(module => ({ default: module.ShortcutHelp })));
 const getPage = (): Page => /^\/teams\/?$/.test(location.pathname) ? 'teams'
   : /^\/knowledge\/?$/.test(location.pathname) ? 'knowledge'
   : /^\/cost\/?$/.test(location.pathname) ? 'cost'
@@ -25,33 +30,6 @@ const getPage = (): Page => /^\/teams\/?$/.test(location.pathname) ? 'teams'
   : /^\/settings\/?$/.test(location.pathname) ? 'settings'
   : 'chat';
 const pageTitles: Record<Page, string> = { chat: '工作台', teams: '多智能体编排', knowledge: '知识库', stats: '用量统计', cost: '成本与可靠性', settings: '工作台设置' };
-const roleLabel: Record<string, string> = { user: '你', assistant: '助手', system: '系统', tool: '工具' };
-
-function SearchDialog({ sessions, onSelect, onClose }: { sessions: Session[]; onSelect: (id: string, seq?: number) => void; onClose: () => void }) {
-  const [query, setQuery] = useState('');
-  const [results, setResults] = useState<{ query: string; hits: MessageHit[]; error?: string }>();
-  const [retry, setRetry] = useState(0);
-  const keyword = query.trim();
-  const matches = [...sessions].filter(item => item.title.toLocaleLowerCase().includes(keyword.toLocaleLowerCase())).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 6);
-  useEffect(() => {
-    if (!keyword) return;
-    let current = true;
-    const timer = setTimeout(() => {
-      void api.search(keyword).then(hits => { if (current) setResults({ query: keyword, hits }); })
-        .catch(cause => { if (current) setResults({ query: keyword, hits: [], error: errorText(cause) }); });
-    }, 180);
-    return () => { current = false; clearTimeout(timer); };
-  }, [keyword, retry]);
-  const hits = results?.query === keyword ? results.hits : [];
-  const selectFirst = () => { if (hits[0]) onSelect(hits[0].sessionId, hits[0].seq); else if (matches[0]) onSelect(matches[0].id); };
-  return <Modal title="搜索会话和消息" onClose={onClose} onEnter={selectFirst}>
-    <label className="search-field"><Search size={17}/><input data-focus value={query} aria-label="搜索关键词" placeholder="输入会话名称或消息内容…" onChange={event => { setQuery(event.target.value); setResults(undefined); }}/><kbd>ESC</kbd></label>
-    <div className="global-search-results">
-      {!!matches.length && <><h3>{keyword ? '会话' : '最近会话'}</h3>{matches.map(item => <button className="search-result" key={item.id} onClick={() => onSelect(item.id)}><MessageSquare size={15}/><span><strong>{item.title}</strong>{item.status === 'archived' && <small>已归档</small>}</span><ArrowUpRight size={14}/></button>)}</>}
-      {keyword && <><h3>消息</h3>{results?.query !== keyword ? <p className="muted" role="status">正在搜索…</p> : results.error ? <p className="error-label" role="alert">{results.error}<button className="button secondary" onClick={() => { setResults(undefined); setRetry(n => n + 1); }}>重试</button></p> : hits.length ? hits.map(hit => <button className="search-result" key={hit.messageId} onClick={() => onSelect(hit.sessionId, hit.seq)}><MessageSquare size={15}/><span><strong>{hit.snippet || '查看消息'}</strong><small>{hit.sessionTitle} · {roleLabel[hit.role] ?? hit.role} · m{String(hit.seq).padStart(5, '0')}{hit.blockRef ? ` · ${hit.blockRef}` : ''}</small></span><ArrowUpRight size={14}/></button>) : <p className="muted">没有匹配的消息。</p>}</>}
-    </div>
-  </Modal>;
-}
 
 function ApprovalDialog({ request, session, onResolved }: { request: ApprovalRequest; session?: Session; onResolved: () => void }) {
   const pending = useRef(false);
@@ -82,7 +60,7 @@ function ApprovalDialog({ request, session, onResolved }: { request: ApprovalReq
   </Modal>;
 }
 
-type Dialog = { action: 'create' | 'search' } | { action: 'rename' | 'delete' | 'export'; session: Session };
+type Dialog = { action: 'create' } | { action: 'rename' | 'delete' | 'export'; session: Session };
 const themeIcons = { system: Monitor, light: Sun, dark: Moon } as const;
 function ThemeControl({ theme, onChange }: { theme: ThemeMode; onChange: (mode: ThemeMode) => void }) {
   const Icon = themeIcons[theme];
@@ -116,6 +94,8 @@ export default function App() {
   const [configError, setConfigError] = useState('');
   const [configRevision, setConfigRevision] = useState(0);
   const [focus, setFocus] = useState<{ id: string; seq: number }>();
+  const [palette, setPalette] = useState(false);
+  const [help, setHelp] = useState(false);
   const actionLock = useRef(false);
   const createLock = useRef(false);
   const demoStarted = useRef(false);
@@ -156,13 +136,6 @@ export default function App() {
     return () => { current = false; };
   }, [authRevision, configRevision]);
   useEffect(() => { if (!notice) return; const timer = setTimeout(() => setNotice(''), 5200); return () => clearTimeout(timer); }, [notice]);
-  useEffect(() => {
-    const key = (event: KeyboardEvent) => {
-      if ((!event.metaKey && !event.ctrlKey) || event.key.toLowerCase() !== 'k' || event.isComposing || event.repeat) return;
-      event.preventDefault(); if (!approval && !saving && !creating) { setDialogError(''); setDialog({ action: 'search' }); }
-    };
-    window.addEventListener('keydown', key); return () => window.removeEventListener('keydown', key);
-  }, [approval, saving, creating]);
   const closeMobile = () => { if (window.matchMedia('(max-width: 760px)').matches) setLeft(false); };
   const navigate = (target: Page) => { if (target !== page) history.pushState({}, '', urlFor(target)); setPage(target); closeMobile(); };
   const select = (id: string, seq?: number) => { setFocus(seq === undefined ? undefined : { id, seq }); sessions.setActiveId(id); navigate('chat'); };
@@ -207,18 +180,77 @@ export default function App() {
     } catch (cause) { setDialogError(errorText(cause)); }
     finally { actionLock.current = false; setSaving(false); }
   };
+
+  const stepSession = (delta: number) => {
+    const list = sessions.sessions.filter(item => item.status !== 'archived');
+    if (list.length === 0) return;
+    const index = list.findIndex(item => item.id === sessions.active?.id);
+    const next = list[(index + delta + list.length) % list.length];
+    if (next) select(next.id);
+  };
+  const compactActive = async () => {
+    const id = sessions.active?.id;
+    if (!id) { setNotice('请先选择一个会话'); return; }
+    if (chat.isBusy(id)) { setNotice('请先结束正在生成的回合'); return; }
+    try {
+      const result = await api.compact(id, {});
+      chat.setContext(id, result.context);
+      setNotice(`已压缩上下文：${result.block.ref} · ${result.block.tokens} tokens`);
+    } catch (cause) { setNotice(errorText(cause)); }
+  };
+  const exportActive = async () => {
+    const session = sessions.active;
+    if (!session) { setNotice('请先选择一个会话'); return; }
+    try {
+      saveDownload(await api.exportSession(session.id, 'markdown'), `${session.title || 'lumen-chat'}.md`);
+      setNotice('会话已导出');
+    } catch (cause) { setNotice(errorText(cause)); }
+  };
+  const refreshModels = async () => {
+    try {
+      const rows = await api.models();
+      setModels(rows);
+      setNotice(`模型列表已刷新：${rows.length} 个`);
+    } catch (cause) { setNotice(errorText(cause)); }
+  };
+  const paletteAction = (id: PaletteActionId) => {
+    switch (id) {
+      case 'new': openCreate(); break;
+      case 'theme': setTheme(themeModes[(themeModes.indexOf(theme) + 1) % themeModes.length]); break;
+      case 'compact': void compactActive(); break;
+      case 'export': void exportActive(); break;
+      case 'models': void refreshModels(); break;
+      case 'help': setHelp(true); break;
+      default: navigate(id); break;
+    }
+  };
+  const togglePalette = () => {
+    if (palette) { setPalette(false); return; }
+    if (approval || dialog || saving || creating) return;
+    setHelp(false);
+    setPalette(true);
+  };
+  useShortcuts([
+    { combo: 'Mod+K', allowInInput: true, run: togglePalette },
+    { combo: 'Mod+B', allowInInput: true, when: () => !palette && !help, run: () => showLeft(!left) },
+    { combo: 'Mod+J', allowInInput: true, when: () => !palette && !help, run: () => showRight(!right) },
+    { combo: 'Mod+,', allowInInput: true, when: () => !palette && !help, run: () => navigate('settings') },
+    { combo: 'Alt+ArrowUp', when: () => !palette && !help, run: () => stepSession(-1) },
+    { combo: 'Alt+ArrowDown', when: () => !palette && !help, run: () => stepSession(1) },
+    { combo: '?', when: () => !palette, run: () => setHelp(true) },
+  ]);
+
   return <div className={`app-shell ${left ? 'left-open' : 'left-closed'}`}>
-    {left && <><button className="drawer-backdrop left-backdrop" onClick={() => setLeft(false)} aria-label="关闭会话侧栏"/><Sidebar sessions={sessions.sessions} activeId={sessions.active?.id} page={page} demo={demo} loading={sessions.loading} creating={creating} onNavigate={navigate} onSelect={select} onCreate={openCreate} onSearch={() => { setDialogError(''); setDialog({ action: 'search' }); }} onAction={(kind, session) => void action(kind, session)} onClose={() => setLeft(false)}/></>}
+    {left && <><button className="drawer-backdrop left-backdrop" onClick={() => setLeft(false)} aria-label="关闭会话侧栏"/><Sidebar sessions={sessions.sessions} activeId={sessions.active?.id} page={page} demo={demo} loading={sessions.loading} creating={creating} onNavigate={navigate} onSelect={select} onCreate={openCreate} onSearch={() => setPalette(true)} onAction={(kind, session) => void action(kind, session)} onClose={() => setLeft(false)}/></>}
     <main className="app-main">
       <header className="topbar"><div className="topbar-left"><button className="icon-button sidebar-toggle" title={left ? '收起会话侧栏' : '打开会话侧栏'} aria-expanded={left} onClick={() => showLeft(!left)}>{left ? <PanelLeft size={17}/> : <Menu size={18}/>}</button><span className="topbar-divider"/><span className="breadcrumb">{page === 'chat' ? '工作台' : '管理'}</span><span className="breadcrumb slash">/</span><strong>{page === 'chat' ? sessions.active?.title ?? '对话' : pageTitles[page]}</strong></div><div className="topbar-end">{demo && <span className="badge top-demo"><span className="online-dot"/> 演示模式</span>}<ThemeControl theme={theme} onChange={setTheme}/></div></header>
-      {page === 'chat' && <ChatPage key={sessions.active?.id ?? 'empty'} session={sessions.active} chat={chat} right={right} onRight={showRight} models={models} personas={personas} settings={settings} configurationError={configError} onRetryConfiguration={configurationChanged} onSession={sessions.upsert} onCreate={create} creating={creating} approvalOpen={!!approval || !!dialog} loading={sessions.loading} initialError={sessions.error} onRetry={sessions.reload} focusSeq={focus?.id === sessions.active?.id ? focus?.seq : undefined} onConsumeFocus={() => setFocus(undefined)}/>}
+      {page === 'chat' && <ChatPage key={sessions.active?.id ?? 'empty'} session={sessions.active} chat={chat} right={right} onRight={showRight} models={models} personas={personas} settings={settings} configurationError={configError} onRetryConfiguration={configurationChanged} onSession={sessions.upsert} onCreate={create} creating={creating} approvalOpen={!!approval || !!dialog} loading={sessions.loading} initialError={sessions.error} onRetry={sessions.reload} focusSeq={focus?.id === sessions.active?.id ? focus?.seq : undefined} onConsumeFocus={() => setFocus(undefined)} onNotice={setNotice}/>}
       {page !== 'chat' && <Suspense fallback={<div className="page-inner muted" role="status">正在加载…</div>}>
         {page === 'teams' ? <TeamsPage/> : page === 'knowledge' ? <KnowledgePage/> : page === 'stats' ? <StatsPage/> : page === 'cost' ? <CostPage/> : <SettingsPage theme={theme} onTheme={setTheme} settings={settings} onSettingsChange={setSettings} onConfigurationChange={configurationChanged} onAuthChange={authChanged}/>}
       </Suspense>}
     </main>
     {notice && <div className="toast" role="status">{notice}<button className="icon-button" title="关闭提示" onClick={() => setNotice('')}><X size={15}/></button></div>}
     {approval ? <ApprovalDialog key={approval.id} request={approval} session={sessions.sessions.find(item => item.id === approval.sessionId)} onResolved={() => { chat.hideApproval(approval.id); void chat.refreshApprovals(); }}/>
-      : dialog?.action === 'search' ? <SearchDialog sessions={sessions.sessions} onSelect={(id, seq) => { select(id, seq); setDialog(undefined); }} onClose={closeDialog}/>
       : dialog?.action === 'create' ? <Modal title="新建对话" onClose={closeDialog} onEnter={() => { if (!creating) void create(); }}>
         <div className="session-form"><label className="field">会话名称<input data-focus value={name} onChange={event => setName(event.target.value)} placeholder="自动命名" maxLength={100}/></label><label className="field"><span><Folder size={14}/> 工作区目录 <small>可选</small></span><input value={workspace} onChange={event => setWorkspace(event.target.value)} placeholder={settings?.workspaceRoot || '跟随默认工作区'}/></label><p className="muted">可填写绝对路径，或相对于启动工作区的路径。</p></div>
         {dialogError && <p className="error-label" role="alert">{dialogError}</p>}<div className="modal-actions"><button className="button secondary" disabled={creating} onClick={closeDialog}>取消</button><button className="button primary" disabled={creating} onClick={() => void create()}>{creating ? '正在创建…' : '创建对话'}</button></div>
@@ -226,5 +258,19 @@ export default function App() {
         {dialog.action === 'rename' ? <label className="field">会话名称<input data-focus value={name} onChange={event => setName(event.target.value)} maxLength={100}/></label> : <p className="muted">{dialog.action === 'export' ? `选择「${dialog.session.title}」的导出格式。` : `将永久删除「${dialog.session.title}」及其消息。`}</p>}
         {dialogError && <p className="error-label" role="alert">{dialogError}</p>}<div className="modal-actions"><button data-focus={dialog.action === 'delete' || undefined} className="button secondary" disabled={saving} onClick={closeDialog}>取消</button>{dialog.action === 'export' ? <><button className="button secondary" disabled={saving} onClick={() => void confirm('markdown')}>Markdown</button><button className="button primary" disabled={saving} onClick={() => void confirm('json')}>JSON</button></> : <button className={`button ${dialog.action === 'delete' ? 'danger' : 'primary'}`} disabled={saving || (dialog.action === 'rename' && !name.trim())} onClick={() => void confirm()}>{dialog.action === 'rename' ? '保存' : '删除'}</button>}</div>
       </Modal> : null}
+    {palette && !approval && <Suspense fallback={null}>
+      <CommandPalette
+        sessions={sessions.sessions}
+        activeSessionId={sessions.active?.id}
+        activeSessionTitle={sessions.active?.title}
+        theme={theme}
+        onClose={() => setPalette(false)}
+        onAction={paletteAction}
+        onSelectSession={session => select(session.id)}
+        onSelectHit={hit => select(hit.sessionId, hit.seq)}
+        onInsertMemory={content => { if (page !== 'chat') navigate('chat'); insertDraft(content, 'append'); }}
+      />
+    </Suspense>}
+    {help && <Suspense fallback={null}><ShortcutHelp onClose={() => setHelp(false)}/></Suspense>}
   </div>;
 }

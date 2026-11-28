@@ -1,22 +1,21 @@
-import { ArrowDown, ArrowUp, ChevronDown, CircleAlert, FileText, Layers3, LockKeyhole, PanelRight, Paperclip, RotateCcw, Shield, Square, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronDown, CircleAlert, FileText, ImagePlus, Layers3, LockKeyhole, Mic, PanelRight, Paperclip, RotateCcw, Shield, Square, X } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Inspector } from '../components/Inspector';
 import { MessageView, type MessageTool } from '../components/MessageView';
 import { Modal } from '../components/Modal';
 import { Welcome } from '../components/Welcome';
 import { api } from '../lib/api';
+import { onDraft } from '../lib/composer';
+import { formatBytes, MAX_IMAGES_PER_MESSAGE, readImageFile, type LoadedImage } from '../lib/image';
+import { useShortcuts } from '../lib/shortcuts';
+import { canRecognize, recognize, type SpeechHandle } from '../lib/speech';
 import type { AppSettings, ApprovalMode, ChatBody, ContentPartInput, Message, ModelRow, Persona, Session } from '../lib/types';
 import { errorText, type ChatController, type LiveTool, type TurnDiagnostic } from '../store/useChat';
 
 const modes: { id: ApprovalMode; name: string }[] = [{ id: 'auto', name: '自动' }, { id: 'ask', name: '询问审批' }, { id: 'read_only', name: '只读' }];
-const inlineImage = /^image\/(?:png|jpeg|gif|webp)$/i;
-const inlineLimit = 1_150_000;
+const imageBudget = 20 * 1024 * 1024;
 const modeOf = (): ApprovalMode => { const saved = localStorage.getItem('lumen_approval_mode'); return modes.find(m => m.id === saved)?.id ?? 'auto'; };
 export const modelKey = (providerId: string, modelId: string) => JSON.stringify([providerId, modelId]);
-const toDataUri = (file: File) => new Promise<string>((resolve, reject) => {
-  const reader = new FileReader(); reader.onerror = () => reject(new Error(`读取失败：${file.name}`));
-  reader.onload = () => resolve(String(reader.result)); reader.readAsDataURL(file);
-});
 export function saveDownload(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a'); link.href = url; link.download = name.replace(/[\\/:*?"<>|]/g, '_');
@@ -67,12 +66,16 @@ type Props = {
   session?: Session; chat: ChatController; right: boolean; onRight: (open: boolean) => void; models: ModelRow[]; personas: Persona[]; settings?: AppSettings;
   configurationError: string; onRetryConfiguration: () => void; onSession: (session: Session) => void;
   onCreate: (draft?: ChatBody) => Promise<void>; creating: boolean; approvalOpen: boolean;
-  loading: boolean; initialError: string; onRetry: () => void; focusSeq?: number; onConsumeFocus: () => void;
+  loading: boolean; initialError: string; onRetry: () => void; focusSeq?: number; onConsumeFocus: () => void; onNotice: (message: string) => void;
 };
-export function ChatPage({ session, chat, right, onRight, models, personas, settings, configurationError, onRetryConfiguration, onSession, onCreate, creating, approvalOpen, loading, initialError, onRetry, focusSeq, onConsumeFocus }: Props) {
+export function ChatPage({ session, chat, right, onRight, models, personas, settings, configurationError, onRetryConfiguration, onSession, onCreate, creating, approvalOpen, loading, initialError, onRetry, focusSeq, onConsumeFocus, onNotice }: Props) {
   const id = session?.id;
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<ContentPartInput[]>([]);
+  const [images, setImages] = useState<LoadedImage[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [recognizable] = useState(canRecognize);
   const [modelOverride, setModelOverride] = useState('');
   const [personaOverride, setPersonaOverride] = useState('');
   const [mode, setMode] = useState<ApprovalMode>(modeOf);
@@ -90,6 +93,7 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const busy = useRef(false);
   const writingSelection = useRef(false);
   const reading = useRef(false);
+  const recognition = useRef<SpeechHandle>();
   const area = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const flow = useRef<HTMLDivElement>(null);
@@ -106,13 +110,20 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   }, [approvalOpen, chat.streaming, chat.stopping, chat.stop, confirm, id, onRight]);
   useLayoutEffect(() => { if (area.current) { area.current.style.height = 'auto'; area.current.style.height = `${Math.min(area.current.scrollHeight, 200)}px`; } }, [text]);
   useLayoutEffect(() => { if (autoScroll.current && flow.current) flow.current.scrollTop = flow.current.scrollHeight; }, [chat.messages, chat.failure, chat.tools, chat.queuePosition, chat.diagnostics]);
+  const flashTimer = useRef<number>();
   const jump = useCallback((seq: number) => {
     const message = chat.messages.find(m => m.seq === seq);
-    const target = flow.current?.querySelector<HTMLElement>(`#message-${represented.get(seq) ?? seq}`)
+    const target = (message ? flow.current?.querySelector<HTMLElement>(`[data-message-id="${message.id}"]`) : null)
+      ?? flow.current?.querySelector<HTMLElement>(`#message-${represented.get(seq) ?? seq}`)
       ?? (message?.foldedBlockId ? [...(flow.current?.querySelectorAll<HTMLElement>('[data-folded-id]') ?? [])].find(el => el.dataset.foldedId === message.foldedBlockId) : undefined);
     if (!target) return false;
     autoScroll.current = false;
     target.scrollIntoView({ block: 'center' }); target.focus({ preventScroll: true });
+    target.classList.remove('message-jump-flash');
+    void target.offsetWidth;
+    target.classList.add('message-jump-flash');
+    window.clearTimeout(flashTimer.current);
+    flashTimer.current = window.setTimeout(() => target.classList.remove('message-jump-flash'), 2000);
     return true;
   }, [represented, chat.messages]);
   useEffect(() => {
@@ -120,6 +131,18 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     if (lastFocused.current === focusSeq || chat.loading) return;
     if (jump(focusSeq)) { lastFocused.current = focusSeq; onConsumeFocus(); }
   }, [focusSeq, chat.loading, jump, onConsumeFocus]);
+  useEffect(() => onDraft(insert => {
+    setText(current => insert.mode === 'prepend'
+      ? `${insert.text}${current}`
+      : insert.mode === 'append' ? `${current}${current ? '\n\n' : ''}${insert.text}` : `${current}${insert.text}`);
+    requestAnimationFrame(() => {
+      const element = area.current;
+      if (!element) return;
+      element.focus();
+      element.selectionStart = element.selectionEnd = element.value.length;
+      element.scrollTop = element.scrollHeight;
+    });
+  }), []);
   const personaId = personaOverride || session?.personaId || settings?.defaultPersonaId || personas.find(p => p.isDefault)?.id || '';
   const persona = personas.find(p => p.id === personaId);
   const available = models.filter(m => m.enabled);
@@ -139,17 +162,20 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     finally { writingSelection.current = false; }
   };
   const options = (): ChatBody => ({ providerId: selected?.providerId, modelId: selected?.spec.id, personaId: personaId || undefined, approvalMode: mode });
+  const imageParts = (list: LoadedImage[]): ContentPartInput[] => list.map(image => ({ type: 'image', mime: image.mime, data: image.dataUrl, name: image.name }));
   const send = async () => {
-    if (busy.current || blocked || reading.current || !(text.trim() || attachments.length)) return;
+    if (busy.current || blocked || reading.current || !(text.trim() || images.length || attachments.length)) return;
     busy.current = true;
     setError(''); autoScroll.current = true; setScrolledUp(false);
     const originalText = text;
     const originalParts = attachments;
-    const input: ChatBody = { ...options(), text: text.trim(), parts: attachments };
-    setText(''); setAttachments([]);
+    const originalImages = images;
+    const input: ChatBody = { ...options(), text: text.trim(), parts: [...imageParts(originalImages), ...originalParts] };
+    setText(''); setImages([]); setAttachments([]);
     const restore = () => {
       setText(current => current ? `${originalText}${originalText ? '\n\n' : ''}${current}` : originalText);
       setAttachments(current => [...originalParts, ...current]);
+      setImages(current => [...originalImages, ...current]);
     };
     try {
       const accepted = id ? await chat.run(id, input) : (await onCreate(input), true);
@@ -157,6 +183,27 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     } catch (cause) { restore(); setError(errorText(cause)); }
     finally { busy.current = false; }
   };
+  const removeImage = (index: number) => setImages(current => current.filter((_, i) => i !== index));
+  const toggleRecording = () => {
+    if (recognition.current) { recognition.current.stop(); return; }
+    if (blocked || archived) return;
+    const prefix = text ? (/(^|\s)$/.test(text) ? text : `${text} `) : '';
+    const handle = recognize({
+      lang: 'zh-CN',
+      onText: value => setText(`${prefix}${value}`),
+      onEnd: () => { recognition.current = undefined; setRecording(false); area.current?.focus(); },
+      onError: message => onNotice(message),
+    });
+    if (!handle) { onNotice('当前浏览器不支持语音输入'); return; }
+    recognition.current = handle; setRecording(true); area.current?.focus();
+  };
+  useEffect(() => () => { recognition.current?.stop(); recognition.current = undefined; }, []);
+  useEffect(() => {
+    const prevent = (event: DragEvent) => { if (event.dataTransfer?.types.includes('Files')) event.preventDefault(); };
+    window.addEventListener('dragover', prevent); window.addEventListener('drop', prevent);
+    return () => { window.removeEventListener('dragover', prevent); window.removeEventListener('drop', prevent); };
+  }, []);
+  useShortcuts([{ combo: 'Mod+Enter', allowInInput: true, when: () => !approvalOpen && !confirm, run: () => { void send(); } }]);
   const regenerate = (message: Message) => {
     if (blocked || !id) return;
     if (chat.messages.some(m => m.seq > message.seq && m.role === 'user')) setConfirm({ message, action: 'regenerate' });
@@ -171,39 +218,53 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     catch (cause) { setError(errorText(cause)); }
     finally { setRemoving(false); busy.current = false; }
   };
-  const attach = async (files: File[]) => {
-    if (reading.current || blocked) return;
+  const attachFiles = async (files: File[]) => {
+    if (reading.current || blocked || !files.length) return;
     reading.current = true; setReadingFiles(true); setError('');
-    let budget = inlineLimit - attachments.reduce((sum, part) => sum + (part.type === 'image' ? part.data.length : 0), 0);
-    const parts: ContentPartInput[] = []; const failures: string[] = [];
+    const nextImages: LoadedImage[] = [];
+    const failures: string[] = [];
+    const pendingFiles: File[] = [];
+    const isImage = (file: File) => /^image\//i.test(file.type) || (!file.type && /\.(png|jpe?g|webp|gif)$/i.test(file.name));
+    let slots = MAX_IMAGES_PER_MESSAGE - images.length;
+    let bytes = images.reduce((sum, image) => sum + image.bytes, 0);
     try {
       for (const file of files) {
+        if (!isImage(file)) { pendingFiles.push(file); continue; }
+        if (slots <= 0) { failures.push(`每条消息最多 ${MAX_IMAGES_PER_MESSAGE} 张图片，已跳过 ${file.name}`); continue; }
+        try {
+          const image = await readImageFile(file);
+          if (bytes + image.bytes > imageBudget) throw new Error(`${file.name} 使图片总量超过 20 MB`);
+          bytes += image.bytes; slots -= 1; nextImages.push(image);
+        } catch (cause) { failures.push(errorText(cause)); }
+      }
+      const parts: ContentPartInput[] = [];
+      for (const file of pendingFiles) {
         try {
           if (!file.size) throw new Error(`${file.name} 是空文件`);
           if (file.size > 64 * 1024 * 1024) throw new Error(`${file.name} 超过 64 MiB`);
-          if (inlineImage.test(file.type) && file.size * 4 / 3 + 128 < budget) {
-            const data = await toDataUri(file); budget -= data.length;
-            parts.push({ type: 'image', name: file.name, mime: file.type, data });
-          } else {
-            const uploaded = await api.uploadFile(file);
-            parts.push({ type: 'file', name: uploaded.name, path: uploaded.id, size: uploaded.size, mime: uploaded.mime });
-          }
+          const uploaded = await api.uploadFile(file);
+          parts.push({ type: 'file', name: uploaded.name, path: uploaded.id, size: uploaded.size, mime: uploaded.mime });
         } catch (cause) { failures.push(errorText(cause)); }
       }
-      setAttachments(current => [...current, ...parts]);
-      if (failures.length) setError(failures.join('；'));
+      if (nextImages.length) setImages(current => [...current, ...nextImages]);
+      if (parts.length) setAttachments(current => [...current, ...parts]);
+      if (failures.length) { setError(failures.join('；')); onNotice(failures[0]); }
     } finally { reading.current = false; setReadingFiles(false); }
   };
   const download = useCallback((path: string, name: string) => { void api.downloadFile(path).then(blob => saveDownload(blob, name)).catch(cause => setError(errorText(cause))); }, []);
   const showWelcome = !chat.messages.length && !pending && !initialError && !chat.error;
   const folded = new Set<string>();
   return <div className={`chat-layout ${right ? 'right-open' : ''}`}>
-    <section className="conversation" aria-label="对话">
+    <section className={`conversation ${dragging ? 'is-dragging' : ''}`} aria-label="对话"
+      onDragOver={event => { if (!event.dataTransfer.types.includes('Files')) return; event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; if (!dragging) setDragging(true); }}
+      onDragLeave={event => { const next = event.relatedTarget; if (next instanceof Node && event.currentTarget.contains(next)) return; setDragging(false); }}
+      onDrop={event => { event.preventDefault(); setDragging(false); void attachFiles(Array.from(event.dataTransfer.files)); }}>
       <div className="conversation-bar"><div><span className="section-index"><Layers3 size={15}/></span><strong>对话</strong><span className="muted convo-slash">/</span><span className="muted convo-title">{session?.title ?? '新对话'}</span></div><div className="conversation-options">
         <label className="select-control persona-top"><select aria-label="人设" value={personaId} disabled={pending} onChange={event => { if (writingSelection.current) return; setPersonaOverride(event.target.value); setError(''); void persist({ personaId: event.target.value }); }}>
           {!persona && <option value={personaId}>默认人设</option>}{personas.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select><ChevronDown size={12}/></label>
         <button className="icon-button inspect-toggle" onClick={() => onRight(!right)} title={right ? '收起检查器' : '打开检查器'} aria-expanded={right}><PanelRight size={17}/></button>
       </div></div>
+      {dragging && <div className="drop-zone" aria-hidden="true"><ImagePlus size={22}/><strong>松开即可添加图片</strong><small>png / jpeg / webp / gif · 单张 ≤ 8 MB · 每条最多 6 张</small></div>}
       <div className={`chat-flow ${showWelcome ? 'empty-flow' : ''}`} ref={flow} onScroll={event => { const el = event.currentTarget; autoScroll.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100; setScrolledUp(!autoScroll.current); }}>
         {showWelcome && <Welcome onPrompt={value => { setText(value); area.current?.focus(); }}/>}
         {(chat.loading || loading) && <div className="flow-status" aria-label="载入消息"><div className="skeleton"/><div className="skeleton"/><div className="skeleton"/></div>}
@@ -229,16 +290,27 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
         {scrolledUp && <button type="button" className="chat-jump-bottom button secondary" onClick={() => { autoScroll.current = true; if (flow.current) flow.current.scrollTop = flow.current.scrollHeight; }}><ArrowDown size={14}/> 回到底部</button>}
         {configurationError && <p className="chat-config-error error-label">{configurationError}<button type="button" className="button secondary" onClick={onRetryConfiguration}>重新读取模型与人设</button></p>}
         <form className="composer glass" onSubmit={event => { event.preventDefault(); void send(); }}>
-          {attachments.length > 0 && <div className="attachment-list composer-files">{attachments.map((part, index) => {
-            const name = 'name' in part ? part.name || '图片' : '附件';
-            return <span className="file-chip" key={`${name}-${index}`}><FileText size={14}/><span>{name}</span><button type="button" className="icon-button" title={`移除 ${name}`} onClick={() => setAttachments(items => items.filter((_, i) => i !== index))}><X size={13}/></button></span>;
-          })}</div>}
-          <textarea aria-label="输入消息" placeholder={archived ? '会话已归档；恢复后可继续对话' : '输入消息，开始一个想法…'} disabled={archived} ref={area} value={text} rows={2} onChange={event => setText(event.target.value)} onKeyDown={event => {
-            if (!event.nativeEvent.isComposing && event.keyCode !== 229 && !event.repeat && event.key === 'Enter' && !event.shiftKey && !event.altKey) { event.preventDefault(); void send(); }
+          {(images.length > 0 || attachments.length > 0) && <div className="attachment-list composer-files">
+            {images.map((image, index) => <span className="file-chip image-chip" key={`${image.name}-${index}`}>
+              <img className="composer-thumb" src={image.dataUrl} alt={image.name} width={64} height={64}/>
+              <span className="image-meta"><strong title={image.name}>{image.name}</strong><small>{image.width}×{image.height} · {formatBytes(image.bytes)}</small></span>
+              <button type="button" className="icon-button" title={`移除 ${image.name}`} onClick={() => removeImage(index)}><X size={13}/></button>
+            </span>)}
+            {attachments.map((part, index) => {
+              const name = 'name' in part ? part.name || '附件' : '附件';
+              return <span className="file-chip" key={`${name}-${index}`}><FileText size={14}/><span>{name}</span><button type="button" className="icon-button" title={`移除 ${name}`} onClick={() => setAttachments(items => items.filter((_, i) => i !== index))}><X size={13}/></button></span>;
+            })}
+          </div>}
+          <textarea aria-label="输入消息" placeholder={archived ? '会话已归档；恢复后可继续对话' : '输入消息，开始一个想法…支持粘贴或拖拽图片'} disabled={archived} ref={area} value={text} rows={2} onChange={event => setText(event.target.value)} onPaste={event => {
+            const files = Array.from(event.clipboardData?.files ?? []);
+            if (files.length) { event.preventDefault(); void attachFiles(files); }
+          }} onKeyDown={event => {
+            if (!event.nativeEvent.isComposing && event.keyCode !== 229 && !event.repeat && event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) { event.preventDefault(); void send(); }
           }}/>
           <div className="composer-actions"><div className="composer-controls">
             <button className="icon-button attachment-button" type="button" title="添加图片或文件" disabled={readingFiles || blocked} onClick={() => fileInput.current?.click()}><Paperclip size={17}/></button>
-            <input type="file" multiple hidden ref={fileInput} onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ''; if (files.length) void attach(files); }}/>
+            <input type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,*/*" hidden ref={fileInput} onChange={event => { const files = Array.from(event.currentTarget.files ?? []); event.currentTarget.value = ''; if (files.length) void attachFiles(files); }}/>
+            {recognizable && <button className={`icon-button mic-button ${recording ? 'recording' : ''}`} type="button" title={recording ? '停止语音输入' : '语音输入（中文）'} aria-pressed={recording} disabled={blocked} onClick={toggleRecording}><Mic size={17}/></button>}
             <i className="composer-divider"/>
             <label className="select-control model-select"><span className="model-dot"/><select aria-label="模型" value={selected ? modelKey(selected.providerId, selected.spec.id) : ''} disabled={pending} onChange={event => {
               if (writingSelection.current) return;
@@ -247,7 +319,7 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
             }}>{!available.length && <option value="">默认模型</option>}{available.map(m => <option value={modelKey(m.providerId, m.spec.id)} key={modelKey(m.providerId, m.spec.id)}>{m.spec.displayName}</option>)}</select><ChevronDown size={12}/></label>
           </div><div className="composer-controls composer-right">
             <label className="select-control approval-select" title="自动：按生效人设规则；询问审批：危险工具需确认"><Shield size={14}/><select aria-label="审批模式" value={mode} onChange={event => { const next = event.target.value as ApprovalMode; setMode(next); localStorage.setItem('lumen_approval_mode', next); }} disabled={pending}>{modes.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}</select><ChevronDown size={12}/></label>
-            {chat.streaming && id ? <button type="button" className="send-button stop-button" title="停止生成 (Esc)" disabled={chat.stopping} onClick={() => void chat.stop(id)}><Square size={14} fill="currentColor"/></button> : <button type="submit" className="send-button" title="发送消息 (Enter)" disabled={blocked || readingFiles || !(text.trim() || attachments.length)}><ArrowUp size={19}/></button>}
+            {chat.streaming && id ? <button type="button" className="send-button stop-button" title="停止生成 (Esc)" disabled={chat.stopping} onClick={() => void chat.stop(id)}><Square size={14} fill="currentColor"/></button> : <button type="submit" className="send-button" title="发送消息 (Enter / ⌘Enter)" disabled={blocked || readingFiles || !(text.trim() || images.length || attachments.length)}><ArrowUp size={19}/></button>}
           </div></div>
         </form>{error && !confirm && <p className="error-label" role="alert">{error}</p>}<div className="composer-foot"><LockKeyhole size={11}/> {readingFiles ? '正在处理附件…' : '本地保存 · Shift + Enter 换行'}</div>
       </div>

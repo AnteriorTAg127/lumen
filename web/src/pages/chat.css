@@ -67,3 +67,69 @@
 .message-attachment > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 420px) { .chat-progress { width: calc(100% - 24px); } }
 @media (hover: none) { .message-actions { opacity: 1; } }
+/* ── 里程碑 H：图片、拖拽、语音、引用、灯箱 ───────────────────────────────── */
+.conversation { position: relative; }
+.composer-files { align-items: stretch; }
+.image-chip { gap: 8px; padding: 4px 6px 4px 4px; align-items: center; }
+.composer-thumb { width: 64px; height: 64px; object-fit: cover; flex: none; border: 1px solid var(--line); border-radius: 8px; background: var(--field); }
+.image-meta { display: grid; gap: 2px; min-width: 0; max-width: 170px; }
+.image-meta strong { overflow: hidden; color: var(--text); font-size: 12px; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
+.image-meta small { color: var(--dim); font: 10px/1.4 var(--mono); white-space: nowrap; }
+.drop-zone { position: absolute; inset: 8px; z-index: 6; display: grid; align-content: center; justify-items: center; gap: 8px; border: 1px dashed color-mix(in srgb, var(--accent) 65%, var(--line)); border-radius: var(--radius); background: color-mix(in srgb, var(--bg) 84%, transparent); color: var(--accent); text-align: center; pointer-events: none; backdrop-filter: blur(3px); }
+.drop-zone strong { color: var(--text); font-size: 13px; font-weight: 550; }
+.drop-zone small { color: var(--dim); font-size: 11px; }
+.mic-button.recording { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); animation: mic-pulse 1.4s ease-in-out infinite; }
+@keyframes mic-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 42%, transparent); }
+  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--danger) 0%, transparent); }
+}
+.message-anchor { padding: 2px 5px; border: 0; border-radius: 5px; background: none; color: var(--dim); font: 10px/1.4 var(--mono); opacity: .5; transition: opacity var(--ease), color var(--ease), background var(--ease); }
+.message:hover .message-anchor, .message:focus-within .message-anchor, .message-anchor:focus-visible { opacity: 1; }
+.message:hover .message-anchor:hover { background: var(--field); }
+.message-anchor:hover { color: var(--accent); background: var(--field); }
+.message-actions .icon-button.is-active { color: var(--accent); }
+.message-image-button { display: block; max-width: 100%; padding: 0; border: 0; border-radius: 12px; background: none; cursor: zoom-in; }
+.message-image-button:focus-visible { outline: 1px solid var(--accent); outline-offset: 3px; }
+.message-image { display: block; width: auto; height: auto; max-width: 100%; max-height: 240px; object-fit: contain; border: 1px solid var(--line); border-radius: 12px; }
+@keyframes message-flash {
+  0% { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+  100% { background: transparent; }
+}
+.message-jump-flash { border-radius: 10px; animation: message-flash 2s ease-out; }
+.shortcut-help { display: grid; gap: 18px; }
+.shortcut-help section { display: grid; gap: 6px; }
+.shortcut-help section + section { padding-top: 16px; border-top: 1px solid var(--soft-line); }
+.shortcut-help h3 { margin: 0 0 2px; color: var(--dim); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+.shortcut-help table { width: 100%; border-collapse: collapse; }
+.shortcut-help th, .shortcut-help td { padding: 7px 8px; border-bottom: 1px solid var(--soft-line); vertical-align: middle; text-align: left; }
+.shortcut-help th { width: 40%; font-weight: 500; }
+.shortcut-help td { color: var(--muted); font-size: 12px; }
+.shortcut-help tr:last-child th, .shortcut-help tr:last-child td { border-bottom: 0; }
+.shortcut-help kbd { white-space: nowrap; }
+.shortcut-help-foot { margin: 2px 0 0; color: var(--dim); font-size: 11px; line-height: 1.65; }
+.modal.shortcut-help-modal { width: min(100%, 580px); max-height: min(86dvh, 760px); overflow: auto; }
+.lightbox { position: fixed; inset: 0; z-index: 60; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; background: rgb(10 12 11 / .92); color: #f2f4f1; backdrop-filter: blur(8px); animation: lightbox-in 150ms ease-out; }
+@keyframes lightbox-in { from { opacity: 0; } to { opacity: 1; } }
+.lightbox-bar { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid rgb(255 255 255 / .12); }
+.lightbox-counter { font: 11px var(--mono); color: #b9c9bd; white-space: nowrap; }
+.lightbox-name { flex: 1; min-width: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.lightbox-zoom { font: 11px var(--mono); color: #b9c9bd; }
+.lightbox .icon-button { color: #e8ece7; border-color: rgb(255 255 255 / .16); background: rgb(255 255 255 / .06); }
+.lightbox .icon-button:hover { background: rgb(255 255 255 / .14); color: #fff; }
+.lightbox-stage { display: grid; place-items: center; overflow: hidden; padding: 16px; touch-action: none; }
+.lightbox-image { max-width: 100%; max-height: 100%; border-radius: 8px; transform-origin: center; transition: transform 90ms ease-out; user-select: none; cursor: zoom-in; }
+.lightbox-image:active { cursor: grabbing; }
+.lightbox-nav { position: absolute; top: 50%; transform: translateY(-50%); display: grid; place-items: center; width: 40px; height: 40px; border: 1px solid rgb(255 255 255 / .18); border-radius: 50%; background: rgb(20 24 21 / .7); color: #eef2ed; }
+.lightbox-nav:hover:not(:disabled) { background: rgb(255 255 255 / .16); }
+.lightbox-nav:disabled { opacity: .3; }
+.lightbox-prev { left: 16px; }
+.lightbox-next { right: 16px; }
+.lightbox-hint { padding: 10px 16px; border-top: 1px solid rgb(255 255 255 / .12); color: #a9b8ad; font-size: 11px; text-align: center; }
+@media (max-width: 480px) {
+  .image-meta { max-width: 110px; }
+  .lightbox-prev { left: 8px; }
+  .lightbox-next { right: 8px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lightbox, .message-jump-flash, .mic-button.recording { animation: none; }
+}
