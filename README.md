@@ -718,6 +718,8 @@ lumen plugin remove hello --yes
 
 ## 协作与远程
 
+![协作与远程（浅色）](docs/screenshot-collab-light.png)
+
 两台（或多台）Lumen 可以互相配对，然后做三件事：**同步会话**、**互调只读工具**、**留审计**。所有跨机流量都是显式的——默认什么都不开放。
 
 ### 配对
@@ -767,6 +769,11 @@ lumen device revoke dev_ca51d12f80ee4c62bef8935416b10645 --yes
 ```
 
 撤销后对端立即失去同步与远程调用能力（已导出的 `.lumen` 包不受影响，重新配对即可恢复）。所有配对、同步、远程调用、撤销都会落到 `device_events`，界面上「设备」页底部可以直接看到最近 20 条。
+
+<p align="center">
+  <img src="docs/screenshot-collab-dark.png" alt="协作与远程（深色）" width="49%">
+  <img src="docs/screenshot-collab-mobile.png" alt="配对页（手机）" width="24%">
+</p>
 
 ---
 

@@ -1,0 +1,251 @@
+/* 协作与远程：设备 / 配对 / 同步 / 冲突。配色全部取自 tokens.css。 */
+.collab-page {
+  --collab-gap: 18px;
+  --collab-small: 8px;
+  --collab-radius: 12px;
+}
+.collab-page .collab-stack { display: flex; flex-direction: column; gap: var(--collab-gap); }
+.collab-page .spin { animation: collab-spin 1s linear infinite; }
+@keyframes collab-spin { to { transform: rotate(360deg); } }
+
+/* ---------------------------------------------------------------- hero */
+.collab-hero {
+  display: flex; align-items: stretch; justify-content: space-between; gap: 20px; flex-wrap: wrap;
+  padding: 22px 24px;
+  background: linear-gradient(115deg, var(--hero-tint), var(--field));
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.collab-hero-text { max-width: 560px; display: flex; flex-direction: column; gap: 7px; justify-content: center; }
+.collab-kicker { color: var(--accent); font-size: 11.5px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+.collab-hero h1 { margin: 0; font-size: 24px; line-height: 1.25; color: var(--text); }
+.collab-hero p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.collab-hero-side { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; justify-content: space-between; }
+.collab-self-card {
+  margin: 0; min-width: 268px; max-width: 340px;
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 7px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--collab-radius);
+  box-shadow: var(--shadow);
+}
+.collab-self-head { display: flex; align-items: center; gap: 9px; }
+.collab-self-head strong { display: block; font-size: 14px; }
+.collab-self-head small { display: block; color: var(--dim); font-size: 11.5px; }
+.collab-self-icon {
+  width: 30px; height: 30px; display: grid; place-items: center; border-radius: 9px;
+  color: var(--accent); background: color-mix(in oklab, var(--accent) 12%, transparent);
+}
+.collab-self-line { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--body); min-width: 0; }
+.collab-self-line code { font-size: 11.5px; color: var(--body); overflow-wrap: anywhere; }
+.collab-self-line .muted { min-width: 56px; }
+
+/* ---------------------------------------------------------------- tabs */
+.collab-tabs { margin: 0; }
+.collab-tab-count {
+  margin-left: 6px; min-width: 17px; height: 17px; padding: 0 5px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 999px; font-size: 10.5px; font-weight: 700;
+  color: var(--primary-text); background: var(--accent);
+}
+
+/* ---------------------------------------------------------------- 通用卡片 */
+.collab-card {
+  display: flex; flex-direction: column; gap: 12px;
+  padding: 16px 18px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.collab-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.collab-card-head h2, .collab-card-head h3 { margin: 0; font-size: 14.5px; display: flex; align-items: center; gap: 7px; color: var(--text); }
+.collab-card-head p { margin: 4px 0 0; font-size: 12.5px; line-height: 1.55; }
+.collab-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+
+.collab-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.collab-toolbar-text { display: flex; flex-direction: column; gap: 3px; }
+.collab-toolbar-text strong { font-size: 14px; }
+.collab-toolbar-text .muted { font-size: 12px; }
+.collab-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.collab-link {
+  border: 0; background: none; padding: 0; cursor: pointer;
+  color: var(--accent); font-size: 12.5px; text-decoration: underline dotted;
+}
+.collab-switch { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--body); }
+.collab-switch input { accent-color: var(--accent); }
+
+.collab-badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 8px; border-radius: 999px; font-size: 11.5px; line-height: 18px;
+  border: 1px solid var(--line); background: var(--field); color: var(--body);
+  white-space: nowrap;
+}
+.collab-badge.accent { border-color: color-mix(in oklab, var(--accent) 45%, var(--line)); color: var(--accent); background: color-mix(in oklab, var(--accent) 10%, var(--field)); }
+.collab-badge.success { border-color: color-mix(in oklab, var(--green) 45%, var(--line)); color: var(--green); background: color-mix(in oklab, var(--green) 10%, var(--field)); }
+.collab-badge.warning { border-color: color-mix(in oklab, var(--accent-alt) 55%, var(--line)); color: var(--accent-alt); background: color-mix(in oklab, var(--accent-alt) 12%, var(--field)); }
+.collab-badge.danger { border-color: color-mix(in oklab, var(--danger) 45%, var(--line)); color: var(--danger); background: color-mix(in oklab, var(--danger) 10%, var(--field)); }
+.collab-badges { display: inline-flex; flex-wrap: wrap; gap: 5px; }
+
+.collab-loading { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--muted); font-size: 13px; }
+.collab-empty {
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 26px 18px; text-align: center;
+  border: 1px dashed var(--line); border-radius: var(--collab-radius); background: var(--field);
+}
+.collab-empty p { margin: 0; font-size: 13.5px; color: var(--body); }
+.collab-empty small { color: var(--dim); font-size: 12px; }
+.collab-error { margin: 0; }
+.collab-ok { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--green); font-size: 13px; }
+.collab-note { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.55; }
+.collab-note code, .collab-id { font-size: 11.5px; overflow-wrap: anywhere; }
+
+/* ---------------------------------------------------------------- 设备 */
+.collab-device-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+.collab-device { gap: 10px; }
+.collab-device.revoked { opacity: .78; }
+.collab-device-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.collab-device-title { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.collab-device-title h3 { margin: 0; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collab-platform { font-size: 11.5px; white-space: nowrap; }
+.collab-meta { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 9px 16px; }
+.collab-meta dt { color: var(--dim); font-size: 11px; margin-bottom: 2px; }
+.collab-meta dd { margin: 0; font-size: 12.5px; color: var(--body); overflow-wrap: anywhere; }
+.collab-meta code { font-size: 11.5px; color: var(--body); }
+.collab-device-actions { display: flex; flex-wrap: wrap; gap: 7px; padding-top: 10px; border-top: 1px solid var(--soft-line); }
+.collab-inline-edit { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.collab-inline-edit input {
+  flex: 1; min-width: 140px; min-height: 32px; padding: 5px 9px;
+  background: var(--field); border: 1px solid var(--line); border-radius: 8px; color: var(--text);
+}
+.collab-tools-panel { display: flex; flex-direction: column; gap: 10px; padding: 12px; border: 1px solid var(--soft-line); border-radius: var(--collab-radius); background: var(--field); }
+.collab-tools-panel .muted { font-size: 11.5px; }
+.collab-tools { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 5px 10px; max-height: 210px; overflow: auto; }
+.collab-tool { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--body); }
+.collab-tool input { accent-color: var(--accent); }
+.collab-tool code { font-size: 11.5px; overflow-wrap: anywhere; }
+
+.collab-confirm {
+  display: flex; flex-direction: column; gap: 9px; padding: 12px;
+  border: 1px solid color-mix(in oklab, var(--danger) 40%, var(--line));
+  border-radius: var(--collab-radius);
+  background: color-mix(in oklab, var(--danger) 7%, var(--field));
+}
+.collab-confirm p { margin: 0; font-size: 12.5px; line-height: 1.6; color: var(--body); }
+
+.collab-add .collab-form-grid { margin: 0; }
+.collab-form { display: flex; flex-direction: column; gap: 12px; }
+.collab-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; align-items: end; }
+.collab-form-action { display: flex; align-items: flex-end; }
+.collab-field span { display: flex; align-items: baseline; gap: 6px; }
+.collab-field small { color: var(--dim); font-size: 11px; }
+
+/* ---------------------------------------------------------------- 配对 */
+.collab-pair-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.collab-code-card {
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+  padding: 16px; border-radius: var(--collab-radius);
+  background: var(--field); border: 1px solid var(--soft-line);
+}
+.collab-code { display: flex; gap: 7px; justify-content: center; }
+.collab-code span {
+  width: 42px; height: 54px; display: grid; place-items: center;
+  font-size: 29px; font-weight: 650; font-variant-numeric: tabular-nums;
+  color: var(--text); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 10px;
+}
+.collab-code-empty { margin: 4px 0; font-size: 13px; }
+.collab-code-meta { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; color: var(--muted); font-size: 12px; }
+.collab-code-timer { color: var(--accent); font-variant-numeric: tabular-nums; }
+.collab-code-timer.expired { color: var(--danger); }
+.collab-code-input { letter-spacing: .32em; font-size: 17px; font-variant-numeric: tabular-nums; max-width: 190px; }
+.collab-hints { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 12px; }
+.collab-hints code { font-size: 11.5px; }
+.collab-steps { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 12.5px; }
+.collab-steps li::marker { color: var(--accent); }
+.collab-code-panel .collab-code-card { background: var(--surface); }
+
+/* ---------------------------------------------------------------- 同步 */
+.collab-sync { display: flex; flex-direction: column; gap: var(--collab-gap); }
+.collab-result {
+  display: flex; flex-direction: column; gap: 10px; padding: 13px 14px;
+  border: 1px solid var(--soft-line); border-radius: var(--collab-radius); background: var(--field);
+}
+.collab-bundles { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.collab-bundles li {
+  display: grid; grid-template-columns: 52px minmax(0, 1fr) 60px 58px 74px 30px;
+  align-items: center; gap: 10px; padding: 8px 0;
+  border-bottom: 1px dashed var(--soft-line);
+}
+.collab-bundles li:last-child { border-bottom: 0; }
+.collab-bundle-main { min-width: 0; }
+.collab-bundle-main code { display: block; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collab-bundle-main small { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.collab-bundle-size { font-size: 11.5px; color: var(--muted); }
+.collab-bundles time { font-size: 11.5px; text-align: right; }
+
+/* ---------------------------------------------------------------- 冲突 */
+.collab-conflicts { display: flex; flex-direction: column; gap: 14px; }
+.collab-conflict h3 { font-size: 13.5px; }
+.collab-diff { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.collab-diff-side { display: flex; flex-direction: column; gap: 7px; padding: 10px 11px; border-radius: var(--collab-radius); border: 1px solid var(--line); background: var(--field); }
+.collab-diff-side.local { border-color: color-mix(in oklab, var(--green) 50%, var(--line)); }
+.collab-diff-side.remote { border-color: color-mix(in oklab, var(--danger) 45%, var(--line)); }
+.collab-diff-side h4 { margin: 0; font-size: 12px; display: flex; align-items: center; gap: 6px; color: var(--body); }
+.collab-swatch { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+.collab-swatch.local { background: var(--green); }
+.collab-swatch.remote { background: var(--danger); }
+.collab-diff-side pre {
+  margin: 0; max-height: 230px; overflow: auto;
+  font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+  color: var(--body);
+}
+.collab-diff-side.local pre { background: var(--diff-add-bg); border-radius: 7px; padding: 7px; }
+.collab-diff-side.remote pre { background: var(--diff-del-bg); border-radius: 7px; padding: 7px; }
+
+/* ---------------------------------------------------------------- 审计 */
+.collab-events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.collab-events li {
+  display: grid; grid-template-columns: 22px 82px minmax(0, 1fr) 62px 52px 78px;
+  align-items: center; gap: 9px; padding: 7px 0;
+  border-bottom: 1px dashed var(--soft-line); font-size: 12.5px;
+}
+.collab-events li:last-child { border-bottom: 0; }
+.collab-event-dir { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 7px; background: var(--field); color: var(--muted); }
+.collab-event-dir.in { color: var(--accent); }
+.collab-event-dir.out { color: var(--accent-alt); }
+.collab-event-action { color: var(--body); }
+.collab-event-target { font-family: var(--mono); font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collab-event-status { font-size: 11.5px; padding: 1px 7px; border-radius: 999px; text-align: center; border: 1px solid var(--line); }
+.collab-event-status.ok { color: var(--green); border-color: color-mix(in oklab, var(--green) 45%, var(--line)); }
+.collab-event-status.denied { color: var(--accent-alt); border-color: color-mix(in oklab, var(--accent-alt) 50%, var(--line)); }
+.collab-event-status.error { color: var(--danger); border-color: color-mix(in oklab, var(--danger) 45%, var(--line)); }
+.collab-event-size { font-size: 11.5px; color: var(--dim); text-align: right; }
+.collab-events time { font-size: 11.5px; text-align: right; }
+
+/* ---------------------------------------------------------------- 提示 */
+.collab-notice {
+  position: sticky; bottom: 10px; align-self: center;
+  margin-top: 2px; padding: 9px 15px;
+  border-radius: 999px; font-size: 13px;
+  color: var(--text); background: var(--surface);
+  border: 1px solid color-mix(in oklab, var(--accent) 35%, var(--line));
+  box-shadow: var(--shadow);
+}
+
+@media (max-width: 1000px) {
+  .collab-pair-grid { grid-template-columns: 1fr; }
+  .collab-hero-side { align-items: stretch; }
+  .collab-self-card { max-width: none; }
+  .collab-diff { grid-template-columns: 1fr; }
+}
+@media (max-width: 760px) {
+  .collab-hero { padding: 18px; }
+  .collab-hero h1 { font-size: 20px; }
+  .collab-code span { width: 36px; height: 46px; font-size: 24px; }
+  .collab-events li { grid-template-columns: 22px minmax(0, 1fr) 62px 70px; }
+  .collab-event-target, .collab-event-size { display: none; }
+  .collab-bundles li { grid-template-columns: 46px minmax(0, 1fr) 52px 30px; }
+  .collab-bundles .collab-bundle-size, .collab-bundles time { display: none; }
+}
+.collab-file { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.collab-file span { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collab-file .button { flex: none; }
