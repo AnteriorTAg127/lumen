@@ -19,6 +19,8 @@ eventsource-stream = "0.2"
 httpdate = "1"
 tracing = { workspace = true }
 uuid = { workspace = true }
+# 生图/媒体结果可能是内联 base64；workspace 已统一声明 base64，不引入新 crate。
+base64 = { workspace = true }
 
 [dev-dependencies]
 tokio.workspace = true

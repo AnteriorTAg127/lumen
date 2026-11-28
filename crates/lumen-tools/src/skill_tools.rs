@@ -1,0 +1,604 @@
+//! 技能工具：把 `<data>/skills/<name>/SKILL.md` 这套「做法」暴露给模型。
+//!
+//! 读取侧（`skill_list` / `skill_read`）是只读的：清单只回 name + description，
+//! 正文按需取。写入侧（`skill_write` / `skill_delete`）会改用户磁盘上的数据，
+//! 所以标 `dangerous`，由宿主走审批。
+//!
+//! 真正的落盘规则全在 [`lumen_store::SkillStore`]：名字校验、原子写、路径约束。
+//! 这里只做参数解析、文案与截断——校验只有一份，工具和 UI 的行为才不会分叉。
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use lumen_core::models::{ToolSource, ToolSpec};
+use lumen_core::{Error, Result};
+use lumen_store::{Skill, SkillStore};
+use serde_json::{json, Value};
+
+use crate::{
+    arg_bool, arg_str, bool_prop, object_schema, require_str, string_prop, truncate_chars, Tool,
+    ToolContext, ToolOutput, ToolRegistry,
+};
+
+/// 清单最多列出的条数：再多就该用 query 过滤了。
+const MAX_LIST_LINES: usize = 50;
+/// 单次读取返回的正文上限（字符）。
+const MAX_BODY_CHARS: usize = 8_000;
+
+pub fn register(reg: &mut ToolRegistry) {
+    reg.register(Arc::new(SkillList));
+    reg.register(Arc::new(SkillRead));
+    reg.register(Arc::new(SkillWrite));
+    reg.register(Arc::new(SkillDelete));
+}
+
+/// 技能库根目录与 agent 侧注入用的路径一致：`<data_dir>/skills`。
+fn store(ctx: &ToolContext) -> SkillStore {
+    SkillStore::new(ctx.config.data_dir.join("skills"))
+}
+
+fn spec(
+    name: &str,
+    description: &str,
+    parameters: Value,
+    read_only: bool,
+    dangerous: bool,
+) -> ToolSpec {
+    ToolSpec {
+        name: name.to_string(),
+        description: description.to_string(),
+        parameters,
+        read_only,
+        dangerous,
+        source: ToolSource::Builtin,
+    }
+}
+
+/// 单行化：把换行与连续空白压成空格，frontmatter 的值必须是一行。
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// ---------------------------------------------------------------------------
+// skill_list
+// ---------------------------------------------------------------------------
+
+struct SkillList;
+
+#[async_trait]
+impl Tool for SkillList {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "skill_list",
+            "列出技能库里的技能（name — description（字节数）），可按关键字与启用状态过滤。\n\
+             什么时候用：不确定有哪些技能可用、或要确认某个技能是否存在时先列一遍。\n\
+             只返回一行摘要；正文要用 skill_read 单独读取。",
+            object_schema(
+                json!({
+                    "query": string_prop("可选。按技能 name 或 description 的子串过滤，大小写不敏感"),
+                    "enabled_only": bool_prop("可选。为 true 时只列启用中的技能，默认 false"),
+                }),
+                &[],
+            ),
+            true,
+            false,
+        )
+    }
+
+    async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let store = store(ctx);
+        let all = store.list()?;
+        if all.is_empty() {
+            return Ok(ToolOutput::ok(format!(
+                "还没有技能：`{}` 下每个技能是一个 `<name>/SKILL.md`",
+                store.root().display()
+            ))
+            .with_display(
+                json!({ "skills": [], "total": 0, "root": store.root().display().to_string() }),
+            ));
+        }
+
+        let query = arg_str(&args, &["query"]).map(|raw| raw.to_lowercase());
+        let enabled_only = arg_bool(&args, &["enabled_only", "enabledOnly"], false);
+        let filtered: Vec<&lumen_store::SkillSummary> = all
+            .iter()
+            .filter(|skill| !enabled_only || skill.enabled)
+            .filter(|skill| match &query {
+                Some(needle) => {
+                    skill.name.to_lowercase().contains(needle)
+                        || skill.description.to_lowercase().contains(needle)
+                }
+                None => true,
+            })
+            .collect();
+
+        if filtered.is_empty() {
+            return Ok(ToolOutput::ok(format!(
+                "没有匹配的技能（技能库共 {} 个）\n技能库：`{}`",
+                all.len(),
+                store.root().display()
+            ))
+            .with_display(json!({ "skills": [], "total": all.len(), "matched": 0 })));
+        }
+
+        let mut lines = Vec::new();
+        for skill in filtered.iter().take(MAX_LIST_LINES) {
+            let mark = if skill.enabled { "" } else { "（已停用）" };
+            lines.push(format!(
+                "{} — {}{}（{} B）",
+                skill.name,
+                one_line(&skill.description),
+                mark,
+                skill.bytes
+            ));
+        }
+        let mut summary = format!("共 {} 个技能", filtered.len());
+        if filtered.len() > MAX_LIST_LINES {
+            summary.push_str(&format!("，仅列出前 {MAX_LIST_LINES} 条"));
+        }
+        lines.push(summary);
+        let text = lines.join("\n");
+        Ok(ToolOutput::ok(text).with_display(json!({
+            "total": filtered.len(),
+            "skills": filtered
+                .iter()
+                .map(|skill| json!({
+                    "name": skill.name,
+                    "description": skill.description,
+                    "enabled": skill.enabled,
+                    "bytes": skill.bytes,
+                }))
+                .collect::<Vec<_>>(),
+        })))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// skill_read
+// ---------------------------------------------------------------------------
+
+struct SkillRead;
+
+#[async_trait]
+impl Tool for SkillRead {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "skill_read",
+            "按名字读取一个技能的全文（frontmatter 键值 + Markdown 正文，正文上限 8000 字符）。\n\
+             什么时候用：清单里看到某个技能可能要用了，先取全文再照做，不要凭名字猜内容。",
+            object_schema(
+                json!({
+                    "name": string_prop("技能名（目录名，小写字母/数字开头，只允许 a-z、0-9、_、-）"),
+                }),
+                &["name"],
+            ),
+            true,
+            false,
+        )
+    }
+
+    async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let name = require_str(&args, &["name"])?.trim().to_string();
+        let store = store(ctx);
+        let skill = match store.read(&name) {
+            Ok(skill) => skill,
+            Err(Error::NotFound(_)) => {
+                return Err(Error::not_found(format!(
+                    "没有技能 `{name}`；用 skill_list 看看有哪些"
+                )))
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(ToolOutput::ok(render_skill(&skill)).with_display(render_display(&skill)))
+    }
+}
+
+fn render_skill(skill: &Skill) -> String {
+    let summary = &skill.summary;
+    let mut out = format!(
+        "技能 `{}`（{} B，更新于 {}{}）\n",
+        summary.name,
+        summary.bytes,
+        summary.updated_at,
+        if summary.enabled { "" } else { "，已停用" }
+    );
+    for warning in &summary.warnings {
+        out.push_str(&format!("注意：{warning}\n"));
+    }
+    out.push_str("\nfrontmatter:\n");
+    if skill.frontmatter.is_empty() {
+        out.push_str("- （没有 frontmatter）\n");
+    } else {
+        for (key, value) in &skill.frontmatter {
+            out.push_str(&format!("- {key}: {value}\n"));
+        }
+    }
+    out.push_str("\n正文:\n");
+    out.push_str(truncate_chars(&skill.body, MAX_BODY_CHARS).trim_end());
+    let total = skill.body.chars().count();
+    if total > MAX_BODY_CHARS {
+        out.push_str(&format!("\n\n（正文已截断，共 {total} 字符）"));
+    }
+    out
+}
+
+fn render_display(skill: &Skill) -> Value {
+    json!({
+        "name": skill.summary.name,
+        "enabled": skill.summary.enabled,
+        "bytes": skill.summary.bytes,
+        "updated_at": skill.summary.updated_at,
+        "frontmatter": skill.frontmatter,
+        "body_chars": skill.body.chars().count(),
+        "path": skill.summary.path.display().to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// skill_write
+// ---------------------------------------------------------------------------
+
+struct SkillWrite;
+
+#[async_trait]
+impl Tool for SkillWrite {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "skill_write",
+            "新建或整体覆盖一个技能（写 `<data>/skills/<name>/SKILL.md`）。会改磁盘上的用户数据，需要审批。\n\
+             什么时候用：用户让你把某套流程固化成技能，或要求修改已有技能的正文。\n\
+             写入是整体替换：先 skill_read 看一眼现状，改完再整篇写回；正文写清触发条件、步骤、判据、反例。",
+            object_schema(
+                json!({
+                    "name": string_prop("技能名，也是目录名：1–64 字符，小写字母或数字开头，只允许 a-z、0-9、_、-"),
+                    "description": string_prop("一行说明，会出现在技能清单里；换行会被压成空格"),
+                    "body": string_prop("Markdown 正文（不含 frontmatter），单文件上限 256 KiB"),
+                    "enabled": bool_prop("可选。写入后是否启用，默认 true；false 表示只存不注入"),
+                    "allowed_tools": string_prop("可选。建议可用的工具名，逗号分隔，写进 `allowed-tools` 键供人参考"),
+                }),
+                &["name", "description", "body"],
+            ),
+            false,
+            true,
+        )
+    }
+
+    async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let name = require_str(&args, &["name"])?.trim().to_string();
+        let description = one_line(&require_str(&args, &["description"])?);
+        let body = require_str(&args, &["body"])?;
+        let enabled = arg_bool(&args, &["enabled"], true);
+        let allowed_tools = normalize_tools(arg_str(&args, &["allowed_tools", "allowedTools"]));
+
+        let document = render_document(
+            &name,
+            &description,
+            enabled,
+            allowed_tools.as_deref(),
+            &body,
+        );
+        let skill = store(ctx).save(&name, &document)?;
+        let summary = &skill.summary;
+        Ok(ToolOutput::ok(format!(
+            "已保存技能 `{}`（{} 字节，路径 {}）\n本轮起会出现在技能的清单里{}",
+            summary.name,
+            summary.bytes,
+            summary.path.display(),
+            if summary.enabled {
+                ""
+            } else {
+                "；当前 enabled: false，不会注入，要看就 skill_read"
+            }
+        ))
+        .with_display(render_display(&skill)))
+    }
+}
+
+/// 逗号分隔的工具名统一成 `a, b` 形式；空列表就不写这个键。
+fn normalize_tools(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let list: Vec<&str> = raw
+        .split([',', '，'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect();
+    (!list.is_empty()).then(|| list.join(", "))
+}
+
+/// 拼出完整 `SKILL.md`：frontmatter（三到四个键）+ 空行 + 正文。
+fn render_document(
+    name: &str,
+    description: &str,
+    enabled: bool,
+    allowed_tools: Option<&str>,
+    body: &str,
+) -> String {
+    let mut out = String::from("---\n");
+    out.push_str(&format!("name: {name}\n"));
+    out.push_str(&format!("description: {description}\n"));
+    out.push_str(&format!(
+        "enabled: {}\n",
+        if enabled { "true" } else { "false" }
+    ));
+    if let Some(tools) = allowed_tools {
+        out.push_str(&format!("allowed-tools: {tools}\n"));
+    }
+    out.push_str("---\n\n");
+    out.push_str(body.trim_end());
+    out.push('\n');
+    out
+}
+
+// ---------------------------------------------------------------------------
+// skill_delete
+// ---------------------------------------------------------------------------
+
+struct SkillDelete;
+
+#[async_trait]
+impl Tool for SkillDelete {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "skill_delete",
+            "删除一个技能（递归删除 `<data>/skills/<name>`）。不可恢复，需要审批，且必须显式传 confirm: true。\n\
+             什么时候用：用户明确要求删掉某个技能时。只想暂时不用它，用 skill_write 把 enabled 写成 false。",
+            object_schema(
+                json!({
+                    "name": string_prop("技能名（目录名）"),
+                    "confirm": bool_prop("必须显式传 true 才会真的删除"),
+                }),
+                &["name"],
+            ),
+            false,
+            true,
+        )
+    }
+
+    async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let name = require_str(&args, &["name"])?.trim().to_string();
+        if !arg_bool(&args, &["confirm"], false) {
+            return Ok(ToolOutput::err("删除技能要显式传 confirm: true"));
+        }
+        let store = store(ctx);
+        store.delete(&name)?;
+        Ok(ToolOutput::ok(format!(
+            "已删除技能 `{name}`（目录 {}）",
+            store.root().join(&name).display()
+        ))
+        .with_display(json!({ "deleted": name, "root": store.root().display().to_string() })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_core::config::AppConfig;
+    use lumen_store::Store;
+    use std::path::{Path, PathBuf};
+
+    /// 临时数据目录：`AppConfig::resolve` 需要它存在，测试结束递归删掉。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "lumen-skill-tools-{tag}-{}",
+                lumen_core::ids::new_id()
+            ));
+            std::fs::create_dir_all(&dir).expect("建临时目录");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn context(dir: &Path) -> ToolContext {
+        let config = AppConfig::resolve(Some(dir.to_path_buf()), None).expect("配置");
+        let store = Store::open(config.db_path()).expect("内存外的临时库");
+        ToolContext::new(store, config, "s_skill_tools")
+    }
+
+    #[tokio::test]
+    async fn empty_library_is_friendly_not_an_error() {
+        let dir = TempDir::new("empty");
+        let ctx = context(dir.path());
+        let out = SkillList.call(&ctx, json!({})).await.expect("不是错误");
+        assert!(!out.is_error);
+        assert!(out.content.contains("还没有技能"), "{}", out.content);
+        assert!(out.content.contains("<name>/SKILL.md"), "{}", out.content);
+        // 目录不存在时也要给出根路径，方便用户自己动手放文件。
+        let root = ctx.config.data_dir.join("skills");
+        assert!(
+            out.content.contains(&root.display().to_string()),
+            "{}",
+            out.content
+        );
+    }
+
+    #[tokio::test]
+    async fn write_then_list_and_read_roundtrip() {
+        let dir = TempDir::new("write");
+        let ctx = context(dir.path());
+
+        let written = SkillWrite
+            .call(
+                &ctx,
+                json!({
+                    "name": "release-notes",
+                    "description": "按提交历史整理发版说明\n第二行会被压掉",
+                    "body": "## 步骤\n\n1. 看提交\n2. 写说明\n",
+                    "allowed_tools": "shell, fs_read ，",
+                }),
+            )
+            .await
+            .expect("写成功");
+        assert!(!written.is_error, "{}", written.content);
+        assert!(written.content.contains("已保存技能 `release-notes`"));
+        assert!(written.content.contains("本轮起会出现在技能的清单里"));
+
+        let listed = SkillList.call(&ctx, json!({})).await.expect("列成功");
+        assert!(listed
+            .content
+            .contains("release-notes — 按提交历史整理发版说明 第二行会被压掉"));
+        assert!(listed.content.contains("共 1 个技能"), "{}", listed.content);
+
+        let read = SkillRead
+            .call(&ctx, json!({ "name": "release-notes" }))
+            .await
+            .expect("读成功");
+        assert!(read
+            .content
+            .contains("- description: 按提交历史整理发版说明 第二行会被压掉"));
+        assert!(read.content.contains("- enabled: true"));
+        assert!(read.content.contains("- allowed-tools: shell, fs_read"));
+        assert!(read.content.contains("1. 看提交"));
+        assert!(!read.content.contains("正文已截断"));
+
+        // 过滤：大小写不敏感，停用过滤生效。
+        let missing = SkillList
+            .call(&ctx, json!({ "query": "RELEASE" }))
+            .await
+            .expect("列成功");
+        assert!(missing.content.contains("共 1 个技能"));
+        let disabled_only = SkillList
+            .call(&ctx, json!({ "enabled_only": true }))
+            .await
+            .expect("列成功");
+        assert!(disabled_only.content.contains("release-notes"));
+
+        // 再写一个停用技能，enabled_only 就应该只剩上面那个。
+        SkillWrite
+            .call(
+                &ctx,
+                json!({
+                    "name": "parked",
+                    "description": "暂时不用",
+                    "body": "正文",
+                    "enabled": false,
+                }),
+            )
+            .await
+            .expect("写成功");
+        let only_enabled = SkillList
+            .call(&ctx, json!({ "enabled_only": true }))
+            .await
+            .expect("列成功");
+        assert!(
+            !only_enabled.content.contains("parked"),
+            "{}",
+            only_enabled.content
+        );
+        let both = SkillList.call(&ctx, json!({})).await.expect("列成功");
+        assert!(both.content.contains("parked — 暂时不用（已停用）"));
+    }
+
+    #[tokio::test]
+    async fn read_truncates_long_body_with_note() {
+        let dir = TempDir::new("truncate");
+        let ctx = context(dir.path());
+        let skills = store(&ctx);
+        let body = "字".repeat(MAX_BODY_CHARS + 500);
+        let document = format!("---\nname: long\ndescription: 很长的正文\n---\n\n{body}\n");
+        let saved = skills.save("long", &document).expect("落盘");
+        let total = saved.body.chars().count();
+
+        let out = SkillRead
+            .call(&ctx, json!({ "name": "long" }))
+            .await
+            .expect("读成功");
+        assert!(
+            out.content
+                .contains(&format!("（正文已截断，共 {total} 字符）")),
+            "{}",
+            out.content
+        );
+        assert!(out.content.chars().count() < total);
+    }
+
+    #[tokio::test]
+    async fn delete_requires_confirm() {
+        let dir = TempDir::new("delete");
+        let ctx = context(dir.path());
+        SkillWrite
+            .call(
+                &ctx,
+                json!({ "name": "temp-skill", "description": "用完就删", "body": "正文" }),
+            )
+            .await
+            .expect("写成功");
+
+        let refused = SkillDelete
+            .call(&ctx, json!({ "name": "temp-skill" }))
+            .await
+            .expect("返回可读错误而不是 panic");
+        assert!(refused.is_error);
+        assert!(
+            refused.content.contains("确认") || refused.content.contains("confirm: true"),
+            "{}",
+            refused.content
+        );
+        assert!(store(&ctx).read("temp-skill").is_ok(), "没确认就不该删");
+
+        let deleted = SkillDelete
+            .call(&ctx, json!({ "name": "temp-skill", "confirm": true }))
+            .await
+            .expect("删成功");
+        assert!(!deleted.is_error, "{}", deleted.content);
+        assert!(deleted.content.contains("已删除技能 `temp-skill`"));
+        let listed = SkillList.call(&ctx, json!({})).await.expect("列成功");
+        assert!(listed.content.contains("还没有技能"));
+    }
+
+    #[tokio::test]
+    async fn invalid_name_passes_store_error_through() {
+        let dir = TempDir::new("badname");
+        let ctx = context(dir.path());
+        let err = SkillWrite
+            .call(
+                &ctx,
+                json!({ "name": "../escape", "description": "越界", "body": "正文" }),
+            )
+            .await
+            .expect_err("名字非法");
+        assert_eq!(err.code(), "bad_request");
+        assert!(err.to_string().contains("不合法"), "{err}");
+
+        let missing = SkillRead
+            .call(&ctx, json!({ "name": "nope" }))
+            .await
+            .expect_err("不存在");
+        assert_eq!(missing.code(), "not_found");
+        assert!(missing.to_string().contains("skill_list"), "{missing}");
+    }
+
+    #[test]
+    fn specs_declare_read_only_and_dangerous_correctly() {
+        let list = SkillList.spec();
+        assert!(list.read_only && !list.dangerous);
+        assert!(matches!(list.source, ToolSource::Builtin));
+        assert_eq!(list.parameters["required"], json!([]));
+
+        let read = SkillRead.spec();
+        assert!(read.read_only && !read.dangerous);
+        assert_eq!(read.parameters["required"], json!(["name"]));
+
+        let write = SkillWrite.spec();
+        assert!(!write.read_only && write.dangerous, "写技能要审批");
+        assert_eq!(
+            write.parameters["required"],
+            json!(["name", "description", "body"])
+        );
+
+        let delete = SkillDelete.spec();
+        assert!(!delete.read_only && delete.dangerous, "删技能要审批");
+        assert_eq!(delete.parameters["required"], json!(["name"]));
+    }
+}

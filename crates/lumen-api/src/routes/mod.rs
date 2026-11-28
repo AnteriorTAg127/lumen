@@ -16,6 +16,7 @@ pub mod remote;
 pub mod search;
 pub mod sessions;
 pub mod settings;
+pub mod skills;
 pub mod stats;
 pub mod sync;
 pub mod teams;
@@ -46,6 +47,7 @@ pub fn protected_router() -> Router<Arc<AppState>> {
         .merge(plugins::router())
         .merge(tools::router())
         .merge(settings::router())
+        .merge(skills::router())
         .merge(search::router())
         .merge(approvals::router())
         .merge(files::router())

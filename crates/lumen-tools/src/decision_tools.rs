@@ -178,23 +178,27 @@ fn parse_questions(value: &Value) -> Result<Vec<Question>> {
     Ok(out)
 }
 
+/// `criteria` 两种写法都接受：字符串数组，或 `{"billing": null, "infra": null}` 这种映射
+/// （官方示例用的是后者）。
 fn criteria(spec: &Value, id: &str) -> Result<Vec<String>> {
-    let items = spec
+    let value = spec
         .get("criteria")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            Error::bad_request(format!(
-                "问题 {id} 的 {} 需要 criteria 数组",
-                "choice/score"
-            ))
-        })?;
-    let list: Vec<String> = items
-        .iter()
-        .map(|item| match item {
-            Value::String(text) => text.clone(),
-            other => other.to_string(),
-        })
-        .collect();
+        .ok_or_else(|| Error::bad_request(format!("问题 {id} 的 choice/score 需要 criteria")))?;
+    let list: Vec<String> = match value {
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+            .collect(),
+        Value::Object(map) => map.keys().cloned().collect(),
+        _ => {
+            return Err(Error::bad_request(format!(
+                "问题 {id} 的 criteria 只接受数组或对象"
+            )))
+        }
+    };
     if list.len() < 2 {
         return Err(Error::bad_request(format!(
             "问题 {id} 的 criteria 至少两项"
@@ -228,6 +232,16 @@ mod tests {
         assert!(matches!(find("team"), Question::Choice { .. }));
         assert!(matches!(find("urgency"), Question::Score { .. }));
         assert!(matches!(find("note"), Question::Text { .. }));
+    }
+
+    #[test]
+    fn criteria_accepts_object_map() {
+        // 官方示例用的是 {"billing": null, "infra": null}。
+        let parsed = parse_questions(&json!({
+            "team": { "type": "choice", "instructions": "谁处理？", "criteria": { "billing": null, "infra": null } }
+        }))
+        .expect("解析成功");
+        assert_eq!(parsed.len(), 1);
     }
 
     #[test]

@@ -8,7 +8,9 @@ import type {
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   Persona, PersonaInput, PluginInfo, Provider, ProviderKind,
-  ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats, StatsReport, ToolCallInput,
+  ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
+  SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
+  StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
 } from './types';
 
@@ -228,6 +230,12 @@ export const api = {
   deletePlugin: (id: string) => via(() => del<Deleted>(`/plugins/${segment(id)}`), () => mock.deletePlugin(id)),
   approvals: () => via(() => get<ApprovalRequest[]>('/approvals'), mock.approvals),
   decideApproval: (id: string, decision: ApprovalInputDecision) => via(() => post<ApprovalResult>(`/approvals/${segment(id)}`, { decision }), () => mock.decideApproval(id, decision)),
+  // 技能是磁盘上的 SKILL.md，没有离线副本可回放：这里全部直连后端，不进 mock 分支。
+  listSkills: (input: { query?: string; enabledOnly?: boolean } = {}) => get<SkillListResult>(`/skills${query({ query: input.query, enabledOnly: input.enabledOnly })}`),
+  readSkill: (name: string) => get<SkillDetail>(`/skills/${segment(name)}`),
+  saveSkill: (name: string, input: SkillSaveInput) => json<SkillSaveResult>('PUT', `/skills/${segment(name)}`, input),
+  toggleSkill: (name: string, enabled: boolean) => patch<SkillToggleResult>(`/skills/${segment(name)}`, { enabled }),
+  deleteSkill: (name: string) => del<SkillDeleted>(`/skills/${segment(name)}`),
 };
 
 // Shared transport for the lazily loaded governance features.

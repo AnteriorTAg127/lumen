@@ -251,3 +251,22 @@ export interface DiscoverModelsInput { kind?: ProviderKind; name?: string; baseU
 export interface ApprovalResult { ok: boolean; resolved: boolean; id: string; decision: ApprovalDecision; note: string | null }
 export interface MessageDeletion { ok: boolean; deleted: number; fromSeq: number }
 export interface CancelResult { ok: boolean; cancelled: boolean }
+
+// ---------------------------------------------------------------- 技能（Skills）
+/** 技能清单项。`name` 同时是磁盘上的目录名：`<root>/<name>/SKILL.md`。 */
+export interface SkillSummary {
+  name: string; description: string; enabled: boolean; bytes: number;
+  /** 文件 mtime 的 RFC3339 时间。 */
+  updatedAt: string; path: string;
+  /** 解析期间的软问题（frontmatter 名不一致、`enabled` 值不认识等）。 */
+  warnings: string[];
+}
+/** `GET /api/skills` 的返回；`root` 是技能库所在目录。 */
+export interface SkillListResult { items: SkillSummary[]; root: string }
+/** 单个技能全文：摘要 + 原始 frontmatter 键值 + 去掉 frontmatter 的正文。 */
+export interface SkillDetail { summary: SkillSummary; frontmatter: Record<string, string>; body: string }
+/** 保存请求体；`body` 不含 frontmatter，`allowedTools` 为空表示不限制。 */
+export interface SkillSaveInput { description?: string; body: string; enabled?: boolean; allowedTools?: string }
+export interface SkillSaveResult { skill: SkillDetail; notice: string }
+export interface SkillToggleResult { skill: SkillDetail; notice: string }
+export interface SkillDeleted { deleted: string }

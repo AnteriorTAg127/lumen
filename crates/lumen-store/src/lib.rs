@@ -31,6 +31,7 @@ mod providers;
 mod routing;
 mod sessions;
 mod settings;
+mod skills;
 pub mod teams;
 mod todos;
 mod traces;
@@ -48,6 +49,7 @@ pub use lumen_core::models::cost::*;
 pub use memory::MemoryFilter;
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use sessions::{auto_title, SessionFilter};
+pub use skills::{Skill, SkillStore, SkillSummary};
 pub use traces::TraceFilter;
 
 use rusqlite::{types::Type, Row};

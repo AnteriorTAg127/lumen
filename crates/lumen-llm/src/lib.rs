@@ -21,6 +21,8 @@ pub mod decision;
 pub mod discover;
 pub mod embedding;
 pub mod gemini;
+pub mod image;
+pub mod media;
 pub mod mock;
 pub mod openai;
 pub mod util;

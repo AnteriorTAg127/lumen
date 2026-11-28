@@ -21,9 +21,11 @@ use serde_json::{json, Value};
 pub mod context_tools;
 pub mod decision_tools;
 pub mod fs_tools;
+pub mod media_tools;
 pub mod memory_tools;
 pub mod search_tools;
 pub mod shell_tools;
+pub mod skill_tools;
 pub mod staging;
 pub mod time_tools;
 pub mod todo_tools;
@@ -163,6 +165,8 @@ impl ToolRegistry {
         mod knowledge_tools;
         knowledge_tools::register(&mut reg);
         decision_tools::register(&mut reg);
+        media_tools::register(&mut reg);
+        skill_tools::register(&mut reg);
         reg
     }
 

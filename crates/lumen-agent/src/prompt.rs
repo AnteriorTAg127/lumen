@@ -24,7 +24,7 @@ use lumen_core::models::{
 };
 use lumen_core::time;
 use lumen_core::{Error, Result};
-use lumen_store::{release_version, render_with_system, MemoryFilter, Store};
+use lumen_store::{release_version, render_with_system, MemoryFilter, SkillStore, Store};
 use lumen_tools::ToolRegistry;
 use serde_json::{json, Map};
 
@@ -33,6 +33,12 @@ const MAX_TOOL_LINES: usize = 40;
 
 /// 记忆摘要固定注入条数（槽位化，保证字节稳定）。
 const MEMORY_SLOTS: usize = 6;
+
+/// 技能清单最多注入条数：只放「name + 一行说明」，全文按需 `skill_read`。
+const SKILL_SLOTS: usize = 12;
+
+/// 技能说明在清单里的截断长度（字符）。
+const SKILL_DESCRIPTION_CHARS: usize = 80;
 
 /// 能力说明与工具使用规范（完全固定，便于缓存）。
 const CAPABILITY_SECTION: &str = "\
@@ -366,11 +372,46 @@ async fn render_dynamic(
     }
 
     let workspace = workspace_for(config, session);
+    out.push_str(&render_skills(config));
     out.push_str("\n### 工作区\n");
     out.push_str(&format!("- 根目录：{}\n", workspace.display()));
     out.push_str("- 文件工具只能在该目录内读写，路径请写作相对路径。\n");
 
     out.trim_end().to_string()
+}
+
+/// 技能清单：只列启用的技能，按 name 升序，给「name + 一行说明」。
+///
+/// 顺序与条数都固定（升序 + 12 槽位），避免每轮清单字节抖动把动态段的缓存收益吃掉。
+/// 没有技能时返回空串——不留一个空标题。
+fn render_skills(config: &AppConfig) -> String {
+    let store = SkillStore::new(config.data_dir.join("skills"));
+    let Ok(skills) = store.list() else {
+        // 技能库读不出来不该让整轮对话失败：跳过这一小节即可。
+        return String::new();
+    };
+    let mut enabled: Vec<_> = skills.into_iter().filter(|skill| skill.enabled).collect();
+    if enabled.is_empty() {
+        return String::new();
+    }
+    enabled.sort_by(|left, right| left.name.cmp(&right.name));
+
+    let mut out = String::from("\n### 可用技能\n");
+    out.push_str("- 需要按某套步骤做事时，先 `skill_read` 取全文再照做；不要凭名字猜内容。\n");
+    for skill in enabled.iter().take(SKILL_SLOTS) {
+        out.push_str(&format!(
+            "- {}：{}\n",
+            skill.name,
+            clip(&one_line(&skill.description), SKILL_DESCRIPTION_CHARS)
+        ));
+    }
+    if enabled.len() > SKILL_SLOTS {
+        out.push_str(&format!(
+            "- …还有 {} 个技能，用 skill_list 查看\n",
+            enabled.len() - SKILL_SLOTS
+        ));
+    }
+    out
 }
 
 /// 最近一条可见用户消息（作为记忆检索 query）。
@@ -470,6 +511,60 @@ mod tests {
         let dynamic_at = prompt.find("## 当前状态").expect("含动态段");
         assert!(capability_at < dynamic_at, "动态块必须在最后");
         assert!(prompt.starts_with("人设\n\n"));
+    }
+
+    #[tokio::test]
+    async fn skills_section_lists_only_enabled_and_sorted() {
+        let dir = std::env::temp_dir().join(format!("lumen-agent-skills-{}", ids::new_id()));
+        let config = AppConfig::resolve(Some(dir.clone()), None).expect("配置");
+        let store = Store::open(config.db_path()).expect("库");
+        let skills = SkillStore::new(config.data_dir.join("skills"));
+        // 故意乱序写入：zeta 先、beta 停用、alpha 最后；稳定顺序必须由 name 排序给出。
+        skills
+            .save(
+                "zeta",
+                "---\nname: zeta\ndescription: 最后按字母排到的技能\n---\n正文",
+            )
+            .expect("写 zeta");
+        skills
+            .save(
+                "beta",
+                "---\ndescription: 停用的技能不该出现\nenabled: false\n---\n正文",
+            )
+            .expect("写 beta");
+        skills
+            .save("alpha", "---\ndescription: 先写但排序在前的技能\n---\n正文")
+            .expect("写 alpha");
+
+        let session = store
+            .create_session(Session::new("新会话"))
+            .await
+            .expect("会话");
+        let settings = AppSettings::default();
+        let state = build_turn_state(&store, &config, &session, &settings).await;
+
+        assert!(state.contains("### 可用技能"), "{state}");
+        assert!(state.contains("先 `skill_read` 取全文再照做"));
+        let alpha_at = state.find("- alpha：").expect("列出 alpha");
+        let zeta_at = state.find("- zeta：").expect("列出 zeta");
+        assert!(alpha_at < zeta_at, "技能必须按 name 升序：{state}");
+        assert!(
+            !state.contains("beta") && !state.contains("停用的技能不该出现"),
+            "停用技能不该进清单：{state}"
+        );
+        // 清单要落在工作区小节之前，且不抢 system prompt。
+        let skills_at = state.find("### 可用技能").expect("技能段");
+        let workspace_at = state.find("### 工作区").expect("工作区段");
+        assert!(skills_at < workspace_at);
+
+        let persona = Persona::builtin_default();
+        let registry = ToolRegistry::with_builtins();
+        let system = build_system_prompt(&store, &config, &session, &persona, &settings, &registry)
+            .await
+            .expect("提示词");
+        assert!(!system.contains("### 可用技能"), "技能清单不进 system");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

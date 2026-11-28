@@ -1,0 +1,251 @@
+/** 技能页：左边磁盘清单，右边编辑器（新建草稿或已有技能）。 */
+import { Check, CircleAlert, Filter, Plus, Search, Wand2, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Modal } from '../../components/Modal';
+import { api } from '../../lib/api';
+import type { SkillDetail, SkillSummary } from '../../lib/types';
+import { SkillEditor } from './SkillEditor';
+import {
+  EMPTY_DRAFT, SKILL_TEMPLATES, seedFrom, sizeText, skillError, updatedText, type SkillDraft, type SkillTemplate,
+} from './skillMeta';
+import './skills.css';
+
+interface Notice { message: string; error?: boolean }
+
+export function SkillsPage(): JSX.Element {
+  const [items, setItems] = useState<SkillSummary[]>([]);
+  const [totals, setTotals] = useState({ total: 0, enabled: 0 });
+  const [knownNames, setKnownNames] = useState<string[]>([]);
+  const [root, setRoot] = useState('');
+  const [query, setQuery] = useState('');
+  const [enabledOnly, setEnabledOnly] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [selected, setSelected] = useState<string>();
+  const [detail, setDetail] = useState<SkillDetail>();
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [seed, setSeed] = useState<SkillDraft>();
+  const [toggling, setToggling] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<string>();
+  const [deleting, setDeleting] = useState(false);
+  const [toast, setToast] = useState<Notice>();
+  const toastTimer = useRef<number>();
+
+  const notify = useCallback((message: string, error?: boolean) => {
+    setToast({ message, error });
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(undefined), error ? 9000 : 5000);
+  }, []);
+  useEffect(() => () => window.clearTimeout(toastTimer.current), []);
+
+  // 全量清单：顶部的总数/启用数，以及新建时的重名检查，都不受搜索与筛选影响。
+  useEffect(() => {
+    let live = true;
+    api.listSkills().then(result => {
+      if (!live) return;
+      setTotals({ total: result.items.length, enabled: result.items.filter(item => item.enabled).length });
+      setKnownNames(result.items.map(item => item.name));
+      setRoot(result.root);
+    }).catch(reason => { if (live) notify(skillError(reason), true); });
+    return () => { live = false; };
+  }, [reloadKey, notify]);
+
+  // 过滤后的清单：query / enabledOnly 走服务端参数，输入停顿 220ms 再发。
+  useEffect(() => {
+    let live = true;
+    const timer = window.setTimeout(() => {
+      setLoading(true);
+      api.listSkills({ query: query.trim() || undefined, enabledOnly })
+        .then(result => { if (live) setItems(result.items); })
+        .catch(reason => { if (live) notify(skillError(reason), true); })
+        .finally(() => { if (live) setLoading(false); });
+    }, query.trim() ? 220 : 0);
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [query, enabledOnly, reloadKey, notify]);
+
+  // 当前选中被筛掉或删掉时，落到列表第一项。
+  useEffect(() => {
+    if (creating) return;
+    if (selected && items.some(item => item.name === selected)) return;
+    setSelected(items[0]?.name);
+  }, [items, creating, selected]);
+
+  // 详情按需读取：清单里只有摘要，正文和 frontmatter 要看 SKILL.md 全文。
+  useEffect(() => {
+    if (creating || !selected) { setDetail(undefined); return; }
+    let live = true;
+    setDetailLoading(true);
+    api.readSkill(selected)
+      .then(result => { if (live) setDetail(result); })
+      .catch(reason => { if (live) { setDetail(undefined); notify(skillError(reason), true); } })
+      .finally(() => { if (live) setDetailLoading(false); });
+    return () => { live = false; };
+  }, [selected, creating, notify]);
+
+  function startCreate(template?: SkillTemplate): void {
+    setCreating(true);
+    setSelected(undefined);
+    setDetail(undefined);
+    setSeed(template ? seedFrom(template) : { ...EMPTY_DRAFT });
+  }
+
+  function select(name: string): void {
+    setCreating(false);
+    setSeed(undefined);
+    setSelected(name);
+  }
+
+  async function toggle(enabled: boolean): Promise<void> {
+    if (!detail) return;
+    const name = detail.summary.name;
+    setToggling(true);
+    try {
+      const result = await api.toggleSkill(name, enabled);
+      setDetail(result.skill);
+      setItems(current => current.map(item => item.name === name ? result.skill.summary : item));
+      setTotals(current => ({ ...current, enabled: current.enabled + (enabled ? 1 : -1) }));
+      notify(result.notice);
+      if (enabledOnly && !enabled) setReloadKey(key => key + 1);
+    } catch (reason) {
+      notify(skillError(reason), true);
+    } finally {
+      setToggling(false);
+    }
+  }
+
+  async function remove(name: string): Promise<void> {
+    setDeleting(true);
+    try {
+      const result = await api.deleteSkill(name);
+      setPendingDelete(undefined);
+      setDetail(undefined);
+      setSelected(undefined);
+      setCreating(false);
+      setItems(current => current.filter(item => item.name !== name));
+      notify(`已删除技能「${result.deleted}」。`);
+      setReloadKey(key => key + 1);
+    } catch (reason) {
+      notify(skillError(reason), true);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  function saved(next: SkillDetail, notice: string): void {
+    setSeed(undefined);
+    setCreating(false);
+    setSelected(next.summary.name);
+    setDetail(next);
+    setItems(current => [next.summary, ...current.filter(item => item.name !== next.summary.name)]);
+    notify(notice);
+    setReloadKey(key => key + 1);
+  }
+
+  const filtered = query.trim().length > 0 || enabledOnly;
+  const beforeSaved = creating ? `new:${seed?.name ?? 'blank'}` : selected;
+
+  return <div className="section-page skills-page">
+    <div className="page-inner skills-shell">
+      <header className="page-intro">
+        <div>
+          <span className="hero-kicker"><Wand2 size={13} aria-hidden="true"/> 技能</span>
+          <h1>技能</h1>
+          <p>技能是磁盘上的提示词流程：清单每轮注入上下文，全文按需读取，所以增删技能不会击穿缓存。</p>
+        </div>
+        <div className="skills-counts">
+          <span><b>{totals.total}</b> 个技能</span>
+          <span><b>{totals.enabled}</b> 启用</span>
+        </div>
+      </header>
+
+      <div className="skills-layout">
+        <aside className="skills-list" aria-label="技能清单">
+          <div className="skills-list-head">
+            <label className="skills-search">
+              <Search size={14} aria-hidden="true"/>
+              <input value={query} placeholder="搜索名字或描述" aria-label="搜索技能" onChange={event => setQuery(event.target.value)}/>
+              {query && <button type="button" className="skills-icon-button" aria-label="清除搜索" onClick={() => setQuery('')}><X size={13}/></button>}
+            </label>
+            <div className="skills-list-bar">
+              <button type="button" className={enabledOnly ? 'skills-chip is-on' : 'skills-chip'} aria-pressed={enabledOnly} onClick={() => setEnabledOnly(value => !value)}>
+                <Filter size={12} aria-hidden="true"/> 只看启用
+              </button>
+              <button type="button" className="skills-button is-primary" onClick={() => startCreate()}>
+                <Plus size={14} aria-hidden="true"/> 新建技能
+              </button>
+            </div>
+            {root && <p className="skills-root" title={root}>{root}</p>}
+          </div>
+
+          <div className="skills-items">
+            {loading && items.length === 0 && [0, 1, 2].map(index => <span key={index} className="skills-item is-ghost" aria-hidden="true"/>
+            )}
+            {items.map(item => <button key={item.name} type="button" className={`skills-item${item.name === beforeSaved ? ' is-active' : ''}`} aria-pressed={item.name === beforeSaved} onClick={() => select(item.name)}>
+              <span className="skills-item-head">
+                <span className="skills-dot" data-on={item.enabled} title={item.enabled ? '已启用' : '已停用'}/>
+                <b>{item.name}</b>
+              </span>
+              <span className="skills-item-desc">{item.description || '（没有描述）'}</span>
+              <span className="skills-item-foot"><span>{sizeText(item.bytes)}</span><span>{updatedText(item.updatedAt)}</span></span>
+            </button>)}
+            {!loading && items.length === 0 && <p className="skills-list-empty">{filtered ? '没有匹配的技能。' : '还没有技能，右边挑个模板起手。'}</p>}
+          </div>
+        </aside>
+
+        <div className="skills-main">
+          {creating && <SkillEditor key={beforeSaved} mode="new" seed={seed ?? EMPTY_DRAFT} existingNames={knownNames} toggling={false}
+            notify={notify} onSaved={saved} onToggle={() => undefined} onDelete={() => undefined}/>}
+
+          {!creating && detail && <SkillEditor key={beforeSaved} mode="existing" detail={detail} existingNames={knownNames} toggling={toggling}
+            notify={notify} onSaved={saved} onToggle={enabled => void toggle(enabled)} onDelete={() => setPendingDelete(detail.summary.name)}/>}
+
+          {!creating && !detail && detailLoading && <div className="skills-loading" aria-live="polite">
+            <span className="skills-item is-ghost" aria-hidden="true"/>
+            <span className="skills-item is-ghost" aria-hidden="true"/>
+            <p>正在读取 SKILL.md…</p>
+          </div>}
+
+          {!creating && !detail && !detailLoading && <div className="skills-empty">
+            <span className="skills-empty-icon"><Wand2 size={22} aria-hidden="true"/></span>
+            <h2>{totals.total === 0 ? '还没有技能' : '没有匹配的技能'}</h2>
+            <p>{totals.total === 0 ? '技能就是磁盘上的一个 SKILL.md：先挑一个模板改，或者从空白开始。' : '换个关键词，或者关掉「只看启用」。'}</p>
+            {totals.total === 0 && <div className="skills-templates">
+              {SKILL_TEMPLATES.map(template => {
+                const Icon = template.icon;
+                return <button key={template.name} type="button" className="skills-template" onClick={() => startCreate(template)}>
+                  <span className="skills-template-icon"><Icon size={15} aria-hidden="true"/></span>
+                  <b>{template.title}</b>
+                  <code>{template.name}</code>
+                  <small>{template.hint}</small>
+                </button>;
+              })}
+              <button type="button" className="skills-template" onClick={() => startCreate()}>
+                <span className="skills-template-icon"><Plus size={15} aria-hidden="true"/></span>
+                <b>空白技能</b>
+                <code>custom</code>
+                <small>自己写名字和正文</small>
+              </button>
+            </div>}
+          </div>}
+        </div>
+      </div>
+    </div>
+
+    {pendingDelete && <Modal title="删除技能" className="skills-dialog" explicit onClose={() => setPendingDelete(undefined)} onEnter={() => void remove(pendingDelete)}>
+      <p className="skills-dialog-text">会删掉 <code>{pendingDelete}</code> 的整个目录（SKILL.md 和它带的附件），不能撤销。</p>
+      <div className="modal-actions">
+        <button type="button" className="skills-button" data-focus onClick={() => setPendingDelete(undefined)}>取消</button>
+        <button type="button" className="skills-button is-danger" disabled={deleting} onClick={() => void remove(pendingDelete)}>
+          {deleting ? '正在删除…' : '确认删除'}
+        </button>
+      </div>
+    </Modal>}
+
+    {toast && <div className="skills-toast" data-error={toast.error === true} role="status">
+      {toast.error ? <CircleAlert size={14} aria-hidden="true"/> : <Check size={14} aria-hidden="true"/>}
+      <span>{toast.message}</span>
+      <button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setToast(undefined)}><X size={13}/></button>
+    </div>}
+  </div>;
+}

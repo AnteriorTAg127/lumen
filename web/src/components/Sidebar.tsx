@@ -1,9 +1,9 @@
-import { Boxes, GitBranch, Archive, BarChart3, ChevronDown, Gauge, CircleHelp, Ellipsis, GitFork, Library, MessageSquare, Pencil, Pin, Plus, Search, Settings2, MonitorSmartphone, Trash2, Download, Users, X } from 'lucide-react';
+import { Boxes, GitBranch, Archive, BarChart3, ChevronDown, Gauge, CircleHelp, Ellipsis, GitFork, Library, MessageSquare, Pencil, Pin, Plus, Search, Settings2, MonitorSmartphone, Trash2, Download, Users, Wand2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { localDay } from '../lib/format';
 import type { Session } from '../lib/types';
 
-export type Page = 'chat' | 'teams' | 'knowledge' | 'collab' | 'models' | 'stats' | 'cost' | 'traces' | 'settings';
+export type Page = 'chat' | 'teams' | 'knowledge' | 'collab' | 'models' | 'skills' | 'stats' | 'cost' | 'traces' | 'settings';
 export const urlFor = (page: Page) => page === 'chat' ? '/' : `/${page}`;
 export type SessionAction = 'pin' | 'rename' | 'fork' | 'archive' | 'export' | 'delete';
 export function LumenMark({ large = false }: { large?: boolean }) {
@@ -47,6 +47,7 @@ export function Sidebar({ sessions, activeId, page, demo, loading, creating, onN
       <a href="/stats" className={`side-link ${page === 'stats' ? 'selected' : ''}`} onClick={event => { event.preventDefault(); onNavigate('stats'); }}><BarChart3 size={16}/> 用量统计</a>
       <a href="/cost" className={`side-link ${page === 'cost' ? 'selected' : ''}`} aria-current={page === 'cost' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('cost'); }}><Gauge size={16}/> 成本与可靠性</a>
       <a href="/models" className={`side-link ${page === 'models' ? 'selected' : ''}`} aria-current={page === 'models' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('models'); }}><Boxes size={16}/> 模型与能力</a>
+      <a href="/skills" className={`side-link ${page === 'skills' ? 'selected' : ''}`} aria-current={page === 'skills' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('skills'); }}><Wand2 size={16}/> 技能</a>
       <a href="/traces" className={`side-link ${page === 'traces' ? 'selected' : ''}`} aria-current={page === 'traces' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('traces'); }}><GitBranch size={16}/> 回合轨迹</a>
       <a href="/settings" className={`side-link ${page === 'settings' ? 'selected' : ''}`} onClick={event => { event.preventDefault(); onNavigate('settings'); }}><Settings2 size={16}/> 工作台设置</a>
       <div className="workspace-status"><span className="online-dot"/><div><strong>{demo ? '演示工作区' : '本地工作区'}</strong><small>{demo ? 'Mock 模式' : '本地优先'}</small></div><CircleHelp size={16} className="muted" aria-hidden="true"/></div>

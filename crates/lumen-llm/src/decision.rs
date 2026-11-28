@@ -177,9 +177,11 @@ pub async fn decide(
         .get("data")
         .cloned()
         .ok_or_else(|| Error::provider("决策响应缺少 data 字段"))?;
+    // 用量和费用可能在顶层，也可能塞在 data 里（官方文档写的是「位于 data」）。
+    let usage = raw.get("usage").or_else(|| answers.get("usage")).cloned();
     Ok(Decision {
         model: raw.get("model").and_then(Value::as_str).map(str::to_owned),
-        usage: raw.get("usage").cloned(),
+        usage,
         answers,
         raw,
     })
