@@ -233,6 +233,38 @@ pub fn stream(req: ChatRequest) -> impl futures_util::Stream<Item = Result<Strea
     }
 }
 
+/// 统计最后一条用户消息里的图片：给"贴图提问"一个能看见的回应，
+/// 即使 Mock 读不懂画面，也能验证图片确实走到了模型请求里。
+fn image_digest(req: &ChatRequest) -> Option<String> {
+    let last = req
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == lumen_core::models::Role::User)?;
+    let sizes: Vec<String> = last
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            lumen_core::models::ContentPart::Image { mime, data, name } => {
+                let payload_len = data.rsplit(',').next().unwrap_or(data).len();
+                let bytes = payload_len * 3 / 4;
+                let label = name.clone().unwrap_or_else(|| "未命名图片".into());
+                Some(format!("{label}（{mime}，约 {} KB）", bytes / 1024))
+            }
+            _ => None,
+        })
+        .collect();
+    if sizes.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "**收到 {} 张图片**：{}。Mock 提供商不会真的看图，但图片已经随消息进入请求体；\
+         换成支持视觉的真实模型（勾选 `supportsVision`）就能识别内容。",
+        sizes.len(),
+        sizes.join("、")
+    ))
+}
+
 fn compose_reply(req: &ChatRequest, user_text: &str) -> String {
     let tool_count = req.tools.len();
     let mut out = String::new();
@@ -243,6 +275,9 @@ fn compose_reply(req: &ChatRequest, user_text: &str) -> String {
             "收到：「{}」。\n\n",
             truncate(user_text.trim(), 120)
         ));
+    }
+    if let Some(images) = image_digest(req) {
+        out.push_str(&format!("{images}\n\n"));
     }
     out.push_str(
         "当前这条回复由 **Mock Provider** 生成，用来在没有任何 API Key 的情况下验证整条链路：\

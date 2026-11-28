@@ -378,6 +378,37 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/attempts?sessionId=$SID&limit=5" | json '
 
 
 # ---------------------------------------------------------------------------
+# 图片输入（里程碑 H）：内联图片能进请求体、非法类型与超量被拒
+# ---------------------------------------------------------------------------
+say "图片输入（内联 base64 校验）"
+PNG_B64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAF/gH+2rVbAAAAAElFTkSuQmCC'
+IMG_BODY=$(python3 - "$PNG_B64" <<'PYIMG'
+import json, sys
+b64 = sys.argv[1]
+print(json.dumps({
+    "text": "",
+    "parts": [{"type": "image", "mime": "image/png", "data": "data:image/png;base64," + b64, "name": "dot.png"}],
+}))
+PYIMG
+)
+IMG_SSE=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$SID/messages" -H 'content-type: application/json' -d "$IMG_BODY")
+check "$(printf '%s' "$IMG_SSE" | grep -c 'turnFinished')" "1" "带图消息被接受"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$SID/messages" | json 'any(p.get("type") == "image" for m in d for p in (m.get("parts") or []))')" "True" "图片 part 落库"
+BAD_MIME=$(python3 - <<'PYBAD'
+import json
+print(json.dumps({"text": "", "parts": [{"type": "image", "mime": "image/svg+xml", "data": "data:image/svg+xml;base64,PHN2Zy8+", "name": "x.svg"}]}))
+PYBAD
+)
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/sessions/$SID/messages" -H 'content-type: application/json' -d "$BAD_MIME")" "400" "非法图片类型被拒"
+MANY_IMGS=$(python3 - "$PNG_B64" <<'PYMANY'
+import json, sys
+b64 = sys.argv[1]
+print(json.dumps({"text": "", "parts": [{"type": "image", "mime": "image/png", "data": "data:image/png;base64," + b64, "name": f"dot{i}.png"} for i in range(7)]}))
+PYMANY
+)
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/sessions/$SID/messages" -H 'content-type: application/json' -d "$MANY_IMGS")" "400" "超过 6 张图片被拒"
+
+# ---------------------------------------------------------------------------
 # 运行诊断（里程碑 G）：表规模、悬挂任务、体积与健康判据
 # ---------------------------------------------------------------------------
 DIAG=$(curl -fsS "${AUTH[@]}" "$BASE/diagnostics")

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -23,11 +23,18 @@ use crate::sse;
 use crate::state::AppState;
 use crate::util;
 
+/// 消息体上限：图片以 base64 内联在 `parts` 里，一张 4 MB 的截图编码后约 5.4 MB，
+/// 2 MB 的默认限制会让"贴图提问"直接 413。放宽到 32 MB，并在计数后按单张 8 MB 校验。
+const MAX_CHAT_BYTES: usize = 32 * 1024 * 1024;
+/// 单张图片（base64 解码后）上限。
+pub const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/sessions/{id}/messages", post(send_message))
         .route("/sessions/{id}/regenerate", post(regenerate))
         .route("/sessions/{id}/cancel", post(cancel))
+        .layer(DefaultBodyLimit::max(MAX_CHAT_BYTES))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -56,6 +63,55 @@ pub struct ChatBody {
     pub message_id: Option<String>,
 }
 
+/// 单条消息最多带几张图。
+const MAX_IMAGES_PER_MESSAGE: usize = 6;
+/// 允许的图片类型：三家提供商都能吃下的最小公共集合。
+const IMAGE_MIME_ALLOWLIST: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// 校验内联图片：数量、类型、体积。
+///
+/// 图片以 base64 内联在 `parts` 里，解码前的字符串长度约为原始字节的 4/3，
+/// 这里按长度反推，避免为了"算一下大小"真的去解码。
+fn validate_images(parts: &[ContentPart]) -> ApiResult<()> {
+    let mut count = 0usize;
+    for part in parts {
+        let ContentPart::Image { mime, data, name } = part else {
+            continue;
+        };
+        count += 1;
+        if count > MAX_IMAGES_PER_MESSAGE {
+            return Err(ApiError::bad_request(format!(
+                "一条消息最多带 {MAX_IMAGES_PER_MESSAGE} 张图片"
+            )));
+        }
+        let mime = mime.trim().to_ascii_lowercase();
+        let declared = data
+            .strip_prefix("data:")
+            .and_then(|rest| rest.split(';').next())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_ascii_lowercase());
+        let effective = declared.unwrap_or(mime);
+        if !IMAGE_MIME_ALLOWLIST.contains(&effective.as_str()) {
+            return Err(ApiError::bad_request(format!(
+                "不支持的图片类型：{effective}（可选 {}）",
+                IMAGE_MIME_ALLOWLIST.join(" / ")
+            )));
+        }
+        let payload = data.rsplit(',').next().unwrap_or(data);
+        let bytes = payload.len() * 3 / 4;
+        if bytes > MAX_IMAGE_BYTES {
+            let label = name.clone().unwrap_or_else(|| "图片".into());
+            return Err(ApiError::bad_request(format!(
+                "{label} 超过 {} MB 上限（约 {} MB）",
+                MAX_IMAGE_BYTES / 1024 / 1024,
+                bytes / 1024 / 1024
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn send_message(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -68,6 +124,8 @@ async fn send_message(
     if text.trim().is_empty() && parts.is_empty() {
         return Err(ApiError::bad_request("text 与 parts 至少提供一个"));
     }
+
+    validate_images(&parts)?;
 
     let persona = resolve_persona(
         &state,

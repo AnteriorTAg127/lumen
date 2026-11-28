@@ -2464,3 +2464,41 @@ interface AttemptRecord extends Timestamped {
 | `counts.jobsPending` | 会周期下降 | 一直不降看 `GET /api/documents/{id}` 的 `status`/`errorMessage` |
 | `counts.healthOpen` | 0 或短暂 >0 | 等冷却（30 秒）或 `POST /api/provider-health/{providerId}/recover` |
 | `storage.dbBytes` | 平稳增长 | 突然翻倍通常是 trace/attempt 未清理，跑 `POST /api/maintenance/purge` |
+
+## 图片与多模态输入
+
+`POST /api/sessions/{id}/messages` 与 `/regenerate` 接受 `parts` 数组，图片以 **data URL 或裸 base64** 内联：
+
+```json
+{
+  "text": "这张图里的报错是什么意思？",
+  "parts": [
+    {
+      "type": "image",
+      "mime": "image/png",
+      "data": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg...",
+      "name": "screenshot.png"
+    }
+  ]
+}
+```
+
+服务端校验（`crates/lumen-api/src/routes/chat.rs`）：
+
+| 约束 | 值 | 违反时 |
+| --- | --- | --- |
+| 请求体大小 | 32 MB | 413（Axum `DefaultBodyLimit`） |
+| 单张图片 | ≤ 8 MB（base64 解码后） | 400 `xxx 超过 8 MB 上限（约 N MB）` |
+| 每条消息图片数 | ≤ 6 | 400 `一条消息最多带 6 张图片` |
+| MIME | `image/png` / `image/jpeg` / `image/webp` / `image/gif` | 400 `不支持的图片类型：…（可选 …）` |
+| `text` 与 `parts` | 至少一个非空 | 400 `text 与 parts 至少提供一个` |
+
+字段说明：
+
+- `mime` 与 `data` 里的 `data:<mime>;base64,` 前缀重复时，以 `data` 中的声明为准；
+- `name` 只用于展示与错误文案，不参与存储路径；
+- 图片随消息持久化在 `messages.parts`（JSON），与文本同一条消息、同一个 `seq`；
+- 三家适配器的编码方式：OpenAI 兼容 → `image_url` + data URL；Anthropic → `source.type=base64`；Gemini → `inlineData`；
+- Mock 提供商会回执收到几张图片（不解码画面），用于无密钥时验证链路。
+
+前端建议：贴图前用 canvas 把长边压到 2048px 再编码，体积通常能降一个数量级；发送前本地校验，避免走到 413。
