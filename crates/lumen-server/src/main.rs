@@ -176,7 +176,8 @@ async fn run(cli: Cli) -> Result<()> {
     registry.add_dynamic(Arc::clone(&plugins) as Arc<dyn lumen_tools::DynamicTools>);
     registry.add_dynamic(mcp.clone());
     // 远程工具：把已配对设备的只读工具挂成 remote__{deviceId}__{tool}。
-    let remote = lumen_agent::remote::RemoteTools::new(Arc::new(store.clone()), Arc::new(config.clone()));
+    let remote =
+        lumen_agent::remote::RemoteTools::new(Arc::new(store.clone()), Arc::new(config.clone()));
     registry.add_dynamic(remote);
     let tool_count = registry.len();
     let plugin_count = plugin_infos.len();

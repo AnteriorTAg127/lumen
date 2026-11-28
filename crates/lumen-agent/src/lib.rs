@@ -28,6 +28,8 @@ pub mod governance;
 pub mod knowledge;
 pub mod memory;
 pub mod prompt;
+pub mod remote;
+pub mod sync;
 pub mod teams;
 pub mod turn;
 

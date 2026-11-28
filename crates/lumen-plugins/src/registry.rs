@@ -209,10 +209,15 @@ pub fn verify_entry(
 
     if let Some(min) = entry.min_lumen.as_deref() {
         let min = semver::Version::parse(min.trim()).map_err(|e| {
-            Error::bad_request(format!("插件 `{}` 的 minLumen `{min}` 不是合法 semver：{e}", entry.id))
+            Error::bad_request(format!(
+                "插件 `{}` 的 minLumen `{min}` 不是合法 semver：{e}",
+                entry.id
+            ))
         })?;
         let current = semver::Version::parse(current_version.trim()).map_err(|e| {
-            Error::internal(format!("当前程序版本 `{current_version}` 不是合法 semver：{e}"))
+            Error::internal(format!(
+                "当前程序版本 `{current_version}` 不是合法 semver：{e}"
+            ))
         })?;
         if current < min {
             return Err(Error::bad_request(format!(

@@ -108,13 +108,17 @@ fn hex64(seed: char) -> String {
 async fn self_device_and_pairing_flow() {
     let fx = Fixture::new();
 
-    let self_device = fx.send("GET", "/api/devices/self", None, StatusCode::OK).await;
+    let self_device = fx
+        .send("GET", "/api/devices/self", None, StatusCode::OK)
+        .await;
     let self_id = self_device["device"]["id"].as_str().unwrap().to_string();
     assert!(self_id.starts_with("dev_"));
     assert_eq!(self_device["device"]["role"], "self");
 
     // 配对码：6 位数字
-    let ticket = fx.send("POST", "/api/pair/codes", Some(json!({})), StatusCode::OK).await;
+    let ticket = fx
+        .send("POST", "/api/pair/codes", Some(json!({})), StatusCode::OK)
+        .await;
     let code = ticket["code"].as_str().unwrap().to_string();
     assert_eq!(code.len(), 6);
 
@@ -177,7 +181,12 @@ async fn self_device_and_pairing_flow() {
     let after = fx.send("GET", "/api/devices", None, StatusCode::OK).await;
     assert_eq!(after["devices"].as_array().unwrap().len(), 1);
     let all = fx
-        .send("GET", "/api/devices?includeRevoked=true", None, StatusCode::OK)
+        .send(
+            "GET",
+            "/api/devices?includeRevoked=true",
+            None,
+            StatusCode::OK,
+        )
         .await;
     assert_eq!(all["devices"].as_array().unwrap().len(), 2);
 
@@ -195,7 +204,12 @@ async fn self_device_and_pairing_flow() {
 async fn sync_export_and_import_roundtrip() {
     let fx = Fixture::new();
     let session = fx
-        .send("POST", "/api/sessions", Some(json!({"title": "同步源"})), StatusCode::OK)
+        .send(
+            "POST",
+            "/api/sessions",
+            Some(json!({"title": "同步源"})),
+            StatusCode::OK,
+        )
         .await;
     let sid = session["id"].as_str().unwrap().to_string();
     fx.send(
@@ -288,7 +302,12 @@ async fn sync_export_and_import_roundtrip() {
 async fn tampered_bundle_and_conflict_resolution() {
     let fx = Fixture::new();
     let session = fx
-        .send("POST", "/api/sessions", Some(json!({"title": "坏包"})), StatusCode::OK)
+        .send(
+            "POST",
+            "/api/sessions",
+            Some(json!({"title": "坏包"})),
+            StatusCode::OK,
+        )
         .await;
     let sid = session["id"].as_str().unwrap().to_string();
     let export = fx
@@ -391,14 +410,19 @@ async fn remote_call_requires_valid_ticket() {
         .uri("/api/remote/tools/time_now/call")
         .header("Content-Type", "application/json")
         .header("x-lumen-device", "dev_nope")
-        .header("x-lumen-timestamp", lumen_agent::remote::now_secs().to_string())
+        .header(
+            "x-lumen-timestamp",
+            lumen_agent::remote::now_secs().to_string(),
+        )
         .body(Body::from("{}"))
         .unwrap();
     let response = fx.app.clone().oneshot(req).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
     // 本机暴露清单能列出来
-    let exposed = fx.send("GET", "/api/remote/tools", None, StatusCode::OK).await;
+    let exposed = fx
+        .send("GET", "/api/remote/tools", None, StatusCode::OK)
+        .await;
     let defaults: Vec<String> = exposed["defaults"]
         .as_array()
         .unwrap()

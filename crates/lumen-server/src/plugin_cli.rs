@@ -109,10 +109,7 @@ fn run_inner(action: PluginAction, data_dir: Option<PathBuf>) -> std::result::Re
     runtime.block_on(async move { dispatch(action, &config).await })
 }
 
-async fn dispatch(
-    action: PluginAction,
-    config: &AppConfig,
-) -> std::result::Result<(), String> {
+async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Result<(), String> {
     let store = lumen_store::Store::open(config.db_path()).map_err(|e| e.to_string())?;
     let host = PluginHost::new(store, config.clone()).map_err(|e| e.to_string())?;
     // 先扫描一次，让「已装但库里没有」的目录也能被 list/info 看到。
@@ -135,8 +132,8 @@ async fn dispatch(
                 return Ok(());
             }
             println!(
-                "{:<24} {:<10} {:<8} {:<6} {:<5} {}",
-                "ID", "版本", "状态", "启用", "工具", "权限"
+                "{:<24} {:<10} {:<8} {:<6} {:<5} 权限",
+                "ID", "版本", "状态", "启用", "工具"
             );
             for plugin in plugins {
                 let perms = permission_list(&plugin.permissions);
@@ -166,7 +163,11 @@ async fn dispatch(
             println!(
                 "  状态        {}（{}）",
                 plugin.status,
-                if plugin.enabled { "已启用" } else { "已停用" }
+                if plugin.enabled {
+                    "已启用"
+                } else {
+                    "已停用"
+                }
             );
             println!("  权限        {}", permission_list(&plugin.permissions));
             if let Some(err) = plugin.last_error.as_deref() {
@@ -227,18 +228,27 @@ async fn dispatch(
         }
         PluginAction::Remove { id, yes } => {
             let plugin = host.get(&id).await.map_err(|e| e.to_string())?;
-            confirm(yes, &format!("卸载 {} {} 并删除它的 KV？", plugin.name, plugin.version))?;
+            confirm(
+                yes,
+                &format!("卸载 {} {} 并删除它的 KV？", plugin.name, plugin.version),
+            )?;
             host.remove(&id).await.map_err(|e| e.to_string())?;
             println!("✓ 已卸载 {id}");
             Ok(())
         }
         PluginAction::Enable { id } => {
-            let info = host.set_enabled(&id, true).await.map_err(|e| e.to_string())?;
+            let info = host
+                .set_enabled(&id, true)
+                .await
+                .map_err(|e| e.to_string())?;
             println!("✓ {} 已启用（{}）", info.id, info.status);
             Ok(())
         }
         PluginAction::Disable { id } => {
-            let info = host.set_enabled(&id, false).await.map_err(|e| e.to_string())?;
+            let info = host
+                .set_enabled(&id, false)
+                .await
+                .map_err(|e| e.to_string())?;
             println!("✓ {} 已停用", info.id);
             Ok(())
         }
@@ -249,7 +259,10 @@ async fn dispatch(
             let bytes = std::fs::metadata(&wasm)
                 .map(|meta| meta.len())
                 .unwrap_or_default();
-            println!("清单 ✓  {} {}（id {}）", manifest.name, manifest.version, manifest.id);
+            println!(
+                "清单 ✓  {} {}（id {}）",
+                manifest.name, manifest.version, manifest.id
+            );
             println!("wasm  ✓  {}（{} 字节）", wasm.display(), bytes);
             println!("摘要     {sha256}");
             print_permissions(&manifest);
@@ -321,7 +334,10 @@ async fn check_version_policy(
             existing.id, existing.version, manifest.version
         ));
     }
-    println!("升级：{} {} → {}", existing.id, existing.version, manifest.version);
+    println!(
+        "升级：{} {} → {}",
+        existing.id, existing.version, manifest.version
+    );
     Ok(())
 }
 

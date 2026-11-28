@@ -1,0 +1,199 @@
+//! 里程碑 F2：会话同步（导出 / 导入 / 冲突裁决）。
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use lumen_agent::sync::{ImportOptions, ImportResult, SyncExport, SYNC_SCHEMA};
+use lumen_core::models::devices::{SyncBundle, SyncConflict};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+
+/// 请求体上限：同步包本身 64 MiB，base64 后约 85 MiB，再留点余量。
+const MAX_IMPORT_BODY: usize = 96 * 1024 * 1024;
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/sync/export", post(export))
+        .route("/sync/import", post(import))
+        .route("/sync/bundles", get(list_bundles))
+        .route("/sync/bundles/{id}/download", get(download))
+        .route("/sync/conflicts", get(list_conflicts))
+        .route("/sync/conflicts/{id}/resolve", post(resolve_conflict))
+        .route("/sync/push", post(push))
+        .route("/sync/info", get(info))
+        .layer(DefaultBodyLimit::max(MAX_IMPORT_BODY))
+}
+
+async fn info(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let secret = state.sync.secret()?;
+    let source = state.sync.source().await?;
+    let devices = state.store.list_devices(false).await?;
+    let pending = state.store.list_sync_conflicts(None, true).await?.len();
+    Ok(Json(json!({
+        "schema": SYNC_SCHEMA,
+        "device": source,
+        "secretFingerprint": lumen_agent::sync::secret_fingerprint(&secret),
+        "peers": devices.iter().filter(|d| d.role != lumen_core::models::devices::DeviceRole::SelfDevice).count(),
+        "pendingConflicts": pending,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportBody {
+    session_id: String,
+    /// 给定时用该已配对设备的共享密钥封装（对方可解）。
+    #[serde(default)]
+    peer_id: Option<String>,
+}
+
+async fn export(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ExportBody>,
+) -> ApiResult<Json<SyncExport>> {
+    let result = state
+        .sync
+        .export(&body.session_id, body.peer_id.as_deref())
+        .await?;
+    Ok(Json(result))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportBody {
+    /// 同步包文件的 base64（前端用 `FileReader.readAsDataURL` 后去掉前缀即可）。
+    bundle_base64: String,
+    #[serde(default)]
+    merge_into: Option<String>,
+    #[serde(default)]
+    title_suffix: Option<String>,
+}
+
+async fn import(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ImportBody>,
+) -> ApiResult<Json<ImportResult>> {
+    let raw = body.bundle_base64.trim();
+    let raw = raw
+        .split_once("base64,")
+        .map(|(_, tail)| tail)
+        .unwrap_or(raw);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw.as_bytes())
+        .map_err(|err| ApiError::bad_request(format!("同步包不是合法的 base64：{err}")))?;
+    let result = state
+        .sync
+        .import(
+            &bytes,
+            ImportOptions {
+                merge_into: body.merge_into,
+                title_suffix: body.title_suffix,
+            },
+        )
+        .await?;
+    Ok(Json(result))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushBody {
+    bundle_id: String,
+    device_id: String,
+}
+
+async fn push(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PushBody>,
+) -> ApiResult<Json<Value>> {
+    let result = state.sync.push(&body.bundle_id, &body.device_id).await?;
+    Ok(Json(json!({ "ok": true, "remote": result })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleQuery {
+    session_id: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn list_bundles(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BundleQuery>,
+) -> ApiResult<Json<Vec<SyncBundle>>> {
+    let bundles = state
+        .store
+        .list_sync_bundles(query.session_id.as_deref(), query.limit.unwrap_or(50))
+        .await?;
+    Ok(Json(bundles))
+}
+
+async fn download(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let path = state.sync.bundle_path(&id)?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|err| ApiError::internal(format!("读取同步包失败：{err}")))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                header::CONTENT_DISPOSITION,
+                Box::leak(format!("attachment; filename=\"{id}.lumen\"").into_boxed_str())
+                    as &'static str,
+            ),
+        ],
+        Body::from(bytes),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConflictQuery {
+    session_id: Option<String>,
+    pending_only: Option<bool>,
+}
+
+async fn list_conflicts(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ConflictQuery>,
+) -> ApiResult<Json<Vec<SyncConflict>>> {
+    let items = state
+        .store
+        .list_sync_conflicts(
+            query.session_id.as_deref(),
+            query.pending_only.unwrap_or(true),
+        )
+        .await?;
+    Ok(Json(items))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveBody {
+    /// local / remote / merged / dismissed
+    resolution: String,
+}
+
+async fn resolve_conflict(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<ResolveBody>,
+) -> ApiResult<Json<SyncConflict>> {
+    let conflict = state
+        .store
+        .resolve_sync_conflict(&id, &body.resolution)
+        .await?;
+    Ok(Json(conflict))
+}

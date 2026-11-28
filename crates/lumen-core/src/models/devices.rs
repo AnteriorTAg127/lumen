@@ -124,6 +124,9 @@ pub struct DeviceSummary {
     pub name: String,
     pub platform: String,
     pub scopes: Vec<DeviceScope>,
+    /// 对端的服务地址；配对发起方据此回登对端。
+    #[serde(default)]
+    pub base_url: String,
 }
 
 /// 配对码。
@@ -156,6 +159,13 @@ pub struct PairingClaim {
     pub platform: String,
     /// `sha256(设备密钥)` 的十六进制；密钥本身留在配对端。
     pub secret_hash: String,
+    /// 配对端自己的服务地址，供对端日后推送同步包 / 代理工具。
+    #[serde(default)]
+    pub base_url: String,
+    /// 配对时协商的同步密钥（32+ 字符）。双方各存一份，用来加解密同步包。
+    /// 明文只在局域网配对请求里出现一次，之后只落各自的本地库。
+    #[serde(default)]
+    pub sync_key: String,
     #[serde(default)]
     pub scopes: Vec<DeviceScope>,
 }

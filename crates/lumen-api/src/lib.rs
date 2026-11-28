@@ -155,7 +155,9 @@ async fn api_token(
 
 /// 组装完整应用。
 pub fn router(state: Arc<AppState>) -> Router {
-    let public: Router<Arc<AppState>> = routes::health::public_router();
+    let public: Router<Arc<AppState>> = routes::health::public_router()
+        .merge(routes::devices::public_router())
+        .merge(routes::remote::public_router());
     let protected = routes::protected_router()
         .merge(routing::router())
         .merge(budgets::router())

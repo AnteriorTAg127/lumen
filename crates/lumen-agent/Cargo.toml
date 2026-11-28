@@ -23,3 +23,9 @@ parking_lot = { workspace = true }
 regex = { workspace = true }
 cron = "0.17.0"
 chrono-tz.workspace = true
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+reqwest = { workspace = true, features = ["json", "rustls"] }
+hmac = "0.12"

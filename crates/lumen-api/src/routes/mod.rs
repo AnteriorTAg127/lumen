@@ -3,6 +3,7 @@
 pub mod approvals;
 pub mod chat;
 pub mod context;
+pub mod devices;
 pub mod files;
 pub mod health;
 pub mod knowledge;
@@ -11,10 +12,12 @@ pub mod memory;
 pub mod personas;
 pub mod plugins;
 pub mod providers;
+pub mod remote;
 pub mod search;
 pub mod sessions;
 pub mod settings;
 pub mod stats;
+pub mod sync;
 pub mod teams;
 pub mod tools;
 
@@ -48,6 +51,9 @@ pub fn protected_router() -> Router<Arc<AppState>> {
         .merge(files::router())
         .merge(teams::router())
         .merge(knowledge::router())
+        .merge(devices::router())
+        .merge(sync::router())
+        .merge(remote::router())
 }
 
 /// `/api` 下未匹配路径统一返回 JSON 404（不要落到前端 index.html）。

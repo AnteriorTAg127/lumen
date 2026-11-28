@@ -122,9 +122,16 @@ async fn run_pair_inner(action: PairAction, data_dir: Option<PathBuf>) -> Result
             println!("有效期至：{}", code.expires_at);
             println!();
             println!("在另一台机器上执行：");
-            println!("  lumen pair join {} --code {}", config.base_url(), code.code);
+            println!(
+                "  lumen pair join {} --code {}",
+                config.base_url(),
+                code.code
+            );
             println!();
-            println!("提示：配对码只能使用一次；对端需要能访问本机 {}", config.base_url());
+            println!(
+                "提示：配对码只能使用一次；对端需要能访问本机 {}",
+                config.base_url()
+            );
             Ok(())
         }
         PairAction::Join {
@@ -150,15 +157,15 @@ async fn run_pair_inner(action: PairAction, data_dir: Option<PathBuf>) -> Result
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
                 .build()
-                .map_err(|err| lumen_core::Error::internal(format!("HTTP 客户端创建失败：{err}")))?;
+                .map_err(|err| {
+                    lumen_core::Error::internal(format!("HTTP 客户端创建失败：{err}"))
+                })?;
             let response = client
                 .post(format!("{url}/api/pair/claim"))
                 .json(&body)
                 .send()
                 .await
-                .map_err(|err| {
-                    lumen_core::Error::bad_request(format!("连接 {url} 失败：{err}"))
-                })?;
+                .map_err(|err| lumen_core::Error::bad_request(format!("连接 {url} 失败：{err}")))?;
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
             if !status.is_success() {
@@ -176,17 +183,16 @@ async fn run_pair_inner(action: PairAction, data_dir: Option<PathBuf>) -> Result
             if peer_id.is_empty() {
                 return Err(lumen_core::Error::internal("对端未返回设备 ID"));
             }
-            let peer_name = name.unwrap_or_else(|| {
-                grant["peer"]["name"]
-                    .as_str()
-                    .unwrap_or("对端")
-                    .to_string()
-            });
+            let peer_name = name
+                .unwrap_or_else(|| grant["peer"]["name"].as_str().unwrap_or("对端").to_string());
             let now = lumen_core::time::now_iso();
             let device = Device {
                 id: peer_id.clone(),
                 name: peer_name.clone(),
-                platform: grant["peer"]["platform"].as_str().unwrap_or("unknown").to_string(),
+                platform: grant["peer"]["platform"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_string(),
                 role: DeviceRole::Peer,
                 secret_hash: lumen_store::devices::secret_hash(&sync_key),
                 scopes: vec![DeviceScope::Sync, DeviceScope::RemoteTools],
@@ -214,7 +220,10 @@ async fn run_pair_inner(action: PairAction, data_dir: Option<PathBuf>) -> Result
             println!("  地址：{url}");
             println!("  能力：同步、远程工具（远程调用仍需逐次审批）");
             println!();
-            println!("提示：对端记录的本机地址是 {}；若对端回连不到，请用 --base-url 重配。", base_url.unwrap_or_else(|| config.base_url()));
+            println!(
+                "提示：对端记录的本机地址是 {}；若对端回连不到，请用 --base-url 重配。",
+                base_url.unwrap_or_else(|| config.base_url())
+            );
             Ok(())
         }
     }
@@ -253,8 +262,8 @@ async fn run_device_inner(action: DeviceAction, data_dir: Option<PathBuf>) -> Re
                 return Ok(());
             }
             println!(
-                "{:<28} {:<14} {:<8} {:<18} {}",
-                "ID", "名字", "角色", "地址", "能力"
+                "{:<28} {:<14} {:<8} {:<18} 能力",
+                "ID", "名字", "角色", "地址"
             );
             for device in devices {
                 let scopes = device
@@ -280,7 +289,11 @@ async fn run_device_inner(action: DeviceAction, data_dir: Option<PathBuf>) -> Re
                         DeviceRole::SelfDevice => "本机",
                         DeviceRole::Peer => "对端",
                     },
-                    if device.base_url.is_empty() { "—".to_string() } else { device.base_url.clone() },
+                    if device.base_url.is_empty() {
+                        "—".to_string()
+                    } else {
+                        device.base_url.clone()
+                    },
                     scopes,
                     revoked
                 );
@@ -292,7 +305,8 @@ async fn run_device_inner(action: DeviceAction, data_dir: Option<PathBuf>) -> Re
             if device.role == DeviceRole::SelfDevice {
                 return Err(lumen_core::Error::bad_request("不能撤销本机身份"));
             }
-            if !yes && !confirm(&format!("撤销设备「{}」（{}）？", device.name, device.id))? {
+            if !yes && !confirm(&format!("撤销设备「{}」（{}）？", device.name, device.id))?
+            {
                 println!("已取消。");
                 return Ok(());
             }
