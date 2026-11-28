@@ -1,8 +1,8 @@
-import { FlaskConical, Plus, Trash2, X } from 'lucide-react';
+import { FlaskConical, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../../lib/api';
-import type { ModelSpec, Provider, ProviderInput, ProviderKind } from '../../lib/types';
-import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, useSettingsAction, useSettingsResource } from './common';
+import type { DiscoveredModel, ModelSpec, Provider, ProviderInput, ProviderKind } from '../../lib/types';
+import { DeleteConfirmation, errorMessage, SettingsError, SettingsLoading, SettingsNotice, useSettingsAction, useSettingsResource } from './common';
 
 const kinds: Record<ProviderKind, { name: string; url: string }> = {
   open_ai: { name: 'OpenAI 兼容', url: 'https://api.openai.com/v1' },
@@ -22,6 +22,32 @@ const modelBooleans = [
 let key = 0;
 const modelRow = (model = defaults) => ({ key: ++key, model: { ...model } });
 const headerRow = (name = '', value = '') => ({ key: ++key, name, value });
+const MAX_TOKENS = 4_294_967_295;
+const spinCss = '@keyframes lumen-spin{to{transform:rotate(360deg)}}.lumen-spin{animation:lumen-spin .9s linear infinite}';
+const tokenField = (value: number | null, fallback: number) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.min(Math.round(value), MAX_TOKENS) : fallback;
+const looksReasoning = (id: string) => /reasoning|think|o1|o3|r1/iu.test(id);
+const contextLabel = (value: number | null) => (typeof value === 'number' && value > 0 ? `${value.toLocaleString('en-US')} 上下文` : '未知');
+
+/** 把拉回来的候选模型补成完整 ModelSpec：缺什么就用当前协议的合理默认值。 */
+function specFor(model: DiscoveredModel, kind: ProviderKind): ModelSpec {
+  const compatible = kind === 'open_ai';
+  return {
+    ...defaults,
+    id: model.id,
+    displayName: model.displayName.trim() || model.id,
+    contextWindow: tokenField(model.contextWindow, defaults.contextWindow),
+    maxOutput: tokenField(model.maxOutput, defaults.maxOutput),
+    supportsTools: true,
+    supportsVision: compatible,
+    supportsCache: compatible,
+    reasoning: looksReasoning(model.id),
+  };
+}
+interface Discovery {
+  models: DiscoveredModel[];
+  selected: string[];
+  filter: string;
+}
 const draftFor = (provider?: Provider) => ({
   name: provider?.name ?? '', kind: provider?.kind ?? 'open_ai', baseUrl: provider?.baseUrl ?? '', apiKey: '', enabled: provider?.enabled ?? true,
   headers: Object.entries(provider?.headers ?? {}).map(([name, value]) => headerRow(name, value)),
@@ -54,9 +80,47 @@ function ProviderEditor({ provider, onSave, onDelete }: { provider?: Provider; o
   const [dirty, setDirty] = useState(!provider);
   const [confirm, setConfirm] = useState(false);
   const action = useSettingsAction();
+  const [discovery, setDiscovery] = useState<Discovery | null>(null);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
   const edit = (change: Partial<typeof draft>) => { setDraft(prev => ({ ...prev, ...change })); setDirty(true); };
   const editModel = (key: number, change: Partial<ModelSpec>) => edit({ models: draft.models.map(row => row.key === key ? { ...row, model: { ...row.model, ...change } } : row) });
   const editHeader = (key: number, change: { name?: string; value?: string }) => edit({ headers: draft.headers.map(row => row.key === key ? { ...row, ...change } : row) });
+  const added = new Set(draft.models.map(row => row.model.id.trim()).filter(Boolean));
+  const refreshModels = async () => {
+    setDiscoverError(null);
+    setDiscovering(true);
+    const body = { kind: draft.kind, name: draft.name.trim(), baseUrl: draft.baseUrl.trim(), apiKey: draft.apiKey.trim() };
+    try {
+      const result = provider ? await api.discoverProviderModels(provider.id, body) : await api.discoverModels(body);
+      setDiscovery({ models: result.models, selected: [], filter: '' });
+      if (!result.models.length) setDiscoverError('提供商没有返回任何模型');
+    } catch (error) {
+      setDiscoverError(errorMessage(error));
+    } finally {
+      setDiscovering(false);
+    }
+  };
+  const togglePick = (id: string) => setDiscovery(prev => prev ? { ...prev, selected: prev.selected.includes(id) ? prev.selected.filter(item => item !== id) : [...prev.selected, id] } : prev);
+  const needle = discovery?.filter.trim().toLowerCase() ?? '';
+  const visibleModels = discovery ? discovery.models.filter(model => !needle || model.id.toLowerCase().includes(needle) || model.displayName.toLowerCase().includes(needle)) : [];
+  const pickable = visibleModels.filter(model => !added.has(model.id));
+  const pickedCount = discovery ? discovery.selected.filter(id => !added.has(id)).length : 0;
+  const toggleAll = () => setDiscovery(prev => {
+    if (!prev) return prev;
+    const ids = pickable.map(model => model.id);
+    const all = ids.length > 0 && ids.every(id => prev.selected.includes(id));
+    return { ...prev, selected: all ? prev.selected.filter(id => !ids.includes(id)) : [...new Set([...prev.selected, ...ids])] };
+  });
+  const addPicked = () => {
+    if (!discovery) return;
+    const picks = discovery.models.filter(model => discovery.selected.includes(model.id) && !added.has(model.id));
+    if (!picks.length) return;
+    const kept = draft.models.filter(row => row.model.id.trim());
+    edit({ models: [...kept, ...picks.map(model => modelRow(specFor(model, draft.kind)))] });
+    setDiscovery(null);
+    setDiscoverError(null);
+  };
   const submit = () => action.run(async () => {
     const models = draft.models.map(({ model }) => ({ ...model, id: model.id.trim(), displayName: model.displayName.trim() }));
     if (!models.length || models.some(model => !model.id)) throw Error('请添加至少一个模型，并填写全部模型 ID');
@@ -79,6 +143,7 @@ function ProviderEditor({ provider, onSave, onDelete }: { provider?: Provider; o
     return '提供商已保存';
   });
   return <>
+    <style>{spinCss}</style>
     <form className="page-card settings-form" onSubmit={event => { event.preventDefault(); void submit(); }}>
       <h2>{provider?.name ?? '新建提供商'}</h2>
       <fieldset disabled={action.busy} className="settings-fields">
@@ -97,6 +162,32 @@ function ProviderEditor({ provider, onSave, onDelete }: { provider?: Provider; o
             <button type="button" className="icon-button" aria-label={`移除请求头 ${i + 1}`} onClick={() => edit({ headers: draft.headers.filter(header => header.key !== row.key) })}><X size={15}/></button>
           </div>)}<button type="button" className="button secondary" onClick={() => edit({ headers: [...draft.headers, headerRow()] })}><Plus size={15}/> 添加请求头</button></div>
         </details>
+        <div className="settings-toolbar">
+          <button type="button" className="button secondary" disabled={discovering} onClick={() => void refreshModels()}><RefreshCw size={15} className={discovering ? 'lumen-spin' : undefined}/> {discovering ? '拉取中…' : '拉取模型列表'}</button>
+          <small className="settings-help">从提供商读取可用模型，勾选后加入下方列表。</small>
+        </div>
+        {discoverError && <p className="error-label" role="alert">{discoverError}</p>}
+        {discovery && <section className="settings-model" aria-label="远程模型列表">
+          <div className="settings-toolbar">
+            <input type="search" aria-label="搜索模型" placeholder="搜索模型 ID 或名称" value={discovery.filter} onChange={event => setDiscovery(prev => prev ? { ...prev, filter: event.target.value } : prev)} style={{ flex: '1 1 150px', minWidth: 0, minHeight: 32, background: 'var(--field)', border: '1px solid var(--line)', borderRadius: 7, padding: '5px 8px', color: 'var(--text)' }}/>
+            <label className="toggle-field"><input type="checkbox" disabled={!pickable.length} checked={pickable.length > 0 && pickable.every(model => discovery.selected.includes(model.id))} onChange={toggleAll}/> 全选</label>
+            <small className="settings-help">共 {discovery.models.length} 个</small>
+          </div>
+          <div style={{ display: 'grid', gap: 2, maxHeight: 232, overflowY: 'auto' }}>
+            {visibleModels.map(model => <label key={model.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 2px', fontSize: 12, opacity: added.has(model.id) ? 0.5 : 1 }}>
+              <input type="checkbox" disabled={added.has(model.id)} checked={added.has(model.id) || discovery.selected.includes(model.id)} onChange={() => togglePick(model.id)}/>
+              <span style={{ fontFamily: 'var(--mono)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{model.id}</span>
+              {model.displayName !== model.id && <span className="muted" style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{model.displayName}</span>}
+              <span className="settings-tag" style={{ marginLeft: 'auto' }}>{contextLabel(model.contextWindow)}</span>
+              {added.has(model.id) && <span className="settings-tag">已添加</span>}
+            </label>)}
+            {!visibleModels.length && <p className="settings-help">没有匹配的模型</p>}
+          </div>
+          <div className="settings-toolbar">
+            <button type="button" className="button primary" disabled={!pickedCount} onClick={addPicked}>添加选中 {pickedCount} 个</button>
+            <button type="button" className="button secondary" onClick={() => { setDiscovery(null); setDiscoverError(null); }}>收起</button>
+          </div>
+        </section>}
         <h3>可选模型</h3>
         {draft.models.map(({ key, model }, i) => <section className="settings-model" key={key}>
           <div className="model-row"><input required aria-label={`模型 ${i + 1} ID`} placeholder="模型 ID" value={model.id} onChange={event => editModel(key, { id: event.target.value })}/>

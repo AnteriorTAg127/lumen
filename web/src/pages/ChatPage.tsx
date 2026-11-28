@@ -44,6 +44,18 @@ function associate(messages: Message[], liveTools: LiveTool[]) {
   return { owned, represented };
 }
 
+/** 粘底判据用的流快照：助手消息条数 + 最后一条的内容长度。 */
+type FlowStats = { count: number; lastId: string; lastSize: number };
+const textSize = (message: Message) => message.parts.reduce((sum, part) => sum + ('text' in part ? part.text.length : 0), 0);
+function flowStats(messages: Message[]): FlowStats {
+  let stats: FlowStats = { count: 0, lastId: '', lastSize: 0 };
+  for (const message of messages) if (message.role === 'assistant') stats = { count: stats.count + 1, lastId: message.id, lastSize: textSize(message) };
+  return stats;
+}
+/** 上滚之后未读的助手内容条数：新增的助手消息各算 1 条，上滚时刻那条消息的持续增长也算 1 条。 */
+const unreadOf = (base: FlowStats, current: FlowStats) =>
+  Math.max(0, current.count - base.count) + (base.lastId && current.lastId === base.lastId && current.lastSize > base.lastSize ? 1 : 0);
+
 function diagnosticText(event: TurnDiagnostic): string {
   switch (event.type) {
     case 'routeChosen': return `${event.degraded ? '降级' : event.fromProviderId ? '换路' : '选路'}：${event.providerId} / ${event.modelId} · ${event.reason}`;
@@ -87,7 +99,8 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     if (traceId) onRight(true);
   }, [id, onRight]);
   const [readingFiles, setReadingFiles] = useState(false);
-  const [scrolledUp, setScrolledUp] = useState(false);
+  // 底部粘附的界面状态：up = 用户已脱离底部（显示「回到底部」），unread = 上滚后新增的助手内容条数。
+  const [flowUi, setFlowUi] = useState({ up: false, unread: 0 });
   const [confirm, setConfirm] = useState<{ message: Message; action: 'remove' | 'regenerate' }>();
   const [removing, setRemoving] = useState(false);
   const busy = useRef(false);
@@ -97,7 +110,15 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const area = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const flow = useRef<HTMLDivElement>(null);
-  const autoScroll = useRef(true);
+  // 粘底状态机：pinned = 是否跟随最新内容；programmatic = 此刻的 scrollTop 赋值是否由代码发起。
+  const pinned = useRef(true);
+  const programmatic = useRef(false);
+  const stickFrame = useRef<number>();
+  const releaseFrame = useRef<number>();
+  const touchY = useRef<number>();
+  const unreadValue = useRef(0);
+  const latestStats = useRef<FlowStats>({ count: 0, lastId: '', lastSize: 0 });
+  const unreadBase = useRef<FlowStats>({ count: 0, lastId: '', lastSize: 0 });
   const lastFocused = useRef<number>();
   const { owned, represented } = useMemo(() => associate(chat.messages, chat.tools), [chat.messages, chat.tools]);
   useEffect(() => {
@@ -109,7 +130,71 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey);
   }, [approvalOpen, chat.streaming, chat.stopping, chat.stop, confirm, id, onRight]);
   useLayoutEffect(() => { if (area.current) { area.current.style.height = 'auto'; area.current.style.height = `${Math.min(area.current.scrollHeight, 200)}px`; } }, [text]);
-  useLayoutEffect(() => { if (autoScroll.current && flow.current) flow.current.scrollTop = flow.current.scrollHeight; }, [chat.messages, chat.failure, chat.tools, chat.queuePosition, chat.diagnostics]);
+  /** 恢复跟随：只改状态，真正的滚动交给 scheduleStick/stickToBottom。 */
+  const pin = useCallback(() => {
+    pinned.current = true;
+    unreadValue.current = 0;
+    setFlowUi(prev => (prev.up || prev.unread ? { up: false, unread: 0 } : prev));
+  }, []);
+  /** 用户意图向上：同步解除跟随，不等异步 scroll 事件，避免与下一个流式增量抢位置。 */
+  const unpin = useCallback(() => {
+    if (!pinned.current) return;
+    const el = flow.current;
+    if (!el || el.scrollHeight - el.clientHeight < 48) return;
+    pinned.current = false;
+    unreadBase.current = latestStats.current;
+    unreadValue.current = 0;
+    setFlowUi(prev => (prev.up && !prev.unread ? prev : { up: true, unread: 0 }));
+  }, []);
+  /** 唯一允许写 scrollTop 的入口：先标记程序化滚动，rAF 里复位，避免污染 pinned 判定。 */
+  const stickToBottom = useCallback(() => {
+    const el = flow.current;
+    if (!el) return;
+    programmatic.current = true;
+    el.scrollTop = el.scrollHeight;
+    if (releaseFrame.current !== undefined) cancelAnimationFrame(releaseFrame.current);
+    releaseFrame.current = requestAnimationFrame(() => { releaseFrame.current = undefined; programmatic.current = false; });
+  }, []);
+  /** 流式增量的滚动合批：一个 frame 最多粘一次底。 */
+  const scheduleStick = useCallback(() => {
+    if (stickFrame.current !== undefined) return;
+    stickFrame.current = requestAnimationFrame(() => { stickFrame.current = undefined; if (pinned.current) stickToBottom(); });
+  }, [stickToBottom]);
+  useEffect(() => () => {
+    if (stickFrame.current !== undefined) cancelAnimationFrame(stickFrame.current);
+    if (releaseFrame.current !== undefined) cancelAnimationFrame(releaseFrame.current);
+  }, []);
+  // 切换会话：重新贴住底部。
+  useLayoutEffect(() => {
+    pinned.current = true;
+    unreadValue.current = 0;
+    setFlowUi(prev => (prev.up || prev.unread ? { up: false, unread: 0 } : prev));
+  }, [id]);
+  useLayoutEffect(() => {
+    const stats = flowStats(chat.messages);
+    latestStats.current = stats;
+    if (!pinned.current) {
+      const next = unreadOf(unreadBase.current, stats);
+      if (next !== unreadValue.current) {
+        unreadValue.current = next;
+        setFlowUi(prev => (prev.up && prev.unread === next ? prev : { up: true, unread: next }));
+      }
+      return;
+    }
+    scheduleStick();
+  }, [chat.messages, chat.failure, chat.tools, chat.queuePosition, chat.diagnostics, scheduleStick]);
+  // 键盘回看（PageUp / ↑ / Home）同样视为「我要往上看」。
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key !== 'PageUp' && event.key !== 'ArrowUp' && event.key !== 'Home') return;
+      const target = event.target;
+      if (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]')) return;
+      unpin();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [unpin]);
   const flashTimer = useRef<number>();
   const jump = useCallback((seq: number) => {
     const message = chat.messages.find(m => m.seq === seq);
@@ -117,8 +202,15 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
       ?? flow.current?.querySelector<HTMLElement>(`#message-${represented.get(seq) ?? seq}`)
       ?? (message?.foldedBlockId ? [...(flow.current?.querySelectorAll<HTMLElement>('[data-folded-id]') ?? [])].find(el => el.dataset.foldedId === message.foldedBlockId) : undefined);
     if (!target) return false;
-    autoScroll.current = false;
+    pinned.current = false;
+    unreadBase.current = latestStats.current;
+    unreadValue.current = 0;
+    setFlowUi(prev => (prev.up && !prev.unread ? prev : { up: true, unread: 0 }));
+    // 跳到目标消息是一次程序化滚动：标记住，别让 onScroll 把它误判成「用户已回到底部」。
+    programmatic.current = true;
     target.scrollIntoView({ block: 'center' }); target.focus({ preventScroll: true });
+    if (releaseFrame.current !== undefined) cancelAnimationFrame(releaseFrame.current);
+    releaseFrame.current = requestAnimationFrame(() => { releaseFrame.current = undefined; programmatic.current = false; });
     target.classList.remove('message-jump-flash');
     void target.offsetWidth;
     target.classList.add('message-jump-flash');
@@ -166,7 +258,7 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const send = async () => {
     if (busy.current || blocked || reading.current || !(text.trim() || images.length || attachments.length)) return;
     busy.current = true;
-    setError(''); autoScroll.current = true; setScrolledUp(false);
+    setError(''); pin();
     const originalText = text;
     const originalParts = attachments;
     const originalImages = images;
@@ -207,12 +299,12 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const regenerate = (message: Message) => {
     if (blocked || !id) return;
     if (chat.messages.some(m => m.seq > message.seq && m.role === 'user')) setConfirm({ message, action: 'regenerate' });
-    else { autoScroll.current = true; void chat.run(id, { ...options(), messageId: message.id }, true); }
+    else { pin(); void chat.run(id, { ...options(), messageId: message.id }, true); }
   };
   const confirmAction = async () => {
     if (!confirm || !id || blocked || busy.current) return;
     const { message, action } = confirm;
-    if (action === 'regenerate') { setConfirm(undefined); autoScroll.current = true; void chat.run(id, { ...options(), messageId: message.id }, true); return; }
+    if (action === 'regenerate') { setConfirm(undefined); pin(); void chat.run(id, { ...options(), messageId: message.id }, true); return; }
     busy.current = true; setRemoving(true);
     try { await chat.remove(id, message.id); setConfirm(undefined); }
     catch (cause) { setError(errorText(cause)); }
@@ -265,7 +357,17 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
         <button className="icon-button inspect-toggle" onClick={() => onRight(!right)} title={right ? '收起检查器' : '打开检查器'} aria-expanded={right}><PanelRight size={17}/></button>
       </div></div>
       {dragging && <div className="drop-zone" aria-hidden="true"><ImagePlus size={22}/><strong>松开即可添加图片</strong><small>png / jpeg / webp / gif · 单张 ≤ 8 MB · 每条最多 6 张</small></div>}
-      <div className={`chat-flow ${showWelcome ? 'empty-flow' : ''}`} ref={flow} onScroll={event => { const el = event.currentTarget; autoScroll.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100; setScrolledUp(!autoScroll.current); }}>
+      <div className={`chat-flow ${showWelcome ? 'empty-flow' : ''}`} ref={flow} onScroll={event => {
+        if (programmatic.current) return; // 代码写入的 scrollTop 不参与 pinned 判定
+        const el = event.currentTarget;
+        if (el.scrollHeight - el.scrollTop - el.clientHeight < 48) pin(); else unpin();
+      }} onWheel={event => { if (event.deltaY < 0) unpin(); }} onTouchStart={event => { touchY.current = event.touches[0]?.clientY; }} onTouchMove={event => {
+        const y = event.touches[0]?.clientY;
+        if (y === undefined) return;
+        const start = touchY.current;
+        touchY.current = y;
+        if (start !== undefined && y > start + 1) unpin();
+      }}>
         {showWelcome && <Welcome onPrompt={value => { setText(value); area.current?.focus(); }}/>}
         {(chat.loading || loading) && <div className="flow-status" aria-label="载入消息"><div className="skeleton"/><div className="skeleton"/><div className="skeleton"/></div>}
         {(initialError || chat.error) && <div className="message-error" role="alert"><CircleAlert size={16}/><span>{initialError || chat.error}</span><button className="button secondary" onClick={initialError ? onRetry : () => { if (id) void chat.reload(id); }}><RotateCcw size={14}/> 重新读取</button></div>}
@@ -287,7 +389,7 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
         {(chat.stopping || chat.recovering) && <div className="chat-progress" role="status"><span className="online-dot"/>{chat.stopping ? '已请求停止，正在等待确认…' : '正在核对已保存的消息…'}</div>}
       </div>
       <div className="composer-wrap">
-        {scrolledUp && <button type="button" className="chat-jump-bottom button secondary" onClick={() => { autoScroll.current = true; if (flow.current) flow.current.scrollTop = flow.current.scrollHeight; }}><ArrowDown size={14}/> 回到底部</button>}
+        {flowUi.up && <button type="button" className={`chat-jump-bottom button secondary ${flowUi.unread > 0 ? 'has-unread' : ''}`} onClick={() => { pin(); stickToBottom(); }}><ArrowDown size={14}/> <span aria-live="polite">{flowUi.unread > 0 ? `回到底部 · ${flowUi.unread} 条` : '回到底部'}</span></button>}
         {configurationError && <p className="chat-config-error error-label">{configurationError}<button type="button" className="button secondary" onClick={onRetryConfiguration}>重新读取模型与人设</button></p>}
         <form className="composer glass" onSubmit={event => { event.preventDefault(); void send(); }}>
           {(images.length > 0 || attachments.length > 0) && <div className="attachment-list composer-files">

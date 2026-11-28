@@ -4,9 +4,10 @@ import { readSse } from './sse';
 import type {
   AppSettings, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
   ChatBody, ChatEvent, CompactInput, CompactResult, ContextBlock, ContextResult, ContextStatus,
-  DecompressResult, Deleted, ExportFormat, Health, MemoryHit, MemoryInput, MemoryItem, Message,
+  DecompressResult, Deleted, DiscoverModelsInput, DiscoverModelsResult, DiscoveredModel, ExportFormat,
+  Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
-  Persona, PersonaInput, PluginInfo, Provider,
+  Persona, PersonaInput, PluginInfo, Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats, StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
 } from './types';
@@ -110,6 +111,40 @@ function providerPayload(input: ProviderInput): ProviderInput {
   return key && !/^•{4,}/u.test(key) ? { ...rest, apiKey: key } : rest;
 }
 
+/** 拉列表时同样剔除脱敏密钥与空基址，避免把 `••••` 发到上游。 */
+function discoverPayload(input: DiscoverModelsInput): DiscoverModelsInput {
+  const key = input.apiKey?.trim();
+  const baseUrl = input.baseUrl?.trim();
+  return {
+    ...(input.kind ? { kind: input.kind } : {}),
+    ...(input.name?.trim() ? { name: input.name.trim() } : {}),
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(key && !/^•{4,}/u.test(key) ? { apiKey: key } : {}),
+  };
+}
+
+// Demo 模式没有后端可问，就地给一份与各协议风格一致的回放清单。
+const demoCatalog: Record<ProviderKind, DiscoveredModel[]> = {
+  open_ai: [
+    { id: 'gpt-4.1', displayName: 'GPT-4.1', contextWindow: 1047576, maxOutput: 32768, ownedBy: 'openai' },
+    { id: 'gpt-4.1-mini', displayName: 'GPT-4.1 mini', contextWindow: 1047576, maxOutput: 32768, ownedBy: 'openai' },
+    { id: 'o3-mini', displayName: 'o3-mini', contextWindow: 200000, maxOutput: 100000, ownedBy: 'openai' },
+  ],
+  anthropic: [
+    { id: 'claude-sonnet-4-5', displayName: 'Claude Sonnet 4.5', contextWindow: 200000, maxOutput: 64000, ownedBy: 'anthropic' },
+    { id: 'claude-haiku-4-5', displayName: 'Claude Haiku 4.5', contextWindow: 200000, maxOutput: 64000, ownedBy: 'anthropic' },
+  ],
+  gemini: [
+    { id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', contextWindow: 1048576, maxOutput: 65536, ownedBy: 'google' },
+    { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', contextWindow: 1048576, maxOutput: 65536, ownedBy: 'google' },
+  ],
+  mock: [{ id: 'lumen-mock', displayName: 'Lumen Mock 1.0', contextWindow: 32768, maxOutput: 4096, ownedBy: 'lumen' }],
+};
+function demoDiscover(input: DiscoverModelsInput): DiscoverModelsResult {
+  const models = demoCatalog[input.kind ?? 'open_ai'];
+  return { providerId: null, count: models.length, models };
+}
+
 export const api = {
   mode: getMode,
   meta: () => via(() => get<Meta>('/meta'), mock.meta),
@@ -164,6 +199,16 @@ export const api = {
   updateProvider: (id: string, input: ProviderInput) => via(() => patch<Provider>(`/providers/${segment(id)}`, providerPayload(input)), () => mock.updateProvider(id, providerPayload(input))),
   deleteProvider: (id: string) => via(() => del<Deleted>(`/providers/${segment(id)}`), () => mock.deleteProvider(id)),
   testProvider: (id: string) => via(() => post<ProviderTestResult>(`/providers/${segment(id)}/test`), () => mock.testProvider(id)),
+  /** 用库里已保存的配置拉远程模型列表，`input` 可临时覆盖密钥/基址。 */
+  discoverProviderModels: (id: string, input: DiscoverModelsInput = {}) => via(
+    () => post<DiscoverModelsResult>(`/providers/${segment(id)}/discover-models`, discoverPayload(input)),
+    () => demoDiscover(input),
+  ),
+  /** 不落库：新建提供商时先用表单值看一份可用模型。 */
+  discoverModels: (input: DiscoverModelsInput) => via(
+    () => post<DiscoverModelsResult>('/providers/discover-models', discoverPayload(input)),
+    () => demoDiscover(input),
+  ),
   models: () => via(() => get<ModelRow[]>('/models'), mock.models),
   personas: () => via(() => get<Persona[]>('/personas'), mock.personas),
   createPersona: (input: PersonaInput) => via(() => post<Persona>('/personas', input), () => mock.createPersona(input)),

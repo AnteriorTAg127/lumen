@@ -133,3 +133,5 @@
 @media (prefers-reduced-motion: reduce) {
   .lightbox, .message-jump-flash, .mic-button.recording { animation: none; }
 }
+/* 粘底状态机：脱离底部后，若上滚期间还有新的助手内容，按钮上带未读条数。 */
+.chat-jump-bottom.has-unread { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 45%, var(--line)); }
