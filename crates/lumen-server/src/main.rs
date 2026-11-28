@@ -19,6 +19,7 @@ use lumen_store::Store;
 use lumen_tools::ToolRegistry;
 use tracing_subscriber::EnvFilter;
 
+mod pair_cli;
 mod plugin_cli;
 
 const DEFAULT_LOG: &str = "lumen=info,tower_http=warn";
@@ -81,6 +82,16 @@ enum Command {
         #[command(subcommand)]
         action: plugin_cli::PluginAction,
     },
+    /// 设备配对：生成配对码、用配对码加入另一台机器
+    Pair {
+        #[command(subcommand)]
+        action: pair_cli::PairAction,
+    },
+    /// 设备管理：列出已知设备、撤销某台设备
+    Device {
+        #[command(subcommand)]
+        action: pair_cli::DeviceAction,
+    },
 }
 
 fn main() -> ExitCode {
@@ -92,6 +103,14 @@ fn main() -> ExitCode {
         Some(Command::Plugin { action }) => {
             let data_dir = cli.data_dir.clone();
             return ExitCode::from(plugin_cli::run(action, data_dir) as u8);
+        }
+        Some(Command::Pair { action }) => {
+            let data_dir = cli.data_dir.clone();
+            return ExitCode::from(pair_cli::run_pair(action, data_dir) as u8);
+        }
+        Some(Command::Device { action }) => {
+            let data_dir = cli.data_dir.clone();
+            return ExitCode::from(pair_cli::run_device(action, data_dir) as u8);
         }
         Some(Command::Serve) | None => {}
     }
@@ -156,6 +175,9 @@ async fn run(cli: Cli) -> Result<()> {
     // 插件工具走动态源：安装/启用/卸载插件后立刻生效，无需重启。
     registry.add_dynamic(Arc::clone(&plugins) as Arc<dyn lumen_tools::DynamicTools>);
     registry.add_dynamic(mcp.clone());
+    // 远程工具：把已配对设备的只读工具挂成 remote__{deviceId}__{tool}。
+    let remote = lumen_agent::remote::RemoteTools::new(Arc::new(store.clone()), Arc::new(config.clone()));
+    registry.add_dynamic(remote);
     let tool_count = registry.len();
     let plugin_count = plugin_infos.len();
 

@@ -439,5 +439,64 @@ if [[ -n "$TOKEN" ]]; then
   check "$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/diagnostics")" "401" "诊断端点需要令牌"
 fi
 
+
+# ---------------------------------------------------------------------------
+# 协作与远程（里程碑 F）：配对、设备、同步包、冲突、远程票据
+# ---------------------------------------------------------------------------
+say "协作与远程：配对、设备、同步、远程工具"
+PAIR=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/pair/codes" -H 'content-type: application/json' -d '{"ttlSecs":600}')
+PAIR_CODE=$(printf '%s' "$PAIR" | json 'd["code"]')
+check "$(printf '%s' "$PAIR_CODE" | wc -c | tr -d ' ')" "6" "配对码为 6 位"
+PEER_HASH=$(python3 -c 'print("a"*64)')
+CLAIM_BODY=$(python3 - "$PAIR_CODE" "$PEER_HASH" <<'PYCLAIM'
+import json, sys
+code, secret_hash = sys.argv[1], sys.argv[2]
+print(json.dumps({
+    "code": code,
+    "name": "冒烟对端",
+    "platform": "linux-x86_64",
+    "secretHash": secret_hash,
+    "baseUrl": "http://127.0.0.1:7899",
+    "syncKey": "0123456789abcdef0123456789abcdef",
+}))
+PYCLAIM
+)
+GRANT=$(curl -fsS -X POST "$BASE/pair/claim" -H 'content-type: application/json' -d "$CLAIM_BODY")
+PEER_ID=$(printf '%s' "$GRANT" | json 'd["deviceId"]')
+check "$(printf '%s' "$GRANT" | json '"sync" in d["scopes"] and "remote_tools" in d["scopes"]')" "True" "claim 授予同步与远程能力"
+check "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$BASE/pair/claim" -H 'content-type: application/json' -d "$CLAIM_BODY")" "409" "配对码不可重复使用"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/devices" | json 'len(d["devices"]) == 2 and d["pendingConflicts"] == 0')" "True" "设备列表含本机与对端"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/devices/self" | json 'd["device"]["role"] == "self" and d["serverUrl"].startswith("http")')" "True" "本机身份带角色与服务地址"
+check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/devices/$PEER_ID" -H 'content-type: application/json' -d '{"name":"冒烟对端-改名"}' | json 'd["device"]["name"] == "冒烟对端-改名"')" "True" "设备改名"
+check "$(curl -fsS "${AUTH[@]}" -X PUT "$BASE/devices/$PEER_ID/remote-tools" -H 'content-type: application/json' -d '{"tools":["time_now","fs_read"]}' | json 'd["remoteTools"] == ["fs_read","time_now"]')" "True" "设置对端远程工具"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/remote/tools" | json '"fs_read" in d["defaults"] and "time_now" in d["available"]')" "True" "远程工具清单"
+check "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$BASE/remote/tools/time_now/call" -H 'content-type: application/json' -d '{"arguments":{}}')" "401" "无票据的远程调用被拒"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sync/info" | json 'd["schema"] == 1 and len(d["secretFingerprint"]) == 12')" "True" "同步信息含指纹"
+EXPORT=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/export" -H 'content-type: application/json' -d "{\"sessionId\":\"$SID\"}")
+BUNDLE_ID=$(printf '%s' "$EXPORT" | json 'd["bundleId"]')
+check "$(printf '%s' "$EXPORT" | json 'd["bytes"] > 100 and len(d["sha256"]) == 64')" "True" "导出同步包"
+BUNDLE_B64=$(curl -fsS "${AUTH[@]}" "$BASE/sync/bundles/$BUNDLE_ID/download" | base64 -w0)
+IMPORT_BODY=$(python3 - "$BUNDLE_B64" <<'PYIMP'
+import json, sys
+print(json.dumps({"bundleBase64": sys.argv[1]}))
+PYIMP
+)
+IMPORTED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/import" -H 'content-type: application/json' -d "$IMPORT_BODY")
+IMPORT_SID=$(printf '%s' "$IMPORTED" | json 'd["sessionId"]')
+check "$(printf '%s' "$IMPORTED" | json 'd["created"] and d["messages"] > 0 and len(d["sessionId"]) > 2')" "True" "导入同步包新建会话"
+MERGE_BODY=$(python3 - "$BUNDLE_B64" "$IMPORT_SID" <<'PYMERGE'
+import json, sys
+print(json.dumps({"bundleBase64": sys.argv[1], "mergeInto": sys.argv[2]}))
+PYMERGE
+)
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/import" -H 'content-type: application/json' -d "$MERGE_BODY" | json 'd["skipped"] > 0 and d["conflicts"] == 0')" "True" "重复导入全部跳过"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sync/bundles?sessionId=$SID&limit=5" | json 'isinstance(d, list) and len(d) >= 1')" "True" "同步包列表"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sync/conflicts?pendingOnly=true" | json 'isinstance(d, list)')" "True" "冲突列表"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/device-events?limit=10" | json 'isinstance(d, list) and len(d) >= 2')" "True" "设备审计事件"
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/devices/$PEER_ID/revoke" | json 'd["device"]["revokedAt"] is not None')" "True" "撤销对端设备"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/devices" | json 'len(d["devices"]) == 1')" "True" "撤销后对端从列表消失"
+SELF_ID=$(curl -fsS "${AUTH[@]}" "$BASE/devices/self" | json 'd["device"]["id"]')
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/devices/$SELF_ID")" "400" "本机身份不可删除"
+
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR"
 [[ "$FAIL" -eq 0 ]]
