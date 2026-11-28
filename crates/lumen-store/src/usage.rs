@@ -194,18 +194,40 @@ impl Store {
         Ok(stats)
     }
 
+    /// 窗口内的用量汇总（`days` 天，含今天），`timeline` 按天补零。
     pub async fn usage_overview(&self, days: i64) -> Result<UsageOverview> {
         let days = days.clamp(1, 365);
-        let (mut overview, points, models) = self
+        let since = (chrono::Utc::now() - chrono::Duration::days(days - 1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let mut overview = self.usage_summary(Some(since), true).await?;
+        overview.timeline = self.timeline(days).await?;
+        Ok(overview)
+    }
+
+    /// 全量汇总（不受窗口限制），用于「总平均缓存命中率」。
+    pub async fn usage_lifetime(&self) -> Result<UsageOverview> {
+        self.usage_summary(None, true).await
+    }
+
+    /// 汇总；`since` 为 `Some("YYYY-MM-DD")` 时只统计该日期及之后的事件。
+    async fn usage_summary(
+        &self,
+        since: Option<String>,
+        with_models: bool,
+    ) -> Result<UsageOverview> {
+        let (overview, models) = self
             .call(move |conn| {
                 let mut overview = UsageOverview::default();
+                let filter = since.clone();
                 let agg = conn
                     .query_row(
                         "SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(cached_tokens),0),
                                 COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(completion_tokens),0),
                                 COALESCE(SUM(cost_usd),0), COALESCE(AVG(tokens_per_sec),0)
-                         FROM usage_events",
-                        [],
+                         FROM usage_events
+                         WHERE (?1 IS NULL OR substr(created_at,1,10) >= ?1)",
+                        params![filter],
                         |r| {
                             Ok((
                                 r.get::<_, i64>(0)? as u64,
@@ -227,6 +249,53 @@ impl Store {
                 overview.cost_usd = agg.5;
                 overview.avg_tokens_per_sec = agg.6;
 
+                let mut models = Vec::new();
+                if with_models {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT provider_id, model_id, COUNT(*), COALESCE(SUM(prompt_tokens),0),
+                                    COALESCE(SUM(cached_tokens),0), COALESCE(SUM(completion_tokens),0),
+                                    COALESCE(SUM(cost_usd),0)
+                             FROM usage_events
+                             WHERE (?1 IS NULL OR substr(created_at,1,10) >= ?1)
+                             GROUP BY provider_id, model_id ORDER BY 7 DESC",
+                        )
+                        .map_err(crate::db::db_err)?;
+                    let rows = stmt
+                        .query_map(params![since], |r| {
+                            Ok(ModelUsage {
+                                provider_id: r.get(0)?,
+                                model_id: r.get(1)?,
+                                requests: r.get::<_, i64>(2)? as u64,
+                                prompt_tokens: r.get::<_, i64>(3)? as u64,
+                                cached_tokens: r.get::<_, i64>(4)? as u64,
+                                completion_tokens: r.get::<_, i64>(5)? as u64,
+                                cost_usd: r.get(6)?,
+                            })
+                        })
+                        .map_err(crate::db::db_err)?;
+                    for r in rows {
+                        models.push(r.map_err(crate::db::db_err)?);
+                    }
+                }
+                Ok((overview, models))
+            })
+            .await?;
+
+        let mut overview = overview;
+        overview.by_model = models;
+        overview.cache_hit_rate = if overview.prompt_tokens == 0 {
+            0.0
+        } else {
+            overview.cached_tokens as f64 / overview.prompt_tokens as f64
+        };
+        Ok(overview)
+    }
+
+    /// 最近 `days` 天的按日时间线（缺失的日期补零）。
+    async fn timeline(&self, days: i64) -> Result<Vec<StatsPoint>> {
+        let points = self
+            .call(move |conn| {
                 let mut stmt = conn
                     .prepare(
                         "SELECT substr(created_at,1,10) AS d, COALESCE(SUM(prompt_tokens),0),
@@ -251,41 +320,14 @@ impl Store {
                 for r in rows {
                     points.push(r.map_err(crate::db::db_err)?);
                 }
-
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT provider_id, model_id, COUNT(*), COALESCE(SUM(prompt_tokens),0),
-                                COALESCE(SUM(cached_tokens),0), COALESCE(SUM(completion_tokens),0),
-                                COALESCE(SUM(cost_usd),0)
-                         FROM usage_events GROUP BY provider_id, model_id ORDER BY 7 DESC",
-                    )
-                    .map_err(crate::db::db_err)?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok(ModelUsage {
-                            provider_id: r.get(0)?,
-                            model_id: r.get(1)?,
-                            requests: r.get::<_, i64>(2)? as u64,
-                            prompt_tokens: r.get::<_, i64>(3)? as u64,
-                            cached_tokens: r.get::<_, i64>(4)? as u64,
-                            completion_tokens: r.get::<_, i64>(5)? as u64,
-                            cost_usd: r.get(6)?,
-                        })
-                    })
-                    .map_err(crate::db::db_err)?;
-                let mut models = Vec::new();
-                for r in rows {
-                    models.push(r.map_err(crate::db::db_err)?);
-                }
-                Ok((overview, points, models))
+                Ok(points)
             })
             .await?;
-
         let mut by_date: BTreeMap<String, StatsPoint> = BTreeMap::new();
-        for p in points {
-            by_date.insert(p.date.clone(), p);
+        for point in points {
+            by_date.insert(point.date.clone(), point);
         }
-        overview.timeline = date_range(days)
+        Ok(date_range(days)
             .into_iter()
             .map(|d| {
                 by_date.remove(&d).unwrap_or(StatsPoint {
@@ -293,14 +335,7 @@ impl Store {
                     ..Default::default()
                 })
             })
-            .collect();
-        overview.by_model = models;
-        overview.cache_hit_rate = if overview.prompt_tokens == 0 {
-            0.0
-        } else {
-            overview.cached_tokens as f64 / overview.prompt_tokens as f64
-        };
-        Ok(overview)
+            .collect())
     }
 
     pub async fn new_usage_event(

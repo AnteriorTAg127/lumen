@@ -34,6 +34,8 @@ impl Store {
         )
         .map_err(db_err)?;
         crate::schema::migrate(&conn)?;
+        // 迁移 v6 新增 content_key：给历史行回填（幂等，正常启动通常 0 行）。
+        crate::memory::backfill_content_keys(&conn)?;
         let store = Self {
             inner: Arc::new(Inner {
                 path,

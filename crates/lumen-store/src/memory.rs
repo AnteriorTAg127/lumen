@@ -1,4 +1,9 @@
+use std::collections::BTreeSet;
+
 use lumen_core::models::{MemoryEntry, MemoryHit};
+
+/// `memory_entries.scope` 的全局取值。
+const GLOBAL_SCOPE: &str = "global";
 use lumen_core::{time, Error, Result};
 use rusqlite::{params, OptionalExtension, Row};
 
@@ -38,9 +43,9 @@ impl Store {
     pub async fn insert_memory(&self, entry: MemoryEntry) -> Result<MemoryEntry> {
         self.call(move |conn| {
             conn.execute(
-                "INSERT INTO memory_entries(id, scope, scope_ref, kind, content, tags, importance,
+                "INSERT INTO memory_entries(id, scope, scope_ref, kind, content, content_key, tags, importance,
                     source_session_id, source_message_id, hit_count, last_hit_at, created_at, updated_at, expires_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,0,NULL,?10,?11,?12)",
+                 VALUES (?1,?2,?3,?4,?5,?13,?6,?7,?8,?9,0,NULL,?10,?11,?12)",
                 params![
                     entry.id,
                     entry.scope,
@@ -53,7 +58,8 @@ impl Store {
                     entry.source_message_id,
                     entry.created_at,
                     entry.updated_at,
-                    entry.expires_at
+                    entry.expires_at,
+                    memory_key(&entry.content),
                 ],
             )
             .map_err(crate::db::db_err)?;
@@ -66,7 +72,7 @@ impl Store {
         self.call(move |conn| {
             conn.execute(
                 "UPDATE memory_entries SET scope = ?2, scope_ref = ?3, kind = ?4, content = ?5, tags = ?6,
-                    importance = ?7, updated_at = ?8, expires_at = ?9
+                    importance = ?7, updated_at = ?8, expires_at = ?9, content_key = ?10
                  WHERE id = ?1",
                 params![
                     entry.id,
@@ -77,7 +83,8 @@ impl Store {
                     json(&entry.tags),
                     entry.importance,
                     time::now_iso(),
-                    entry.expires_at
+                    entry.expires_at,
+                    memory_key(&entry.content),
                 ],
             )
             .map_err(crate::db::db_err)?;
@@ -267,28 +274,170 @@ impl Store {
     }
 
     /// 自动记忆去重：同 scope 下内容高度相似则更新而不是新增。
+    /// 记忆去重合并：内容键完全相同，或分词重合度（Dice）≥ 0.85，都视为同一条，合并后更新。
+    ///
+    /// 与旧实现的区别：跨 scope 查重（手动 `memory_save` 写会话级、自动抽取写全局也不会重复），
+    /// 近似改写（`部署 MiniMax H3` vs `部署 Mini Max H3`）能被合并。
     pub async fn upsert_memory_by_content(&self, entry: MemoryEntry) -> Result<MemoryEntry> {
-        let existing = self
-            .list_memory(MemoryFilter {
-                scope: Some(entry.scope.clone()),
-                scope_ref: entry.scope_ref.clone(),
-                limit: 500,
-                ..Default::default()
-            })
-            .await?;
-        for old in existing {
-            if normalize(&old.content) == normalize(&entry.content) {
-                let mut updated = old;
-                updated.content = entry.content;
-                updated.kind = entry.kind;
-                updated.tags = entry.tags;
-                updated.importance = updated.importance.max(entry.importance);
-                updated.updated_at = time::now_iso();
-                return self.update_memory(updated).await;
+        let key = memory_key(&entry.content);
+        let tokens = memory_tokens(&entry.content);
+        let mut matched = self.get_memory_by_key(&key).await?;
+        if matched.is_none() {
+            for candidate in self.recent_memories(MERGE_CANDIDATES).await? {
+                if dice(&tokens, &memory_tokens(&candidate.content)) >= MERGE_SIMILARITY {
+                    matched = Some(candidate);
+                    break;
+                }
             }
         }
-        self.insert_memory(entry).await
+
+        let Some(old) = matched else {
+            return self.insert_memory(entry).await;
+        };
+
+        let mut updated = old;
+        updated.kind = entry.kind.clone();
+        updated.tags = union_tags(&updated.tags, &entry.tags);
+        updated.importance = updated.importance.max(entry.importance);
+        updated.scope = wider_scope(&updated.scope, &entry.scope);
+        if updated.scope == GLOBAL_SCOPE {
+            updated.scope_ref = None;
+        }
+        // 只在新描述明显更完整时替换正文，避免「合并」把详细版本改写成短语。
+        if entry.content.chars().count() > updated.content.chars().count() + 8 {
+            updated.content = entry.content;
+        }
+        if updated.expires_at.is_none() {
+            updated.expires_at = entry.expires_at;
+        }
+        updated.source_session_id = updated.source_session_id.or(entry.source_session_id);
+        self.update_memory(updated).await
     }
+
+    /// 按内容键精确取一条（跨 scope）。
+    pub async fn get_memory_by_key(&self, key: &str) -> Result<Option<MemoryEntry>> {
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let key = key.to_string();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT * FROM memory_entries WHERE content_key = ?1 ORDER BY updated_at DESC LIMIT 1",
+                params![key],
+                row_to_memory,
+            )
+            .optional()
+            .map_err(crate::db::db_err)
+        })
+        .await
+    }
+
+    /// 最近更新的若干条记忆，用于近似去重与合并。
+    pub async fn recent_memories(&self, limit: i64) -> Result<Vec<MemoryEntry>> {
+        let limit = limit.clamp(1, 1000);
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT * FROM memory_entries ORDER BY updated_at DESC LIMIT ?1")
+                .map_err(crate::db::db_err)?;
+            let rows = stmt
+                .query_map(params![limit], row_to_memory)
+                .map_err(crate::db::db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(crate::db::db_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
+/// 参与合并比较的候选条数。
+pub(crate) const MERGE_CANDIDATES: i64 = 300;
+/// 分词重合度（Dice）达到该值即认为同一条记忆。
+///
+/// 用 Dice 而不是 Jaccard：Jaccard 对长度差异惩罚过重，同一句话多两个字
+/// （`部署 MiniMax H3` vs `计划…部署 Mini Max H3`）就会掉到 0.6 以下，
+/// 而 Dice 仍能保持 0.9 左右，正好匹配「换了个说法」的判定目标。
+pub(crate) const MERGE_SIMILARITY: f64 = 0.85;
+
+/// 记忆内容键：去掉空白与标点、统一大小写后的字符串，用于精确去重。
+pub fn memory_key(content: &str) -> String {
+    normalize(content)
+}
+
+/// 记忆分词：在规范化文本上取「单字 + 相邻双字」，用于近似比较。
+///
+/// 只做字符级切片（不按词切）：中文没有空格，按拉丁词切会把
+/// `MiniMax` 与 `Mini Max` 当成两个不同的词，反而漏判同一件事。
+pub fn memory_tokens(content: &str) -> BTreeSet<String> {
+    let normalized = normalize(content);
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut out = BTreeSet::new();
+    for ch in &chars {
+        out.insert(ch.to_string());
+    }
+    for pair in chars.windows(2) {
+        out.insert(pair.iter().collect::<String>());
+    }
+    out
+}
+
+fn dice(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f64 {
+    if left.is_empty() || right.is_empty() {
+        return 0.0;
+    }
+    let inter = left.intersection(right).count() as f64;
+    let total = (left.len() + right.len()) as f64;
+    if total == 0.0 {
+        0.0
+    } else {
+        (2.0 * inter) / total
+    }
+}
+
+fn union_tags(left: &[String], right: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = left.to_vec();
+    for tag in right {
+        if !out.iter().any(|existing| existing == tag) {
+            out.push(tag.clone());
+        }
+    }
+    out.truncate(8);
+    out
+}
+
+fn wider_scope(left: &str, right: &str) -> String {
+    if left == GLOBAL_SCOPE || right == GLOBAL_SCOPE {
+        GLOBAL_SCOPE.to_string()
+    } else {
+        left.to_string()
+    }
+}
+
+/// 给历史行补 `content_key`（迁移 v6 新增列后的一次性回填，幂等）。
+pub(crate) fn backfill_content_keys(conn: &rusqlite::Connection) -> Result<()> {
+    let mut stmt = conn
+        .prepare("SELECT id, content FROM memory_entries WHERE content_key = ''")
+        .map_err(crate::db::db_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(crate::db::db_err)?;
+    let mut pending = Vec::new();
+    for row in rows {
+        pending.push(row.map_err(crate::db::db_err)?);
+    }
+    drop(stmt);
+    for (id, content) in pending {
+        conn.execute(
+            "UPDATE memory_entries SET content_key = ?2 WHERE id = ?1",
+            params![id, memory_key(&content)],
+        )
+        .map_err(crate::db::db_err)?;
+    }
+    Ok(())
 }
 
 fn normalize(s: &str) -> String {

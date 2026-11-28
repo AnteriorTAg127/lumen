@@ -11,6 +11,7 @@ mod migrate_v2;
 mod migrate_v3;
 mod migrate_v4;
 mod migrate_v5;
+mod migrate_v6;
 pub mod schema;
 
 mod attempts;

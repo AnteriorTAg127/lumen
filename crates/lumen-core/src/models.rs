@@ -1028,8 +1028,14 @@ pub struct AppSettings {
     /// 自动折叠时保留最近消息条数。
     pub compact_keep_recent: u32,
     pub memory_enabled: bool,
-    /// 每轮结束后让模型自动提取记忆。
+    /// 允许模型自动提取记忆。
     pub memory_auto_extract: bool,
+    /// 每多少个用户回合批量抽取一次记忆（1~10，默认 4）。
+    #[serde(default = "default_memory_extract_every")]
+    pub memory_extract_every: u32,
+    /// 抽取出的记忆重要度低于该值时直接丢弃（0~1，默认 0.45）。
+    #[serde(default = "default_memory_min_importance")]
+    pub memory_min_importance: f64,
     pub time_awareness: bool,
     pub timezone: String,
     pub max_turn_steps: u32,
@@ -1118,6 +1124,14 @@ impl Default for TeamSettings {
     }
 }
 
+fn default_memory_extract_every() -> u32 {
+    4
+}
+
+fn default_memory_min_importance() -> f64 {
+    0.45
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -1128,6 +1142,8 @@ impl Default for AppSettings {
             compact_keep_recent: 12,
             memory_enabled: true,
             memory_auto_extract: true,
+            memory_extract_every: default_memory_extract_every(),
+            memory_min_importance: default_memory_min_importance(),
             time_awareness: true,
             timezone: "Asia/Shanghai".into(),
             max_turn_steps: 12,

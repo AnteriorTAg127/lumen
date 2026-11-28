@@ -223,3 +223,79 @@ async fn usage_and_todos_and_fork() {
     assert_ne!(forked.id, session.id);
     assert_eq!(store.all_messages(&forked.id).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn similar_memories_merge_into_one_entry() {
+    let store = lumen_store::Store::open(":memory:").expect("store");
+    let first = lumen_core::models::MemoryEntry {
+        id: lumen_core::new_id(),
+        scope: "session".into(),
+        scope_ref: Some("s_merge".into()),
+        kind: "task".into(),
+        content: "电玩小子 今天下午会折腾服务器，部署 MiniMax H3 模型。".into(),
+        tags: vec!["部署".into()],
+        importance: 0.6,
+        source_session_id: Some("s_merge".into()),
+        source_message_id: None,
+        hit_count: 0,
+        last_hit_at: None,
+        created_at: lumen_core::time::now_iso(),
+        updated_at: lumen_core::time::now_iso(),
+        expires_at: None,
+    };
+    let stored = store.upsert_memory_by_content(first).await.expect("first");
+
+    // 换一种说法、换了 scope，也应合并成同一条。
+    let second = lumen_core::models::MemoryEntry {
+        id: lumen_core::new_id(),
+        scope: "global".into(),
+        scope_ref: None,
+        kind: "task".into(),
+        content: "电玩小子计划今天下午折腾服务器，部署 Mini Max H3 模型。".into(),
+        tags: vec!["服务器".into()],
+        importance: 0.8,
+        source_session_id: Some("s_merge".into()),
+        source_message_id: None,
+        hit_count: 0,
+        last_hit_at: None,
+        created_at: lumen_core::time::now_iso(),
+        updated_at: lumen_core::time::now_iso(),
+        expires_at: None,
+    };
+    let merged = store.upsert_memory_by_content(second).await.expect("merge");
+
+    assert_eq!(merged.id, stored.id);
+    assert_eq!(merged.scope, "global");
+    assert_eq!(merged.scope_ref, None);
+    assert!((merged.importance - 0.8).abs() < f64::EPSILON);
+    assert!(merged.tags.contains(&"部署".to_string()));
+    assert!(merged.tags.contains(&"服务器".to_string()));
+
+    // 不相干的内容不能被误合并。
+    let unrelated = lumen_core::models::MemoryEntry {
+        id: lumen_core::new_id(),
+        scope: "global".into(),
+        scope_ref: None,
+        kind: "preference".into(),
+        content: "用户偏好深色主题和等宽字体。".into(),
+        tags: vec!["界面".into()],
+        importance: 0.7,
+        source_session_id: Some("s_merge".into()),
+        source_message_id: None,
+        hit_count: 0,
+        last_hit_at: None,
+        created_at: lumen_core::time::now_iso(),
+        updated_at: lumen_core::time::now_iso(),
+        expires_at: None,
+    };
+    store
+        .upsert_memory_by_content(unrelated)
+        .await
+        .expect("unrelated");
+
+    let all = store
+        .list_memory(lumen_store::MemoryFilter::default())
+        .await
+        .expect("list");
+    assert_eq!(all.len(), 2);
+}
