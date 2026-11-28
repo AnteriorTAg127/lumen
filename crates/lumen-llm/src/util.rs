@@ -467,6 +467,9 @@ pub fn json_headers() -> HeaderMap {
     h
 }
 /// 生成一小段随机后缀（用于补齐缺失的工具调用 ID）。
+/// 等响应头的上限（秒）：与治理层的「首事件 20 秒」同口径。
+const HEADER_DEADLINE_SECS: u64 = 20;
+
 pub fn rand_suffix() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
@@ -476,23 +479,24 @@ pub fn rand_suffix() -> String {
     format!("{nanos:x}")
 }
 
-/// 发出请求并等待响应头，硬性 10 秒截止。
+/// 等待响应头的硬性截止：20 秒。
 ///
 /// 适配器只看单次协议调用，所以这里只负责「连接 + 响应头」这一段；
-/// 首事件/读空闲/整步截止由 Agent 治理层用流超时实现。
+/// 首事件/读空闲/整步截止由 Agent 治理层用流超时实现（与 20 秒对齐：
+/// 中转站高峰期实测首个字节常要 10 秒以上，10 秒会把「能用但慢」判成失败）。
 pub async fn send_with_deadline(
     rb: RequestBuilder,
     provider: &str,
     model: &str,
 ) -> Result<reqwest::Response> {
-    match tokio::time::timeout(Duration::from_secs(10), rb.send()).await {
+    match tokio::time::timeout(Duration::from_secs(HEADER_DEADLINE_SECS), rb.send()).await {
         Ok(Ok(response)) => Ok(response),
         Ok(Err(err)) => Err(Error::from(classify_reqwest_error(&err, provider, model))),
         Err(_) => Err(Error::from(failure(
             FailureKind::Timeout,
             None,
             None,
-            "响应头等待超过 10 秒",
+            "响应头等待超过 20 秒",
             provider,
             model,
         ))),
