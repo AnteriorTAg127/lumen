@@ -100,7 +100,7 @@ fn migration_from_v1_v2_v3_is_idempotent() {
         }
         for _ in 0..2 {
             drop(Store::open(dir.db()).unwrap());
-            assert_eq!(sql_version(&conn), 4);
+            assert_eq!(sql_version(&conn), lumen_store::schema::SCHEMA_VERSION);
             for table in TABLES {
                 assert!(
                     conn.query_row(

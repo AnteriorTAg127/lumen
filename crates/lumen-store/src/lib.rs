@@ -10,11 +10,13 @@ pub mod db;
 mod migrate_v2;
 mod migrate_v3;
 mod migrate_v4;
+mod migrate_v5;
 pub mod schema;
 
 mod attempts;
 mod budgets;
 mod context;
+pub mod devices;
 pub mod diagnostics;
 pub mod embeddings;
 pub mod knowledge;

@@ -1,6 +1,7 @@
 //! 领域模型：会话、消息、人设、提供商、上下文块、记忆、用量。
 
 pub mod cost;
+pub mod devices;
 pub use cost::*;
 pub mod knowledge;
 pub mod teams;
