@@ -547,8 +547,8 @@ check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: appl
 check "$(curl -fsS "${AUTH[@]}" -X DELETE "$BASE/providers/$JEV_ID" | json 'd["ok"]')" "True" "清理 Jev 提供商"
 
 # ---- 生成类工具与技能库 ----------------------------------------------------
-check "$(curl -fsS "${AUTH[@]}" "$BASE/tools" | json 'all(any(t["name"] == n for t in d) for n in ("image_generate","music_generate","video_generate","skill_list","skill_read","skill_write","skill_delete"))')" "True" "生成与技能工具已注册"
-check "$(curl -fsS "${AUTH[@]}" "$BASE/tools" | json '[t for t in d if t["name"] == "skill_delete"][0]["dangerous"]')" "True" "删除技能标为危险操作"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/tools" | json 'all(any(t["name"] == n for t in d) for n in ("image_generate","music_generate","video_generate","audio_generate","skill_list","skill_read","skill_write","skill_delete"))')" "True" "生成与技能工具已注册"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/tools" | json '[t for t in d if t["name"] == "skill_delete"][0]["dangerous"]')" "False" "删除技能不再走审批（有 confirm 兜底）"
 SKILL_ROOT=$(curl -fsS "${AUTH[@]}" "$BASE/skills" | json 'd["root"]')
 check "$(printf '%s' "$SKILL_ROOT" | grep -q '/skills$' && echo True || echo False)" "True" "技能根目录"
 check "$(curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/smoke-skill" -H 'content-type: application/json' -d '{"description":"冒烟用技能：描述里带冒号，验证引号转义","body":"## 步骤\n1. 读一遍。","allowedTools":"fs_read"}' | json 'd["skill"]["summary"]["name"] == "smoke-skill" and d["skill"]["body"].startswith("## 步骤")')" "True" "新建技能"
@@ -559,5 +559,12 @@ check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X PUT "$BASE/skil
 check "$(curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/smoke-skill" | json 'd["deleted"] == "smoke-skill"')" "True" "删除技能"
 check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/skills/smoke-skill")" "404" "删掉的技能读不到"
 
-printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR"
+# ---- 出网与代理 ------------------------------------------------------------
+check "$(curl -fsS "${AUTH[@]}" "$BASE/network" | json 'isinstance(d["usesProxy"], bool) and d["connectTimeoutSecs"] >= 3 and d["defaultProbeUrl"].startswith("http")')" "True" "出网状态可读"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' -d '{"network":{"proxy":"ftp://127.0.0.1:1"}}')" "400" "非法代理被拒"
+check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' -d '{"network":{"proxy":"direct","noProxy":"localhost,127.0.0.1","connectTimeoutSecs":25}}' | json 'd["network"]["proxy"] == "direct" and d["network"]["connectTimeoutSecs"] == 25')" "True" "代理设置可保存并立即生效"
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/network/test" -H 'content-type: application/json' -d "{\"url\":\"$BASE/health\"}" | json 'd["ok"] is True and d["status"] == 200 and d["latencyMs"] >= 0')" "True" "探测本机回环成功"
+check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' -d '{"network":{"proxy":null,"noProxy":null,"connectTimeoutSecs":20}}' | json 'd["network"]["proxy"] is None')" "True" "代理可恢复跟随环境变量"
+
+printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
 [[ "$FAIL" -eq 0 ]]

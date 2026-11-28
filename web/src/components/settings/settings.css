@@ -65,3 +65,35 @@
 .capability-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding-top: 6px; border-top: 1px solid var(--soft-line); }
 .capability-foot .settings-hint { margin: 0; flex: 1; min-width: 220px; }
 @media (max-width: 760px) { .capability-row { grid-template-columns: minmax(0, 1fr); } }
+
+/* 网络与代理 */
+.network-chip {
+  display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px;
+  font-size: 12px; background: var(--surface-2); color: var(--text-dim); border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.network-chip.is-proxy { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+.network-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; margin-top: 14px; }
+.network-grid .field { display: flex; flex-direction: column; gap: 6px; }
+.network-grid .field-label { font-size: 12px; color: var(--text-dim); }
+.network-presets { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.network-preset {
+  display: flex; flex-direction: column; gap: 2px; align-items: flex-start; padding: 7px 12px;
+  border-radius: 9px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+  font-size: 13px; cursor: pointer; transition: border-color .15s, background .15s;
+}
+.network-preset em { font-style: normal; font-size: 11px; color: var(--text-dim); }
+.network-preset:hover { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
+.network-preset.is-active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.network-actions { display: flex; align-items: center; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+.network-target { flex: 1 1 260px; min-width: 200px; }
+.network-probe {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; padding: 10px 12px;
+  border-radius: 9px; font-size: 13px;
+  border: 1px solid var(--border); background: var(--surface-2);
+}
+.network-probe.is-ok { border-color: color-mix(in srgb, var(--good, #35a26a) 45%, var(--border)); }
+.network-probe.is-bad { border-color: color-mix(in srgb, var(--danger, #d84a4a) 45%, var(--border)); }
+.network-probe-mode { color: var(--text-dim); }
+.spin { animation: settings-spin .9s linear infinite; }
+@keyframes settings-spin { to { transform: rotate(360deg); } }

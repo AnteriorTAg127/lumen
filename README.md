@@ -837,21 +837,47 @@ allowed-tools: "fs_read, shell"
 - **原子写**：同目录 `.tmp` + `rename`（Windows 下退化为「先删再换」并重试一次），不会出现半个文件。
 - **边界**：技能只是提示词，不能绕过工具审批，也不会执行目录里的脚本；要真正的代码用一个 wasm 插件。
 
-## 生成能力（图像 / 音乐 / 视频）
+## 生成能力（图像 / 音乐 / 语音 / 视频）
 
 非对话的活按「能力模型」分派，工具只认槽位、不认提供商：
 
-| 工具 | 绑定槽位 | 协议 |
-| --- | --- | --- |
-| `image_generate` | `capabilities.image` | `POST {base}/images/generations`，兼容 `b64_json` / `url` / 聚合站 `images[]` 三种响应 |
-| `music_generate` | `capabilities.music` | `POST {base}/music/generations`，一次返回，或 `id + status` 后轮询 `GET {base}/music/generations/{id}`（3 秒 × 100 次） |
-| `video_generate` | `capabilities.video` | 同上，路径换成 `videos/generations`；可带 `duration` / `size` |
+| 工具 | 槽位 | OpenAI 兼容协议 | MiniMax 原生协议 |
+| --- | --- | --- | --- |
+| `image_generate` | `capabilities.image` | `POST {base}/images/generations`，读 `data[].b64_json` / `data[].url` | `POST {base}/images/generations`（`size: "auto"`、`aspect_ratio`、`response_format: "url"`） |
+| `audio_generate` | `capabilities.audio` | `POST {base}/audio/speech`，直接回二进制音频 | `POST {base}/t2a_v2`，回 `data.audio` 的 hex，解码后落盘 |
+| `music_generate` | `capabilities.music` | `POST {base}/music/generations`，一次返回或 `id + status` 轮询 | `POST {base}/music_generation`，`output_format: "hex"` |
+| `video_generate` | `capabilities.video` | `POST {base}/videos/generations` + 轮询 | `POST {base}/video_generation` → `GET {base}/query/video_generation/{task_id}` |
 
-- 上游只回 base64 时，文件落到 `workspace/generated/<YYYYmmdd-HHMMSS>-<8位哈希>.<ext>` 并返回路径；
-  只回外链时直接返回 URL（外链会过期，要留档就让上游回 base64）。
+协议由提供商**类别**决定：`open_ai`（以及所有兼容网关）走左边那列，`minimax` 走右边那列。新增厂商只需在适配器里加一层字段映射，工具与页面不动。
+
+- 上游只回 base64 / hex 时，文件落到 `workspace/generated/<YYYYmmdd-HHMMSS>-<8位哈希>.<ext>` 并返回路径；只回外链时直接返回 URL（外链会过期，要留档就让上游回 base64）。
 - 没绑定槽位时工具会明确说「到「设置 → 能力模型 → 图像模型」里选一个」，而不是静默失败。
-- 音乐/视频目前是**通用形状**：各家字段不统一（Suno 的 `audio_url`、Veo 的任务态），
-  真正接某个厂商时只要在适配器里补一层字段映射，工具与页面不用改。
+- 参数会做一次本地兜底，避免到上游才 400：`duration` 按厂商区间 clamp（MiniMax 视频 4–15 秒）、`resolution` 归到 `480P/768P/2K`、纯文生视频不允许 `adaptive` 画幅、`count` 上限 4。
+- MiniMax 的图像生成是非幂等的：重试会重复计费，所以工具失败后由模型决定是否重来，不会自动重试。
+
+### MiniMax 怎么接
+
+1. 「设置 → 提供商」新建，类别选 **MiniMax**（`baseUrl` 默认 `https://api.minimax.io/v1`，国内可用 `https://api.minimaxi.com/v1`），填 API Key；
+2. 点「拉取模型列表」——MiniMax 没有完整模型目录接口，Lumen 会先试 `/models`，再用内置表补齐 H3 家族（`MiniMax-H3`、`-Lite`、`-Max`、`-Max-Turbo`、`-MG`、`-NC`、`-Highspeed`）、`MiniMax-H3-Image`、`speech-2.8-hd`、`music-3.0` 等；
+3. 「设置 → 能力模型」把图像/语音/音乐/视频分别绑到对应模型；
+4. 对话也可以直接用 MiniMax：它的 OpenAI 兼容入口就是 `{base}/chat/completions`，模型 `MiniMax-M3.1-Flash` 等。
+
+> 旧的 `POST /v1/music_generation` 付费接口自 2026-08-20 起对新用户关闭，免费档 `music-3.0-free` 也已下线；要生成音乐得先有可用额度，或按官方指南自托管。
+
+## 出网与代理
+
+所有出网请求（对话、模型列表、生成、决策、MCP、插件下载、知识库远程嵌入）都走同一个客户端，客户端由「设置 → 通用 → 网络与代理」决定：
+
+| 字段 | 说明 |
+| --- | --- |
+| `network.proxy` | `http://`、`https://`、`socks5://`、`socks5h://` 之一；留空 = 跟随 `HTTPS_PROXY`/`ALL_PROXY` 等环境变量；`direct` / `none` = 强制直连 |
+| `network.noProxy` | 逗号或空格分隔的直连名单，支持 `localhost`、`127.0.0.1`、`*.internal` |
+| `network.connectTimeoutSecs` | 建连超时，默认 20 秒（与首字节 20 秒、整步 180 秒的上限分开） |
+
+- 保存后**立刻生效**，不用重启：`PATCH /api/settings` 会重建客户端；启动时也会按库里的设置先建好，再开始插件扫描等远程动作。
+- 代理地址非法会直接 400（例如写成 `ftp://…` 或缺 scheme），不会存进库。
+- 「测一次」按钮（`POST /api/network/test`）用**当前生效的客户端**真发一个请求，回状态码与耗时；401/403 也算通——它只验证链路，不验证密钥。
+- 直连与代理是互斥的：关了代理不会偷偷回落到环境变量（除非你把值清空），避免「明明填了 direct 还在走代理」这种玄学问题。
 
 ## 模型与能力
 
@@ -865,7 +891,7 @@ allowed-tools: "fs_read, shell"
 | --- | --- |
 | `embedding` | `text-embedding`、`bge-`、`gte-`、`e5-`、`nomic` |
 | `music` | `suno`、`udio`、`ace-step`、`song` |
-| `video` | `veo`、`sora`、`kling`、`runway`、`pika`、`hailuo`、`seedance`、`wan2` |
+| `video` | `veo`、`sora`、`kling`、`runway`、`pika`、`hailuo`、`seedance`、`wan2`、`minimax-h3`、`h3-` |
 | `image` | `dall-e`、`dalle`、`flux`、`sdxl`、`stable-diffusion`、`imagen`、`seedream`、`gpt-image` |
 | `audio` | `tts`、`whisper`、`speech`、`voice`、`asr` |
 | `rerank` | `rerank` |
@@ -876,7 +902,7 @@ allowed-tools: "fs_read, shell"
 
 ### 能力绑定：把活分派出去
 
-`AppSettings.capabilities` 保存六个槽位的绑定（`decision`、`image`、`music`、`video`、`embedding`、`rerank`），每项是 `{providerId, modelId}` 或 `null`。设置里「能力模型」一节就是这张表：
+`AppSettings.capabilities` 保存七个槽位的绑定（`decision`、`image`、`audio`、`music`、`video`、`embedding`、`rerank`），每项是 `{providerId, modelId}` 或 `null`。设置里「能力模型」一节就是这张表：
 
 - 有对应模态的模型时优先列出（标注数量），没有就列别的模型兜底，方便你先用对话模型顶上；
 - 空槽 = 不启用该能力；
@@ -971,7 +997,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **178 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **183 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 `/skills`、`/models`、`/traces`、`/stats`、`/knowledge` 五页做 DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
@@ -982,7 +1008,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（178 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（183 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |

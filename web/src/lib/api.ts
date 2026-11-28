@@ -7,6 +7,7 @@ import type {
   DecompressResult, Deleted, DiscoverModelsInput, DiscoverModelsResult, DiscoveredModel, ExportFormat,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
+  NetworkProbe, NetworkStatus,
   Persona, PersonaInput, PluginInfo, Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -140,6 +141,14 @@ const demoCatalog: Record<ProviderKind, DiscoveredModel[]> = {
     { id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', contextWindow: 1048576, maxOutput: 65536, ownedBy: 'google' },
     { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', contextWindow: 1048576, maxOutput: 65536, ownedBy: 'google' },
   ],
+  // MiniMax：对话走 OpenAI 兼容入口，图像/视频/语音/音乐是原生接口，靠 modality 区分槽位。
+  minimax: [
+    { id: 'MiniMax-M3.1-Flash', displayName: 'MiniMax M3.1 Flash', contextWindow: 1000000, maxOutput: 32768, ownedBy: 'minimax', modality: 'chat' },
+    { id: 'MiniMax-H3-Image', displayName: 'MiniMax H3 Image', contextWindow: null, maxOutput: null, ownedBy: 'minimax', modality: 'image' },
+    { id: 'MiniMax-H3', displayName: 'MiniMax H3 Video', contextWindow: null, maxOutput: null, ownedBy: 'minimax', modality: 'video' },
+    { id: 'speech-2.8-hd', displayName: 'MiniMax Speech 2.8 HD', contextWindow: null, maxOutput: null, ownedBy: 'minimax', modality: 'audio' },
+    { id: 'music-3.0', displayName: 'MiniMax Music 3.0', contextWindow: null, maxOutput: null, ownedBy: 'minimax', modality: 'music' },
+  ],
   // Jev 没有模型清单接口，决策模型由用户手填（如 typesafe/jev-1.13）。
   jev: [],
   mock: [{ id: 'lumen-mock', displayName: 'Lumen Mock 1.0', contextWindow: 32768, maxOutput: 4096, ownedBy: 'lumen' }],
@@ -221,6 +230,11 @@ export const api = {
   setDefaultPersona: (id: string) => via(() => post<{ ok: boolean; defaultPersonaId: string }>(`/personas/${segment(id)}/default`), () => mock.setDefaultPersona(id)),
   settings: () => via(() => get<AppSettings>('/settings'), mock.settings),
   updateSettings: (input: Partial<AppSettings>) => via(() => patch<AppSettings>('/settings', input), () => mock.updateSettings(input)),
+  network: () => via(() => get<NetworkStatus>('/network'), mock.network),
+  testNetwork: (url?: string) => via<NetworkProbe>(
+    () => post<NetworkProbe>('/network/test', url ? { url } : {}),
+    () => mock.testNetwork(url),
+  ),
   plugins: () => via(() => get<PluginInfo[]>('/plugins'), mock.plugins),
   plugin: (id: string) => via(() => get<PluginInfo>(`/plugins/${segment(id)}`), () => mock.plugin(id)),
   installPlugin: (path: string) => via(() => post<PluginInfo>('/plugins/install', { path }), () => mock.installPlugin(path)),

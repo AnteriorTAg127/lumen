@@ -1298,7 +1298,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `memoryEnabled` / `memoryAutoExtract` | boolean | 否 | true | 记忆与自动提取 |
 | `memoryExtractEvery` | integer | 否 | 4 | 攒够几个用户回合才抽取一次记忆（1–20） |
 | `memoryMinImportance` | number | 否 | 0.45 | 低于此重要度的抽取结果直接丢弃 |
-| `capabilities` | object | 否 | 全空 | 能力模型绑定：`{decision,music,video,image,embedding,rerank}`，每项 `{providerId,modelId}` 或 `null`；`PATCH` 时逐键深合并，传 `null` 即解绑 |
+| `capabilities` | object | 否 | 全空 | 能力模型绑定：`{decision,music,video,image,audio,embedding,rerank}`，每项 `{providerId,modelId}` 或 `null`；`PATCH` 时逐键深合并，传 `null` 即解绑 |
+| `network` | object | 否 | 跟随环境变量 | 出网代理：`{proxy,noProxy,connectTimeoutSecs}`。`proxy` 留空跟随环境变量、`direct`/`none` 强制直连、其余必须是 `http(s)://` 或 `socks5(h)://`；地址非法返回 400。保存后立即重建客户端，无需重启 |
 | `timeAwareness` / `showReasoning` | boolean | 否 | true | 时间感知与展示推理 |
 | `timezone` | string | 否 | `Asia/Shanghai` | 时区 |
 | `maxTurnSteps` | 无符号整数 | 否 | 12 | 回合步数设置 |
@@ -2672,6 +2673,56 @@ lumen device revoke dev_xxx --yes
 ```
 
 `pair join` 会在本机登记对端设备并保存共享密钥；`--base-url` 用于告诉对端怎么回连你（默认按 `--host/--port` 或 `LUMEN_PORT` 推断）。
+
+## 出网与代理（Network）
+
+所有出网请求共用一个客户端，配置存在 `settings.network`。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/network` | 当前生效的代理状态：`{proxy,noProxy,connectTimeoutSecs,description,usesProxy,envProxy,defaultProbeUrl}` |
+| `POST` | `/api/network/test` | 用当前客户端真发一次请求，验证链路。body `{url?}`，默认 `https://api.minimax.io/v1/models` |
+
+`POST /api/network/test` 响应：
+
+```json
+{
+  "ok": true,
+  "status": 401,
+  "latencyMs": 612,
+  "url": "https://api.minimax.io/v1/models",
+  "description": "代理 http://127.0.0.1:7890",
+  "usesProxy": true,
+  "detail": "链路已通（上游返回鉴权失败，属正常：只验证连通性）"
+}
+```
+
+失败时 `ok: false`、`status: 0`，并带 `error`（`连接超时：…` / `连不上：…` / `请求未发出：…`）。401/403 归为「链路已通」，因为它只验证网络，不验证密钥。
+
+```bash
+# 临时切到本机 Clash，换成内网直连名单
+curl -X PATCH http://127.0.0.1:7787/api/settings -H 'content-type: application/json' \
+  -d '{"network":{"proxy":"http://127.0.0.1:7890","noProxy":"localhost,127.0.0.1,*.internal"}}'
+
+# 真发一次请求看通不通
+curl -X POST http://127.0.0.1:7787/api/network/test -H 'content-type: application/json' -d '{}'
+```
+
+```ts
+export interface NetworkSettings {
+  proxy?: string | null;
+  noProxy?: string | null;
+  connectTimeoutSecs?: number | null;
+}
+export interface NetworkStatus {
+  proxy: string; noProxy: string; connectTimeoutSecs: number;
+  description: string; usesProxy: boolean; envProxy: string | null; defaultProbeUrl: string;
+}
+export interface NetworkProbe {
+  ok: boolean; status: number; latencyMs: number; url: string;
+  description: string; usesProxy: boolean; detail?: string; error?: string;
+}
+```
 
 ## 技能库（Skills）
 

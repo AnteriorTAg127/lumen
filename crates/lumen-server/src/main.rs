@@ -152,6 +152,17 @@ async fn run(cli: Cli) -> Result<()> {
     // 1) 存储
     let store = Store::open(config.db_path())?;
 
+    // 1.5) 出网代理：先按设置里存的配置建客户端，再开始任何远程调用（插件扫描、
+    // MCP 启动、模型发现都会出网）。环境变量只在设置为「跟随环境」时才用。
+    let network_note = match store.app_settings().await {
+        Ok(settings) => lumen_llm::net::configure(&settings.network),
+        Err(err) => {
+            tracing::warn!(error = %err, "读取设置失败，出网按直连处理");
+            lumen_llm::net::configure(&Default::default())
+        }
+    };
+    tracing::info!(network = %network_note, "出网配置");
+
     // 2) 插件宿主 + 扫描
     let plugins = PluginHost::new(store.clone(), config.clone())?;
     let plugin_infos = match plugins.scan().await {

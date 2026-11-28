@@ -1,13 +1,17 @@
 import { FlaskConical, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api } from '../../lib/api';
-import type { DiscoveredModel, ModelSpec, Provider, ProviderInput, ProviderKind } from '../../lib/types';
+import type { DiscoveredModel, ModelModality, ModelSpec, Provider, ProviderInput, ProviderKind } from '../../lib/types';
 import { DeleteConfirmation, errorMessage, SettingsError, SettingsLoading, SettingsNotice, useSettingsAction, useSettingsResource } from './common';
 
-const kinds: Record<ProviderKind, { name: string; url: string }> = {
+const kinds: Record<ProviderKind, { name: string; url: string; note?: string }> = {
   open_ai: { name: 'OpenAI 兼容', url: 'https://api.openai.com/v1' },
   anthropic: { name: 'Anthropic', url: 'https://api.anthropic.com' },
   gemini: { name: 'Gemini', url: 'https://generativelanguage.googleapis.com/v1beta' },
+  minimax: {
+    name: 'MiniMax', url: 'https://api.minimax.io/v1',
+    note: '对话走 OpenAI 兼容入口；图像 / 音乐 / 语音 / 视频走 MiniMax 原生接口（模型名如 MiniMax-H3、MiniMax-H3-Image、speech-2.8-hd、music-3.0）',
+  },
   jev: { name: 'Jev 决策 API', url: 'https://jevapi.net/api/v1' },
   mock: { name: '本地 Mock', url: 'mock://local' },
 };
@@ -20,6 +24,11 @@ const modelNumbers = [
 const modelBooleans = [
   ['supportsTools', '支持工具'], ['supportsVision', '支持视觉'], ['supportsCache', '支持缓存'], ['reasoning', '支持推理'], ['streamUsage', '流内用量'],
 ] as const;
+/** 手填模型时的模态选项：决定它出现在「能力模型」的哪个槽位下拉里。 */
+const modalityOptions = [
+  ['chat', '对话'], ['image', '图像'], ['audio', '语音'], ['music', '音乐'], ['video', '视频'],
+  ['embedding', '嵌入'], ['rerank', '重排'], ['decision', '决策'],
+] as const;
 let key = 0;
 const modelRow = (model = defaults) => ({ key: ++key, model: { ...model } });
 const headerRow = (name = '', value = '') => ({ key: ++key, name, value });
@@ -31,17 +40,20 @@ const contextLabel = (value: number | null) => (typeof value === 'number' && val
 
 /** 把拉回来的候选模型补成完整 ModelSpec：缺什么就用当前协议的合理默认值。 */
 function specFor(model: DiscoveredModel, kind: ProviderKind): ModelSpec {
-  const compatible = kind === 'open_ai' || kind === 'jev';
+  // MiniMax 的对话接口也是 OpenAI 兼容的，所以工具 / 视觉 / 缓存都按兼容协议给默认值。
+  const compatible = kind === 'open_ai' || kind === 'jev' || kind === 'minimax';
+  const modality = model.modality ?? 'chat';
   return {
     ...defaults,
     id: model.id,
     displayName: model.displayName.trim() || model.id,
     contextWindow: tokenField(model.contextWindow, defaults.contextWindow),
     maxOutput: tokenField(model.maxOutput, defaults.maxOutput),
-    supportsTools: true,
-    supportsVision: compatible,
-    supportsCache: compatible,
+    supportsTools: modality === 'chat',
+    supportsVision: compatible && modality === 'chat',
+    supportsCache: compatible && modality === 'chat',
     reasoning: looksReasoning(model.id),
+    modality,
   };
 }
 interface Discovery {
@@ -123,7 +135,7 @@ function ProviderEditor({ provider, onSave, onDelete }: { provider?: Provider; o
     setDiscoverError(null);
   };
   const submit = () => action.run(async () => {
-    const models = draft.models.map(({ model }) => ({ ...model, id: model.id.trim(), displayName: model.displayName.trim() }));
+    const models = draft.models.map(({ model }) => ({ ...model, id: model.id.trim(), displayName: model.displayName.trim(), modality: model.modality ?? 'chat' }));
     if (!models.length || models.some(model => !model.id)) throw Error('请添加至少一个模型，并填写全部模型 ID');
     if (new Set(models.map(model => model.id)).size !== models.length) throw Error('模型 ID 不能重复');
     if (models.some(model => modelNumbers.some(({ key, integer }) => !Number.isFinite(model[key]) || model[key] < 0 || (integer && (!Number.isInteger(model[key]) || model[key] < 1 || model[key] > 4_294_967_295))))) {
@@ -154,6 +166,7 @@ function ProviderEditor({ provider, onSave, onDelete }: { provider?: Provider; o
           <label className="field">接口基址<input type="url" value={draft.baseUrl} placeholder={kinds[draft.kind].url} onChange={event => edit({ baseUrl: event.target.value })}/></label>
           <label className="field">API 密钥<input type="password" autoComplete="new-password" value={draft.apiKey} placeholder={provider?.apiKey ? '已保存，填写以替换' : '可留空'} onChange={event => edit({ apiKey: event.target.value })}/>{provider?.apiKey && <small className="settings-help">留空保留现有密钥。</small>}</label>
         </div>
+        {kinds[draft.kind].note && <p className="settings-help">{kinds[draft.kind].note}</p>}
         <label className="toggle-field"><input type="checkbox" checked={draft.enabled} onChange={event => edit({ enabled: event.target.checked })}/> 启用该提供商</label>
         <details className="settings-disclosure">
           <summary>自定义请求头 <span className="muted">{draft.headers.length}</span></summary>
@@ -195,6 +208,7 @@ function ProviderEditor({ provider, onSave, onDelete }: { provider?: Provider; o
             <input aria-label={`模型 ${i + 1} 名称`} placeholder="显示名称" value={model.displayName} onChange={event => editModel(key, { displayName: event.target.value })}/>
             <button type="button" className="icon-button" aria-label={`移除模型 ${i + 1}`} onClick={() => edit({ models: draft.models.filter(row => row.key !== key) })}><X size={15}/></button></div>
           <details className="settings-disclosure"><summary>模型容量、价格与能力</summary><div className="settings-subfields">
+            <label className="field">模态<select aria-label={`模型 ${i + 1} 模态`} value={model.modality ?? 'chat'} onChange={event => editModel(key, { modality: event.target.value as ModelModality })}>{modalityOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select><small className="settings-help">模态决定它出现在「能力模型」的哪个槽位下拉里。</small></label>
             <p className="settings-help">价格单位：美元 / 百万 Token。</p>
             <div className="settings-columns">{modelNumbers.map(({ key: field, label, integer }) => <label key={field} className="field">{label}<input type="number" aria-label={`模型 ${i + 1} ${label}`} min={integer ? 1 : 0} max={integer ? 4_294_967_295 : undefined} step={integer ? 1 : 'any'} value={Number.isNaN(model[field]) ? '' : model[field]} onChange={event => editModel(key, { [field]: event.target.valueAsNumber })}/></label>)}</div>
             <div className="settings-toggles">{modelBooleans.map(([field, label]) => <label className="toggle-field" key={field}><input type="checkbox" checked={model[field]} onChange={event => editModel(key, { [field]: event.target.checked })}/> {label}</label>)}</div>

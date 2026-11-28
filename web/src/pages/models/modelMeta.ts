@@ -8,13 +8,13 @@ export const MODALITIES: readonly ModelModality[] = ['chat', 'embedding', 'image
 
 /** 后端新增模态时按原样显示，避免界面报错。 */
 const modalityLabels: Record<string, string> = {
-  chat: '对话', embedding: '向量', image: '图像', audio: '音频',
+  chat: '对话', embedding: '向量', image: '图像', audio: '语音',
   music: '音乐', video: '视频', decision: '决策', rerank: '重排',
 };
 export const modalityLabel = (modality: string): string => modalityLabels[modality] || modality;
 
 const kindLabels: Record<string, string> = {
-  open_ai: 'OpenAI 兼容', anthropic: 'Anthropic', gemini: 'Gemini', mock: '本地 Mock',
+  open_ai: 'OpenAI 兼容', anthropic: 'Anthropic', gemini: 'Gemini', minimax: 'MiniMax', mock: '本地 Mock',
 };
 /** 未知协议（如实验性的 `jev`）原样显示。 */
 export const kindLabel = (kind: string): string => kindLabels[kind] || kind;

@@ -45,7 +45,13 @@ async fn patch_settings(
         }
     }
 
+    if let Some(raw) = next.network.proxy.as_deref() {
+        lumen_llm::net::validate_proxy(raw).map_err(ApiError::bad_request)?;
+    }
+
     state.store.save_app_settings(next.clone()).await.api()?;
+    // 代理是全局出网设置，存完立刻生效（不必重启服务）。
+    lumen_llm::net::configure(&next.network);
     Ok(Json(next))
 }
 

@@ -2,6 +2,7 @@ import { FileText, Info, Plug, Puzzle, Server, Settings, UserRound } from 'lucid
 import { useId, useState } from 'react';
 import { PromptSettings } from '../components/cost/PromptSettings';
 import { CapabilityModels } from '../components/settings/CapabilityModels';
+import { NetworkPanel } from '../components/settings/NetworkPanel';
 import { GeneralSettings } from '../components/settings/GeneralSettings';
 import { McpSettings } from '../components/settings/McpSettings';
 import { PersonasSettings } from '../components/settings/PersonasSettings';
@@ -40,7 +41,7 @@ export function SettingsPage({ theme, onTheme, onSettingsChange, onConfiguration
     {sections.map(({ id }) => <div key={id} id={`${tabId}-${id}-panel`} role="tabpanel" aria-labelledby={`${tabId}-${id}`} hidden={section !== id}>
       {section === id && (id === 'providers' ? <ProvidersSettings onChange={onConfigurationChange}/>
         : id === 'personas' ? <PersonasSettings onChange={onConfigurationChange} onSettingsChange={onSettingsChange}/>
-        : id === 'general' ? <><GeneralSettings theme={theme} onTheme={onTheme} onSettingsChange={onSettingsChange} onConfigurationChange={onConfigurationChange} onAuthChange={onAuthChange}/><CapabilityModels/></>
+        : id === 'general' ? <><GeneralSettings theme={theme} onTheme={onTheme} onSettingsChange={onSettingsChange} onConfigurationChange={onConfigurationChange} onAuthChange={onAuthChange}/><CapabilityModels/><NetworkPanel/></>
         : id === 'plugins' ? <PluginsSettings onChange={onConfigurationChange}/>
         : id === 'mcp' ? <McpSettings onChange={onConfigurationChange}/>
         : id === 'prompts' ? <PromptSettings/> : <About/>)}

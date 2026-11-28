@@ -27,7 +27,7 @@ pub enum ModelModality { Chat, Embedding, Image, Audio, Music, Video, Decision, 
 | --- | --- |
 | `embedding` | `embed`、`bge-`、`gte-`、`e5-`、`text-embedding`、`nomic` |
 | `music` | `music`、`suno`、`udio`、`ace-step`、`song` |
-| `video` | `video`、`veo`、`sora`、`kling`、`runway`、`pika`、`hailuo`、`seedance`、`wan2` |
+| `video` | `video`、`veo`、`sora`、`kling`、`runway`、`pika`、`hailuo`、`seedance`、`wan2`、`minimax-h3`、`h3-`（带 `image` 的型号先归到 image） |
 | `image` | `dall-e`、`dalle`、`flux`、`sdxl`、`stable-diffusion`、`imagen`、`seedream`、`midjourney`、`image` |
 | `audio` | `tts`、`whisper`、`speech`、`audio`、`voice`、`asr` |
 | `rerank` | `rerank` |
@@ -37,7 +37,7 @@ pub enum ModelModality { Chat, Embedding, Image, Audio, Music, Video, Decision, 
 
 ## 能力绑定
 
-`AppSettings.capabilities` 六个槽位：
+`AppSettings.capabilities` 七个槽位：
 
 ```json
 {
@@ -45,6 +45,7 @@ pub enum ModelModality { Chat, Embedding, Image, Audio, Music, Video, Decision, 
   "music": null,
   "video": {"providerId": "prov_y", "modelId": "veo-3.1"},
   "image": null,
+  "audio": {"providerId": "prov_z", "modelId": "speech-2.8-hd"},
   "embedding": null,
   "rerank": null
 }
@@ -79,14 +80,37 @@ Lumen 侧：
 
 把 Jev 提供商当成 chat 模型使用会直接失败（「Jev 决策 API 不提供对话流」）——这是刻意的：宁可给一句明确的话，也不要在协议不匹配时给出奇怪的超时。
 
+## 生成协议：一套工具，两套形状
+
+图像、语音、音乐、视频四个工具（`image_generate` / `audio_generate` / `music_generate` / `video_generate`）都只认能力槽位，协议由提供商的**类别**决定：
+
+| 能力 | `open_ai`（及兼容网关） | `minimax` |
+| --- | --- | --- |
+| 图像 | `POST {base}/images/generations` → `data[].b64_json` 或 `url` | 同路径，`size: "auto"` + `aspect_ratio` + `response_format: "url"` |
+| 语音 | `POST {base}/audio/speech`，响应是二进制音频 | `POST {base}/t2a_v2` → `data.audio` 是 hex，解码后落盘 |
+| 音乐 | `POST {base}/music/generations`（或 `id + status` 轮询） | `POST {base}/music_generation`，`output_format: "hex"` |
+| 视频 | `POST {base}/videos/generations` + 轮询 | `POST {base}/video_generation` → `GET {base}/query/video_generation/{task_id}` |
+
+`crates/lumen-llm/src/media.rs` 里的 `GenProtocol` + `protocol(&Provider)` 就是分派点；`crates/lumen-llm/src/util.rs` 提供 `root()`（去掉 `/v1`）与 `vendor_url()`（按根路径拼 MiniMax 的 `/v1/...`、`/v2/...`），避免 base 写不写版本号都掉路径。
+
+落地时的几个兜底（都是为了避免到上游才 400）：
+
+- MiniMax 视频只认 `480P/768P/2K`：`720P` → `768P`，`1080P/1440P/2160P` → `2K`，给 `1280x720` 时按高度归档；
+- 纯文生视频的 `adaptive` 画幅退回 `16:9`，图生视频才允许 `adaptive`；
+- `duration` 按厂商区间 clamp（MiniMax 视频 4–15 秒）；
+- MiniMax 图像非幂等：失败不自动重试，避免重复计费。
+
+模型清单方面，MiniMax 没有完整的 `/models` 目录接口，`crates/lumen-llm/src/discover.rs::discover_minimax` 先试标准 `/models`，再用内置表补齐 H3 家族与 `speech-2.8-*`、`music-3.0` 等。
+
 ## 前端
 
 - `/models`「模型与能力」页：左侧提供商栏（含停用标记与模型数）、模态 chips（带计数）、搜索、卡片/紧凑两视图、拉取模型列表弹窗（已存在的 id 置灰）、设为默认、移除（页内确认框）。只有 `chat` 模态能「设为默认」。
-- 「设置 → 能力模型」：六个槽位各一行，优先列同模态模型，没有就列其它模型兜底（并标注它的真实模态），保存走 `PATCH /api/settings` 的 `capabilities`。
+- 「设置 → 能力模型」：七个槽位各一行（决策 / 图像 / 语音 / 音乐 / 视频 / 嵌入 / 重排），优先列同模态模型，没有就列其它模型兜底（并标注它的真实模态），保存走 `PATCH /api/settings` 的 `capabilities`。
 - 模态配色只在 `web/src/pages/models/models.css` 的 `[data-modality]` 上设一次，卡片徽标、chips、hover 边框都继承。
 
 ## 已知边界
 
-- 音乐/视频/图像生成本轮只打通了「模态 + 绑定 + 目录」，还没有对应的生成工具（各家提交/轮询协议差异大，值得单独一轮）。
+- 生成工具只实现「OpenAI 兼容」与「MiniMax 原生」两套协议；其它厂商（Suno 官方、Veo 官方、可灵官方）要各自再补一层映射，工具与页面不用改。
+- MiniMax 的 `music_generation` 付费接口自 2026-08-20 起对新用户关闭，免费档也已下线，音乐能力需要账号有额度或自托管。
 - `discover-models` 对 Anthropic 不分页（`limit=1000` 一次拿完）。
 - 上下文窗口/最大输出依赖上游返回，Jev 与部分站点为 null，前端回落 32768 / 8192。

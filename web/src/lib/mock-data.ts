@@ -32,6 +32,11 @@ export const initialSettings: AppSettings = {
   defaultProviderId: 'prov_mock', defaultModelId: 'lumen-mock', defaultPersonaId: 'persona_default', autoCompactThreshold: .72,
   compactKeepRecent: 12, memoryEnabled: true, memoryAutoExtract: false, memoryExtractEvery: 4, memoryMinImportance: 0.45, timeAwareness: true, timezone: 'Asia/Shanghai', maxTurnSteps: 12,
   workspaceRoot: null, theme: 'dark', language: 'zh-CN', telemetry: false, showReasoning: true,
+  capabilities: {
+    decision: null, image: { providerId: 'prov_minimax', modelId: 'MiniMax-H3-Image' },
+    audio: { providerId: 'prov_minimax', modelId: 'speech-2.8-hd' }, music: { providerId: 'prov_minimax', modelId: 'music-3.0' },
+    video: { providerId: 'prov_minimax', modelId: 'MiniMax-H3' }, embedding: null, rerank: null,
+  },
 };
 export function makeSession(id: string, title: string, settings = initialSettings, stamp = date()): Session {
   return { id, title, personaId: settings.defaultPersonaId, providerId: settings.defaultProviderId, modelId: settings.defaultModelId,
@@ -54,6 +59,15 @@ const providers: Provider[] = [
     models: [makeModel({ id: 'gateway-pro', displayName: 'Gateway Pro' })] },
   { id: 'prov_backup', name: '备用模型网关', kind: 'mock', enabled: true, baseUrl: 'mock://backup', apiKey: null, headers: {}, createdAt: date(), updatedAt: date(),
     models: [makeModel({ id: 'gateway-mini', displayName: 'Gateway Mini' })] },
+  // MiniMax 演示：对话 + 图像 / 视频 / 语音 / 音乐各一个，方便看「能力模型」各槽位的下拉。
+  { id: 'prov_minimax', name: 'MiniMax', kind: 'minimax', enabled: true, baseUrl: 'https://api.minimax.io/v1', apiKey: null, headers: {}, createdAt: date(), updatedAt: date(),
+    models: [
+      makeModel({ id: 'MiniMax-M3.1-Flash', displayName: 'MiniMax M3.1 Flash', contextWindow: 1000000, modality: 'chat' }),
+      makeModel({ id: 'MiniMax-H3-Image', displayName: 'MiniMax H3 Image', supportsTools: false, supportsVision: false, modality: 'image' }),
+      makeModel({ id: 'MiniMax-H3', displayName: 'MiniMax H3 Video', supportsTools: false, supportsVision: false, modality: 'video' }),
+      makeModel({ id: 'speech-2.8-hd', displayName: 'MiniMax Speech 2.8 HD', supportsTools: false, supportsVision: false, modality: 'audio' }),
+      makeModel({ id: 'music-3.0', displayName: 'MiniMax Music 3.0', supportsTools: false, supportsVision: false, modality: 'music' }),
+    ] },
 ];
 const sessions = [
   { ...makeSession('welcome', '探索 Lumen'), pinned: true },

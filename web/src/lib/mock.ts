@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, BlockDetails, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, BlockDetails, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -29,7 +29,7 @@ function applySessionInput(session: Session, input: SessionInput) {
 function saveProvider(input: ProviderInput, id = input.id ?? makeId('prov_'), isUpdate = false): Provider {
   const current = isUpdate ? find(db.providers, id, '提供商') : db.providers.find(item => item.id === id);
   const kind = input.kind ?? current?.kind ?? 'open_ai';
-  const bases = { open_ai: 'https://api.openai.com/v1', anthropic: 'https://api.anthropic.com', gemini: 'https://generativelanguage.googleapis.com/v1beta', jev: 'https://jevapi.net/api/v1', mock: 'mock://local' };
+  const bases: Record<ProviderKind, string> = { open_ai: 'https://api.openai.com/v1', anthropic: 'https://api.anthropic.com', gemini: 'https://generativelanguage.googleapis.com/v1beta', minimax: 'https://api.minimax.io/v1', jev: 'https://jevapi.net/api/v1', mock: 'mock://local' };
   const models = input.models ? input.models.filter(model => model.id.trim()).map(model => makeModel({ ...model, id: model.id.trim(), displayName: model.displayName.trim() || model.id.trim() })) : current?.models;
   if (!models?.length) throw new Error('至少保留一个有效的模型');
   const key = input.apiKey?.trim();
@@ -188,6 +188,28 @@ export const mock = {
   },
   settings: () => clone(db.settings),
   updateSettings: (input: Partial<AppSettings>) => { db.settings = { ...db.settings, ...clone(input) }; persist('settings', db.settings); return clone(db.settings); },
+  network: (): NetworkStatus => {
+    const net = db.settings.network ?? {};
+    const proxy = (net.proxy ?? '').trim();
+    return {
+      proxy,
+      noProxy: net.noProxy ?? '',
+      connectTimeoutSecs: net.connectTimeoutSecs ?? 20,
+      description: proxy ? `代理 ${proxy}` : '直连（跟随环境变量）',
+      usesProxy: Boolean(proxy),
+      envProxy: null,
+      defaultProbeUrl: 'https://api.minimax.io/v1/models',
+    };
+  },
+  testNetwork: (url?: string): NetworkProbe => ({
+    ok: true,
+    status: 401,
+    latencyMs: 620,
+    url: url?.trim() || 'https://api.minimax.io/v1/models',
+    description: db.settings.network?.proxy ? `代理 ${db.settings.network.proxy}` : '直连（跟随环境变量）',
+    usesProxy: Boolean(db.settings.network?.proxy),
+    detail: '链路已通（上游返回鉴权失败，属正常：只验证连通性）',
+  }),
   plugins: () => clone(db.plugins),
   plugin: (id: string) => clone(find(db.plugins, id, '插件')),
   installPlugin: (path: string) => {

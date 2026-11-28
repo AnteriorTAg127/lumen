@@ -9,6 +9,7 @@ pub mod health;
 pub mod knowledge;
 pub mod mcp;
 pub mod memory;
+pub mod network;
 pub mod personas;
 pub mod plugins;
 pub mod providers;
@@ -44,6 +45,7 @@ pub fn protected_router() -> Router<Arc<AppState>> {
         .merge(stats::router())
         .merge(memory::router())
         .merge(mcp::router())
+        .merge(network::router())
         .merge(plugins::router())
         .merge(tools::router())
         .merge(settings::router())

@@ -1,7 +1,7 @@
 // Wire DTOs: docs/API.md, TypeScript 类型附录。
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type IsoUtc = string;
-export type ProviderKind = 'open_ai' | 'anthropic' | 'gemini' | 'jev' | 'mock';
+export type ProviderKind = 'open_ai' | 'anthropic' | 'gemini' | 'minimax' | 'jev' | 'mock';
 export type ApprovalMode = 'auto' | 'ask' | 'read_only';
 export type ApprovalDecision = 'approve' | 'deny' | 'always_allow';
 export type MemoryScope = 'off' | 'session' | 'global';
@@ -176,7 +176,32 @@ export interface KnowledgeSettings {
 export interface ModelBinding { providerId: string; modelId: string }
 export interface CapabilitySettings {
   decision: ModelBinding | null; music: ModelBinding | null; video: ModelBinding | null;
-  image: ModelBinding | null; embedding: ModelBinding | null; rerank: ModelBinding | null;
+  image: ModelBinding | null; audio: ModelBinding | null; embedding: ModelBinding | null; rerank: ModelBinding | null;
+}
+export interface NetworkSettings {
+  proxy?: string | null;
+  noProxy?: string | null;
+  connectTimeoutSecs?: number | null;
+}
+/** `GET /api/network` 的实时状态：设置 + 进程里真正生效的客户端。 */
+export interface NetworkStatus {
+  proxy: string;
+  noProxy: string;
+  connectTimeoutSecs: number;
+  description: string;
+  usesProxy: boolean;
+  envProxy: string | null;
+  defaultProbeUrl: string;
+}
+export interface NetworkProbe {
+  ok: boolean;
+  status: number;
+  latencyMs: number;
+  url: string;
+  description: string;
+  usesProxy: boolean;
+  detail?: string;
+  error?: string;
 }
 export interface AppSettings {
   defaultProviderId: string | null; defaultModelId: string | null; defaultPersonaId: string | null;
@@ -186,6 +211,7 @@ export interface AppSettings {
   theme: string; language: string; telemetry: boolean; showReasoning: boolean;
   knowledge?: KnowledgeSettings;
   capabilities?: CapabilitySettings;
+  network?: NetworkSettings;
 }
 export interface MessageHit {
   messageId: string; sessionId: string; sessionTitle: string; seq: number; role: string;

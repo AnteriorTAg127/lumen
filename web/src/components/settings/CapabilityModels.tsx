@@ -1,4 +1,4 @@
-import { BrainCircuit, Image, Music4, Shapes, Sparkles, Video, Waves } from 'lucide-react';
+import { BrainCircuit, Image, Music4, Shapes, Sparkles, Video, Volume2, Waves } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { api } from '../../lib/api';
 import type { AppSettings, CapabilitySettings, ModelBinding, ModelModality, ModelRow } from '../../lib/types';
@@ -9,6 +9,7 @@ type Slot = { key: keyof CapabilitySettings; modality: ModelModality; label: str
 const slots: Slot[] = [
   { key: 'decision', modality: 'decision', label: '决策模型', hint: '一次性判断：给状态和问题，返回是非 / 分类 / 评分。适合做任务分流、优先级判定。', icon: BrainCircuit },
   { key: 'image', modality: 'image', label: '图像模型', hint: '文生图、图生图、图像编辑。', icon: Image },
+  { key: 'audio', modality: 'audio', label: '语音合成', hint: '给 audio_generate 用：把文字读成音频（TTS）。', icon: Volume2 },
   { key: 'music', modality: 'music', label: '音乐模型', hint: '按描述生成音乐或歌曲片段。', icon: Music4 },
   { key: 'video', modality: 'video', label: '视频模型', hint: '文生视频、首尾帧、镜头重绘。', icon: Video },
   { key: 'embedding', modality: 'embedding', label: '嵌入模型', hint: '文档与记忆向量化；知识库面板里的远程嵌入开关会同步这一项。', icon: Shapes },
@@ -75,7 +76,7 @@ function CapabilityForm({ initial, models, onSaved }: { initial: AppSettings; mo
 
   return <form className="page-card settings-form" onSubmit={event => { event.preventDefault(); void save(); }}>
     <h2><Sparkles size={16}/> 能力模型</h2>
-    <p className="settings-hint">对话以外的活交给专门的模型：决策只回判断，音乐/视频/图像各自生成，嵌入负责向量化。留空表示不启用该能力。当前可选 {models.length} 个模型，其中非对话模型 {models.length - (grouped.get('chat')?.length ?? 0)} 个。</p>
+    <p className="settings-hint">对话以外的活交给专门的模型：决策只回判断，图像/语音/音乐/视频各自生成，嵌入负责向量化，重排负责精排。留空表示不启用该能力。当前可选 {models.length} 个模型，其中非对话模型 {models.length - (grouped.get('chat')?.length ?? 0)} 个。</p>
     <fieldset className="settings-fields" disabled={action.busy}>
       {slots.map(({ key, modality, label, hint, icon: Icon }) => {
         const binding = draft[key];
@@ -108,7 +109,8 @@ function CapabilityForm({ initial, models, onSaved }: { initial: AppSettings; mo
 
 function normalize(value?: CapabilitySettings): CapabilitySettings {
   return {
-    decision: value?.decision ?? null, music: value?.music ?? null, video: value?.video ?? null,
-    image: value?.image ?? null, embedding: value?.embedding ?? null, rerank: value?.rerank ?? null,
+    decision: value?.decision ?? null, image: value?.image ?? null, audio: value?.audio ?? null,
+    music: value?.music ?? null, video: value?.video ?? null,
+    embedding: value?.embedding ?? null, rerank: value?.rerank ?? null,
   };
 }

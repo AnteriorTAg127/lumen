@@ -129,3 +129,5 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 | memory-knowledge.md | 待确认 |
 | cost-reliability.md | 待确认 |
 | M11 技能与生成能力（R） | ✅ 已完成（`v0.11.0-r`） | 磁盘型技能库（`<data_dir>/skills/<name>/SKILL.md`、frontmatter、原子写、路径穿越拦截、256 KiB 上限）、`skill_list`/`skill_read`/`skill_write`/`skill_delete` 四工具（写删走审批）、技能清单注入 `<runtime_state>`（不击穿前缀缓存）、`/skills` 页面、图像/音乐/视频生成适配器与三个工具（按能力槽位绑定、b64 落盘 `workspace/generated/`）；smoke 178 项 |
+
+| M12 生成协议与出网代理（U） | ✅ 已完成（`v0.12.0-u`） | 生成协议按提供商类别分派（OpenAI 兼容 / MiniMax 原生）：图像、语音（`audio_generate`）、音乐、视频四类，含 H3 家族模型发现、hex 音频解码、`resolution`/`ratio` 兜底；`settings.network` 运行时可换代理（http/https/socks5、直连互斥、`noProxy` 名单），`GET /api/network`、`POST /api/network/test` 与设置页「网络与代理」面板；技能读写不再走审批；smoke 183 项 |
