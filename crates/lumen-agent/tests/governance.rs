@@ -366,7 +366,10 @@ async fn cumulative_usage_exceeding_budget_stops_before_text_and_settles() {
     .unwrap_err();
     mock.abort();
     assert!(mock.await.unwrap_err().is_cancelled());
-    assert!(error.to_string().contains("生成过程中"), "实际错误：{error}");
+    assert!(
+        error.to_string().contains("生成过程中"),
+        "实际错误：{error}"
+    );
     while let Some(event) = rx.recv().await {
         assert!(!matches!(event, ChatEvent::TextDelta { .. }));
     }

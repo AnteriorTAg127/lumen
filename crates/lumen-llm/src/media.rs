@@ -2,11 +2,47 @@
 //!
 //! 音乐与视频厂商的接口细节五花八门，但同步形状基本收敛成两条：
 //! 提交后直接给结果，或给一个任务 id 再查状态。这里按这个共识实现，
-//! 不绑定任何一家；字段别名（`video_url` / `audio_url` 等）只是容错。
+//! 不绑定任何一家；字段别名只是容错，不改变提交请求的形状。
+//!
+//! # 支持的字段形状
+//!
+//! 结果字段按下面的优先级依次尝试，全部缺失才报「无法识别的生成响应」：
+//!
+//! | 优先级 | 类别 | 字段 |
+//! | --- | --- | --- |
+//! | 1 | 外链 | `url` `audio_url` `video_url` `output_url` `download_url` `file_url` `result_url` `link`（值可以是字符串，也可以是 `{url}` / `{href}` 对象） |
+//! | 2 | base64 | `b64_json` `b64` `base64` `audio_base64` `video_base64` `data_base64`，外加 Veo/Vertex 的 `bytesBase64Encoded`；`data:...;base64,` 前缀会先剥掉再解码 |
+//! | 3 | 容器 | 顶层对象、`data`（对象，或数组取第一个有结果的元素）、`data.result`、`data.output`、`output`、`result`、`artifacts`（数组取第一个）、`artifacts[0].base64`、Kling 的 `data.task_result`、Veo 的 `response.videos` |
+//!
+//! 容器下探最多 4 层（`data.task_result.videos[0]` 正好是 3 层），是定长递归，
+//! 不做无界遍历：只认上面列出的容器键，任意层级里出现 `url` 之类的键才收。
+//!
+//! 任务态字段：
+//!
+//! | 用途 | 字段 |
+//! | --- | --- |
+//! | 任务 id | `id` `task_id` `taskId` `job_id` `jobId` `prediction_id` `request_id`（同样支持套在 `data` 里） |
+//! | 状态 | `status` `state` `task_status`（取值统一归一小写）；Veo 风格用布尔 `done` |
+//! | 成功态 | `succeeded` `success` `succeed` `completed` `completed_ok` `done` `finished` `ready`，或 `done == true` |
+//! | 失败态 | `failed` `error` `cancelled` `canceled` `rejected` `timeout`，或信封 `code` 非 0；文案取 `error` / `message` / `failure_reason` / `detail` 里第一个非空值 |
+//! | 其它 | 一律当「进行中」继续轮询（不认识的字符串会 `tracing::debug!` 记一次原值） |
+//!
+//! 轮询间隔 3 秒、上限 100 次；单次轮询返回 5xx 会先重试这一跳（最多 3 次，
+//! 0.5s/1s/1.5s 线性退避），连续 3 次重试都失败才抛错——偶发 502 不会被当成任务失败。
+//!
+//! # 已知不支持
+//!
+//! - 需要额外私有签名头（AWS SigV4、各类 `X-Signature`）或 cookie 会话的上游：
+//!   只能通过提供商的自定义 header 传固定值，无法按请求现算签名。
+//! - websocket / SSE 推流式进度：这里只做 HTTP 轮询。
+//! - 二段式接口（先换临时 token 再带 token 取结果）。
+//! - Veo 只回 `{"name":"operations/xxx"}` 且 `done` 缺省时不轮询：`name` 不是任务 id，
+//!   拼接出来的 `.../operations/xxx` 并不是各家通用的查询地址。
 
 use std::time::Duration;
 
 use base64::Engine as _;
+use lumen_core::error::FailureKind;
 use lumen_core::models::{Provider, ProviderKind};
 use lumen_core::{Error, Result};
 use serde_json::{json, Value};
@@ -23,6 +59,94 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(60);
 /// 轮询间隔与上限：3 秒 × 100 次 ≈ 5 分钟，覆盖绝大多数音乐/视频任务。
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_POLLS: usize = 100;
+/// 单次轮询遇到 5xx 的重试次数：连续失败超过这个数才把错误抛出去。
+const POLL_RETRIES: u32 = 3;
+/// 5xx 重试的起跳等待，按次数线性退避（0.5s / 1s / 1.5s）。
+const POLL_RETRY_DELAY: Duration = Duration::from_millis(500);
+/// 容器下探深度上限：`data.task_result.videos[0]` 是 3 层，留一层余量。
+const MAX_DEPTH: usize = 4;
+
+/// 外链字段，按优先级排列：先找现成链接，省一次 base64 解码。
+const URL_KEYS: &[&str] = &[
+    "url",
+    "audio_url",
+    "video_url",
+    "output_url",
+    "download_url",
+    "file_url",
+    "result_url",
+    "link",
+];
+
+/// 内联 base64 字段。
+const BASE64_KEYS: &[&str] = &[
+    "b64_json",
+    "b64",
+    "base64",
+    "audio_base64",
+    "video_base64",
+    "data_base64",
+    // Veo / Vertex：`response.videos[0].bytesBase64Encoded`
+    "bytesBase64Encoded",
+    "bytes_base64_encoded",
+];
+
+/// 同一层里声明的 MIME（Veo 会跟 base64 一起给）。
+const MIME_KEYS: &[&str] = &["mime_type", "mimeType", "content_type", "contentType"];
+
+/// 已知容器键：只有这些字段会被下探，避免在任意对象里瞎翻。
+const CONTAINER_KEYS: &[&str] = &[
+    "data",
+    "result",
+    "output",
+    "task_result",
+    "artifacts",
+    "response",
+    "videos",
+    "audios",
+    "generations",
+    "results",
+    "items",
+    "files",
+    "outputs",
+];
+
+/// 任务 id 字段（可套在 `data` 里）。
+const TASK_ID_KEYS: &[&str] = &[
+    "id",
+    "task_id",
+    "taskId",
+    "job_id",
+    "jobId",
+    "prediction_id",
+    "request_id",
+];
+
+/// 状态字段，取值统一归一小写后比对。
+const STATUS_KEYS: &[&str] = &["status", "state", "task_status", "taskStatus"];
+
+const SUCCESS_STATES: &[&str] = &[
+    "succeeded",
+    "success",
+    "succeed",
+    "succeeds",
+    "completed",
+    "completed_ok",
+    "done",
+    "finished",
+    "ready",
+];
+
+const FAILURE_STATES: &[&str] = &[
+    "failed",
+    "failure",
+    "error",
+    "cancelled",
+    "canceled",
+    "rejected",
+    "timeout",
+    "expired",
+];
 
 /// 生成哪一类媒体；只影响端点段名与文案。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,122 +286,252 @@ fn poll_url(submit_url: &reqwest::Url, task_id: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
+/// 一条响应属于哪个阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// 明确成功，或 `done == true`。
+    Success,
+    /// 明确失败。
+    Failure,
+    /// 中间态：`queued` / `processing` 之类，以及所有不认识的字符串。
+    Pending,
+    /// 响应里根本没有状态字段。
+    Unknown,
+}
+
 /// 一次响应的归类结果。
 struct Outcome {
     media: Option<GeneratedMedia>,
     task_id: Option<String>,
-    /// 失败原因（`failed` / `error` 状态或上游 error 信封）。
+    /// 失败原因（失败状态、非 0 的 `code` 或上游 error 信封）。
     error: Option<String>,
+    /// 归一后的小写状态；`None` 表示响应里没有状态字段。
+    status: Option<String>,
 }
 
 fn read(raw: &Value) -> Result<Outcome> {
     let status = status_of(raw);
-    let failure = matches!(
-        status.as_str(),
-        "failed" | "failure" | "error" | "cancelled" | "canceled" | "expired" | "rejected"
-    );
-    // 失败状态的响应里不应该再有可用结果，先判失败再取图，避免把占位物当成品。
-    let error = if failure {
-        Some(failure_message(raw))
+    let stage = stage_of(status.as_deref(), raw);
+    // 失败判定的优先级：信封码 > 状态字段 > 单独出现的 error 对象（Veo 的
+    // `{"done":true,"error":{...}}` 就靠这一条才不会掉进「无法识别」）。
+    let error = if let Some(code) = code_of(raw).filter(|code| code_failed(code)) {
+        Some(failure_message(raw, Some(&code)))
+    } else if stage == Stage::Failure {
+        Some(failure_message(raw, None))
     } else {
-        None
+        raw.get("error")
+            .filter(|value| !value.is_null())
+            .and_then(text_of)
+            .map(|text| truncate(text, 300))
     };
-    let media = if failure { None } else { media_of(raw)? };
+    // 失败状态的响应里不应该再有可用结果，先判失败再取媒体，避免把占位物当成品。
+    let media = if error.is_some() {
+        None
+    } else {
+        media_of(raw)?
+    };
     Ok(Outcome {
         media,
         task_id: task_id_of(raw),
         error,
+        status,
     })
 }
 
-fn status_of(raw: &Value) -> String {
-    ["status", "state", "task_status", "taskStatus"]
-        .iter()
-        .find_map(|key| raw.get(*key).and_then(Value::as_str))
-        .or_else(|| {
-            raw.get("data")
-                .and_then(|data| data.get("status"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or_default()
-        .to_ascii_lowercase()
+/// 状态原文（小写），先看顶层再看 `data`。
+fn status_of(raw: &Value) -> Option<String> {
+    fn pick(node: &Value) -> Option<String> {
+        STATUS_KEYS
+            .iter()
+            .find_map(|key| node.get(*key).and_then(Value::as_str))
+            .map(|text| text.trim().to_ascii_lowercase())
+            .filter(|text| !text.is_empty())
+    }
+    pick(raw).or_else(|| raw.get("data").and_then(pick))
+}
+
+fn stage_of(status: Option<&str>, raw: &Value) -> Stage {
+    if let Some(status) = status {
+        if SUCCESS_STATES.contains(&status) {
+            return Stage::Success;
+        }
+        if FAILURE_STATES.contains(&status) {
+            return Stage::Failure;
+        }
+        // 不认识的字符串不当失败：厂商各自发明状态名，继续轮询比误报更有用。
+        tracing::debug!(status, "媒体任务状态未识别，按进行中继续轮询");
+        return Stage::Pending;
+    }
+    match done_flag(raw) {
+        Some(true) => Stage::Success,
+        Some(false) => Stage::Pending,
+        None => Stage::Unknown,
+    }
+}
+
+/// Veo / Vertex 风格：没有状态字符串，只有布尔 `done`。
+fn done_flag(raw: &Value) -> Option<bool> {
+    let pick = |node: &Value| node.get("done").and_then(Value::as_bool);
+    pick(raw).or_else(|| raw.get("data").and_then(pick))
+}
+
+/// Kling 风格的信封码：`code` 出现且非 0 时整条响应按失败处理。
+fn code_of(raw: &Value) -> Option<String> {
+    let value = raw
+        .get("code")
+        .or_else(|| raw.get("data").and_then(|data| data.get("code")))?;
+    let text = match value {
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.trim().to_ascii_lowercase(),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+fn code_failed(code: &str) -> bool {
+    !matches!(
+        code,
+        "0" | "0.0" | "200" | "ok" | "success" | "succeed" | "succeeded"
+    )
 }
 
 fn task_id_of(raw: &Value) -> Option<String> {
-    let own = ["id", "task_id", "taskId"]
-        .iter()
-        .find_map(|key| raw.get(*key).and_then(Value::as_str));
-    own.or_else(|| {
-        raw.get("data").and_then(|data| {
-            ["id", "task_id", "taskId"]
-                .iter()
-                .find_map(|key| data.get(*key).and_then(Value::as_str))
+    fn pick(node: &Value) -> Option<String> {
+        TASK_ID_KEYS.iter().find_map(|key| {
+            let value = node.get(*key)?;
+            let text = match value {
+                Value::String(text) => text.trim().to_string(),
+                Value::Number(number) => number.to_string(),
+                _ => return None,
+            };
+            (!text.is_empty()).then_some(text)
         })
-    })
-    .map(str::trim)
-    .filter(|id| !id.is_empty())
-    .map(str::to_owned)
+    }
+    pick(raw).or_else(|| raw.get("data").and_then(pick))
 }
 
-/// 从响应里捞第一个可用结果：先看 `data`，再看 `output` / `result`，最后看顶层。
+/// 从响应里捞第一个可用结果。
 fn media_of(raw: &Value) -> Result<Option<GeneratedMedia>> {
-    let holders = [
-        Some(raw),
-        raw.get("data"),
-        raw.get("output"),
-        raw.get("result"),
-    ];
-    for holder in holders.into_iter().flatten() {
-        if let Some(items) = holder.as_array() {
-            for item in items {
-                if let Some(media) = media_from(item, raw)? {
+    pick_media(raw, 0, raw)
+}
+
+/// 走到哪一层就在那一层找字段；没找到再下探已知容器（最多 [`MAX_DEPTH`] 层）。
+fn pick_media(node: &Value, depth: usize, raw: &Value) -> Result<Option<GeneratedMedia>> {
+    if depth > MAX_DEPTH {
+        return Ok(None);
+    }
+    match node {
+        Value::Object(_) => {
+            if let Some(media) = media_direct(node, raw)? {
+                return Ok(Some(media));
+            }
+            for key in CONTAINER_KEYS {
+                let Some(child) = node.get(*key) else {
+                    continue;
+                };
+                // 容器字段只认对象/数组；字符串交给同层的外链键处理。
+                if !(child.is_object() || child.is_array()) {
+                    continue;
+                }
+                if let Some(media) = pick_media(child, depth + 1, raw)? {
                     return Ok(Some(media));
                 }
             }
-            continue;
+            Ok(None)
         }
-        if let Some(media) = media_from(holder, raw)? {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(media) = pick_media(item, depth + 1, raw)? {
+                    return Ok(Some(media));
+                }
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// 在当前这一层找结果：外链优先，其次 base64。
+fn media_direct(node: &Value, raw: &Value) -> Result<Option<GeneratedMedia>> {
+    for key in URL_KEYS {
+        let Some(link) = node.get(*key).and_then(link_of) else {
+            continue;
+        };
+        return Ok(Some(media_from_link(&link, node, raw)?));
+    }
+    for key in BASE64_KEYS {
+        let Some(payload) = node.get(*key).and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(media) = media_from_base64(payload, node, raw)? {
             return Ok(Some(media));
         }
     }
     Ok(None)
 }
 
-fn media_from(item: &Value, raw: &Value) -> Result<Option<GeneratedMedia>> {
-    if let Some(payload) = ["b64_json", "b64", "audio_base64", "video_base64", "base64"]
-        .iter()
-        .find_map(|key| item.get(*key).and_then(Value::as_str))
-    {
-        return Ok(Some(GeneratedMedia {
-            url: None,
-            bytes: Some(decode_base64(payload)?),
-            mime: None,
-            meta: meta_of(raw),
-        }));
-    }
-    let Some(url) = ["url", "video_url", "audio_url", "music_url"]
-        .iter()
-        .find_map(|key| item.get(*key).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-    else {
-        return Ok(None);
+/// 外链字段的取值：字符串，或 `{url}` / `{href}` 小对象。
+fn link_of(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(text) => text.trim(),
+        Value::Object(_) => ["url", "href", "src"]
+            .iter()
+            .find_map(|key| value.get(*key).and_then(Value::as_str))
+            .map(str::trim)?,
+        _ => return None,
     };
-    if url.starts_with("data:") {
-        let (mime, payload) = split_data_url(url, "");
-        return Ok(Some(GeneratedMedia {
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn media_from_link(link: &str, node: &Value, raw: &Value) -> Result<GeneratedMedia> {
+    if link.starts_with("data:") {
+        let (mime, payload) = split_data_url(link, "");
+        let mime = if mime.is_empty() {
+            mime_of(node)
+        } else {
+            Some(mime)
+        };
+        return Ok(GeneratedMedia {
             url: None,
             bytes: Some(decode_base64(&payload)?),
-            mime: (!mime.is_empty()).then_some(mime),
+            mime,
             meta: meta_of(raw),
-        }));
+        });
     }
-    Ok(Some(GeneratedMedia {
-        url: Some(url.to_string()),
+    Ok(GeneratedMedia {
+        url: Some(link.to_string()),
         bytes: None,
         mime: None,
         meta: meta_of(raw),
+    })
+}
+
+fn media_from_base64(payload: &str, node: &Value, raw: &Value) -> Result<Option<GeneratedMedia>> {
+    let (mime, payload) = split_data_url(payload, "");
+    if payload.trim().is_empty() {
+        return Ok(None);
+    }
+    let bytes = decode_base64(&payload)?;
+    let mime = if mime.is_empty() {
+        mime_of(node)
+    } else {
+        Some(mime)
+    };
+    Ok(Some(GeneratedMedia {
+        url: None,
+        bytes: Some(bytes),
+        mime,
+        meta: meta_of(raw),
     }))
+}
+
+fn mime_of(node: &Value) -> Option<String> {
+    MIME_KEYS
+        .iter()
+        .find_map(|key| node.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty())
+        .map(str::to_owned)
 }
 
 fn decode_base64(payload: &str) -> Result<Vec<u8>> {
@@ -289,32 +543,61 @@ fn decode_base64(payload: &str) -> Result<Vec<u8>> {
         .map_err(|err| Error::provider(format!("媒体 base64 解码失败：{err}")))
 }
 
-fn failure_message(raw: &Value) -> String {
-    let candidates = [
-        raw.get("error"),
-        raw.get("message"),
-        raw.get("msg"),
-        raw.pointer("/data/error"),
-        raw.pointer("/data/message"),
-    ];
-    for candidate in candidates.into_iter().flatten() {
-        match candidate {
-            Value::String(text) if !text.trim().is_empty() => {
-                return truncate(text.trim(), 300);
-            }
-            Value::Object(_) => {
-                if let Some(text) = ["message", "msg", "detail", "reason"]
-                    .iter()
-                    .find_map(|key| candidate.get(*key).and_then(Value::as_str))
-                    .filter(|text| !text.trim().is_empty())
-                {
-                    return truncate(text.trim(), 300);
-                }
-            }
-            _ => {}
-        }
+/// 失败文案：`error` / `message` / `failure_reason` / `detail` 里第一个非空值。
+fn failure_message(raw: &Value, code: Option<&str>) -> String {
+    if let Some(text) = [
+        "error",
+        "message",
+        "failure_reason",
+        "detail",
+        "msg",
+        "reason",
+    ]
+    .iter()
+    .find_map(|key| raw.get(*key).and_then(text_of))
+    .or_else(|| {
+        raw.get("data").and_then(|data| {
+            [
+                "error",
+                "message",
+                "failure_reason",
+                "detail",
+                "msg",
+                "reason",
+            ]
+            .iter()
+            .find_map(|key| data.get(*key).and_then(text_of))
+        })
+    }) {
+        return truncate(text, 300);
     }
-    "上游未说明原因".to_string()
+    match code {
+        Some(code) => format!("上游返回 code={code}，未给出失败原因"),
+        None => "上游未说明原因".to_string(),
+    }
+}
+
+/// 字符串直接取；`{"error":{"message":...}}` 这类对象取第一个像消息的字段。
+fn text_of(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            (!text.is_empty()).then_some(text)
+        }
+        Value::Object(_) => [
+            "message",
+            "msg",
+            "detail",
+            "reason",
+            "failure_reason",
+            "error",
+        ]
+        .iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty()),
+        _ => None,
+    }
 }
 
 fn unknown_shape(raw: &Value) -> Error {
@@ -333,7 +616,7 @@ async fn poll(
     let mut last_status = String::new();
     for _ in 0..MAX_POLLS {
         tokio::time::sleep(POLL_INTERVAL).await;
-        let raw = get_json(&url, provider, model).await?;
+        let raw = fetch_status(&url, provider, model, task_id).await?;
         let outcome = read(&raw)?;
         if let Some(message) = outcome.error {
             return Err(Error::provider(format!(
@@ -344,7 +627,7 @@ async fn poll(
         if let Some(media) = outcome.media {
             return Ok(media);
         }
-        last_status = status_of(&raw);
+        last_status = outcome.status.unwrap_or_default();
     }
     let status = if last_status.is_empty() {
         "未完成"
@@ -355,6 +638,45 @@ async fn poll(
         "{}生成超时：约 5 分钟内任务 {task_id} 一直是 {status}，稍后到服务商控制台查看结果",
         kind.label()
     )))
+}
+
+/// 查一次状态；5xx 属于上游抖动，重试这一次轮询而不是把任务判失败。
+async fn fetch_status(
+    url: &reqwest::Url,
+    provider: &Provider,
+    model: &str,
+    task_id: &str,
+) -> Result<Value> {
+    let mut attempt = 0u32;
+    loop {
+        match get_json(url, provider, model).await {
+            Ok(raw) => return Ok(raw),
+            Err(err) if attempt < POLL_RETRIES && is_transient(&err) => {
+                attempt += 1;
+                tracing::debug!(
+                    attempt,
+                    task = task_id,
+                    error = %err,
+                    "媒体任务轮询遇到上游临时错误，重试"
+                );
+                tokio::time::sleep(POLL_RETRY_DELAY * attempt).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// 5xx（或分类为服务端错误）才算可重试；鉴权、参数、404 直接抛。
+fn is_transient(err: &Error) -> bool {
+    match err {
+        Error::Upstream(failure) => {
+            failure.kind == FailureKind::ServerError
+                || failure
+                    .status
+                    .is_some_and(|status| (500..600).contains(&status))
+        }
+        _ => false,
+    }
 }
 
 async fn post_json(
@@ -410,10 +732,7 @@ fn meta_of(raw: &Value) -> Value {
         match value {
             Value::Object(map) => {
                 for (key, item) in map.iter_mut() {
-                    if matches!(
-                        key.as_str(),
-                        "b64_json" | "b64" | "audio_base64" | "video_base64" | "base64"
-                    ) {
+                    if BASE64_KEYS.contains(&key.as_str()) {
                         *item = json!("<base64 已省略>");
                     } else {
                         scrub(item);

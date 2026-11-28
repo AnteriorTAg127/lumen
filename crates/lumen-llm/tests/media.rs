@@ -65,6 +65,14 @@ fn json_response(body: &str) -> String {
     )
 }
 
+/// 非 200 响应：用来验证「轮询偶发 5xx 要重试」。
+fn http_error(status: u16, reason: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 fn provider(kind: ProviderKind, base_url: String) -> Provider {
     Provider {
         id: "prov_test".into(),
@@ -221,4 +229,181 @@ async fn non_openai_provider_is_config_error() {
     .expect_err("非 OpenAI 兼容提供商必须报配置错误");
     assert_eq!(err.code(), "config_error");
     assert!(err.to_string().contains("open_ai"), "错误文案：{err}");
+}
+
+// ---------------------------------------------------------------------------
+// 厂商字段形状：Suno / Veo / Kling 与轮询重试
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn suno_style_audio_url_is_recognised() {
+    let body = r#"{"id":"abc","status":"completed","audio_url":"https://x/y.mp3"}"#;
+    let (port, handle) = serve_sequence(vec![json_response(body)]).await;
+
+    let media = generate_media(
+        &provider(ProviderKind::OpenAi, format!("http://127.0.0.1:{port}/v1")),
+        MediaKind::Music,
+        "music-1",
+        request("city pop"),
+    )
+    .await
+    .expect("Suno 风格应能直接取到 audio_url");
+
+    assert_eq!(media.url.as_deref(), Some("https://x/y.mp3"));
+    assert!(media.bytes.is_none());
+    assert_eq!(media.meta["status"], "completed");
+    assert_eq!(
+        handle.await.expect("服务器任务").len(),
+        1,
+        "同步结果不该再轮询"
+    );
+}
+
+#[tokio::test]
+async fn veo_style_done_flag_yields_inline_bytes() {
+    // Veo / Vertex：没有 status 字符串，只有布尔 done，视频放在
+    // response.videos[0].bytesBase64Encoded；`aGVsbG8=` 是 "hello"。
+    let body = r#"{"name":"operations/1","done":true,"response":{"videos":[{"bytesBase64Encoded":"aGVsbG8=","mimeType":"video/mp4"}]}}"#;
+    let (port, handle) = serve_sequence(vec![json_response(body)]).await;
+
+    let media = generate_media(
+        &provider(ProviderKind::OpenAi, format!("http://127.0.0.1:{port}/v1")),
+        MediaKind::Video,
+        "veo-1",
+        request("海浪"),
+    )
+    .await
+    .expect("done=true 应视为成功");
+
+    assert!(media.url.is_none(), "内联结果不该被当成外链");
+    assert_eq!(media.bytes.as_deref(), Some(&b"hello"[..]));
+    assert_eq!(media.mime.as_deref(), Some("video/mp4"));
+    assert_eq!(
+        media.meta["response"]["videos"][0]["bytesBase64Encoded"], "<base64 已省略>",
+        "meta 里不该带原始 base64"
+    );
+    assert_eq!(
+        handle.await.expect("服务器任务").len(),
+        1,
+        "done=true 不该再轮询"
+    );
+}
+
+#[tokio::test]
+async fn kling_style_task_result_nested_url_is_recognised() {
+    let body = r#"{"code":0,"data":{"task_id":"t1","task_status":"succeed","task_result":{"videos":[{"url":"https://cdn.test/kling.mp4"}]}}}"#;
+    let (port, handle) = serve_sequence(vec![json_response(body)]).await;
+
+    let media = generate_media(
+        &provider(ProviderKind::OpenAi, format!("http://127.0.0.1:{port}/v1")),
+        MediaKind::Video,
+        "kling-1",
+        request("霓虹夜市"),
+    )
+    .await
+    .expect("Kling 的 data.task_result.videos[0].url 应能取到");
+
+    assert_eq!(media.url.as_deref(), Some("https://cdn.test/kling.mp4"));
+    assert!(media.bytes.is_none());
+    assert_eq!(media.meta["code"], 0);
+    assert_eq!(
+        handle.await.expect("服务器任务").len(),
+        1,
+        "code=0 且带回结果时不该再轮询"
+    );
+}
+
+#[tokio::test]
+async fn poll_retries_once_after_502() {
+    let (port, handle) = serve_sequence(vec![
+        json_response(r#"{"id":"task-r","status":"processing"}"#),
+        http_error(502, "Bad Gateway", r#"{"error":{"message":"upstream hiccup"}}"#),
+        json_response(
+            r#"{"id":"task-r","status":"completed","data":{"video_url":"https://cdn.test/retry.mp4"}}"#,
+        ),
+    ])
+    .await;
+
+    let media = generate_media(
+        &provider(ProviderKind::OpenAi, format!("http://127.0.0.1:{port}/v1")),
+        MediaKind::Video,
+        "video-1",
+        request("雨夜街道"),
+    )
+    .await
+    .expect("一次 502 不该把任务判失败");
+
+    assert_eq!(media.url.as_deref(), Some("https://cdn.test/retry.mp4"));
+    let requests = handle.await.expect("服务器任务");
+    assert_eq!(requests.len(), 3, "提交 + 502 轮询 + 重试轮询");
+    assert!(
+        requests[1].starts_with("GET /v1/videos/generations/task-r "),
+        "第一次轮询：{}",
+        requests[1]
+    );
+    assert!(
+        requests[2].starts_with("GET /v1/videos/generations/task-r "),
+        "重试仍在同一个任务地址：{}",
+        requests[2]
+    );
+}
+
+#[tokio::test]
+async fn failed_status_reports_failure_reason() {
+    let body = r#"{"id":"t-fail","status":"failed","failure_reason":"音色克隆需要先实名认证"}"#;
+    let (port, _handle) = serve_sequence(vec![json_response(body)]).await;
+
+    let err = generate_media(
+        &provider(ProviderKind::OpenAi, format!("http://127.0.0.1:{port}/v1")),
+        MediaKind::Music,
+        "music-1",
+        request("写首歌"),
+    )
+    .await
+    .expect_err("failed 状态必须报错");
+    let text = err.to_string();
+    assert!(text.contains("音乐生成失败"), "错误文案：{text}");
+    assert!(text.contains("音色克隆需要先实名认证"), "错误文案：{text}");
+}
+
+#[tokio::test]
+async fn non_zero_envelope_code_is_failure_with_message() {
+    let body = r#"{"code":1001,"message":"账户余额不足"}"#;
+    let (port, _handle) = serve_sequence(vec![json_response(body)]).await;
+
+    let err = generate_media(
+        &provider(ProviderKind::OpenAi, format!("http://127.0.0.1:{port}/v1")),
+        MediaKind::Video,
+        "video-1",
+        request("日出"),
+    )
+    .await
+    .expect_err("code 非 0 必须报错");
+    let text = err.to_string();
+    assert!(text.contains("视频生成失败"), "错误文案：{text}");
+    assert!(text.contains("账户余额不足"), "错误文案：{text}");
+}
+
+#[tokio::test]
+async fn unknown_status_string_keeps_polling() {
+    // 厂商各自发明状态名：不认识的字符串当「进行中」，不能当成功也不能当失败。
+    let (port, handle) = serve_sequence(vec![
+        json_response(r#"{"id":"task-u","status":"grooving"}"#),
+        json_response(
+            r#"{"id":"task-u","status":"succeeded","data":{"audio_url":"https://cdn.test/late.mp3"}}"#,
+        ),
+    ])
+    .await;
+
+    let media = generate_media(
+        &provider(ProviderKind::OpenAi, format!("http://127.0.0.1:{port}/v1")),
+        MediaKind::Music,
+        "music-1",
+        request("late night jazz"),
+    )
+    .await
+    .expect("未知状态应继续轮询到成功");
+
+    assert_eq!(media.url.as_deref(), Some("https://cdn.test/late.mp3"));
+    assert_eq!(handle.await.expect("服务器任务").len(), 2, "应再轮询一次");
 }
