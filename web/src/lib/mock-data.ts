@@ -30,7 +30,7 @@ export function makePersona(id: string, name: string, systemPrompt: string): Per
 }
 export const initialSettings: AppSettings = {
   defaultProviderId: 'prov_mock', defaultModelId: 'lumen-mock', defaultPersonaId: 'persona_default', autoCompactThreshold: .72,
-  compactKeepRecent: 12, memoryEnabled: true, memoryAutoExtract: false, timeAwareness: true, timezone: 'Asia/Shanghai', maxTurnSteps: 12,
+  compactKeepRecent: 12, memoryEnabled: true, memoryAutoExtract: false, memoryExtractEvery: 4, memoryMinImportance: 0.45, timeAwareness: true, timezone: 'Asia/Shanghai', maxTurnSteps: 12,
   workspaceRoot: null, theme: 'dark', language: 'zh-CN', telemetry: false, showReasoning: true,
 };
 export function makeSession(id: string, title: string, settings = initialSettings, stamp = date()): Session {

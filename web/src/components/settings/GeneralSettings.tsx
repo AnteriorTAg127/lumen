@@ -85,6 +85,12 @@ function GeneralForm({ initial, models, personas, theme, onTheme, onSettingsChan
         <label className="field">保留最近消息<input type="number" required min="0" max="4294967295" value={Number.isNaN(draft.compactKeepRecent) ? '' : draft.compactKeepRecent} onChange={event => edit({ compactKeepRecent: event.target.valueAsNumber })}/></label>
         <label className="field">单回合最大步数<input type="number" required min="1" max="4294967295" value={Number.isNaN(draft.maxTurnSteps) ? '' : draft.maxTurnSteps} onChange={event => edit({ maxTurnSteps: event.target.valueAsNumber })}/></label>
       </div>
+      <h3>记忆节奏</h3>
+      <p className="settings-hint">自动抽取不再每轮触发：攒够若干轮用户消息、或空闲超过 5 分钟时才让模型整理一次，省下来的 token 就是省下来的钱。</p>
+      <div className="settings-columns">
+        <label className="field">每几轮抽取一次<input type="number" required min="1" max="20" value={Number.isNaN(draft.memoryExtractEvery) ? '' : draft.memoryExtractEvery} onChange={event => edit({ memoryExtractEvery: event.target.valueAsNumber })}/></label>
+        <label className="field">最低重要度<output>{draft.memoryMinImportance.toFixed(2)}</output><input type="range" min="0" max="0.9" step="0.05" value={draft.memoryMinImportance} onChange={event => edit({ memoryMinImportance: event.target.valueAsNumber })}/></label>
+      </div>
       <div className="settings-toggles">{toggles.map(([key, text]) => <label key={key} className="toggle-field"><input type="checkbox" checked={draft[key]} onChange={event => edit({ [key]: event.target.checked })}/> {text}</label>)}</div>
       <h3>外观与区域</h3>
       <div className="settings-columns">

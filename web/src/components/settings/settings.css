@@ -46,3 +46,11 @@
   .settings-page .plugin-form { flex-wrap: wrap; }
   .settings-page .plugin-form .field { flex-basis: 100%; }
 }
+
+.settings-hint {
+  margin: -0.25rem 0 0.75rem;
+  font-size: 0.82rem;
+  line-height: 1.6;
+  color: var(--text-muted);
+  max-width: 62ch;
+}

@@ -1,7 +1,7 @@
 import { Activity, Coins, Database, Gauge } from 'lucide-react';
 import { useId, useState } from 'react';
 import { money, number, percent } from '../../lib/format';
-import type { SessionStats, StatsPoint, StatsReport } from '../../lib/types';
+import type { SessionStats, StatsBase, StatsPoint, StatsReport } from '../../lib/types';
 import './stats.css';
 
 export function StatsSummary({ stats, compact = false }: { stats?: StatsReport | SessionStats; compact?: boolean }) {
@@ -27,6 +27,30 @@ export function StatsSummary({ stats, compact = false }: { stats?: StatsReport |
     </div>
     {!!details.length && <dl className="stats-details">{details.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}
   </div>;
+}
+
+/** 全生命周期缓存命中率：不受天数筛选影响的大卡。 */
+export function CacheLifetimeCard({ lifetime, loading }: { lifetime?: StatsBase; loading?: boolean }) {
+  const rate = lifetime?.cacheHitRate ?? 0;
+  const read = lifetime?.cachedTokens ?? 0;
+  const prompt = lifetime?.promptTokens ?? 0;
+  return <section className="page-card cache-lifetime" aria-busy={loading}>
+    <div className="cache-lifetime-main">
+      <span className="feature-icon indigo" aria-hidden="true"><Database size={18}/></span>
+      <div><h2>总平均缓存命中率</h2>
+        <p className="cache-lifetime-note">全部历史回合累计：缓存读取 {number(read)} / 输入 {number(prompt)} tokens</p></div>
+    </div>
+    {lifetime ? <>
+      <b className="cache-lifetime-value">{percent(rate)}</b>
+      <div className="cache-lifetime-bar" role="img" aria-label={`缓存命中率 ${percent(rate)}`}><i style={{ width: `${Math.min(100, Math.max(0, rate * 100))}%` }}/></div>
+      <dl className="cache-lifetime-meta">
+        <div><dt>累计请求</dt><dd>{number(lifetime.requests)}</dd></div>
+        <div><dt>累计 Token</dt><dd>{number(prompt + lifetime.completionTokens)}</dd></div>
+        <div><dt>累计成本</dt><dd>{money(lifetime.costUsd)}</dd></div>
+        <div><dt>缓存写入</dt><dd>{number(lifetime.cacheWriteTokens)}</dd></div>
+      </dl>
+    </> : <div className="skeleton cache-lifetime-skeleton"/>}
+  </section>;
 }
 
 export function TimelineChart({ points, compact = false }: { points?: StatsPoint[]; compact?: boolean }) {

@@ -18,3 +18,17 @@
 @media (max-width: 460px) {
   .stats-page .page-intro { align-items: start; flex-wrap: wrap; }
 }
+
+.cache-lifetime { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 6px 20px; align-items: center; margin-bottom: 12px; }
+.cache-lifetime-main { display: flex; gap: 12px; align-items: center; min-width: 0; }
+.cache-lifetime-main h2 { margin: 0; }
+.cache-lifetime-note { margin: 2px 0 0; font-size: .78rem; color: var(--text-muted); }
+.cache-lifetime-value { font-size: clamp(1.6rem,3vw,2.2rem); font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.cache-lifetime-bar { grid-column: 1 / -1; height: 6px; border-radius: 999px; background: var(--surface-2, rgba(127,127,127,.18)); overflow: hidden; }
+.cache-lifetime-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--accent), var(--accent-strong, var(--accent))); }
+.cache-lifetime-meta { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 8px 12px; margin: 6px 0 0; }
+.cache-lifetime-meta div { min-width: 0; }
+.cache-lifetime-meta dt { font-size: .72rem; color: var(--text-muted); }
+.cache-lifetime-meta dd { margin: 2px 0 0; font-size: .9rem; font-variant-numeric: tabular-nums; }
+.cache-lifetime-skeleton { grid-column: 1 / -1; height: 42px; }
+@media (max-width: 720px) { .cache-lifetime-meta { grid-template-columns: repeat(2,minmax(0,1fr)); } }

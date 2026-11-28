@@ -154,11 +154,15 @@ export interface ModelUsage {
   providerId: string; modelId: string; requests: number; promptTokens: number;
   cachedTokens: number; completionTokens: number; costUsd: number;
 }
-interface StatsBase {
+export interface StatsBase {
   requests: number; promptTokens: number; cachedTokens: number; cacheWriteTokens: number;
   completionTokens: number; costUsd: number; cacheHitRate: number; avgTokensPerSec: number; timeline: StatsPoint[];
 }
-export interface StatsReport extends StatsBase { byModel: ModelUsage[] }
+export interface StatsReport extends StatsBase {
+  byModel: ModelUsage[];
+  /** 全生命周期累计（不受天数筛选影响），用于「总平均缓存命中率」。 */
+  lifetime?: StatsBase;
+}
 export interface SessionStats extends StatsBase {
   sessionId: string; reasoningTokens: number; avgTtftMs: number;
   contextTokens: number; contextWindow: number; contextUsage: number;
@@ -166,6 +170,7 @@ export interface SessionStats extends StatsBase {
 export interface AppSettings {
   defaultProviderId: string | null; defaultModelId: string | null; defaultPersonaId: string | null;
   autoCompactThreshold: number; compactKeepRecent: number; memoryEnabled: boolean; memoryAutoExtract: boolean;
+  memoryExtractEvery: number; memoryMinImportance: number;
   timeAwareness: boolean; timezone: string; maxTurnSteps: number; workspaceRoot: string | null;
   theme: string; language: string; telemetry: boolean; showReasoning: boolean;
 }
@@ -222,6 +227,13 @@ export interface BlockDetails { block: ContextBlock; messages: Message[] }
 export interface ToolCallInput { sessionId?: string; arguments?: Json }
 export interface ToolCallResult { content: string; isError: boolean; display: Json }
 export interface ProviderTestResult { ok: boolean; latencyMs: number; message: string }
+/** 提供商远程模型列表里的一项；容量为 null 表示上游没给。 */
+export interface DiscoveredModel {
+  id: string; displayName: string; contextWindow: number | null; maxOutput: number | null; ownedBy: string | null;
+}
+export interface DiscoverModelsResult { providerId: string | null; count: number; models: DiscoveredModel[] }
+/** 拉取模型列表的请求体：可覆盖基址与密钥，便于「还没保存」时先看清单。 */
+export interface DiscoverModelsInput { kind?: ProviderKind; name?: string; baseUrl?: string; apiKey?: string }
 export interface ApprovalResult { ok: boolean; resolved: boolean; id: string; decision: ApprovalDecision; note: string | null }
 export interface MessageDeletion { ok: boolean; deleted: number; fromSeq: number }
 export interface CancelResult { ok: boolean; cancelled: boolean }

@@ -1,11 +1,11 @@
 import { Activity, CircleAlert } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { StatsSummary, TimelineChart } from '../components/stats/StatsWidgets';
+import { CacheLifetimeCard, StatsSummary, TimelineChart } from '../components/stats/StatsWidgets';
 import { api } from '../lib/api';
 import { money, number, percent } from '../lib/format';
 import type { ModelRow, StatsReport } from '../lib/types';
 
-export { StatsSummary, TimelineChart } from '../components/stats/StatsWidgets';
+export { CacheLifetimeCard, StatsSummary, TimelineChart } from '../components/stats/StatsWidgets';
 
 const modelKey = (providerId: string, modelId: string) => JSON.stringify([providerId, modelId]);
 
@@ -34,7 +34,8 @@ export function StatsPage() {
       <a className="button secondary" href="/cost">成本与可靠性</a>
     </header>
     {error ? <div className="page-card error-label" role="alert"><CircleAlert size={16}/>{error}<button type="button" className="button secondary" onClick={() => setRetry(n => n + 1)}>重试</button></div> : <>
-      <p className="stats-range-note">总览与模型表为累计用量；所选天数仅影响趋势（UTC）。</p>
+      <p className="stats-range-note">总览与模型表为所选区间；「总平均缓存命中率」为全生命周期累计（UTC）。</p>
+      <CacheLifetimeCard lifetime={report?.lifetime} loading={!report && !error}/>
       <StatsSummary stats={report}/>
       <section className="page-card trend-card"><h2>每日用量</h2><TimelineChart points={report?.timeline}/></section>
       <section className="page-card"><h2>按模型汇总</h2>
