@@ -136,3 +136,4 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 | M15 | 插件市场 | `v0.13.0-x` | 仓库索引（摘要 + `min_lumen` 校验）→ 市场面板 → 按 id 安装；清单新增 `repository`/`license`/`min_lumen` |
 | M16 | 插件页面 | `v0.14.0-y` | `[[pages]]` 声明 + CSP sandbox iframe + postMessage 只读桥（`self`/`tools`/`config`） |
 | M17 | 插件状态打包 | `v0.15.0-z` | 导出启用与配置（密钥默认抹除、标 `redacted`）→ 导入只对齐已装插件、版本不符跳过、`--dry-run` 预演 |
+| M18 | 远程插件仓库 | `v0.16.0-a1` | `repo` 支持 http(s)：拉索引、逐文件下载（清单/wasm/页面）、sha256 校验后才装 |

@@ -1084,6 +1084,23 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `DELETE /api/plugins/{id}` | 卸载插件 | — | `Deleted` | 404 `not_found`；500 宿主错误 |
 | `POST /api/plugins/reload` | 重载插件 | — | `PluginInfo[]` | 见宿主错误 |
 
+插件声明面（`[[config]]` / `[[pages]]`）与分发：
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 |
+| --- | --- | --- | --- |
+| `GET /api/plugins/{id}/config` | 读取配置项声明与当前值 | — | `{id, fields, values}`；`secret` 字段不进 `values`，只给 `hasValue` |
+| `PUT /api/plugins/{id}/config` | 保存配置 | `{values}` | `{id, values}`；未知键/类型不符 → 400 |
+| `GET /api/plugins/{id}/pages` | 插件自带的页面清单 | — | `{id, pages:[{name,title,entry}]}` |
+| `GET /api/plugins/{id}/pages/{name}` | 取页面 HTML | — | `text/html`，带 `Content-Security-Policy: sandbox allow-scripts; …`；越界 → 404 |
+| `GET /api/plugins/market?repo=` | 读仓库索引 | `repo` 为本地目录或 `http(s)` 地址 | `{repo,name,generatedAt,currentVersion,plugins:[…installed,compatible]}` |
+| `POST /api/plugins/market/install` | 按索引安装 | `{repo, id, allowHashMismatch?}` | `PluginInfo`；摘要不符/版本过低 → 400 |
+| `GET /api/plugins/export?secrets=` | 导出 `lumen-plugins/1` bundle | 默认抹掉 secret | `{format, exportedAt, lumen, plugins:[{id,version,enabled,minLumen,config,redacted}]}` |
+| `POST /api/plugins/import` | 导入 bundle | `{bundle, dryRun?}` | `{dryRun, applied:[{id,enabled,configKeys}], skipped:[{id,reason}]}` |
+
+远程仓库的 `repo` 写法与本地目录等价（`https://example.com/plugins` 会读 `<repo>/index.json`）；
+索引、`plugin.toml`、wasm 与页面逐一下载，wasm 落盘前用索引里的 `sha256` 校验，临时目录装完即删。
+出网走同一套客户端，所以「设置 → 网络与代理」里的代理对它生效。CLI 等价：`lumen plugin install <id> --repo <dir|https://…>`。
+
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
 | `path` | string | 是 | — | `InstallBody`；服务端绝对路径或相对插件目录的路径，必须存在 |

@@ -27,9 +27,9 @@ pub enum PluginAction {
     Install {
         /// 插件 id 或本地目录路径
         target: String,
-        /// 仓库目录（含 index.json）；给出时 target 解释为插件 id
-        #[arg(long, value_name = "DIR")]
-        repo: Option<PathBuf>,
+        /// 仓库目录（含 index.json）或 http(s) 索引地址；给出时 target 解释为插件 id
+        #[arg(long, value_name = "REPO")]
+        repo: Option<String>,
         /// 跳过确认
         #[arg(long)]
         yes: bool,
@@ -207,8 +207,36 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             force,
             allow_hash_mismatch,
         } => {
+            let mut remote_dir: Option<PathBuf> = None;
             let dir = match repo {
+                Some(repo) if lumen_api::market_remote::is_remote(&repo) => {
+                    let (base, index) = lumen_api::market_remote::fetch_index(&repo)
+                        .await
+                        .map_err(|e| e.payload().error)?;
+                    let entry = index.entry(&target).map_err(|e| e.to_string())?;
+                    if let Some(min) = entry.min_lumen.as_deref() {
+                        if !lumen_plugins::registry::meets_min_lumen(env!("CARGO_PKG_VERSION"), min)
+                        {
+                            return Err(format!(
+                                "插件 `{}` 需要 Lumen ≥ {min}，当前是 {}",
+                                entry.id,
+                                env!("CARGO_PKG_VERSION")
+                            ));
+                        }
+                    }
+                    let dir =
+                        lumen_api::market_remote::materialize(&base, entry, allow_hash_mismatch)
+                            .await
+                            .map_err(|e| e.payload().error)?;
+                    println!(
+                        "远程仓库 {} · {} {}（sha256 ✓）",
+                        index.name, entry.name, entry.version
+                    );
+                    remote_dir = Some(dir.clone());
+                    dir
+                }
                 Some(repo) => {
+                    let repo = PathBuf::from(repo);
                     let index = RegistryIndex::load(&repo).map_err(|e| e.to_string())?;
                     let entry = index.entry(&target).map_err(|e| e.to_string())?;
                     let (manifest, dir) =
@@ -233,6 +261,9 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             confirm(yes, "继续安装？")?;
 
             let info = host.install(&dir).await.map_err(|e| e.to_string())?;
+            if let Some(dir) = remote_dir {
+                lumen_api::market_remote::cleanup(&dir);
+            }
             println!(
                 "✓ 已安装 {} {}（{} 个工具）",
                 info.name,

@@ -115,6 +115,6 @@ plugin.toml [[config]]  →  GET/PUT /api/plugins/{id}/config  →  设置页表
 
 ## 五、下一轮（按优先级）
 
-1. ~~**市场**~~：**已完成（0.13.0）**——仓库索引（`index.json`，含 wasm SHA-256 与 `min_lumen`）→ 设置页「插件市场」面板 → `POST /api/plugins/market/install` 按 id 校验后安装；清单新增 `repository`/`license`/`min_lumen`，加载阶段再拦一次版本不符的插件。缺的只有远程下载（目前仓库目录要么是本机路径、要么由用户自己挂载）。
+1. ~~**市场**~~：**已完成（0.13.0）**——仓库索引（`index.json`，含 wasm SHA-256 与 `min_lumen`）→ 设置页「插件市场」面板 → `POST /api/plugins/market/install` 按 id 校验后安装；清单新增 `repository`/`license`/`min_lumen`，加载阶段再拦一次版本不符的插件。远程下载已在 0.16.0 补上：`repo` 是 http(s) 时拉 `<repo>/index.json`，再逐文件取清单、wasm 与页面，落盘前用索引里的 sha256 校验。
 2. **插件页面**：插件声明 `[[pages]]`（name/title/entry html），宿主用 iframe + postMessage 桥接只读 API——等价 AstrBot 的 plugin pages，但不让插件碰宿主 DOM。
 3. **版本约束与升级**：借鉴 DSH 的「补丁行 + 可回滚」，把启用状态与配置一起纳入导出/导入。

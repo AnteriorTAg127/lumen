@@ -214,6 +214,27 @@ curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/import" -H 'content-type: applicat
 curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | grep -q '"mode":"fast"' && ok "导入恢复了配置" || bad "导入没有恢复配置"
 curl -sS "${AUTH[@]}" -X POST "$BASE/plugins/import" -H 'content-type: application/json' -d '{"bundle":{"format":"other/9","plugins":[]}}' | grep -q 'bundle 格式' && ok "未知 bundle 格式被拒" || bad "未知格式未被拒"
 
+# 远程仓库：repo 是 http(s) 时，索引与插件文件都从网上取，摘要对不上就拒
+REMOTE_PORT=7813
+BAD_PORT=7814
+python3 -m http.server "$REMOTE_PORT" --bind 127.0.0.1 --directory "$MKT_REPO" >"$DATA_DIR/http.log" 2>&1 &
+HTTP_PID=$!
+cp -r "$MKT_REPO" "$DATA_DIR/bad-repo"
+python3 -c "import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); [e.update(sha256='0'*64) for e in d['plugins'] if e['id']=='hello']; p.write_text(json.dumps(d))" "$DATA_DIR/bad-repo/index.json"
+python3 -m http.server "$BAD_PORT" --bind 127.0.0.1 --directory "$DATA_DIR/bad-repo" >"$DATA_DIR/http-bad.log" 2>&1 &
+BAD_PID=$!
+trap 'cleanup; kill "$HTTP_PID" "$BAD_PID" 2>/dev/null || true' EXIT
+sleep 1
+curl -fsS "${AUTH[@]}" "$BASE/plugins/market?repo=http://127.0.0.1:$REMOTE_PORT" | grep -q '"compatible":false' && ok "远程仓库索引可读取" || bad "远程索引读取失败"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"http://127.0.0.1:$REMOTE_PORT\",\"id\":\"hello\"}" | grep -q '"id":"hello"' && ok "远程仓库安装成功" || bad "远程安装失败"
+curl -fsS "${AUTH[@]}" "$BASE/plugins/hello/pages" | grep -q '"entry":"page.html"' && ok "远程安装带来插件页面" || bad "远程安装缺少页面"
+curl -sS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"http://127.0.0.1:$BAD_PORT\",\"id\":\"hello\"}" | grep -q '摘要不匹配' && ok "摘要不匹配被拒" || bad "摘要不匹配未被拒"
+curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/market?repo=http://127.0.0.1:$REMOTE_PORT/nonexistent.json" | grep -q '400' && ok "远程索引缺失转 400" || bad "远程缺索引未失败"
+CLI_DATA="$DATA_DIR/cli-remote"
+check "$("$BIN" plugin install hello --repo "http://127.0.0.1:$REMOTE_PORT" --data-dir "$CLI_DATA" --yes 2>/dev/null | grep -c '已安装')" "1" "CLI 也能从远程仓库安装"
+check "$("$BIN" plugin list --data-dir "$CLI_DATA" 2>/dev/null | grep -c 'hello')" "1" "CLI 远程安装后列表可见"
+check "$("$BIN" plugin install hello --repo "http://127.0.0.1:$BAD_PORT" --data-dir "$CLI_DATA" --yes 2>&1 | grep -c '摘要不匹配')" "1" "CLI 远程安装同样校验摘要"
+
 # ---------- 审批 ----------
 say "工具审批（Ask / ReadOnly）"
 APPROVE_SSE="$DATA_DIR/approve.sse"

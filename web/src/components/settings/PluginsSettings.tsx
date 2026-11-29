@@ -133,7 +133,7 @@ function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
 
   const load = async () => {
     const target = repo.trim();
-    if (!target) { setError('先填仓库目录（含 index.json）'); return; }
+    if (!target) { setError('先填仓库地址（本地目录或 http(s) 索引地址）'); return; }
     setLoading(true); setError(''); setNotice('');
     try {
       localStorage.setItem(storageKey, target);
@@ -157,10 +157,10 @@ function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
     <div className="plugin-market-head">
       <div>
         <strong>插件市场</strong>
-        <small>读仓库的 <code>index.json</code>：先校验 wasm 摘要与最低版本，再安装。索引可用 <code>lumen plugin index &lt;dir&gt;</code> 生成。</small>
+        <small>读仓库的 <code>index.json</code>：先校验 wasm 摘要与最低版本，再安装。可以是本地目录，也可以是 http(s) 地址（索引与插件文件都从网上取）。索引用 <code>lumen plugin index &lt;dir&gt;</code> 生成。</small>
       </div>
       <div className="settings-toolbar">
-        <input type="text" value={repo} placeholder="仓库目录，例如 /data/plugin-repo" onChange={event => setRepo(event.target.value)} aria-label="插件仓库目录"/>
+        <input type="text" value={repo} placeholder="本地目录 /data/plugin-repo，或 https://example.com/plugins" onChange={event => setRepo(event.target.value)} aria-label="插件仓库地址"/>
         <button type="button" className="button secondary" disabled={loading} onClick={() => void load()}>{loading ? '读取中…' : '读取索引'}</button>
       </div>
     </div>

@@ -336,6 +336,10 @@ async fn market_index(
     State(state): State<Arc<AppState>>,
     Query(query): Query<MarketQuery>,
 ) -> ApiResult<Json<Value>> {
+    let raw_repo = query.repo.as_deref().unwrap_or_default().trim().to_string();
+    if crate::market_remote::is_remote(&raw_repo) {
+        return remote_market_index(&state, &raw_repo).await;
+    }
     let repo = market_repo(&state, query.repo.as_deref())?;
     let index = lumen_plugins::registry::RegistryIndex::load(&repo).api()?;
     let installed: Vec<String> = state
@@ -379,13 +383,68 @@ async fn market_index(
     })))
 }
 
+/// 远程仓库索引：直接取 `index.json`，条目形状与本地一致。
+async fn remote_market_index(state: &Arc<AppState>, repo: &str) -> ApiResult<Json<Value>> {
+    let (base, index) = crate::market_remote::fetch_index(repo).await?;
+    let installed: Vec<String> = state
+        .plugins
+        .list()
+        .await
+        .map(|items| items.into_iter().map(|item| item.id).collect())
+        .unwrap_or_default();
+    let entries: Vec<Value> = index
+        .plugins
+        .iter()
+        .map(|entry| {
+            crate::market_remote::entry_json(
+                entry,
+                installed.contains(&entry.id),
+                crate::market_remote::compatible(entry),
+            )
+        })
+        .collect();
+    Ok(Json(json!({
+        "repo": base,
+        "name": index.name,
+        "generatedAt": index.generated_at,
+        "currentVersion": crate::VERSION,
+        "plugins": entries,
+    })))
+}
+
 /// 从仓库安装：先按索引校验摘要与最低版本，再交给宿主安装。
 async fn market_install(
     State(state): State<Arc<AppState>>,
     Json(body): Json<MarketInstallBody>,
 ) -> ApiResult<Json<PluginInfo>> {
-    let repo = market_repo(&state, body.repo.as_deref())?;
+    let raw_repo = body.repo.as_deref().unwrap_or_default().trim().to_string();
     let id = util::required(body.id.as_deref(), "id")?;
+    if crate::market_remote::is_remote(&raw_repo) {
+        let (base, index) = crate::market_remote::fetch_index(&raw_repo).await?;
+        let entry = index.entry(&id).map_err(ApiError::from)?;
+        if !entry
+            .min_lumen
+            .as_deref()
+            .map(|min| lumen_plugins::registry::meets_min_lumen(crate::VERSION, min))
+            .unwrap_or(true)
+        {
+            return Err(ApiError::bad_request(format!(
+                "插件 `{id}` 需要 Lumen ≥ {}，当前是 {}",
+                entry.min_lumen.as_deref().unwrap_or_default(),
+                crate::VERSION
+            )));
+        }
+        let dir = crate::market_remote::materialize(
+            &base,
+            entry,
+            body.allow_hash_mismatch.unwrap_or(false),
+        )
+        .await?;
+        let result = plugins_bridge::install(&state.plugins, &dir).await;
+        crate::market_remote::cleanup(&dir);
+        return Ok(Json(result.api()?));
+    }
+    let repo = market_repo(&state, body.repo.as_deref())?;
     let index = lumen_plugins::registry::RegistryIndex::load(&repo).api()?;
     let entry = index.entry(&id).api()?;
     let (_, dir) = lumen_plugins::registry::verify_entry(
