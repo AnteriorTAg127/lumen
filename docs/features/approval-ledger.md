@@ -242,16 +242,58 @@ WHERE 1 = 1 /* 同一组 AND 条件 */;
 ## CLI
 
 ```bash
-lumen audit                     # 最近 50 条
-lumen audit --kind tool         # 只看工具审批
-lumen audit --limit 200 --json  # 脚本消费
-lumen audit --summary           # 聚合：三行合计 + 前 10 个对象
+lumen audit                          # 最近 50 条（带会话、摘要两列）
+lumen audit --kind tool              # 只看工具审批
+lumen audit --limit 2                # 一页 2 条，末尾打印下一页命令
+lumen audit --cursor 5 --limit 2     # 接着上一页（直接抄末尾那行）
+lumen audit --all                    # 按 100 条一页自动翻到底
+lumen audit --total --kind plugin    # 只数条数
+lumen audit --subject hello:kv --since 2026-11-30
+lumen audit --limit 200 --json       # 脚本消费：完整对象 + metaView
+lumen audit --summary                # 聚合：三行合计 + 前 10 个对象
 lumen audit --summary --days 7 --json
 ```
 
-人读格式一行一条：`时间 · 类型 · 对象 · 动作 · 备注`。
-`--summary` 改打三行合计（条数 / 时间范围 / 最近 N 天），再按对象打印
-`subject ×N  允许 a / 拒绝 d …`，最多 10 条；`--json` 输出完整 `AuditRollup`。
+人读格式一行一条：`时间 · 类型 · 对象 · 动作 · 会话 · 摘要 · 备注`：
+
+```
+2026-11-29T23:05:29.805Z · 工具 · shell · 拒绝 · 会话 审批日志联调会话（shell 审批 + 能力授权… · 摘要 工具 shell · {"command":"echo audit-demo"} · 备注 拒绝（含审批超时或主动停止）
+2026-11-29T23:05:28.710Z · 插件 · hello:kv · 授权 · 会话 - · 摘要 能力 kv · hello · 页面授权 · 备注 页面授权
+本页 2 条 · 共 6 条
+下一页：lumen audit --cursor 3 --limit 2
+```
+
+会话列有标题就显示标题（截断 24 字符），没有标题回落 `sessionId` 前 12 位，都没有是 `-`。
+摘要列读 `metaView`：工具是 `工具 shell · {"command":"…"}`，插件是
+`能力 kv · hello · 页面授权`——来源说明取自事件的 `source`（api→页面授权、cli→CLI 授权、
+auto→默认授予），与服务端 `AuditMetaView::granted_at_note` 同一套文案。
+
+分页与计数三个开关：
+
+| 开关 | 作用 | 互斥 |
+| --- | --- | --- |
+| `--cursor <id>` | 从上一页最后一条之后继续（服务端语义是 `id < cursor`） | `--total` / `--summary` |
+| `--all` | 按 100 条一页翻到底，末尾打印 `共 N 条（M 页）` | `--limit` / `--total` / `--summary` |
+| `--total` | 只打印 `共 N 条`，不打明细（`--json` 时是 `{"total":N}`） | `--all` / `--cursor` / `--summary` |
+
+同时给出互斥的开关是用法错误，退出码 2（与 clap 自己的参数错误一致）：
+
+```console
+$ lumen audit --all --limit 2
+✗ --all 与 --limit 不能同时用
+$ echo $?
+2
+```
+
+`--cursor` 只收正整数（`0` 或负数直接报错），`--limit` 0 被当成「没给」、超过 500 夹到 500。
+`--json` 每项是完整 `ApprovalEvent` 平铺 + 只读的 `metaView`（与 `GET /api/audit` 的
+`AuditItem` 同形，含 `sessionTitle`），提示行改走 stderr，`lumen audit --json | jq` 不会被
+「下一页：…」打坏；`--all --json` 一次输出整本数组。
+
+CLI 不自己拼 SQL：过滤条件、游标、`total` 全部经 `AuditFilter` 交给
+`Store::list_audit_page`（与 `GET /api/audit/page` 同一个函数）。两套分页语义一旦分叉
+（例如 `total` 该不该跟着游标缩小、超出 `limit` 时 `nextCursor` 指向谁），页面和 CLI
+就会对同一本账给出不同的数——这种偏差在排障时最难查，也最容易把「账本可信」这件事弄丢。
 时间按库里的 ISO-8601 UTC 原样打印，脚本按字符串前缀筛日期即可。
 
 ## 前端

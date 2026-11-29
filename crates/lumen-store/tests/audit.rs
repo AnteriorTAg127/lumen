@@ -439,3 +439,57 @@ async fn cursor_pages_are_disjoint_and_complete() {
     assert_eq!(unique.len(), seen.len(), "没有重复行");
     assert_eq!(seen.len(), 7, "没有漏行");
 }
+
+/// `--total` 只读 `AuditPage.total`，而 CLI 为了少取数据把 `limit` 设成 1。
+/// 所以「limit 与 cursor 都不影响 total、但过滤条件影响」是存储层的硬约定：
+/// 一旦 total 跟着游标缩水，`lumen audit --total` 会给出比列表少得多的数。
+#[tokio::test]
+async fn total_ignores_limit_and_cursor_but_honours_filters() {
+    let (_dir, store) = store().await;
+    for index in 0..5 {
+        let kind = if index < 3 { "plugin" } else { "tool" };
+        store
+            .record_audit(NewAuditEvent::new(
+                kind,
+                format!("subject-{index}"),
+                "grant",
+            ))
+            .await
+            .unwrap();
+    }
+
+    let mut filter = AuditFilter::new(1);
+    let page = store.list_audit_page(filter.clone()).await.unwrap();
+    assert_eq!(page.items.len(), 1, "limit=1 只回一条");
+    assert_eq!(page.total, 5, "但 total 是全量");
+
+    filter.limit = 100;
+    assert_eq!(
+        store.list_audit_page(filter.clone()).await.unwrap().total,
+        5,
+        "limit 不影响 total"
+    );
+
+    filter.limit = 2;
+    let first = store.list_audit_page(filter.clone()).await.unwrap();
+    assert!(first.next_cursor.is_some(), "还有第二页");
+    filter.cursor = first.next_cursor;
+    let second = store.list_audit_page(filter.clone()).await.unwrap();
+    assert_eq!(second.items.len(), 2);
+    assert_eq!(second.total, 5, "翻到第二页 total 仍是全量");
+    assert!(
+        second
+            .items
+            .iter()
+            .all(|event| filter.cursor.is_some_and(|cursor| event.id < cursor)),
+        "第二页只含 id < cursor 的行"
+    );
+
+    filter.cursor = None;
+    filter.kind = Some("plugin".to_string());
+    assert_eq!(
+        store.list_audit_page(filter).await.unwrap().total,
+        3,
+        "--total --kind plugin 数的是过滤后的 3 条"
+    );
+}

@@ -93,26 +93,7 @@ enum Command {
         action: pair_cli::DeviceAction,
     },
     /// 审批日志：工具审批与插件授权合在一起的只读账本
-    Audit {
-        /// 只看某一类：tool / plugin
-        #[arg(long, value_name = "KIND")]
-        kind: Option<String>,
-        /// 只看某个动作：allow / deny / always / grant / revoke / auto
-        #[arg(long, value_name = "ACTION")]
-        action: Option<String>,
-        /// 最多显示多少条（默认 50，上限 500）
-        #[arg(long, default_value_t = 50)]
-        limit: i64,
-        /// 输出 JSON（字段与 GET /api/audit 一致）
-        #[arg(long)]
-        json: bool,
-        /// 聚合视图：按对象 / 按天 / 合计（对应 GET /api/audit/summary）
-        #[arg(long)]
-        summary: bool,
-        /// 聚合视图的按天窗口（默认 14，上限 90）
-        #[arg(long, default_value_t = 14)]
-        days: i64,
-    },
+    Audit(audit_cli::AuditCli),
 }
 
 fn main() -> ExitCode {
@@ -133,23 +114,8 @@ fn main() -> ExitCode {
             let data_dir = cli.data_dir.clone();
             return ExitCode::from(pair_cli::run_device(action, data_dir) as u8);
         }
-        Some(Command::Audit {
-            kind,
-            action,
-            limit,
-            json,
-            summary,
-            days,
-        }) => {
+        Some(Command::Audit(args)) => {
             let data_dir = cli.data_dir.clone();
-            let args = audit_cli::AuditArgs {
-                kind,
-                action,
-                limit,
-                json,
-                summary,
-                days,
-            };
             return ExitCode::from(audit_cli::run(args, data_dir) as u8);
         }
         Some(Command::Serve) | None => {}
