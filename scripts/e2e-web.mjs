@@ -644,6 +644,43 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     })()`,
   },
   {
+    // 窄屏（手机宽度）下的插件页：390×844。断点写在 CSS 里，但「断点生效」只能在浏览器里量：
+    // 这里量的是「有没有横向溢出」与「列表与详情是否真的纵向堆叠」，不看类名对不对。
+    key: 'plugins-narrow',
+    path: '/plugins',
+    title: '插件页 · 窄屏（390×844）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 20000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const box = node => node ? node.getBoundingClientRect() : null;
+      const page = document.querySelector('.plugins-page');
+      add('插件页骨架存在', !!page);
+      add('视口确实被压到 390 宽', window.innerWidth <= 420, 'innerWidth=' + window.innerWidth);
+      const doc = document.documentElement;
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        doc.scrollWidth <= window.innerWidth + 2, 'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      const rail = document.querySelector('.plugins-rail');
+      const detail = document.querySelector('.plugins-detail');
+      add('清单与详情都渲染了', !!rail && !!detail);
+      const rb = box(rail); const db = box(detail);
+      if (rb && db) {
+        const stacked = db.top >= rb.bottom - 4 || db.left <= rb.left + 4;
+        add('窄屏下清单与详情纵向堆叠（或详情占满一行）', stacked,
+          'rail=' + Math.round(rb.top) + '/' + Math.round(rb.bottom) + ' · detail=' + Math.round(db.left) + '/' + Math.round(db.top));
+      } else {
+        add('窄屏下清单与详情纵向堆叠（或详情占满一行）', false, '缺少 rail 或 detail');
+      }
+      const items = [...document.querySelectorAll('.plugins-item')];
+      add('清单条目可点（至少两个）', items.length >= 2, 'items=' + items.length);
+      const first = items.find(node => !node.classList.contains('is-active')) || items[0];
+      if (first && !document.querySelector('.plugins-item.is-active')) first.click();
+      add('详情区有实际内容（高度 > 200）', !!db && db.height > 200, 'height=' + (db ? Math.round(db.height) : 0));
+      return { checks };
+    })()`,
+  },
+  {
     // 独立插件页（/plugins）：清单 → 详情 → 配置 → 权限审计 → 预览浮层。
     // 交互全部用幂等 flags（window.__e2ePluginsPage）：pollChecks 每 250ms 重跑一次表达式，
     // 只在「前置状态成立」时点下一步，原生 <details> 只在关闭时点 summary，避免把面板点回去。
@@ -2205,8 +2242,13 @@ async function main() {
         await cdp.send('Runtime.enable');
         await cdp.send('Page.enable');
         await cdp.send('Log.enable');
+        // 每页可以自定义视口（窄屏用例用它把宽度压到 390）；默认仍是 1440×1000。
+        const viewport = page.viewport ?? { width: 1440, height: 1000, mobile: false };
         await cdp.send('Emulation.setDeviceMetricsOverride', {
-          width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false,
+          width: viewport.width,
+          height: viewport.height,
+          deviceScaleFactor: 1,
+          mobile: !!viewport.mobile,
         });
         await cdp.send('Page.navigate', { url: `${args.base}${target}` });
 

@@ -1164,6 +1164,19 @@ max_bytes = 4096
 key = "template"
 type = "file"
 description = "模板文件"
+
+# AstrBot 的 _conf_schema.json 用 dict / list 两个名字：它们是 json 的受限别名
+# （dict 只收对象、list 只收数组），保留原名是为了界面能照抄别人的清单。
+[[config]]
+key = "limits"
+type = "dict"
+description = "限额，键是 min / max"
+max_bytes = 4096
+
+[[config]]
+key = "tags"
+type = "list"
+description = "标签数组"
 TOML
 KIND_JSON=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/kinddemo/config")
 check "$(printf '%s' "$KIND_JSON" | json 'any(f["kind"] == "int" and f["min"] == 1 and f["max"] == 5 for f in d["fields"])')" "True" "整数配置项暴露 min/max"
@@ -1184,6 +1197,18 @@ else
   ok "审计库为空，游标翻页跳过（只验形状）"
 fi
 check "$(curl -fsS "${AUTH[@]}" "$BASE/audit" | json 'isinstance(d, list)')" "True" "老接口 /audit 仍返回数组（兼容）"
+check "$(printf '%s' "$KIND_JSON" | json 'any(f["kind"] == "dict" and f["maxBytes"] == 4096 for f in d["fields"]) and any(f["kind"] == "list" for f in d["fields"])')" \
+  "True" "AstrBot 的 dict / list 别名保留原名（不折叠成 json）"
+check "$(curl -sS "${AUTH[@]}" -X PUT "$BASE/plugins/kinddemo/config" -H 'content-type: application/json' -d '{"values":{"limits":[]}}' | json 'd["code"] == "bad_request" and "dict" in d["error"]')" \
+  "True" "dict 只收 JSON 对象（数组被拒）"
+
+AUDIT_TOTAL=$("$BIN" audit --total --data-dir "$DATA_DIR" 2>/dev/null)
+check "$(printf '%s' "$AUDIT_TOTAL" | grep -q '^共 [0-9]* 条$' && echo True || echo False)" "True" "CLI audit --total 只打印总数"
+set +e
+"$BIN" audit --all --limit 2 --data-dir "$DATA_DIR" >/dev/null 2>&1
+ALL_LIMIT_STATUS=$?
+set -e
+check "$ALL_LIMIT_STATUS" "2" "CLI audit --all 与 --limit 互斥（退出码 2）"
 
 
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
