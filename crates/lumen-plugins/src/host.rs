@@ -257,6 +257,11 @@ impl HostInner {
                 status = "disabled".to_string();
             } else {
                 let base = self.make_info(m, &dir, true, "loaded", None, existing.as_ref());
+                let config = crate::manifest::load_values(&self.config.data_dir, &m.id)
+                    .unwrap_or_else(|err| {
+                        tracing::warn!(plugin = %m.id, error = %err, "读取插件配置失败，按空配置加载");
+                        serde_json::json!({})
+                    });
                 match LoadedPlugin::open(
                     &self.engine,
                     m.clone(),
@@ -264,6 +269,7 @@ impl HostInner {
                     base,
                     self.store.clone(),
                     self.runtime.clone(),
+                    config,
                 ) {
                     Ok(plugin) => loaded = Some(Arc::new(plugin)),
                     Err(e) => {

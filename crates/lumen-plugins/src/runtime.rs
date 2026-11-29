@@ -83,6 +83,7 @@ impl LoadedPlugin {
         info: PluginInfo,
         store: Store,
         runtime: Arc<DbRuntime>,
+        config: Value,
     ) -> Result<Self> {
         let wasm_path = manifest.wasm_path(dir);
         if !path_within(dir, &wasm_path) {
@@ -109,7 +110,13 @@ impl LoadedPlugin {
             Error::bad_request(format!("编译插件 `{}` 的 wasm 失败: {e}", manifest.id))
         })?;
 
-        let state = HostState::new(manifest.id.clone(), manifest.permissions(), store, runtime);
+        let state = HostState::new(
+            manifest.id.clone(),
+            manifest.permissions(),
+            store,
+            runtime,
+            config,
+        );
         let mut store = WasmStore::new(engine, state);
         store.limiter(|state: &mut HostState| &mut state.limits);
         store

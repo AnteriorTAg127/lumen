@@ -156,6 +156,35 @@ const PROBE_WAT: &str = r#"
 )
 "#;
 
+
+/// 读配置的探针：`lumen_invoke` 调 `host_call("config_get")`，把 out 缓冲区原样回给宿主。
+const CONFIG_WAT: &str = r#"
+(module
+  (import "lumen" "host_call"
+    (func $host_call (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $bump (mut i32) (i32.const 4096))
+  (data (i32.const 1024) "config_get")
+  (data (i32.const 1040) "{}")
+  (func (export "lumen_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (local.get $len)))
+    (local.get $ptr))
+  (func (export "lumen_invoke")
+    (param i32) (param i32) (param i32) (param i32) (result i64)
+    (local $rc i32)
+    (local.set $rc
+      (call $host_call
+        (i32.const 1024) (i32.const 10)
+        (i32.const 1040) (i32.const 2)
+        (i32.const 3000) (i32.const 1024)))
+    (i64.or
+      (i64.shl (i64.const 3000) (i64.const 32))
+      (i64.extend_i32_u (local.get $rc))))
+)
+"#;
+
 // ---------------------------------------------------------------------------
 // 1. 清单解析
 // ---------------------------------------------------------------------------
@@ -454,6 +483,59 @@ async fn scan_reports_broken_plugin_without_crashing() {
     let good = plugins.iter().find(|p| p.id == "good").expect("好插件");
     assert_eq!(good.status, "loaded");
     assert_eq!(env.host.tools().len(), 1, "只有好插件的工具可用");
+}
+
+
+/// 插件能读到用户在面板里保存的配置（`[[config]]` → `config_get`）。
+#[tokio::test]
+async fn plugin_reads_saved_config() {
+    let env = TestEnv::new("config");
+    let dir = env.dir.join("src").join("cfg");
+    std::fs::create_dir_all(&dir).expect("创建插件目录");
+    std::fs::write(dir.join("plugin.wasm"), CONFIG_WAT).expect("写 wasm");
+    std::fs::write(
+        dir.join("plugin.toml"),
+        r#"
+id = "cfg"
+name = "配置探针"
+version = "0.1.0"
+wasm = "plugin.wasm"
+
+[[tools]]
+name = "echo_config"
+description = "回显配置"
+read_only = true
+parameters = { type = "object", properties = {}, required = [] }
+
+[[config]]
+key = "greeting"
+kind = "string"
+default = "hi"
+
+[[config]]
+key = "retries"
+kind = "number"
+default = 3
+"#,
+    )
+    .expect("写 plugin.toml");
+
+    // 安装前先落一份用户配置：装好后加载时应带上
+    let manifest = PluginManifest::from_dir(&dir).expect("读清单");
+    lumen_plugins::manifest::save_values(
+        &env.config.data_dir,
+        &manifest,
+        &json!({ "greeting": "你好，世界" }),
+    )
+    .expect("保存配置");
+
+    env.host.install(&dir).await.expect("安装插件");
+    let value = env
+        .host
+        .call_tool("cfg", "echo_config", json!({}))
+        .expect("调用插件工具");
+    assert_eq!(value["greeting"], json!("你好，世界"), "插件应读到自己保存的配置");
+    assert_eq!(value["retries"], json!(3), "未填的项要补默认值");
 }
 
 #[tokio::test]

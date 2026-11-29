@@ -144,6 +144,28 @@ export interface PluginInfo {
   path: string; enabled: boolean; kind: string; tools: ToolSpec[]; permissions: Json; manifest: Json;
   status: string; lastError: string | null; installedAt: IsoUtc; updatedAt: IsoUtc;
 }
+
+export interface PluginConfigField {
+  key: string;
+  kind: 'string' | 'number' | 'boolean' | 'select';
+  label: string | null;
+  description: string | null;
+  default: unknown;
+  options: string[];
+  secret: boolean;
+  hasValue: boolean;
+}
+
+export interface PluginConfigView {
+  id: string;
+  fields: PluginConfigField[];
+  values: Record<string, unknown>;
+}
+
+export interface PluginConfigSaved {
+  id: string;
+  values: Record<string, unknown>;
+}
 export interface ApprovalRequest {
   id: string; sessionId: string; callId: string; tool: string; arguments: Json; reason: string | null; createdAt: IsoUtc;
   preview?: FileDiff;

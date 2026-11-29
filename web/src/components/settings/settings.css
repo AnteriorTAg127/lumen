@@ -97,3 +97,18 @@
 .network-probe-mode { color: var(--text-dim); }
 .spin { animation: settings-spin .9s linear infinite; }
 @keyframes settings-spin { to { transform: rotate(360deg); } }
+
+/* 插件配置表单（AstrBot `_conf_schema.json` 的等价物：插件声明，宿主渲染） */
+.settings-plugin-config { flex-basis: 100%; width: 100%; margin-top: 6px; }
+.settings-plugin-config-body { width: 100%; }
+.plugin-config-grid { display: grid; gap: 12px; }
+.plugin-config-field { display: grid; gap: 5px; }
+.plugin-config-label { font-size: 13px; color: var(--text-strong); display: flex; gap: 6px; align-items: baseline; }
+.plugin-config-label em { font-style: normal; font-size: 11px; color: var(--text-muted); }
+.plugin-config-field input[type='text'],
+.plugin-config-field input[type='password'],
+.plugin-config-field input[type='number'],
+.plugin-config-field select { width: 100%; max-width: 420px; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); font-size: 13px; }
+.plugin-config-field input[type='checkbox'] { width: 16px; height: 16px; }
+.plugin-config-hint { color: var(--text-muted); font-size: 11.5px; }
+.plugin-config-hint + span { display: none; }

@@ -123,4 +123,5 @@ export const db = {
   memory: restore('memory', [makeMemory('优先提供结构清晰、有示例的回答。'), makeMemory('当前工作台使用冷紫与青色作为强调色。', 'session', 'welcome')]),
   plugins: restore('plugins', [makePlugin('hello', 'plugins/hello', true)]),
   settings: restore('settings', initialSettings),
+  pluginConfig: restore<Record<string, Record<string, unknown>>>('pluginConfig', {}),
 };

@@ -85,7 +85,7 @@ Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
 
 **仍然没做的（明确列出，不糊弄）**
 
-1. **插件配置的 UI**：后端（声明/校验/落盘/接口）已通，设置页还没有渲染表单——下一轮补。
+1. ~~**插件配置的 UI**~~：**已完成（0.12.2）**——设置页「插件 → 插件配置」按声明渲染表单，secret 不回显；插件侧 `config_get` 可读自己那份配置（`tests/host.rs::plugin_reads_saved_config`）。
 2. **插件市场**：AstrBot 有市场与版本规范，Lumen 目前只能本地目录安装（`/api/plugins/install` 传路径）。
 3. **插件页面扩展点**：AstrBot 允许插件注册 WebUI 页面，Lumen 还没有等价物。
 4. **Suno / Veo / 可灵官方协议**：仍只有 OpenAI 兼容与 MiniMax 两套形状，其它厂商要各自映射。

@@ -1,7 +1,7 @@
 import { FolderSearch, RefreshCw, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../../lib/api';
-import type { PluginInfo } from '../../lib/types';
+import type { PluginConfigField, PluginConfigView, PluginInfo } from '../../lib/types';
 import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, errorMessage, useSettingsAction, useSettingsResource } from './common';
 
 const statuses: Record<string, string> = { loaded: '已加载', disabled: '已停用', error: '加载失败', installed: '已安装', unloaded: '未加载' };
@@ -74,7 +74,78 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
         {item.manifest !== null && <details className="settings-disclosure"><summary>清单</summary><pre className="settings-json">{JSON.stringify(item.manifest, null, 2)}</pre></details>}
       </div>
     </details>
+    <PluginConfigPanel pluginId={plugin.id} name={item.name}/>
   </article>;
+}
+
+function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: string }) {
+  const [view, setView] = useState<PluginConfigView>();
+  const [draft, setDraft] = useState<Record<string, unknown>>({});
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  const load = async () => {
+    if (loading) return;
+    setLoading(true); setError(''); setNotice('');
+    try {
+      const next = await api.pluginConfig(pluginId);
+      setView(next); setDraft({ ...next.values }); setTouched({});
+    } catch (cause) { setError(errorMessage(cause)); }
+    finally { setLoading(false); }
+  };
+
+  const save = async () => {
+    if (!view || busy) return;
+    const values: Record<string, unknown> = { ...view.values };
+    for (const field of view.fields) if (!field.secret || touched[field.key]) values[field.key] = draft[field.key];
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const saved = await api.savePluginConfig(pluginId, values);
+      setView({ ...view, values: saved.values, fields: view.fields.map(field => ({ ...field, hasValue: saved.values[field.key] !== undefined && saved.values[field.key] !== '' })) });
+      setDraft({ ...saved.values }); setTouched({});
+      setNotice('配置已保存，下次插件调用即生效');
+    } catch (cause) { setError(errorMessage(cause)); }
+    finally { setBusy(false); }
+  };
+
+  const setValue = (field: PluginConfigField, value: unknown) => {
+    setDraft(current => ({ ...current, [field.key]: value }));
+    setTouched(current => ({ ...current, [field.key]: true }));
+  };
+
+  return <details className="settings-disclosure settings-plugin-config" onToggle={event => { if (event.currentTarget.open && !view) void load(); }}>
+    <summary>插件配置</summary>
+    <div className="settings-subfields settings-plugin-config-body" aria-busy={loading || busy}>
+      {error && <div className="error-label settings-feedback" role="alert">{error}<button type="button" className="button secondary" onClick={() => void load()}>重试</button></div>}
+      {notice && <div className="settings-status settings-feedback" role="status">{notice}</div>}
+      {loading && !view && <p className="settings-help">正在读取 {name} 的配置…</p>}
+      {view && view.fields.length === 0 && <p className="settings-help">该插件没有声明配置项。在 <code>plugin.toml</code> 里加 <code>[[config]]</code> 即可让宿主渲染这张表单。</p>}
+      {view && view.fields.length > 0 && <div className="plugin-config-grid">
+        {view.fields.map(field => <label key={field.key} className="plugin-config-field" htmlFor={`plugin-config-${pluginId}-${field.key}`}>
+          <span className="plugin-config-label">{field.label ?? field.key}{field.secret && <em>（密钥）</em>}</span>
+          {field.kind === 'boolean'
+            ? <input id={`plugin-config-${pluginId}-${field.key}`} type="checkbox" checked={Boolean(draft[field.key])} onChange={event => setValue(field, event.target.checked)}/>
+            : field.kind === 'select'
+              ? <select id={`plugin-config-${pluginId}-${field.key}`} value={String(draft[field.key] ?? '')} onChange={event => setValue(field, event.target.value)}>
+                  {field.options.map(option => <option key={option} value={option}>{option}</option>)}
+                </select>
+              : <input id={`plugin-config-${pluginId}-${field.key}`} type={field.kind === 'number' ? 'number' : field.secret ? 'password' : 'text'}
+                  value={draft[field.key] === undefined || draft[field.key] === null ? '' : String(draft[field.key])}
+                  placeholder={field.secret && field.hasValue ? '已保存，留空表示不修改' : ''}
+                  autoComplete={field.secret ? 'new-password' : 'off'}
+                  onChange={event => setValue(field, field.kind === 'number' ? (event.target.value === '' ? '' : Number(event.target.value)) : event.target.value)}/>}
+          <small className="plugin-config-hint">{field.description ?? `默认值：${JSON.stringify(field.default)}`}{field.secret && field.hasValue ? ' · 已保存' : ''}</small>
+        </label>)}
+      </div>}
+      {view && view.fields.length > 0 && <div className="settings-toolbar">
+        <button type="button" className="button" disabled={busy} onClick={() => void save()}>{busy ? '保存中…' : '保存配置'}</button>
+        <button type="button" className="button secondary" disabled={busy} onClick={() => { setDraft({ ...view.values }); setTouched({}); setNotice(''); setError(''); }}>还原</button>
+      </div>}
+    </div>
+  </details>;
 }
 
 function formatTime(value: string) {

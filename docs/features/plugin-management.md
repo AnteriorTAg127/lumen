@@ -60,6 +60,8 @@ options = ["fast", "thorough"]
 | 取值 | 同上 | `config_dir(data_dir)`、`load_values`、`save_values`（按清单校验、补默认值、拒绝未知键、`tmp + rename` 原子写） |
 | 接口 | `crates/lumen-api/src/routes/plugins.rs` | `GET /api/plugins/{id}/config`（fields + values；secret 只给 `hasValue`）、`PUT` 校验后落盘；未知插件 404、非法 id 400 |
 | 测试 | `crates/lumen-plugins/tests/config_schema.rs` | 3 例：默认值与 secret、重复 key / 坏 kind / select 缺 options、保存+读回+类型错误+未知键 |
+| 宿主表单 | `web/src/components/settings/PluginsSettings.tsx` | 每个插件一段「插件配置」抽屉：按 `kind` 渲染 string/number/boolean/select，secret 用 password + 「已保存，留空表示不修改」占位，保存只提交改动过的密钥 |
+| 注入插件 | `crates/lumen-plugins/src/{abi,runtime,host}.rs` | ABI op `config_get`（不需要能力）：`HostState.config` 在 `LoadedPlugin::open` 时由 `load_values` 合并默认值后注入；插件 `host_call("config_get", {})` 即得自己那份 JSON |
 
 实测（临时实例端口 7820，fixture 插件 `demo`）：
 
@@ -67,11 +69,20 @@ options = ["fast", "thorough"]
 - `PUT {"api_key":"sk-demo","mode":"thorough"}` → 落盘；再次 `GET` 时 `api_key.hasValue:true` 且**值不回显**
 - `PUT {"mode":"slow"}` → **400**（不在 options 内）
 - `GET /api/plugins/nope/config` → **404**
+- 前端实测（临时实例 7831，fixture 插件 `demo`）：设置页「插件」展开「插件配置」→ 4 个字段渲染为 password / select / number / checkbox；把 `mode` 改成 `thorough`、`api_key` 填 `sk-ui-1234` 后保存 → 页面提示「配置已保存，下次插件调用即生效」，`GET` 回读 `mode:"thorough"`、`api_key.hasValue:true` 且值不回显
+- 插件侧实测（`crates/lumen-plugins/tests/host.rs::plugin_reads_saved_config`）：`save_values` 写入 `{"greeting":"你好，世界"}`，WAT 插件调 `config_get` 读到该值，未设置的 `retries` 自动补默认 `3`
+
+## 四之一、四步闭环
+
+```
+plugin.toml [[config]]  →  GET/PUT /api/plugins/{id}/config  →  设置页表单  →  host_call("config_get")
+      声明                        校验/落盘                      人填               插件读
+```
+
+四步都有测试与实测，插件的配置从此不靠环境变量、不靠改代码。
 
 ## 五、下一轮（按优先级）
 
-1. **前端表单**：`PluginsSettings` 增加「配置」抽屉，按 `fields` 渲染 string/number/boolean/select，secret 用 password 输入 + 「已保存」占位。
-2. **注入插件**：新增 ABI op `config_get`（无需能力，配置本来就是用户给的），guest 通过 `host_call("config_get", …)` 拿合并后的 JSON。
-3. **市场**：清单增 `repository`/`minLumen`；`/api/plugins/install` 支持 git/zip 来源 + 校验。
-4. **插件页面**：插件声明 `[[pages]]`（name/title/entry html），宿主用 iframe + postMessage 桥接只读 API——等价 AstrBot 的 plugin pages，但不让插件碰宿主 DOM。
-5. **版本约束与升级**：借鉴 DSH 的「补丁行 + 可回滚」，把启用状态与配置一起纳入导出/导入。
+1. **市场**：清单增 `repository`/`minLumen`；`/api/plugins/install` 支持 git/zip 来源 + 校验。
+2. **插件页面**：插件声明 `[[pages]]`（name/title/entry html），宿主用 iframe + postMessage 桥接只读 API——等价 AstrBot 的 plugin pages，但不让插件碰宿主 DOM。
+3. **版本约束与升级**：借鉴 DSH 的「补丁行 + 可回滚」，把启用状态与配置一起纳入导出/导入。

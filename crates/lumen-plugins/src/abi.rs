@@ -210,6 +210,8 @@ pub struct HostState {
     pub store: Store,
     /// 专用 tokio 运行时：插件调用发生在普通线程上，用 `block_on` 同步访问异步存储层。
     pub runtime: Arc<DbRuntime>,
+    /// 用户为该插件保存的配置（合并了默认值），`config_get` 原样返回。
+    pub config: Value,
     /// 本次调用的软截止时间，由 `lumen_invoke` 外层设置。
     pub deadline: Option<Instant>,
     /// wasmi 资源上限。
@@ -222,6 +224,7 @@ impl HostState {
         permissions: Permissions,
         store: Store,
         runtime: Arc<DbRuntime>,
+        config: Value,
     ) -> Self {
         let limits = wasmi::StoreLimitsBuilder::new()
             .memory_size(64 * 1024 * 1024)
@@ -235,6 +238,7 @@ impl HostState {
             permissions,
             store,
             runtime,
+            config,
             deadline: None,
             limits,
         }
@@ -268,8 +272,10 @@ pub fn dispatch(state: &HostState, op: &str, args: &Value) -> Result<Value, Stri
         "http_request" => http_request(args),
         "now" => Ok(now_op(args)),
         "random_hex" => random_hex(args),
+        // 配置是用户给插件自己的，不需要声明能力。
+        "config_get" => Ok(state.config.clone()),
         other => Err(format!(
-            "不支持的 host op `{other}`；支持：log / kv_get / kv_set / kv_delete / kv_list / http_request / now / random_hex"
+            "不支持的 host op `{other}`；支持：log / kv_get / kv_set / kv_delete / kv_list / http_request / now / random_hex / config_get"
         )),
     }
 }

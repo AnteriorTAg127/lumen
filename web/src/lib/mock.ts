@@ -224,4 +224,20 @@ export const mock = {
     persist('plugins', db.plugins); return clone(item);
   },
   deletePlugin: (id: string) => { db.plugins = db.plugins.filter(item => item.id !== id); persist('plugins', db.plugins); return deleted(id); },
+  pluginConfig: (id: string) => {
+    find(db.plugins, id, '插件');
+    return clone({
+      id,
+      fields: [
+        { key: 'api_key', kind: 'string' as const, label: 'API Key', description: '密钥只保存在本机，读接口不回显。', default: '', options: [], secret: true, hasValue: false },
+        { key: 'mode', kind: 'select' as const, label: '模式', description: null, default: 'fast', options: ['fast', 'thorough'], secret: false, hasValue: true },
+      ],
+      values: { mode: db.pluginConfig?.[id]?.mode ?? 'fast' },
+    });
+  },
+  savePluginConfig: (id: string, values: Record<string, unknown>) => {
+    find(db.plugins, id, '插件');
+    db.pluginConfig = { ...(db.pluginConfig ?? {}), [id]: values };
+    return clone({ id, values });
+  },
 };

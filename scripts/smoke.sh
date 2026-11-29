@@ -132,6 +132,38 @@ else
   ok "跳过插件调用（未构建 hello.wasm）"
 fi
 
+# 插件配置（借鉴 AstrBot `_conf_schema.json`）：声明 → 宿主渲染 → 校验 → 落盘
+CFG_DIR="$DATA_DIR/plugins/cfgdemo"
+mkdir -p "$CFG_DIR"
+if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then cp "$PLUGIN_SRC/hello.wasm" "$CFG_DIR/cfgdemo.wasm"; else printf '\0asm\1\0\0\0' > "$CFG_DIR/cfgdemo.wasm"; fi
+cat > "$CFG_DIR/plugin.toml" <<'TOML'
+id = "cfgdemo"
+name = "配置演示"
+version = "0.1.0"
+wasm = "cfgdemo.wasm"
+
+[[config]]
+key = "api_key"
+kind = "string"
+label = "API Key"
+secret = true
+
+[[config]]
+key = "mode"
+kind = "select"
+label = "运行模式"
+default = "fast"
+options = ["fast", "thorough"]
+TOML
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null
+curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | grep -q '"key":"mode"' && ok "插件配置声明可读" || bad "插件配置声明读取失败"
+curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | grep -q '"hasValue":false' && ok "密钥默认未设置" || bad "密钥 hasValue 异常"
+curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X PUT "$BASE/plugins/cfgdemo/config" -H 'content-type: application/json' -d '{"values":{"mode":"slow"}}' | grep -q '400' && ok "非法枚举被拒" || bad "非法枚举没有被拒"
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/plugins/cfgdemo/config" -H 'content-type: application/json' -d '{"values":{"api_key":"sk-smoke","mode":"thorough"}}' | grep -q '"mode":"thorough"' && ok "插件配置可保存" || bad "插件配置保存失败"
+curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | grep -q '"api_key","kind"' && ok "配置回读含字段" || bad "配置回读异常"
+curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | grep -q 'sk-smoke' && bad "密钥被回显" || ok "密钥不回显"
+curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/nope/config" | grep -q '404' && ok "未知插件配置 404" || bad "未知插件配置未 404"
+
 # ---------- 审批 ----------
 say "工具审批（Ask / ReadOnly）"
 APPROVE_SSE="$DATA_DIR/approve.sse"

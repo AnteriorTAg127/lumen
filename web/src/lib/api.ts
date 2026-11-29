@@ -8,7 +8,7 @@ import type {
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  Persona, PersonaInput, PluginInfo, Provider, ProviderKind,
+  Persona, PersonaInput, PluginConfigSaved, PluginConfigView, PluginInfo, Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
   StatsReport, ToolCallInput,
@@ -82,6 +82,7 @@ export const get = <T,>(route: string, signal?: AbortSignal) => json<T>('GET', r
 export const post = <T,>(route: string, body?: unknown) => json<T>('POST', route, body);
 export const patch = <T,>(route: string, body: unknown) => json<T>('PATCH', route, body);
 export const del = <T,>(route: string) => json<T>('DELETE', route);
+export const put = <T,>(route: string, body: unknown) => json<T>('PUT', route, body);
 
 function getMode(): Promise<Mode> {
   if (explicitMock) return Promise.resolve('mock');
@@ -242,6 +243,8 @@ export const api = {
   reloadPlugins: () => via(() => post<PluginInfo[]>('/plugins/reload'), mock.plugins),
   enablePlugin: (id: string, enabled: boolean) => via(() => post<PluginInfo>(`/plugins/${segment(id)}/enabled`, { enabled }), () => mock.enablePlugin(id, enabled)),
   deletePlugin: (id: string) => via(() => del<Deleted>(`/plugins/${segment(id)}`), () => mock.deletePlugin(id)),
+  pluginConfig: (id: string) => via(() => get<PluginConfigView>(`/plugins/${segment(id)}/config`), () => mock.pluginConfig(id)),
+  savePluginConfig: (id: string, values: Record<string, unknown>) => via(() => put<PluginConfigSaved>(`/plugins/${segment(id)}/config`, { values }), () => mock.savePluginConfig(id, values)),
   approvals: () => via(() => get<ApprovalRequest[]>('/approvals'), mock.approvals),
   decideApproval: (id: string, decision: ApprovalInputDecision) => via(() => post<ApprovalResult>(`/approvals/${segment(id)}`, { decision }), () => mock.decideApproval(id, decision)),
   // 技能是磁盘上的 SKILL.md，没有离线副本可回放：这里全部直连后端，不进 mock 分支。
