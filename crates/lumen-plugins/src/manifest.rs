@@ -87,6 +87,12 @@ pub const MAX_COMMANDS: usize = 16;
 /// 指令名长度上限（不含前导 `/`）。
 pub const MAX_COMMAND_NAME_LEN: usize = 32;
 
+/// 单条指令允许声明的参数名数量上限。
+pub const MAX_COMMAND_ARGS: usize = 8;
+
+/// 单个参数名的长度上限（含首字母）。
+pub const MAX_COMMAND_ARG_NAME_LEN: usize = 24;
+
 /// 单个插件允许声明的依赖数量上限。
 pub const MAX_DEPENDENCIES: usize = 16;
 
@@ -204,11 +210,18 @@ pub struct PluginHookDecl {
 /// name = "hello"          # `/hello 世界`
 /// description = "打个招呼"
 /// tool = "hello_greet"    # 必须是本插件 [[tools]] 里声明过的工具
+/// args = ["env"]          # 可选：按位置把词映射成具名入参
 /// ```
 ///
-/// 命中后宿主直接执行 `tool`，**不调用模型**：参数以
-/// `{"text": "<args 原文>", "args": ["<按空白切分的词>"]}` 传给工具，
-/// 怎么解释由插件自己决定。指令名在宿主侧全局唯一：重名按插件 id 字典序先到先得。
+/// 命中后宿主直接执行 `tool`，**不调用模型**。
+///
+/// 没声明 `args` 时保持旧契约：参数以
+/// `{"text": "<args 原文>", "args": ["<按空白切分的词>"]}` 传给工具，怎么解释由插件决定。
+///
+/// 声明了 `args` 时按位置映射：`/deploy staging 2` →
+/// `{"env": "staging", "replicas": "2", "args": ["staging", "2"], "raw": "staging 2"}`；
+/// 参数不够则不调用工具，回合层直接回 [`crate::host::usage_line`]。
+/// 指令名在宿主侧全局唯一：重名按插件 id 字典序先到先得。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginCommandDecl {
     /// 指令名（不含 `/`）：`^[a-z][a-z0-9_-]{0,31}$`，插件内唯一。
@@ -217,16 +230,34 @@ pub struct PluginCommandDecl {
     pub description: String,
     /// 命中的工具名，必须在本插件的 `[[tools]]` 里声明过。
     pub tool: String,
+    /// 参数名（顺序即位置）：`^[a-z][a-z0-9_]{0,23}$`，最多 8 个、不能重复。
+    ///
+    /// 缺省为空数组，表示「不解析位置，整段原文交给插件」。
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 impl PluginCommandDecl {
-    /// 命令行的展示行：`/name  args — description`。
+    /// 参数占位串：`<env> <replicas>`；没声明参数时是空串。
+    pub fn placeholders(&self) -> String {
+        self.args
+            .iter()
+            .map(|arg| format!(" <{}>", arg.trim()))
+            .collect()
+    }
+
+    /// 调用形状：`/deploy <env> <replicas>`（不含说明）。
+    pub fn invocation(&self) -> String {
+        format!("/{}{}", self.name.trim(), self.placeholders())
+    }
+
+    /// 命令行的展示行：`/name <env> <replicas> — description`。
     pub fn display(&self) -> String {
-        let name = self.name.trim();
+        let invocation = self.invocation();
         if self.description.trim().is_empty() {
-            format!("/{name}")
+            invocation
         } else {
-            format!("/{name} — {}", self.description.trim())
+            format!("{invocation} — {}", self.description.trim())
         }
     }
 }
@@ -465,6 +496,24 @@ impl PluginManifest {
                     available.join("、")
                 )));
             }
+            if command.args.len() > MAX_COMMAND_ARGS {
+                return Err(Error::bad_request(format!(
+                    "插件 `{}` 的指令 `{}` 声明了 {} 个参数，超过上限 {MAX_COMMAND_ARGS}",
+                    self.id,
+                    command.name,
+                    command.args.len()
+                )));
+            }
+            let mut arg_names = std::collections::BTreeSet::new();
+            for arg in &command.args {
+                validate_command_arg_name(&self.id, &command.name, arg)?;
+                if !arg_names.insert(arg.as_str()) {
+                    return Err(Error::bad_request(format!(
+                        "插件 `{}` 的指令 `{}` 的参数名 `{}` 重复",
+                        self.id, command.name, arg
+                    )));
+                }
+            }
         }
 
         if self.hooks.len() > MAX_HOOKS {
@@ -618,6 +667,30 @@ fn validate_command_name(name: &str) -> Result<()> {
     {
         return Err(Error::bad_request(format!(
             "指令 name `{name}` 含非法字符 `{bad}`：只允许小写字母、数字、`_`、`-`"
+        )));
+    }
+    Ok(())
+}
+
+/// 参数名必须是 `^[a-z][a-z0-9_]{0,23}$`。
+fn validate_command_arg_name(plugin_id: &str, command: &str, name: &str) -> Result<()> {
+    let prefix = format!("插件 `{plugin_id}` 的指令 `{command}` 的参数名 `{name}`");
+    if name.is_empty() {
+        return Err(Error::bad_request(format!("{prefix} 不能为空")));
+    }
+    if name.chars().count() > MAX_COMMAND_ARG_NAME_LEN {
+        return Err(Error::bad_request(format!(
+            "{prefix} 超过 {MAX_COMMAND_ARG_NAME_LEN} 个字符"
+        )));
+    }
+    let mut chars = name.chars();
+    if !chars.next().is_some_and(|c| c.is_ascii_lowercase()) {
+        return Err(Error::bad_request(format!("{prefix} 必须以小写字母开头")));
+    }
+    if let Some(bad) = chars.find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_'))
+    {
+        return Err(Error::bad_request(format!(
+            "{prefix} 含非法字符 `{bad}`：只允许小写字母、数字、`_`"
         )));
     }
     Ok(())

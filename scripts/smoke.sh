@@ -175,6 +175,53 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$CSID/messages" | grep -c '指�
 PT_AFTER=$(curl -fsS "${AUTH[@]}" "$BASE/stats?days=7" | json 'd["lifetime"]["promptTokens"]')
 check "$((PT_AFTER - PT_BEFORE))" "0" "指令回合不增加 promptTokens"
 
+# 参数模板：`args` 按位置映射成具名入参；给少了回用法行、不调工具。
+ARG_DIR="$DATA_DIR/plugins/argdemo"
+mkdir -p "$ARG_DIR"
+python3 - "$ARG_DIR" <<'ARG_PY'
+import pathlib, sys
+
+target = pathlib.Path(sys.argv[1])
+# echo 插件：把宿主写进 guest 的 args 原样回传，用来录制工具入参。
+(target / "argdemo.wasm").write_text(
+    '(module\n'
+    '  (memory (export "memory") 2)\n'
+    '  (func (export "lumen_alloc") (param i32) (result i32) (i32.const 4096))\n'
+    '  (func (export "lumen_invoke") (param i32 i32 i32 i32) (result i64)\n'
+    '    (i64.or (i64.shl (i64.extend_i32_u (local.get 2)) (i64.const 32))\n'
+    '            (i64.extend_i32_u (local.get 3)))))\n'
+)
+(target / "plugin.toml").write_text(
+    'id = "argdemo"\nname = "参数演示"\nversion = "0.1.0"\nwasm = "argdemo.wasm"\n\n'
+    '[[tools]]\nname = "argdemo_deploy"\ndescription = "回显部署参数"\n\n'
+    '[[commands]]\nname = "deploy"\ndescription = "部署到环境"\ntool = "argdemo_deploy"\n'
+    'args = ["env", "replicas"]\n'
+)
+ARG_PY
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null || bad "参数指令插件扫描失败"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/commands" | json 'any(i["name"] == "deploy" and i["plugin"] == "argdemo" and i["args"] == ["env", "replicas"] for i in d["items"])')" \
+  "True" "GET /api/commands 带 args 参数模板"
+ASID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"参数指令冒烟"}' | json 'd["id"]')
+curl -fsS -N "${AUTH[@]}" -X POST "$BASE/sessions/$ASID/messages" -H 'content-type: application/json' \
+  -d '{"text":"/deploy staging 2"}' >"$DATA_DIR/command-args.sse"
+curl -fsS "${AUTH[@]}" "$BASE/sessions/$ASID/messages" >"$DATA_DIR/command-args.json"
+check "$(python3 - "$DATA_DIR/command-args.json" <<'ARG_CHECK'
+import json, sys
+
+messages = json.load(open(sys.argv[1]))
+texts = [part.get("text") or "" for message in messages for part in (message.get("parts") or [])]
+payloads = [json.loads(text) for text in texts if text.startswith("{")]
+hit = [payload for payload in payloads if payload.get("env") == "staging"]
+print(bool(hit) and hit[-1].get("replicas") == "2" and hit[-1].get("args") == ["staging", "2"]
+      and hit[-1].get("raw") == "staging 2")
+ARG_CHECK
+)" "True" "带参数指令把 env/replicas/args 传给工具"
+curl -fsS -N "${AUTH[@]}" -X POST "$BASE/sessions/$ASID/messages" -H 'content-type: application/json' \
+  -d '{"text":"/deploy staging"}' >"$DATA_DIR/command-usage.sse"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$ASID/messages" | grep -c '用法：/deploy <env> <replicas>')" "1" \
+  "少参数回用法行"
+
 # 插件钩子（借鉴 AstrBot 的事件模型，Lumen 做 tool.before / tool.after / turn.before / turn.after）：
 # 声明的钩子会出现在插件列表里；tool.before 返回 deny 时这次工具调用直接失败，
 # 失败文案进工具结果（模型看得见），删掉声明后同一调用恢复正常。

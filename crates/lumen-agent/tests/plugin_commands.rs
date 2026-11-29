@@ -7,7 +7,8 @@
 //! 断言：
 //! 1. `/hello 世界` 结束时计数器仍是 0（模型链路完全没被触碰），助手消息里是插件输出；
 //! 2. 这次回合落了一条 `usage`（tokens 全 0、provider/model 都是 `plugin-command`）；
-//! 3. `/unknown 你好` 没命中指令 → 计数器 +1，助手消息是模型回复。
+//! 3. `/unknown 你好` 没命中指令 → 计数器 +1，助手消息是模型回复；
+//! 4. `/deploy staging 2` 按清单 `args` 映射成具名入参，参数不够时回用法行、仍然 0 请求。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use serde_json::json;
 use lumen_agent::{AgentService, TurnRequest};
 use lumen_core::config::AppConfig;
 use lumen_core::events::ChatEvent;
-use lumen_core::models::{ModelRef, ModelSpec, Provider, ProviderKind, Session};
+use lumen_core::models::{MessageStatus, ModelRef, ModelSpec, Provider, ProviderKind, Session};
 use lumen_core::time;
 use lumen_plugins::PluginHost;
 use lumen_store::Store;
@@ -34,6 +35,10 @@ const GOOD: &str = concat!(
     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":3,\"total_tokens\":11}}\n\n",
     "data: [DONE]\n\n",
 );
+
+/// 这些测试串行跑：`current_host()` 是进程唯一的 `Weak<PluginHost>`，并行建宿主会互相顶掉，
+/// 前一个宿主被 drop 后，另一个测试的指令回合会误判成「未注册」而走模型。
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Env {
     dir: std::path::PathBuf,
@@ -67,6 +72,18 @@ fn reply_wat(reply: &str) -> String {
         bytes.len()
     )
 }
+
+/// 把宿主写进 guest 的 `args` 原样回传：用来录制「工具到底收到了什么」。
+const ECHO_WAT: &str = r#"
+(module
+  (memory (export "memory") 2)
+  (func (export "lumen_alloc") (param $len i32) (result i32) (i32.const 4096))
+  (func (export "lumen_invoke") (param $op_ptr i32) (param $op_len i32)
+                                (param $args_ptr i32) (param $args_len i32) (result i64)
+    (i64.or
+      (i64.shl (i64.extend_i32_u (local.get $args_ptr)) (i64.const 32))
+      (i64.extend_i32_u (local.get $args_len)))))
+"#;
 
 /// 后台「mock provider」：每接受一个请求就计数 +1，并回一段正常 SSE。
 async fn mock_provider(counter: Arc<AtomicUsize>) -> std::net::SocketAddr {
@@ -133,6 +150,30 @@ tool = "hello_greet"
         reply_wat(&json!({ "message": "你好，世界" }).to_string()),
     )
     .unwrap();
+
+    // 参数模板夹具：`/deploy staging 2` → `{"env","replicas","args","raw"}`。
+    let deploy_dir = host.plugins_dir().join("deployer");
+    std::fs::create_dir_all(&deploy_dir).unwrap();
+    std::fs::write(
+        deploy_dir.join("plugin.toml"),
+        r#"id = "deployer"
+name = "Deployer"
+version = "0.1.0"
+wasm = "plugin.wasm"
+
+[[tools]]
+name = "deploy_run"
+description = "按环境部署"
+
+[[commands]]
+name = "deploy"
+description = "部署到环境"
+tool = "deploy_run"
+args = ["env", "replicas"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(deploy_dir.join("plugin.wasm"), ECHO_WAT).unwrap();
     host.scan().await.unwrap();
 
     let session = store
@@ -200,6 +241,7 @@ impl Env {
 
 #[tokio::test]
 async fn instruction_runs_the_plugin_without_touching_the_provider() {
+    let _guard = SERIAL.lock().await;
     let env = env().await;
     // 指令确实注册在宿主上（否则这条测试会退化成「走模型」而误报）。
     assert_eq!(
@@ -208,7 +250,7 @@ async fn instruction_runs_the_plugin_without_touching_the_provider() {
             .iter()
             .map(|c| c.name.as_str())
             .collect::<Vec<_>>(),
-        vec!["hello"]
+        vec!["deploy", "hello"]
     );
 
     let (outcome, events) = env.turn("/hello 世界").await;
@@ -274,6 +316,7 @@ async fn instruction_runs_the_plugin_without_touching_the_provider() {
 
 #[tokio::test]
 async fn unknown_instruction_falls_through_to_the_model() {
+    let _guard = SERIAL.lock().await;
     let env = env().await;
 
     let (outcome, _events) = env.turn("/unknown 你好").await;
@@ -294,6 +337,7 @@ async fn unknown_instruction_falls_through_to_the_model() {
 
 #[tokio::test]
 async fn plain_text_with_slash_usage_still_reaches_the_model() {
+    let _guard = SERIAL.lock().await;
     let env = env().await;
     // 行内出现 `/` 不算指令：只有开头第一段才是。
     let (outcome, _events) = env.turn("路径是 /api/commands 吗").await;
@@ -305,4 +349,84 @@ async fn plain_text_with_slash_usage_still_reaches_the_model() {
         .await
         .unwrap();
     assert!(message.text().contains("模型回复"));
+}
+
+#[tokio::test]
+async fn deploy_instruction_maps_positional_args() {
+    let _guard = SERIAL.lock().await;
+    let env = env().await;
+
+    let (outcome, _events) = env.turn("/deploy staging 2").await;
+    assert_eq!(
+        env.requests.load(Ordering::SeqCst),
+        0,
+        "/deploy 竟然请求了模型"
+    );
+    let message = env
+        .svc
+        .store
+        .get_message(&outcome.message_id)
+        .await
+        .unwrap();
+    // 录制的工具入参：具名键 + 全部词 + 原文，参数一律字符串。
+    let payload: serde_json::Value = serde_json::from_str(&message.text()).unwrap();
+    assert_eq!(
+        payload,
+        json!({
+            "env": "staging",
+            "replicas": "2",
+            "args": ["staging", "2"],
+            "raw": "staging 2",
+        })
+    );
+
+    // 多给的词不报错：前两个进具名键，全部进 `args`，`raw` 保留原文。
+    let (extra, _events) = env.turn("/deploy staging 2 canary blue").await;
+    let message = env.svc.store.get_message(&extra.message_id).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&message.text()).unwrap();
+    assert_eq!(
+        payload,
+        json!({
+            "env": "staging",
+            "replicas": "2",
+            "args": ["staging", "2", "canary", "blue"],
+            "raw": "staging 2 canary blue",
+        })
+    );
+    assert_eq!(
+        env.requests.load(Ordering::SeqCst),
+        0,
+        "带参数指令不应触碰模型"
+    );
+}
+
+#[tokio::test]
+async fn deploy_instruction_with_missing_args_reports_usage() {
+    let _guard = SERIAL.lock().await;
+    let env = env().await;
+
+    let (outcome, events) = env.turn("/deploy staging").await;
+    assert_eq!(
+        env.requests.load(Ordering::SeqCst),
+        0,
+        "缺参不应触发模型请求"
+    );
+    let message = env
+        .svc
+        .store
+        .get_message(&outcome.message_id)
+        .await
+        .unwrap();
+    assert_eq!(message.text(), "用法：/deploy <env> <replicas>");
+    assert_eq!(message.status, MessageStatus::Error);
+    assert_eq!(message.meta["pluginCommand"]["usage"], json!(true));
+    // 没调用工具，但回合账照记（零 token 的 plugin-command）。
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            ChatEvent::ToolStarted { .. } | ChatEvent::ToolFinished { .. }
+        )),
+        "缺参时不应有工具事件"
+    );
+    assert_eq!(env.svc.store.usage_overview(7).await.unwrap().requests, 1);
 }

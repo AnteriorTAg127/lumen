@@ -147,6 +147,21 @@ export interface PluginInfo {
   hooks?: string[];
 }
 
+/**
+ * 清单能力白名单：插件能调的宿主能力（`crates/lumen-plugins/src/abi.rs` 的四个 CAP_*）。
+ * `permissions` 在清单与 `PluginInfo` 里都是这个字符串数组，只有这四类会被宿主放行。
+ */
+export type PluginCapability = 'log' | 'kv' | 'http' | 'time';
+
+/** 权限审计的一行：某项能力被哪些插件申请。`network` 用来标红「能出网」的那一类。 */
+export interface PluginPermissionSummary {
+  capability: PluginCapability;
+  /** 申请该能力的插件 id，按 id 排序。 */
+  plugins: string[];
+  /** `http` 是唯一能访问网络的能力：面板据它统计「共 N 个插件申请网络权限」。 */
+  network: boolean;
+}
+
 /** 插件页面桥 `sessions` 键的返回项：只有元数据，没有消息内容，也没有 `meta`。 */
 export type PluginPageSession = Pick<Session, 'id' | 'title' | 'messageCount' | 'updatedAt' | 'pinned'> & { archived: boolean };
 /** 插件页面桥 `stats` 键的返回：全局累计的只读聚合数字。 */
@@ -212,6 +227,8 @@ export interface PluginCommandInfo {
   plugin: string;
   /** 实际执行的插件工具名。 */
   tool: string;
+  /** 清单声明的参数名（顺序即位置）；空数组表示整段原文交给插件。 */
+  args?: string[];
 }
 
 /** `GET /api/commands`：已注册指令 + 宿主是否可用（不可用时客户端隐藏下拉）。 */

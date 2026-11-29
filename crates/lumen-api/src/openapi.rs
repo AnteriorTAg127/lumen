@@ -539,7 +539,7 @@ pub fn routes() -> Vec<Route> {
             "GET",
             "/api/commands",
             "plugins",
-            "插件斜杠指令列表（不进模型的快捷方式）",
+            "插件斜杠指令列表（含参数模板，不进模型的快捷方式）",
             false,
         ),
         ("GET", "/api/plugins/{id}", "plugins", "插件详情", false),

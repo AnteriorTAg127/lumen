@@ -414,6 +414,7 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
           {commandMatches.map(item => <button key={`${item.plugin}/${item.name}`} type="button" role="option" aria-selected={false} className="composer-command" title={item.description || item.tool}
             onMouseDown={event => { event.preventDefault(); applyCommand(item.name); }}>
             <span className="composer-command-name">/{item.name}</span>
+            {(item.args?.length ?? 0) > 0 && <span className="composer-command-args">{item.args!.map(arg => `<${arg}>`).join(' ')}</span>}
             <span className="composer-command-desc">{item.description || item.tool}</span>
             <span className="composer-command-plugin">{item.plugin}</span>
           </button>)}

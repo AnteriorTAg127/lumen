@@ -1077,7 +1077,7 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
 | --- | --- | --- | --- | --- |
 | `GET /api/plugins` | 插件列表 | — | `PluginInfo[]` | — |
-| `GET /api/commands` | 插件斜杠指令（发了就直接跑工具，不进模型） | — | `{items:[{name,description,plugin,tool}],pluginAvailable}`；按 `name` 升序，只含已启用的插件 | 服务里没装插件宿主时 `items:[]` 且 `pluginAvailable:false`，不返回 500 |
+| `GET /api/commands` | 插件斜杠指令（发了就直接跑工具，不进模型） | — | `{items:[{name,description,plugin,tool,args}],pluginAvailable}`；`args` 是参数模板（没声明时为 `[]`）；按 `name` 升序，只含已启用的插件 | 服务里没装插件宿主时 `items:[]` 且 `pluginAvailable:false`，不返回 500 |
 | `GET /api/plugins/{id}` | 插件详情 | — | `PluginInfo` | 404 `not_found` |
 | `POST /api/plugins/scan` | 扫描插件目录 | — | `PluginInfo[]` | 见宿主错误 |
 | `POST /api/plugins/install` | 安装服务端本地插件 | `InstallBody` | `PluginInfo` | 400 `bad_request`/`config_error`；500 `io_error`/`internal_error`/`tool_error` |
@@ -1122,9 +1122,11 @@ description = "打个招呼"   # 可选；composer 下拉里跟在名字后面
 tool = "hello_greet"      # 必须是同一个清单里已声明的工具
 ```
 
+要按位置收参数就再加一行 `args = ["env", "replicas"]`（顺序即位置，每项匹配 `^[a-z][a-z0-9_]{0,23}$`，最多 8 个、不能重复）：
+
 一个插件最多 16 条指令，指令名在插件内唯一、并且**全局唯一**：两个插件注册同名指令时按插件 id 字典序先到先得，后者被跳过并记一条 warn（不报错、不影响加载）。
 
-命中后宿主把参数原样交给工具：`{"text": "<`/hello` 之后的原文>", "args": ["世界"]}`——`args` 按空白切分，`text` 保留内部空白，怎么解释由插件决定。这一轮的事件与普通回合一致（`turn_started` → `message_created` → 文本 → `message_updated` → `usage` → `context_updated` → `turn_finished`），区别只有三处：`usage` 的 tokens 全 0、`providerId`/`modelId` 记成 `plugin-command`、跳过记忆抽取与自动折叠（没有模型输入可抽），`turn.after` 钩子照发。没命中的 `/foo 你好` 不算错误，整句原样进模型。
+没声明 `args` 时，命中后宿主把参数原样交给工具：`{"text": "<`/hello` 之后的原文>", "args": ["世界"]}`——`args` 按空白切分，`text` 保留内部空白，怎么解释由插件决定。声明了 `args` 的指令改按位置映射：`/deploy staging 2` → `{"env":"staging","replicas":"2","args":["staging","2"],"raw":"staging 2"}`（一律字符串、`raw` 是去首尾空白的原文）；参数少于声明数时**不调用工具**，助手消息直接回 `用法：/deploy <env> <replicas>` 且 `status=error`，多给的词仍进 `args` 不报错。这一轮的事件与普通回合一致（`turn_started` → `message_created` → 文本 → `message_updated` → `usage` → `context_updated` → `turn_finished`），区别只有三处：`usage` 的 tokens 全 0、`providerId`/`modelId` 记成 `plugin-command`、跳过记忆抽取与自动折叠（没有模型输入可抽），`turn.after` 钩子照发。没命中的 `/foo 你好` 不算错误，整句原样进模型。
 
 CLI 等价：`lumen plugin commands [--json]`——与 `GET /api/commands` 同一份结果（只读目录扫描，不建库、不启动服务）。
 

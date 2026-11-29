@@ -95,11 +95,12 @@ pub use hooks::{
     turn_after_payload, turn_before_payload, HookOutcome, HookPoint, HOOK_TIMEOUT, MAX_NOTE_CHARS,
     MAX_TURN_NOTES,
 };
-pub use host::{is_plugin_tool, CommandSpec, PluginHost};
+pub use host::{is_plugin_tool, usage_line, CommandOutcome, CommandSpec, PluginHost};
 pub use lint::{lint_dir, LintIssue, LintLevel, LintReport};
 pub use manifest::{
     check_dependency, PluginCommandDecl, PluginConfigField, PluginHookDecl, PluginManifest,
-    PluginToolDecl, CONFIG_KINDS, MAX_COMMANDS, MAX_COMMAND_NAME_LEN, MAX_DEPENDENCIES, MAX_HOOKS,
+    PluginToolDecl, CONFIG_KINDS, MAX_COMMANDS, MAX_COMMAND_ARGS, MAX_COMMAND_ARG_NAME_LEN,
+    MAX_COMMAND_NAME_LEN, MAX_DEPENDENCIES, MAX_HOOKS,
 };
 pub use registry::{
     check_constraint, dependency_nodes, missing_dependencies, missing_details, parse_constraint,

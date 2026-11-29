@@ -565,8 +565,17 @@ fn run_commands(config: &AppConfig, json: bool) -> std::result::Result<(), Strin
         }
         manifests.push(manifest);
     }
+    struct Row {
+        name: String,
+        invocation: String,
+        plugin: String,
+        description: String,
+        tool: String,
+        args: Vec<String>,
+    }
+
     let mut seen = std::collections::BTreeSet::new();
-    let mut rows: Vec<(String, String, String, String)> = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
     for manifest in &manifests {
         for command in &manifest.commands {
             if !seen.insert(command.name.clone()) {
@@ -576,25 +585,28 @@ fn run_commands(config: &AppConfig, json: bool) -> std::result::Result<(), Strin
                 );
                 continue;
             }
-            rows.push((
-                command.name.clone(),
-                manifest.id.clone(),
-                command.description.clone(),
-                command.tool.clone(),
-            ));
+            rows.push(Row {
+                name: command.name.clone(),
+                invocation: command.invocation(),
+                plugin: manifest.id.clone(),
+                description: command.description.clone(),
+                tool: command.tool.clone(),
+                args: command.args.clone(),
+            });
         }
     }
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
 
     if json {
         let items: Vec<serde_json::Value> = rows
             .iter()
-            .map(|(name, plugin, description, tool)| {
+            .map(|row| {
                 serde_json::json!({
-                    "name": name,
-                    "description": description,
-                    "plugin": plugin,
-                    "tool": tool,
+                    "name": row.name,
+                    "description": row.description,
+                    "plugin": row.plugin,
+                    "tool": row.tool,
+                    "args": row.args,
                 })
             })
             .collect();
@@ -614,16 +626,23 @@ fn run_commands(config: &AppConfig, json: bool) -> std::result::Result<(), Strin
         return Ok(());
     }
     println!("指令（{}）", config.plugins_dir.display());
-    for (name, plugin, description, tool) in &rows {
+    // 第一列是调用形状（含参数占位），按最长的对齐；至少 13 格保持旧版观感。
+    let width = rows
+        .iter()
+        .map(|row| row.invocation.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(13);
+    for row in &rows {
         println!(
-            "/{:<13} {:<12} {:<16} {}",
-            name,
-            plugin,
-            tool,
-            if description.trim().is_empty() {
+            "{:<width$} {:<12} {:<16} {}",
+            row.invocation,
+            row.plugin,
+            row.tool,
+            if row.description.trim().is_empty() {
                 "—"
             } else {
-                description.trim()
+                row.description.trim()
             }
         );
     }

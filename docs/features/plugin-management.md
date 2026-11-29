@@ -305,6 +305,11 @@ tool = "hello_greet"     # 必须是本插件已声明的工具
 想整段当自然语言就只读 `text`。这条取舍的理由和 `[[config]]` 一样：宿主少一个语法，插件就少一次
 「升级后被宿主的新规则改行为」。
 
+不想写解析就声明参数模板 `args = ["env", "replicas"]`：`/deploy staging 2` 的入参变成
+`{"env":"staging","replicas":"2","args":["staging","2"],"raw":"staging 2"}`（一律字符串，类型转换
+留给插件），少给一个词只回 `用法：/deploy <env> <replicas>` 且不调工具，多给的词仍留在 `args` 里；
+没声明 `args` 的指令保持上面的 `{text,args}` 形状，旧插件不用改。
+
 ### 事件序列：和普通回合同一条管道
 
 命中的回合复用现有 `ChatEvent`，不新增事件类型：
@@ -330,16 +335,16 @@ turn_started → message_created(用户) → message_created(助手) → text_de
 | 位置 | 用法 | 实现 |
 | --- | --- | --- |
 | 回合层 | 用户发 `/hello 世界` | `turn.rs` 在 `build_system_prompt` 之后、任何 provider 请求之前短路：`host.run_command(name, args)` |
-| 接口 | 前端下拉的数据源 | `GET /api/commands` → `{items:[{name,description,plugin,tool}],pluginAvailable}`；没装宿主时 `items:[]` + `pluginAvailable:false`，不 500 |
+| 接口 | 前端下拉的数据源 | `GET /api/commands` → `{items:[{name,description,plugin,tool,args}],pluginAvailable}`；没装宿主时 `items:[]` + `pluginAvailable:false`，不 500 |
 | CLI | 终端里看装了哪些指令 | `lumen plugin commands [--json]`：只读目录扫描（和 `plugin deps` / `hooks` 一样不建库、不起服务） |
 
-composer 的补全很克制：输入框以 `/` 开头且**还没打空格**时才浮出下拉（`name — description`），
-点一下填成 `/hello `，`Escape` 收起；一条指令都没有时整块不渲染，输入框行为和没有这个功能时完全一样。
+composer 的补全很克制：输入框以 `/` 开头且**还没打空格**时才浮出下拉（`name — description`，
+声明了 `args` 时名字后跟灰色 `<env> <replicas>` 占位），点一下填成 `/hello `，`Escape` 收起；一条指令都没有时整块不渲染，输入框行为和没有这个功能时完全一样。
 
 实测（`BIN=target/debug/lumen PORT=7891 bash scripts/smoke.sh`）：
 
-- `cargo test --workspace` 444 项；新增 `crates/lumen-plugins/tests/commands.rs` 8 例（清单解析、非法 name/未声明 tool/重复与超限被拒、重名先到先得、`run_command` 命中/未命中/工具报错、`text`+`args` 切分）与 `crates/lumen-agent/tests/plugin_commands.rs` 3 例（`/hello 世界` 时 mock provider 的请求计数为 **0**、助手消息是工具输出、usage 全 0；`/unknown` 与正文里的 `/api/commands` 都走模型）；
-- smoke 268 项（原 263 + 5）：`GET /api/commands` 列出 fixture 的 `hello`、`lumen plugin commands` 输出含 `/hello`、发 `/hello` 后会话里出现插件写的助手消息、该轮 `lifetime.promptTokens` 增量为 0。
+- `cargo test --workspace` 456 项；`crates/lumen-plugins/tests/commands.rs` 11 例（清单解析、非法 name/未声明 tool/重复与超限被拒、重名先到先得、`run_command` 命中/未命中/工具报错、`text`+`args` 切分，以及参数模板的解析/非法与重复/超过 8 个被拒）与 `crates/lumen-agent/tests/plugin_commands.rs` 5 例（`/hello 世界` 时 mock provider 的请求计数为 **0**、助手消息是工具输出、usage 全 0；`/unknown` 与正文里的 `/api/commands` 都走模型；`/deploy staging 2` 的具名映射与多给词、少参数回用法行且仍 0 请求）；
+- smoke 274 项：`GET /api/commands` 列出 fixture 的 `hello`、`lumen plugin commands` 输出含 `/hello`、发 `/hello` 后会话里出现插件写的助手消息、该轮 `lifetime.promptTokens` 增量为 0；参数模板再验 `args` 数组、`/deploy staging 2` 的入参写进助手消息、`/deploy staging` 回用法行。
 
 ## 四之二、市场：装了才校验已经太晚
 

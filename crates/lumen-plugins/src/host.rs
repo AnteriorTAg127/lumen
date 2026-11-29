@@ -223,28 +223,43 @@ impl PluginHost {
 
     /// 按名字执行一条指令；没注册这个指令返回 `None`（调用方按普通消息继续）。
     ///
-    /// 参数以 `{"text": "<args 原文>", "args": [按空白切分的词]}` 交给工具；
-    /// 工具执行失败是 `Some(Err(..))`，不会吞成 `None`。
-    pub async fn run_command(&self, name: &str, args: &str) -> Option<Result<ToolOutput>> {
+    /// 参数形状由清单决定：
+    /// - 没声明 `args`：`{"text": "<args 原文>", "args": [按空白切分的词]}`，插件自己解析；
+    /// - 声明了 `args`：按位置映射成具名键，再附上全部词与 `raw` 原文；参数少于声明数时
+    ///   返回 [`CommandOutcome::Usage`]，**不调用工具**。
+    ///
+    /// 工具执行失败是 `Some(CommandOutcome::Done(Err(..)))`，不会吞成 `None`。
+    pub async fn run_command(&self, name: &str, args: &str) -> Option<CommandOutcome> {
         let spec = collect_commands(&self.inner.loaded.read())
             .into_iter()
             .find(|spec| spec.name == name)?;
-        let payload = command_payload(args);
+        let Some(payload) = command_payload(&spec, args) else {
+            return Some(CommandOutcome::Usage(usage_line(&spec)));
+        };
         let inner = Arc::clone(&self.inner);
         let plugin_id = spec.plugin.clone();
         let tool = spec.tool.clone();
         // wasm 调用会 block_on 存储层，必须离开 tokio worker。
         let joined =
             tokio::task::spawn_blocking(move || inner.call_tool(&plugin_id, &tool, payload)).await;
-        Some(match joined {
+        Some(CommandOutcome::Done(match joined {
             Ok(Ok(value)) => Ok(ToolOutput::ok(
                 serde_json::to_string_pretty(&value).unwrap_or_default(),
             )
             .with_display(value)),
             Ok(Err(err)) => Err(err),
             Err(err) => Err(Error::tool(format!("插件指令 `/{name}` 执行失败：{err}"))),
-        })
+        }))
     }
+}
+
+/// 指令执行结果：真的跑了工具，还是参数不够只回一行用法。
+#[derive(Debug)]
+pub enum CommandOutcome {
+    /// 参数少于清单声明，**没有调用工具**；内容是要回给用户的用法行。
+    Usage(String),
+    /// 工具已执行（成功或失败）。
+    Done(Result<ToolOutput>),
 }
 
 /// 一条已注册的斜杠指令（AstrBot「Star 注册命令」的宿主侧视图）。
@@ -257,26 +272,61 @@ pub struct CommandSpec {
     pub plugin: String,
     /// 命中后执行的工具名。
     pub tool: String,
+    /// 清单声明的参数名（顺序即位置）；空表示不解析位置，整段原文交给插件。
+    pub args: Vec<String>,
 }
 
 impl CommandSpec {
-    /// API / CLI 的 JSON 形态：`{name, description, plugin, tool}`。
+    /// API / CLI 的 JSON 形态：`{name, description, plugin, tool, args}`。
     pub fn to_json(&self) -> Value {
         serde_json::json!({
             "name": self.name,
             "description": self.description,
             "plugin": self.plugin,
             "tool": self.tool,
+            "args": self.args,
         })
     }
 }
 
-/// 指令参数的统一形状：原文 + 按空白切分的词。
-fn command_payload(args: &str) -> Value {
-    serde_json::json!({
-        "text": args,
-        "args": args.split_whitespace().collect::<Vec<_>>(),
-    })
+/// 用法行：`用法：/deploy <env> <replicas>`；没声明参数时只有 `/deploy`。
+///
+/// 放在宿主层而不是清单层：它必须跟着**实际生效**的 [`CommandSpec`] 走。两个插件声明同名
+/// 指令时只有 id 字典序在前的那条生效，用法提示不能指向被跳过的那条。
+pub fn usage_line(spec: &CommandSpec) -> String {
+    let placeholders: String = spec
+        .args
+        .iter()
+        .map(|arg| format!(" <{}>", arg.trim()))
+        .collect();
+    format!("用法：/{}{placeholders}", spec.name)
+}
+
+/// 指令入参。声明了 `args` 才有具名键；否则保持旧的 `{text, args}`。
+///
+/// 返回 `None` 表示「参数少于声明数」——调用方应回用法行且**不执行工具**。
+fn command_payload(spec: &CommandSpec, args: &str) -> Option<Value> {
+    if spec.args.is_empty() {
+        return Some(serde_json::json!({
+            "text": args,
+            "args": args.split_whitespace().collect::<Vec<_>>(),
+        }));
+    }
+    let raw = args.trim();
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    if words.len() < spec.args.len() {
+        return None;
+    }
+    let mut payload = serde_json::Map::new();
+    for (index, name) in spec.args.iter().enumerate() {
+        payload.insert(
+            name.trim().to_string(),
+            Value::String(words[index].to_string()),
+        );
+    }
+    payload.insert("args".into(), serde_json::json!(words));
+    payload.insert("raw".into(), Value::String(raw.to_string()));
+    Some(Value::Object(payload))
 }
 
 /// 收集已启用插件的指令，重名先到先得（插件 id 字典序）并 warn。
@@ -301,6 +351,7 @@ fn collect_commands(loaded: &BTreeMap<String, Arc<LoadedPlugin>>) -> Vec<Command
                 description: command.description.clone(),
                 plugin: plugin.info.id.clone(),
                 tool: command.tool.clone(),
+                args: command.args.clone(),
             });
         }
     }

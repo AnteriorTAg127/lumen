@@ -180,6 +180,10 @@ struct ToolExec {
 /// 与普通回合的差别只有：没有 provider 请求、没有工具调用事件、没有记忆抽取/自动折叠，
 /// 以及 `Usage` 是一条 tokens 全 0 的账（`provider_id`/`model_id` 都是 `plugin-command`），
 /// 让统计与轨迹不出现空窗。返回 `Ok(None)` 表示「不是已注册的指令」，调用方继续走模型。
+///
+/// 清单声明了参数模板而用户给少了时，走同一套事件序列，只是正文换成用法行
+/// （`用法：/deploy <env> <replicas>`）、`status = error`、`meta.pluginCommand.usage = true`，
+/// 并且**不执行工具**。
 async fn run_plugin_command(
     svc: &AgentService,
     req: &TurnRequest,
@@ -200,15 +204,19 @@ async fn run_plugin_command(
         return Ok(None);
     };
     // 没有注册这个指令 → None → 按普通消息继续走模型。
-    let Some(result) = host.run_command(name, args).await else {
+    let Some(outcome) = host.run_command(name, args).await else {
         return Ok(None);
     };
 
-    let (text, status) = match result {
-        Ok(output) => (output.content, MessageStatus::Complete),
-        Err(err) => (
+    let (text, status, usage_only) = match outcome {
+        lumen_plugins::CommandOutcome::Usage(line) => (line, MessageStatus::Error, true),
+        lumen_plugins::CommandOutcome::Done(Ok(output)) => {
+            (output.content, MessageStatus::Complete, false)
+        }
+        lumen_plugins::CommandOutcome::Done(Err(err)) => (
             format!("插件指令 `/{name}` 执行失败：{err}"),
             MessageStatus::Error,
+            false,
         ),
     };
 
@@ -240,7 +248,11 @@ async fn run_plugin_command(
     let mut assistant = Message::new(&session_id, seq, Role::Assistant);
     assistant.id = assistant_id;
     assistant.status = MessageStatus::Streaming;
-    assistant.meta = serde_json::json!({"traceId": turn_id, "pluginCommand": {"name": name}});
+    let mut command_meta = serde_json::json!({"name": name});
+    if usage_only {
+        command_meta["usage"] = serde_json::Value::Bool(true);
+    }
+    assistant.meta = serde_json::json!({"traceId": turn_id, "pluginCommand": command_meta});
     assistant.model = Some("plugin-command".to_string());
     assistant.parts.push(ContentPart::text(&text));
     assistant.token_estimate = assistant.estimate_tokens();

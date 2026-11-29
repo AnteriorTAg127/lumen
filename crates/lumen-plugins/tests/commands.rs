@@ -19,7 +19,9 @@ use serde_json::json;
 
 use lumen_core::config::AppConfig;
 use lumen_plugins::manifest::PluginManifest;
-use lumen_plugins::{PluginHost, MAX_COMMANDS, MAX_COMMAND_NAME_LEN};
+use lumen_plugins::{
+    CommandOutcome, PluginHost, MAX_COMMANDS, MAX_COMMAND_ARGS, MAX_COMMAND_NAME_LEN,
+};
 use lumen_store::Store;
 
 // ---------------------------------------------------------------------------
@@ -50,12 +52,27 @@ impl TestEnv {
 
     /// 写一个带指令的插件并扫描加载。`commands` 是 `(name, description, tool)`。
     fn install(&self, id: &str, tools: &[&str], commands: &[(&str, &str, &str)], wat: &str) {
+        let with_args: Vec<(&str, &str, &str, &[&str])> = commands
+            .iter()
+            .map(|(name, description, tool)| (*name, *description, *tool, &[][..]))
+            .collect();
+        self.install_with_args(id, tools, &with_args, wat);
+    }
+
+    /// 同上，但每条指令可以声明参数模板 `(name, description, tool, args)`。
+    fn install_with_args(
+        &self,
+        id: &str,
+        tools: &[&str],
+        commands: &[(&str, &str, &str, &[&str])],
+        wat: &str,
+    ) {
         let dir = self.host.plugins_dir().join(id);
         std::fs::create_dir_all(&dir).expect("创建插件目录");
         std::fs::write(dir.join("plugin.wasm"), wat).expect("写 wasm");
         std::fs::write(
             dir.join("plugin.toml"),
-            command_manifest(id, tools, commands),
+            command_manifest_args(id, tools, commands),
         )
         .expect("写清单");
     }
@@ -71,7 +88,11 @@ impl Drop for TestEnv {
     }
 }
 
-fn command_manifest(id: &str, tools: &[&str], commands: &[(&str, &str, &str)]) -> String {
+fn command_manifest_args(
+    id: &str,
+    tools: &[&str],
+    commands: &[(&str, &str, &str, &[&str])],
+) -> String {
     let mut text =
         format!("id = \"{id}\"\nname = \"{id}\"\nversion = \"0.1.0\"\nwasm = \"plugin.wasm\"\n");
     for tool in tools {
@@ -79,10 +100,14 @@ fn command_manifest(id: &str, tools: &[&str], commands: &[(&str, &str, &str)]) -
             "\n[[tools]]\nname = \"{tool}\"\ndescription = \"{tool} 工具\"\n"
         ));
     }
-    for (name, description, tool) in commands {
+    for (name, description, tool, args) in commands {
         text.push_str(&format!(
             "\n[[commands]]\nname = \"{name}\"\ndescription = \"{description}\"\ntool = \"{tool}\"\n"
         ));
+        if !args.is_empty() {
+            let list: Vec<String> = args.iter().map(|arg| format!("\"{arg}\"")).collect();
+            text.push_str(&format!("args = [{}]\n", list.join(", ")));
+        }
     }
     text
 }
@@ -303,7 +328,7 @@ async fn host_lists_commands_sorted_and_first_plugin_wins() {
     assert_eq!(commands[2].plugin, "zzz");
     assert_eq!(
         hello.to_json(),
-        json!({ "name": "hello", "description": "先到", "plugin": "aaa", "tool": "greet" })
+        json!({ "name": "hello", "description": "先到", "plugin": "aaa", "tool": "greet", "args": [] })
     );
 }
 
@@ -318,12 +343,10 @@ async fn run_command_hits_the_tool_and_misses_return_none() {
     );
     env.scan().await;
 
-    let hit = env
-        .host
-        .run_command("hello", "世界")
-        .await
-        .expect("指令已注册");
-    let output = hit.expect("工具执行成功");
+    let Some(CommandOutcome::Done(output)) = env.host.run_command("hello", "世界").await else {
+        panic!("指令已注册且应当执行工具");
+    };
+    let output = output.expect("工具执行成功");
     assert_eq!(output.display, Some(json!({ "message": "你好，世界" })));
     assert!(output.content.contains("你好，世界"));
 
@@ -345,7 +368,9 @@ async fn run_command_reports_tool_errors_as_some_err() {
     );
     env.scan().await;
 
-    let result = env.host.run_command("hello", "").await.expect("指令已注册");
+    let Some(CommandOutcome::Done(result)) = env.host.run_command("hello", "").await else {
+        panic!("指令已注册且应当执行工具");
+    };
     let err = result.expect_err("非法返回值应当报错");
     assert!(err.to_string().contains("JSON"), "{err}");
 }
@@ -361,12 +386,11 @@ async fn run_command_passes_text_and_words() {
     );
     env.scan().await;
 
-    let result = env
-        .host
-        .run_command("echo", "  世界  hello\tnow  ")
-        .await
-        .expect("指令已注册")
-        .expect("工具执行成功");
+    let Some(CommandOutcome::Done(Ok(result))) =
+        env.host.run_command("echo", "  世界  hello\tnow  ").await
+    else {
+        panic!("指令已注册且应当执行工具");
+    };
     // 原文保留（含前后空白与制表符），词按空白切分。
     assert_eq!(
         result.display,
@@ -374,11 +398,134 @@ async fn run_command_passes_text_and_words() {
     );
 
     // 空参数：text 为空串、args 为空数组。
-    let empty = env
-        .host
-        .run_command("echo", "")
-        .await
-        .expect("指令已注册")
-        .expect("工具执行成功");
+    let Some(CommandOutcome::Done(Ok(empty))) = env.host.run_command("echo", "").await else {
+        panic!("指令已注册且应当执行工具");
+    };
     assert_eq!(empty.display, Some(json!({ "text": "", "args": [] })));
+}
+
+// ---------------------------------------------------------------------------
+// 参数模板
+// ---------------------------------------------------------------------------
+
+#[test]
+fn manifest_parses_command_args() {
+    let text = r#"
+id = "demo"
+name = "Demo"
+version = "0.1.0"
+wasm = "demo.wasm"
+
+[[tools]]
+name = "deploy_run"
+description = "按环境部署"
+
+[[commands]]
+name = "deploy"
+description = "部署到环境"
+tool = "deploy_run"
+args = ["env", "replicas"]
+
+[[commands]]
+name = "hello"
+description = "打个招呼"
+tool = "deploy_run"
+"#;
+    let manifest = PluginManifest::parse(text).expect("清单应当通过校验");
+    let deploy = manifest.command("deploy").expect("deploy 指令");
+    assert_eq!(deploy.args, vec!["env".to_string(), "replicas".to_string()]);
+    assert_eq!(deploy.invocation(), "/deploy <env> <replicas>");
+    assert_eq!(deploy.display(), "/deploy <env> <replicas> — 部署到环境");
+
+    // 没声明 args 的指令保持旧展示与空数组。
+    let hello = manifest.command("hello").expect("hello 指令");
+    assert!(hello.args.is_empty());
+    assert_eq!(hello.display(), "/hello — 打个招呼");
+}
+
+#[test]
+fn manifest_rejects_illegal_and_duplicate_command_args() {
+    for bad in ["Env", "1env", "env-x", "e nv", "env.x", ""] {
+        let text = format!(
+            r#"
+id = "demo"
+name = "Demo"
+version = "0.1.0"
+wasm = "demo.wasm"
+
+[[tools]]
+name = "deploy_run"
+
+[[commands]]
+name = "deploy"
+tool = "deploy_run"
+args = ["{bad}"]
+"#
+        );
+        let err = PluginManifest::parse(&text).expect_err("非法参数名必须被拒");
+        assert!(err.to_string().contains("参数名"), "{bad}: {err}");
+    }
+
+    let too_long = "a".repeat(25);
+    let text = format!(
+        r#"
+id = "demo"
+name = "Demo"
+version = "0.1.0"
+wasm = "demo.wasm"
+
+[[tools]]
+name = "deploy_run"
+
+[[commands]]
+name = "deploy"
+tool = "deploy_run"
+args = ["{too_long}"]
+"#
+    );
+    let err = PluginManifest::parse(&text).expect_err("超长参数名必须被拒");
+    assert!(err.to_string().contains("24 个字符"), "{err}");
+
+    let duplicate = r#"
+id = "demo"
+name = "Demo"
+version = "0.1.0"
+wasm = "demo.wasm"
+
+[[tools]]
+name = "deploy_run"
+
+[[commands]]
+name = "deploy"
+tool = "deploy_run"
+args = ["env", "env"]
+"#;
+    let err = PluginManifest::parse(duplicate).expect_err("参数名重复必须被拒");
+    assert!(err.to_string().contains("参数名 `env` 重复"), "{err}");
+}
+
+#[test]
+fn manifest_rejects_too_many_command_args() {
+    let args: Vec<String> = (0..=MAX_COMMAND_ARGS)
+        .map(|index| format!("\"arg{index}\""))
+        .collect();
+    let text = format!(
+        r#"
+id = "demo"
+name = "Demo"
+version = "0.1.0"
+wasm = "demo.wasm"
+
+[[tools]]
+name = "deploy_run"
+
+[[commands]]
+name = "deploy"
+tool = "deploy_run"
+args = [{}]
+"#,
+        args.join(", ")
+    );
+    let err = PluginManifest::parse(&text).expect_err("超过 MAX_COMMAND_ARGS 必须被拒");
+    assert!(err.to_string().contains("超过上限 8"), "{err}");
 }
