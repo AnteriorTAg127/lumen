@@ -1,14 +1,14 @@
 # 已知缺口与「故意没做」的边界
 
 > 这份清单是给「要不要现在就补」用的，不是待办列表的装饰。每条都写清**现在是什么样、为什么这样、要补的话动哪里**。
-> 最近更新：0.35.0（`v0.35.0-x12`）。历史逐条对账见 [审计表](../audit-user-requests.md)。
+> 最近更新：0.36.0（`v0.36.0-y13`）。历史逐条对账见 [审计表](../audit-user-requests.md)。
 
 ## 一、插件与钩子
 
 | 缺口 | 现状 | 为什么没做 / 要补就动这里 |
 | --- | --- | --- |
 | CLI `plugin hooks list` 看不到 description / reads / writes | 只打印 `name` 与中文标签，而且用的是 `plugin_cli.rs` 里自己那份 `hook_label`，不走 HTTP | 0.35.0 把声明面加在了清单与索引里，CLI 还没跟上；补法：复用 `PluginManifest::from_dir` + `PluginHookDecl` 直接渲染，不要走 HTTP |
-| 钩子「试跑」原本只能跑死载荷 | 0.35.0 起支持 `--payload` / `--from-audit` / `--from-session` 三种取样（见 `docs/features/plugin-hook-contract.md`） | **已补**；仍不执行真实工具、也不写审计，这是刻意的——试跑只回答「这段代码拿到这份载荷会怎么判」 |
+| 钩子「试跑」原本只能跑死载荷 | 0.36.0 起支持 `--payload` / `--from-audit` / `--from-session` 三种取样（见 `docs/features/plugin-hook-contract.md`） | **已补（0.36.0）**；仍不执行真实工具、也不写审计，这是刻意的——试跑只回答「这段代码拿到这份载荷会怎么判」 |
 | `reads` 白名单没有 `assistantPreview` | `turn.after` 的实现能读到回复预览，但声明不出来，只能写 `session.id` | 白名单一旦扩就会成为对外契约，得连带 lint 与文档一起改；短期按「只声明能证明的」保守处理 |
 | `turn.before` 的 `deny` 语义与 `tool.before` 同名不同义 | 前者是「本插件本轮不参与」，后者是「否决这次工具调用」 | 改名会破坏已有插件；已在 `plugin-hook-contract.md` 里明写区别。要彻底解决得引入 `abstain` 这样的第三个动作 |
 | `PluginInfo` 没有 warnings 通道 | 加载期的「钩子声明与实际能力不符」只进 `tracing::warn!` 与 lint 报告 | 接口加字段是向后兼容的，但要同时决定「warnings 是否随每次 reload 重算」；动 `crates/lumen-core/src/models.rs` 与 `host.rs` |
@@ -19,7 +19,7 @@
 | 缺口 | 现状 | 要补就动这里 |
 | --- | --- | --- |
 | 会话只显示 id 前 12 位 | 没 join 会话标题 | `lumen-store/src/audit.rs` 查询里 left join sessions；注意会话删除后历史要仍在（表本身无外键） |
-| `meta` 只塞进 `title` | 前端把 JSON 原样放进 tooltip | 结构化展示需要给 `kind` 各自的渲染器（tool 显示参数摘要、plugin 显示能力名） |
+| `meta` 只塞进 `title` | 前端把 JSON 原样放进 tooltip（`arguments` 摘要已随 0.36.0 落库，但界面还没结构化渲染） | 结构化展示需要给 `kind` 各自的渲染器（tool 显示参数摘要、plugin 显示能力名） |
 | 「加载更多」是放大 `limit` 重取 | 不是游标分页 | 5000 条上限内够用；真要分页得给 `(at, id)` 复合游标 |
 | 审批超时与「停止回合」都落成 `deny` | 只靠 `note` 区分 | `ApprovalHub` 需要区分 `timeout` / `aborted` 两种终止原因，牵动 `turn.rs` 与前端审批弹窗文案 |
 | 镜像写库失败只 `warn` | 两张表可能漂移（`plugin_grant_events` 仍是授权权威） | 想彻底解决就把授权真值也搬到 `approval_events`，但那要迁移历史与改 `StoreGrants` |
@@ -52,7 +52,7 @@
 
 | 层 | 现状 |
 | --- | --- |
-| Rust 单元/集成 | `cargo test --workspace` 509 passed（0.35.0） |
+| Rust 单元/集成 | `cargo test --workspace` 521 passed（0.36.0） |
 | API 冒烟 | `scripts/smoke.sh` 285 项，跑真实二进制（debug 或 release） |
-| 浏览器 e2e | `scripts/e2e-web.sh` 178 项 / 21 页，headless Chromium 走 CDP |
+| 浏览器 e2e | `scripts/e2e-web.sh` 191 项 / 22 页，headless Chromium 走 CDP |
 | 未覆盖 | 插件市场**远程**仓库没有 e2e（只有 API 级 smoke）；Windows 只有交叉编译验证，没有真机跑测 |
