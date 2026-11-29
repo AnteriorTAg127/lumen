@@ -114,4 +114,19 @@ cargo target-gc clean --profile-cache --confirm   # 再不够时丢 profile 缓�
 du -sh target/debug/build/* | sort -h | tail -5
 find target/debug/build -maxdepth 5 -path "*/lumen-*/out/*" -type f -size +10M -delete
 ```
+
+### 5.1 守卫脚本
+
+上面这套顺序已经脚本化，免得每次靠记忆：
+
+```bash
+scripts/target-budget.sh                # 只报告：总量、debug/release/incremental/build 分项、build/out 最大的 5 个
+scripts/target-budget.sh --enforce      # 超预算才动手，顺序固定：测试二进制副本 → incremental → cargo clean --profile dev
+BUDGET_GIB=24 scripts/target-budget.sh  # 临时改线
+```
+
+- 退出码：`0` 在预算内，`1` 超预算但只报告（未加 `--enforce`），`2` 回收后仍超。
+- **永远不删 `target/release`**：那是给用户直接跑的产物，重建要几十秒到几分钟且需要联网拉依赖。
+- 为什么第一刀是 `build/<pkg>/out` 而不是 `incremental`：集成测试的可执行文件是**整份复制**（单个 455 MB），删了只让对应测试目标重编；`incremental` 删了会让接下来每次编译都退回全量，代价更大。脚本里 `find` 只匹配 `*/lumen-*/out/*`，不会碰第三方构建脚本的输出（`wasmi`、`lopdf` 那些 ffi/rlib 在别的路径下）。
+
 任何时候都不在 `pnpm build` 进行中跑 Rust 测试——`rust-embed` 会在编译期抓到空 `web/dist`，`tests::index_is_embedded` 会红。
