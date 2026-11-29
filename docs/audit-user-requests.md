@@ -89,6 +89,30 @@ Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
 2. ~~**插件市场**~~：**已完成（0.13.0 + 0.16.0）**——本地目录与 http(s) 仓库、索引 sha256 + `min_lumen` 双重校验、加载期再拦版本不符；CLI 同样支持。
 3. ~~**插件页面扩展点**~~：**已完成（0.14.0）**——`[[pages]]` 声明、`text/html` + CSP `sandbox allow-scripts`、postMessage 白名单（`self`/`tools`/`config`），路径越界 404。
 4. ~~**Suno / Veo / 可灵官方协议**~~：**已完成（0.19.0）**——`GenProtocol` 五形状（OpenAi / MiniMax / Suno / Veo / Kling），`protocol_for` 判定表 + 20 例厂商回放；Veo 走 predictLongRunning + 下载 mp4、Suno 同步 `audio_url` 不等轮询、Kling 轮询 `task_status`。
-5. ~~**e2e 覆盖**~~：**已完成（0.17.0）**——`scripts/e2e-web.sh` 现覆盖 7 个页面 35 项断言：技能、模型、轨迹、统计、知识库、设置页·插件（配置表单渲染/密钥 password/`示例页面` iframe sandbox/宿主侧桥状态）、设置页·网络与代理（`.network-grid` 与「测一次」）。
+5. ~~**e2e 覆盖**~~：**已完成（0.17.0）**——`scripts/e2e-web.sh` 现覆盖 **12 个页面 69 项断言**（0.21.0）：技能、模型、轨迹、统计、知识库、设置页·插件（配置表单渲染/密钥 password/`示例页面` iframe sandbox/宿主侧桥状态）、设置页·网络与代理（`.network-grid` 与「测一次」）、设置页·提供商/人设/Prompt 模板/关于、设置页·插件市场（索引、版本门槛、安装→卸载→重读）、插件状态导出（`Browser.downloadWillBegin`）与导入（`Page.fileChooserOpened`）。
 6. ~~**插件状态进入协作同步**~~：**已完成（0.18.0）**——同步包升级 `LMNSYNC2`，明文带 `kind`（`session` / `plugin-state`），`/api/sync/plugin-state/{export,import,push}` 三条端点 + `plugin sync export/import` CLI，密钥默认不随包走，`LMNSYNC1` 仍可读。
 7. ~~**CLI 覆盖**~~：**已补齐（0.17.0 / 0.18.0）**——`plugin config-get/config-set`、`plugin page list/export`、`plugin sync export/import` 全部有命令行入口，且与 HTTP 走同一条校验路径。
+
+## 七、0.12.1 → 0.21.0 的连续交付（逐轮可追溯）
+
+| 版本 | tag | 这轮补的洞 |
+| --- | --- | --- |
+| 0.12.1 | `v0.12.1-v` | `[[config]]` 声明 + `/api/plugins/{id}/config` + 落盘校验（借 AstrBot `_conf_schema.json`） |
+| 0.12.2 | `v0.12.2-w` | 设置页按声明渲染表单（secret 不回显）+ 插件 `config_get` 读自己的配置 |
+| 0.13.0 | `v0.13.0-x` | 插件市场：索引 sha256 + `min_lumen` 校验，加载期二次拦截 |
+| 0.14.0 | `v0.14.0-y` | 插件页面：`[[pages]]` + CSP `sandbox allow-scripts` iframe + postMessage 只读桥 |
+| 0.15.0 | `v0.15.0-z` | 插件状态打包 `lumen-plugins/1`：导出/导入启用与配置，密钥默认抹除 |
+| 0.16.0 | `v0.16.0-a1` | 远程仓库 `repo=https://…`：逐文件下载 + 摘要校验 + 页面随包 |
+| 0.17.0 | `v0.17.0-b2` | `plugin config-get/config-set`；e2e 覆盖设置页插件与网络 |
+| 0.18.0 | `v0.18.0-c3` | `plugin page list/export`；插件状态进设备同步（`LMNSYNC2`）；e2e 11 页 |
+| 0.19.0 | `v0.19.0-d4` | `GenProtocol` 五形状（OpenAi/MiniMax/Suno/Veo/Kling）；桥加 `sessions`/`stats` |
+| 0.20.0 | `v0.20.0-e5` | 插件状态覆盖留可裁决冲突（`entity=plugin`）+ 迁移 v7；e2e 覆盖市场 |
+| 0.21.0 | `v0.21.0-f6` | OpenAPI 对账到 174 条（= 路由总数）；`/resolve` 与 `/apply` 分工讲清；e2e 69 项 |
+
+**现在真正还差的（诚实清单）**
+
+1. **插件「升级」没有独立语义**：市场只能“安装/重装”，没有版本比较与 `x → y` 的变更说明；`min_lumen` 只在安装与加载两面拦。
+2. **插件市场面板不实时**：卸载后条目仍显示「重新安装」，必须手动「读取索引」（e2e 已把这条行为写成断言）。
+3. **同步冲突的 UI 只在协作页**：插件冲突没有在「设置 → 插件」就地展示，要跳页。
+4. **`sync_conflicts` 的历史数据没有压缩策略**：裁决过的行会一直留着。
+5. **`target/debug` 仍在 70 G 量级**：靠删 `incremental` 与按 crate `cargo clean` 维持，没有自动化的磁盘看门（比如 CI 里不跑 debug 全量）。
