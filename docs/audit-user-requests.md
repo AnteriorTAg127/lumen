@@ -127,3 +127,17 @@ Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
 5. ~~**插件冲突没在设置页就地展示**~~：**已完成（0.23.0）**——设置页插件区块直接列出待处理插件冲突，两栏对照 + 三个裁决按钮 + 409 人话提示，裁决后自动刷新。
 6. ~~**插件之间不能声明依赖**~~：**已完成（0.27.0）**——`[dependencies]` + 拓扑序 + 缺失拦截 + 安装回滚；签名链也已补（0.27.0）。
 7. **`target/debug` 仍在 70 G 量级**：靠删 `incremental` 与按 crate `cargo clean` 维持，没有自动化的磁盘看门（比如 CI 里不跑 debug 全量）。
+| 0.31.0 | `v0.31.0-s7` | 插件指令参数模板（`args` 位置映射、少参回用法行、多参留在 `args`）；独立 `/plugins` 全宽页（详情 + 配置历史 + 钩子试跑 + 页面预览 + 市场 + 权限审计矩阵）；456 tests / 274 smoke / 132 e2e |
+
+## 八、0.31.0 的复核：你说的每一条现在在哪
+
+这一节是照你 m05260 的「回去看看我每一个输入是什么，以及你是否已经做完了」逐条对账，**每条都指到可以自己验证的地方**。
+
+| 你的要求（原话要点） | 现在的状态 | 自己怎么验 |
+| --- | --- | --- |
+| 参考 AstrBot 的管理模式 | 已交付 9 项：声明式配置 `[[config]]`（自动表单 + 校验 + 历史 + 回滚）、插件页 `[[pages]]`（CSP sandbox iframe + postMessage 只读桥）、插件市场（本地/远程 + sha256 + `min_lumen` + ed25519 签名 + 升级语义）、依赖声明与拓扑序、热重载与启用开关、导入/导出状态包、清单体检（9 条规则）、斜杠指令（含参数模板）、权限审计 | `docs/features/plugin-management.md` 一页看全；侧栏「插件」页即这些能力的入口 |
+| 参考 DSH 的插件逻辑 | 已交付 5 项：bundle 形态的状态包（可 `--dry-run`、可回滚）、插件生命周期（扫描/安装/启用/停用/卸载，卸载保留配置与历史）、宿主侧白名单能力（`log/kv/http/time`）、`min_lumen` 版本闸门、跨机同步（`LMNSYNC2` + 插件状态 + 配置历史） | `lumen plugin --help` 与 `lumen plugin sync --help`；`docs/features/plugin-config-history-sync.md` |
+| 「回去看每一个输入，核对做完没有」 | 本文件就是账本：初始目标 13 条、里程碑 10 条、0.9.0 六件事、前端/知识库 5 条、模型与生成 7 条，再加本文这一张 | 从第一节往下读，每条都有版本号 |
+| 「多监控磁盘，别又弄炸了」 | 每轮收尾固定 `df -h` / `du -sh target`；本轮把 `target/debug/build` 里工作区 crate 的嵌前端副本一次回收 **41.3 GiB**（43 G → 1.7 G），根分区 72 G 已用 → 31 G 已用 / 166 G 可用；回收顺序写进 `docs/features/engineering.md §5` | `du -sh target`（现 21 G）、`df -h /` |
+| 「我安装了 cargo-clean-targets，target 限制 32G 内」 | 本机没有这个 bin，可用的是 `cargo target-gc scan/clean`；维持 ≤32 GiB 的既有手段：先删 `target/debug/incremental`，再 `cargo target-gc clean --profile-cache --confirm`，最后按 crate `cargo clean -p`；超预算时直接 `cargo clean --profile dev`（debug 可重建，release 保留） | 同上 |
+| 「不要什么事都自己干，子代理是个好东西」 | 自 m06206 起每轮 1–2 个子代理（`a6/deepseek-v4.1-flash-1017`），我只做接线、审 diff、跑门禁、提交；本轮两个子代理并行（指令参数模板 / 独立插件管理页），第三个在跑（插件页 e2e） | `docs/features/README.md` 的 M 表逐版可追溯 |
