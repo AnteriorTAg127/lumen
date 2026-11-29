@@ -402,15 +402,32 @@ cp ../../target/plugins-wasm/wasm32-unknown-unknown/release/lumen_plugin_hello.w
 
 ### 插件钩子
 
-插件除了暴露工具，还能在**工具调用前后**被宿主回调，并且有权拒绝这次调用——借鉴 AstrBot 的事件模型，
-但只做 `tool.before` / `tool.after` 两个点（理由与取舍见 [`docs/features/plugin-hooks.md`](docs/features/plugin-hooks.md)）。
+插件除了暴露工具，还能在**工具调用前后、回合前后**被宿主回调，其中 `tool.before` 有权拒绝这次调用——
+借鉴 AstrBot 的事件模型，钩子点收敛到四个（理由与取舍见 [`docs/features/plugin-hooks.md`](docs/features/plugin-hooks.md)）。
 在 `plugin.toml` 里声明订阅：
 
 ```toml
 # plugins/guard/plugin.toml
 [[hooks]]
-name = "tool.before"        # 白名单：tool.before / tool.after；同名钩子允许多个插件同时订阅
+name = "tool.before"                            # 白名单：tool.before / tool.after / turn.before / turn.after
+description = "工作目录外的写入一律拒绝"          # 可选，≤200 字符，市场与插件页直接展示
+kind = "gate"                                   # 可选：gate（会拦）/ notify（只通知）；缺省按钩子点推导
+reads = ["tool.name", "tool.args", "session.id"] # 可选：声明能读到什么
+writes = []                                     # 可选：声明能改什么（目前只有 turn.before 能写 note）
 ```
+
+| 字段 | 类型 | 校验 | 说明 |
+| --- | --- | --- | --- |
+| `name` | string | 四个钩子点之一，最多 4 条、不可重名 | 不合法直接报错 |
+| `description` | string? | ≤200 字符（按 `char` 计） | 超长报错；人读的一句话，市场和插件页直接展示 |
+| `kind` | `gate` \| `notify`? | 白名单 | 非法值报错；**只是声明**，能不能拦由钩子点决定 |
+| `reads` | string[] | `tool.name` / `tool.args` / `tool.result` / `turn.text` / `turn.note` / `session.id` / `plugin.config` / `plugin.kv` | 非法值只 warning，不阻止加载 |
+| `writes` | string[] | 同上 | 同上 |
+
+`kind` / `reads` / `writes` 与实际能力不符时，lint（`⚠`）和加载日志都会指出来，不会静默——
+但**透明度 ≠ 安全边界**：这些字段只是声明，改动它们不会改变宿主行为，真正的边界是能力授权。
+完整契约（每个钩子点的真实 payload、能做的动作、和「试跑」的关系）见
+[`docs/features/plugin-hook-contract.md`](docs/features/plugin-hook-contract.md)。
 
 宿主用现成的 `lumen_invoke` 回调，`op = "hook"`，入参是 `{"hook","tool","arguments","sessionId"}`
 （`tool.after` 再多一段 `result:{isError,preview}`）。插件返回 `{"action":"allow"}` 或
@@ -431,7 +448,8 @@ name = "tool.before"        # 白名单：tool.before / tool.after；同名钩�
 顺序按插件 id 字典序，遇到第一个 `deny` 立即停；返回非法 JSON、超过 5 秒、插件报错一律
 **视为放行并记 warn**——插件崩了不该卡住用户的操作。`tool.after` 只是通知：返回值忽略、
 `tokio::spawn` 后台执行，不拖慢回合。钩子读不到会话正文、记忆、密钥，它只有「放行」或
-「拒绝并给理由」这一项权力。`GET /api/plugins` 的每项带 `hooks: [name...]` 便于界面标出订阅。
+「拒绝并给理由」这一项权力。`GET /api/plugins` 的每项带 `hooks: [name...]`（老契约）与
+`hookDetails: [{name,title,kind,description,reads,writes}]`，界面靠后者标出「工具调用前（拦截）· 读：工具名 / 参数」。
 
 调试时不用真的聊天：`lumen plugin hooks list <id>` 每行列出 `tool.before  工具调用前`，
 `lumen plugin hooks try <id> tool.before [--payload '{"tool":"time_now","arguments":{}}']` 用默认或自定义 payload 调一次，打印 `allow` / `deny: 理由` / `error: …` 与耗时毫秒（一次性临时库，不碰数据目录）；
@@ -1231,15 +1249,20 @@ curl -sS http://127.0.0.1:7787/api/plugins/netdemo/grants/events
 ```bash
 lumen audit                     # 最近 50 条
 lumen audit --kind tool --json  # 只看工具审批，给脚本消费
+lumen audit --summary           # 聚合：合计 + 前 10 个对象
+lumen audit --summary --days 7 --json
 ```
 
 ```bash
 # 倒序、只读；kind 只接受 tool/plugin，limit 默认 100、上限 500
 curl -sS http://127.0.0.1:7787/api/audit?kind=plugin&limit=20
 curl -sS "http://127.0.0.1:7787/api/audit?sessionId=$SID"
+# 聚合视图：按对象 / 按天（默认 14 天，1–90）/ 合计
+curl -sS "http://127.0.0.1:7787/api/audit/summary?kind=plugin&days=7"
 ```
 
-页面在侧栏「回合轨迹」之后的**审批日志**：顶部按类型与会话筛选，行内是时间、动作徽标
+页面在侧栏「回合轨迹」之后的**审批日志**：顶部是概览（总数与动作 KPI、14 天柱状、
+按对象表格，点表格行按该对象过滤），下面是列表，可按类型与会话筛选，行内是时间、动作徽标
 （允许绿 / 拒绝红 / 总是允许蓝 / 授权、撤销、默认授予灰）、对象与备注。
 账本只保留最近 **5000** 条，写入后按 id 裁旧；没有删除或修改接口——审计不可改。
 

@@ -19,7 +19,7 @@
 | --- | --- | --- |
 | `cargo fmt --check` | 允许失败 | **必须通过** |
 | `cargo clippy --all-targets -D warnings` | 允许失败 | **必须通过** |
-| `cargo test --workspace` | 必须通过 | 必须通过（基线 495 用例） |
+| `cargo test --workspace` | 必须通过 | 必须通过（基线 509 用例） |
 | `tsc --noEmit` | 只在本机跑 | CI 独立 job，**必须通过** |
 | `scripts/smoke.sh` | 只在本机跑 | CI 独立 job（285 项断言），**必须通过** |
 | `scripts/e2e-web.sh` | 只在本机跑（需 chromium） | 真实浏览器（CDP + headless Chromium）断言 21 页（独立插件页 `/plugins` 与其依赖关系图、聊天页 `/`、`/skills`、`/models`、`/traces`、`/stats`、`/knowledge` 与设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于）共 178 项并截图，不进 CI |

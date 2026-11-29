@@ -1096,9 +1096,9 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `POST /api/plugins/{id}/config/rollback` | 回滚到某一版：按当前清单校验后写回，并把自己记成一条新快照 | `{file}` | `{id, values, savedAt}`；`values` 里 `secret` 掩码成 `••••`；旧值过不了当前清单 → 400 `bad_request` |
 | `GET /api/plugins/{id}/pages` | 插件自带的页面清单 | — | `{id, pages:[{name,title,entry}]}` |
 | `GET /api/plugins/{id}/pages/{name}` | 取页面 HTML | — | `text/html`，带 `Content-Security-Policy: sandbox allow-scripts; …`；越界 → 404 |
-| `GET /api/plugins/{id}/hooks` | 插件声明的钩子（只读清单，和是否已加载无关） | — | `{id, hooks:[{name,label}]}`；没声明时是 `[]` |
+| `GET /api/plugins/{id}/hooks` | 插件声明的钩子（只读清单，和是否已加载无关） | — | `{id, hooks:[{name,label,title,kind,description,reads,writes}]}`；`title` 是钩子点的中文名，`kind` 是**按钩子点推导**的实际能力（`gate` 才拦得住），`label` 与 `title` 同值（历史字段）；没声明时是 `[]` |
 | `POST /api/plugins/{id}/hooks/{point}/try` | 试跑一次钩子：真的执行 wasm | `{payload?}`；缺省按钩子点构造（`tool.*` 带 `tool/arguments/sessionId`，`turn.*` 带 `userText`） | `{plugin, point, allowed, deniedBy, reason, latencyMs, raw}`；`raw` 截断 2000 字符；未知 `point` 或插件未声明该钩子 → 400；调用失败按「失败即放行」给 `allowed:true` + `error` |
-| `GET /api/plugins/market?repo=` | 读仓库索引 | `repo` 为本地目录或 `http(s)` 地址 | `{repo,name,generatedAt,currentVersion,signature:{signed,keyId,trusted,verified,enforced,trust,trustKeyPrefix,label,detail},plugins:[…permissions,pages,hooks,tools,dependencies,missingDependencies,installed,compatible,installedVersion,hasUpdate,signed,trust,trustKeyPrefix]}`；`permissions` 是能力名数组，`pages`/`hooks` 是页面名与钩子名数组，`tools` 是工具**数量**，`dependencies` 是 id → 版本约束；`installedVersion` 是本机已装版本（没装为 `null`），`hasUpdate` 表示已装版本低于仓库版本。`signed` 是仓库级签名状态（同仓库每条一样）；`trust` 是逐条的验签结论：`active`（当前密钥命中）/`retired`（退役密钥命中，可装但建议重签）/`untrusted`（列表非空但都没命中，拒装）/`unverified`（列表为空、未强制）/`unsigned`（索引没签名）；`trustKeyPrefix` 是命中公钥（其余情况是 `keyId`）的前 8 字符 |
+| `GET /api/plugins/market?repo=` | 读仓库索引 | `repo` 为本地目录或 `http(s)` 地址 | `{repo,name,generatedAt,currentVersion,signature:{signed,keyId,trusted,verified,enforced,trust,trustKeyPrefix,label,detail},plugins:[…permissions,pages,hooks,hookDetails,tools,dependencies,missingDependencies,installed,compatible,installedVersion,hasUpdate,signed,trust,trustKeyPrefix]}`；`permissions` 是能力名数组，`pages` 是页面名数组，`hooks` 是钩子名数组（老契约），`hookDetails` 是钩子声明面 `[{name,title,kind,description,reads,writes}]`（索引里只写了名字的钩子仍然落成裸字符串，所以老索引的签名不受影响），`tools` 是工具**数量**，`dependencies` 是 id → 版本约束；`installedVersion` 是本机已装版本（没装为 `null`），`hasUpdate` 表示已装版本低于仓库版本。`signed` 是仓库级签名状态（同仓库每条一样）；`trust` 是逐条的验签结论：`active`（当前密钥命中）/`retired`（退役密钥命中，可装但建议重签）/`untrusted`（列表非空但都没命中，拒装）/`unverified`（列表为空、未强制）/`unsigned`（索引没签名）；`trustKeyPrefix` 是命中公钥（其余情况是 `keyId`）的前 8 字符 |
 | `POST /api/plugins/market/install` | 按索引安装 | `{repo, id, allowHashMismatch?, upgrade?}`；`upgrade` 默认 `false`，为 `true` 才允许用更高版本覆盖 | `PluginInfo` + `upgradedFrom`（非升级为 `null`）+ `signatureWarning`（仅 `trust=retired` 时是重签提示字符串，其余为 `null`）；摘要不符/版本过低 → 400，已装版本高于仓库 → 400 `bad_request`（不降级）；当前密钥列表非空时签名缺失或 keyId 不在任何列表 → 400 `bad_request`，文案以「插件仓库签名校验失败：」开头；命中退役密钥 → 200，允许安装并带 `signatureWarning` |
 | `POST /api/plugins/install-order` | 按依赖拓扑序预览安装顺序 | `{repo?}`；缺省用设置里的仓库地址，接受本地目录或 `http(s)` | `{order:[id], missing:[…], errors:[…]}`；同层按 id 字典序，缺失依赖与环在 `missing`/`errors` 里逐条说明，环的文案是「检测到依赖环：a → b → a」 |
 | `GET /api/plugins/graph` | 本机插件依赖图（只读） | 无 | `{nodes:[id], edges:[[from,to]], order:[id], cycles:[[id,…]], missing:[[id,label]]}`；`edges` 方向是「依赖方 → 被依赖方」（含自依赖 `a → a`），`order` 是可加载部分的分层拓扑序（被依赖的在前、同层按 id 字典序，环上的插件不在里面），`cycles` 每项是一条闭环路径且首尾同 id（`["a","b","a"]`，自依赖 `["a","a"]`），`missing` 的标签形如 `base >=0.2.0` |
@@ -1117,7 +1117,7 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 
 `blocked` 的插件仍然在 `GET /api/plugins` 里（`status: "blocked"`、`lastError` 是「需要授权：…」），但 `GET /api/plugins/{id}/pages` 与页面 HTML 返回 409 `conflict`（插件在，只是没授权），工具、指令、钩子都不注册。风险能力目前只有 `http`；`kv`/`log`/`time` 默认授予。等价 CLI 是 `lumen plugin grants|grant|revoke`，设计见 [`docs/features/plugin-capability-grants.md`](features/plugin-capability-grants.md)。
 
-`PluginInfo.hooks` 列出清单里声明的钩子名：`tool.before` 在工具执行前调用、有权拒绝这次调用；`tool.after` 在之后通知、不影响结果。没有声明时是 `[]`（不是 `null`）。
+`PluginInfo.hooks` 列出清单里声明的钩子名（`tool.before` / `tool.after` / `turn.before` / `turn.after`）；`PluginInfo.hookDetails` 是同一批钩子的声明面 `[{name,title,kind,description,reads,writes}]`：`kind` 按钩子点推导（只有 `tool.before` 是 `gate`），`reads`/`writes` 取自清单、未声明时是 `[]`。两个字段都没有声明时是 `[]`（不是 `null`），老服务端可能只给 `hooks`。字段语义、每个钩子点的真实 payload 与「透明度 ≠ 安全边界」见 [`docs/features/plugin-hook-contract.md`](features/plugin-hook-contract.md)。
 
 #### 清单里的 `[[commands]]`
 
@@ -1634,6 +1634,7 @@ fixture
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
 | --- | --- | --- | --- | --- |
 | `GET /api/audit` | 查审批与授权记录 | `kind`、`subject`、`sessionId`、`limit` | `ApprovalEvent[]` | 400 `bad_request`：`kind` 不是 `tool` / `plugin` |
+| `GET /api/audit/summary` | 审批日志聚合视图 | `kind`、`subject`、`sessionId`、`days` | `AuditRollup` | 400 `bad_request`：`kind` 不是 `tool` / `plugin` |
 
 | 查询参数 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -1668,6 +1669,66 @@ fixture
     "meta": "{\"pluginId\":\"netdemo\",\"capability\":\"http\",\"source\":\"api\"}"
   }
 ]
+```
+
+#### 聚合视图
+
+`GET /api/audit/summary` 与列表共用 `kind` / `subject` / `sessionId` 过滤条件；
+`days` 只缩按天窗口（默认 14，范围 1–90），不影响按对象与合计。缺少事件的日期补
+`count: 0`，按对象最多 100 条，按动作总数倒序、同数按 `subject` 升序。
+
+| 查询参数 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `kind` | string | 否 | 全部 | `tool` / `plugin`，其它值 400 |
+| `subject` | string | 否 | 全部 | 精确匹配工具名或 `<pluginId>:<capability>` |
+| `sessionId` | string | 否 | 全部 | 工具审批所属会话 |
+| `days` | number | 否 | 14 | 按天窗口，上限 90 |
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `bySubject[]` | array | 按对象聚合，最多 100 条 |
+| `bySubject[].subject` | string | 工具名或 `<pluginId>:<capability>` |
+| `bySubject[].kind` | string | `tool` / `plugin` |
+| `bySubject[].allow` … `.auto` | number | 六类动作各自的次数 |
+| `bySubject[].lastAt` | string | 该对象最后一次动作的 ISO-8601 UTC |
+| `byDay[]` | array | 长度等于 `days`，从窗口第一天到今天，缺失日期补 0 |
+| `byDay[].day` | string | `YYYY-MM-DD`（UTC） |
+| `byDay[].count` / `.deny` | number | 当天总数 / 其中拒绝数 |
+| `totals` | object | 过滤后全量合计 |
+| `totals.total` … `.auto` | number | 总数与六类动作次数 |
+| `totals.firstAt` / `.lastAt` | string \| null | 最早 / 最晚时间；空集合为 `null` |
+
+```json
+{
+  "bySubject": [
+    {
+      "subject": "netdemo:http",
+      "kind": "plugin",
+      "allow": 0,
+      "deny": 0,
+      "always": 0,
+      "grant": 2,
+      "revoke": 1,
+      "auto": 0,
+      "lastAt": "2026-11-30T03:22:10.001Z"
+    }
+  ],
+  "byDay": [
+    { "day": "2026-11-17", "count": 0, "deny": 0 },
+    { "day": "2026-11-30", "count": 6, "deny": 1 }
+  ],
+  "totals": {
+    "total": 6,
+    "allow": 0,
+    "deny": 1,
+    "always": 0,
+    "grant": 2,
+    "revoke": 1,
+    "auto": 2,
+    "firstAt": "2026-11-30T03:20:11.412Z",
+    "lastAt": "2026-11-30T03:22:10.001Z"
+  }
+}
 ```
 
 保留策略：写入后在同一个事务里裁到最近 5000 条。旧表 `plugin_grant_events` 保留，
@@ -1957,8 +2018,14 @@ export interface PluginInfo {
   id: string; name: string; version: string; description: string | null; author: string | null;
   path: string; enabled: boolean; kind: string; tools: ToolSpec[]; permissions: Json; manifest: Json;
   status: string; lastError: string | null; installedAt: IsoUtc; updatedAt: IsoUtc;
-  /** 已声明的钩子名（`tool.before` / `tool.after`）；没有声明时是 `[]`，不会是 null。旧服务端可能省略该字段。 */
+  /** 已声明的钩子名（四个钩子点之一）；没有声明时是 `[]`，不会是 null。旧服务端可能省略该字段。 */
   hooks?: string[];
+  /** 同一批钩子的声明面：`kind` 按钩子点推导，`reads`/`writes` 是清单里的声明（可能为空）。旧服务端省略该字段。 */
+  hookDetails?: PluginHookDetail[];
+}
+export interface PluginHookDetail {
+  name: string; title: string; kind: 'gate' | 'notify';
+  description: string | null; reads: string[]; writes: string[];
 }
 export interface ApprovalRequest {
   id: string; sessionId: string; callId: string; tool: string; arguments: Json; reason: string | null; createdAt: IsoUtc;
