@@ -466,7 +466,15 @@ tool = "hello_greet"        # 必须是本插件已声明过的工具
 ```
 
 `text` 是 `/hello` 之后那段的原文（保留内部空白），`args` 是按空白切开的词。想支持
-`/remind 10m 喝水` 就自己解析 `args`，想整段当自然语言就只读 `text`。命中时的事件序列与
+`/remind 10m 喝水` 就自己解析 `args`，想整段当自然语言就只读 `text`。
+
+不想自己解析就声明参数模板：`args = ["env", "replicas"]` 之后，`/deploy staging 2` 的工具入参是
+`{"env":"staging","replicas":"2","args":["staging","2"],"raw":"staging 2"}`——按位置映射、一律字符串，
+类型转换留给插件；给少了**不调工具**、助手直接回 `用法：/deploy <env> <replicas>`，多给的词仍进
+`args`（不报错）。参数名要匹配 `^[a-z][a-z0-9_]{0,23}$`、最多 8 个且不能重复；没声明 `args` 的指令
+保持上面的 `{text,args}` 形状不变，旧插件不用改。
+
+命中时的事件序列与
 普通回合一致（`turn_started` → 用户/助手 `message_created` → 文本 → `message_updated` →
 `usage` → `context_updated` → `turn_finished`），只是 `usage` 全是 0、`provider`/`model` 记成
 `plugin-command`，所以统计与轨迹里看得见这一轮、但不会虚增 token；记忆抽取与折叠跳过
@@ -475,7 +483,8 @@ tool = "hello_greet"        # 必须是本插件已声明过的工具
 没命中就退回普通消息：`/foo 你好` 里没有叫 `foo` 的指令时，整句原样进模型——不报错、不吞字，
 用户打错一个斜杠不该换来一句红字。补全在 composer 里：输入框以 `/` 开头且还没打空格时，
 浮出一个小下拉列出匹配的 `name — description`，点一下填成 `/hello `，`Escape` 收起。
-`GET /api/commands` 返回 `{"items":[{name,description,plugin,tool}],"pluginAvailable":true}`，
+`GET /api/commands` 返回 `{"items":[{name,description,plugin,tool,args}],"pluginAvailable":true}`
+（没声明参数模板的指令 `args` 是 `[]`），
 `lumen plugin commands [--json]` 用同一套只读目录扫描在终端里列（不建库、不启动服务）。
 
 ---
@@ -1327,7 +1336,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **271 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **274 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 18 页（聊天页 `/`、`/skills`、`/models`、`/traces`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于）做 **132 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
@@ -1338,7 +1347,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（271 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（274 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |
