@@ -1,0 +1,144 @@
+//! `GET /api/openapi.json` 的对账测试：手工维护的清单必须盖住真实路由。
+//!
+//! 这里只钉关键路径与总数；逐条比对靠 `docs/features/README.md` 说的审计脚本
+//! （临时脚本，从 `routes/*.rs` 的 `.route(...)` 里抓）。
+
+use std::{path::PathBuf, sync::Arc};
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{Request, StatusCode},
+};
+use lumen_agent::AgentService;
+use lumen_api::AppState;
+use lumen_core::{config::AppConfig, ids};
+use lumen_mcp::McpManager;
+use lumen_plugins::PluginHost;
+use lumen_store::Store;
+use lumen_tools::ToolRegistry;
+use serde_json::Value;
+use tower::ServiceExt;
+
+const TOKEN: &str = "openapi-fixture";
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 起一个最小实例，取回 `/api/openapi.json`。
+async fn fetch_document() -> Value {
+    let dir = TempDir(std::env::temp_dir().join(format!("lumen-openapi-{}", ids::new_id())));
+    let mut config = AppConfig::resolve(Some(dir.0.clone()), None).unwrap();
+    config.token = Some(TOKEN.into());
+    let store = Store::open(config.db_path()).unwrap();
+    let agent = AgentService::new(store.clone(), config.clone(), ToolRegistry::with_builtins());
+    let plugins = PluginHost::new(store.clone(), config.clone()).unwrap();
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let mcp = McpManager::new(Arc::new(store.clone()), config.mcp_config_path(), events);
+    let app = lumen_api::router(Arc::new(AppState::new(store, config, agent, plugins, mcp)));
+
+    let request = Request::builder()
+        .method("GET")
+        .uri("/api/openapi.json")
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let raw = to_bytes(response.into_body(), 4_000_000).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+    serde_json::from_slice(&raw).unwrap()
+}
+
+fn paths(document: &Value) -> &serde_json::Map<String, Value> {
+    document["paths"]
+        .as_object()
+        .expect("openapi.json 必须有 paths 对象")
+}
+
+/// `paths` 按路径分组，一个路径下挂多个方法；这里数的是 method×path 条数。
+fn operation_count(paths: &serde_json::Map<String, Value>) -> usize {
+    const METHODS: [&str; 7] = ["get", "post", "put", "patch", "delete", "head", "options"];
+    paths
+        .values()
+        .map(|entry| {
+            METHODS
+                .iter()
+                .filter(|method| entry.get(**method).is_some())
+                .count()
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn openapi_lists_every_route() {
+    let document = fetch_document().await;
+    let paths = paths(&document);
+
+    // 手工清单与 `routes/*.rs` 里注册的 method×path 一一对应：
+    // 路由有、这里没有 → 前端/调试工具看不到；这里多一条 → 记的是不存在的端点。
+    // `paths.len()` 是路径条数（一个路径可挂多个方法），对账看的是后者。
+    assert_eq!(
+        operation_count(paths),
+        174,
+        "openapi 的 method×path 条数与实际路由不一致（新增/删除端点后同步改这个数字）"
+    );
+    assert_eq!(paths.len(), 137, "路径条数与实际路由去重后的路径数不一致");
+
+    // 0.20.0 补登记的几条：插件页桥、冲突裁决、插件状态、出网探针。
+    let documented = [
+        ("/api/plugins/{id}/pages", "get"),
+        ("/api/plugins/{id}/pages/{name}", "get"),
+        ("/api/sync/conflicts", "get"),
+        ("/api/sync/conflicts/{id}/resolve", "post"),
+        ("/api/sync/conflicts/{id}/apply", "post"),
+        ("/api/sync/plugin-state/export", "post"),
+        ("/api/sync/plugin-state/import", "post"),
+        ("/api/sync/plugin-state/push", "post"),
+        ("/api/network", "get"),
+        ("/api/network/test", "post"),
+    ];
+    for (path, method) in documented {
+        let entry = paths
+            .get(path)
+            .unwrap_or_else(|| panic!("openapi.json 缺少路径 {path}"));
+        assert!(
+            entry.get(method).is_some(),
+            "openapi.json 缺少 {method} {path}"
+        );
+    }
+
+    // 冲突池只有「列表 + 裁决」三条，没有创建接口。
+    assert!(paths["/api/sync/conflicts"].get("post").is_none());
+
+    // 路径占位符自动补成 path 参数，名字与 axum 的 Path 绑定一致。
+    let params = paths["/api/sync/conflicts/{id}/apply"]["post"]["parameters"]
+        .as_array()
+        .expect("带 {id} 的路径应有 parameters");
+    assert_eq!(params[0]["name"], "id");
+    assert_eq!(params[0]["in"], "path");
+    assert_eq!(
+        paths["/api/blocks/{block_id}"]["get"]["parameters"][0]["name"],
+        "block_id"
+    );
+}
+
+#[tokio::test]
+async fn openapi_documents_conflict_verdicts() {
+    let document = fetch_document().await;
+    let paths = paths(&document);
+
+    // `/apply` 重复处理会 409，`/resolve` 同理——两条都要在文档里写清。
+    for path in [
+        "/api/sync/conflicts/{id}/resolve",
+        "/api/sync/conflicts/{id}/apply",
+    ] {
+        assert!(
+            paths[path]["post"]["responses"]["409"].is_object(),
+            "{path} 应声明 409"
+        );
+    }
+}

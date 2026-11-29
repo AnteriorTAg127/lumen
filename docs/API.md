@@ -2652,8 +2652,6 @@ interface AttemptRecord extends Timestamped {
 | POST | `/api/sync/import` | `{bundleBase64, mergeInto?, titleSuffix?}` → 统计 |
 | POST | `/api/sync/push` | `{bundleId, deviceId}`：推送到对端 `/api/sync/import` |
 | GET | `/api/sync/bundles?sessionId=&limit=` | 导出/导入历史 |
-| GET | `/api/sync/conflicts?sessionId=&pendingOnly=` | 冲突列表 |
-| POST | `/api/sync/conflicts/{id}/resolve` | `{resolution: "local"\|"remote"\|"merged"\|"dismissed"}`；`dismissed` 只把记录移出待处理，不改动任何一边 |
 
 包格式：默认 `b"LMNSYNC2"` + 12 字节 nonce + AES-256-GCM 密文，密钥 `HKDF-SHA256(共享密钥, "lumen-sync-v2")`，AAD 为魔数；`LMNSYNC1`（`"lumen-sync-v1"`）仍可读，按 `schema=1` 的会话包处理。单包上限 64 MiB，请求体上限 96 MiB。
 
@@ -2670,6 +2668,23 @@ interface AttemptRecord extends Timestamped {
   "blocks": 0, "memories": 1, "conflicts": 0, "source": "bundle" }
 ```
 
+### 冲突裁决（conflicts）
+
+冲突由导入产生，没有「直接建一条冲突」的接口（`POST /api/sync/conflicts` 不存在，别照猜）。消息冲突（`entity="message"`、`entityId="seq:N"`）和插件状态冲突（`entity="plugin"`、`entityId=<插件 id>`）进的是同一个池子，只有下面三条端点：
+
+| 方法 | 路径 | 请求体 | 作用 | 会不会动数据 |
+|---|---|---|---|---|
+| GET | `/api/sync/conflicts?sessionId=&pendingOnly=` | — | 冲突列表；`pendingOnly` 默认 `true`，传 `false` 连已裁决的一起返回 | 不改 |
+| POST | `/api/sync/conflicts/{id}/resolve` | `{resolution: "local"\|"remote"\|"merged"\|"dismissed"}` | **只改裁决状态**，任何实体都能用 | 不改，`remote` 也不会写回 |
+| POST | `/api/sync/conflicts/{id}/apply` | 同上 | 只服务 `entity="plugin"` 的冲突：`remote` 会把包里那份**写回本机**，`local` 只记状态 | `remote` 时写回该插件的 `enabled` + `config` |
+
+分工要点：
+
+- **`/resolve` 是旧语义，纯记账**：把 `resolution` 从 `pending` 改成给定值并盖 `resolved_at`；`dismissed` 只是移出待处理（协作页不再提示），两边数据都不动。消息冲突只能走它。
+- **`/apply` 是 0.20.0 新加的、会落地的那条**：只接受 `entity="plugin"`，别的实体喂进来直接 400 并指回 `/resolve`；`remote` 时按插件清单逐键校验后写回（`"••••"` 掩码一律跳过、保留本机当前值），返回 `{id, resolution, applied}`，`applied` 表示本机状态是否真被改动；`local`/`merged`/`dismissed` 只记状态。
+- 两条裁决端点都在 `resolution` 已是终态时返回 **409**（`冲突 xxx 已处理`），重复点不会二次落地。
+- 插件状态导入覆盖本机配置时会自动留一条 pending 冲突，所以协作页会看到它。
+
 ### 插件状态同步（plugin-state）
 
 插件状态（启用情况 + 配置）走**同一条加密通道**，用明文里的 `kind` 区分载荷类型，所以不需要第二套密钥/配对流程。
@@ -2679,7 +2694,8 @@ interface AttemptRecord extends Timestamped {
 | POST | `/api/sync/plugin-state/export` | `{peerId?, includeSecrets?}` → `{sealedBase64, plugins, redacted, peer}` |
 | POST | `/api/sync/plugin-state/import` | `{sealedBase64, dryRun?}` → `{applied, skipped, dryRun}` |
 | POST | `/api/sync/plugin-state/push` | `{deviceId, includeSecrets?}`：**现导现推**到对端 `/api/sync/plugin-state/import` |
-| POST | `/api/sync/conflicts/{id}/apply` | `{resolution}` → `{id, resolution, applied}`：裁决**插件状态冲突**，`remote` 会真的写回本机 |
+
+裁决插件状态冲突走上面「冲突裁决」表里的 `/apply`。
 
 包格式（`schema=2`）：
 

@@ -208,8 +208,38 @@ async function pollChecks(cdp, expression, timeout = 15000) {
   }
 }
 
+/** 点第一个文案包含 label 且未被禁用的按钮；点不到（还没渲染 / 正忙）返回 false，由调用方下一轮重试。 */
+function clickButtonContaining(cdp, label) {
+  return evaluate(cdp, `(() => {
+    const button = [...document.querySelectorAll('button')]
+      .find(node => (node.textContent || '').includes(${JSON.stringify(label)}));
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+  })()`);
+}
+
+/**
+ * 浏览器级连接：只为了拿下载事件。
+ * behavior=deny 表示不落盘、也不建下载目录，但 eventsEnabled 仍会推 Browser.downloadWillBegin，
+ * 里面的建议文件名足以证明「这次点击真的触发了下载」，比断言提示文案更硬。
+ */
+async function attachBrowserEvents(endpoint) {
+  const cdp = await Cdp.connect(endpoint);
+  const downloads = [];
+  cdp.on('Browser.downloadWillBegin', params => downloads.push(params));
+  let behaviorError = '';
+  try {
+    await cdp.send('Browser.setDownloadBehavior', { behavior: 'deny', eventsEnabled: true });
+  } catch (error) {
+    behaviorError = error.message;
+  }
+  return { downloads, behaviorError, close: () => cdp.close() };
+}
+
 // ---------- 十二个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
+// 需要 CDP 事件（下载、文件选择器）的页面另带 after({ cdp, downloads })，返回额外断言。
 const pageChecks = (providerName, marketRepo = '') => [
   {
     key: 'skills',
@@ -319,6 +349,60 @@ const pageChecks = (providerName, marketRepo = '') => [
         bridge ? bridge.textContent : '没有桥状态');
       return { checks };
     })()`,
+    // 导出 / 导入是浏览器级行为（下载、文件选择器），DOM 里看不到，只能走 CDP 事件：
+    //   · 导出状态 → Browser.downloadWillBegin（deny 行为，不落盘），建议文件名 lumen-plugins-日期.json
+    //   · 导入状态 → Page.fileChooserOpened（先拦截对话框，再点按钮）
+    // 两次点击都先读 DOM 判按钮可用（action.busy 时按钮是 disabled），点不到就下一轮重试。
+    after: async ({ cdp, downloads, behaviorError }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+
+      const mark = downloads.length;
+      const deadline = Date.now() + 8000;
+      let download;
+      let exportClicked = false;
+      while (Date.now() < deadline) {
+        if (!exportClicked) {
+          try { exportClicked = (await clickButtonContaining(cdp, '导出状态')) === true; } catch { /* 下一轮再试 */ }
+        }
+        download = downloads.slice(mark)
+          .find(item => /^lumen-plugins-.+\.json$/.test(item.suggestedFilename ?? ''));
+        if (download) break;
+        await sleep(120);
+      }
+      const exportNotice = !!download
+        && await evaluate(cdp, "(document.body.innerText || '').includes('已导出')");
+      add('点「导出状态」触发浏览器下载（lumen-plugins-*.json）', !!download,
+        download
+          ? `${download.suggestedFilename}${exportNotice ? ' · 页面提示「已导出」' : ''}`
+          : (behaviorError || (exportClicked ? '8 秒内没有 Browser.downloadWillBegin' : '没有可点的「导出状态」按钮')));
+
+      const choosers = [];
+      cdp.on('Page.fileChooserOpened', params => choosers.push(params));
+      let interceptError = '';
+      try { await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true }); }
+      catch (error) { interceptError = error.message; }
+      const input = await evaluate(cdp, `(() => {
+        const field = document.querySelector('input[type=file]');
+        return field ? { accept: field.getAttribute('accept') || '', hidden: field.hidden === true } : null;
+      })()`);
+      const chooserDeadline = Date.now() + 8000;
+      let importClicked = false;
+      while (Date.now() < chooserDeadline && !choosers.length) {
+        if (!importClicked) {
+          try { importClicked = (await clickButtonContaining(cdp, '导入状态')) === true; } catch { /* 下一轮再试 */ }
+        }
+        await sleep(120);
+      }
+      try { await cdp.send('Page.setInterceptFileChooserDialog', { enabled: false }); }
+      catch { /* 关拦截失败不影响结论 */ }
+      add('点「导入状态」打开文件选择器（DOM 里有 input[type=file]）',
+        !!input && /json/.test(input.accept) && choosers.length > 0,
+        choosers.length
+          ? `fileChooserOpened mode=${choosers[0].mode} · accept="${input?.accept ?? ''}"${input?.hidden ? ' · hidden，由按钮触发' : ''}`
+          : (interceptError || (input ? `文件选择器没打开（input accept="${input.accept}"）` : 'DOM 里没有 input[type=file]')));
+      return checks;
+    },
   },
   {
     key: 'settings-market',
@@ -328,11 +412,18 @@ const pageChecks = (providerName, marketRepo = '') => [
     // 等价于人手敲进去，之后「读取索引」才会用上这个值。
     url: `/settings?marketRepo=${encodeURIComponent(marketRepo)}`,
     title: '设置页 · 插件市场',
+    // 这一页要连走「填地址 → 读索引 → 装 hello → 卸 hello → 再读索引」的完整回路。
+    // 「安装成功」这类瞬时状态会被下一步动作清掉（重新读索引会把 role=status 清空、按钮变回「安装」），
+    // 所以把观测到的事实记在 window 上、断言只增不减；每个动作也用 flags 保证只发生一次，
+    // 重复求值（pollChecks 每 250ms 跑一遍）不会重复点。
+    timeout: 20000,
     expression: `(() => {
       const repo = (new URLSearchParams(location.search).get('marketRepo') || '').trim();
-      const text = () => document.body.innerText.replace(/\\s+/g, ' ');
+      const text = () => document.body.innerText.replace(/\\s+/g, ' ').trim();
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const memory = window.__e2eMarket || (window.__e2eMarket = { installSeen: '', flags: {} });
+      const flags = memory.flags;
       const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '插件');
       add('设置页有「插件」选项卡', !!tab);
       if (tab && !tab.classList.contains('selected')) tab.click();
@@ -340,18 +431,18 @@ const pageChecks = (providerName, marketRepo = '') => [
       add('插件市场面板渲染（含「插件市场」字样）', !!panel && text().includes('插件市场'),
         panel ? '' : '没有 .plugin-market');
       const input = panel && panel.querySelector('input[aria-label="插件仓库地址"]');
-      if (input && repo && !window.__e2eMarketFilled) {
+      if (input && repo && !flags.filled) {
         const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
         setValue.call(input, repo);
         input.dispatchEvent(new Event('input', { bubbles: true }));
-        window.__e2eMarketFilled = true;
+        flags.filled = true;
       }
       add('仓库地址输入框写入了执行器传入的路径', !!input && input.value === repo,
         input ? (input.value || '（空）') : '没有找到输入框');
       const items = [...document.querySelectorAll('.plugin-market-list li')];
       const loadButton = panel && [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('读取索引'));
       // 受控输入的 state 要等上一轮输入事件落地，所以「填地址」与「点读取索引」拆成两次轮询。
-      if (window.__e2eMarketFilled && !items.length && loadButton && !loadButton.disabled) loadButton.click();
+      if (flags.filled && !items.length && loadButton && !loadButton.disabled) loadButton.click();
       const names = items.map(node => (node.querySelector('strong')?.textContent || '').trim());
       add('「读取索引」后列出两条市场条目', items.length === 2, names.join(' / ') || '没有条目');
       const buttonOf = node => node && [...node.querySelectorAll('button')][0];
@@ -364,17 +455,65 @@ const pageChecks = (providerName, marketRepo = '') => [
         future ? (future.textContent || '').replace(/\\s+/g, ' ').trim() : '没有 future 条目');
       add('future 的安装按钮 disabled', !!buttonOf(future) && buttonOf(future).disabled === true,
         buttonOf(future) ? 'disabled=' + buttonOf(future).disabled : '没有 future 条目');
-      if (buttonOf(hello) && buttonOf(hello).disabled === false
-        && (buttonOf(hello).textContent || '').trim() === '安装' && !window.__e2eMarketInstallClicked) {
-        window.__e2eMarketInstallClicked = true;
+      const notice = panel && panel.querySelector('[role=status]');
+      const installLabel = buttonOf(hello) ? (buttonOf(hello).textContent || '').trim() : '';
+      if (((!!notice && (notice.textContent || '').includes('已安装')) || installLabel === '重新安装') && !memory.installSeen) {
+        memory.installSeen = notice && (notice.textContent || '').includes('已安装')
+          ? (notice.textContent || '').trim()
+          : '市场按钮已变「重新安装」';
+      }
+      // 只在文案还是「安装」时点一次；装完按钮会变「重新安装」，不会重复单击。
+      // 点过却没看到成功状态（例如后端报错）时，隔 2 秒允许重点一次。
+      if (!memory.installSeen && flags.installClicked && panel && panel.querySelector('[role=alert]')
+        && Date.now() - (flags.installTried || 0) > 2000) {
+        flags.installClicked = false;
+      }
+      if (!memory.installSeen && !flags.installClicked && buttonOf(hello)
+        && buttonOf(hello).disabled === false && installLabel === '安装') {
+        flags.installClicked = true;
+        flags.installTried = Date.now();
         buttonOf(hello).click();
       }
-      const notice = panel && panel.querySelector('[role=status]');
-      const installed = (!!notice && (notice.textContent || '').includes('已安装'))
-        || (!!buttonOf(hello) && (buttonOf(hello).textContent || '').includes('重新安装'));
-      add('安装 hello 后出现成功提示或按钮变「重新安装」', installed,
-        notice ? (notice.textContent || '').trim()
-          : (buttonOf(hello) ? (buttonOf(hello).textContent || '').trim() : '没有反馈'));
+      add('安装 hello 后出现成功提示或按钮变「重新安装」', !!memory.installSeen,
+        memory.installSeen || (notice ? (notice.textContent || '').trim() : (installLabel || '没有反馈')));
+
+      // —— 卸载：市场面板没有卸载入口，走插件卡片上的「卸载」图标按钮（aria-label=「卸载 <名字>」），
+      // 二次确认弹窗里那个带 Trash2 的动作按钮文案是「确认」。确认后列表在前端就地过滤掉该卡片。
+      const row = [...document.querySelectorAll('article.plugin-row.settings-plugin')]
+        .find(node => (node.querySelector('strong')?.textContent || '').includes('Hello 插件'));
+      if (memory.installSeen && row && !flags.uninstallClicked) {
+        const remove = row.querySelector('button[aria-label^="卸载"]');
+        if (remove) { flags.uninstallClicked = true; remove.click(); }
+      }
+      const dialog = [...document.querySelectorAll('[role=dialog]')]
+        .find(node => (node.querySelector('h2')?.textContent || '').includes('卸载插件'));
+      const confirm = dialog && [...dialog.querySelectorAll('button')]
+        .find(node => (node.textContent || '').includes('确认'));
+      if (flags.uninstallClicked && confirm && !flags.confirmClicked) {
+        flags.confirmClicked = true;
+        confirm.click();
+      }
+      if (flags.confirmClicked && !row) flags.gone = true;
+      add('卸载 hello 后插件列表里的卡片消失', !!flags.gone,
+        flags.gone ? '卡片已从列表移除'
+          : dialog ? '二次确认弹窗还开着'
+            : flags.confirmClicked ? '卡片还在列表里'
+              : flags.uninstallClicked ? '还没看到「确认」按钮' : '尚未发起卸载');
+
+      // —— 卸载后市场条目还停在「重新安装」：那只是上一次索引的快照，重读一次索引才代表真实状态。
+      const label = buttonOf(hello) ? (buttonOf(hello).textContent || '').trim() : '';
+      if (flags.gone && label === '重新安装' && loadButton && !loadButton.disabled
+        && Date.now() - (flags.lastReload || 0) > 1200) {
+        flags.lastReload = Date.now();
+        loadButton.click();
+      }
+      const reset = !!hello && label === '安装' && !hello.classList.contains('is-installed')
+        && !(hello.textContent || '').includes('已安装');
+      if (flags.gone && reset) flags.resetSeen = true;
+      add('重读索引后市场 hello 条目回到「安装」态', !!flags.resetSeen,
+        flags.resetSeen ? '已回到「安装」且没有「已安装」标记'
+          : hello ? '当前按钮「' + (label || '空') + '」' + (hello.classList.contains('is-installed') ? ' · 仍带 is-installed' : '')
+            : '没有 hello 条目');
       return { checks };
     })()`,
   },
@@ -519,6 +658,8 @@ async function main() {
   }
 
   const browser = await launchChrome(chrome);
+  // 浏览器级连接只为收集下载事件；下载行为设成 deny，跑完不留任何下载目录。
+  const browserEvents = await attachBrowserEvents(browser.endpoint);
   const logLines = [`# Lumen e2e-web 运行时日志 ${new Date().toISOString()}`, `base=${args.base} chrome=${chrome}`, ''];
   let pass = 0;
   let fail = 0;
@@ -559,9 +700,23 @@ async function main() {
         const ready = await waitForDom(cdp);
         if (!ready) record('页面 15 秒内没有进入可断言状态（readyState / 主容器）');
 
-        const snapshot = await pollChecks(cdp, page.expression);
+        const snapshot = await pollChecks(cdp, page.expression, page.timeout ?? 15000);
         const checks = [...(snapshot.checks ?? [])];
         if (!ready) checks.push({ name: '页面就绪', pass: false, detail: '超时' });
+
+        // CDP 事件类断言（下载、文件选择器）只能在页面外观察：DOM 断言稳定后再做交互。
+        if (typeof page.after === 'function') {
+          try {
+            const extra = await page.after({
+              cdp,
+              downloads: browserEvents.downloads,
+              behaviorError: browserEvents.behaviorError,
+            });
+            for (const check of extra) checks.push(check);
+          } catch (error) {
+            checks.push({ name: `${page.title} 交互断言`, pass: false, detail: error.message });
+          }
+        }
 
         let shot = '';
         try {
@@ -592,6 +747,7 @@ async function main() {
       }
     }
   } finally {
+    browserEvents.close();
     await stop();
   }
 

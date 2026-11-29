@@ -217,6 +217,13 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         (
+            "POST",
+            "/api/devices",
+            "协作",
+            "手工登记对端（配对后回登共享密钥）",
+            false,
+        ),
+        (
             "GET",
             "/api/devices/self",
             "协作",
@@ -236,6 +243,27 @@ pub fn routes() -> Vec<Route> {
             "/api/devices/{id}/revoke",
             "协作",
             "撤销设备（清空能力）",
+            false,
+        ),
+        (
+            "PUT",
+            "/api/devices/{id}/remote-tools",
+            "协作",
+            "设置某台对端可调用的本机工具",
+            false,
+        ),
+        (
+            "GET",
+            "/api/remote/tools",
+            "协作",
+            "本机可被对端调用的工具清单与默认值",
+            false,
+        ),
+        (
+            "POST",
+            "/api/remote/tools/{tool}/call",
+            "协作",
+            "对端带 HMAC 票据调用本机工具（免令牌）",
             false,
         ),
         ("GET", "/api/device-events", "协作", "设备审计事件", false),
@@ -437,7 +465,7 @@ pub fn routes() -> Vec<Route> {
         ),
         (
             "GET",
-            "/api/blocks/{blockId}",
+            "/api/blocks/{block_id}",
             "context",
             "块详情 + 内部消息",
             false,
@@ -519,6 +547,13 @@ pub fn routes() -> Vec<Route> {
         ),
         ("DELETE", "/api/plugins/{id}", "plugins", "卸载插件", false),
         (
+            "DELETE",
+            "/api/plugins/{id}/delete",
+            "plugins",
+            "卸载插件（同 DELETE /plugins/{id} 的兼容别名）",
+            false,
+        ),
+        (
             "GET",
             "/api/plugins/{id}/config",
             "plugins",
@@ -579,6 +614,62 @@ pub fn routes() -> Vec<Route> {
             "/api/plugins/reload",
             "plugins",
             "重新加载插件",
+            false,
+        ),
+        (
+            "GET",
+            "/api/sync/info",
+            "sync",
+            "同步身份、密钥指纹与待处理冲突数",
+            false,
+        ),
+        (
+            "POST",
+            "/api/sync/export",
+            "sync",
+            "导出会话为加密同步包（可指定对端共享密钥）",
+            false,
+        ),
+        (
+            "GET",
+            "/api/sync/bundles",
+            "sync",
+            "导出/导入历史（按会话或条数过滤）",
+            false,
+        ),
+        (
+            "GET",
+            "/api/sync/bundles/{id}/download",
+            "sync",
+            "下载 .lumen 同步包（application/octet-stream）",
+            false,
+        ),
+        (
+            "POST",
+            "/api/sync/import",
+            "sync",
+            "导入会话同步包（合并到已有会话或新建）",
+            false,
+        ),
+        (
+            "POST",
+            "/api/sync/push",
+            "sync",
+            "把同步包推送到对端 /api/sync/import",
+            false,
+        ),
+        (
+            "GET",
+            "/api/sync/conflicts",
+            "sync",
+            "冲突列表（默认只看 pending，消息与插件状态同一个池子）",
+            false,
+        ),
+        (
+            "POST",
+            "/api/sync/conflicts/{id}/resolve",
+            "sync",
+            "裁决冲突（只改状态，不动任何数据）",
             false,
         ),
         (
@@ -788,6 +879,22 @@ pub fn routes() -> Vec<Route> {
     ]
 }
 
+/// 从路径模板里抽出 `{param}`，生成 path 参数描述（名字与 axum 里 `Path` 绑定的一致）。
+fn path_parameters(path: &str) -> Vec<Value> {
+    path.split('{')
+        .skip(1)
+        .filter_map(|tail| tail.split_once('}').map(|(name, _)| name))
+        .map(|name| {
+            json!({
+                "name": name,
+                "in": "path",
+                "required": true,
+                "schema": { "type": "string" }
+            })
+        })
+        .collect()
+}
+
 pub fn document() -> Value {
     let mut paths: Map<String, Value> = Map::new();
     for (method, path, tag, summary, sse) in routes() {
@@ -809,8 +916,15 @@ pub fn document() -> Value {
             ("PUT", "/api/prompt-templates/{name}/release")
                 | ("PATCH", "/api/prompt-templates/{name}/{version}")
                 | ("POST", "/api/maintenance/recover")
+                | ("POST", "/api/sync/conflicts/{id}/resolve")
+                | ("POST", "/api/sync/conflicts/{id}/apply")
         ) {
             op["responses"]["409"] = json!({"description": "状态冲突"});
+        }
+        // 路径占位符按 `{name}` 自动补成 path 参数，省得每条手写一遍。
+        let params = path_parameters(path);
+        if !params.is_empty() {
+            op["parameters"] = Value::Array(params);
         }
         if sse {
             op["x-sse"] = json!(true);

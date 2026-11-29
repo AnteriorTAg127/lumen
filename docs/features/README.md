@@ -141,3 +141,4 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 | M20 | 插件页面 CLI 与状态同步 | `v0.18.0-c3` | `plugin page list/export`（越界路径、512 KB 上限）；`plugin sync export/import` + `/api/sync/plugin-state/{export,import,push}`，包格式升级 `LMNSYNC2`（`kind: session \| plugin-state`，兼容读 `LMNSYNC1`）；e2e 扩到 11 页 56 项 |
 | M21 | 生成协议五形状与插件页桥扩展 | `v0.19.0-d4` | 音乐/视频按厂商分派 Suno / Veo / Kling / MiniMax / OpenAI 五种形状（判定表 + 20 例回放）；插件页桥新增 `sessions` / `stats` 只读键（只回元数据） |
 | M22 | 插件冲突可裁决 | `v0.20.0-e5` | 插件状态导入覆盖本机配置时写 `entity=plugin` 的待裁决冲突（密钥掩码），`POST /api/sync/conflicts/{id}/apply` 支持 local / remote 回滚；迁移 v7 放宽 `session_id` 与 `entity` 白名单；e2e 覆盖插件市场（12 页 65 项） |
+| M23 | 接口清单与路由对账 | `v0.21.0-f6` | OpenAPI 从 161 条补到 **174 条**（= 实际路由总数），修 `{blockId}`→`{block_id}`，声明 409 与路径参数；`docs/API.md` 新增「冲突裁决」表讲清 `/resolve` 记账、`/apply` 只服务插件并真写回 |
