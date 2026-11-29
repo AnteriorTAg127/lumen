@@ -18,6 +18,9 @@
 //! | `description` | 否 | 简介 |
 //! | `author` | 否 | 作者 |
 //! | `homepage` | 否 | 主页 |
+//! | `repository` | 否 | 源码仓库地址（市场条目据此展示来源） |
+//! | `license` | 否 | 许可证短名，如 `MIT` |
+//! | `min_lumen` | 否 | 需要的最低 Lumen 版本（semver）；宿主更低时拒绝加载 |
 //! | `wasm` | 是 | 相对 `plugin.toml` 的 wasm 文件，必须以 `.wasm` 结尾，禁止绝对路径 / `..` |
 //! | `permissions` | 否 | 允许的宿主能力：`kv` / `time` / `http` / `log` |
 //! | `[[tools]]` | 否 | 工具声明，见 [`PluginToolDecl`] |
@@ -111,6 +114,15 @@ pub struct PluginManifest {
     pub author: Option<String>,
     #[serde(default)]
     pub homepage: Option<String>,
+    /// 源码仓库（市场条目的来源，便于用户核对）。
+    #[serde(default)]
+    pub repository: Option<String>,
+    /// 许可证标识（SPDX 短名，如 `MIT`）。
+    #[serde(default)]
+    pub license: Option<String>,
+    /// 需要的最低 Lumen 版本；宿主低于它时拒绝加载。
+    #[serde(default)]
+    pub min_lumen: Option<String>,
     /// 相对 `plugin.toml` 的 wasm 文件。
     pub wasm: String,
     #[serde(default)]
@@ -239,6 +251,24 @@ impl PluginManifest {
             ))
         })?;
         validate_wasm_file(&self.wasm)?;
+        if let Some(min) = self.min_lumen.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            semver::Version::parse(min).map_err(|e| {
+                Error::bad_request(format!(
+                    "插件 `{}` 的 min_lumen `{min}` 不是合法 semver: {e}",
+                    self.id
+                ))
+            })?;
+        }
+        for (label, value) in [("repository", &self.repository), ("homepage", &self.homepage)] {
+            if let Some(url) = value.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                if !(url.starts_with("https://") || url.starts_with("http://")) {
+                    return Err(Error::bad_request(format!(
+                        "插件 `{}` 的 {label} `{url}` 必须是 http(s) 地址",
+                        self.id
+                    )));
+                }
+            }
+        }
 
         if self.tools.len() > MAX_TOOLS {
             return Err(Error::bad_request(format!(

@@ -533,6 +533,20 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         (
+            "GET",
+            "/api/plugins/market",
+            "plugins",
+            "列出插件仓库索引（含已安装与兼容标记）",
+            false,
+        ),
+        (
+            "POST",
+            "/api/plugins/market/install",
+            "plugins",
+            "按仓库索引校验后安装插件",
+            false,
+        ),
+        (
             "POST",
             "/api/plugins/reload",
             "plugins",

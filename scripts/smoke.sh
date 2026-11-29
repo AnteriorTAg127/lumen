@@ -164,6 +164,18 @@ curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | grep -q '"api_key","kind
 curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | grep -q 'sk-smoke' && bad "密钥被回显" || ok "密钥不回显"
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/nope/config" | grep -q '404' && ok "未知插件配置 404" || bad "未知插件配置未 404"
 
+# 插件市场：仓库索引 → 摘要/最低版本校验 → 安装
+MKT_REPO="$DATA_DIR/market-repo"
+mkdir -p "$MKT_REPO/hello" "$MKT_REPO/future"
+cp "$PLUGIN_SRC/plugin.toml" "$PLUGIN_SRC/hello.wasm" "$MKT_REPO/hello/" 2>/dev/null || true
+printf 'id = "future"\nname = "未来插件"\nversion = "9.0.0"\nmin_lumen = "99.0.0"\nwasm = "future.wasm"\n' > "$MKT_REPO/future/plugin.toml"
+printf '\0asm\1\0\0\0' > "$MKT_REPO/future/future.wasm"
+"$BIN" plugin index "$MKT_REPO" --name smoke-market --data-dir "$DATA_DIR" >/dev/null 2>&1
+curl -fsS "${AUTH[@]}" "$BASE/plugins/market?repo=$MKT_REPO" | grep -q '"compatible":false' && ok "市场标出最低版本不兼容" || bad "市场兼容标记异常"
+curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_REPO\",\"id\":\"future\"}" | grep -q '400' && ok "低版本插件被拒装" || bad "低版本插件没有被拒"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_REPO\",\"id\":\"hello\"}" | grep -q '"id":"hello"' && ok "市场安装插件成功" || bad "市场安装失败"
+curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/market?repo=/nonexistent" | grep -q '400' && ok "不存在的仓库 400" || bad "不存在的仓库未 400"
+
 # ---------- 审批 ----------
 say "工具审批（Ask / ReadOnly）"
 APPROVE_SSE="$DATA_DIR/approve.sse"

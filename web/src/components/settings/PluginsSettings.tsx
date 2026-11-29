@@ -1,7 +1,7 @@
 import { FolderSearch, RefreshCw, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../../lib/api';
-import type { PluginConfigField, PluginConfigView, PluginInfo } from '../../lib/types';
+import type { MarketIndex, PluginConfigField, PluginConfigView, PluginInfo } from '../../lib/types';
 import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, errorMessage, useSettingsAction, useSettingsResource } from './common';
 
 const statuses: Record<string, string> = { loaded: '已加载', disabled: '已停用', error: '加载失败', installed: '已安装', unloaded: '未加载' };
@@ -25,6 +25,7 @@ export function PluginsSettings({ onChange }: { onChange?: () => void }) {
       <button type="button" className="button secondary" disabled={action.busy} onClick={() => void action.run(() => refresh('scan'))}><FolderSearch size={15}/> 扫描目录</button>
       <button type="button" className="button secondary" disabled={action.busy} onClick={() => void action.run(() => refresh('reload'))}><RefreshCw size={15}/> 重载插件</button>
     </div></header>
+    <MarketPanel onInstalled={() => retry()}/>
     {data.map(plugin => <PluginItem key={plugin.id} plugin={plugin} busy={action.busy} onToggle={enabled => void action.run(async () => {
       upsert(await api.enablePlugin(plugin.id, enabled)); onChange?.(); return enabled ? '插件已启用' : '插件已停用';
     })} onDelete={() => { action.clear(); setConfirm(plugin); }}/>) }
@@ -76,6 +77,71 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
     </details>
     <PluginConfigPanel pluginId={plugin.id} name={item.name}/>
   </article>;
+}
+
+
+function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
+  const storageKey = 'lumen.market.repo';
+  const [repo, setRepo] = useState(() => localStorage.getItem(storageKey) ?? '');
+  const [index, setIndex] = useState<MarketIndex>();
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [installing, setInstalling] = useState('');
+  const [notice, setNotice] = useState('');
+
+  const load = async () => {
+    const target = repo.trim();
+    if (!target) { setError('先填仓库目录（含 index.json）'); return; }
+    setLoading(true); setError(''); setNotice('');
+    try {
+      localStorage.setItem(storageKey, target);
+      setIndex(await api.marketIndex(target));
+    } catch (cause) { setError(errorMessage(cause)); setIndex(undefined); }
+    finally { setLoading(false); }
+  };
+
+  const install = async (id: string) => {
+    setInstalling(id); setError(''); setNotice('');
+    try {
+      const plugin = await api.marketInstall(repo.trim(), id);
+      onInstalled();
+      await load();
+      setNotice(`已安装 ${plugin.name} ${plugin.version}`);
+    } catch (cause) { setError(errorMessage(cause)); }
+    finally { setInstalling(''); }
+  };
+
+  return <section className="plugin-market" aria-busy={loading}>
+    <div className="plugin-market-head">
+      <div>
+        <strong>插件市场</strong>
+        <small>读仓库的 <code>index.json</code>：先校验 wasm 摘要与最低版本，再安装。索引可用 <code>lumen plugin index &lt;dir&gt;</code> 生成。</small>
+      </div>
+      <div className="settings-toolbar">
+        <input type="text" value={repo} placeholder="仓库目录，例如 /data/plugin-repo" onChange={event => setRepo(event.target.value)} aria-label="插件仓库目录"/>
+        <button type="button" className="button secondary" disabled={loading} onClick={() => void load()}>{loading ? '读取中…' : '读取索引'}</button>
+      </div>
+    </div>
+    {error && <div className="error-label settings-feedback" role="alert">{error}</div>}
+    {notice && <div className="settings-status settings-feedback" role="status">{notice}</div>}
+    {index && <div className="plugin-market-body">
+      <p className="settings-help">{index.name} · 生成于 {formatTime(index.generatedAt)} · {index.plugins.length} 个插件 · 当前 Lumen {index.currentVersion}</p>
+      {index.plugins.length === 0 && <p className="settings-help">这个仓库还没有插件。</p>}
+      <ul className="plugin-market-list">
+        {index.plugins.map(entry => <li key={entry.id} className={entry.installed ? 'is-installed' : ''}>
+          <div>
+            <strong>{entry.name}</strong> <code>{entry.version}</code>
+            {entry.installed && <span className="settings-tag">已安装</span>}
+            {!entry.compatible && <span className="settings-tag warn">需要 Lumen ≥ {entry.minLumen}</span>}
+            <small>{entry.description ?? '—'}{entry.author ? ` · ${entry.author}` : ''}{entry.tools.length ? ` · ${entry.tools.length} 个工具` : ''}</small>
+          </div>
+          <button type="button" className="button secondary" disabled={!entry.compatible || installing === entry.id} onClick={() => void install(entry.id)}>
+            {installing === entry.id ? '安装中…' : entry.installed ? '重新安装' : '安装'}
+          </button>
+        </li>)}
+      </ul>
+    </div>}
+  </section>;
 }
 
 function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: string }) {

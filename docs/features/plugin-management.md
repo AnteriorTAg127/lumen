@@ -72,6 +72,14 @@ options = ["fast", "thorough"]
 - 前端实测（临时实例 7831，fixture 插件 `demo`）：设置页「插件」展开「插件配置」→ 4 个字段渲染为 password / select / number / checkbox；把 `mode` 改成 `thorough`、`api_key` 填 `sk-ui-1234` 后保存 → 页面提示「配置已保存，下次插件调用即生效」，`GET` 回读 `mode:"thorough"`、`api_key.hasValue:true` 且值不回显
 - 插件侧实测（`crates/lumen-plugins/tests/host.rs::plugin_reads_saved_config`）：`save_values` 写入 `{"greeting":"你好，世界"}`，WAT 插件调 `config_get` 读到该值，未设置的 `retries` 自动补默认 `3`
 
+## 四之二、市场：装了才校验已经太晚
+
+仓库 = 一个含 `index.json` 的目录，条目里带 `sha256`、`min_lumen`、权限与工具清单。
+安装前 `registry::verify_entry` 逐项核对（id/version 与清单一致、摘要一致、`min_lumen` ≤ 当前版本），
+任何一项不合就 400 并说明原因；装进来之后宿主加载时还会再比一次 `min_lumen`，不满足就标 `error`
+而不是静默跑起来。前端「插件市场」面板展示 `installed` 与 `compatible` 两个标记，
+不兼容的条目按钮直接禁用。
+
 ## 四之一、四步闭环
 
 ```
@@ -83,6 +91,6 @@ plugin.toml [[config]]  →  GET/PUT /api/plugins/{id}/config  →  设置页表
 
 ## 五、下一轮（按优先级）
 
-1. **市场**：清单增 `repository`/`minLumen`；`/api/plugins/install` 支持 git/zip 来源 + 校验。
+1. ~~**市场**~~：**已完成（0.13.0）**——仓库索引（`index.json`，含 wasm SHA-256 与 `min_lumen`）→ 设置页「插件市场」面板 → `POST /api/plugins/market/install` 按 id 校验后安装；清单新增 `repository`/`license`/`min_lumen`，加载阶段再拦一次版本不符的插件。缺的只有远程下载（目前仓库目录要么是本机路径、要么由用户自己挂载）。
 2. **插件页面**：插件声明 `[[pages]]`（name/title/entry html），宿主用 iframe + postMessage 桥接只读 API——等价 AstrBot 的 plugin pages，但不让插件碰宿主 DOM。
 3. **版本约束与升级**：借鉴 DSH 的「补丁行 + 可回滚」，把启用状态与配置一起纳入导出/导入。

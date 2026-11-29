@@ -224,6 +224,20 @@ export const mock = {
     persist('plugins', db.plugins); return clone(item);
   },
   deletePlugin: (id: string) => { db.plugins = db.plugins.filter(item => item.id !== id); persist('plugins', db.plugins); return deleted(id); },
+  marketIndex: (repo: string) => clone({
+    repo,
+    name: 'demo-registry',
+    generatedAt: date(),
+    currentVersion: '0.13.0',
+    plugins: [
+      { id: 'hello', name: '问候插件', version: '0.1.0', description: '演示插件', author: 'lumen', permissions: ['log'], tools: ['hello_greet'], minLumen: null, sha256: '', path: 'hello', installed: db.plugins.some(item => item.id === 'hello'), compatible: true },
+      { id: 'future', name: '未来插件', version: '9.0.0', description: '需要更新的宿主机', author: 'lumen', permissions: [], tools: [], minLumen: '99.0.0', sha256: '', path: 'future', installed: false, compatible: false },
+    ],
+  }),
+  marketInstall: (repo: string, id: string) => {
+    const entry = find(db.plugins, id, '插件');
+    return clone({ ...entry, path: `${repo}/${id}` });
+  },
   pluginConfig: (id: string) => {
     find(db.plugins, id, '插件');
     return clone({

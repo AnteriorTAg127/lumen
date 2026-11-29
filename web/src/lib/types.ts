@@ -162,6 +162,29 @@ export interface PluginConfigView {
   values: Record<string, unknown>;
 }
 
+export interface MarketEntry {
+  id: string;
+  name: string;
+  version: string;
+  description: string | null;
+  author: string | null;
+  permissions: string[];
+  tools: string[];
+  minLumen: string | null;
+  sha256: string;
+  path: string;
+  installed: boolean;
+  compatible: boolean;
+}
+
+export interface MarketIndex {
+  repo: string;
+  name: string;
+  generatedAt: string;
+  currentVersion: string;
+  plugins: MarketEntry[];
+}
+
 export interface PluginConfigSaved {
   id: string;
   values: Record<string, unknown>;

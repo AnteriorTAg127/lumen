@@ -133,3 +133,4 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 | M12 生成协议与出网代理（U） | ✅ 已完成（`v0.12.0-u`） | 生成协议按提供商类别分派（OpenAI 兼容 / MiniMax 原生）：图像、语音（`audio_generate`）、音乐、视频四类，含 H3 家族模型发现、hex 音频解码、`resolution`/`ratio` 兜底；`settings.network` 运行时可换代理（http/https/socks5、直连互斥、`noProxy` 名单），`GET /api/network`、`POST /api/network/test` 与设置页「网络与代理」面板；技能读写不再走审批；smoke 183 项 |
 | M13 | 插件管理模式 | `v0.12.1-v` | 声明式插件配置（`[[config]]` + `/api/plugins/{id}/config`）、AstrBot/DSH 借鉴清单 |
 | M14 | 插件配置闭环 | `v0.12.2-w` | 设置页按声明渲染表单、`config_get` ABI（插件读自己的配置）、smoke 190 项 |
+| M15 | 插件市场 | `v0.13.0-x` | 仓库索引（摘要 + `min_lumen` 校验）→ 市场面板 → 按 id 安装；清单新增 `repository`/`license`/`min_lumen` |

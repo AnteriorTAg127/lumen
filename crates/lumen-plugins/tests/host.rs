@@ -686,3 +686,22 @@ async fn hello_wasm_plugin_end_to_end() {
     assert!(matches!(err, Error::BadRequest(_)), "{err:?}");
     assert!(format!("{err}").contains("nope"), "{err}");
 }
+
+#[tokio::test]
+async fn plugin_below_min_lumen_is_not_loaded() {
+    let env = TestEnv::new("min-lumen");
+    let dir = env.plugins_dir.join("future");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        "id = \"future\"\nname = \"未来插件\"\nversion = \"0.1.0\"\nwasm = \"plugin.wasm\"\nmin_lumen = \"99.0.0\"\n",
+    )
+    .unwrap();
+
+    let items = env.host.scan().await.unwrap();
+    let info = items.iter().find(|item| item.id == "future").expect("应被扫描到");
+    assert_eq!(info.status, "error");
+    let message = info.last_error.clone().unwrap_or_default();
+    assert!(message.contains("需要 Lumen ≥ 99.0.0"), "实际：{message}");
+}

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use lumen_core::models::PluginInfo;
@@ -27,6 +27,8 @@ pub fn router() -> Router<Arc<AppState>> {
             "/plugins/{id}/config",
             get(get_plugin_config).put(put_plugin_config),
         )
+        .route("/plugins/market", get(market_index))
+        .route("/plugins/market/install", post(market_install))
         // DELETE 与 GET 同路径，分别注册一次以保持代码可读
         .route("/plugins/{id}/delete", delete(remove_plugin_alias))
 }
@@ -187,4 +189,108 @@ async fn remove_plugin_alias(
 async fn reload_plugins(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<PluginInfo>>> {
     let plugins = plugins_bridge::reload(&state.plugins).await.api()?;
     Ok(Json(plugins))
+}
+
+/// 市场查询参数：仓库目录（含 `index.json`）。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MarketQuery {
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MarketInstallBody {
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    allow_hash_mismatch: Option<bool>,
+}
+
+fn market_repo(state: &AppState, raw: Option<&str>) -> Result<PathBuf, ApiError> {
+    let raw = util::required(raw, "repo")?;
+    let path = PathBuf::from(&raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        state.config.data_dir.join(path)
+    };
+    if !path.is_dir() {
+        return Err(ApiError::bad_request(format!(
+            "插件仓库目录不存在：{}（里面应有 index.json，可用 `lumen plugin index <dir>` 生成）",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+/// 列出仓库索引里的插件，并标出哪些已经装过。
+async fn market_index(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MarketQuery>,
+) -> ApiResult<Json<Value>> {
+    let repo = market_repo(&state, query.repo.as_deref())?;
+    let index = lumen_plugins::registry::RegistryIndex::load(&repo).api()?;
+    let installed: Vec<String> = state
+        .plugins
+        .list()
+        .await
+        .map(|items| items.into_iter().map(|item| item.id).collect())
+        .unwrap_or_default();
+    let current = crate::VERSION;
+    let entries: Vec<Value> = index
+        .plugins
+        .iter()
+        .map(|entry| {
+            let compatible = entry
+                .min_lumen
+                .as_deref()
+                .map(|min| lumen_plugins::registry::meets_min_lumen(current, min))
+                .unwrap_or(true);
+            json!({
+                "id": entry.id,
+                "name": entry.name,
+                "version": entry.version,
+                "description": entry.description,
+                "author": entry.author,
+                "permissions": entry.permissions,
+                "tools": entry.tools,
+                "minLumen": entry.min_lumen,
+                "sha256": entry.sha256,
+                "path": entry.path,
+                "installed": installed.contains(&entry.id),
+                "compatible": compatible,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "repo": repo,
+        "name": index.name,
+        "generatedAt": index.generated_at,
+        "currentVersion": current,
+        "plugins": entries,
+    })))
+}
+
+/// 从仓库安装：先按索引校验摘要与最低版本，再交给宿主安装。
+async fn market_install(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<MarketInstallBody>,
+) -> ApiResult<Json<PluginInfo>> {
+    let repo = market_repo(&state, body.repo.as_deref())?;
+    let id = util::required(body.id.as_deref(), "id")?;
+    let index = lumen_plugins::registry::RegistryIndex::load(&repo).api()?;
+    let entry = index.entry(&id).api()?;
+    let (_, dir) = lumen_plugins::registry::verify_entry(
+        &repo,
+        entry,
+        crate::VERSION,
+        body.allow_hash_mismatch.unwrap_or(false),
+    )
+    .api()?;
+    let plugin = plugins_bridge::install(&state.plugins, &dir).await.api()?;
+    Ok(Json(plugin))
 }

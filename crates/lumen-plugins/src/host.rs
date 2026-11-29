@@ -253,8 +253,19 @@ impl HostInner {
         };
 
         if let Some(m) = &manifest {
+            let incompatible = match m.min_lumen.as_deref() {
+                Some(min) => !crate::registry::meets_min_lumen(env!("CARGO_PKG_VERSION"), min),
+                None => false,
+            };
             if !enabled {
                 status = "disabled".to_string();
+            } else if incompatible {
+                status = "error".to_string();
+                last_error = Some(format!(
+                    "需要 Lumen ≥ {}，当前是 {}",
+                    m.min_lumen.as_deref().unwrap_or_default(),
+                    env!("CARGO_PKG_VERSION")
+                ));
             } else {
                 let base = self.make_info(m, &dir, true, "loaded", None, existing.as_ref());
                 let config = crate::manifest::load_values(&self.config.data_dir, &m.id)

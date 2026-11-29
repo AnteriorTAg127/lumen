@@ -129,7 +129,7 @@ impl RegistryIndex {
                 author: manifest.author.clone(),
                 permissions: manifest.permissions.clone(),
                 tools: manifest.tools.iter().map(|t| t.name.clone()).collect(),
-                min_lumen: None,
+                min_lumen: manifest.min_lumen.clone(),
                 sha256,
                 path: relative,
             });
@@ -163,6 +163,17 @@ impl RegistryEntry {
     /// 该条目在仓库里的绝对目录。
     pub fn dir(&self, repo: &Path) -> PathBuf {
         repo.join(&self.path)
+    }
+}
+
+/// 当前版本是否满足插件要求的最低版本（解析失败时放行，交给清单校验去报错）。
+pub fn meets_min_lumen(current: &str, min: &str) -> bool {
+    match (
+        semver::Version::parse(current.trim()),
+        semver::Version::parse(min.trim()),
+    ) {
+        (Ok(current), Ok(min)) => current >= min,
+        _ => true,
     }
 }
 
