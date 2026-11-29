@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走十四个页面做 DOM 断言。
+# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走十七个页面做 DOM 断言。
 #
 # 用法：
 #   bash scripts/e2e-web.sh
@@ -33,7 +33,22 @@ mkdir -p "$OUT"
 export LUMEN_DATA_DIR="$DATA_DIR" LUMEN_PORT="$PORT" LUMEN_HOST=127.0.0.1
 "$BIN" >"$DATA_DIR/server.log" 2>&1 &
 PID=$!
-cleanup() { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
+# 浏览器那一段由 node 起 Chromium（detached 进程组，临时 profile 目录名带自己的 pid）。
+# 收尾只认本次的 pid：node、它的 Chromium 进程组、以及上面这个临时 lumen；
+# 绝不按名字去杀常驻实例（例如 7787 上的 release lumen）。
+NODE_PID=''
+cleanup() {
+  local status=$?
+  trap - EXIT
+  if [[ -n "$NODE_PID" ]]; then
+    kill "$NODE_PID" 2>/dev/null || true
+    wait "$NODE_PID" 2>/dev/null || true
+    pkill -f "lumen-e2e-chrome-${NODE_PID}-" 2>/dev/null || true
+  fi
+  kill "$PID" 2>/dev/null || true
+  wait "$PID" 2>/dev/null || true
+  exit "$status"
+}
 trap cleanup EXIT
 
 # 本机没有外网：Chromium 的库与字体配置都在 /tmp 下，存在才加。
@@ -371,13 +386,23 @@ if printf '%s' "$PLUGIN_CONFIG" | grep -q 'sk-e2e-secret'; then die "GET /plugin
 ok "GET /plugins/e2edemo/config 不回显密钥明文"
 
 # 插件市场仓库：设置页「插件市场」面板读 <repo>/index.json。
-#   hello  —— plugins/hello 原样拷来（plugin.toml 里 id 本来就是 hello），用来走真实安装；
-#   future —— min_lumen = "99.0.0"，用来断言「需要 Lumen ≥」标记与禁用的安装按钮。
-# 仓库地址经 --market-repo 交给 e2e-web.mjs，再作为 URL query（settings?marketRepo=…）传给页面。
+#   hello   —— plugins/hello 原样拷来（plugin.toml 里 id 本来就是 hello），用来走真实安装 / 卸载 / 升级；
+#   future  —— min_lumen = "99.0.0"，用来断言「需要 Lumen ≥」标记与禁用的安装按钮；
+#   depdemo —— [dependencies] kit = ">=0.1.0"：用来断言依赖渲染 + 依赖就绪后可装；
+#   kit     —— depdemo 的依赖目标（0.1.0），下面会真装进本机，depdemo 才不算「缺依赖」；
+#   depbad  —— [dependencies] nope = ">=9.0.0"：本机没装 nope，市场里因此出现「缺依赖」条目并禁装；
+#   nope    —— 只放在仓库里（9.0.0）当 depbad 的依赖目标：这样「预览安装顺序」能排出真实先后
+#              （仓库里补不上依赖时 install-order 会整体报错、order 为空，就没顺序可断言了）。
+# 索引用 `plugin keygen` 生成的钥匙签名：信任列表为空 → 胶囊是「已签名 · …（未强制校验）」，
+# 把公钥写进 plugins.trustedKeys → 「（可信）」；换成一把外来公钥 → 「签名不可信」且禁装。
+# 仓库地址与两把公钥经 --market-repo / --trusted-key / --foreign-key 交给 e2e-web.mjs。
 MARKET_REPO="$DATA_DIR/market-repo"
-mkdir -p "$MARKET_REPO/hello" "$MARKET_REPO/future"
+KEYS_DIR="$DATA_DIR/market-keys"
+FOREIGN_KEYS="$DATA_DIR/market-keys-foreign"
+mkdir -p "$MARKET_REPO/hello" "$MARKET_REPO/future" "$MARKET_REPO/depdemo" \
+  "$MARKET_REPO/kit" "$MARKET_REPO/depbad" "$MARKET_REPO/nope"
 cp "$ROOT/plugins/hello/plugin.toml" "$ROOT/plugins/hello/hello.wasm" "$ROOT/plugins/hello/page.html" "$MARKET_REPO/hello/"
-cp "$ROOT/plugins/hello/hello.wasm" "$MARKET_REPO/future/hello.wasm"
+for dir in future depdemo kit depbad nope; do cp "$ROOT/plugins/hello/hello.wasm" "$MARKET_REPO/$dir/hello.wasm"; done
 cat > "$MARKET_REPO/future/plugin.toml" <<'TOML'
 id = "future"
 name = "Future 插件"
@@ -387,32 +412,157 @@ wasm = "hello.wasm"
 permissions = ["log"]
 min_lumen = "99.0.0"
 TOML
-"$BIN" plugin index "$MARKET_REPO" --name e2e-market >"$DATA_DIR/market-index.log" 2>&1 \
+cat > "$MARKET_REPO/kit/plugin.toml" <<'TOML'
+id = "kit"
+name = "Kit 依赖包"
+version = "0.1.0"
+description = "E2E 市场仓库：depdemo 的依赖目标"
+wasm = "hello.wasm"
+permissions = ["log"]
+TOML
+cat > "$MARKET_REPO/depdemo/plugin.toml" <<'TOML'
+id = "depdemo"
+name = "Dep Demo 插件"
+version = "1.0.0"
+description = "E2E 市场仓库：声明依赖 kit >=0.1.0"
+wasm = "hello.wasm"
+permissions = ["log"]
+
+[dependencies]
+kit = ">=0.1.0"
+TOML
+cat > "$MARKET_REPO/depbad/plugin.toml" <<'TOML'
+id = "depbad"
+name = "Dep Bad 插件"
+version = "1.0.0"
+description = "E2E 市场仓库：依赖 nope >=9.0.0（本机没装）"
+wasm = "hello.wasm"
+permissions = ["log"]
+
+[dependencies]
+nope = ">=9.0.0"
+TOML
+cat > "$MARKET_REPO/nope/plugin.toml" <<'TOML'
+id = "nope"
+name = "NoPe 依赖包"
+version = "9.0.0"
+description = "E2E 市场仓库：只当 depbad 的依赖目标，不装进本机"
+wasm = "hello.wasm"
+permissions = ["log"]
+TOML
+
+"$BIN" plugin keygen --out "$KEYS_DIR" >"$DATA_DIR/market-keygen.log" 2>&1 \
+  || { cat "$DATA_DIR/market-keygen.log" >&2; die "生成仓库签名钥匙失败"; }
+MARKET_PUB=$(tr -d '[:space:]' < "$KEYS_DIR/signing.pub")
+grep -qxE '[0-9a-f]{64}' <<<"$MARKET_PUB" \
+  && ok "生成仓库签名钥匙（keyId ${MARKET_PUB:0:16}）" \
+  || die "signing.pub 不是 64 位小写 hex：$MARKET_PUB"
+# 另一把完全无关的钥匙：把它当信任公钥，本仓库的签名就应当被判成「不可信」。
+"$BIN" plugin keygen --out "$FOREIGN_KEYS" >"$DATA_DIR/market-keygen-foreign.log" 2>&1 \
+  || { cat "$DATA_DIR/market-keygen-foreign.log" >&2; die "生成外来钥匙失败"; }
+FOREIGN_PUB=$(tr -d '[:space:]' < "$FOREIGN_KEYS/signing.pub")
+
+"$BIN" plugin index "$MARKET_REPO" --name e2e-market --sign "$KEYS_DIR/signing.key" >"$DATA_DIR/market-index.log" 2>&1 \
   || { cat "$DATA_DIR/market-index.log" >&2; die "生成市场索引失败"; }
-grep -q '2 个插件' "$DATA_DIR/market-index.log" \
-  && ok "生成市场索引 e2e-market（2 个插件：hello / future）" \
-  || { cat "$DATA_DIR/market-index.log" >&2; die "市场索引里不是 2 个插件"; }
+grep -q '6 个插件' "$DATA_DIR/market-index.log" \
+  && ok "生成市场索引 e2e-market（6 个插件：hello / future / depdemo / kit / depbad / nope）" \
+  || { cat "$DATA_DIR/market-index.log" >&2; die "市场索引里不是 6 个插件"; }
+grep -q "已签名 keyId ${MARKET_PUB:0:16}" "$DATA_DIR/market-index.log" \
+  && ok "市场索引已用 ed25519 签名（keyId ${MARKET_PUB:0:16}）" \
+  || { cat "$DATA_DIR/market-index.log" >&2; die "索引没有签名成功"; }
 
 MARKET_JSON=$(curl -fsS -G "$BASE/plugins/market" --data-urlencode "repo=$MARKET_REPO")
 printf '%s' "$MARKET_JSON" | json 'd["name"] == "e2e-market"' | grep -q True \
   && ok "GET /plugins/market?repo=… 返回索引 e2e-market" \
   || die "市场索引名不对：$(printf '%s' "$MARKET_JSON" | head -c 300)"
-printf '%s' "$MARKET_JSON" | json 'sorted(p["id"] for p in d["plugins"]) == ["future", "hello"]' | grep -q True \
-  && ok "索引含 hello 与 future 两条" \
+printf '%s' "$MARKET_JSON" | json 'sorted(p["id"] for p in d["plugins"]) == ["depbad", "depdemo", "future", "hello", "kit", "nope"]' | grep -q True \
+  && ok "索引含 6 条：hello / future / depdemo / kit / depbad / nope" \
   || die "市场条目不对：$(printf '%s' "$MARKET_JSON" | head -c 300)"
 printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "hello")["compatible"] is True' | grep -q True \
   && ok "hello 标记为可安装（compatible）" || die "hello 被标成不兼容"
 printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "future")["compatible"] is False' | grep -q True \
   && ok "future 标记为不兼容（min_lumen 99.0.0）" || die "future 没有被标成不兼容"
 
+# 签名状态的第一态：信任列表还是空的（plugins.trustedKeys 默认 []），索引自己的签名有效。
+MARKET_KEY_ID="${MARKET_PUB:0:16}"
+printf '%s' "$MARKET_JSON" | json "d['signature']['signed'] is True and d['signature']['keyId'] == '$MARKET_KEY_ID'" | grep -q True \
+  && ok "市场响应 signature.signed=true · keyId=$MARKET_KEY_ID（与 signing.pub 的前 16 位一致）" \
+  || die "签名状态不对：$(printf '%s' "$MARKET_JSON" | json 'd["signature"]')"
+printf '%s' "$MARKET_JSON" | json "d['signature']['enforced'] is False and d['signature']['trusted'] is False and '未强制校验' in d['signature']['label']" | grep -q True \
+  && ok "信任列表为空时胶囊是「已签名 · …（未强制校验）」（enforced=false · trusted=false）" \
+  || die "空信任列表的签名状态不对：$(printf '%s' "$MARKET_JSON" | json 'd["signature"]')"
+
+# 依赖语义：depdemo 声明 kit >=0.1.0；depbad 声明 nope >=9.0.0，而本机没有 nope。
+printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "depdemo")["dependencies"] == {"kit": ">=0.1.0"}' | grep -q True \
+  && ok "depdemo 在市场条目里声明依赖 kit >=0.1.0" \
+  || die "depdemo 的 dependencies 不对：$(printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "depdemo")')"
+printf '%s' "$MARKET_JSON" | json 'any("nope >=9.0.0" in m for m in next(p for p in d["plugins"] if p["id"] == "depbad")["missingDependencies"])' | grep -q True \
+  && ok "depbad 的市场条目带 missingDependencies（nope >=9.0.0（当前未安装））" \
+  || die "depbad 没有被判缺依赖：$(printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "depbad")')"
+
+# depdemo 的依赖目标真装进本机：装完 kit，depdemo 的 missingDependencies 才会空。
+INSTALL_KIT=$(curl -fsS -X POST "$BASE/plugins/install" -H 'content-type: application/json' \
+  --data-binary "{\"path\":\"$MARKET_REPO/kit\"}")
+printf '%s' "$INSTALL_KIT" | json 'd["id"] == "kit" and d["status"] == "loaded"' | grep -q True \
+  && ok "从市场仓库装依赖目标 kit（status=loaded）" \
+  || die "kit 安装失败：$(printf '%s' "$INSTALL_KIT" | head -c 300)"
+MARKET_JSON=$(curl -fsS -G "$BASE/plugins/market" --data-urlencode "repo=$MARKET_REPO")
+printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "depdemo")["missingDependencies"] == []' | grep -q True \
+  && ok "kit 装好后 depdemo 的 missingDependencies 为空（市场里可装）" \
+  || die "depdemo 仍被判缺依赖：$(printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "depdemo")')"
+
+# depbad 不走安装接口（装完核对依赖会回滚并报错），按真实运维路径落盘再扫描：
+# 目录留着、库里记 status=error + lastError，插件列表里就是「加载失败」+ 缺谁。
+mkdir -p "$DATA_DIR/plugins/depbad"
+cp "$MARKET_REPO/depbad/plugin.toml" "$MARKET_REPO/depbad/hello.wasm" "$DATA_DIR/plugins/depbad/"
+SCAN_JSON=$(curl -fsS -X POST "$BASE/plugins/scan")
+printf '%s' "$SCAN_JSON" | json 'next(p for p in d if p["id"] == "depbad")["status"] == "error"' | grep -q True \
+  && ok "depbad 落盘后扫描成 status=error（依赖不满足就不加载）" \
+  || die "depbad 没进列表或状态不对：$(printf '%s' "$SCAN_JSON" | head -c 300)"
+printf '%s' "$SCAN_JSON" | json '"缺少依赖" in (next(p for p in d if p["id"] == "depbad")["lastError"] or "")' | grep -q True \
+  && ok "depbad 的 lastError 写明缺少依赖 nope >=9.0.0" \
+  || die "depbad 的 lastError 不对：$(printf '%s' "$SCAN_JSON" | json 'next(p for p in d if p["id"] == "depbad")')"
+
+# 预览顺序：仓库里放 nope 9.0.0 之后，拓扑排序能排出真实先后（依赖在前），不会整体报错。
+ORDER_JSON=$(curl -fsS -X POST "$BASE/plugins/install-order" -H 'content-type: application/json' \
+  --data-binary "{\"repo\":\"$MARKET_REPO\"}")
+printf '%s' "$ORDER_JSON" | json 'd["errors"] == [] and d["order"].index("kit") < d["order"].index("depdemo") and d["order"].index("nope") < d["order"].index("depbad")' | grep -q True \
+  && ok "install-order 预览排出真实顺序（kit 在 depdemo 前 · nope 在 depbad 前）" \
+  || die "install-order 预览不对：$(printf '%s' "$ORDER_JSON" | head -c 400)"
+
 printf '\n\033[1m播种：通过 %d 项，失败 %d 项\033[0m\n' "$PASS" "$FAIL"
 
 # ---------- 浏览器 ----------
-say "真实浏览器：十四个页面"
-CHROME_ARGS=(--base "$BASE_URL" --out "$OUT" --market-repo "$MARKET_REPO")
+say "真实浏览器：十七个页面"
+CHROME_ARGS=(--base "$BASE_URL" --out "$OUT" --market-repo "$MARKET_REPO"
+  --trusted-key "$MARKET_PUB" --foreign-key "$FOREIGN_PUB")
 [[ -n "${CHROME_BIN:-}" ]] && CHROME_ARGS+=(--chrome "$CHROME_BIN")
 set +e
-node "$ROOT/scripts/e2e-web.mjs" "${CHROME_ARGS[@]}"
+node "$ROOT/scripts/e2e-web.mjs" "${CHROME_ARGS[@]}" &
+NODE_PID=$!
+wait "$NODE_PID"
 STATUS=$?
+# node 已经回收：立刻清掉 NODE_PID，免得 EXIT trap 里的 kill 撞上被复用的 pid；
+# 后面的收尾检查用 NODE_PROFILE 去匹配 Chromium 的临时 profile 目录名。
+NODE_PROFILE="$NODE_PID"
+NODE_PID=''
 set -e
+
+# 收尾断言：node 的 Chromium（detached 进程组）与临时 lumen 都不该留在机器上。
+sleep 0.5
+CHROME_LEFTOVER=$(pgrep -f "lumen-e2e-chrome-${NODE_PROFILE}-" || true)
+if [[ -n "$CHROME_LEFTOVER" ]]; then
+  printf '  \033[31m✗\033[0m e2e 结束后还留着 Chromium：%s\n' "$(tr '\n' ' ' <<<"$CHROME_LEFTOVER")"
+  STATUS=1
+else
+  printf '  \033[32m✓\033[0m 收尾：Chromium（临时 profile lumen-e2e-chrome-%s-*）已全部退出\n' "$NODE_PROFILE"
+fi
+kill "$PID" 2>/dev/null || true
+wait "$PID" 2>/dev/null || true
+if kill -0 "$PID" 2>/dev/null; then
+  printf '  \033[31m✗\033[0m 临时 lumen 进程还活着（pid %s）\n' "$PID"
+  STATUS=1
+else
+  printf '  \033[32m✓\033[0m 收尾：临时 lumen 已退出（pid %s，数据目录 %s）\n' "$PID" "$DATA_DIR"
+fi
 exit "$STATUS"

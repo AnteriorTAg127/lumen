@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, BlockDetails, PluginBundle, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, BlockDetails, PluginBundle, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -10,6 +10,27 @@ const find = <T extends { id: string }>(items: T[], id: string, label: string) =
   if (!result) throw new Error(`找不到${label}`);
   return result;
 };
+/** 演示模式里的配置历史：内存留档，够驱动「历史版本」那块 UI。 */
+type MockPluginVersion = PluginConfigVersion & { values: Record<string, unknown> };
+const pluginHistory = new Map<string, MockPluginVersion[]>();
+const maskedSecret = '••••';
+const maskPluginValues = (values: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(values).map(([key, value]) => [key, key === 'api_key' ? maskedSecret : value]));
+function recordPluginVersion(id: string, values: Record<string, unknown>) {
+  const versions = pluginHistory.get(id) ?? [];
+  const previous = versions[0]?.values ?? {};
+  const keys = Object.keys(values).sort();
+  const changed = versions.length === 0 ? keys : keys.filter(key => JSON.stringify(previous[key]) !== JSON.stringify(values[key]));
+  const file = `${new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}-${(Date.now() % 0xffffff).toString(16).padStart(6, '0')}.json`;
+  versions.unshift({ savedAt: date(), file, keys, changed, values: clone(values) });
+  pluginHistory.set(id, versions.slice(0, 20));
+}
+function requirePluginVersion(id: string, file: string): MockPluginVersion {
+  find(db.plugins, id, '插件');
+  const version = (pluginHistory.get(id) ?? []).find(item => item.file === file);
+  if (!version) throw new Error(`没有历史版本 ${file}`);
+  return version;
+}
 const textOf = (message: Message) => message.parts.map(part => 'text' in part ? part.text : part.name ?? '').join(' ');
 function sessionSnapshot(session: Session): Session {
   const messages = db.messages[session.id] ?? [];
@@ -304,8 +325,29 @@ export const mock = {
   },
   savePluginConfig: (id: string, values: Record<string, unknown>) => {
     find(db.plugins, id, '插件');
-    db.pluginConfig = { ...(db.pluginConfig ?? {}), [id]: values };
+    const merged = { ...(db.pluginConfig?.[id] ?? {}), ...values };
+    db.pluginConfig = { ...(db.pluginConfig ?? {}), [id]: merged };
+    recordPluginVersion(id, merged);
     return clone({ id, values });
+  },
+  pluginConfigHistory: (id: string): PluginConfigHistory => {
+    find(db.plugins, id, '插件');
+    return clone({
+      id,
+      versions: (pluginHistory.get(id) ?? []).map(({ savedAt, file, keys, changed }) => ({ savedAt, file, keys, changed })),
+    });
+  },
+  pluginConfigVersion: (id: string, file: string): PluginConfigVersionView => {
+    const version = requirePluginVersion(id, file);
+    return clone({ id, file, savedAt: version.savedAt, values: maskPluginValues(version.values) });
+  },
+  rollbackPluginConfig: (id: string, file: string): PluginConfigRollback => {
+    const version = requirePluginVersion(id, file);
+    const values = clone(version.values);
+    db.pluginConfig = { ...(db.pluginConfig ?? {}), [id]: values };
+    recordPluginVersion(id, values);
+    const savedAt = pluginHistory.get(id)?.[0]?.savedAt ?? version.savedAt;
+    return clone({ id, values: maskPluginValues(values), savedAt });
   },
   validatePlugin: (dir: string) => {
     const name = dir.trim().split(/[\\/]+/).filter(Boolean).at(-1);

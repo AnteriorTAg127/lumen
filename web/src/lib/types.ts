@@ -168,6 +168,36 @@ export interface PluginConfigView {
   values: Record<string, unknown>;
 }
 
+/** `GET /api/plugins/{id}/config/history`：一版配置的摘要（回滚时把 `file` 原样传回）。 */
+export interface PluginConfigVersion {
+  savedAt: IsoUtc;
+  file: string;
+  /** 这一版里的所有配置键。 */
+  keys: string[];
+  /** 与上一版相比值有变化的键；首版是全部键。 */
+  changed: string[];
+}
+
+export interface PluginConfigHistory {
+  id: string;
+  versions: PluginConfigVersion[];
+}
+
+/** `GET .../history/{file}`：某一版的取值，密钥已掩码成 ••••。 */
+export interface PluginConfigVersionView {
+  id: string;
+  file: string;
+  savedAt: IsoUtc;
+  values: Record<string, unknown>;
+}
+
+/** `POST .../config/rollback`：回滚后的新取值与这次写盘产生的快照时间。 */
+export interface PluginConfigRollback {
+  id: string;
+  values: Record<string, unknown>;
+  savedAt: IsoUtc;
+}
+
 export interface PluginPageInfo {
   name: string;
   title: string;

@@ -667,7 +667,19 @@ pub fn load_values(data_dir: &Path, plugin_id: &str) -> Result<Value> {
 }
 
 /// 按清单校验并落盘，返回合并了默认值的完整取值。
+///
+/// 写盘成功后会在 `<data>/plugin-config/history/<id>/` 留一份快照（[`crate::config_history`]）；
+/// 值没变则不记。快照逻辑放在这里，API / CLI / 导入 / 设备同步就都自动有历史。
 pub fn save_values(data_dir: &Path, manifest: &PluginManifest, values: &Value) -> Result<Value> {
+    Ok(save_values_with_snapshot(data_dir, manifest, values)?.0)
+}
+
+/// 同 [`save_values`]，另外返回本次新快照的 `savedAt`（值没变、没记快照时为 `None`）。
+pub(crate) fn save_values_with_snapshot(
+    data_dir: &Path,
+    manifest: &PluginManifest,
+    values: &Value,
+) -> Result<(Value, Option<String>)> {
     let input = values
         .as_object()
         .ok_or_else(|| Error::bad_request("`values` 必须是对象"))?;
@@ -696,13 +708,43 @@ pub fn save_values(data_dir: &Path, manifest: &PluginManifest, values: &Value) -
     let dir = config_dir(data_dir);
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!("{}.json", manifest.id));
+    // 「跟上一次比有没有变」按清单视角比较（旧文件缺的键按默认值算），
+    // 这样只补默认值不算一次改动；旧文件读坏了也照样能保存修好。
+    let previous = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let unchanged = previous
+        .map(|previous| normalized_values(manifest, &previous) == merged)
+        .unwrap_or(false);
     let tmp = dir.join(format!("{}.json.tmp", manifest.id));
     std::fs::write(
         &tmp,
         serde_json::to_vec_pretty(&Value::Object(merged.clone()))?,
     )?;
     std::fs::rename(&tmp, &path)?;
-    Ok(Value::Object(merged))
+    let saved_at = if unchanged {
+        None
+    } else {
+        Some(crate::config_history::record_snapshot(
+            data_dir,
+            &manifest.id,
+            &Value::Object(merged.clone()),
+        )?)
+    };
+    Ok((Value::Object(merged), saved_at))
+}
+
+/// 把一份取值按清单归一化：缺的键补默认值，清单外的键忽略。
+fn normalized_values(manifest: &PluginManifest, values: &Value) -> serde_json::Map<String, Value> {
+    let mut normalized = serde_json::Map::new();
+    for field in &manifest.config {
+        let value = values
+            .get(&field.key)
+            .cloned()
+            .unwrap_or_else(|| field.default_value());
+        normalized.insert(field.key.clone(), value);
+    }
+    normalized
 }
 
 #[cfg(test)]

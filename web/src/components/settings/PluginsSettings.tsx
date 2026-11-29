@@ -1,8 +1,9 @@
 import { Download, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { InstallOrderResult, Json, MarketEntry, MarketIndex, MarketSignature, PluginConfigField, PluginConfigView, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import type { InstallOrderResult, Json, MarketEntry, MarketIndex, MarketSignature, PluginConfigField, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
 import PluginConflictsPanel from './PluginConflictsPanel';
+import { Modal } from '../Modal';
 import { PluginPage } from './PluginPage';
 import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, errorMessage, useSettingsAction, useSettingsResource } from './common';
 
@@ -362,6 +363,20 @@ function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: string 
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [versions, setVersions] = useState<PluginConfigVersion[]>([]);
+  const [viewing, setViewing] = useState<PluginConfigVersionView>();
+  const [restoring, setRestoring] = useState<PluginConfigVersion>();
+  const rollback = useSettingsAction();
+
+  /** 历史只是附加信息：读不到时别把表单本身挡住。 */
+  const refreshHistory = async () => {
+    try {
+      const history = await api.pluginConfigHistory(pluginId);
+      setVersions(history.versions);
+    } catch {
+      setVersions([]);
+    }
+  };
 
   const load = async () => {
     if (loading) return;
@@ -369,6 +384,7 @@ function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: string 
     try {
       const next = await api.pluginConfig(pluginId);
       setView(next); setDraft({ ...next.values }); setTouched({});
+      await refreshHistory();
     } catch (cause) { setError(errorMessage(cause)); }
     finally { setLoading(false); }
   };
@@ -383,8 +399,30 @@ function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: string 
       setView({ ...view, values: saved.values, fields: view.fields.map(field => ({ ...field, hasValue: saved.values[field.key] !== undefined && saved.values[field.key] !== '' })) });
       setDraft({ ...saved.values }); setTouched({});
       setNotice('配置已保存，下次插件调用即生效');
+      await refreshHistory();
     } catch (cause) { setError(errorMessage(cause)); }
     finally { setBusy(false); }
+  };
+
+  const openVersion = async (version: PluginConfigVersion) => {
+    if (busy || loading) return;
+    setBusy(true); setError('');
+    try { setViewing(await api.pluginConfigVersion(pluginId, version.file)); }
+    catch (cause) { setError(errorMessage(cause)); }
+    finally { setBusy(false); }
+  };
+
+  /** 回滚后重新读一次表单：所见即现在生效的值。 */
+  const restore = async (): Promise<string> => {
+    if (!restoring) return '没有选中历史版本';
+    const label = formatTime(restoring.savedAt);
+    setBusy(true);
+    try {
+      await api.rollbackPluginConfig(pluginId, restoring.file);
+      await load();
+      setNotice(`已恢复到 ${label}`);
+      return `已恢复到 ${label}`;
+    } finally { setBusy(false); }
   };
 
   const setValue = (field: PluginConfigField, value: unknown) => {
@@ -392,36 +430,62 @@ function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: string 
     setTouched(current => ({ ...current, [field.key]: true }));
   };
 
-  return <details className="settings-disclosure settings-plugin-config" onToggle={event => { if (event.currentTarget.open && !view) void load(); }}>
-    <summary>插件配置</summary>
-    <div className="settings-subfields settings-plugin-config-body" aria-busy={loading || busy}>
-      {error && <div className="error-label settings-feedback" role="alert">{error}<button type="button" className="button secondary" onClick={() => void load()}>重试</button></div>}
-      {notice && <div className="settings-status settings-feedback" role="status">{notice}</div>}
-      {loading && !view && <p className="settings-help">正在读取 {name} 的配置…</p>}
-      {view && view.fields.length === 0 && <p className="settings-help">该插件没有声明配置项。在 <code>plugin.toml</code> 里加 <code>[[config]]</code> 即可让宿主渲染这张表单。</p>}
-      {view && view.fields.length > 0 && <div className="plugin-config-grid">
-        {view.fields.map(field => <label key={field.key} className="plugin-config-field" htmlFor={`plugin-config-${pluginId}-${field.key}`}>
-          <span className="plugin-config-label">{field.label ?? field.key}{field.secret && <em>（密钥）</em>}</span>
-          {field.kind === 'boolean'
-            ? <input id={`plugin-config-${pluginId}-${field.key}`} type="checkbox" checked={Boolean(draft[field.key])} onChange={event => setValue(field, event.target.checked)}/>
-            : field.kind === 'select'
-              ? <select id={`plugin-config-${pluginId}-${field.key}`} value={String(draft[field.key] ?? '')} onChange={event => setValue(field, event.target.value)}>
-                  {field.options.map(option => <option key={option} value={option}>{option}</option>)}
-                </select>
-              : <input id={`plugin-config-${pluginId}-${field.key}`} type={field.kind === 'number' ? 'number' : field.secret ? 'password' : 'text'}
-                  value={draft[field.key] === undefined || draft[field.key] === null ? '' : String(draft[field.key])}
-                  placeholder={field.secret && field.hasValue ? '已保存，留空表示不修改' : ''}
-                  autoComplete={field.secret ? 'new-password' : 'off'}
-                  onChange={event => setValue(field, field.kind === 'number' ? (event.target.value === '' ? '' : Number(event.target.value)) : event.target.value)}/>}
-          <small className="plugin-config-hint">{field.description ?? `默认值：${JSON.stringify(field.default)}`}{field.secret && field.hasValue ? ' · 已保存' : ''}</small>
-        </label>)}
-      </div>}
-      {view && view.fields.length > 0 && <div className="settings-toolbar">
-        <button type="button" className="button" disabled={busy} onClick={() => void save()}>{busy ? '保存中…' : '保存配置'}</button>
-        <button type="button" className="button secondary" disabled={busy} onClick={() => { setDraft({ ...view.values }); setTouched({}); setNotice(''); setError(''); }}>还原</button>
-      </div>}
-    </div>
-  </details>;
+  return <>
+    <details className="settings-disclosure settings-plugin-config" onToggle={event => { if (event.currentTarget.open && !view) void load(); }}>
+      <summary>插件配置</summary>
+      <div className="settings-subfields settings-plugin-config-body" aria-busy={loading || busy}>
+        {error && <div className="error-label settings-feedback" role="alert">{error}<button type="button" className="button secondary" onClick={() => void load()}>重试</button></div>}
+        {notice && <div className="settings-status settings-feedback" role="status">{notice}</div>}
+        {loading && !view && <p className="settings-help">正在读取 {name} 的配置…</p>}
+        {view && view.fields.length === 0 && <p className="settings-help">该插件没有声明配置项。在 <code>plugin.toml</code> 里加 <code>[[config]]</code> 即可让宿主渲染这张表单。</p>}
+        {view && view.fields.length > 0 && <div className="plugin-config-grid">
+          {view.fields.map(field => <label key={field.key} className="plugin-config-field" htmlFor={`plugin-config-${pluginId}-${field.key}`}>
+            <span className="plugin-config-label">{field.label ?? field.key}{field.secret && <em>（密钥）</em>}</span>
+            {field.kind === 'boolean'
+              ? <input id={`plugin-config-${pluginId}-${field.key}`} type="checkbox" checked={Boolean(draft[field.key])} onChange={event => setValue(field, event.target.checked)}/>
+              : field.kind === 'select'
+                ? <select id={`plugin-config-${pluginId}-${field.key}`} value={String(draft[field.key] ?? '')} onChange={event => setValue(field, event.target.value)}>
+                    {field.options.map(option => <option key={option} value={option}>{option}</option>)}
+                  </select>
+                : <input id={`plugin-config-${pluginId}-${field.key}`} type={field.kind === 'number' ? 'number' : field.secret ? 'password' : 'text'}
+                    value={draft[field.key] === undefined || draft[field.key] === null ? '' : String(draft[field.key])}
+                    placeholder={field.secret && field.hasValue ? '已保存，留空表示不修改' : ''}
+                    autoComplete={field.secret ? 'new-password' : 'off'}
+                    onChange={event => setValue(field, field.kind === 'number' ? (event.target.value === '' ? '' : Number(event.target.value)) : event.target.value)}/>}
+            <small className="plugin-config-hint">{field.description ?? `默认值：${JSON.stringify(field.default)}`}{field.secret && field.hasValue ? ' · 已保存' : ''}</small>
+          </label>)}
+        </div>}
+        {view && view.fields.length > 0 && <div className="settings-toolbar">
+          <button type="button" className="button" disabled={busy} onClick={() => void save()}>{busy ? '保存中…' : '保存配置'}</button>
+          <button type="button" className="button secondary" disabled={busy} onClick={() => { setDraft({ ...view.values }); setTouched({}); setNotice(''); setError(''); }}>还原</button>
+        </div>}
+        {versions.length >= 2 && <details className="settings-disclosure plugin-config-history">
+          <summary>历史版本<span className="settings-help">（{versions.length} 个，可回滚）</span></summary>
+          <ul className="plugin-history-list">
+            {versions.map(version => <li key={version.file} className="plugin-history-item">
+              <span className="plugin-history-when">{formatTime(version.savedAt)} · {changedSummary(version)}</span>
+              <span className="plugin-history-actions">
+                <button type="button" className="button secondary" disabled={busy || loading} onClick={() => void openVersion(version)}>查看</button>
+                <button type="button" className="button secondary" disabled={busy || loading} onClick={() => setRestoring(version)}>恢复这一版</button>
+              </span>
+            </li>)}
+          </ul>
+        </details>}
+      </div>
+    </details>
+    {viewing && <Modal title={`历史版本 · ${formatTime(viewing.savedAt)}`} onClose={() => setViewing(undefined)}>
+      <dl className="plugin-history-values">
+        {Object.entries(viewing.values).map(([key, value]) => <div key={key} className="plugin-history-value">
+          <dt>{key}</dt><dd>{historyValue(value)}</dd>
+        </div>)}
+      </dl>
+      {Object.keys(viewing.values).length === 0 && <p className="settings-help">这一版没有保存任何键。</p>}
+      <div className="form-actions"><button data-focus type="button" className="button secondary" onClick={() => setViewing(undefined)}>关闭</button></div>
+    </Modal>}
+    {restoring && <DeleteConfirmation title="恢复配置"
+      description={`把「${name}」的配置恢复到 ${formatTime(restoring.savedAt)} 那一版？当前值会被覆盖；覆盖前的值也会留成一条历史，随时能再退回来。`}
+      action={rollback} onClose={() => setRestoring(undefined)} onConfirm={restore}/>}
+  </>;
 }
 
 /** 胶囊配色：可信为中性，不可信/未强制校验用 warn。 */
@@ -492,6 +556,20 @@ function TrustedKeysPanel() {
   </div>;
 }
 
+/** 历史行只展示前 3 个变化键，其余用「等 N 个」收口。 */
+function changedSummary(version: PluginConfigVersion): string {
+  if (version.changed.length === 0) return '无变化';
+  const head = version.changed.slice(0, 3).join('、');
+  return version.changed.length > 3 ? `${head} 等 ${version.changed.length} 个` : head;
+}
+
+/** 只读键值表里的取值：字符串原样，其余 JSON；空值给一个看得见的占位。 */
+function historyValue(value: unknown): string {
+  if (value === '' || value === null || value === undefined) return '（空）';
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+/** 历史快照的时间：与列表里的其它时间同一种格式。 */
 function formatTime(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString('zh-CN', { hour12: false });

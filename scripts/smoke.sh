@@ -270,6 +270,14 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | grep -c '"mode"
 check "$("$BIN" plugin config-set cfgdemo bogus=1 --data-dir "$DATA_DIR" 2>&1 | grep -c '没有配置项')" "1" "CLI 拒绝未知配置项"
 check "$("$BIN" plugin config-set cfgdemo mode=slow --data-dir "$DATA_DIR" 2>&1 | grep -c '需要 select')" "1" "CLI 按类型校验枚举"
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/nope/config" | grep -q '404' && ok "未知插件配置 404" || bad "未知插件配置未 404"
+# 配置历史与回滚：每次改值自动留档，能查、能退回去（密钥在历史里也不回显）
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/plugins/cfgdemo/config" -H 'content-type: application/json' -d '{"values":{"api_key":"sk-smoke-2","mode":"fast"}}' >/dev/null
+CFG_HIST="$(curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config/history")"
+check "$(printf '%s' "$CFG_HIST" | json 'len(d["versions"]) >= 2')" "True" "插件配置历史至少两条"
+CFG_OLD="$(printf '%s' "$CFG_HIST" | json 'd["versions"][1]["file"]')"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config/history/$CFG_OLD" | json 'd["values"]["api_key"] == "••••"')" "True" "历史版本里密钥已掩码"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/cfgdemo/config/rollback" -H 'content-type: application/json' -d "{\"file\":\"$CFG_OLD\"}" >/dev/null
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | json 'd["values"]["mode"] == "thorough"')" "True" "回滚后配置回到旧值"
 
 # 插件清单体检：只读目录，不安装、不建库；接口与 CLI 共用同一套规则
 check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/validate" -H 'content-type: application/json' \

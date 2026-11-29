@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketIndex, MarketInstallResult, Persona, PersonaInput, PluginConfigSaved, PluginConfigView, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView, Provider, ProviderKind,
+  InstallOrderResult, MarketIndex, MarketInstallResult, Persona, PersonaInput, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView, Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
   StatsReport, ToolCallInput,
@@ -268,6 +268,9 @@ export const api = {
   pluginPages: (id: string) => via(() => get<PluginPagesView>(`/plugins/${segment(id)}/pages`), () => mock.pluginPages(id)),
   pluginConfig: (id: string) => via(() => get<PluginConfigView>(`/plugins/${segment(id)}/config`), () => mock.pluginConfig(id)),
   savePluginConfig: (id: string, values: Record<string, unknown>) => via(() => put<PluginConfigSaved>(`/plugins/${segment(id)}/config`, { values }), () => mock.savePluginConfig(id, values)),
+  pluginConfigHistory: (id: string) => via(() => get<PluginConfigHistory>(`/plugins/${segment(id)}/config/history`), () => mock.pluginConfigHistory(id)),
+  pluginConfigVersion: (id: string, file: string) => via(() => get<PluginConfigVersionView>(`/plugins/${segment(id)}/config/history/${segment(file)}`), () => mock.pluginConfigVersion(id, file)),
+  rollbackPluginConfig: (id: string, file: string) => via(() => post<PluginConfigRollback>(`/plugins/${segment(id)}/config/rollback`, { file }), () => mock.rollbackPluginConfig(id, file)),
   validatePlugin: (dir: string) => via(() => post<PluginLintReport>('/plugins/validate', { dir }), () => mock.validatePlugin(dir)),
   /** 试跑一次钩子：payload 缺省时由后端按钩子点构造，不用先编 JSON。 */
   tryPluginHook: (id: string, point: string, payload?: Record<string, unknown>) => via(

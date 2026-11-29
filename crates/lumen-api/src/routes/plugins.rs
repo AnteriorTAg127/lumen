@@ -10,6 +10,7 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use lumen_core::models::PluginInfo;
+use lumen_plugins::config_history;
 use lumen_plugins::HookPoint;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -36,6 +37,13 @@ pub fn router() -> Router<Arc<AppState>> {
             "/plugins/{id}/config",
             get(get_plugin_config).put(put_plugin_config),
         )
+        // 配置历史：每次落盘留一份快照，改错了能退回去
+        .route("/plugins/{id}/config/history", get(get_config_history))
+        .route(
+            "/plugins/{id}/config/history/{file}",
+            get(get_config_version),
+        )
+        .route("/plugins/{id}/config/rollback", post(rollback_config))
         .route("/plugins/{id}/pages", get(list_plugin_pages))
         .route("/plugins/{id}/pages/{name}", get(serve_plugin_page))
         // 插件钩子：列出声明 + 用默认/自定义 payload 试跑一次（不经过真实聊天）
@@ -303,6 +311,13 @@ pub struct ConfigBody {
     pub values: Value,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackBody {
+    #[serde(default)]
+    pub file: String,
+}
+
 /// 读取插件声明的配置项与当前取值（密钥类字段只回 `hasValue`）。
 async fn get_plugin_config(
     State(state): State<Arc<AppState>>,
@@ -350,6 +365,60 @@ async fn put_plugin_config(
         lumen_plugins::manifest::save_values(&state.config.data_dir, &manifest, &body.values)
             .api()?;
     Ok(Json(json!({ "id": id, "values": merged })))
+}
+
+/// 列出配置的历史版本（新 → 旧）：时间、文件名、当时的键、相对上一版变化了哪些键。
+async fn get_config_history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    plugin_manifest(&state, &id)?;
+    let versions = config_history::list_versions(&state.config.data_dir, &id).api()?;
+    Ok(Json(json!({ "id": id, "versions": versions })))
+}
+
+/// 读某一版历史配置。密钥掩码成 `••••`，与 `GET /config` 的口径一致。
+async fn get_config_version(
+    State(state): State<Arc<AppState>>,
+    Path((id, file)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let manifest = plugin_manifest(&state, &id)?;
+    let snapshot = config_history::read_version(&state.config.data_dir, &id, &file).api()?;
+    let saved_at = snapshot.get("savedAt").cloned().unwrap_or(Value::Null);
+    let values = snapshot.get("values").cloned().unwrap_or_else(|| json!({}));
+    Ok(Json(json!({
+        "id": id,
+        "file": file,
+        "savedAt": saved_at,
+        "values": mask_secrets(&manifest, &values),
+    })))
+}
+
+/// 回滚到某一版：写回旧值并再记一条快照，返回合并默认值后的新取值。
+async fn rollback_config(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<RollbackBody>,
+) -> ApiResult<Json<Value>> {
+    let manifest = plugin_manifest(&state, &id)?;
+    let (values, saved_at) =
+        config_history::rollback(&state.config.data_dir, &manifest, &id, &body.file).api()?;
+    Ok(Json(json!({
+        "id": id,
+        "values": mask_secrets(&manifest, &values),
+        "savedAt": saved_at,
+    })))
+}
+
+/// 历史快照里存的是密钥原值（回滚必须写回），对外响应统一掩码。
+fn mask_secrets(manifest: &lumen_plugins::PluginManifest, values: &Value) -> Value {
+    let mut masked = values.as_object().cloned().unwrap_or_default();
+    for field in &manifest.config {
+        if field.secret && masked.contains_key(&field.key) {
+            masked.insert(field.key.clone(), json!("••••"));
+        }
+    }
+    Value::Object(masked)
 }
 
 /// 从插件目录读出清单；插件不存在时给出与其它接口一致的 404。

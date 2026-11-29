@@ -22,7 +22,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // ---------- 参数 ----------
 function parseArgs(argv) {
-  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '', marketRepo: '' };
+  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '', marketRepo: '', trustedKey: '', foreignKey: '' };
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index];
     const value = argv[index + 1];
@@ -30,8 +30,10 @@ function parseArgs(argv) {
     else if (key === '--out' && value) { args.out = value; index += 1; }
     else if (key === '--chrome' && value) { args.chrome = value; index += 1; }
     else if (key === '--market-repo' && value) { args.marketRepo = value; index += 1; }
+    else if (key === '--trusted-key' && value) { args.trustedKey = value; index += 1; }
+    else if (key === '--foreign-key' && value) { args.foreignKey = value; index += 1; }
     else if (key === '--help' || key === '-h') {
-      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR]');
+      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR] [--trusted-key HEX] [--foreign-key HEX]');
       process.exit(0);
     }
   }
@@ -305,7 +307,8 @@ async function attachBrowserEvents(endpoint) {
 // ---------- 十四个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
 // 需要 CDP 事件（下载、文件选择器）的页面另带 after({ cdp, downloads })，返回额外断言。
-const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version: '' }) => [
+const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version: '' },
+  keys = { trusted: '', foreign: '', base: '' }) => [
   {
     key: 'skills',
     path: '/skills',
@@ -612,7 +615,8 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       // 受控输入的 state 要等上一轮输入事件落地，所以「填地址」与「点读取索引」拆成两次轮询。
       if (flags.filled && !items.length && loadButton && !loadButton.disabled) loadButton.click();
       const names = items.map(node => (node.querySelector('strong')?.textContent || '').trim());
-      add('「读取索引」后列出两条市场条目', items.length === 2, names.join(' / ') || '没有条目');
+      // 播种阶段往仓库里放了 6 个插件：hello / future / depdemo / kit / depbad / nope。
+      add('「读取索引」后列出六条市场条目', items.length === 6, names.join(' / ') || '没有条目');
       const buttonOf = node => node && [...node.querySelectorAll('button')][0];
       const hello = items.find(node => /Hello/.test(node.querySelector('strong')?.textContent || ''));
       const future = items.find(node => /需要 Lumen ≥/.test(node.textContent || ''));
@@ -786,6 +790,325 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     })()`,
   },
   {
+    // 仓库签名在 UI 上只有一条胶囊，三态全由后端 SignatureVerdict 决定：
+    //   · 信任列表为空（enforced=false）→「已签名 · keyId …（未强制校验）」，安装放行（空列表永远兼容）；
+    //   · 信任列表里有本仓库公钥 →「已签名 · keyId …（可信）」；
+    //   · 信任列表里只有一把外来公钥（enforced=true 且 keyId 对不上）→「签名不可信」+ 安装禁用 + 横幅。
+    // 所以「不可信」不能靠清空信任列表制造（清空 = 放行），这里用外来公钥进那一态，最后再把列表清空。
+    // 每轮的观测都写进 window.__e2eSignature：pollChecks 每 250ms 重跑一遍，只增不减才不会把结果刷掉。
+    key: 'settings-market-signature',
+    path: '/settings',
+    url: `/settings?marketRepo=${encodeURIComponent(marketRepo)}&trustedKey=${encodeURIComponent(keys.trusted)}&foreignKey=${encodeURIComponent(keys.foreign)}`,
+    title: '设置页 · 插件市场签名',
+    timeout: 45000,
+    expression: `(async () => {
+      const query = new URLSearchParams(location.search);
+      const repo = (query.get('marketRepo') || '').trim();
+      const trustedKey = (query.get('trustedKey') || '').trim();
+      const foreignKey = (query.get('foreignKey') || '').trim();
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '插件');
+      if (tab && !tab.classList.contains('selected')) tab.click();
+      const panel = document.querySelector('.plugin-market');
+      add('签名页的插件市场面板渲染', !!panel, panel ? '' : '没有 .plugin-market');
+      if (!panel) return { checks };
+      const memory = window.__e2eSignature
+        || (window.__e2eSignature = { noTrust: null, trusted: null, foreign: null, cleared: null, patched: {} });
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      const input = panel.querySelector('input[aria-label="插件仓库地址"]');
+      // 受控输入：只在值不一样时写，避免每轮把 React 的 state 顶回去。
+      if (input && repo && input.value !== repo) {
+        setValue.call(input, repo);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      const help = () => (panel.querySelector('.settings-help')?.textContent || '');
+      const capsule = () => {
+        const node = panel.querySelector('.plugin-market-signature');
+        return node ? node.textContent.replace(/\\s+/g, ' ').trim() : '';
+      };
+      const capsuleTag = () => panel.querySelector('.plugin-market-signature .settings-tag');
+      const items = () => [...panel.querySelectorAll('.plugin-market-list li')];
+      const hello = () => items().find(node => /Hello/.test(node.querySelector('strong')?.textContent || ''));
+      const installButton = () => { const item = hello(); return item ? [...item.querySelectorAll('button')][0] : undefined; };
+      const installDisabled = () => { const button = installButton(); return button ? button.disabled === true : null; };
+      // 面板里可能同时有两个 role=alert（请求错误 / 签名横幅），取全部拼起来再判文案。
+      const alertText = () => [...panel.querySelectorAll('[role=alert]')]
+        .map(node => (node.textContent || '').replace(/\\s+/g, ' ').trim()).filter(Boolean).join(' | ');
+      const loadButton = [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('读取索引'));
+      const loaded = () => help().includes('6 个插件');
+      // 换完设置要真的重读一次索引（面板才拿新的 signature 判定），但重跑求值时不能猛点：900ms 节流。
+      const reload = () => {
+        if (!loadButton || loadButton.disabled) return false;
+        if (Date.now() - (memory.patched.reload || 0) < 900) return false;
+        memory.patched.reload = Date.now();
+        loadButton.click();
+        return true;
+      };
+      const patchTrust = async list => {
+        const response = await fetch('/api/settings', {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ plugins: { trustedKeys: list } }),
+        });
+        return response.ok;
+      };
+      if (!loaded()) reload();
+
+      // —— ① 没设信任时的真实态：胶囊带 keyId、文案「未强制校验」、安装按钮可用。
+      if (loaded() && !memory.noTrust) {
+        memory.noTrust = {
+          label: capsule(),
+          warn: (capsuleTag()?.className || '').includes('warn'),
+          disabled: installDisabled(),
+          alert: alertText(),
+        };
+      }
+      add('市场签名胶囊存在且文案含 keyId ' + (trustedKey.slice(0, 8) || '?') + '…',
+        !!memory.noTrust && memory.noTrust.label.includes('keyId') && memory.noTrust.label.includes(trustedKey.slice(0, 8)),
+        memory.noTrust ? memory.noTrust.label : '没有 .plugin-market-signature');
+      add('信任列表为空时胶囊是「未强制校验」· 安装按钮可用',
+        !!memory.noTrust && memory.noTrust.label.includes('未强制校验') && memory.noTrust.disabled === false && !memory.noTrust.alert,
+        memory.noTrust
+          ? memory.noTrust.label + ' · 按钮 disabled=' + memory.noTrust.disabled
+            + (memory.noTrust.alert ? ' · 横幅：' + memory.noTrust.alert.slice(0, 40) : '')
+          : '还没读到索引');
+
+      // —— ② 把本仓库的公钥写进 plugins.trustedKeys → 复核后胶囊变「（可信）」。
+      if (memory.noTrust && !memory.trusted) {
+        if (!memory.patched.trusted) memory.patched.trusted = (await patchTrust([trustedKey])) ? 'done' : 'failed';
+        if (memory.patched.trusted === 'done') {
+          if (!capsule().includes('（可信）')) reload();
+          if (capsule().includes('（可信）')) {
+            memory.trusted = { label: capsule(), disabled: installDisabled(), alert: alertText() };
+          }
+        }
+      }
+      add('设置本仓库公钥后胶囊变「…（可信）」· 安装按钮仍可用',
+        !!memory.trusted && memory.trusted.label.includes('（可信）') && memory.trusted.disabled === false,
+        memory.trusted
+          ? memory.trusted.label + ' · 按钮 disabled=' + memory.trusted.disabled
+          : memory.patched.trusted === 'failed' ? 'PATCH /api/settings 失败' : '当前胶囊：' + (capsule() || '（空）'));
+
+      // —— ③ 只信任一把外来公钥：enforced=true 但 keyId 对不上 →「签名不可信」+ 禁装 + 横幅。
+      if (memory.trusted && !memory.foreign) {
+        if (!memory.patched.foreign) memory.patched.foreign = (await patchTrust([foreignKey])) ? 'done' : 'failed';
+        if (memory.patched.foreign === 'done') {
+          if (!capsule().includes('签名不可信')) reload();
+          if (capsule().includes('签名不可信')) {
+            memory.foreign = {
+              label: capsule(),
+              warn: (capsuleTag()?.className || '').includes('warn'),
+              disabled: installDisabled(),
+              alert: alertText(),
+            };
+          }
+        }
+      }
+      add('信任列表里只有外来公钥时胶囊变「签名不可信」',
+        !!memory.foreign && memory.foreign.label.includes('签名不可信') && memory.foreign.warn,
+        memory.foreign ? memory.foreign.label : '当前胶囊：' + (capsule() || '（空）'));
+      add('签名不可信时安装按钮 disabled 且出现「安装已禁用」横幅',
+        !!memory.foreign && memory.foreign.disabled === true && memory.foreign.alert.includes('安装已禁用'),
+        memory.foreign
+          ? '按钮 disabled=' + memory.foreign.disabled + ' · 横幅：' + (memory.foreign.alert.slice(0, 60) || '（没有横幅）')
+          : '还没进不可信态');
+
+      // —— ④ 清空信任列表：回到「未强制校验」，安装按钮恢复可点（后端永远兼容空列表）。
+      if (memory.foreign && !memory.cleared) {
+        if (!memory.patched.cleared) memory.patched.cleared = (await patchTrust([])) ? 'done' : 'failed';
+        if (memory.patched.cleared === 'done') {
+          if (!capsule().includes('未强制校验')) reload();
+          if (capsule().includes('未强制校验')) {
+            memory.cleared = { label: capsule(), disabled: installDisabled(), alert: alertText() };
+          }
+        }
+      }
+      add('清空信任列表后胶囊回到「未强制校验」· 安装按钮恢复可点',
+        !!memory.cleared && memory.cleared.label.includes('未强制校验') && memory.cleared.disabled === false && !memory.cleared.alert,
+        memory.cleared
+          ? memory.cleared.label + ' · 按钮 disabled=' + memory.cleared.disabled
+          : '当前胶囊：' + (capsule() || '（空）'));
+      return { checks };
+    })()`,
+    // 兜底：不管上面的断言跑成什么样，都把信任列表清空——后面几页要靠干净的设置去装 depdemo。
+    after: async () => {
+      const checks = [];
+      const patch = await fetch(`${keys.base}/api/settings`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ plugins: { trustedKeys: [] } }),
+      });
+      const settings = await (await fetch(`${keys.base}/api/settings`)).json();
+      const trustedKeys = settings?.plugins?.trustedKeys ?? null;
+      checks.push({
+        name: '收尾：信任公钥列表已清空（不留给后面的安装断言）',
+        pass: patch.ok && Array.isArray(trustedKeys) && trustedKeys.length === 0,
+        detail: patch.ok
+          ? `GET /api/settings → plugins.trustedKeys=${JSON.stringify(trustedKeys)}`
+          : `PATCH /api/settings ${patch.status}`,
+      });
+      return checks;
+    },
+  },
+  {
+    // 「缺依赖」与「预览安装顺序」只靠市场面板验：depdemo 的依赖 kit 已在播种阶段装进本机，所以它可装；
+    // depbad 依赖的 nope 没装，条目上就有「缺依赖」标 + 依赖说明 + 禁用按钮。
+    // 「预览安装顺序」排的是整个仓库的拓扑序：仓库里放了 nope 9.0.0，所以能真排出
+    // nope 在 depbad 前、kit 在 depdemo 前，而不是整体报错（缺依赖时 install-order 会 order 为空）。
+    key: 'settings-market-deps',
+    path: '/settings',
+    url: `/settings?marketRepo=${encodeURIComponent(marketRepo)}`,
+    title: '设置页 · 插件市场依赖',
+    timeout: 30000,
+    expression: `(() => {
+      const repo = (new URLSearchParams(location.search).get('marketRepo') || '').trim();
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '插件');
+      if (tab && !tab.classList.contains('selected')) tab.click();
+      const panel = document.querySelector('.plugin-market');
+      add('依赖页的插件市场面板渲染', !!panel, panel ? '' : '没有 .plugin-market');
+      if (!panel) return { checks };
+      const memory = window.__e2eDeps || (window.__e2eDeps = { order: '', installed: '', flags: {} });
+      const flags = memory.flags;
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      const input = panel.querySelector('input[aria-label="插件仓库地址"]');
+      if (input && repo && input.value !== repo) {
+        setValue.call(input, repo);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      const help = () => (panel.querySelector('.settings-help')?.textContent || '');
+      const loaded = () => help().includes('6 个插件');
+      const loadButton = [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('读取索引'));
+      if (!loaded() && loadButton && !loadButton.disabled
+        && Date.now() - (flags.reload || 0) > 900) {
+        flags.reload = Date.now();
+        loadButton.click();
+      }
+      const items = () => [...panel.querySelectorAll('.plugin-market-list li')];
+      const cardOf = name => items().find(node => (node.querySelector('strong')?.textContent || '').trim() === name);
+      const buttonOf = node => node ? [...node.querySelectorAll('button')][0] : undefined;
+      const short = node => node ? (node.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+      const depdemo = cardOf('Dep Demo 插件');
+      const depbad = cardOf('Dep Bad 插件');
+      add('市场面板列出 depdemo 与 depbad 两条依赖相关条目',
+        !!depdemo && !!depbad, items().length + ' 条：'
+          + items().map(node => (node.querySelector('strong')?.textContent || '').trim()).join(' / '));
+
+      // —— ④ depbad：缺依赖标 + 依赖说明 + 安装按钮禁用。
+      const badTag = depbad && [...depbad.querySelectorAll('.settings-tag')]
+        .find(node => (node.textContent || '').includes('缺依赖'));
+      const badNote = depbad && depbad.querySelector('.plugin-market-deps');
+      add('depbad 条目带「缺依赖」标与 nope >=9.0.0 的说明',
+        !!badTag && !!badNote && (badNote.textContent || '').includes('nope >=9.0.0'),
+        depbad ? short(depbad).slice(0, 120) : '没有 depbad 条目');
+      add('depbad 的主按钮 disabled（缺依赖不许装）',
+        !!buttonOf(depbad) && buttonOf(depbad).disabled === true,
+        buttonOf(depbad) ? '按钮「' + short(buttonOf(depbad)) + '」disabled=' + buttonOf(depbad).disabled : '没有 depbad 条目');
+
+      // —— ⑤ depdemo：依赖已满足，没有「缺依赖」标，主按钮是「安装」且可点。
+      // 这里和下面的安装动作在同一次求值里，装完按钮会变「重新安装」，所以先把观测冻在 memory 里再断言。
+      const depdemoButton = buttonOf(depdemo);
+      const depdemoBlocked = !!depdemo && [...depdemo.querySelectorAll('.settings-tag')]
+        .some(node => (node.textContent || '').includes('缺依赖'));
+      if (!memory.installable && depdemoButton && depdemoButton.disabled === false
+        && short(depdemoButton) === '安装' && !depdemoBlocked) {
+        memory.installable = '按钮「安装」disabled=false · 没有「缺依赖」标';
+      }
+      add('depdemo 依赖已满足（没有「缺依赖」标 · 主按钮「安装」可点）', !!memory.installable,
+        memory.installable
+          || (depdemoButton
+            ? '按钮「' + short(depdemoButton) + '」disabled=' + depdemoButton.disabled
+              + (depdemoBlocked ? ' · 仍带「缺依赖」标' : '')
+            : '没有 depdemo 条目'));
+
+      // —— ⑥ 点「预览安装顺序」：状态行给出真实顺序，依赖在前。
+      const preview = [...panel.querySelectorAll('button')]
+        .find(node => (node.textContent || '').includes('预览安装顺序'));
+      if (loaded() && preview && !preview.disabled && !memory.order && !flags.previewClicked) {
+        flags.previewClicked = true;
+        preview.click();
+      }
+      // role=status 有两个可能的容器：请求提示（notice）与安装顺序（plan），按文案区分。
+      const statusTexts = () => [...panel.querySelectorAll('[role=status]')].map(short);
+      const planText = () => statusTexts()
+        .find(text => text.includes('按这个顺序装') || text.includes('还排不出顺序')) || '';
+      const noticeText = () => statusTexts().find(text => !text.includes('按这个顺序装')) || '';
+      const orderText = planText();
+      if (!memory.order && orderText.includes('按这个顺序装')) memory.order = orderText;
+      const kitFirst = memory.order.includes('按这个顺序装：')
+        && memory.order.indexOf('kit') >= 0 && memory.order.indexOf('kit') < memory.order.indexOf('depdemo')
+        && memory.order.indexOf('nope') >= 0 && memory.order.indexOf('nope') < memory.order.indexOf('depbad');
+      add('「预览安装顺序」给出拓扑序（kit 在 depdemo 前 · nope 在 depbad 前）',
+        !!kitFirst, memory.order || ('状态行：' + (orderText || '（空）')));
+
+      // —— 装 depdemo：装完按钮变「重新安装」或状态行写「已安装」。
+      const main = buttonOf(depdemo);
+      if (memory.order && main && main.disabled === false && short(main) === '安装' && !flags.installClicked) {
+        flags.installClicked = true;
+        main.click();
+      }
+      const afterButton = buttonOf(depdemo);
+      const notice = noticeText();
+      if (!memory.installed && (notice.includes('已安装') || short(afterButton) === '重新安装')) {
+        memory.installed = notice.includes('已安装') ? notice : '市场按钮已变「重新安装」';
+      }
+      add('装 depdemo 后出现成功提示或按钮变「重新安装」', !!memory.installed,
+        memory.installed
+          || (notice || (afterButton ? '按钮「' + short(afterButton) + '」' : '没有 depdemo 条目')));
+      return { checks };
+    })()`,
+  },
+  {
+    // 依赖在前端插件卡片里的另一面：已装 depdemo 的「插件详情」里有 dt 依赖 + dd.plugin-deps；
+    // depbad 依赖不满足，所以它的状态是「加载失败」，行内 role=alert 写清缺什么。
+    key: 'settings-plugins-deps',
+    path: '/settings',
+    title: '设置页 · 插件依赖详情',
+    timeout: 20000,
+    expression: `(() => {
+      const text = () => document.body.innerText.replace(/\\s+/g, ' ');
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '插件');
+      if (tab && !tab.classList.contains('selected')) tab.click();
+      const cardOf = name => [...document.querySelectorAll('article.plugin-row.settings-plugin')]
+        .find(node => (node.querySelector('strong')?.textContent || '').trim().includes(name));
+      const short = node => node ? (node.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+      const depdemo = cardOf('Dep Demo');
+      add('插件列表里有 Dep Demo 插件卡片（已装）', !!depdemo,
+        depdemo ? short(depdemo).slice(0, 80) : '没有 Dep Demo 卡片');
+      if (!depdemo) return { checks };
+      add('Dep Demo 的状态是「已加载」', short(depdemo.querySelector('small')).includes('已加载'),
+        short(depdemo.querySelector('small')) || '没有状态行');
+
+      // 详情是 <details>，只有点 summary 才展开；展开时组件才去拉清单里的依赖。
+      const details = depdemo.querySelector('details.settings-plugin-details');
+      if (details && !details.open) details.querySelector('summary')?.click();
+      const depRow = depdemo.querySelector('dd.plugin-deps');
+      const depRowText = short(depRow);
+      const depSpan = depdemo.querySelector('dd.plugin-deps .plugin-dep code');
+      add('插件详情的「依赖」行含 kit 与 >=0.1.0',
+        !!depRow && depRowText.includes('kit') && depRowText.includes('>=0.1.0'),
+        depRow ? ('dt 依赖 → ' + (depRowText || '（空）')) : '没有 dd.plugin-deps（详情还没展开？）');
+      add('依赖 kit 标为已满足（✓ / 「已装 0.1.0」）',
+        !!depSpan && short(depSpan).includes('kit >=0.1.0')
+          && !!depdemo.querySelector('dd.plugin-deps span[title]'),
+        depSpan ? short(depSpan) + ' · ' + short(depdemo.querySelector('dd.plugin-deps span[title]')) : '没有依赖项');
+
+      const depbad = cardOf('Dep Bad');
+      add('插件列表里 Dep Bad 的状态是「加载失败」',
+        !!depbad && short(depbad.querySelector('small')).includes('加载失败'),
+        depbad ? short(depbad.querySelector('small')) : '没有 Dep Bad 卡片');
+      const lastError = depbad && depbad.querySelector('.error-label[role=alert]');
+      add('Dep Bad 的 lastError 写明缺少依赖 nope >=9.0.0',
+        !!lastError && short(lastError).includes('缺少依赖') && short(lastError).includes('nope >=9.0.0'),
+        lastError ? short(lastError) : (depbad ? short(depbad).slice(0, 100) : '没有 Dep Bad 卡片'));
+      return { checks };
+    })()`,
+  },
+  {
     key: 'settings-network',
     path: '/settings',
     title: '设置页 · 网络与代理',
@@ -940,7 +1263,8 @@ async function main() {
   process.on('SIGTERM', () => { stop().finally(() => process.exit(143)); });
 
   try {
-    for (const page of pageChecks(providerName, args.marketRepo, upgradeFixture)) {
+    for (const page of pageChecks(providerName, args.marketRepo, upgradeFixture,
+      { trusted: args.trustedKey, foreign: args.foreignKey, base: args.base })) {
       const target = page.url ?? page.path;
       say(`${target} · ${page.title}`);
       const errors = [];

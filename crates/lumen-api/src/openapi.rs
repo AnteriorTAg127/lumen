@@ -589,6 +589,27 @@ pub fn routes() -> Vec<Route> {
         ),
         (
             "GET",
+            "/api/plugins/{id}/config/history",
+            "plugins",
+            "列出插件配置的历史版本（新 → 旧，含每版变化的键）",
+            false,
+        ),
+        (
+            "GET",
+            "/api/plugins/{id}/config/history/{file}",
+            "plugins",
+            "读取某一版历史配置（密钥掩码为 ••••）",
+            false,
+        ),
+        (
+            "POST",
+            "/api/plugins/{id}/config/rollback",
+            "plugins",
+            "回滚插件配置到某一版（写回旧值并再记一条快照）",
+            false,
+        ),
+        (
+            "GET",
             "/api/plugins/{id}/pages",
             "plugins",
             "列出插件页面",

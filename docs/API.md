@@ -1090,6 +1090,9 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | --- | --- | --- | --- |
 | `GET /api/plugins/{id}/config` | 读取配置项声明与当前值 | — | `{id, fields, values}`；`secret` 字段不进 `values`，只给 `hasValue` |
 | `PUT /api/plugins/{id}/config` | 保存配置 | `{values}` | `{id, values}`；未知键/类型不符 → 400 |
+| `GET /api/plugins/{id}/config/history` | 配置的历史版本（新 → 旧） | — | `{id, versions:[{savedAt, file, keys, changed}]}`；`changed` 是相对上一版变化的键（首版为全部键），最多 20 版 |
+| `GET /api/plugins/{id}/config/history/{file}` | 读某一版配置 | `file` 取自列表 | `{id, file, savedAt, values}`；`secret` 字段掩码成 `••••`；文件名非法（含 `../`）或不在列表里 → 400 `bad_request` |
+| `POST /api/plugins/{id}/config/rollback` | 回滚到某一版：按当前清单校验后写回，并把自己记成一条新快照 | `{file}` | `{id, values, savedAt}`；`values` 里 `secret` 掩码成 `••••`；旧值过不了当前清单 → 400 `bad_request` |
 | `GET /api/plugins/{id}/pages` | 插件自带的页面清单 | — | `{id, pages:[{name,title,entry}]}` |
 | `GET /api/plugins/{id}/pages/{name}` | 取页面 HTML | — | `text/html`，带 `Content-Security-Policy: sandbox allow-scripts; …`；越界 → 404 |
 | `GET /api/plugins/{id}/hooks` | 插件声明的钩子（只读清单，和是否已加载无关） | — | `{id, hooks:[{name,label}]}`；没声明时是 `[]` |
