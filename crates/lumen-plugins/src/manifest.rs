@@ -146,7 +146,8 @@ pub struct PluginManifest {
     /// 插件自带的页面（AstrBot 的 plugin pages）：宿主用 sandbox iframe 打开。
     #[serde(default)]
     pub pages: Vec<PluginPageDecl>,
-    /// 订阅的宿主钩子（AstrBot 事件模型的最小对等物）：`tool.before` / `tool.after`。
+    /// 订阅的宿主钩子（AstrBot 事件模型的最小对等物）：
+    /// `tool.before` / `tool.after` / `turn.before` / `turn.after`。
     #[serde(default)]
     pub hooks: Vec<PluginHookDecl>,
 }
@@ -155,10 +156,11 @@ pub struct PluginManifest {
 ///
 /// ```toml
 /// [[hooks]]
-/// name = "tool.before"   # tool.before | tool.after
+/// name = "tool.before"   # tool.before | tool.after | turn.before | turn.after
 /// ```
 ///
-/// 同名钩子允许多个插件同时订阅：宿主按插件 id 字典序依次回调，遇到第一个 `deny` 立即短路。
+/// 同名钩子允许多个插件同时订阅：宿主按插件 id 字典序依次回调。
+/// `tool.before` 遇到第一个 `deny` 立即短路；`turn.before` 只取每个插件的 `note`（最多 4 条）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginHookDecl {
     /// 钩子名，必须在白名单内（见 [`crate::hooks::HookPoint`]）。

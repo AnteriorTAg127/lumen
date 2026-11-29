@@ -13,6 +13,9 @@
 //! 时间、记忆、上下文块、待办、工作区等**每轮都会变**的内容不放进 system，而是由
 //! `build_turn_state` 单独渲染，由调用方拼进本轮用户消息 —— 否则 OpenAI 兼容的前缀缓存
 //! 与 Anthropic 的 system 缓存都会每轮失效。
+//!
+//! 插件钩子 `turn.before` 的 `note` 同样只追加在动态段末尾（见 [`append_plugin_notes`]），
+//! 绝不拼进 system。
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -96,6 +99,50 @@ pub async fn build_turn_state(
     settings: &AppSettings,
 ) -> String {
     render_dynamic(store, config, session, settings).await
+}
+
+/// 把插件提示段追加到本轮动态状态的**末尾**。
+///
+/// 这是 `turn.before` 唯一的注入通道：产出随 `<runtime_state>` 进入**本轮最后一条用户消息**，
+/// 永远不进 system prompt。因此 system 与本轮之前的历史消息字节都不动，Anthropic 的三断点
+/// 与 OpenAI 兼容前缀缓存不受影响——这也是为什么插件 note 只能追加在这里，不许拼进
+/// [`build_system_prompt`]（那会让每次 note 变化都废掉整段 system 缓存）。
+///
+/// 渲染规则：按插件 id 升序，`- [插件 id] note`，单条截到
+/// [`lumen_plugins::hooks::MAX_NOTE_CHARS`]，最多 [`lumen_plugins::hooks::MAX_TURN_NOTES`] 条；
+/// 没有可用 note 时**整段不出现**（不留空标题，免得动态段字节无端抖动）。
+pub fn append_plugin_notes(state: &mut String, notes: &[(String, String)]) {
+    let block = render_plugin_notes(notes);
+    if block.is_empty() {
+        return;
+    }
+    let trimmed = state.trim_end();
+    state.truncate(trimmed.len());
+    if !state.is_empty() {
+        state.push_str("\n\n");
+    }
+    state.push_str(&block);
+}
+
+/// 渲染插件提示段（不含前导空行，末尾无换行）；没有可用 note 时返回空串。
+pub fn render_plugin_notes(notes: &[(String, String)]) -> String {
+    let mut kept: Vec<(&str, &str)> = notes
+        .iter()
+        .map(|(id, note)| (id.trim(), note.trim()))
+        .filter(|(id, note)| !id.is_empty() && !note.is_empty())
+        .collect();
+    if kept.is_empty() {
+        return String::new();
+    }
+    // 插件 id 升序：注入顺序确定，同一组 note 每次都渲染成同一串字节。
+    kept.sort_by(|left, right| left.0.cmp(right.0));
+    kept.truncate(lumen_plugins::MAX_TURN_NOTES);
+    let mut block = String::from("### 插件提示\n");
+    for (id, note) in kept {
+        let note: String = note.chars().take(lumen_plugins::MAX_NOTE_CHARS).collect();
+        block.push_str(&format!("- [{id}] {note}\n"));
+    }
+    block.trim_end().to_string()
 }
 
 /// 固定说明：告诉模型 `<runtime_state>` 段来自系统而不是用户。

@@ -1,7 +1,7 @@
 import { Download, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { MarketEntry, MarketIndex, PluginConfigField, PluginConfigView, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import type { MarketEntry, MarketIndex, PluginConfigField, PluginConfigView, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
 import PluginConflictsPanel from './PluginConflictsPanel';
 import { PluginPage } from './PluginPage';
 import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, errorMessage, useSettingsAction, useSettingsResource } from './common';
@@ -9,8 +9,8 @@ import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, err
 const statuses: Record<string, string> = { loaded: '已加载', disabled: '已停用', error: '加载失败', installed: '已安装', unloaded: '未加载' };
 const statusName = (status: string) => statuses[status] ?? status;
 
-/** 目前只有两个钩子点；未知名字原样展示。 */
-const hookLabels: Record<string, string> = { 'tool.before': '工具调用前', 'tool.after': '工具调用后' };
+/** 已知钩子点的中文名；未知名字原样展示（后端 `GET /hooks` 也会带 label）。 */
+const hookLabels: Record<string, string> = { 'tool.before': '工具调用前', 'tool.after': '工具调用后', 'turn.before': '回合开始前', 'turn.after': '回合结束后' };
 /** 语义差异是用户最需要知道的一句：before 能否决调用，after 只做通知。 */
 const hookSemantics: Record<string, string> = {
   'tool.before': '有权拒绝这次工具调用',
@@ -98,6 +98,10 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
   const [openPage, setOpenPage] = useState<PluginPageInfo>();
   const [lint, setLint] = useState<PluginLintReport>();
   const [lintError, setLintError] = useState('');
+  // 钩子试跑：同一时刻只跑一个点，结果留在徽标下方（raw 折叠起来）。
+  const [trialPoint, setTrialPoint] = useState('');
+  const [trial, setTrial] = useState<PluginHookTryResult>();
+  const [trialError, setTrialError] = useState('');
   // 页面入口不必等「插件详情」展开：一进来就把声明的页面取回来
   useEffect(() => {
     let alive = true;
@@ -121,6 +125,13 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
     setLintError('');
     try { setLint(await api.validatePlugin(item.path)); }
     catch (error) { setLintError(errorMessage(error)); }
+  };
+  const tryHook = async (point: string) => {
+    if (trialPoint) return;
+    setTrialPoint(point); setTrialError('');
+    try { setTrial(await api.tryPluginHook(item.id, point)); }
+    catch (error) { setTrial(undefined); setTrialError(errorMessage(error)); }
+    finally { setTrialPoint(''); }
   };
   return <article className="plugin-row settings-plugin">
     <div><strong>{item.name}</strong> <code>{item.version}</code><span>{item.path}</span>
@@ -153,9 +164,20 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
         <h3>提供的工具</h3>{item.tools.length ? <ul className="settings-plugin-tools">{item.tools.map(tool => <li key={tool.name}><code>{tool.name}</code>{tool.description && <p>{tool.description}</p>}<small>{tool.readOnly ? '只读' : '可写'}{tool.dangerous ? ' · 敏感操作' : ''}</small></li>)}</ul> : <p className="settings-help">该插件没有提供工具。</p>}
         {hooks.length > 0 && <>
           <h3>钩子</h3>
-          <div className="plugin-hooks">{hooks.map(name => <span key={name}
-            className={`plugin-hooks-badge settings-tag${hookSemantics[name] ? '' : ' is-unknown'}${name === 'tool.before' ? ' is-gate' : ''}`}
-            title={hookSemantics[name] ? `${name} · ${hookSemantics[name]}` : name}>{hookLabel(name)}</span>)}</div>
+          <div className="plugin-hooks">{hooks.map(name => <span key={name}>
+            <span className={`plugin-hooks-badge settings-tag${hookSemantics[name] ? '' : ' is-unknown'}${name === 'tool.before' ? ' is-gate' : ''}`}
+              title={hookSemantics[name] ? `${name} · ${hookSemantics[name]}` : name}>{hookLabel(name)}</span>
+            <button type="button" className="button secondary" disabled={Boolean(trialPoint)}
+              title={`用默认 payload 试跑 ${name}`} aria-label={`试跑 ${name}`}
+              onClick={() => void tryHook(name)}>{trialPoint === name ? '试跑中…' : '试跑'}</button>
+          </span>)}</div>
+          {trial && <div className="plugin-hook-try" role="status" aria-live="polite">
+            <span className={`settings-tag${trial.allowed ? '' : ' warn'}`}>{trial.allowed ? 'allow' : 'deny'}</span>{' '}
+            <span>{hookLabel(trial.point)} · {trial.latencyMs} ms{trial.reason ? ` · ${trial.reason}` : ''}</span>
+            {trial.error && <p className="error-label">{trial.error}</p>}
+            {trial.raw && <details className="settings-disclosure"><summary>原始返回</summary><pre className="settings-json">{trial.raw}</pre></details>}
+          </div>}
+          {trialError && <p className="error-label" role="alert">{trialError}</p>}
           {hooks.some(name => hookSemantics[name]) && <p className="plugin-hooks-note settings-help">
             {hooks.filter(name => hookSemantics[name]).map(name => `${hookLabels[name]}：${hookSemantics[name]}`).join('；')}。
           </p>}

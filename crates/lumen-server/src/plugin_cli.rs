@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use lumen_core::config::AppConfig;
 use lumen_plugins::registry::{describe_permission, verify_entry, RegistryIndex};
-use lumen_plugins::{PluginHost, PluginManifest};
+use lumen_plugins::{HookPoint, PluginHost, PluginManifest};
 
 /// `lumen plugin ...` 的动作。
 #[derive(Debug, Subcommand)]
@@ -66,6 +66,12 @@ pub enum PluginAction {
     Page {
         #[command(subcommand)]
         action: PageAction,
+    },
+    /// 插件钩子：列出声明、用默认 payload 试跑一次（只读，不建库）
+    #[command(name = "hooks")]
+    Hooks {
+        #[command(subcommand)]
+        action: HooksAction,
     },
     /// 读取插件的配置项声明与当前值
     #[command(name = "config-get", visible_alias = "config")]
@@ -161,6 +167,22 @@ pub enum PageAction {
     },
 }
 
+/// `lumen plugin hooks ...` 的动作。
+#[derive(Debug, Subcommand)]
+pub enum HooksAction {
+    /// 列出插件声明的钩子（名字 + 中文说明）
+    List { id: String },
+    /// 用默认 payload（或 --payload 指定的 JSON）调一次钩子，打印结果与耗时
+    Try {
+        id: String,
+        /// 钩子点，例如 tool.before / turn.after
+        point: String,
+        /// 覆盖默认 payload 的 JSON（通常要带 query 要用的字段）
+        #[arg(long, value_name = "JSON")]
+        payload: Option<String>,
+    },
+}
+
 /// 执行一个插件子命令，返回进程退出码。
 pub fn run(action: PluginAction, data_dir: Option<PathBuf>) -> i32 {
     match run_inner(action, data_dir) {
@@ -205,6 +227,8 @@ fn run_inner(action: PluginAction, data_dir: Option<PathBuf>) -> std::result::Re
     match action {
         // 页面读取只碰插件目录，也不建库：服务在跑时照样能导。
         PluginAction::Page { action } => run_page(&config, action),
+        // 钩子试跑只读清单、临时建一个一次性库来执行 wasm，不碰用户数据目录。
+        PluginAction::Hooks { action } => run_hooks(&config, action),
         other => {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -272,6 +296,155 @@ fn run_page(config: &AppConfig, action: PageAction) -> std::result::Result<(), S
             Ok(())
         }
     }
+}
+
+/// `lumen plugin hooks ...`：钩子声明只读清单，试跑在一次性临时库里执行。
+fn run_hooks(config: &AppConfig, action: HooksAction) -> std::result::Result<(), String> {
+    match action {
+        HooksAction::List { id } => run_hooks_list(config, &id),
+        HooksAction::Try { id, point, payload } => run_hooks_try(config, &id, &point, payload),
+    }
+}
+
+/// 列出清单里声明的钩子：每行 `tool.before  工具调用前`。
+fn run_hooks_list(config: &AppConfig, id: &str) -> std::result::Result<(), String> {
+    let (manifest, dir) = load_plugin(config, id)?;
+    let names = manifest.hook_names();
+    if names.is_empty() {
+        println!("· {} 没有声明钩子", manifest.name);
+        return Ok(());
+    }
+    println!("{} 的钩子（{}）", manifest.name, dir.display());
+    for name in &names {
+        println!("{:<14} {}", name, hook_label(name));
+    }
+    println!("共 {} 个钩子", names.len());
+    Ok(())
+}
+
+/// 试跑一次钩子：`allow` / `deny: 理由` / `error: …`，后面跟耗时毫秒。
+///
+/// 钩子要真的执行 wasm，而 `PluginHost` 必须有个 store；为了**绝不碰用户数据目录**
+/// （不建库、不写配置），这里在系统临时目录里建一个一次性库，插件目录仍只读指向
+/// 用户那一份，跑完（含出错路径）由 [`TempDirGuard`] 删掉临时目录。
+fn run_hooks_try(
+    config: &AppConfig,
+    id: &str,
+    point: &str,
+    payload: Option<String>,
+) -> std::result::Result<(), String> {
+    let (manifest, _dir) = load_plugin(config, id)?;
+    let hook = HookPoint::parse(point)
+        .ok_or_else(|| format!("未知钩子点 `{point}`；可用：{}", HookPoint::list()))?;
+    if !manifest.hook_subscribed(hook.as_str()) {
+        return Err(missing_hook_message(&manifest, hook.as_str()));
+    }
+    let args = match payload {
+        Some(raw) => {
+            serde_json::from_str(&raw).map_err(|e| format!("--payload 不是合法 JSON：{e}"))?
+        }
+        None => default_hook_payload(hook),
+    };
+
+    let temp = std::env::temp_dir().join(format!("lumen-hooks-try-{}", std::process::id()));
+    if temp.exists() {
+        std::fs::remove_dir_all(&temp).map_err(|e| format!("清理旧临时目录失败：{e}"))?;
+    }
+    let mut temp_config =
+        AppConfig::resolve(Some(temp.clone()), None).map_err(|e| e.to_string())?;
+    // 只读复用用户的插件目录：临时库里装载同一份插件，用户数据目录一个字节都不写。
+    temp_config.plugins_dir = config.plugins_dir.clone();
+    // 先声明 guard：局部变量逆序析构，store / host 都关掉之后才删目录。
+    let _guard = TempDirGuard(temp);
+    let store = lumen_store::Store::open(temp_config.db_path()).map_err(|e| e.to_string())?;
+    let host = PluginHost::new(store, temp_config).map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("创建运行时失败：{e}"))?;
+    runtime.block_on(host.scan()).map_err(|e| e.to_string())?;
+
+    println!("{} · {}", manifest.id, hook.as_str());
+    let started = std::time::Instant::now();
+    let outcome = host.call_hook(&manifest.id, hook.as_str(), args);
+    let elapsed = started.elapsed().as_millis();
+    match outcome {
+        Ok(value) => {
+            let raw = serde_json::to_string(&value).unwrap_or_default();
+            if value.get("action").and_then(serde_json::Value::as_str) == Some("deny") {
+                let reason = value
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|reason| !reason.is_empty())
+                    .unwrap_or("未给出理由");
+                println!("  deny: {reason}（{elapsed} ms）");
+            } else {
+                println!("  allow（{elapsed} ms）");
+            }
+            println!("  raw: {}", truncate_chars(&raw, 2000));
+        }
+        Err(err) => println!("  error: {}（{elapsed} ms）", clean_error(err)),
+    }
+    Ok(())
+}
+
+/// 一次性临时目录：离开作用域就删，试跑中途报错也不会留垃圾。
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 钩子点的中文说明；未登记的点原样显示（`HookPoint::parse` 才是白名单）。
+fn hook_label(name: &str) -> &str {
+    match name {
+        "tool.before" => "工具调用前",
+        "tool.after" => "工具调用后",
+        "turn.before" => "回合开始前",
+        "turn.after" => "回合结束后",
+        other => other,
+    }
+}
+
+/// 试跑的默认 payload：按点名前缀构造，与宿主真实调用时的字段同形。
+fn default_hook_payload(point: HookPoint) -> serde_json::Value {
+    let name = point.as_str();
+    if name.starts_with("turn.") {
+        serde_json::json!({ "hook": name, "sessionId": "cli", "userText": "hello" })
+    } else {
+        serde_json::json!({
+            "hook": name,
+            "tool": "time_now",
+            "arguments": {},
+            "sessionId": "cli"
+        })
+    }
+}
+
+fn missing_hook_message(manifest: &PluginManifest, hook: &str) -> String {
+    let declared = manifest.hook_names();
+    let declared = if declared.is_empty() {
+        "（无）".to_string()
+    } else {
+        declared.join(" / ")
+    };
+    format!(
+        "插件 `{}` 没有声明钩子 `{hook}`；已声明：{declared}",
+        manifest.id
+    )
+}
+
+/// 截断到 `max` 个字符（不是字节），超了补省略号。
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
 }
 
 /// `lumen plugin validate <dir>`：只读目录做清单体检，不启动服务、不建库。
@@ -869,6 +1042,7 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
                 }
             }
         }
+        PluginAction::Hooks { .. } => unreachable!("hooks 已在 run_inner 里提前处理"),
         PluginAction::Index { .. } => unreachable!("index 已在 run_inner 里提前处理"),
     }
 }

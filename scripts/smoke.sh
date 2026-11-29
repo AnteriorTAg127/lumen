@@ -132,12 +132,17 @@ else
   ok "跳过插件调用（未构建 hello.wasm）"
 fi
 
-# 插件钩子（借鉴 AstrBot 的事件模型，Lumen 只做 tool.before / tool.after）：
+# 插件钩子（借鉴 AstrBot 的事件模型，Lumen 做 tool.before / tool.after / turn.before / turn.after）：
 # 声明的钩子会出现在插件列表里；tool.before 返回 deny 时这次工具调用直接失败，
 # 失败文案进工具结果（模型看得见），删掉声明后同一调用恢复正常。
 say "插件钩子"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json 'isinstance(next((p["hooks"] for p in d if p["id"] == "hello"), []), list)')" \
   "True" "插件列表每项带 hooks 数组"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/hello/hooks" | json 'd.get("id") == "hello" and isinstance(d.get("hooks"), list)')" \
+  "True" "插件钩子声明接口返回数组"
+check "$(curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$BASE/plugins/hello/hooks/tool.before/try" \
+  -H 'content-type: application/json' -d '{}')" \
+  "400" "试跑未声明的钩子返回 400"
 
 HOOK_DIR="$DATA_DIR/plugins/hookdemo"
 mkdir -p "$HOOK_DIR"
@@ -185,6 +190,49 @@ curl -fsS -N "${AUTH[@]}" -X POST "$BASE/sessions/$HSID/messages" -H 'content-ty
   -d '{"text":"现在几点了？"}' >"$DATA_DIR/hook-allow.sse"
 check "$(grep -c '被插件 hookdemo 拒绝' "$DATA_DIR/hook-allow.sse")" "0" "删掉钩子后不再拦截"
 grep -q '"isError":false' "$DATA_DIR/hook-allow.sse" && ok "删掉钩子后工具调用恢复正常" || bad "删掉钩子后工具调用仍失败"
+
+# 回合级钩子（turn.before）：note 只追加进本轮 <runtime_state> 动态段，不碰 system、
+# 不阻断回合、也不影响工具调用与健康检查。这里断言「装上了」和「不添乱」；
+# note 是否真被模型看见需要真实上游，冒烟的 mock 只保证链路上不炸。
+say "回合钩子"
+TDIR="$DATA_DIR/plugins/turndemo"
+mkdir -p "$TDIR"
+python3 - "$TDIR" <<'PY'
+import json, pathlib, sys
+
+target = pathlib.Path(sys.argv[1])
+reply = json.dumps({"action": "allow", "note": "冒烟提示：用户喜欢简短回答"},
+                   ensure_ascii=False, separators=(",", ":"))
+raw = reply.encode()
+escaped = "".join("\\%02x" % byte for byte in raw)
+(target / "turndemo.wasm").write_text(
+    '(module\n'
+    '  (memory (export "memory") 2)\n'
+    '  (data (i32.const 2048) "%s")\n'
+    '  (func (export "lumen_alloc") (param i32) (result i32) (i32.const 4096))\n'
+    '  (func (export "lumen_invoke") (param i32 i32 i32 i32) (result i64)\n'
+    '    (i64.or (i64.shl (i64.const 2048) (i64.const 32)) (i64.extend_i32_u (i32.const %d)))))\n'
+    % (escaped, len(raw))
+)
+(target / "plugin.toml").write_text(
+    'id = "turndemo"\nname = "回合提示演示"\nversion = "0.1.0"\nwasm = "turndemo.wasm"\n\n'
+    '[[hooks]]\nname = "turn.before"\n'
+)
+PY
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null && ok "回合钩子插件已扫描" || bad "回合钩子插件扫描失败"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json '"turn.before" in next((p["hooks"] for p in d if p["id"] == "turndemo"), [])')" \
+  "True" "插件列表的 hooks 含 turn.before"
+
+TSID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"回合钩子冒烟"}' | json 'd["id"]')
+curl -fsS -N "${AUTH[@]}" -X POST "$BASE/sessions/$TSID/messages" -H 'content-type: application/json' \
+  -d '{"text":"现在几点了？"}' >"$DATA_DIR/turn-note.sse"
+grep -q '"isError":false' "$DATA_DIR/turn-note.sse" && ok "turn.before 的 note 不影响工具调用" || bad "turn.before 影响了工具调用"
+check "$(curl -fsS "$BASE/health" | json 'd["ok"]')" "True" "turn.before 不影响健康检查"
+
+# 收尾：这个插件留着会让后面每一轮都多一段提示，删掉还原环境。
+rm -rf "$TDIR"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null
 
 # 插件配置（借鉴 AstrBot `_conf_schema.json`）：声明 → 宿主渲染 → 校验 → 落盘
 CFG_DIR="$DATA_DIR/plugins/cfgdemo"

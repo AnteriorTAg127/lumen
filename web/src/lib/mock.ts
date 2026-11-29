@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, BlockDetails, PluginBundle, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, BlockDetails, PluginBundle, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -299,5 +299,22 @@ export const mock = {
       issues: [{ level: 'warning', field: 'wasm', message: `wasm 文件 \`${name}.wasm\` 不存在（打包时漏了？）` }],
     };
     return clone(report);
+  },
+  /** 离线演示：不执行 wasm，按钩子点给一个稳定的 allow / deny 结果。 */
+  tryPluginHook: (id: string, point: string, payload?: Record<string, unknown>): PluginHookTryResult => {
+    const hooks = withHooks(clone(find(db.plugins, id, '插件'))).hooks ?? [];
+    if (!hooks.includes(point)) throw new Error(`插件 \`${id}\` 没有声明钩子 \`${point}\``);
+    const allowed = point !== 'tool.before';
+    const reason = allowed ? null : `mock：${payload ? '自定义 payload' : '默认 payload'} 命中 before 钩子`;
+    return clone({
+      plugin: id,
+      point,
+      allowed,
+      deniedBy: allowed ? null : id,
+      reason,
+      latencyMs: 3,
+      raw: JSON.stringify(allowed ? { action: 'allow' } : { action: 'deny', reason }),
+      error: null,
+    });
   },
 };

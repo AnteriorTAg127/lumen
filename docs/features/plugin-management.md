@@ -168,9 +168,12 @@ plugin.toml [[config]]  →  GET/PUT /api/plugins/{id}/config  →  设置页表
 
 四步都有测试与实测，插件的配置从此不靠环境变量、不靠改代码。
 
-工具调用前后的**插件钩子**（`[[hooks]] name = "tool.before" / "tool.after"`，`tool.before` 可拒绝这次调用）
+工具调用前后、回合前后的**插件钩子**（`[[hooks]] name = "tool.before" / "tool.after" / "turn.before" / "turn.after"`，
+`tool.before` 可拒绝这次调用，`turn.before` 只往本轮 `<runtime_state>` 动态段追加一段 note）
 是同一套「声明 → 宿主执行」思路的下一步，契约、失败即放行的理由与安全边界见
-[`plugin-hooks.md`](plugin-hooks.md)。
+[`plugin-hooks.md`](plugin-hooks.md)。调试时不必真的聊天：插件详情里钩子徽标旁的「试跑」按钮、
+`lumen plugin hooks list|try`、`POST /api/plugins/{id}/hooks/{point}/try` 会用默认 payload 真跑一次，
+返回 allow/deny、理由与耗时毫秒（CLI 在一次性临时库里执行，不碰数据目录）。
 
 ## 五、下一轮（按优先级）
 

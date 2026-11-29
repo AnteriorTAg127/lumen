@@ -9,7 +9,9 @@
 //! 4. 清单校验：未知钩子名、重复、超过 `MAX_HOOKS`；
 //! 5. 顺序：两个插件都 deny 时取 id 字典序小的那个，后面的不再调用；
 //! 6. `tool.after` 的返回值被忽略、报错也不影响调用方；
-//! 7. `args` 契约（`hook` / `tool` / `arguments` / `sessionId` / `result.preview`）。
+//! 7. `args` 契约（`hook` / `tool` / `arguments` / `sessionId` / `result.preview`）；
+//! 8. `turn.before` 的 `note`：收集、按 id 升序、截断 800 字符、最多 4 条、`deny` 忽略；
+//! 9. `turn.after` 只通知不阻断，返回值与错误都吞掉。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +22,10 @@ use serde_json::{json, Value};
 use lumen_core::config::AppConfig;
 use lumen_plugins::hooks::{after_payload, before_payload};
 use lumen_plugins::manifest::PluginManifest;
-use lumen_plugins::{current_host, run_tool_after, run_tool_before, PluginHost};
+use lumen_plugins::{
+    collect_turn_notes, current_host, run_tool_after, run_tool_before, run_turn_after,
+    turn_after_payload, turn_before_payload, PluginHost, MAX_NOTE_CHARS, MAX_TURN_NOTES,
+};
 use lumen_store::Store;
 
 // ---------------------------------------------------------------------------
@@ -82,16 +87,24 @@ fn hook_manifest(id: &str, hooks: &[&str]) -> String {
 
 /// 生成一个「`lumen_invoke` 一律返回同一段文本」的 WAT 插件。
 fn reply_wat(reply: &str) -> String {
+    reply_wat_at(2048, reply)
+}
+
+/// 同上，但把只读数据放在 `offset`。
+///
+/// 超长返回（比如 1200 字符的 note）必须避开宿主写 `args` 的 4096 起那段内存，
+/// 否则返回的 JSON 会被 args 覆盖成半截。
+fn reply_wat_at(offset: usize, reply: &str) -> String {
     let bytes = reply.as_bytes();
     let data: String = bytes.iter().map(|b| format!("\\{b:02x}")).collect();
     format!(
         r#"(module
   (memory (export "memory") 2)
-  (data (i32.const 2048) "{data}")
+  (data (i32.const {offset}) "{data}")
   (func (export "lumen_alloc") (param $len i32) (result i32) (i32.const 4096))
   (func (export "lumen_invoke") (param i32 i32 i32 i32) (result i64)
     (i64.or
-      (i64.shl (i64.const 2048) (i64.const 32))
+      (i64.shl (i64.const {offset}) (i64.const 32))
       (i64.extend_i32_u (i32.const {})))))"#,
         bytes.len()
     )
@@ -116,6 +129,17 @@ fn deny(reason: &str) -> String {
 /// `{"action":"allow"}` 的 WAT 版本。
 fn allow_wat() -> String {
     reply_wat(r#"{"action":"allow"}"#)
+}
+
+/// `{"action":"allow","note":"…"}` 的 WAT 版本（`turn.before` 的唯一有效返回形状）。
+fn note_wat(note: &str) -> String {
+    // 长 note（>600 字节）挪到 8192 之后，避开宿主写 args 的那段内存。
+    let payload = json!({ "action": "allow", "note": note }).to_string();
+    if payload.len() > 600 {
+        reply_wat_at(8192, &payload)
+    } else {
+        reply_wat(&payload)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -333,7 +357,9 @@ fn manifest_rejects_unknown_hook_name() {
     let text = hook_manifest("bad", &["tool.middle"]);
     let err = parse_error(&text);
     assert!(
-        err.contains("不支持的钩子 `tool.middle`；可用 tool.before / tool.after"),
+        err.contains(
+            "不支持的钩子 `tool.middle`；可用 tool.before / tool.after / turn.before / turn.after"
+        ),
         "{err}"
     );
 }
@@ -347,14 +373,14 @@ fn manifest_rejects_duplicate_hooks() {
 
 #[test]
 fn manifest_rejects_too_many_hooks() {
-    // 白名单只有两个名字，超限测试得靠重复绕过查重顺序：先撞上限，再撞重复。
+    // 上限检查在查重之前：四个白名单名字 + 一个重复声明凑够 5 条。
     let text = hook_manifest(
         "many",
         &[
             "tool.before",
-            "tool.before",
-            "tool.before",
-            "tool.before",
+            "tool.after",
+            "turn.before",
+            "turn.after",
             "tool.before",
         ],
     );
@@ -369,6 +395,22 @@ fn manifest_accepts_both_hooks() {
     assert_eq!(manifest.hook_names(), vec!["tool.before", "tool.after"]);
     assert!(manifest.hook_subscribed("tool.before"));
     assert!(!manifest.hook_subscribed("tool.middle"));
+}
+
+#[test]
+fn manifest_accepts_all_four_hooks() {
+    let text = hook_manifest(
+        "four",
+        &["tool.before", "tool.after", "turn.before", "turn.after"],
+    );
+    let manifest = PluginManifest::parse(&text).expect("四个钩子都在白名单里");
+    assert_eq!(
+        manifest.hook_names(),
+        vec!["tool.before", "tool.after", "turn.before", "turn.after"]
+    );
+    assert!(manifest.hook_subscribed("turn.before"));
+    assert!(manifest.hook_subscribed("turn.after"));
+    assert!(!manifest.hook_subscribed("turn.middle"));
 }
 
 // ---------------------------------------------------------------------------
@@ -395,4 +437,174 @@ async fn no_subscribers_means_allow() {
     assert_eq!(outcome, lumen_plugins::HookOutcome::allow());
     let value: Value = json!({});
     run_tool_after(&env.host, "fs_write", &value, "s_1", false, "").await;
+}
+
+// ---------------------------------------------------------------------------
+// turn.before：note 收集
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn turn_before_note_is_collected() {
+    let env = TestEnv::new("turnnote");
+    env.install_hook(
+        "tip",
+        &["turn.before"],
+        &note_wat("用户在用 Rust，示例都写成 Rust"),
+    );
+    env.scan().await;
+
+    let notes = collect_turn_notes(&env.host, "s_1", "帮我写个排序").await;
+    assert_eq!(
+        notes,
+        vec![(
+            "tip".to_string(),
+            "用户在用 Rust，示例都写成 Rust".to_string()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn turn_before_note_is_clipped_to_cap() {
+    let env = TestEnv::new("turnclip");
+    let long: String = "钩".repeat(MAX_NOTE_CHARS + 400);
+    env.install_hook("tip", &["turn.before"], &note_wat(&long));
+    env.scan().await;
+
+    let notes = collect_turn_notes(&env.host, "s_1", "随便问").await;
+    assert_eq!(notes.len(), 1);
+    let note = &notes[0].1;
+    assert_eq!(
+        note.chars().count(),
+        MAX_NOTE_CHARS,
+        "单条 note 必须截到 {MAX_NOTE_CHARS} 字符"
+    );
+    assert!(long.starts_with(note.as_str()), "截断后仍是原文本前缀");
+}
+
+#[tokio::test]
+async fn turn_before_deny_is_ignored() {
+    let env = TestEnv::new("turndeny");
+    // deny 在回合层不阻断回合，语义只是「本插件本轮不参与」——note 一并丢掉。
+    env.install_hook(
+        "quiet",
+        &["turn.before"],
+        &reply_wat(r#"{"action":"deny","note":"别注入我"}"#),
+    );
+    env.install_hook("tip", &["turn.before"], &note_wat("照常注入"));
+    env.scan().await;
+
+    let notes = collect_turn_notes(&env.host, "s_1", "你好").await;
+    assert_eq!(
+        notes,
+        vec![("tip".to_string(), "照常注入".to_string())],
+        "deny 的 note 必须被忽略，且不影响其它插件"
+    );
+}
+
+#[tokio::test]
+async fn turn_before_notes_follow_plugin_id_order() {
+    let env = TestEnv::new("turnorder");
+    // 故意先装 z：收集顺序必须是 id 升序，和装插件顺序无关。
+    env.install_hook("ztip", &["turn.before"], &note_wat("后一个"));
+    env.install_hook("atip", &["turn.before"], &note_wat("前一个"));
+    env.scan().await;
+
+    let notes = collect_turn_notes(&env.host, "s_1", "你好").await;
+    let ids: Vec<&str> = notes.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, vec!["atip", "ztip"]);
+}
+
+#[tokio::test]
+async fn turn_before_notes_are_capped() {
+    let env = TestEnv::new("turncap");
+    for id in ["n1", "n2", "n3", "n4", "n5"] {
+        env.install_hook(id, &["turn.before"], &note_wat(&format!("{id} 的提示")));
+    }
+    env.scan().await;
+
+    let notes = collect_turn_notes(&env.host, "s_1", "你好").await;
+    assert_eq!(notes.len(), MAX_TURN_NOTES);
+    let ids: Vec<&str> = notes.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["n1", "n2", "n3", "n4"],
+        "超限时保留 id 最小的前 4 条"
+    );
+}
+
+#[tokio::test]
+async fn turn_before_broken_returns_count_as_no_note() {
+    let env = TestEnv::new("turnbroken");
+    env.install_hook("broken", &["turn.before"], &reply_wat("{")); // 非法 JSON
+    env.install_hook("noaction", &["turn.before"], &reply_wat(r#"{"note":"x"}"#));
+    env.install_hook(
+        "odd",
+        &["turn.before"],
+        &reply_wat(r#"{"action":"maybe","note":"x"}"#),
+    );
+    env.scan().await;
+
+    let notes = collect_turn_notes(&env.host, "s_1", "你好").await;
+    assert!(notes.is_empty(), "失败即「没有 note」：{notes:?}");
+}
+
+#[tokio::test]
+async fn turn_payloads_carry_the_contract_fields() {
+    let env = TestEnv::new("turnargs");
+    env.install_hook("echo", &["turn.before", "turn.after"], ECHO_WAT);
+    env.scan().await;
+
+    let long: String = "问".repeat(2500);
+    let before = turn_before_payload("s_42", &long);
+    let echoed = env
+        .host
+        .call_hook("echo", "turn.before", before.clone())
+        .expect("echo 插件回传 args");
+    assert_eq!(echoed, before);
+    assert_eq!(echoed["hook"], json!("turn.before"));
+    assert_eq!(echoed["sessionId"], json!("s_42"));
+    assert_eq!(
+        echoed["userText"].as_str().unwrap().chars().count(),
+        2000,
+        "userText 按字符截到 2000"
+    );
+
+    let reply: String = "答".repeat(400);
+    let after = turn_after_payload("s_42", &reply);
+    assert_eq!(after["hook"], json!("turn.after"));
+    assert_eq!(after["sessionId"], json!("s_42"));
+    assert_eq!(
+        after["assistantPreview"].as_str().unwrap().chars().count(),
+        200,
+        "助手预览按字符截到 200"
+    );
+    let echoed = env
+        .host
+        .call_hook("echo", "turn.after", after.clone())
+        .unwrap();
+    assert_eq!(echoed, after);
+}
+
+// ---------------------------------------------------------------------------
+// turn.after：只通知
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn turn_after_errors_are_swallowed() {
+    let env = TestEnv::new("turnafter");
+    // 返回 deny 也不能有任何阻断效果；trap 一样只 warn。
+    env.install_hook("loud", &["turn.after"], &deny("不该拦"));
+    env.install_hook("boom", &["turn.after"], &reply_wat("{"));
+    env.scan().await;
+
+    run_turn_after(&env.host, "s_1", "答完了").await;
+}
+
+#[tokio::test]
+async fn no_turn_subscribers_means_empty_and_quiet() {
+    let env = TestEnv::new("turnempty");
+    assert!(collect_turn_notes(&env.host, "s_1", "你好")
+        .await
+        .is_empty());
+    run_turn_after(&env.host, "s_1", "").await;
 }

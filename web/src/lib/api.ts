@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  MarketIndex, MarketInstallResult, Persona, PersonaInput, PluginConfigSaved, PluginConfigView, PluginInfo, PluginLintReport, PluginPagesView, Provider, ProviderKind,
+  MarketIndex, MarketInstallResult, Persona, PersonaInput, PluginConfigSaved, PluginConfigView, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView, Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
   StatsReport, ToolCallInput,
@@ -264,6 +264,11 @@ export const api = {
   pluginConfig: (id: string) => via(() => get<PluginConfigView>(`/plugins/${segment(id)}/config`), () => mock.pluginConfig(id)),
   savePluginConfig: (id: string, values: Record<string, unknown>) => via(() => put<PluginConfigSaved>(`/plugins/${segment(id)}/config`, { values }), () => mock.savePluginConfig(id, values)),
   validatePlugin: (dir: string) => via(() => post<PluginLintReport>('/plugins/validate', { dir }), () => mock.validatePlugin(dir)),
+  /** 试跑一次钩子：payload 缺省时由后端按钩子点构造，不用先编 JSON。 */
+  tryPluginHook: (id: string, point: string, payload?: Record<string, unknown>) => via(
+    () => post<PluginHookTryResult>(`/plugins/${segment(id)}/hooks/${segment(point)}/try`, payload ? { payload } : {}),
+    () => mock.tryPluginHook(id, point, payload),
+  ),
   approvals: () => via(() => get<ApprovalRequest[]>('/approvals'), mock.approvals),
   decideApproval: (id: string, decision: ApprovalInputDecision) => via(() => post<ApprovalResult>(`/approvals/${segment(id)}`, { decision }), () => mock.decideApproval(id, decision)),
   // 技能是磁盘上的 SKILL.md，没有离线副本可回放：这里全部直连后端，不进 mock 分支。

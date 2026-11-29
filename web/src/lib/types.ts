@@ -143,7 +143,7 @@ export interface PluginInfo {
   id: string; name: string; version: string; description: string | null; author: string | null;
   path: string; enabled: boolean; kind: string; tools: ToolSpec[]; permissions: Json; manifest: Json;
   status: string; lastError: string | null; installedAt: IsoUtc; updatedAt: IsoUtc;
-  /** 已声明的钩子名（`tool.before` / `tool.after`）。旧后端没有该字段，统一按 `[]` 处理。 */
+  /** 已声明的钩子名（`tool.before` / `tool.after` / `turn.before` / `turn.after`）。旧后端没有该字段，统一按 `[]` 处理。 */
   hooks?: string[];
 }
 
@@ -172,6 +172,26 @@ export interface PluginPageInfo {
   name: string;
   title: string;
   entry: string;
+}
+
+/** `GET /api/plugins/{id}/hooks`：清单里声明的钩子（名字 + 中文说明）。 */
+export interface PluginHookInfo {
+  name: string;
+  label: string;
+}
+
+/** `POST /api/plugins/{id}/hooks/{point}/try`：真的执行一次钩子，把结果摊给作者。 */
+export interface PluginHookTryResult {
+  plugin: string;
+  point: string;
+  /** 失败即放行：插件调用出错时也是 true，原因放在 error。 */
+  allowed: boolean;
+  deniedBy: string | null;
+  reason: string | null;
+  latencyMs: number;
+  /** 插件返回的 JSON 文本，服务端截断到 2000 字符。 */
+  raw: string | null;
+  error: string | null;
 }
 
 export interface PluginBundlePlugin {

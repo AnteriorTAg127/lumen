@@ -26,6 +26,27 @@
 //! {"action":"deny","reason":"不许写这个目录"}
 //! ```
 //!
+//! # 回合级两个点：`turn.before` / `turn.after`
+//!
+//! 它们**不碰 system prompt**：`turn.before` 只能贡献一段「插件提示」，宿主把它追加到
+//! `<runtime_state>` 动态段的末尾，随本轮最后一条用户消息发出。这样 system 与历史消息
+//! 字节不变，Anthropic 的三断点与 OpenAI 兼容前缀缓存都不受影响。
+//!
+//! ```json
+//! {"hook":"turn.before","sessionId":"s_1","userText":"前 2000 字符"}
+//! {"hook":"turn.after","sessionId":"s_1","assistantPreview":"前 200 字符"}
+//! ```
+//!
+//! `turn.before` 的返回**只认 `note`**（自由文本）：
+//!
+//! ```json
+//! {"action":"allow","note":"用户正在写 Rust，把示例都写成 Rust"}
+//! {"action":"deny"}          // 语义是「本插件本轮不参与」，note 一并忽略
+//! ```
+//!
+//! `deny` 在回合层**不阻断回合**，只是插件显式声明不参与；没有 `action` / 未知 `action` /
+//! 非法 JSON / 超时都按「没有 note」处理。`turn.after` 的返回值同样被忽略。
+//!
 //! # 失败即放行
 //!
 //! 钩子是**旁路附加物**，不是安全边界：返回非法 JSON、超时、插件报错，一律 warn 后当作
@@ -34,13 +55,16 @@
 //!
 //! # 顺序与短路
 //!
-//! 按插件 id 字典序回调；第一个 `deny` 立即返回，后续订阅者不再调用。
+//! 按插件 id 字典序回调；`tool.before` 里第一个 `deny` 立即返回，后续订阅者不再调用。
+//! `turn.before` 不短路（每个插件都可能带自己的 note），只按条数/长度上限收集。
 //!
 //! # 安全边界
 //!
-//! 钩子只拿到宿主主动塞进 `args` 的那几个字段：工具名、参数、会话 id、（after 的）结果预览。
-//! 它拿不到会话历史、配置、其它插件的数据，也**不能**通过返回值改写参数或结果——
-//! `deny` 是唯一的写权力，而且只能否掉，不能替换。
+//! 钩子只拿到宿主主动塞进 `args` 的那几个字段：工具名、参数、会话 id、（after 的）结果预览；
+//! 回合级只有会话 id、本轮用户文本（截断 2000 字符）与助手文本预览。它拿不到会话历史、
+//! 配置、其它插件的数据，也**不能**通过返回值改写参数或结果——`tool.before` 的 `deny` 是唯一的
+//! 写权力，而且只能否掉，不能替换；`turn.before` 的 note 只是**附加提示**，宿主不会把它
+//! 当成用户发言或系统指令。
 
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -60,6 +84,21 @@ pub const HOOK_TIMEOUT: Duration = Duration::from_secs(5);
 /// `tool.after` 里结果预览的最大字符数（按 `char` 截，不切坏 UTF-8）。
 pub const MAX_PREVIEW_CHARS: usize = 200;
 
+/// `turn.before` 里 `userText` 的最大字符数：只给插件一个「用户在问什么」的窗口，
+/// 不把整段会话抖出去。
+pub const MAX_USER_TEXT_CHARS: usize = 2000;
+
+/// 单条插件提示（`note`）的最大字符数；超出的按 `char` 截断。
+///
+/// 800 字符足够写两三句行为约束，又能让 4 条 note 挤进动态段而不至于把上下文撑爆。
+pub const MAX_NOTE_CHARS: usize = 800;
+
+/// 每回合最多注入的 note 条数。
+///
+/// 按插件 id 字典序取前 4 条：顺序确定才可复现，上限确定才不会因为装了一堆插件
+/// 把每一轮的 `<runtime_state>` 撑成另一份 system prompt。
+pub const MAX_TURN_NOTES: usize = 4;
+
 /// 宿主 `lumen_invoke` 的 op：钩子回调。
 pub const HOOK_OP: &str = "hook";
 
@@ -70,17 +109,28 @@ pub enum HookPoint {
     ToolBefore,
     /// 工具执行后（无论成败）；返回值被忽略。
     ToolAfter,
+    /// 回合开始前（组装提示词时）；返回 `note` 进入本轮动态段。
+    TurnBefore,
+    /// 回合结束后（成功或失败）；返回值被忽略。
+    TurnAfter,
 }
 
 impl HookPoint {
     /// 全部钩子点，顺序即文档顺序。
-    pub const ALL: [HookPoint; 2] = [HookPoint::ToolBefore, HookPoint::ToolAfter];
+    pub const ALL: [HookPoint; 4] = [
+        HookPoint::ToolBefore,
+        HookPoint::ToolAfter,
+        HookPoint::TurnBefore,
+        HookPoint::TurnAfter,
+    ];
 
     /// 清单里的名字。
     pub fn as_str(self) -> &'static str {
         match self {
             HookPoint::ToolBefore => "tool.before",
             HookPoint::ToolAfter => "tool.after",
+            HookPoint::TurnBefore => "turn.before",
+            HookPoint::TurnAfter => "turn.after",
         }
     }
 
@@ -294,6 +344,141 @@ pub async fn run_tool_after(
     }
 }
 
+/// `turn.before` 的 `args`：会话 id + 本轮用户文本（截断 2000 字符）。
+///
+/// 故意**不给**会话历史、system、工具清单：turn.before 的产出会进动态段，
+/// 它只需要知道「用户这轮在问什么」。
+pub fn turn_before_payload(session_id: &str, user_text: &str) -> Value {
+    json!({
+        "hook": HookPoint::TurnBefore.as_str(),
+        "sessionId": session_id,
+        "userText": clip_chars(user_text, MAX_USER_TEXT_CHARS),
+    })
+}
+
+/// `turn.after` 的 `args`：会话 id + 助手文本预览（截断 200 字符）。
+pub fn turn_after_payload(session_id: &str, assistant_preview: &str) -> Value {
+    json!({
+        "hook": HookPoint::TurnAfter.as_str(),
+        "sessionId": session_id,
+        "assistantPreview": clip_chars(assistant_preview, MAX_PREVIEW_CHARS),
+    })
+}
+
+/// 问一遍 `turn.before` 订阅者，收集本回合要注入动态段的 `note`。
+///
+/// 返回 `(插件 id, note)`，已按插件 id 升序、去空白、单条截到 800 字符、最多 4 条。
+/// 任何失败（非法 JSON、缺 `action`、未知 `action`、超时、wasm trap）都当「没有 note」，
+/// 绝不让插件的错误挡住一个回合。`{"action":"deny"}` 的语义是「本插件本轮不参与」，
+/// 它带的 `note` 也被忽略——回合层没有「拦下整个回合」这种权力。
+pub async fn collect_turn_notes(
+    host: &PluginHost,
+    session_id: &str,
+    user_text: &str,
+) -> Vec<(String, String)> {
+    let point = HookPoint::TurnBefore;
+    let mut subscribers = host.hook_subscribers(point.as_str());
+    if subscribers.is_empty() {
+        return Vec::new();
+    }
+    // 宿主侧本来就在 BTreeMap 上遍历（已是有序的），这里再显式排一次：
+    // 「按插件 id 升序」是注入顺序契约，不依赖 host 内部容器实现。
+    subscribers.sort();
+    let payload = turn_before_payload(session_id, user_text);
+    let mut notes: Vec<(String, String)> = Vec::new();
+    for plugin_id in subscribers {
+        if notes.len() >= MAX_TURN_NOTES {
+            break;
+        }
+        match invoke(host, &plugin_id, point, &payload).await {
+            Ok(value) => {
+                if let Some(note) = turn_note(&plugin_id, &value) {
+                    notes.push((plugin_id, note));
+                }
+            }
+            Err(err) => tracing::warn!(
+                plugin = %plugin_id,
+                hook = %point,
+                error = %err,
+                "turn.before 钩子调用失败，按「没有 note」处理"
+            ),
+        }
+    }
+    notes
+}
+
+/// 回合结束后通知 `turn.after` 订阅者；返回值忽略，失败只 warn。
+///
+/// 调用方应当 fire-and-forget（`tokio::spawn`），别让钩子挡住收尾事件。
+pub async fn run_turn_after(host: &PluginHost, session_id: &str, assistant_preview: &str) {
+    let point = HookPoint::TurnAfter;
+    let subscribers = host.hook_subscribers(point.as_str());
+    if subscribers.is_empty() {
+        return;
+    }
+    let payload = turn_after_payload(session_id, assistant_preview);
+    for plugin_id in subscribers {
+        match invoke(host, &plugin_id, point, &payload).await {
+            Ok(value) => tracing::debug!(
+                plugin = %plugin_id,
+                session = %session_id,
+                returned = %value,
+                "turn.after 钩子已回调（返回值忽略）"
+            ),
+            Err(err) => tracing::warn!(
+                plugin = %plugin_id,
+                hook = %point,
+                error = %err,
+                "turn.after 钩子调用失败，忽略"
+            ),
+        }
+    }
+}
+
+/// 解析 `turn.before` 的返回值：只有 `action = "allow"` 且带非空 `note` 才算数。
+fn turn_note(plugin_id: &str, value: &Value) -> Option<String> {
+    match value.get("action").and_then(Value::as_str).map(str::trim) {
+        Some("allow") => {}
+        Some("deny") => {
+            tracing::debug!(
+                plugin = %plugin_id,
+                "turn.before 返回 deny：本插件本轮不参与，note 一并忽略"
+            );
+            return None;
+        }
+        Some(other) => {
+            tracing::warn!(
+                plugin = %plugin_id,
+                action = %other,
+                "turn.before 返回了未知 action，按「没有 note」处理（可用 allow / deny）"
+            );
+            return None;
+        }
+        None => {
+            tracing::warn!(
+                plugin = %plugin_id,
+                raw = %value,
+                "turn.before 返回值缺少 action 字段，按「没有 note」处理"
+            );
+            return None;
+        }
+    }
+    let note = value
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())?;
+    Some(clip_chars(note, MAX_NOTE_CHARS))
+}
+
+/// 按字符（不是字节）截断，避免切坏 UTF-8。
+fn clip_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect()
+}
+
 enum Verdict {
     Allow,
     Deny(HookOutcome),
@@ -379,7 +564,10 @@ mod tests {
             );
         }
         assert_eq!(HookPoint::parse("tool.middle"), None);
-        assert_eq!(HookPoint::list(), "tool.before / tool.after");
+        assert_eq!(
+            HookPoint::list(),
+            "tool.before / tool.after / turn.before / turn.after"
+        );
     }
 
     #[test]
@@ -435,5 +623,63 @@ mod tests {
         let preview: String = long.chars().take(MAX_PREVIEW_CHARS).collect();
         assert_eq!(preview.chars().count(), MAX_PREVIEW_CHARS);
         assert!(long.starts_with(&preview));
+    }
+
+    #[test]
+    fn turn_note_takes_only_allowed_notes() {
+        // allow + note：trim 后原样收下
+        assert_eq!(
+            turn_note("p", &json!({"action":"allow","note":"  写成 Rust  "})),
+            Some("写成 Rust".to_string())
+        );
+        // allow 但没 note / 空 note：没有可注入的东西
+        assert_eq!(turn_note("p", &json!({"action":"allow"})), None);
+        assert_eq!(
+            turn_note("p", &json!({"action":"allow","note":"   "})),
+            None
+        );
+        assert_eq!(turn_note("p", &json!({"action":"allow","note":42})), None);
+        // deny：语义是「本插件不参与」，note 一并忽略
+        assert_eq!(
+            turn_note("p", &json!({"action":"deny","note":"别注入我"})),
+            None
+        );
+        // 未知 / 缺失 action：按没有 note 处理
+        assert_eq!(turn_note("p", &json!({"action":"block","note":"x"})), None);
+        assert_eq!(turn_note("p", &json!({"note":"x"})), None);
+        // 非对象返回值也不能炸
+        assert_eq!(turn_note("p", &json!("allow")), None);
+    }
+
+    #[test]
+    fn turn_note_is_clipped_to_char_cap() {
+        let long: String = "钩".repeat(MAX_NOTE_CHARS + 200);
+        let note = turn_note("p", &json!({"action":"allow","note":long})).expect("应当收下");
+        assert_eq!(note.chars().count(), MAX_NOTE_CHARS);
+        assert!(long.starts_with(&note));
+    }
+
+    #[test]
+    fn turn_payloads_are_trimmed_to_contract() {
+        let text: String = "问".repeat(MAX_USER_TEXT_CHARS + 500);
+        let payload = turn_before_payload("s_1", &text);
+        assert_eq!(payload["hook"], "turn.before");
+        assert_eq!(payload["sessionId"], "s_1");
+        assert_eq!(
+            payload["userText"].as_str().unwrap().chars().count(),
+            MAX_USER_TEXT_CHARS
+        );
+
+        let reply: String = "答".repeat(MAX_PREVIEW_CHARS + 10);
+        let payload = turn_after_payload("s_1", &reply);
+        assert_eq!(payload["hook"], "turn.after");
+        assert_eq!(
+            payload["assistantPreview"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_PREVIEW_CHARS
+        );
     }
 }

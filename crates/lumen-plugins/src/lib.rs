@@ -86,7 +86,9 @@ pub mod registry;
 
 pub use abi::{HOST_ERR, HOST_NEED_CAPACITY, MAX_RESULT_BYTES};
 pub use hooks::{
-    current_host, run_tool_after, run_tool_before, HookOutcome, HookPoint, HOOK_TIMEOUT,
+    collect_turn_notes, current_host, run_tool_after, run_tool_before, run_turn_after,
+    turn_after_payload, turn_before_payload, HookOutcome, HookPoint, HOOK_TIMEOUT, MAX_NOTE_CHARS,
+    MAX_TURN_NOTES,
 };
 pub use host::{is_plugin_tool, PluginHost};
 pub use lint::{lint_dir, LintIssue, LintLevel, LintReport};

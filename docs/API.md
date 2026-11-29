@@ -1092,6 +1092,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `PUT /api/plugins/{id}/config` | 保存配置 | `{values}` | `{id, values}`；未知键/类型不符 → 400 |
 | `GET /api/plugins/{id}/pages` | 插件自带的页面清单 | — | `{id, pages:[{name,title,entry}]}` |
 | `GET /api/plugins/{id}/pages/{name}` | 取页面 HTML | — | `text/html`，带 `Content-Security-Policy: sandbox allow-scripts; …`；越界 → 404 |
+| `GET /api/plugins/{id}/hooks` | 插件声明的钩子（只读清单，和是否已加载无关） | — | `{id, hooks:[{name,label}]}`；没声明时是 `[]` |
+| `POST /api/plugins/{id}/hooks/{point}/try` | 试跑一次钩子：真的执行 wasm | `{payload?}`；缺省按钩子点构造（`tool.*` 带 `tool/arguments/sessionId`，`turn.*` 带 `userText`） | `{plugin, point, allowed, deniedBy, reason, latencyMs, raw}`；`raw` 截断 2000 字符；未知 `point` 或插件未声明该钩子 → 400；调用失败按「失败即放行」给 `allowed:true` + `error` |
 | `GET /api/plugins/market?repo=` | 读仓库索引 | `repo` 为本地目录或 `http(s)` 地址 | `{repo,name,generatedAt,currentVersion,plugins:[…installed,compatible,installedVersion,hasUpdate]}`；`installedVersion` 是本机已装版本（没装为 `null`），`hasUpdate` 表示已装版本低于仓库版本 |
 | `POST /api/plugins/market/install` | 按索引安装 | `{repo, id, allowHashMismatch?, upgrade?}`；`upgrade` 默认 `false`，为 `true` 才允许用更高版本覆盖 | `PluginInfo` + `upgradedFrom`（非升级为 `null`）；摘要不符/版本过低 → 400，已装版本高于仓库 → 400 `bad_request`（不降级） |
 | `GET /api/plugins/export?secrets=` | 导出 `lumen-plugins/1` bundle | 默认抹掉 secret | `{format, exportedAt, lumen, plugins:[{id,version,enabled,minLumen,config,redacted}]}` |
@@ -1100,7 +1102,7 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 
 `PluginInfo.hooks` 列出清单里声明的钩子名：`tool.before` 在工具执行前调用、有权拒绝这次调用；`tool.after` 在之后通知、不影响结果。没有声明时是 `[]`（不是 `null`）。
 
-CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <name> --out <file>`。
+CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <name> --out <file>`；钩子是 `lumen plugin hooks list <id>` 与 `lumen plugin hooks try <id> <point> [--payload <json>]`。
 体检等价：`lumen plugin validate <dir> [--json]`——与 `POST /api/plugins/validate` 同一套规则，有 `error` 级问题时退出码 1。
 
 远程仓库的 `repo` 写法与本地目录等价（`https://example.com/plugins` 会读 `<repo>/index.json`）；

@@ -73,6 +73,12 @@ pub async fn run_turn(
         outcome
     }
     .await;
+    // 回合级 `turn.after`：成功或失败都通知订阅者，fire-and-forget，不阻塞收尾事件。
+    spawn_turn_after_hook(
+        svc,
+        &session_id,
+        result.as_ref().ok().map(|o| o.message_id.as_str()),
+    );
     match result {
         Ok(outcome) => {
             let _ = tx
@@ -212,7 +218,12 @@ async fn drive(
     )
     .await?;
     // 运行时状态不进 system：拼到本轮第一条用户消息最前面，保持 system 与历史前缀字节稳定。
-    let turn_state = prompt::build_turn_state(&svc.store, &svc.config, &session, &settings).await;
+    let mut turn_state =
+        prompt::build_turn_state(&svc.store, &svc.config, &session, &settings).await;
+    // `turn.before` 的 note 只追加在这份动态状态的末尾——走同一条 `<runtime_state>` 通道，
+    // system 与历史消息一个字节都不动。每回合只收集一次，本回合多步复用同一份。
+    let turn_notes = collect_turn_notes_for(&session_id, &req.text).await;
+    prompt::append_plugin_notes(&mut turn_state, &turn_notes);
     let state_block = if turn_state.trim().is_empty() {
         String::new()
     } else {
@@ -1061,6 +1072,40 @@ fn spawn_tool_after_hook(tool: &str, arguments: &Value, session_id: &str, output
     tokio::spawn(async move {
         lumen_plugins::run_tool_after(&host, &tool, &arguments, &session_id, is_error, &content)
             .await;
+    });
+}
+
+/// 问一遍 `turn.before` 订阅者，收集本回合要注入动态段的插件提示。
+///
+/// 没有插件宿主时直接返回空；单个插件的非法返回 / 超时 / trap 在
+/// [`lumen_plugins::collect_turn_notes`] 内部按「没有 note」处理，绝不挡住回合。
+async fn collect_turn_notes_for(session_id: &str, user_text: &str) -> Vec<(String, String)> {
+    let Some(host) = lumen_plugins::current_host() else {
+        return Vec::new();
+    };
+    lumen_plugins::collect_turn_notes(&host, session_id, user_text).await
+}
+
+/// 通知 `turn.after` 订阅者：成功或失败都发，丢进后台任务，回合不等它。
+fn spawn_turn_after_hook(svc: &AgentService, session_id: &str, message_id: Option<&str>) {
+    let Some(host) = lumen_plugins::current_host() else {
+        return;
+    };
+    let store = svc.store.clone();
+    let session_id = session_id.to_string();
+    let message_id = message_id.map(str::to_string);
+    tokio::spawn(async move {
+        // 预览取本轮助手消息的正文；回合失败时没有消息，给空串（插件仍能知道这轮结束了）。
+        // 截断（200 字符）在 `run_turn_after` 里做。
+        let preview = match message_id {
+            Some(id) => store
+                .get_message(&id)
+                .await
+                .map(|message| message.text())
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        lumen_plugins::run_turn_after(&host, &session_id, &preview).await;
     });
 }
 

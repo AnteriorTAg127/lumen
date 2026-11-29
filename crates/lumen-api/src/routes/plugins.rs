@@ -10,6 +10,7 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use lumen_core::models::PluginInfo;
+use lumen_plugins::HookPoint;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -35,6 +36,9 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route("/plugins/{id}/pages", get(list_plugin_pages))
         .route("/plugins/{id}/pages/{name}", get(serve_plugin_page))
+        // 插件钩子：列出声明 + 用默认/自定义 payload 试跑一次（不经过真实聊天）
+        .route("/plugins/{id}/hooks", get(list_plugin_hooks))
+        .route("/plugins/{id}/hooks/{point}/try", post(try_plugin_hook))
         .route("/plugins/market", get(market_index))
         .route("/plugins/market/install", post(market_install))
         // DELETE 与 GET 同路径，分别注册一次以保持代码可读
@@ -100,6 +104,158 @@ async fn get_plugin(
 ) -> ApiResult<Json<PluginInfo>> {
     let plugin = plugins_bridge::get(&state.plugins, &id).await.api()?;
     Ok(Json(plugin))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct HookTryBody {
+    /// 覆盖默认 payload；缺省时按钩子点构造（见 `default_hook_payload`）。
+    #[serde(default)]
+    pub payload: Option<Value>,
+}
+
+/// 列出插件声明的钩子：`{id, hooks: [{name, label}]}`。
+///
+/// 只读清单（和「是否已加载 / 已启用」无关），顺序与清单一致；重复名只留第一条。
+async fn list_plugin_hooks(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let manifest = plugin_manifest(&state, &id)?;
+    let mut names: Vec<String> = Vec::new();
+    for name in manifest.hook_names() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let hooks: Vec<Value> = names
+        .iter()
+        .map(|name| json!({ "name": name, "label": hook_label(name) }))
+        .collect();
+    Ok(Json(json!({ "id": id, "hooks": hooks })))
+}
+
+/// 试跑一次钩子：构造（或接收）payload、真的执行 wasm，把结果原样摊给作者。
+///
+/// - 未知钩子点 / 插件没有声明这个钩子 → 400；
+/// - 插件调用失败（未加载、超时、返回非法 JSON）→ 200 且 `allowed: true`，
+///   与运行时「失败即放行」一致，原因放在 `error`；
+/// - `raw` 是插件返回的 JSON 文本，截断到 2000 字符。
+async fn try_plugin_hook(
+    State(state): State<Arc<AppState>>,
+    Path((id, point)): Path<(String, String)>,
+    body: Option<Json<HookTryBody>>,
+) -> ApiResult<Json<Value>> {
+    let manifest = plugin_manifest(&state, &id)?;
+    let parsed = HookPoint::parse(&point).ok_or_else(|| {
+        ApiError::bad_request(format!("未知钩子点 `{point}`；可用：{}", HookPoint::list()))
+    })?;
+    if !manifest.hook_subscribed(parsed.as_str()) {
+        return Err(ApiError::bad_request(missing_hook_message(
+            &manifest,
+            parsed.as_str(),
+        )));
+    }
+    let args = body
+        .and_then(|Json(body)| body.payload)
+        .unwrap_or_else(|| default_hook_payload(parsed));
+
+    let started = std::time::Instant::now();
+    let host = state.plugins.clone();
+    let plugin_id = manifest.id.clone();
+    let hook = parsed.as_str().to_string();
+    // call_hook 是同步的（内部有 8.5s 硬超时）；放到阻塞线程池，别占住 async worker。
+    let call = tokio::task::spawn_blocking(move || host.call_hook(&plugin_id, &hook, args));
+    let outcome = match tokio::time::timeout(std::time::Duration::from_secs(10), call).await {
+        Ok(Ok(result)) => result.map_err(|err| err.to_string()),
+        Ok(Err(join)) => Err(format!("插件调用线程失败：{join}")),
+        Err(_) => Err("插件调用超时（10 秒）".to_string()),
+    };
+    let latency = started.elapsed().as_millis() as u64;
+
+    let (allowed, denied_by, reason, raw, error) = match outcome {
+        Ok(value) => {
+            let denied = value.get("action").and_then(Value::as_str).map(str::trim) == Some("deny");
+            let reason = if denied {
+                value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            let raw = serde_json::to_string(&value).unwrap_or_default();
+            (
+                !denied,
+                denied.then(|| manifest.id.clone()),
+                reason,
+                Some(truncate_chars(&raw, 2000)),
+                None,
+            )
+        }
+        Err(message) => (true, None, None, None, Some(message)),
+    };
+    Ok(Json(json!({
+        "plugin": manifest.id,
+        "point": parsed.as_str(),
+        "allowed": allowed,
+        "deniedBy": denied_by,
+        "reason": reason,
+        "latencyMs": latency,
+        "raw": raw,
+        "error": error,
+    })))
+}
+
+/// 钩子点的中文说明；未登记的点原样显示（白名单是 `HookPoint::parse`）。
+fn hook_label(name: &str) -> &str {
+    match name {
+        "tool.before" => "工具调用前",
+        "tool.after" => "工具调用后",
+        "turn.before" => "回合开始前",
+        "turn.after" => "回合结束后",
+        other => other,
+    }
+}
+
+/// 插件没有声明该钩子时的 400 文案（与 `call_hook` 的说法一致）。
+fn missing_hook_message(manifest: &lumen_plugins::PluginManifest, hook: &str) -> String {
+    let declared = manifest.hook_names();
+    let declared = if declared.is_empty() {
+        "（无）".to_string()
+    } else {
+        declared.join(" / ")
+    };
+    format!(
+        "插件 `{}` 没有声明钩子 `{hook}`；已声明：{declared}",
+        manifest.id
+    )
+}
+
+/// 试跑的默认 payload：与宿主真实调用同形，作者不用先编一份 JSON。
+fn default_hook_payload(point: HookPoint) -> Value {
+    let name = point.as_str();
+    if name.starts_with("turn.") {
+        json!({ "hook": name, "sessionId": "cli", "userText": "hello" })
+    } else {
+        json!({
+            "hook": name,
+            "tool": "time_now",
+            "arguments": {},
+            "sessionId": "cli"
+        })
+    }
+}
+
+/// 按字符截断，超了补省略号。
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push('…');
+    out
 }
 
 #[derive(Debug, Default, Deserialize)]
