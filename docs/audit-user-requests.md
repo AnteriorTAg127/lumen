@@ -115,23 +115,27 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 0.26.0 | `v0.26.0-m2` | 回合钩子 `turn.before`/`turn.after`：note 只进 `<runtime_state>`（800 字符 / 4 条 / 按 id 排序 / deny 即不参与），system 与历史字节不变（三轮严格前缀测试钉住）；`lumen plugin hooks list/try` + `POST /api/plugins/{id}/hooks/{point}/try` + 设置页「试跑」 |
 | 0.27.0 | `v0.27.0-n3` | 插件依赖（`[dependencies]` → 拓扑序 / 缺依赖 `status=error` / 装失败回滚 / `install-order` 预览 / `plugin deps`）与仓库 ed25519 签名（`keygen`/`index --sign`/`verify --pub`，`plugins.trustedKeys` 非空即强制，市场签名胶囊） |
 | 0.28.0 | `v0.28.0-p4` | 插件配置的历史快照与回滚（20 版、值不变不记、secret 落盘但接口掩码）；e2e 补签名三态、缺依赖禁用、依赖详情与拓扑序预览（17 页 124 项）；target 预算 32 GiB 与回收顺序写进文档 |
-| 0.30.0 | `v0.30.0-r6` | 斜杠指令的浏览器级 e2e（真键盘/真鼠标、`promptTokens=0`）与配置历史跨机同步（同步包 `history` 层、恒掩码、`file` 幂等、超限保留最新，`includeHistory`/`--history`） |
 | 0.29.0 | `v0.29.0-q5` | 插件斜杠指令：`[[commands]]` → 不进模型直接跑工具（usage 全 0、事件序列与普通回合一致）、未命中按普通文本走模型、`GET /api/commands` + `lumen plugin commands` + composer 指令面板 |
+| 0.30.0 | `v0.30.0-r6` | 斜杠指令的浏览器级 e2e（真键盘/真鼠标、`promptTokens=0`）与配置历史跨机同步（同步包 `history` 层、恒掩码、`file` 幂等、超限保留最新，`includeHistory`/`--history`） |
+| 0.31.0 | `v0.31.0-s7` | 插件指令参数模板（`args` 位置映射、少参回用法行、多参留在 `args`）；独立 `/plugins` 全宽页（详情 + 配置历史 + 钩子试跑 + 页面预览 + 市场 + 权限审计矩阵）；456 tests / 274 smoke / 158 e2e |
+| 0.31.1 | `v0.31.1-t8` | 插件页 26 条 e2e（权限矩阵危险色、预览浮层 `sandbox`、卸载后列表消失）；修 5 处 flaky（幂等记忆、`location.assign` 销毁上下文、`<details>` 只点一次） |
+| 0.32.0 | `v0.32.0-u9` | 市场安装前的能力预览与网络确认层（`permissions`/`pages`/`hooks`/工具数 + 「仍要安装」二次确认）；依赖环检测（Tarjan SCC）+ `/plugins/graph` + `lumen plugin graph` + `/plugins` 页依赖图；老索引 canonical_bytes 不变（已签名仓库不因升级验签失败） |
+| 0.33.0 | `v0.33.0-v10` | 能力授权闸门：迁移 v8 `plugin_grants` + `plugin_grant_events`，`http` 默认不授予、未授权即 `blocked`（不实例化 wasm、工具/指令/钩子不注册、`/pages` 409），`kv/log/time` 首次加载自动授予并记 `auto`；`GET|POST /api/plugins/{id}/grants`、`plugin grants|grant|revoke`、插件页「能力授权」卡片；e2e 178 项 / 21 页 |
+| 0.34.0 | `v0.34.0-w11` | 审批日志 `approval_events`（v9）：工具审批三态 + 插件授权合成一本只读账本（保留 5000 条、无删改接口、旧 `plugin_grant_events` 保持权威）、`GET /api/audit`（kind/action/subject/sessionId）+ `lumen audit` + `/audit` 页；签名信任轮换 `plugins.retiredKeys`（退役密钥放过旧包但打标，`active` 为空仍不强制） |
 
 **现在真正还差的（诚实清单）**
 
 1. ~~**插件「升级」没有独立语义**~~：**已完成（0.22.0）**——`installedVersion`/`hasUpdate`/`upgrade`，低版本覆盖、高版本拒绝降级、同版本重装，装完自动重读索引。
 2. ~~**插件市场面板不实时**~~：**已完成（0.22.0）**——安装/升级/卸载后自动 `load(true)` 重读索引，e2e 断言「卸载后自动回到安装态」。
-3. **同步冲突的 UI 只在协作页**：插件冲突没有在「设置 → 插件」就地展示，要跳页。
+3. ~~**同步冲突的 UI 只在协作页**~~：**已完成（0.23.0）**——设置页插件区块列出待处理插件冲突，两栏对照 + 三个裁决按钮 + 409 人话提示；协作页仍保留全局视图。
 4. ~~**`sync_conflicts` 的历史数据没有压缩策略**~~：**已完成（0.22.0）**——`/conflicts/stats` + `/conflicts/prune`（pending 永不删、已裁决默认 30 天、`0` 只清 1 小时）+ CLI `sync stats/prune` + 协作页「清理已裁决」。
 5. ~~**插件冲突没在设置页就地展示**~~：**已完成（0.23.0）**——设置页插件区块直接列出待处理插件冲突，两栏对照 + 三个裁决按钮 + 409 人话提示，裁决后自动刷新。
 6. ~~**插件之间不能声明依赖**~~：**已完成（0.27.0）**——`[dependencies]` + 拓扑序 + 缺失拦截 + 安装回滚；签名链也已补（0.27.0）。
 7. ~~**权限只在安装期警告**~~：**已完成（0.32.0）**——权威点移到加载/启用期：`http` 默认不授予、未授权即 `blocked`（工具/指令/钩子不注册、`/pages` 409），`kv`/`log`/`time` 首次加载自动授予并留 `auto` 审计；本地目录安装、`lumen plugin install`、改磁盘 `plugin.toml` 再重载都要过同一道闸门。`plugin_grants` + `plugin_grant_events`（schema v8）、`GET|POST /api/plugins/{id}/grants`、`lumen plugin grants|grant|revoke`、插件页「能力授权」卡片；见 [`docs/features/plugin-capability-grants.md`](features/plugin-capability-grants.md)。
-8. **`target/debug` 仍在 70 G 量级**：靠删 `incremental` 与按 crate `cargo clean` 维持，没有自动化的磁盘看门（比如 CI 里不跑 debug 全量）。
+8. **`target` 仍需人工看门**：已把「测试二进制堆在 `build/<pkg>/out/`」与回收顺序写进 `docs/features/engineering.md §5`，但目前没有自动化守卫（没有 CI 里的体积断言，也没有 pre-commit 钩子）；每轮靠 `du -sh target` 人工盯。
 9. ~~**能力授权与工具审批是两套日志**~~：**已完成（0.33.0）**——`approval_events`（schema v9）把工具审批的 `allow/always/deny` 与插件授权的 `grant/revoke/auto` 汇成一本只追加的账本，`GET /api/audit`、`lumen audit` 与侧栏「审批日志」页共用；`plugin_grant_events` 保留为旧端点 `/grants/events` 的权威来源，新表只写一条镜像事件。保留最近 5000 条，无删除/修改接口；见 [`docs/features/approval-ledger.md`](features/approval-ledger.md)。
-| 0.31.0 | `v0.31.0-s7` | 插件指令参数模板（`args` 位置映射、少参回用法行、多参留在 `args`）；独立 `/plugins` 全宽页（详情 + 配置历史 + 钩子试跑 + 页面预览 + 市场 + 权限审计矩阵）；456 tests / 274 smoke / 158 e2e |
 
-## 八、0.31.0 的复核：你说的每一条现在在哪
+## 八、0.34.0 的复核：你说的每一条现在在哪
 
 这一节是照你 m05260 的「回去看看我每一个输入是什么，以及你是否已经做完了」逐条对账，**每条都指到可以自己验证的地方**。
 
@@ -140,6 +144,6 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 参考 AstrBot 的管理模式 | 已交付 9 项：声明式配置 `[[config]]`（自动表单 + 校验 + 历史 + 回滚）、插件页 `[[pages]]`（CSP sandbox iframe + postMessage 只读桥）、插件市场（本地/远程 + sha256 + `min_lumen` + ed25519 签名 + 升级语义）、依赖声明与拓扑序、热重载与启用开关、导入/导出状态包、清单体检（9 条规则）、斜杠指令（含参数模板）、权限审计 | `docs/features/plugin-management.md` 一页看全；侧栏「插件」页即这些能力的入口 |
 | 参考 DSH 的插件逻辑 | 已交付 5 项：bundle 形态的状态包（可 `--dry-run`、可回滚）、插件生命周期（扫描/安装/启用/停用/卸载，卸载保留配置与历史）、宿主侧白名单能力（`log/kv/http/time`）、`min_lumen` 版本闸门、跨机同步（`LMNSYNC2` + 插件状态 + 配置历史） | `lumen plugin --help` 与 `lumen plugin sync --help`；`docs/features/plugin-config-history-sync.md` |
 | 「回去看每一个输入，核对做完没有」 | 本文件就是账本：初始目标 13 条、里程碑 10 条、0.9.0 六件事、前端/知识库 5 条、模型与生成 7 条，再加本文这一张 | 从第一节往下读，每条都有版本号 |
-| 「多监控磁盘，别又弄炸了」 | 每轮收尾固定 `df -h` / `du -sh target`；本轮把 `target/debug/build` 里工作区 crate 的嵌前端副本一次回收 **41.3 GiB**（43 G → 1.7 G），根分区 72 G 已用 → 31 G 已用 / 166 G 可用；回收顺序写进 `docs/features/engineering.md §5` | `du -sh target`（现 21 G）、`df -h /` |
-| 「我安装了 cargo-clean-targets，target 限制 32G 内」 | 本机没有这个 bin，可用的是 `cargo target-gc scan/clean`；维持 ≤32 GiB 的既有手段：先删 `target/debug/incremental`，再 `cargo target-gc clean --profile-cache --confirm`，最后按 crate `cargo clean -p`；超预算时直接 `cargo clean --profile dev`（debug 可重建，release 保留） | 同上 |
+| 「多监控磁盘，别又弄炸了」 | 每轮收尾固定 `df -h` / `du -sh target`；0.30.0 回收嵌前端副本 41.3 GiB，0.33.0 又定位到 **cargo 1.100 把集成测试可执行文件堆在 `target/debug/build/<pkg>/<unit-hash>/out/`**（`lumen-api` 一度 8.5 G），一次 `find` 删掉后 39 G → 11 G；成因与命令写进 `docs/features/engineering.md §5` | `du -sh target`（现 6.8 G）、`df -h /` |
+| 「我安装了 cargo-clean-targets，target 限制 32G 内」 | 本机没有这个 bin，可用的是 `cargo target-gc scan/clean`；维持 ≤32 GiB 的既定顺序：①`find target/debug/build -maxdepth 5 -path "*/lumen-*/out/*" -type f -size +10M -delete`（回收测试二进制副本，最省事）②`rm -rf target/debug/incremental` ③按 crate `cargo clean -p` ④兜底 `cargo clean --profile dev`（release 保留） | `du -sh target`、`df -h /` |
 | 「不要什么事都自己干，子代理是个好东西」 | 自 m06206 起每轮 1–2 个子代理（`a6/deepseek-v4.1-flash-1017`），我只做接线、审 diff、跑门禁、提交；本轮两个子代理并行（指令参数模板 / 独立插件管理页），第三个在跑（插件页 e2e） | `docs/features/README.md` 的 M 表逐版可追溯 |
