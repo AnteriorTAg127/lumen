@@ -2,6 +2,7 @@ import { Download, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
 import type { MarketEntry, MarketIndex, PluginConfigField, PluginConfigView, PluginInfo, PluginPageInfo } from '../../lib/types';
+import PluginConflictsPanel from './PluginConflictsPanel';
 import { PluginPage } from './PluginPage';
 import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, errorMessage, useSettingsAction, useSettingsResource } from './common';
 
@@ -56,6 +57,7 @@ export function PluginsSettings({ onChange }: { onChange?: () => void }) {
       }}/>
     </div></header>
     <MarketPanel onInstalled={() => retry()}/>
+    <PluginConflictsPanel onChanged={retry}/>
     {data.map(plugin => <PluginItem key={plugin.id} plugin={plugin} busy={action.busy} onToggle={enabled => void action.run(async () => {
       upsert(await api.enablePlugin(plugin.id, enabled)); onChange?.(); return enabled ? '插件已启用' : '插件已停用';
     })} onDelete={() => { action.clear(); setConfirm(plugin); }}/>) }

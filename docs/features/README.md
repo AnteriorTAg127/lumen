@@ -143,3 +143,4 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 | M22 | 插件冲突可裁决 | `v0.20.0-e5` | 插件状态导入覆盖本机配置时写 `entity=plugin` 的待裁决冲突（密钥掩码），`POST /api/sync/conflicts/{id}/apply` 支持 local / remote 回滚；迁移 v7 放宽 `session_id` 与 `entity` 白名单；e2e 覆盖插件市场（12 页 65 项） |
 | M23 | 接口清单与路由对账 | `v0.21.0-f6` | OpenAPI 从 161 条补到 **174 条**（= 实际路由总数），修 `{blockId}`→`{block_id}`，声明 409 与路径参数；`docs/API.md` 新增「冲突裁决」表讲清 `/resolve` 记账、`/apply` 只服务插件并真写回 |
 | M24 | 插件升级语义与冲突清理 | `v0.22.0-g7` | 市场条目带 `installedVersion`/`hasUpdate`，`install` 支持 `upgrade`（低版本覆盖、高版本拒绝降级、同版本重装），装完自动重读索引；同步冲突 `GET /conflicts/stats` + `POST /conflicts/prune`（pending 永不删、已裁决默认 30 天、`0` 只清 1 小时）+ CLI `sync stats/prune`；e2e 13 页 75 项、smoke 239 |
+| M25 | 插件冲突就地裁决 + 插件页桥 e2e | `v0.23.0-h8` | 设置页插件区块直接列出 `entity=plugin` 的待处理冲突（本机/对方两栏、密钥掩码、用本机/用对方/忽略、409 人话提示、裁决后刷新插件列表）；e2e 用 `Page.createIsolatedWorld` 进 sandbox iframe 断言 `sessions`/`stats` 真渲染，13 → 14 页 90 项 |

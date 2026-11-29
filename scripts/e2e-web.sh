@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走十二个页面做 DOM 断言。
+# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走十四个页面做 DOM 断言。
 #
 # 用法：
 #   bash scripts/e2e-web.sh
@@ -150,24 +150,128 @@ name = "overview"
 title = "示例页面"
 entry = "page.html"
 TOML
+# 页面跑在 sandbox="allow-scripts" 的不透明源里（宿主 CSP：default-src 'none' + 内联 style/script），
+# 所以只能内联样式与脚本、不能引外部资源；数据一律 postMessage 向宿主索取，再写成可断言的 DOM：
+#   · #e2e-sessions li[data-id] —— 会话标题与条数（sessions 键）
+#   · #e2e-stats[data-requests][data-cache-hit] —— 「请求 N 次 · 命中率 P%」（stats 键）
+#   · #e2e-error —— 只在请求失败时出现，e2e 断言它必须不存在
 cat > "$PLUGIN_DIR/page.html" <<'HTML'
-<!doctype html><meta charset="utf-8"><title>demo</title>
-<body style="font-family: system-ui; background:#11151b; color:#e6edf3; padding:16px">
-<h3 id="title">E2E Demo 页面</h3>
-<pre id="out">等待宿主…</pre>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>E2E Demo 页面</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 16px 18px; font: 14px/1.65 system-ui, sans-serif; background: #11151b; color: #e6edf3; }
+  h3 { margin: 0 0 4px; font-size: 15px; }
+  h4 { margin: 14px 0 4px; font-size: 12px; color: #8b97a8; letter-spacing: .08em; text-transform: uppercase; }
+  .muted { color: #7d8899; font-size: 12px; }
+  ul { margin: 0; padding-left: 20px; }
+  li { color: #b9c4d4; }
+  li b { color: #e6edf3; font-weight: 500; }
+  #e2e-stats { margin: 0; font-variant-numeric: tabular-nums; }
+  #e2e-error { margin: 10px 0 0; color: #ff7b72; }
+</style>
+</head>
+<body>
+  <h3 id="title">E2E Demo 页面</h3>
+  <p id="self" class="muted">等待宿主…</p>
+
+  <h4>会话（只读元数据）</h4>
+  <ul id="e2e-sessions"></ul>
+
+  <h4>累计用量</h4>
+  <p id="e2e-stats">等待宿主…</p>
+
 <script>
-window.addEventListener('message', event => {
-  const data = event.data;
-  if (data && data.type === 'lumen:init') {
-    document.getElementById('out').textContent = '插件 ' + data.plugin.id + ' · 版本 ' + data.plugin.version;
-    return;
-  }
-  if (data && data.type === 'lumen:data') {
-    document.getElementById('out').textContent += '\nself: ' + JSON.stringify(data.data);
-  }
-});
-window.parent.postMessage({ type: 'lumen:request', requestId: 'r1', key: 'self' }, '*');
+  let seq = 0;
+  const pending = new Map();
+
+  // 失败痕迹单独建节点：成功路径下 DOM 里不存在 #e2e-error，断言才能靠「不存在」判通。
+  const ensureError = message => {
+    let node = document.getElementById('e2e-error');
+    if (!node) {
+      node = document.createElement('p');
+      node.id = 'e2e-error';
+      document.body.append(node);
+    }
+    node.textContent = message;
+  };
+
+  const ask = key => new Promise((resolve, reject) => {
+    const requestId = (++seq).toString(36);
+    pending.set(requestId, { resolve, reject });
+    parent.postMessage({ type: 'lumen:request', requestId, key }, '*');
+    setTimeout(() => {
+      if (!pending.delete(requestId)) return;
+      reject(new Error('宿主没有响应 ' + key));
+    }, 5000);
+  });
+
+  addEventListener('message', event => {
+    const data = event.data;
+    if (!data) return;
+    if (data.type === 'lumen:init') {
+      document.getElementById('title').textContent =
+        'E2E Demo 页面 · ' + data.plugin.id + ' v' + data.plugin.version;
+      return;
+    }
+    if (data.type !== 'lumen:data') return;
+    const slot = pending.get(data.requestId);
+    if (!slot) return;
+    pending.delete(data.requestId);
+    if (data.ok) slot.resolve(data.data);
+    else slot.reject(new Error(String(data.error ?? data.data ?? '读取失败')));
+  });
+
+  const loadSelf = async () => {
+    try {
+      const self = await ask('self');
+      document.getElementById('self').textContent =
+        '插件 ' + self.id + ' · ' + self.name + ' · v' + self.version;
+    } catch (cause) { ensureError(cause.message); }
+  };
+
+  const loadSessions = async () => {
+    try {
+      const sessions = await ask('sessions');
+      const list = document.getElementById('e2e-sessions');
+      list.replaceChildren(...sessions.map(session => {
+        const item = document.createElement('li');
+        item.dataset.id = session.id;
+        item.dataset.pinned = session.pinned ? '1' : '0';
+        const title = document.createElement('b');
+        title.textContent = session.title || '（无标题）';
+        item.append(title, ' · ' + session.messageCount + ' 条消息');
+        return item;
+      }));
+      if (!sessions.length) {
+        const empty = document.createElement('li');
+        empty.className = 'muted';
+        empty.textContent = '还没有会话';
+        list.append(empty);
+      }
+    } catch (cause) { ensureError(cause.message); }
+  };
+
+  const loadStats = async () => {
+    try {
+      const stats = await ask('stats');
+      const host = document.getElementById('e2e-stats');
+      const rate = Number(stats.cacheHitRate) || 0;
+      host.dataset.requests = String(stats.requests ?? 0);
+      host.dataset.cacheHit = String(rate);
+      host.textContent = '请求 ' + (stats.requests ?? 0) + ' 次 · 命中率 ' + (rate * 100).toFixed(1) + '%';
+    } catch (cause) { ensureError(cause.message); }
+  };
+
+  loadSelf();
+  loadSessions();
+  loadStats();
 </script>
+</body>
+</html>
 HTML
 curl -fsS -X POST "$BASE/plugins/scan" | grep -q '"id":"e2edemo"' && ok "扫描到插件 e2edemo" || die "插件播种失败"
 
@@ -209,7 +313,7 @@ printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "f
 printf '\n\033[1m播种：通过 %d 项，失败 %d 项\033[0m\n' "$PASS" "$FAIL"
 
 # ---------- 浏览器 ----------
-say "真实浏览器：十二个页面"
+say "真实浏览器：十四个页面"
 CHROME_ARGS=(--base "$BASE_URL" --out "$OUT" --market-repo "$MARKET_REPO")
 [[ -n "${CHROME_BIN:-}" ]] && CHROME_ARGS+=(--chrome "$CHROME_BIN")
 set +e

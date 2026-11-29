@@ -200,9 +200,11 @@ async function openPage(port, url) {
   return { cdp, targetId: target.id };
 }
 
-async function evaluate(cdp, expression) {
+async function evaluate(cdp, expression, contextId) {
   const result = await cdp.send('Runtime.evaluate', {
     expression, awaitPromise: true, returnByValue: true, userGesture: true,
+    // 不传 contextId 就是页面主世界；传的是 Page.createIsolatedWorld 建出来的子帧世界。
+    ...(contextId ? { contextId } : {}),
   });
   if (result.exceptionDetails) {
     const detail = result.exceptionDetails.exception?.description ?? result.exceptionDetails.text ?? '未知异常';
@@ -223,11 +225,11 @@ async function waitForDom(cdp, timeout = 15000) {
 }
 
 /** 数据是异步拉的：轮询断言表达式，直到全部通过或超时，返回最后一次快照。 */
-async function pollChecks(cdp, expression, timeout = 15000) {
+async function pollChecks(cdp, expression, timeout = 15000, contextId) {
   const deadline = Date.now() + timeout;
   let snapshot = { checks: [] };
   while (true) {
-    const value = await evaluate(cdp, expression);
+    const value = await evaluate(cdp, expression, contextId);
     if (value && Array.isArray(value.checks)) {
       snapshot = value;
       if (value.checks.length > 0 && value.checks.every(check => check.pass)) return snapshot;
@@ -235,6 +237,40 @@ async function pollChecks(cdp, expression, timeout = 15000) {
     if (Date.now() >= deadline) return snapshot;
     await sleep(250);
   }
+}
+
+/**
+ * 在帧树里深度找第一个满足条件的帧（含主帧）。
+ * 插件页 iframe 没有 allow-same-origin：宿主 JS 读不到它的 document，
+ * 但它仍是同一渲染进程里的子帧，所以 CDP 的 Page.getFrameTree 能列出、Page.createIsolatedWorld 能进。
+ */
+function findFrame(node, predicate) {
+  if (!node) return undefined;
+  if (node.frame && predicate(node.frame)) return node.frame;
+  for (const child of node.childFrames ?? []) {
+    const found = findFrame(child, predicate);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/** 等插件页 iframe 出现在帧树里，并在它的文档上开一个隔离世界（DOM 与主世界共享，命名空间独立）。 */
+async function attachPluginFrame(cdp, frameUrlPart, timeout = 10000) {
+  const deadline = Date.now() + timeout;
+  let last = '';
+  while (Date.now() < deadline) {
+    const { frameTree } = await cdp.send('Page.getFrameTree');
+    const frame = findFrame(frameTree, item => (item.url || '').includes(frameUrlPart));
+    if (frame) {
+      const world = await cdp.send('Page.createIsolatedWorld', {
+        frameId: frame.id, worldName: 'lumen-e2e-bridge',
+      });
+      return { frame, contextId: world.executionContextId };
+    }
+    last = JSON.stringify(frameTree).slice(0, 300);
+    await sleep(150);
+  }
+  throw new Error(`10 秒内没有在帧树里找到 ${frameUrlPart}（最后帧树：${last}）`);
 }
 
 /** 点第一个文案包含 label 且未被禁用的按钮；点不到（还没渲染 / 正忙）返回 false，由调用方下一轮重试。 */
@@ -266,7 +302,7 @@ async function attachBrowserEvents(endpoint) {
   return { downloads, behaviorError, close: () => cdp.close() };
 }
 
-// ---------- 十二个页面的断言 ----------
+// ---------- 十四个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
 // 需要 CDP 事件（下载、文件选择器）的页面另带 after({ cdp, downloads })，返回额外断言。
 const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version: '' }) => [
@@ -430,6 +466,78 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         choosers.length
           ? `fileChooserOpened mode=${choosers[0].mode} · accept="${input?.accept ?? ''}"${input?.hidden ? ' · hidden，由按钮触发' : ''}`
           : (interceptError || (input ? `文件选择器没打开（input accept="${input.accept}"）` : 'DOM 里没有 input[type=file]')));
+      return checks;
+    },
+  },
+  {
+    // 插件页面桥：宿主 iframe 是 sandbox="allow-scripts" 的不透明源，宿主 JS 读不到它的 document，
+    // 所以主世界只负责开抽屉 + 宿主侧断言；页面内部（#e2e-sessions / #e2e-stats / #e2e-error）
+    // 由 after 里的 Page.getFrameTree + Page.createIsolatedWorld 拿子帧上下文再断言。
+    key: 'plugin-page-bridge',
+    path: '/settings',
+    title: '设置页 · 插件页面桥',
+    timeout: 20000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '插件');
+      add('设置页有「插件」选项卡', !!tab);
+      if (tab && !tab.classList.contains('selected')) tab.click();
+      const memory = window.__e2eBridge || (window.__e2eBridge = { clicked: 0 });
+      const frame = () => document.querySelector('.plugin-page-frame');
+      const pageButton = [...document.querySelectorAll('button')].find(node => (node.textContent || '').includes('示例页面'));
+      add('插件卡片出现「示例页面」按钮', !!pageButton);
+      // 抽屉是异步挂载的：没开就点一次；1.5 秒还没开再补点一次，避免一次点击落空后干等。
+      if (pageButton && !frame() && Date.now() - memory.clicked > 1500) {
+        memory.clicked = Date.now();
+        pageButton.click();
+      }
+      const open = frame();
+      add('插件页抽屉打开 iframe', !!open, open ? '' : '还没有 .plugin-page-frame');
+      add('iframe 的 sandbox 是 allow-scripts（无 same-origin）',
+        !!open && open.getAttribute('sandbox') === 'allow-scripts',
+        open ? open.getAttribute('sandbox') : '');
+      const bridge = document.querySelector('.plugin-page-bridge');
+      add('宿主桥已收到过 lumen:request（data-bridge=ready）',
+        !!bridge && bridge.getAttribute('data-bridge') === 'ready',
+        bridge ? bridge.textContent : '没有桥状态');
+      return { checks };
+    })()`,
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      try {
+        const { frame, contextId } = await attachPluginFrame(cdp, '/api/plugins/e2edemo/pages/overview');
+        add('CDP 帧树找到插件页子帧', true, frame.id + ' · ' + frame.url);
+        add('在子帧里开到隔离世界', Number.isInteger(contextId), 'contextId=' + contextId);
+        const snapshot = await pollChecks(cdp, `(() => {
+          const checks = [];
+          const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+          const text = node => (node?.textContent || '').replace(/\\s+/g, ' ').trim();
+          const error = document.querySelector('#e2e-error');
+          add('子帧里没有 #e2e-error（self / sessions / stats 三个请求都成功）', !error, error ? text(error) : '');
+          const items = [...document.querySelectorAll('#e2e-sessions li')];
+          const titles = items.map(item => text(item));
+          add('会话列表至少 1 条', items.length >= 1, items.length + ' 条');
+          add('每条会话项都有 data-id', items.length > 0 && items.every(item => (item.dataset.id || '').length > 0),
+            items.map(item => item.dataset.id || '(空)').join(' / ') || '没有会话项');
+          add('会话项文本非空且含播种会话标题 e2e', titles.some(title => title.includes('e2e')),
+            titles.join(' / ') || '没有会话项');
+          const stats = document.querySelector('#e2e-stats');
+          const requests = stats?.dataset.requests ?? '';
+          const hit = stats?.dataset.cacheHit ?? '';
+          add('#e2e-stats 的 data-requests 是数字且 ≥ 1', /^\\d+$/.test(requests) && Number(requests) >= 1,
+            requests || '缺失');
+          add('#e2e-stats 的 data-cache-hit 是数字', /^\\d+(\\.\\d+)?$/.test(hit), hit || '缺失');
+          add('统计文本是「请求 N 次 · 命中率 P%」', /请求 \\d+ 次 · 命中率 \\d+(\\.\\d+)?%/.test(text(stats)),
+            text(stats) || '缺失');
+          return { checks };
+        })()`, 15000, contextId);
+        checks.push(...(snapshot.checks ?? []));
+        if (!snapshot.checks?.length) checks.push({ name: '子帧 DOM 断言', pass: false, detail: '隔离世界没有返回 checks' });
+      } catch (error) {
+        add('跨 iframe DOM 断言', false, error.message);
+      }
       return checks;
     },
   },
