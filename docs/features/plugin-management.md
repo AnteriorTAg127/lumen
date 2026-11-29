@@ -347,11 +347,34 @@ composer 的补全很克制：输入框以 `/` 开头且**还没打空格**时�
 - `cargo test --workspace` 456 项；`crates/lumen-plugins/tests/commands.rs` 11 例（清单解析、非法 name/未声明 tool/重复与超限被拒、重名先到先得、`run_command` 命中/未命中/工具报错、`text`+`args` 切分，以及参数模板的解析/非法与重复/超过 8 个被拒）与 `crates/lumen-agent/tests/plugin_commands.rs` 5 例（`/hello 世界` 时 mock provider 的请求计数为 **0**、助手消息是工具输出、usage 全 0；`/unknown` 与正文里的 `/api/commands` 都走模型；`/deploy staging 2` 的具名映射与多给词、少参数回用法行且仍 0 请求）；
 - smoke 274 项：`GET /api/commands` 列出 fixture 的 `hello`、`lumen plugin commands` 输出含 `/hello`、发 `/hello` 后会话里出现插件写的助手消息、该轮 `lifetime.promptTokens` 增量为 0；参数模板再验 `args` 数组、`/deploy staging 2` 的入参写进助手消息、`/deploy staging` 回用法行。
 
+## 四之九、能力授权：签发在安装期，生效在加载期
+
+市场那层「申请 `http` 要先确认」只覆盖了**一条安装路径**：本地目录安装、`lumen plugin install`、
+装完直接改磁盘上的 `plugin.toml` 再重载，都能绕过那次点击。所以权威点不在安装期，而在
+**宿主加载/启用期**——清单声明的是「申请」，`plugin_grants` 表里记的才是「授权」：
+
+| 能力 | 级别 | 默认 | 未授权时 |
+| --- | --- | --- | --- |
+| `http` | 风险 | 不授予 | `status = blocked`：工具/指令/钩子不注册，`/pages` 409 |
+| `kv` / `log` / `time` | 常规 | 首次加载自动授予（留一条 `auto` 审计） | 只在被显式撤销后拦，撤销后不会再被「默认」补回来 |
+
+闸门插在 `HostInner::sync_one` 里、依赖与成环判定之后、`LoadedPlugin::open` 之前：
+`status="blocked"` + `last_error = "需要授权：http（到「插件」页授权后重载，或用 \`lumen plugin grant <id> http\` 授权）"`。
+授权/撤销都走 `POST /api/plugins/{id}/grants`，成功即**就地重载该插件**，不用重启进程；
+正在跑的那一次工具调用不打断，下一次调用由 `check_permission` 拦住。
+
+`lumen-plugins` 不认识 `lumen-store`（依赖方向要保持），所以宿主只依赖一个
+`GrantResolver` trait，`StoreGrants` 实现放在 `lumen-api`（读 store + 200ms 缓存），
+`lumen-server` 复用同一条 `plugins_bridge::new`。细节、v8 迁移的 SQL 与「为什么不放在安装期」
+写在 [`plugin-capability-grants.md`](plugin-capability-grants.md)。
+
 ## 四之二、市场：装了才校验已经太晚
 
 仓库 = 一个含 `index.json` 的目录，条目里带 `sha256`、`min_lumen`、权限与工具清单。
 条目还带 `pages`、`hooks`、`tools`（数量）与 `dependencies`，市场面板在安装前就列出能力徽标（网络为红色）与页面名；
 申请 `http` 的条目额外显示「可请求任意 http(s) 地址，包括 127.0.0.1 和内网」，点安装/升级要先过一层「仍要安装」确认。
+注意这层确认只管市场这一条路径：装完真正生效与否由加载期的能力授权闸门决定（见下一节
+「能力授权：签发在安装期，生效在加载期」），本地目录/CLI/改磁盘清单都绕不过去。
 安装前 `registry::verify_entry` 逐项核对（id/version 与清单一致、摘要一致、`min_lumen` ≤ 当前版本），
 任何一项不合就 400 并说明原因；装进来之后宿主加载时还会再比一次 `min_lumen`，不满足就标 `error`
 而不是静默跑起来。前端「插件市场」面板展示 `installed` 与 `compatible` 两个标记，

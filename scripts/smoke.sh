@@ -132,6 +132,43 @@ else
   ok "跳过插件调用（未构建 hello.wasm）"
 fi
 
+# 能力授权闸门：装了声明 `http` 的插件但没授权 → 扫得出来但 blocked、工具不注册；
+# 授权即生效（不用重启进程），撤销立刻回到 blocked。
+say "插件能力授权"
+NET_DIR="$DATA_DIR/plugins/netdemo"
+mkdir -p "$NET_DIR"
+cat > "$NET_DIR/plugin.toml" <<'TOML'
+id = "netdemo"
+name = "网络演示"
+version = "0.1.0"
+description = "冒烟用：声明 http 但默认不授予"
+wasm = "hello.wasm"
+permissions = ["http", "kv"]
+
+[[tools]]
+name = "netdemo_ping"
+description = "探针（未授权时不该注册）"
+read_only = true
+dangerous = false
+parameters = { type = "object", properties = {}, required = [] }
+TOML
+if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
+  cp "$PLUGIN_SRC/hello.wasm" "$NET_DIR/hello.wasm"
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null
+  check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/netdemo" | json 'd["status"]')" \
+    "blocked" "声明 http 未授权时状态为 blocked"
+  check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/netdemo/grants" | json '"http" in d["pending"]')" \
+    "True" "grants.pending 含 http"
+  check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/netdemo/grants" \
+    -H 'content-type: application/json' -d '{"capability":"http","grant":true}' | json 'd["plugin"]["status"]')" \
+    "loaded" "授权 http 后立即 loaded"
+  check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/netdemo/grants" \
+    -H 'content-type: application/json' -d '{"capability":"http","grant":false}' | json 'd["plugin"]["status"]')" \
+    "blocked" "撤销 http 后再次 blocked"
+else
+  ok "跳过能力授权（未构建 hello.wasm）"
+fi
+
 # 插件斜杠指令（AstrBot「Star 注册命令」的对等物）：`/hello 参数` 直接跑插件工具，
 # 一个模型请求都不发。这里只看三件能稳定断言的事实：接口列得出来、CLI 列得出来、
 # 发 `/hello` 之后助手消息来自插件且统计里的 promptTokens 不增长。

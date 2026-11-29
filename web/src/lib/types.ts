@@ -162,6 +162,30 @@ export interface PluginPermissionSummary {
   network: boolean;
 }
 
+/**
+ * 能力授权视图：`GET /api/plugins/{id}/grants`。
+ *
+ * `declared` 是清单声明的、`granted` 是宿主真的会放行的、`pending` 是两者之差——
+ * 只要 `pending` 非空，插件就是 `blocked`（工具与页面都不生效）。
+ */
+export interface PluginGrants {
+  id: string;
+  declared: string[];
+  granted: string[];
+  pending: string[];
+}
+/** 列表端点的一行：授权视图 + 该插件当前状态。 */
+export interface PluginGrantRow extends PluginGrants { status: string }
+export interface PluginGrantList { items: PluginGrantRow[] }
+/** `POST /api/plugins/{id}/grants` 的返回：改动后的插件与它的新授权视图。 */
+export interface PluginGrantResult { id: string; plugin: PluginInfo; grants: PluginGrants }
+/** 一次授予/撤销的审计事件；`action` 为 `auto` 的是「常规能力首次落库」。 */
+export interface PluginGrantEvent {
+  id: number; pluginId: string; capability: string;
+  action: 'grant' | 'revoke' | 'auto'; at: IsoUtc; note: string | null;
+}
+export interface PluginGrantEvents { id: string; events: PluginGrantEvent[] }
+
 /** 插件页面桥 `sessions` 键的返回项：只有元数据，没有消息内容，也没有 `meta`。 */
 export type PluginPageSession = Pick<Session, 'id' | 'title' | 'messageCount' | 'updatedAt' | 'pinned'> & { archived: boolean };
 /** 插件页面桥 `stats` 键的返回：全局累计的只读聚合数字。 */

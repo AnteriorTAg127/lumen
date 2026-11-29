@@ -72,6 +72,8 @@
 .plugins-dot[data-status='disabled'] { background: var(--dim); opacity: .55; }
 .plugins-dot[data-status='error'] { background: var(--danger); opacity: 1; box-shadow: 0 0 7px color-mix(in srgb, var(--danger) 52%, transparent); }
 .plugins-dot[data-status='installed'], .plugins-dot[data-status='unloaded'] { background: var(--accent-alt); opacity: .8; }
+/* `blocked`：清单申请了风险能力、还没授权。和 error 用同一个危险色，但文案是「待授权」。 */
+.plugins-dot[data-status='blocked'] { background: var(--danger); opacity: 1; box-shadow: 0 0 7px color-mix(in srgb, var(--danger) 52%, transparent); }
 
 .plugins-badge {
   display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
@@ -307,3 +309,37 @@
 .plugins-graph-missing ul { display: grid; gap: 3px; margin: 0; padding: 0; list-style: none; }
 .plugins-graph-missing li { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
 .plugins-graph-missing code { color: var(--text); font: 11px var(--mono); }
+
+/* ---------------------------------------------------------------- 能力授权卡片 */
+.grants { display: grid; gap: 10px; }
+.grants-alert {
+  display: flex; align-items: flex-start; gap: 7px; margin: 0; padding: 8px 10px;
+  border-radius: 10px; border: 1px solid color-mix(in srgb, var(--danger) 38%, var(--line));
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+  color: var(--text); font-size: 12px; line-height: 1.55;
+}
+.grants-alert svg { flex: 0 0 auto; margin-top: 1px; color: var(--danger); }
+.grants-alert code { font-family: var(--mono); color: var(--danger); }
+.grants-list { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.grants-row {
+  display: grid; grid-template-columns: 62px minmax(0, 1fr) auto auto; align-items: center; gap: 10px;
+  padding: 7px 2px; border-bottom: 1px solid var(--soft-line, var(--line)); font-size: 12px;
+}
+.grants-row:last-child { border-bottom: none; }
+.grants-name { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
+.grants-hint { min-width: 0; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.grants-badge {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  border: 1px solid var(--line); background: color-mix(in srgb, var(--field), transparent 20%);
+  font-size: 10.5px; white-space: nowrap; color: var(--muted);
+}
+.grants-badge.is-granted { color: var(--green); border-color: color-mix(in srgb, var(--green) 42%, var(--line)); background: color-mix(in srgb, var(--green) 8%, var(--surface)); }
+.grants-badge.is-default { color: var(--accent-alt); border-color: color-mix(in srgb, var(--accent-alt) 38%, var(--line)); background: color-mix(in srgb, var(--accent-alt) 8%, var(--surface)); }
+.grants-badge.is-pending { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); background: color-mix(in srgb, var(--danger) 9%, var(--surface)); }
+.grants-row .plugins-button.is-primary { border-color: color-mix(in srgb, var(--accent) 48%, var(--line)); color: var(--text); background: color-mix(in srgb, var(--accent) 12%, var(--surface)); }
+@media (max-width: 720px) {
+  .grants-row { grid-template-columns: 1fr auto; grid-template-areas: 'name badge' 'hint hint' 'action action'; }
+  .grants-name { grid-area: name; } .grants-badge { grid-area: badge; justify-self: end; }
+  .grants-hint { grid-area: hint; }
+  .grants-row .plugins-button { grid-area: action; justify-self: start; }
+}

@@ -76,6 +76,7 @@
 pub mod abi;
 pub mod bundle;
 pub mod config_history;
+pub mod grants;
 pub mod hooks;
 pub mod host;
 pub mod lint;
@@ -89,6 +90,10 @@ pub use abi::{HOST_ERR, HOST_NEED_CAPACITY, MAX_RESULT_BYTES};
 pub use config_history::{
     export_versions, export_versions_with_secrets, import_versions, list_versions, read_version,
     rollback, ConfigVersion, MAX_VERSIONS,
+};
+pub use grants::{
+    blocked_message, declared_known, declared_of, default_granted, is_risky, DefaultGrants,
+    GrantResolver, GrantView, DEFAULT_CAPABILITIES, RISKY_CAPABILITIES,
 };
 pub use hooks::{
     collect_turn_notes, current_host, run_tool_after, run_tool_before, run_turn_after,
@@ -108,5 +113,5 @@ pub use registry::{
     resolve_order_nodes, satisfies, ConstraintError, DependencyGap, DependencyNode, Graph,
     RegistryEntry, RegistryIndex, VersionConstraint,
 };
-pub use runtime::{build_engine, LoadedPlugin, DEFAULT_CALL_TIMEOUT, FUEL_PER_CALL};
+pub use runtime::{build_engine, HostContext, LoadedPlugin, DEFAULT_CALL_TIMEOUT, FUEL_PER_CALL};
 pub use tool::PluginTool;

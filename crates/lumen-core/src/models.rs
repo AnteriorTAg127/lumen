@@ -1100,6 +1100,22 @@ pub struct PluginInfo {
     pub updated_at: String,
 }
 
+/// 一条能力授权事件（`plugin_grant_events` 的一行）。
+///
+/// 只追加不改写：`action` 取 `grant`（用户在界面/CLI 授予）、`revoke`（撤销）
+/// 或 `auto`（首次加载自动授予常规能力）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginGrantEvent {
+    pub id: i64,
+    pub plugin_id: String,
+    pub capability: String,
+    pub action: String,
+    pub at: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // 审批
 // ---------------------------------------------------------------------------

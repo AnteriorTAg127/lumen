@@ -14,7 +14,6 @@ use lumen_api::AppState;
 use lumen_core::config::{resolve_workspace_path, AppConfig};
 use lumen_core::Result;
 use lumen_mcp::McpManager;
-use lumen_plugins::PluginHost;
 use lumen_store::Store;
 use lumen_tools::ToolRegistry;
 use tracing_subscriber::EnvFilter;
@@ -164,7 +163,8 @@ async fn run(cli: Cli) -> Result<()> {
     tracing::info!(network = %network_note, "出网配置");
 
     // 2) 插件宿主 + 扫描
-    let plugins = PluginHost::new(store.clone(), config.clone())?;
+    // 能力授权落在加载期：宿主通过 StoreGrants 查 `plugin_grants`（见 docs/features/plugin-capability-grants.md）。
+    let plugins = lumen_api::plugins_bridge::new(&store, &config)?;
     let plugin_infos = match plugins.scan().await {
         Ok(list) => list,
         Err(err) => {

@@ -30,6 +30,11 @@ const CAPABILITIES: readonly CapabilitySpec[] = [
 
 const KNOWN = new Set<string>(CAPABILITIES.map(capability => capability.key));
 
+/** 能力的一句话说明：授权卡片与审计矩阵共用，避免两处各写一份越写越偏。 */
+export function capabilityHint(capability: string): string {
+  return CAPABILITIES.find(item => item.key === capability)?.hint ?? '宿主不认识的能力，不会被授予。';
+}
+
 /** 清单里的 `permissions` 是字符串数组；`null` / `{}`（老数据、mock）一律当没申请。 */
 export function capabilitiesOf(plugin: PluginInfo): { known: PluginCapability[]; other: string[] } {
   const raw: unknown = plugin.permissions;
@@ -56,8 +61,8 @@ export function summarizePermissions(plugins: PluginInfo[]): PluginPermissionSum
 /**
  * 权限审计面板。
  *
- * 只读：权限由插件清单声明、宿主按白名单放行，界面能做的是「让用户看清谁申请了什么」，
- * 所以这里不提供勾选框，改权限的正确路径是改 `plugin.toml` 再重载。
+ * 只读：这一屏回答「谁申请了什么」。真要授予/撤销去详情里的「能力授权」卡片，
+ * 那里写的是 `plugin_grants` 表（持久化），授权后宿主会就地重载该插件。
  */
 export function PermissionAudit({ plugins, selectedId }: { plugins: PluginInfo[]; selectedId?: string }): JSX.Element {
   const summary = summarizePermissions(plugins);
@@ -70,7 +75,7 @@ export function PermissionAudit({ plugins, selectedId }: { plugins: PluginInfo[]
     <header className="plugins-card-head">
       <div>
         <h2>权限审计</h2>
-        <p>下面这些能力只能由插件清单声明、宿主按白名单放行。这一屏是只读的：要收权限就改插件的 <code>plugin.toml</code> 再重载。</p>
+        <p>下面这些能力只能由清单声明，放不放行由宿主的授权闸门决定。这一屏只读；要授予或撤销，去右侧详情的「能力授权」卡片。</p>
       </div>
       <div className="permission-summary">
         <span className={`permission-pill${network.length ? ' is-network' : ''}`}>

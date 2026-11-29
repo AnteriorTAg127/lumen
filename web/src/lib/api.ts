@@ -8,7 +8,8 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketIndex, MarketInstallResult, Persona, PersonaInput, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGraph, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView, Provider, ProviderKind,
+  InstallOrderResult, MarketIndex, MarketInstallResult, Persona, PersonaInput, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView,
+  Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
   StatsReport, ToolCallInput,
@@ -266,6 +267,16 @@ export const api = {
   ),
   /** 依赖图：节点 / 边 / 拓扑序 / 环 / 缺依赖，插件页的「依赖关系」卡片只吃这一份。 */
   pluginGraph: () => via(() => get<PluginGraph>('/plugins/graph'), () => mock.pluginGraph()),
+  /** 能力授权：一次拿全部插件的 declared / granted / pending（列表按 `pending` 标「待授权」）。 */
+  pluginGrants: () => via(() => get<PluginGrantList>('/plugins/grants'), mock.pluginGrants),
+  pluginGrant: (id: string) => via(() => get<PluginGrants>(`/plugins/${segment(id)}/grants`), () => mock.pluginGrant(id)),
+  /** 授予/撤销一项能力：后端会就地重载该插件，返回它的新状态与授权视图。 */
+  setPluginGrant: (id: string, capability: string, grant: boolean) => via(
+    () => post<PluginGrantResult>(`/plugins/${segment(id)}/grants`, { capability, grant }),
+    () => mock.setPluginGrant(id, capability, grant),
+  ),
+  /** 最近 50 条授予/撤销事件（`auto` 是常规能力首次落库，不是你点的）。 */
+  pluginGrantEvents: (id: string) => via(() => get<PluginGrantEvents>(`/plugins/${segment(id)}/grants/events`), () => mock.pluginGrantEvents(id)),
   exportPlugins: (secrets = false) => via(() => get<PluginBundle>(`/plugins/export${secrets ? '?secrets=true' : ''}`), () => mock.exportPlugins(secrets)),
   importPlugins: (bundle: PluginBundle, dryRun = false) => via(() => post<PluginImportReport>('/plugins/import', { bundle, dryRun }), () => mock.importPlugins(bundle, dryRun)),
   pluginPages: (id: string) => via(() => get<PluginPagesView>(`/plugins/${segment(id)}/pages`), () => mock.pluginPages(id)),

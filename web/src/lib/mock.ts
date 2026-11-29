@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGraph, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -94,6 +94,47 @@ const normalizePlugin = <T extends PluginInfo>(plugin: T): T => ({
   hooks: plugin.hooks ?? demoPluginHooks[plugin.id] ?? [],
   permissions: Array.isArray(plugin.permissions) ? plugin.permissions : demoPluginPermissions[plugin.id] ?? [],
 });
+/**
+ * 演示模式的能力授权：内存里记「显式授予」与「显式撤销」两组。
+ *
+ * 语义对齐后端（`crates/lumen-api/src/plugin_grants.rs`）：常规能力（`kv`/`log`/`time`）
+ * 默认授予、风险能力（`http`）默认不授予；撤销过的常规能力不会被「默认」补回来。
+ */
+const DEFAULT_CAPABILITIES = new Set(['kv', 'log', 'time']);
+type MockGrantState = { granted: Set<string>; revoked: Set<string>; events: PluginGrantEvent[] };
+const pluginGrantState = new Map<string, MockGrantState>();
+const grantState = (id: string): MockGrantState => {
+  const existing = pluginGrantState.get(id);
+  if (existing) return existing;
+  const created: MockGrantState = { granted: new Set(), revoked: new Set(), events: [] };
+  pluginGrantState.set(id, created);
+  return created;
+};
+const declaredOf = (plugin: PluginInfo): string[] => {
+  const raw = plugin.permissions;
+  return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === 'string' && item.trim() !== '') : [];
+};
+const grantsOf = (id: string): PluginGrants => {
+  const plugin = normalizePlugin(clone(find(db.plugins, id, '插件')));
+  const declared = declaredOf(plugin);
+  const state = grantState(id);
+  // 常规能力的默认授予在这里「懒落库」：读一次就补一条 auto 事件，和后端首次加载一致。
+  for (const capability of declared) {
+    if (DEFAULT_CAPABILITIES.has(capability) && !state.granted.has(capability) && !state.revoked.has(capability)) {
+      state.granted.add(capability);
+      state.events.unshift({ id: state.events.length + 1, pluginId: id, capability, action: 'auto', at: date(), note: '默认授予' });
+    }
+  }
+  const granted = declared.filter(capability => state.granted.has(capability));
+  return { id, declared, granted, pending: declared.filter(capability => !granted.includes(capability)) };
+};
+/** 列表/详情都要看到闸门的结果：pending 非空就是 blocked，别显示成「已加载」。 */
+const withGrantStatus = <T extends PluginInfo>(plugin: T): T => {
+  const view = grantsOf(plugin.id);
+  const status = view.pending.length ? 'blocked' : plugin.enabled ? (plugin.status === 'blocked' ? 'loaded' : plugin.status) : 'disabled';
+  return { ...plugin, status };
+};
+
 /** 演示用的指令清单：只从启用中的插件里取，按名字排序（与后端一致）。 */
 const demoPluginCommands: Record<string, Omit<PluginCommandInfo, 'plugin'>[]> = {
   hello: [{ name: 'hello', description: '打个招呼', tool: 'hello_greet' }],
@@ -345,8 +386,8 @@ export const mock = {
       .sort((left, right) => left.name.localeCompare(right.name)),
     pluginAvailable: true,
   }),
-  plugins: () => clone(db.plugins).map(normalizePlugin),
-  plugin: (id: string) => normalizePlugin(clone(find(db.plugins, id, '插件'))),
+  plugins: () => clone(db.plugins).map(normalizePlugin).map(withGrantStatus),
+  plugin: (id: string) => withGrantStatus(normalizePlugin(clone(find(db.plugins, id, '插件')))),
   installPlugin: (path: string) => {
     const id = path.trim().split(/[\\/]+/).filter(Boolean).at(-1)?.replace(/\.wasm$/i, '');
     if (!id) throw new Error('请填写插件安装路径');
@@ -386,6 +427,33 @@ export const mock = {
         { id: 'future', name: '未来插件', version: '9.0.0', description: '需要更新的宿主机', author: 'lumen', permissions: [], tools: 0, pages: [], hooks: [], minLumen: '99.0.0', sha256: '', path: 'future', installed: false, installedVersion: null, hasUpdate: false, compatible: false, signed: true, dependencies: {} as Record<string, string>, missingDependencies: [] },
       ],
     });
+  },
+  pluginGrants: (): PluginGrantList => ({
+    items: db.plugins.map(plugin => ({ ...grantsOf(plugin.id), status: withGrantStatus(normalizePlugin(clone(plugin))).status })),
+  }),
+  pluginGrant: (id: string) => grantsOf(id),
+  setPluginGrant: (id: string, capability: string, grant: boolean): PluginGrantResult => {
+    const plugin = normalizePlugin(clone(find(db.plugins, id, '插件')));
+    const declared = declaredOf(plugin);
+    if (!declared.includes(capability)) throw new Error(`插件 \`${id}\` 没有声明能力 \`${capability}\`，不能授权`);
+    const state = grantState(id);
+    const changed = grant ? !state.granted.has(capability) : state.granted.has(capability);
+    if (grant) { state.granted.add(capability); state.revoked.delete(capability); }
+    else { state.granted.delete(capability); state.revoked.add(capability); }
+    if (changed) {
+      const action = grant ? 'grant' : 'revoke';
+      state.events.unshift({ id: state.events.length + 1, pluginId: id, capability, action, at: date(), note: 'demo' });
+    }
+    const grants = grantsOf(id);
+    const updated = withGrantStatus(normalizePlugin(clone(plugin)));
+    const row = find(db.plugins, id, '插件');
+    Object.assign(row, { status: updated.status, updatedAt: date() });
+    persist('plugins', db.plugins);
+    return { id, plugin: updated, grants };
+  },
+  pluginGrantEvents: (id: string): PluginGrantEvents => {
+    find(db.plugins, id, '插件');
+    return { id, events: clone(grantState(id).events.slice(0, 50)) };
   },
   pluginGraph: (): PluginGraph => mockPluginGraph(),
   installOrder: () => {

@@ -153,6 +153,13 @@ impl Store {
                 .map_err(crate::db::db_err)?;
             conn.execute("DELETE FROM plugin_kv WHERE plugin_id = ?1", params![id])
                 .map_err(crate::db::db_err)?;
+            // 授权跟着插件走：卸载后同一 id 再装回来必须重新过一次闸门。
+            // 事件表不动——「谁在什么时候给过它网络权限」卸载后照样要能查。
+            conn.execute(
+                "DELETE FROM plugin_grants WHERE plugin_id = ?1",
+                params![id],
+            )
+            .map_err(crate::db::db_err)?;
             Ok(())
         })
         .await

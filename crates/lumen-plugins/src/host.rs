@@ -24,6 +24,8 @@
 //!
 //! - `loaded`：已实例化，工具可用；
 //! - `disabled`：用户手动禁用，不加载；
+//! - `blocked`：清单声明的风险能力还没被授权（`last_error` 说明缺哪一项），
+//!   不实例化、工具不注册、页面 409；授权后立刻重载即变 `loaded`；
 //! - `error`：加载失败，`last_error` 说明原因。
 //!
 //! # 超时
@@ -47,7 +49,8 @@ use lumen_core::{time, Error, Result};
 use lumen_store::Store;
 use lumen_tools::{ToolOutput, ToolRegistry};
 
-use crate::abi::DbRuntime;
+use crate::abi::{DbRuntime, Permissions};
+use crate::grants::{self, DefaultGrants, GrantResolver};
 use crate::manifest::{path_within, PluginManifest};
 use crate::runtime::{build_engine, LoadedPlugin, DEFAULT_CALL_TIMEOUT};
 use crate::tool::PluginTool;
@@ -69,11 +72,25 @@ pub(crate) struct HostInner {
     /// 专用 tokio 运行时：插件调用发生在普通线程，用 `block_on` 访问异步存储层。
     runtime: Arc<DbRuntime>,
     loaded: RwLock<BTreeMap<String, Arc<LoadedPlugin>>>,
+    /// 能力授权查询口子。默认实现不落库（只按策略过滤），见 [`crate::grants`]。
+    grants: Arc<dyn GrantResolver>,
 }
 
 impl PluginHost {
     /// 只构造宿主对象，不扫描、不加载。`plugins_dir` 不存在时会创建。
+    ///
+    /// 用默认的 [`DefaultGrants`]：常规能力生效，风险能力（`http`）一律未授权。
+    /// 需要持久化授权的调用方改用 [`PluginHost::with_grants`]。
     pub fn new(store: Store, config: AppConfig) -> Result<Arc<Self>> {
+        Self::with_grants(store, config, Arc::new(DefaultGrants))
+    }
+
+    /// 同 [`PluginHost::new`]，但由调用方提供授权查询实现（服务侧读存储 + 缓存）。
+    pub fn with_grants(
+        store: Store,
+        config: AppConfig,
+        grants: Arc<dyn GrantResolver>,
+    ) -> Result<Arc<Self>> {
         let plugins_dir = config.plugins_dir.clone();
         std::fs::create_dir_all(&plugins_dir).map_err(|e| {
             Error::config(format!("创建插件目录 {} 失败: {e}", plugins_dir.display()))
@@ -87,6 +104,7 @@ impl PluginHost {
                 engine: build_engine(),
                 runtime,
                 loaded: RwLock::new(BTreeMap::new()),
+                grants,
             }),
         });
         // 登记给钩子调用方（agent 回合拿不到宿主引用，见 `crate::hooks::current_host`）。
@@ -136,6 +154,74 @@ impl PluginHost {
     /// 卸载全部内存实例后重新扫描。
     pub async fn reload(&self) -> Result<Vec<PluginInfo>> {
         self.inner.reload().await
+    }
+
+    /// 只重载一个插件：清掉内存实例 → 重新同步它的目录。
+    ///
+    /// 授权/撤销之后走这里——不用全量扫描，也就不用重启进程。
+    /// 插件目录已经不在时返回 not_found（DB 里的记录留给 `scan` 的 `prune_stale`）。
+    pub async fn reload_one(&self, id: &str) -> Result<PluginInfo> {
+        self.inner.reload_one(id).await
+    }
+
+    /// 该插件当前的授权视图（声明 / 已授权 / 待授权），按策略过滤掉未知能力。
+    ///
+    /// resolver 出错时按「什么都没授予」处理，界面会看到整份 `pending`——
+    /// 这比悄悄显示「已授权」安全。
+    pub async fn grant_view(&self, plugin: &PluginInfo) -> crate::grants::GrantView {
+        let declared = grants::declared_of(plugin);
+        let granted = match self.inner.grants.granted(&plugin.id, &declared).await {
+            Ok(granted) => granted,
+            Err(e) => {
+                tracing::warn!(plugin = %plugin.id, error = %e, "读取能力授权失败");
+                Vec::new()
+            }
+        };
+        crate::grants::GrantView::new(plugin.id.clone(), declared, granted)
+    }
+
+    /// 授予/撤销一项能力，并**立刻重载**该插件（授权 = 生效，不用重启进程）。
+    ///
+    /// 只接受清单里声明过、宿主认识的能力；其它一律 `bad_request`——
+    /// 给没声明的能力授权没有任何效果，只会让人误以为放开了什么。
+    ///
+    /// 撤销不打断正在跑的工具调用：旧实例里的 `Permissions` 是加载时的快照，
+    /// 下次边界（重载 / 下一次调用）就按新集合判定。
+    pub async fn set_grant(
+        &self,
+        id: &str,
+        capability: &str,
+        grant: bool,
+        note: &str,
+    ) -> Result<(PluginInfo, crate::grants::GrantView)> {
+        let plugin = self.get(id).await?;
+        let declared = grants::declared_of(&plugin);
+        if !Permissions::is_known(capability) {
+            return Err(Error::bad_request(format!(
+                "插件 `{id}` 的能力 `{capability}` 不在宿主已知能力里（kv/time/http/log）"
+            )));
+        }
+        if !declared.iter().any(|c| c == capability) {
+            return Err(Error::bad_request(format!(
+                "插件 `{id}` 没有声明能力 `{capability}`，先改 plugin.toml 再重载"
+            )));
+        }
+        let changed = self
+            .inner
+            .grants
+            .set_grant(id, capability, grant, note)
+            .await?;
+        tracing::info!(plugin = %id, capability, grant, changed, "插件能力授权变更");
+        let info = match self.reload_one(id).await {
+            Ok(info) => info,
+            Err(e) => {
+                // 目录没了 / 重载失败：授权已经落库，至少把最新记录还回去。
+                tracing::warn!(plugin = %id, error = %e, "授权后重载插件失败");
+                self.get(id).await?
+            }
+        };
+        let view = self.grant_view(&info).await;
+        Ok((info, view))
     }
 
     /// 为每个已启用插件的每个工具生成 [`Tool`](lumen_tools::Tool) 适配器。
@@ -510,26 +596,54 @@ impl HostInner {
                 status = "error".to_string();
                 last_error = Some(problem);
             } else {
-                let base = self.make_info(m, &dir, true, "loaded", None, existing.as_ref());
-                let config = crate::manifest::load_values(&self.config.data_dir, &m.id)
-                    .unwrap_or_else(|err| {
-                        tracing::warn!(plugin = %m.id, error = %err, "读取插件配置失败，按空配置加载");
-                        serde_json::json!({})
-                    });
-                match LoadedPlugin::open(
-                    &self.engine,
-                    m.clone(),
-                    &dir,
-                    base,
-                    self.store.clone(),
-                    self.runtime.clone(),
-                    config,
-                ) {
-                    Ok(plugin) => loaded = Some(Arc::new(plugin)),
+                // 能力闸门：声明了风险能力但没被授权 → blocked，wasm 不实例化、
+                // 工具不注册、页面 409。常规能力由 resolver 自动授予（落一条 auto 事件）。
+                let declared = grants::declared_known(&m.id, &m.permissions);
+                match self.grants.granted(&m.id, &declared).await {
                     Err(e) => {
-                        tracing::warn!(plugin = %m.id, error = %e, "插件加载失败");
+                        // 闸门自己坏了：宁可少加载一个插件，也不静默放行。
                         status = "error".to_string();
-                        last_error = Some(e.to_string());
+                        last_error = Some(format!("读取能力授权失败: {e}"));
+                    }
+                    Ok(granted) => {
+                        let pending: Vec<String> = declared
+                            .iter()
+                            .filter(|cap| !granted.iter().any(|g| g == *cap))
+                            .cloned()
+                            .collect();
+                        if !pending.is_empty() {
+                            tracing::info!(
+                                plugin = %m.id,
+                                pending = %pending.join(","),
+                                "插件等待能力授权，暂不加载"
+                            );
+                            status = "blocked".to_string();
+                            last_error = Some(grants::blocked_message(&m.id, &pending));
+                        } else {
+                            // 交给 wasm 的是「授权集合」，不是清单——两道闸门用同一份事实。
+                            let permissions = Permissions::from_list(granted);
+                            let base =
+                                self.make_info(m, &dir, true, "loaded", None, existing.as_ref());
+                            let config = crate::manifest::load_values(&self.config.data_dir, &m.id)
+                                .unwrap_or_else(|err| {
+                                    tracing::warn!(plugin = %m.id, error = %err, "读取插件配置失败，按空配置加载");
+                                    serde_json::json!({})
+                                });
+                            let host = crate::runtime::HostContext {
+                                store: self.store.clone(),
+                                runtime: self.runtime.clone(),
+                                config,
+                                permissions,
+                            };
+                            match LoadedPlugin::open(&self.engine, m.clone(), &dir, base, host) {
+                                Ok(plugin) => loaded = Some(Arc::new(plugin)),
+                                Err(e) => {
+                                    tracing::warn!(plugin = %m.id, error = %e, "插件加载失败");
+                                    status = "error".to_string();
+                                    last_error = Some(e.to_string());
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -725,6 +839,18 @@ impl HostInner {
     async fn reload(&self) -> Result<Vec<PluginInfo>> {
         self.loaded.write().clear();
         self.scan().await
+    }
+
+    /// 单个插件的重载：只清它自己的实例再同步，其它插件不动。
+    async fn reload_one(&self, id: &str) -> Result<PluginInfo> {
+        self.loaded.write().remove(id);
+        let dir = self.plugins_dir.join(id);
+        if !dir.join("plugin.toml").is_file() {
+            // 目录没了：把内存清理干净，再交给调用方一个明确的 not_found。
+            self.loaded.write().remove(id);
+            return Err(Error::not_found(format!("插件 {id} 不存在")));
+        }
+        self.sync_one(&dir).await
     }
 
     fn make_info(

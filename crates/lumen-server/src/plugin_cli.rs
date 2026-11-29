@@ -23,6 +23,34 @@ pub enum PluginAction {
     },
     /// 查看插件详情
     Info { id: String },
+    /// 查看插件的能力授权：声明 / 已授权 / 待授权
+    Grants {
+        /// 插件 id
+        id: String,
+        /// 输出 JSON（字段与 `GET /api/plugins/{id}/grants` 一致）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 授予一项能力（写库并重载该插件；服务在跑时还需在界面点一次重载）
+    Grant {
+        /// 插件 id
+        id: String,
+        /// 能力：kv / time / http / log（必须是清单里声明过的）
+        capability: String,
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// 撤销一项能力（写库并重载该插件）
+    Revoke {
+        /// 插件 id
+        id: String,
+        /// 能力：kv / time / http / log
+        capability: String,
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// 安装插件（本地目录，或 --repo 指定的仓库里的 id）
     Install {
         /// 插件 id 或本地目录路径
@@ -744,7 +772,9 @@ fn run_hooks_try(
     // 先声明 guard：局部变量逆序析构，store / host 都关掉之后才删目录。
     let _guard = TempDirGuard(temp);
     let store = lumen_store::Store::open(temp_config.db_path()).map_err(|e| e.to_string())?;
-    let host = PluginHost::new(store, temp_config).map_err(|e| e.to_string())?;
+    // 试跑也过闸门：能力未授权时行为和真实加载一致（blocked → 未加载）。
+    let grants = lumen_api::plugin_grants::StoreGrants::new(store.clone());
+    let host = PluginHost::with_grants(store, temp_config, grants).map_err(|e| e.to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1137,6 +1167,85 @@ fn coerce_value(kind: &str, raw: &str) -> std::result::Result<serde_json::Value,
     }
 }
 
+/// 打印一个插件的能力授权表（`lumen plugin grants`）。
+fn print_grants(
+    host_dir: &Path,
+    id: &str,
+    plugin: &lumen_core::models::PluginInfo,
+    view: &lumen_plugins::GrantView,
+) {
+    println!("{} {}（{}）", plugin.name, plugin.version, plugin.status);
+    println!("  路径 {}", host_dir.display());
+    if view.declared.is_empty() {
+        println!("  （清单没有声明任何能力，闸门不会拦它）");
+    }
+    for cap in &view.declared {
+        let (flag, note) = if view.granted.iter().any(|c| c == cap) {
+            (
+                "✓",
+                if lumen_plugins::default_granted(cap) {
+                    "已授权（默认授予）"
+                } else {
+                    "已授权"
+                },
+            )
+        } else {
+            ("·", "待授权")
+        };
+        println!(
+            "  {flag} {:<6} {:<18} {}",
+            cap,
+            note,
+            describe_permission(cap)
+        );
+    }
+    if !view.pending.is_empty() {
+        println!(
+            "  待授权 {}：授权后才会加载（`lumen plugin grant {id} {}`）",
+            view.pending.join("、"),
+            view.pending[0]
+        );
+    }
+    let _ = id;
+}
+
+/// `lumen plugin grant|revoke` 的共同实现：写库 → 重载该插件 → 打印新状态。
+async fn run_set_grant(
+    host: &PluginHost,
+    id: &str,
+    capability: &str,
+    grant: bool,
+    json: bool,
+) -> std::result::Result<(), String> {
+    let (plugin, view) = host
+        .set_grant(id, capability, grant, "cli")
+        .await
+        .map_err(|e| e.to_string())?;
+    if json {
+        let payload = serde_json::json!({ "plugin": plugin, "grants": view });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{}能力 `{capability}` → 插件 `{id}`",
+        if grant { "已授予" } else { "已撤销" }
+    );
+    println!("  状态 {}", plugin.status);
+    if let Some(err) = plugin.last_error.as_deref() {
+        println!("  说明 {err}");
+    }
+    if !view.pending.is_empty() {
+        println!("  仍待授权 {}", view.pending.join("、"));
+    }
+    println!(
+        "  服务在跑时内存里的实例还没更新：到「插件」页点一次重载，或 `curl -X POST http://127.0.0.1:7787/api/plugins/reload`"
+    );
+    Ok(())
+}
+
 async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Result<(), String> {
     let store = lumen_store::Store::open(config.db_path()).map_err(|e| e.to_string())?;
     let sync = lumen_agent::sync::SyncService::new(
@@ -1144,7 +1253,9 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
         std::sync::Arc::new(config.clone()),
     );
     let conflict_store = store.clone();
-    let host = PluginHost::new(store, config.clone()).map_err(|e| e.to_string())?;
+    // 能力闸门读 `plugin_grants`：CLI 与服务共用一个实现（lumen_api::plugin_grants）。
+    let grants = lumen_api::plugin_grants::StoreGrants::new(store.clone());
+    let host = PluginHost::with_grants(store, config.clone(), grants).map_err(|e| e.to_string())?;
     // 先扫描一次，让「已装但库里没有」的目录也能被 list/info 看到。
     let _ = host.scan().await;
 
@@ -1182,6 +1293,29 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             }
             Ok(())
         }
+        PluginAction::Grants { id, json } => {
+            let plugin = host.get(&id).await.map_err(|e| e.to_string())?;
+            let view = host.grant_view(&plugin).await;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&view).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            print_grants(host.plugins_dir(), &id, &plugin, &view);
+            Ok(())
+        }
+        PluginAction::Grant {
+            id,
+            capability,
+            json,
+        } => run_set_grant(&host, &id, &capability, true, json).await,
+        PluginAction::Revoke {
+            id,
+            capability,
+            json,
+        } => run_set_grant(&host, &id, &capability, false, json).await,
         PluginAction::Info { id } => {
             let plugin = host.get(&id).await.map_err(|e| e.to_string())?;
             println!("{} {}", plugin.name, plugin.version);

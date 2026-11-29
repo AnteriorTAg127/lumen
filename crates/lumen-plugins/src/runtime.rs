@@ -30,7 +30,8 @@ use lumen_core::{Error, Result};
 use lumen_store::Store;
 
 use crate::abi::{
-    self, DbRuntime, HostState, HOST_ERR, MAX_ARGS_BYTES, MAX_OP_BYTES, MAX_RESULT_BYTES,
+    self, DbRuntime, HostState, Permissions, HOST_ERR, MAX_ARGS_BYTES, MAX_OP_BYTES,
+    MAX_RESULT_BYTES,
 };
 use crate::manifest::{path_within, PluginManifest};
 
@@ -60,6 +61,18 @@ struct PluginInstance {
     invoke: TypedFunc<(i32, i32, i32, i32), i64>,
 }
 
+/// 实例化插件时要交给 `HostState` 的那一份宿主侧上下文。
+///
+/// 单独成结构体有两个理由：`open` 的参数已经到了 clippy 的上限；更重要的是
+/// `permissions` 必须和 `store`/`config` 一起被看到——它是**授权后**的集合
+/// （能力闸门算出来的），不是清单原样，混在参数列表里最容易传错。
+pub struct HostContext {
+    pub store: Store,
+    pub runtime: Arc<DbRuntime>,
+    pub config: Value,
+    pub permissions: Permissions,
+}
+
 /// 一个已加载（实例化成功）的插件。
 ///
 /// 内部实例包在 `Mutex` 里：一次只跑一个调用（与 wasm 单实例语义一致），
@@ -76,14 +89,14 @@ impl LoadedPlugin {
     /// 编译并实例化插件。
     ///
     /// `dir` 必须已经规范化，wasm 路径必须落在 `dir` 内部。
+    /// `host.permissions` 是**授权后**的集合（不是清单原样）：能力闸门算出来的结果，
+    /// 交给 `HostState` 之后 `check_permission` 就以它为准。
     pub fn open(
         engine: &Engine,
         manifest: PluginManifest,
         dir: &Path,
         info: PluginInfo,
-        store: Store,
-        runtime: Arc<DbRuntime>,
-        config: Value,
+        host: HostContext,
     ) -> Result<Self> {
         let wasm_path = manifest.wasm_path(dir);
         if !path_within(dir, &wasm_path) {
@@ -112,10 +125,10 @@ impl LoadedPlugin {
 
         let state = HostState::new(
             manifest.id.clone(),
-            manifest.permissions(),
-            store,
-            runtime,
-            config,
+            host.permissions,
+            host.store,
+            host.runtime,
+            host.config,
         );
         let mut store = WasmStore::new(engine, state);
         store.limiter(|state: &mut HostState| &mut state.limits);

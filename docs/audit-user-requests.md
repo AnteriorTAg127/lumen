@@ -89,7 +89,7 @@ Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
 2. ~~**插件市场**~~：**已完成（0.13.0 + 0.16.0）**——本地目录与 http(s) 仓库、索引 sha256 + `min_lumen` 双重校验、加载期再拦版本不符；CLI 同样支持。
 3. ~~**插件页面扩展点**~~：**已完成（0.14.0）**——`[[pages]]` 声明、`text/html` + CSP `sandbox allow-scripts`、postMessage 白名单（`self`/`tools`/`config`），路径越界 404。
 4. ~~**Suno / Veo / 可灵官方协议**~~：**已完成（0.19.0）**——`GenProtocol` 五形状（OpenAi / MiniMax / Suno / Veo / Kling），`protocol_for` 判定表 + 20 例厂商回放；Veo 走 predictLongRunning + 下载 mp4、Suno 同步 `audio_url` 不等轮询、Kling 轮询 `task_status`。
-5. ~~**e2e 覆盖**~~：**已完成（0.17.0）**——`scripts/e2e-web.sh` 现覆盖 **19 个页面 158 项断言**（0.31.0，含独立插件页 `/plugins` 的清单选中/配置表单/权限审计危险色/预览浮层/侧栏高亮、聊天页 `/` 指令面板、插件市场签名三态、缺依赖禁用与依赖详情）：技能、模型、轨迹、统计、知识库、插件页、设置页·插件（配置表单渲染/密钥 password/`示例页面` iframe sandbox/宿主侧桥状态）、设置页·网络与代理（`.network-grid` 与「测一次」）、设置页·提供商/人设/Prompt 模板/关于、设置页·插件市场（索引、版本门槛、安装→卸载→重读）、插件状态导出（`Browser.downloadWillBegin`）与导入（`Page.fileChooserOpened`）。
+5. ~~**e2e 覆盖**~~：**已完成（0.17.0）**——`scripts/e2e-web.sh` 现覆盖 **21 个页面 178 项断言**（0.31.0，含独立插件页 `/plugins` 的清单选中/配置表单/权限审计危险色/预览浮层/侧栏高亮、聊天页 `/` 指令面板、插件市场签名三态、缺依赖禁用与依赖详情）：技能、模型、轨迹、统计、知识库、插件页、设置页·插件（配置表单渲染/密钥 password/`示例页面` iframe sandbox/宿主侧桥状态）、设置页·网络与代理（`.network-grid` 与「测一次」）、设置页·提供商/人设/Prompt 模板/关于、设置页·插件市场（索引、版本门槛、安装→卸载→重读）、插件状态导出（`Browser.downloadWillBegin`）与导入（`Page.fileChooserOpened`）。
 6. ~~**插件状态进入协作同步**~~：**已完成（0.18.0）**——同步包升级 `LMNSYNC2`，明文带 `kind`（`session` / `plugin-state`），`/api/sync/plugin-state/{export,import,push}` 三条端点 + `plugin sync export/import` CLI，密钥默认不随包走，`LMNSYNC1` 仍可读。
 7. ~~**CLI 覆盖**~~：**已补齐（0.17.0 / 0.18.0）**——`plugin config-get/config-set`、`plugin page list/export`、`plugin sync export/import` 全部有命令行入口，且与 HTTP 走同一条校验路径。
 
@@ -126,7 +126,8 @@ Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
 4. ~~**`sync_conflicts` 的历史数据没有压缩策略**~~：**已完成（0.22.0）**——`/conflicts/stats` + `/conflicts/prune`（pending 永不删、已裁决默认 30 天、`0` 只清 1 小时）+ CLI `sync stats/prune` + 协作页「清理已裁决」。
 5. ~~**插件冲突没在设置页就地展示**~~：**已完成（0.23.0）**——设置页插件区块直接列出待处理插件冲突，两栏对照 + 三个裁决按钮 + 409 人话提示，裁决后自动刷新。
 6. ~~**插件之间不能声明依赖**~~：**已完成（0.27.0）**——`[dependencies]` + 拓扑序 + 缺失拦截 + 安装回滚；签名链也已补（0.27.0）。
-7. **`target/debug` 仍在 70 G 量级**：靠删 `incremental` 与按 crate `cargo clean` 维持，没有自动化的磁盘看门（比如 CI 里不跑 debug 全量）。
+7. ~~**权限只在安装期警告**~~：**已完成（0.32.0）**——权威点移到加载/启用期：`http` 默认不授予、未授权即 `blocked`（工具/指令/钩子不注册、`/pages` 409），`kv`/`log`/`time` 首次加载自动授予并留 `auto` 审计；本地目录安装、`lumen plugin install`、改磁盘 `plugin.toml` 再重载都要过同一道闸门。`plugin_grants` + `plugin_grant_events`（schema v8）、`GET|POST /api/plugins/{id}/grants`、`lumen plugin grants|grant|revoke`、插件页「能力授权」卡片；见 [`docs/features/plugin-capability-grants.md`](features/plugin-capability-grants.md)。
+8. **`target/debug` 仍在 70 G 量级**：靠删 `incremental` 与按 crate `cargo clean` 维持，没有自动化的磁盘看门（比如 CI 里不跑 debug 全量）。
 | 0.31.0 | `v0.31.0-s7` | 插件指令参数模板（`args` 位置映射、少参回用法行、多参留在 `args`）；独立 `/plugins` 全宽页（详情 + 配置历史 + 钩子试跑 + 页面预览 + 市场 + 权限审计矩阵）；456 tests / 274 smoke / 158 e2e |
 
 ## 八、0.31.0 的复核：你说的每一条现在在哪

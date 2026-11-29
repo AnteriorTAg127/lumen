@@ -15,6 +15,7 @@ pub mod auth;
 pub mod error;
 pub mod market_remote;
 pub mod openapi;
+pub mod plugin_grants;
 pub mod plugins_bridge;
 pub mod routes;
 pub mod sse;

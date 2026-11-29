@@ -114,18 +114,25 @@ function PluginItem({ plugin, versions, busy, onToggle, onDelete }: { plugin: Pl
   const [trialPoint, setTrialPoint] = useState('');
   const [trial, setTrial] = useState<PluginHookTryResult>();
   const [trialError, setTrialError] = useState('');
-  // 页面入口不必等「插件详情」展开：一进来就把声明的页面取回来
+  // 页面入口不必等「插件详情」展开：一进来就把声明的页面取回来。
+  // blocked / error 的插件宿主不服务页面（回 409），不去请求以免控制台多一条失败记录。
   useEffect(() => {
     let alive = true;
+    if (plugin.status !== 'loaded') {
+      setPages([]);
+      return () => { alive = false; };
+    }
     api.pluginPages(plugin.id).then(view => { if (alive) setPages(view.pages); }).catch(() => {});
     return () => { alive = false; };
-  }, [plugin.id]);
+  }, [plugin.id, plugin.status]);
   const show = async () => {
     if (loading) return;
     setLoading(true); setDetailError('');
-    try { setDetails(await api.plugin(plugin.id)); }
+    let fresh: PluginInfo | undefined;
+    try { fresh = await api.plugin(plugin.id); setDetails(fresh); }
     catch (error) { setDetailError(errorMessage(error)); }
     finally { setLoading(false); }
+    if ((fresh?.status ?? plugin.status) !== 'loaded') { setPages([]); return; }
     try { setPages((await api.pluginPages(plugin.id)).pages); }
     catch { setPages([]); }
   };

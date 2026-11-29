@@ -35,6 +35,13 @@ pub fn router() -> Router<Arc<AppState>> {
         // 画图用：节点 / 边 / 拓扑序 / 所有环 / 缺失依赖（只读）
         .route("/plugins/graph", get(plugin_graph))
         .route("/plugins/reload", post(reload_plugins))
+        // 能力授权：加载期闸门的可写口子。授权 = 立刻重载该插件（不重启进程）。
+        .route("/plugins/grants", get(list_plugin_grants))
+        .route(
+            "/plugins/{id}/grants",
+            get(get_plugin_grants).post(post_plugin_grant),
+        )
+        .route("/plugins/{id}/grants/events", get(plugin_grant_events))
         .route("/plugins/{id}", get(get_plugin).delete(remove_plugin))
         .route("/plugins/{id}/enabled", post(set_enabled))
         .route(
@@ -144,6 +151,105 @@ async fn get_plugin(
 ) -> ApiResult<Json<PluginInfo>> {
     let plugin = plugins_bridge::get(&state.plugins, &id).await.api()?;
     Ok(Json(plugin))
+}
+
+// ---------------------------------------------------------------------------
+// 能力授权（加载期闸门）
+// ---------------------------------------------------------------------------
+
+/// `GET /api/plugins/{id}/grants/events` 返回的条数上限。
+const GRANT_EVENT_LIMIT: i64 = 50;
+
+/// `GET /api/plugins/grants`：全部插件的授权视图。
+///
+/// 每项 `{id, declared, granted, pending, status}`；`pending` 非空就是这个插件被
+/// `blocked` 的原因。一次扫描全部算完，前端不必逐个插件再请求。
+async fn list_plugin_grants(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let plugins = plugins_bridge::list(&state.plugins).await.api()?;
+    let mut items = Vec::with_capacity(plugins.len());
+    for plugin in &plugins {
+        let view = state.plugins.grant_view(plugin).await;
+        items.push(json!({
+            "id": view.id,
+            "declared": view.declared,
+            "granted": view.granted,
+            "pending": view.pending,
+            "status": plugin.status,
+        }));
+    }
+    Ok(Json(json!({ "items": items })))
+}
+
+/// `GET /api/plugins/{id}/grants`：单个插件的 `declared / granted / pending`。
+async fn get_plugin_grants(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<lumen_plugins::GrantView>> {
+    let plugin = plugins_bridge::get(&state.plugins, &id).await.api()?;
+    Ok(Json(state.plugins.grant_view(&plugin).await))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantBody {
+    #[serde(default)]
+    pub capability: String,
+    /// 缺省按「授予」处理（`curl -d '{"capability":"http"}'` 是最常见的用法）。
+    #[serde(default)]
+    pub grant: Option<bool>,
+}
+
+/// `POST /api/plugins/{id}/grants`：授予/撤销一项能力，成功即重载该插件。
+///
+/// 能力必须是清单里声明过、宿主认识的，否则 400（给没声明的能力授权没有任何效果）。
+/// 返回 `{id, plugin, grants}`：`plugin` 是重载后的最新 `PluginInfo`，
+/// 前端据此刷新详情与列表，不用再取一次。
+async fn post_plugin_grant(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<GrantBody>,
+) -> ApiResult<Json<Value>> {
+    let capability = body.capability.trim().to_string();
+    if capability.is_empty() {
+        return Err(ApiError::bad_request("capability 不能为空"));
+    }
+    let grant = body.grant.unwrap_or(true);
+    let (plugin, grants) = state
+        .plugins
+        .set_grant(&id, &capability, grant, "api")
+        .await
+        .api()?;
+    Ok(Json(
+        json!({ "id": id, "plugin": plugin, "grants": grants }),
+    ))
+}
+
+/// `GET /api/plugins/{id}/grants/events`：最近 50 条授权事件（倒序）。
+async fn plugin_grant_events(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    // 插件不存在时给 404，而不是「空事件列表」——后者会被读成「从没人动过」。
+    let _ = plugins_bridge::get(&state.plugins, &id).await.api()?;
+    let events = state
+        .store
+        .recent_events(&id, GRANT_EVENT_LIMIT)
+        .await
+        .api()?;
+    Ok(Json(json!({ "id": id, "events": events })))
+}
+
+/// 插件被 `blocked` 时不给页面：409（资源在，但当前状态与请求冲突）。
+async fn ensure_pages_available(state: &AppState, id: &str) -> ApiResult<()> {
+    let info = plugins_bridge::get(&state.plugins, id).await.api()?;
+    if info.status != "blocked" {
+        return Ok(());
+    }
+    Err(ApiError::conflict(format!(
+        "插件 `{id}` 需要授权后才能访问页面：{}",
+        info.last_error
+            .unwrap_or_else(|| "到「插件」页授权后重载".to_string())
+    )))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -688,6 +794,7 @@ async fn list_plugin_pages(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    ensure_pages_available(&state, &id).await?;
     let manifest = plugin_manifest(&state, &id)?;
     let pages: Vec<Value> = manifest
         .pages
@@ -703,6 +810,7 @@ async fn serve_plugin_page(
     State(state): State<Arc<AppState>>,
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<axum::response::Response> {
+    ensure_pages_available(&state, &id).await?;
     let manifest = plugin_manifest(&state, &id)?;
     let dir = plugin_dir(&state, &id).await?;
     let page = manifest

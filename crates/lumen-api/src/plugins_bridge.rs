@@ -12,9 +12,12 @@ use lumen_core::Result;
 use lumen_plugins::PluginHost;
 use lumen_store::Store;
 
-/// 构造插件宿主。
+use crate::plugin_grants::StoreGrants;
+
+/// 构造插件宿主（接持久化能力授权：`plugin_grants` 表 + 200ms 读缓存）。
 pub fn new(store: &Store, config: &AppConfig) -> Result<Arc<PluginHost>> {
-    PluginHost::new(store.clone(), config.clone())
+    let grants = StoreGrants::new(store.clone());
+    PluginHost::with_grants(store.clone(), config.clone(), grants)
 }
 
 /// 扫描插件目录并同步到数据库。

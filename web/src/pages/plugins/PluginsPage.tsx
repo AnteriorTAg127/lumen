@@ -2,7 +2,8 @@
  * 插件页：把设置页里的「插件」标签升级成独立页面。
  *
  * 分两栏：左边是插件清单（搜索 / 状态点 / 工具数 / 市场与依赖徽标），
- * 右边是选中插件的详情：工具、钩子、页面预览、配置与历史版本、权限审计、依赖。
+ * 右边是选中插件的详情：能力授权（就地授予/撤销，授权即重载）、工具、钩子、页面预览、
+ * 配置与历史版本、依赖；底部是只读的权限审计矩阵。
  * 配置表单、冲突裁决、插件页面 iframe、市场面板都复用 `components/settings/` 的实现，这里只排版。
  */
 import { Download, Eye, FolderSearch, Puzzle, RefreshCw, Search, ShieldAlert, Trash2, Upload, Wrench } from 'lucide-react';
@@ -17,7 +18,8 @@ import {
 } from '../../components/settings/PluginsSettings';
 import { DeleteConfirmation, errorMessage, useSettingsAction, useSettingsResource } from '../../components/settings/common';
 import { api } from '../../lib/api';
-import type { MarketIndex, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import type { MarketIndex, PluginGrants, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import { CapabilityGrants } from './CapabilityGrants';
 import { DependencyGraph } from './DependencyGraph';
 import { PermissionAudit } from './PermissionAudit';
 import './plugins.css';
@@ -35,6 +37,9 @@ function missingDependencies(plugin: PluginInfo, versions: Record<string, string
     .filter(([key, constraint]) => !satisfiesVersion(versions[key], constraint))
     .map(([key, constraint]) => `${key} ${constraint}`);
 }
+
+/** `statusName` 只认识 loaded/disabled/error/…：闸门多出来的 `blocked` 在这里补上。 */
+const statusLabel = (status: string) => (status === 'blocked' ? '待授权' : statusName(status));
 
 type Badge = { text: string; warn?: boolean; title?: string };
 
@@ -59,6 +64,8 @@ export function PluginsPage(): JSX.Element {
   const [selectedId, setSelectedId] = useState('');
   const [removing, setRemoving] = useState<PluginInfo>();
   const [market, setMarket] = useState<MarketIndex>();
+  /** 每张能力授权视图按插件 id 存：列表端点一次给全，详情卡片直接用，不各自再请求一遍。 */
+  const [grants, setGrants] = useState<Record<string, PluginGrants>>({});
   /** 依赖图跟着插件状态走：扫描 / 启停 / 卸载之后 +1，卡片据此重算。 */
   const [graphToken, setGraphToken] = useState(0);
   const filePicker = useRef<HTMLInputElement>(null);
@@ -67,6 +74,15 @@ export function PluginsPage(): JSX.Element {
   useEffect(() => {
     if (!data?.length) { setSelectedId(''); return; }
     setSelectedId(current => data.some(plugin => plugin.id === current) ? current : data[0].id);
+  }, [data]);
+
+  // 授权视图跟着插件清单走：扫描 / 启停 / 授权之后都会重取（读不到就当没有闸门信息）。
+  useEffect(() => {
+    let alive = true;
+    api.pluginGrants()
+      .then(view => { if (alive) setGrants(Object.fromEntries(view.items.map(row => [row.id, row]))); })
+      .catch(() => { if (alive) setGrants({}); });
+    return () => { alive = false; };
   }, [data]);
 
   // 市场徽标是锦上添花：读不到索引就当作没有仓库，不弹错、不挡页面。
@@ -118,6 +134,18 @@ export function PluginsPage(): JSX.Element {
       ? `导入完成 · 应用 ${report.applied.length} 项，跳过 ${report.skipped.length} 项`
       : 'bundle 里没有可对齐的插件';
   };
+
+  /** 授权/撤销：后端会就地重载该插件，所以直接用它返回的 plugin 覆盖列表里那一行。 */
+  const setGrant = (plugin: PluginInfo, capability: string, grant: boolean) => void action.run(async () => {
+    const result = await api.setPluginGrant(plugin.id, capability, grant);
+    setData(items => (items ?? []).map(row => row.id === result.plugin.id ? mergeHooks(result.plugin, items) : row));
+    setGrants(current => ({ ...current, [result.id]: result.grants }));
+    setGraphToken(token => token + 1);
+    const head = grant ? `已授权「${capability}」` : `已撤销「${capability}」`;
+    return result.grants.pending.length
+      ? `${head} · 仍待授权：${result.grants.pending.join('、')}`
+      : `${head} · 「${result.plugin.name}」已加载`;
+  });
 
   const toggle = (plugin: PluginInfo, enabled: boolean) => void action.run(async () => {
     const saved = await api.enablePlugin(plugin.id, enabled);
@@ -174,7 +202,7 @@ export function PluginsPage(): JSX.Element {
                   <code>{plugin.version}</code>
                 </span>
                 <span className="plugins-item-foot">
-                  <span>{statusName(plugin.status)}</span>
+                  <span>{statusLabel(plugin.status)}</span>
                   <span>{plugin.tools.length} 个工具</span>
                   {(plugin.hooks?.length ?? 0) > 0 && <span>{plugin.hooks?.length} 个钩子</span>}
                 </span>
@@ -193,6 +221,7 @@ export function PluginsPage(): JSX.Element {
         {!data && !error && <div className="plugins-card plugins-skeleton" aria-busy="true" aria-label="正在加载插件"><span/><span/><span/></div>}
         {selected && <>
           <PluginDetail key={selected.id} plugin={selected} versions={versions} busy={action.busy}
+            grants={grants[selected.id]} onGrant={(capability, grant) => setGrant(selected, capability, grant)}
             onToggle={enabled => toggle(selected, enabled)} onRemove={() => { removal.clear(); setRemoving(selected); }}/>
           <PermissionAudit plugins={plugins} selectedId={selected.id}/>
         </>}
@@ -225,10 +254,12 @@ export function PluginsPage(): JSX.Element {
 }
 
 /** 右侧详情：概览 + 工具 + 钩子 + 页面 + 配置（含历史版本）+ 依赖。 */
-function PluginDetail({ plugin, versions, busy, onToggle, onRemove }: {
+function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRemove }: {
   plugin: PluginInfo;
   versions: Record<string, string>;
   busy: boolean;
+  grants?: PluginGrants;
+  onGrant: (capability: string, grant: boolean) => void;
   onToggle: (enabled: boolean) => void;
   onRemove: () => void;
 }) {
@@ -241,11 +272,17 @@ function PluginDetail({ plugin, versions, busy, onToggle, onRemove }: {
   const [trialError, setTrialError] = useState('');
 
   // 页面入口不必等用户展开任何东西：一进来就把声明的页面取回来，标题按钮直接可点。
+  // 但 blocked / error 的插件宿主根本不会服务页面（回 409），这时不去请求——
+  // 否则浏览器会在控制台留一条 failed to load resource，看起来像页面出错。
   useEffect(() => {
     let alive = true;
+    if (plugin.status !== 'loaded') {
+      setPages([]);
+      return () => { alive = false; };
+    }
     api.pluginPages(plugin.id).then(view => { if (alive) setPages(view.pages); }).catch(() => { if (alive) setPages([]); });
     return () => { alive = false; };
-  }, [plugin.id]);
+  }, [plugin.id, plugin.status]);
 
   const hooks = plugin.hooks ?? [];
   const deps = manifestDependencies(plugin.manifest);
@@ -283,13 +320,15 @@ function PluginDetail({ plugin, versions, busy, onToggle, onRemove }: {
 
     <dl className="plugins-meta">
       <dt>ID</dt><dd><code>{plugin.id}</code></dd>
-      <dt>状态</dt><dd><span className="plugins-status"><i className="plugins-dot" data-status={plugin.status}/>{statusName(plugin.status)}</span></dd>
+      <dt>状态</dt><dd><span className="plugins-status"><i className="plugins-dot" data-status={plugin.status}/>{statusLabel(plugin.status)}</span></dd>
       <dt>类型</dt><dd>{plugin.kind.toUpperCase()}</dd>
       <dt>作者</dt><dd>{plugin.author ?? '—'}</dd>
       <dt>路径</dt><dd><code>{plugin.path}</code></dd>
       <dt>安装时间</dt><dd><time dateTime={plugin.installedAt}>{formatTime(plugin.installedAt)}</time></dd>
       <dt>更新时间</dt><dd><time dateTime={plugin.updatedAt}>{formatTime(plugin.updatedAt)}</time></dd>
     </dl>
+
+    <CapabilityGrants plugin={plugin} view={grants} busy={busy} onGrant={onGrant}/>
 
     <section className="plugins-block">
       <h3><Wrench size={14}/> 工具 <span className="plugins-count">{plugin.tools.length}</span></h3>

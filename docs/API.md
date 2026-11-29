@@ -1106,6 +1106,17 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `POST /api/plugins/import` | 导入 bundle | `{bundle, dryRun?}` | `{dryRun, applied:[{id,enabled,configKeys}], skipped:[{id,reason}]}` |
 | `POST /api/plugins/validate` | 插件清单体检（只读目录，不安装、不写库） | `{dir}`；绝对路径，或相对 `data_dir` 的路径 | `{ok,id,version,toolCount,pageCount,configCount,issues:[{level,field,message}]}`；`level` 为 `error`/`warning`，有 `error` 仍返回 200 且 `ok:false`，目录不存在 → 400 `bad_request` |
 
+插件能力授权（声明 ≠ 授权：闸门在加载/启用期，没授权的风险能力不生效）：
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/plugins/grants` | 全部插件的能力授权视图 | — | `{items:[{id, declared, granted, pending, status}]}`；`pending` 非空的那批 `status` 就是 `blocked` | — |
+| `GET /api/plugins/{id}/grants` | 单个插件的授权视图 | — | `{id, declared, granted, pending}`；`declared` 来自清单，`granted` 是宿主真的会放行的（含默认授予的 `kv`/`log`/`time`），`pending` 是两者之差 | 404 `not_found` |
+| `POST /api/plugins/{id}/grants` | 授予或撤销一项能力；成功就地重载该插件（不用重启进程） | `{capability, grant?}`；`grant` 缺省按 `true` | `{id, plugin: PluginInfo, grants: {declared, granted, pending}}`；`plugin.status` 已是重载后的值（`loaded` 或仍 `blocked`） | 400 `bad_request`（`capability` 为空、宿主不认识这个能力、或清单没声明它——授权表不能凭空造权）；404 `not_found` |
+| `GET /api/plugins/{id}/grants/events` | 最近 50 条授予/撤销事件（新 → 旧） | — | `{id, events:[{id, pluginId, capability, action, at, note}]}`；`action` 为 `grant`/`revoke`/`auto`（`auto` 是常规能力首次加载自动落库） | 404 `not_found` |
+
+`blocked` 的插件仍然在 `GET /api/plugins` 里（`status: "blocked"`、`lastError` 是「需要授权：…」），但 `GET /api/plugins/{id}/pages` 与页面 HTML 返回 409 `conflict`（插件在，只是没授权），工具、指令、钩子都不注册。风险能力目前只有 `http`；`kv`/`log`/`time` 默认授予。等价 CLI 是 `lumen plugin grants|grant|revoke`，设计见 [`docs/features/plugin-capability-grants.md`](features/plugin-capability-grants.md)。
+
 `PluginInfo.hooks` 列出清单里声明的钩子名：`tool.before` 在工具执行前调用、有权拒绝这次调用；`tool.after` 在之后通知、不影响结果。没有声明时是 `[]`（不是 `null`）。
 
 #### 清单里的 `[[commands]]`

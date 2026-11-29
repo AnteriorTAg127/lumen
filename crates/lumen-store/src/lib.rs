@@ -13,6 +13,7 @@ mod migrate_v4;
 mod migrate_v5;
 mod migrate_v6;
 mod migrate_v7;
+mod migrate_v8;
 pub mod schema;
 
 mod attempts;
@@ -26,6 +27,7 @@ mod memory;
 mod messages;
 pub mod orchestration;
 mod personas;
+mod plugin_grants;
 mod plugins;
 mod prompt_templates;
 mod providers;
