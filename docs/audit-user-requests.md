@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.35.0-x12`，`cargo test --workspace` 509 passed、smoke 285 项、e2e 178 项（21 页），
+版本基线：`v0.36.0-y13`，`cargo test --workspace` 521 passed、smoke 285 项、e2e 191 项（22 页），
 Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 
 ## 一、初始目标（m00001）
@@ -89,7 +89,7 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 2. ~~**插件市场**~~：**已完成（0.13.0 + 0.16.0）**——本地目录与 http(s) 仓库、索引 sha256 + `min_lumen` 双重校验、加载期再拦版本不符；CLI 同样支持。
 3. ~~**插件页面扩展点**~~：**已完成（0.14.0）**——`[[pages]]` 声明、`text/html` + CSP `sandbox allow-scripts`、postMessage 白名单（`self`/`tools`/`config`），路径越界 404。
 4. ~~**Suno / Veo / 可灵官方协议**~~：**已完成（0.19.0）**——`GenProtocol` 五形状（OpenAi / MiniMax / Suno / Veo / Kling），`protocol_for` 判定表 + 20 例厂商回放；Veo 走 predictLongRunning + 下载 mp4、Suno 同步 `audio_url` 不等轮询、Kling 轮询 `task_status`。
-5. ~~**e2e 覆盖**~~：**已完成（0.17.0）**——`scripts/e2e-web.sh` 现覆盖 **21 个页面 178 项断言**（0.31.0，含独立插件页 `/plugins` 的清单选中/配置表单/权限审计危险色/预览浮层/侧栏高亮、聊天页 `/` 指令面板、插件市场签名三态、缺依赖禁用与依赖详情）：技能、模型、轨迹、统计、知识库、插件页、设置页·插件（配置表单渲染/密钥 password/`示例页面` iframe sandbox/宿主侧桥状态）、设置页·网络与代理（`.network-grid` 与「测一次」）、设置页·提供商/人设/Prompt 模板/关于、设置页·插件市场（索引、版本门槛、安装→卸载→重读）、插件状态导出（`Browser.downloadWillBegin`）与导入（`Page.fileChooserOpened`）。
+5. ~~**e2e 覆盖**~~：**已完成（0.17.0）**——`scripts/e2e-web.sh` 现覆盖 **22 个页面 191 项断言**（0.36.0，含独立插件页 `/plugins` 的清单选中/配置表单/权限审计危险色/预览浮层/侧栏高亮、聊天页 `/` 指令面板、插件市场签名三态、缺依赖禁用与依赖详情）：技能、模型、轨迹、统计、知识库、插件页、设置页·插件（配置表单渲染/密钥 password/`示例页面` iframe sandbox/宿主侧桥状态）、设置页·网络与代理（`.network-grid` 与「测一次」）、设置页·提供商/人设/Prompt 模板/关于、设置页·插件市场（索引、版本门槛、安装→卸载→重读）、插件状态导出（`Browser.downloadWillBegin`）与导入（`Page.fileChooserOpened`）。
 6. ~~**插件状态进入协作同步**~~：**已完成（0.18.0）**——同步包升级 `LMNSYNC2`，明文带 `kind`（`session` / `plugin-state`），`/api/sync/plugin-state/{export,import,push}` 三条端点 + `plugin sync export/import` CLI，密钥默认不随包走，`LMNSYNC1` 仍可读。
 7. ~~**CLI 覆盖**~~：**已补齐（0.17.0 / 0.18.0）**——`plugin config-get/config-set`、`plugin page list/export`、`plugin sync export/import` 全部有命令行入口，且与 HTTP 走同一条校验路径。
 
@@ -123,6 +123,7 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 0.33.0 | `v0.33.0-v10` | 能力授权闸门：迁移 v8 `plugin_grants` + `plugin_grant_events`，`http` 默认不授予、未授权即 `blocked`（不实例化 wasm、工具/指令/钩子不注册、`/pages` 409），`kv/log/time` 首次加载自动授予并记 `auto`；`GET|POST /api/plugins/{id}/grants`、`plugin grants|grant|revoke`、插件页「能力授权」卡片；e2e 178 项 / 21 页 |
 | 0.34.0 | `v0.34.0-w11` | 审批日志 `approval_events`（v9）：工具审批三态 + 插件授权合成一本只读账本（保留 5000 条、无删改接口、旧 `plugin_grant_events` 保持权威）、`GET /api/audit`（kind/action/subject/sessionId）+ `lumen audit` + `/audit` 页；签名信任轮换 `plugins.retiredKeys`（退役密钥放过旧包但打标，`active` 为空仍不强制） |
 | 0.35.0 | `v0.35.0-x12` | 插件钩子副作用透明化（`description`/`kind`/`reads`/`writes`，lint 只警告、老索引字节不变）；审批日志聚合视图（`by_subject`/`by_day` 补 0/`totals`、`/api/audit/summary`、`lumen audit --summary`、`/audit` 页 KPI + 14 天 SVG + 按对象表格）；新增 `scripts/target-budget.sh` 构建目录守卫（超预算按固定顺序回收，`target/release` 永不删） |
+| 0.36.0 | `v0.36.0-y13` | 钩子试跑可重放真实载荷（`--payload` / `--from-audit` / `--from-session`，预览脱敏、绝不执行工具也不写审计；审批记录开始带参数摘要）；审批日志加时间范围（`since`，`since` 优先于 `days`）、`GET /api/audit/export?format=json|csv`（BOM + CRLF + `x-lumen-truncated`）与交叉跳转（插件 → `/plugins?plugin=`、工具 → `/?session=`）；e2e 22 页 191 项 |
 
 **现在真正还差的（诚实清单）**
 

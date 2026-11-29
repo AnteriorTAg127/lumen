@@ -1097,7 +1097,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `GET /api/plugins/{id}/pages` | 插件自带的页面清单 | — | `{id, pages:[{name,title,entry}]}` |
 | `GET /api/plugins/{id}/pages/{name}` | 取页面 HTML | — | `text/html`，带 `Content-Security-Policy: sandbox allow-scripts; …`；越界 → 404 |
 | `GET /api/plugins/{id}/hooks` | 插件声明的钩子（只读清单，和是否已加载无关） | — | `{id, hooks:[{name,label,title,kind,description,reads,writes}]}`；`title` 是钩子点的中文名，`kind` 是**按钩子点推导**的实际能力（`gate` 才拦得住），`label` 与 `title` 同值（历史字段）；没声明时是 `[]` |
-| `POST /api/plugins/{id}/hooks/{point}/try` | 试跑一次钩子：真的执行 wasm | `{payload?}`；缺省按钩子点构造（`tool.*` 带 `tool/arguments/sessionId`，`turn.*` 带 `userText`） | `{plugin, point, allowed, deniedBy, reason, latencyMs, raw}`；`raw` 截断 2000 字符；未知 `point` 或插件未声明该钩子 → 400；调用失败按「失败即放行」给 `allowed:true` + `error` |
+| `POST /api/plugins/{id}/hooks/{point}/try` | 试跑一次钩子：真的执行 wasm，但**不执行工具、不写审计** | `{payload?, fromAuditId?, fromSessionId?, toolName?}`；三种取样互斥、`payload` 优先，同时给两种 → 400「只能选一种取样方式」；`toolName` 只配 `fromSessionId`；都不给按钩子点构造默认载荷（`tool.*` 带 `tool/arguments/sessionId`，`turn.*` 带 `userText`） | `{plugin, point, allowed, deniedBy, reason, latencyMs, raw, source, payloadPreview, payloadNote}`；`source` 是 `payload\|audit\|session\|default`，`payloadNote` 说明样本出处（如「会话 3f1c9a2e · 工具 time_now · 消息 m00002」）；`raw` 与 `payloadPreview` 都截断 2000 字符，预览还要脱敏（`sk-…` → `sk-••••`，`key=` / `token=` 的值 → `••••`，敏感字段名整值 → `••••`）；未知 `point` 或插件未声明该钩子 → 400；调用失败按「失败即放行」给 `allowed:true` + `error` |
+| `GET /api/plugins/hook-calls?sessionId=&limit=` | 会话里最近几次真实工具调用（给试跑取样选，只读消息表） | `sessionId` 必填；`limit` 1–20，缺省 5 | `{sessionId, calls:[{tool, callId, messageSeq, at, preview}]}`；按工具名去重、保留最新一次，`preview` 与试跑同一套脱敏、截 300 字符；`sessionId` 为空 → 400，会话没有消息 → 400「该会话还没有消息…」 |
 | `GET /api/plugins/market?repo=` | 读仓库索引 | `repo` 为本地目录或 `http(s)` 地址 | `{repo,name,generatedAt,currentVersion,signature:{signed,keyId,trusted,verified,enforced,trust,trustKeyPrefix,label,detail},plugins:[…permissions,pages,hooks,hookDetails,tools,dependencies,missingDependencies,installed,compatible,installedVersion,hasUpdate,signed,trust,trustKeyPrefix]}`；`permissions` 是能力名数组，`pages` 是页面名数组，`hooks` 是钩子名数组（老契约），`hookDetails` 是钩子声明面 `[{name,title,kind,description,reads,writes}]`（索引里只写了名字的钩子仍然落成裸字符串，所以老索引的签名不受影响），`tools` 是工具**数量**，`dependencies` 是 id → 版本约束；`installedVersion` 是本机已装版本（没装为 `null`），`hasUpdate` 表示已装版本低于仓库版本。`signed` 是仓库级签名状态（同仓库每条一样）；`trust` 是逐条的验签结论：`active`（当前密钥命中）/`retired`（退役密钥命中，可装但建议重签）/`untrusted`（列表非空但都没命中，拒装）/`unverified`（列表为空、未强制）/`unsigned`（索引没签名）；`trustKeyPrefix` 是命中公钥（其余情况是 `keyId`）的前 8 字符 |
 | `POST /api/plugins/market/install` | 按索引安装 | `{repo, id, allowHashMismatch?, upgrade?}`；`upgrade` 默认 `false`，为 `true` 才允许用更高版本覆盖 | `PluginInfo` + `upgradedFrom`（非升级为 `null`）+ `signatureWarning`（仅 `trust=retired` 时是重签提示字符串，其余为 `null`）；摘要不符/版本过低 → 400，已装版本高于仓库 → 400 `bad_request`（不降级）；当前密钥列表非空时签名缺失或 keyId 不在任何列表 → 400 `bad_request`，文案以「插件仓库签名校验失败：」开头；命中退役密钥 → 200，允许安装并带 `signatureWarning` |
 | `POST /api/plugins/install-order` | 按依赖拓扑序预览安装顺序 | `{repo?}`；缺省用设置里的仓库地址，接受本地目录或 `http(s)` | `{order:[id], missing:[…], errors:[…]}`；同层按 id 字典序，缺失依赖与环在 `missing`/`errors` 里逐条说明，环的文案是「检测到依赖环：a → b → a」 |
@@ -1144,7 +1145,7 @@ CLI 等价：`lumen plugin commands [--json]`——与 `GET /api/commands` 同�
 
 清单的 `[dependencies]` 声明「我需要哪些插件」：键是插件 id，值是 `*` / `>=1.2.3` / `=1.2.3` 三种约束之一（最多 16 条，不能依赖自己）。加载期依赖不满足的插件 `status="error"`、`lastError` 写「缺少依赖 `x >=1.2.3`（当前未安装）」，但仍出现在列表里；安装时依赖不满足会回滚刚落的目录。仓库索引条目的 `dependencies` 与清单一致，市场响应里另给 `missingDependencies`。
 
-CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <name> --out <file>`；钩子是 `lumen plugin hooks list <id>` 与 `lumen plugin hooks try <id> <point> [--payload <json>]`。
+CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <name> --out <file>`；钩子是 `lumen plugin hooks list <id>` 与 `lumen plugin hooks try <id> <point> [--payload <json> | --from-session <id> [--tool <name>] | --from-audit <id>]`（三种取样互斥，都不给走默认载荷）。
 体检等价：`lumen plugin validate <dir> [--json]`——与 `POST /api/plugins/validate` 同一套规则，有 `error` 级问题时退出码 1。
 
 远程仓库的 `repo` 写法与本地目录等价（`https://example.com/plugins` 会读 `<repo>/index.json`）；
@@ -1633,14 +1634,16 @@ fixture
 
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
 | --- | --- | --- | --- | --- |
-| `GET /api/audit` | 查审批与授权记录 | `kind`、`subject`、`sessionId`、`limit` | `ApprovalEvent[]` | 400 `bad_request`：`kind` 不是 `tool` / `plugin` |
-| `GET /api/audit/summary` | 审批日志聚合视图 | `kind`、`subject`、`sessionId`、`days` | `AuditRollup` | 400 `bad_request`：`kind` 不是 `tool` / `plugin` |
+| `GET /api/audit` | 查审批与授权记录 | `kind`、`action`、`subject`、`sessionId`、`since`、`limit` | `ApprovalEvent[]` | 400 `bad_request`：`kind` / `action` / `since` 非法 |
+| `GET /api/audit/summary` | 审批日志聚合视图 | `kind`、`action`、`subject`、`sessionId`、`since`、`days` | `AuditRollup` | 400 `bad_request`：`kind` / `action` / `since` 非法 |
+| `GET /api/audit/export` | 导出审批日志 | `format`、`kind`、`action`、`subject`、`sessionId`、`since` | JSON 或 CSV | 400 `bad_request`：`format` 不是 `json` / `csv`，或过滤条件非法 |
 
 | 查询参数 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
 | `kind` | string | 否 | 全部 | `tool`（工具审批）或 `plugin`（插件能力授权） |
 | `subject` | string | 否 | 全部 | 精确匹配：工具名，或 `<pluginId>:<capability>` |
 | `sessionId` | string | 否 | 全部 | 工具审批所属会话；插件授权没有会话 |
+| `since` | string | 否 | 全部 | 时间下界：RFC3339 或 `YYYY-MM-DD`；SQL `at >= ?`，非法值 400 |
 | `limit` | number | 否 | 100 | 上限 500，按 `id` 倒序 |
 
 | 字段 | 类型 | 说明 |
@@ -1682,7 +1685,8 @@ fixture
 | `kind` | string | 否 | 全部 | `tool` / `plugin`，其它值 400 |
 | `subject` | string | 否 | 全部 | 精确匹配工具名或 `<pluginId>:<capability>` |
 | `sessionId` | string | 否 | 全部 | 工具审批所属会话 |
-| `days` | number | 否 | 14 | 按天窗口，上限 90 |
+| `since` | string | 否 | 全部 | 时间下界；同时给 `days` 时以 `since` 为准，按天窗口从 `since` 当天补到今天（最多 90 天） |
+| `days` | number | 否 | 14 | 按天窗口，上限 90；`since` 存在时忽略 |
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -1691,7 +1695,7 @@ fixture
 | `bySubject[].kind` | string | `tool` / `plugin` |
 | `bySubject[].allow` … `.auto` | number | 六类动作各自的次数 |
 | `bySubject[].lastAt` | string | 该对象最后一次动作的 ISO-8601 UTC |
-| `byDay[]` | array | 长度等于 `days`，从窗口第一天到今天，缺失日期补 0 |
+| `byDay[]` | array | 从窗口第一天到今天，缺失日期补 0；长度由 `days` 决定，`since` 更早时最多 90 天 |
 | `byDay[].day` | string | `YYYY-MM-DD`（UTC） |
 | `byDay[].count` / `.deny` | number | 当天总数 / 其中拒绝数 |
 | `totals` | object | 过滤后全量合计 |
@@ -1733,6 +1737,46 @@ fixture
 
 保留策略：写入后在同一个事务里裁到最近 5000 条。旧表 `plugin_grant_events` 保留，
 `GET /api/plugins/{id}/grants/events` 的契约不变；新表是统一视图的镜像。
+
+#### 导出
+
+`GET /api/audit/export?format=json|csv` 沿用列表的全部过滤条件；`format` 缺省
+`json`，其它值 400。两种格式最多导 **5000** 条（`AUDIT_RETAIN`），超出时只保留
+最新 5000 条并在响应头带 `x-lumen-truncated: 1`（未截断时不带该头）。
+
+- `format=json`：
+
+```json
+{
+  "generatedAt": "2026-11-30T05:00:00.000Z",
+  "filter": {
+    "kind": "plugin",
+    "action": null,
+    "subject": "netdemo:http",
+    "sessionId": null,
+    "since": "2026-11-30"
+  },
+  "items": [
+    {
+      "id": 42,
+      "kind": "plugin",
+      "subject": "netdemo:http",
+      "action": "grant",
+      "actor": "user",
+      "at": "2026-11-30T03:20:11.412Z",
+      "sessionId": null,
+      "note": "页面授权",
+      "meta": "{\"pluginId\":\"netdemo\",\"capability\":\"http\"}"
+    }
+  ]
+}
+```
+
+- `format=csv`：`Content-Type: text/csv; charset=utf-8`，列为
+  `at,kind,subject,action,actor,sessionId,note`，行尾 CRLF、按 RFC 4180 转义；
+  **正文以 UTF-8 BOM（`EF BB BF`）开头**，保证 Excel 直接打开中文不乱码。
+  空结果也返回 BOM + 表头，调用方不需要额外判空。
+
 
 ### 静态资源和 SPA
 

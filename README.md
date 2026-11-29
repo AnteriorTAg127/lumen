@@ -452,8 +452,16 @@ writes = []                                     # 可选：声明能改什么（
 `hookDetails: [{name,title,kind,description,reads,writes}]`，界面靠后者标出「工具调用前（拦截）· 读：工具名 / 参数」。
 
 调试时不用真的聊天：`lumen plugin hooks list <id>` 每行列出 `tool.before  工具调用前`，
-`lumen plugin hooks try <id> tool.before [--payload '{"tool":"time_now","arguments":{}}']` 用默认或自定义 payload 调一次，打印 `allow` / `deny: 理由` / `error: …` 与耗时毫秒（一次性临时库，不碰数据目录）；
-接口等价于 `GET /api/plugins/{id}/hooks` 与 `POST /api/plugins/{id}/hooks/{point}/try`（body 可选 `{"payload":{…}}`，返回 `allowed / deniedBy / reason / latencyMs / raw`，`raw` 截断 2000 字符）。
+`lumen plugin hooks try <id> tool.before` 调一次钩子，打印载荷来源、载荷预览、`allow` / `deny: 理由` /
+`error: …` 与耗时毫秒（一次性临时库跑 wasm，不执行真实工具，也不写审计）。载荷三种来源互斥：
+`--payload '<json>'`（手填，最高优先级）、`--from-session <会话 id> [--tool <工具名>]`
+（重放该会话最近一次真实调用，参数是消息里的原文）、`--from-audit <审计 id>`（重放一条工具审批记录的参数）；
+都不给就走默认载荷。试跑能重放真实载荷，但仍然只验证钩子对这份载荷的反应——
+它不执行工具、不写审计，也代替不了真跑一次回合。
+接口等价于 `GET /api/plugins/{id}/hooks` 与 `POST /api/plugins/{id}/hooks/{point}/try`
+（body 可选 `payload` / `fromAuditId` / `fromSessionId` + `toolName`，返回 `allowed / deniedBy / reason /
+latencyMs / raw` 加 `source / payloadPreview / payloadNote`，`raw` 与预览都截断 2000 字符、预览按
+`sk-` / `key=` / `token=` 脱敏）。
 
 ### 插件指令
 
@@ -1257,6 +1265,10 @@ lumen audit --summary --days 7 --json
 # 倒序、只读；kind 只接受 tool/plugin，limit 默认 100、上限 500
 curl -sS http://127.0.0.1:7787/api/audit?kind=plugin&limit=20
 curl -sS "http://127.0.0.1:7787/api/audit?sessionId=$SID"
+# 时间下界：RFC3339 或 YYYY-MM-DD；与 days 同时给时以 since 为准
+curl -sS "http://127.0.0.1:7787/api/audit?since=2026-11-30&limit=20"
+# 导出：csv 带 UTF-8 BOM（Excel 中文不乱码），超过 5000 条带 x-lumen-truncated: 1
+curl -sS "http://127.0.0.1:7787/api/audit/export?format=csv&since=2026-11-30" -o audit.csv
 # 聚合视图：按对象 / 按天（默认 14 天，1–90）/ 合计
 curl -sS "http://127.0.0.1:7787/api/audit/summary?kind=plugin&days=7"
 ```
@@ -1264,6 +1276,9 @@ curl -sS "http://127.0.0.1:7787/api/audit/summary?kind=plugin&days=7"
 页面在侧栏「回合轨迹」之后的**审批日志**：顶部是概览（总数与动作 KPI、14 天柱状、
 按对象表格，点表格行按该对象过滤），下面是列表，可按类型与会话筛选，行内是时间、动作徽标
 （允许绿 / 拒绝红 / 总是允许蓝 / 授权、撤销、默认授予灰）、对象与备注。
+时间范围有「最近 1 小时 / 24 小时 / 7 天 / 全部」四个预设，写进 `?since=`，可直接分享
+`/audit?since=…`；「导出」菜单给 JSON / CSV（CSV 带 BOM，文件名 `lumen-audit-日期.csv`）；
+插件对象链到 `/plugins?plugin=<pluginId>`，工具有会话时链到 `/?session=<sessionId>` 继续对话。
 账本只保留最近 **5000** 条，写入后按 id 裁旧；没有删除或修改接口——审计不可改。
 
 字段与写入点：[`docs/features/approval-ledger.md`](docs/features/approval-ledger.md)。
@@ -1461,7 +1476,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
 | `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **285 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
-| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 21 页（独立插件页 `/plugins` 与其依赖关系图、聊天页 `/`、`/skills`、`/models`、`/traces`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于）做 **178 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
+| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 22 页（独立插件页 `/plugins` 与其依赖关系图、聊天页 `/`、`/skills`、`/models`、`/traces`、`/audit`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于）做 **191 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/target-budget.sh` | 构建目录守卫：报告 `target` 总量与 debug/release/incremental/build 分项，`--enforce` 时按「测试二进制副本 → incremental → `cargo clean --profile dev`」回收；`target/release` 永不删。退出码 0 在预算内 / 1 超预算只报告 / 2 回收后仍超 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
