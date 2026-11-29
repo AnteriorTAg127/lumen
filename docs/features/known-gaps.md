@@ -1,0 +1,58 @@
+# 已知缺口与「故意没做」的边界
+
+> 这份清单是给「要不要现在就补」用的，不是待办列表的装饰。每条都写清**现在是什么样、为什么这样、要补的话动哪里**。
+> 最近更新：0.35.0（`v0.35.0-x12`）。历史逐条对账见 [审计表](../audit-user-requests.md)。
+
+## 一、插件与钩子
+
+| 缺口 | 现状 | 为什么没做 / 要补就动这里 |
+| --- | --- | --- |
+| CLI `plugin hooks list` 看不到 description / reads / writes | 只打印 `name` 与中文标签，而且用的是 `plugin_cli.rs` 里自己那份 `hook_label`，不走 HTTP | 0.35.0 把声明面加在了清单与索引里，CLI 还没跟上；补法：复用 `PluginManifest::from_dir` + `PluginHookDecl` 直接渲染，不要走 HTTP |
+| 钩子「试跑」原本只能跑死载荷 | 0.35.0 起支持 `--payload` / `--from-audit` / `--from-session` 三种取样（见 `docs/features/plugin-hook-contract.md`） | **已补**；仍不执行真实工具、也不写审计，这是刻意的——试跑只回答「这段代码拿到这份载荷会怎么判」 |
+| `reads` 白名单没有 `assistantPreview` | `turn.after` 的实现能读到回复预览，但声明不出来，只能写 `session.id` | 白名单一旦扩就会成为对外契约，得连带 lint 与文档一起改；短期按「只声明能证明的」保守处理 |
+| `turn.before` 的 `deny` 语义与 `tool.before` 同名不同义 | 前者是「本插件本轮不参与」，后者是「否决这次工具调用」 | 改名会破坏已有插件；已在 `plugin-hook-contract.md` 里明写区别。要彻底解决得引入 `abstain` 这样的第三个动作 |
+| `PluginInfo` 没有 warnings 通道 | 加载期的「钩子声明与实际能力不符」只进 `tracing::warn!` 与 lint 报告 | 接口加字段是向后兼容的，但要同时决定「warnings 是否随每次 reload 重算」；动 `crates/lumen-core/src/models.rs` 与 `host.rs` |
+| 插件页面桥只读四个键 | `self` / `tools` / `config` / `sessions` / `stats` | 每加一个键都是扩大沙箱能力面，得先想清楚泄露边界，再动 `PluginPage.tsx` 的白名单 |
+
+## 二、审批日志与审计
+
+| 缺口 | 现状 | 要补就动这里 |
+| --- | --- | --- |
+| 会话只显示 id 前 12 位 | 没 join 会话标题 | `lumen-store/src/audit.rs` 查询里 left join sessions；注意会话删除后历史要仍在（表本身无外键） |
+| `meta` 只塞进 `title` | 前端把 JSON 原样放进 tooltip | 结构化展示需要给 `kind` 各自的渲染器（tool 显示参数摘要、plugin 显示能力名） |
+| 「加载更多」是放大 `limit` 重取 | 不是游标分页 | 5000 条上限内够用；真要分页得给 `(at, id)` 复合游标 |
+| 审批超时与「停止回合」都落成 `deny` | 只靠 `note` 区分 | `ApprovalHub` 需要区分 `timeout` / `aborted` 两种终止原因，牵动 `turn.rs` 与前端审批弹窗文案 |
+| 镜像写库失败只 `warn` | 两张表可能漂移（`plugin_grant_events` 仍是授权权威） | 想彻底解决就把授权真值也搬到 `approval_events`，但那要迁移历史与改 `StoreGrants` |
+| mock 模式下不写审计 | mock 提供商跑回合不产生 `approval_events` | 演示环境本来就不会有真实审批；要的话得给 mock 补一个「模拟拒绝」路径 |
+
+## 三、构建与磁盘
+
+| 项 | 现状 | 备注 |
+| --- | --- | --- |
+| `target` 体积 | 有 `scripts/target-budget.sh`（默认只报告，`--enforce` 才回收） | 仍是人工触发；没有 CI 体积断言，也没有 pre-commit 钩子 |
+| 测试二进制堆积 | cargo 1.100 把集成测试可执行文件放进 `target/debug/build/<pkg>/<unit-hash>/out/`，整份复制（单个 459 MB） | 回收第一刀就砍这里；成因写在 `engineering.md §5` |
+| `target/release` | 守卫脚本永不删 | 发布产物要能直接跑，重建要几十秒且可能需要联网 |
+
+## 四、生成能力与协议
+
+| 项 | 现状 | 备注 |
+| --- | --- | --- |
+| 厂商协议 | `GenProtocol{OpenAi, MiniMax, Suno, Veo, Kling}` 五形状，靠 base URL 与模型名判定 | 未覆盖的厂商会落进 `OpenAi` 形状；新厂商要加分支 + 回放测试（`crates/lumen-llm/tests/generate_protocols.rs`） |
+| MiniMax 音乐 | 官方 `/v1/music_generation` 自 2026-08-20 起对新用户关闭 | 已有付费用户仍可用；自托管见官方 `guides/local-deploy-music-3.md`，我们没有做本地部署封装 |
+| 图像生成非幂等 | MiniMax 图像接口重试会重复计费 | 工具层不做自动重试，失败如实报错 |
+
+## 五、同步与协作
+
+| 项 | 现状 | 备注 |
+| --- | --- | --- |
+| 插件冲突两处入口 | 设置页就地裁决（0.23.0）与协作页全局视图并存 | 两处都调 `applySyncConflict`，行为一致；只是入口重复 |
+| 冲突历史清理 | `POST /api/sync/conflicts/prune`，`pending` 永不删 | 默认 30 天；`older_than_days=0` 只清 1 小时前 |
+
+## 六、测试覆盖
+
+| 层 | 现状 |
+| --- | --- |
+| Rust 单元/集成 | `cargo test --workspace` 509 passed（0.35.0） |
+| API 冒烟 | `scripts/smoke.sh` 285 项，跑真实二进制（debug 或 release） |
+| 浏览器 e2e | `scripts/e2e-web.sh` 178 项 / 21 页，headless Chromium 走 CDP |
+| 未覆盖 | 插件市场**远程**仓库没有 e2e（只有 API 级 smoke）；Windows 只有交叉编译验证，没有真机跑测 |

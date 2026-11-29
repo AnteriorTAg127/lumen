@@ -1268,6 +1268,8 @@ curl -sS "http://127.0.0.1:7787/api/audit/summary?kind=plugin&days=7"
 
 字段与写入点：[`docs/features/approval-ledger.md`](docs/features/approval-ledger.md)。
 
+还差什么、为什么先不补：见 [`docs/features/known-gaps.md`](docs/features/known-gaps.md)（按插件 / 审计 / 构建 / 生成 / 同步 / 测试六类，每条写清现状、原因与要动的位置）。
+
 ## 技能（Skills）
 
 工具告诉模型「能做什么」，技能告诉它「该怎么做」：一段可被 `git diff`、能被用户直接编辑的
