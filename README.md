@@ -892,6 +892,17 @@ curl -sS -X POST localhost:7787/api/plugins/market/install \
 清单另外接受 `repository` / `license` 两个字段（来源与许可证，市场条目据此展示），
 `validate()` 会检查它们必须是 http(s) 地址、`min_lumen` 必须是合法 semver。
 
+插件配置在命令行也能读写（服务器上没有浏览器时用得上）：
+
+```bash
+lumen plugin config-get hello                 # 列出声明的键、类型、当前值；secret 显示 ••••
+lumen plugin config-set hello mode=thorough   # 可一次给多个 key=value
+lumen plugin config-set hello retries=5       # number 会转成数字，boolean 认 true/false/1/0/yes/no
+```
+
+写入走和 HTTP 接口同一条校验路径：未知键会列出可选项、`select` 只接受声明的候选值。
+清单里的 `[[config]]` 既认 `kind`，也认 AstrBot 的 `type`。
+
 ### 插件配置
 
 插件在 `plugin.toml` 里用 `[[config]]` 声明配置项（`kind` 支持 string/number/boolean/select，`secret = true` 不回显），
@@ -1091,7 +1102,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **215 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **220 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 `/skills`、`/models`、`/traces`、`/stats`、`/knowledge` 五页做 DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
@@ -1102,7 +1113,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（215 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（220 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |

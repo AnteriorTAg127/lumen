@@ -79,10 +79,71 @@ curl -fsS "$BASE/traces?limit=5" | json 'len(d["items"]) >= 1' | grep -q True \
 curl -fsS "$BASE/stats?days=7" | json '"lifetime" in d' | grep -q True \
   && ok "GET /stats 有 lifetime" || die "stats 缺少 lifetime"
 
+# 带配置与页面的插件：设置页的「插件配置」表单与「示例页面」iframe 都靠它
+PLUGIN_DIR="$DATA_DIR/plugins/e2edemo"
+mkdir -p "$PLUGIN_DIR"
+cp "$ROOT/plugins/hello/hello.wasm" "$PLUGIN_DIR/hello.wasm"
+cat > "$PLUGIN_DIR/plugin.toml" <<'TOML'
+id = "e2edemo"
+name = "E2E Demo"
+version = "0.1.0"
+description = "E2E 播种的插件：配置表单 + 自带页面"
+wasm = "hello.wasm"
+permissions = ["kv", "log"]
+
+[[tools]]
+name = "e2edemo_ping"
+description = "回显"
+op = "log"
+
+[[config]]
+key = "mode"
+type = "select"
+options = ["fast", "thorough"]
+default = "fast"
+label = "运行模式"
+
+[[config]]
+key = "api_key"
+type = "string"
+secret = true
+default = ""
+
+[[config]]
+key = "retries"
+type = "number"
+default = 3
+
+[[pages]]
+name = "overview"
+title = "示例页面"
+entry = "page.html"
+TOML
+cat > "$PLUGIN_DIR/page.html" <<'HTML'
+<!doctype html><meta charset="utf-8"><title>demo</title>
+<body style="font-family: system-ui; background:#11151b; color:#e6edf3; padding:16px">
+<h3 id="title">E2E Demo 页面</h3>
+<pre id="out">等待宿主…</pre>
+<script>
+window.addEventListener('message', event => {
+  const data = event.data;
+  if (data && data.type === 'lumen:init') {
+    document.getElementById('out').textContent = '插件 ' + data.plugin.id + ' · 版本 ' + data.plugin.version;
+    return;
+  }
+  if (data && data.type === 'lumen:data') {
+    document.getElementById('out').textContent += '\nself: ' + JSON.stringify(data.data);
+  }
+});
+window.parent.postMessage({ type: 'lumen:request', requestId: 'r1', key: 'self' }, '*');
+</script>
+HTML
+curl -fsS -X POST "$BASE/plugins/scan" | grep -q '"id":"e2edemo"' && ok "扫描到插件 e2edemo" || die "插件播种失败"
+
 printf '\n\033[1m播种：通过 %d 项，失败 %d 项\033[0m\n' "$PASS" "$FAIL"
 
 # ---------- 浏览器 ----------
-say "真实浏览器：五个页面"
+say "真实浏览器：七个页面"
 CHROME_ARGS=(--base "$BASE_URL" --out "$OUT")
 [[ -n "${CHROME_BIN:-}" ]] && CHROME_ARGS+=(--chrome "$CHROME_BIN")
 set +e

@@ -164,6 +164,8 @@ pub struct PluginConfigField {
     /// 配置键，`[A-Za-z0-9_.-]`，插件内唯一。
     pub key: String,
     /// 控件类型：`string` / `number` / `boolean` / `select`。
+    /// 也接受 `type`（AstrBot 的 `_conf_schema.json` 用这个名字）。
+    #[serde(alias = "type")]
     pub kind: String,
     #[serde(default)]
     pub label: Option<String>,

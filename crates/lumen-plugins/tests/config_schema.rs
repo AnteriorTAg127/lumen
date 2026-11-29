@@ -154,3 +154,24 @@ fn rejects_duplicate_page_names() {
     assert!(err.to_string().contains("重复"), "{err}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn accepts_type_alias_for_kind() {
+    // AstrBot 的 `_conf_schema.json` 用 `type`，Lumen 主键是 `kind`：两者都要认。
+    let text = r#"
+id = "alias"
+name = "Alias"
+version = "0.1.0"
+wasm = "alias.wasm"
+
+[[config]]
+key = "mode"
+type = "select"
+options = ["a", "b"]
+default = "a"
+"#;
+    let manifest = PluginManifest::parse(text).expect("type 也应该能解析");
+    assert_eq!(manifest.config.len(), 1);
+    assert_eq!(manifest.config[0].kind, "select");
+    assert_eq!(manifest.config[0].default, serde_json::json!("a"));
+}

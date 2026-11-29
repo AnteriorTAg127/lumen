@@ -137,3 +137,4 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 | M16 | 插件页面 | `v0.14.0-y` | `[[pages]]` 声明 + CSP sandbox iframe + postMessage 只读桥（`self`/`tools`/`config`） |
 | M17 | 插件状态打包 | `v0.15.0-z` | 导出启用与配置（密钥默认抹除、标 `redacted`）→ 导入只对齐已装插件、版本不符跳过、`--dry-run` 预演 |
 | M18 | 远程插件仓库 | `v0.16.0-a1` | `repo` 支持 http(s)：拉索引、逐文件下载（清单/wasm/页面）、sha256 校验后才装 |
+| M19 | 插件命令行与设置页 e2e | `v0.17.0-b2` | `plugin config-get/config-set`（同一条校验路径，`type` 别名兼容 AstrBot）；e2e 覆盖设置页插件表单、插件页 iframe 桥与网络面板（35 项断言 / 7 页） |

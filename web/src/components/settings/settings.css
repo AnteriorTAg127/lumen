@@ -131,3 +131,17 @@
 .plugin-page-head small { display: block; color: var(--text-muted); font-size: 11.5px; margin-top: 2px; }
 .plugin-page-frame { flex: 1 1 auto; width: 100%; min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: #11151b; }
 .plugin-page-links { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.plugin-page-bridge {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.plugin-page-bridge[data-bridge="ready"] {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  color: var(--accent);
+}

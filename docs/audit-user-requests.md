@@ -89,6 +89,6 @@ Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
 2. ~~**插件市场**~~：**已完成（0.13.0 + 0.16.0）**——本地目录与 http(s) 仓库、索引 sha256 + `min_lumen` 双重校验、加载期再拦版本不符；CLI 同样支持。
 3. ~~**插件页面扩展点**~~：**已完成（0.14.0）**——`[[pages]]` 声明、`text/html` + CSP `sandbox allow-scripts`、postMessage 白名单（`self`/`tools`/`config`），路径越界 404。
 4. **Suno / Veo / 可灵官方协议**：仍只有 OpenAI 兼容与 MiniMax 两套形状，其它厂商要各自映射。
-5. **e2e 覆盖**：`scripts/e2e-web.sh` 覆盖 skills/models/traces/stats/knowledge，未覆盖设置页网络面板、插件配置表单与插件页 iframe。
+5. ~~**e2e 覆盖**~~：**已完成（0.17.0）**——`scripts/e2e-web.sh` 现覆盖 7 个页面 35 项断言：技能、模型、轨迹、统计、知识库、设置页·插件（配置表单渲染/密钥 password/`示例页面` iframe sandbox/宿主侧桥状态）、设置页·网络与代理（`.network-grid` 与「测一次」）。
 6. **插件状态进入协作同步**：bundle 目前只能手工导出/导入，尚未纳入设备间同步包。
-7. **CLI 只覆盖安装/导出/导入**：`plugin page`、`plugin config get/set` 还没有命令行入口。
+7. **CLI 覆盖**：`config-get` / `config-set` 已在 0.17.0 补上（与 HTTP 同一条校验路径）；`plugin page list` / `plugin page export` 仍没有命令行入口。

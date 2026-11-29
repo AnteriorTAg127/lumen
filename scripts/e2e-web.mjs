@@ -286,6 +286,59 @@ const pageChecks = (providerName) => [
     })()`,
   },
   {
+    key: 'settings-plugins',
+    path: '/settings',
+    title: '设置页 · 插件',
+    expression: `(() => {
+      const text = () => document.body.innerText.replace(/\\s+/g, ' ');
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '插件');
+      add('设置页有「插件」选项卡', !!tab);
+      if (tab && !tab.classList.contains('selected')) tab.click();
+      add('插件列表含 E2E Demo', text().includes('E2E Demo'), '');
+      const config = [...document.querySelectorAll('details')].find(node => (node.textContent || '').includes('插件配置'));
+      // 原生 <details> 只有点 summary 才会展开，点容器本身什么都不发生。
+      if (config && !config.open) config.querySelector('summary')?.click();
+      const fields = document.querySelectorAll('.plugin-config-field');
+      add('插件配置表单渲染 ≥ 3 项', fields.length >= 3, \`\${fields.length} 项\`);
+      const secret = [...document.querySelectorAll('.plugin-config-field input[type=password]')];
+      add('密钥字段用 password 且不回显', secret.length === 1 && secret[0].value === '',
+        \`\${secret.length} 个 password\`);
+      const pageButton = [...document.querySelectorAll('button')].find(node => (node.textContent || '').includes('示例页面'));
+      add('插件工具栏出现「示例页面」', !!pageButton);
+      if (pageButton && !document.querySelector('.plugin-page-frame')) pageButton.click();
+      const frame = document.querySelector('.plugin-page-frame');
+      add('iframe 打开且指向插件页面', !!frame && (frame.getAttribute('src') || '').includes('/pages/overview'),
+        frame ? frame.getAttribute('src') : '没有 iframe');
+      add('iframe 带 sandbox=allow-scripts（无 same-origin）', !!frame && frame.getAttribute('sandbox') === 'allow-scripts',
+        frame ? frame.getAttribute('sandbox') : '');
+      const bridge = document.querySelector('.plugin-page-bridge');
+      add('宿主侧能看到桥已连通', !!bridge && bridge.getAttribute('data-bridge') === 'ready',
+        bridge ? bridge.textContent : '没有桥状态');
+      return { checks };
+    })()`,
+  },
+  {
+    key: 'settings-network',
+    path: '/settings',
+    title: '设置页 · 网络与代理',
+    expression: `(() => {
+      const text = () => document.body.innerText.replace(/\\s+/g, ' ');
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '通用');
+      add('设置页有「通用」选项卡', !!tab);
+      if (tab && !tab.classList.contains('selected')) tab.click();
+      add('出现「网络与代理」面板', text().includes('网络与代理'));
+      const grid = document.querySelector('.network-grid');
+      add('.network-grid 渲染', !!grid);
+      const probe = [...document.querySelectorAll('button')].find(node => (node.textContent || '').includes('测一次'));
+      add('有「测一次」按钮', !!probe);
+      return { checks };
+    })()`,
+  },
+  {
     key: 'knowledge',
     path: '/knowledge',
     title: '知识库页',

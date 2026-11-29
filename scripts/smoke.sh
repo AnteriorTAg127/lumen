@@ -162,6 +162,11 @@ curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X PUT "$BASE/plugins/cfgde
 curl -fsS "${AUTH[@]}" -X PUT "$BASE/plugins/cfgdemo/config" -H 'content-type: application/json' -d '{"values":{"api_key":"sk-smoke","mode":"thorough"}}' | grep -q '"mode":"thorough"' && ok "插件配置可保存" || bad "插件配置保存失败"
 curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | grep -q '"api_key","kind"' && ok "配置回读含字段" || bad "配置回读异常"
 curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | grep -q 'sk-smoke' && bad "密钥被回显" || ok "密钥不回显"
+check "$("$BIN" plugin config-get cfgdemo --data-dir "$DATA_DIR" 2>/dev/null | grep -c '运行模式\|mode')" "1" "CLI 读取插件配置"
+check "$("$BIN" plugin config-set cfgdemo mode=thorough --data-dir "$DATA_DIR" 2>/dev/null | grep -c '已保存')" "1" "CLI 保存插件配置"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | grep -c '"mode":"thorough"')" "1" "CLI 写入后接口可见"
+check "$("$BIN" plugin config-set cfgdemo bogus=1 --data-dir "$DATA_DIR" 2>&1 | grep -c '没有配置项')" "1" "CLI 拒绝未知配置项"
+check "$("$BIN" plugin config-set cfgdemo mode=slow --data-dir "$DATA_DIR" 2>&1 | grep -c '需要 select')" "1" "CLI 按类型校验枚举"
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/nope/config" | grep -q '404' && ok "未知插件配置 404" || bad "未知插件配置未 404"
 
 # 插件市场：仓库索引 → 摘要/最低版本校验 → 安装

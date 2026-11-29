@@ -26,6 +26,8 @@ export function PluginPage({ plugin, page, title, onClose }: {
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const [error, setError] = useState('');
+  // 页面在**不透明源**里，宿主读不到它的 DOM；桥是否真的通，只能由「收到过请求」证明。
+  const [bridge, setBridge] = useState<'idle' | 'ready'>('idle');
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
@@ -36,6 +38,7 @@ export function PluginPage({ plugin, page, title, onClose }: {
     };
     const answer = async (data: PageMessage) => {
       const requestId = data.requestId;
+      setBridge('ready');
       const reply = (ok: boolean, payload: unknown) => {
         frame.current?.contentWindow?.postMessage({ type: 'lumen:data', requestId, ok, data: payload }, '*');
       };
@@ -59,6 +62,7 @@ export function PluginPage({ plugin, page, title, onClose }: {
     <div className="plugin-page-shell">
       <header className="plugin-page-head">
         <div><strong>{title}</strong><small>{plugin.name} · <code>{page}</code> · sandbox iframe</small></div>
+        <span className="plugin-page-bridge" data-bridge={bridge}>{bridge === 'ready' ? '桥已连通' : '等待页面'}</span>
         <button type="button" className="icon-button" onClick={onClose} aria-label="关闭插件页面"><X size={15}/></button>
       </header>
       {error && <p className="error-label" role="alert">{error}</p>}

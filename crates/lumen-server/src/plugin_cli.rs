@@ -53,6 +53,16 @@ pub enum PluginAction {
     Disable { id: String },
     /// 只校验不安装：清单、wasm、权限、工具
     Verify { path: PathBuf },
+    /// 读取插件的配置项声明与当前值
+    #[command(name = "config-get", visible_alias = "config")]
+    ConfigGet { id: String },
+    /// 保存插件配置（`key=value`，可多个；未知键与类型不符会被拒）
+    #[command(name = "config-set")]
+    ConfigSet {
+        id: String,
+        /// 例如 `mode=thorough api_key=sk-xxx`
+        values: Vec<String>,
+    },
     /// 导出插件状态（启用与否 + 配置）到 bundle 文件；`-` 表示打印到标准输出
     Export {
         /// 输出文件；`-` 打印到标准输出
@@ -123,6 +133,57 @@ fn run_inner(action: PluginAction, data_dir: Option<PathBuf>) -> std::result::Re
         .build()
         .map_err(|e| format!("创建运行时失败：{e}"))?;
     runtime.block_on(async move { dispatch(action, &config).await })
+}
+
+fn load_plugin(
+    config: &AppConfig,
+    id: &str,
+) -> std::result::Result<(lumen_plugins::PluginManifest, PathBuf), String> {
+    let dir = config.plugins_dir.join(id);
+    if !dir.join("plugin.toml").is_file() {
+        return Err(format!("插件 `{id}` 不存在：{}", dir.display()));
+    }
+    let manifest = lumen_plugins::PluginManifest::from_dir(&dir).map_err(clean_error)?;
+    Ok((manifest, dir))
+}
+
+fn render_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Number(number) => match number.as_f64() {
+            Some(float) if float.fract() == 0.0 && float.abs() < 9.0e15 => {
+                format!("{}", float as i64)
+            }
+            _ => number.to_string(),
+        },
+        other => other.to_string(),
+    }
+}
+
+/// 去掉 `lumen_core::Error` 的中文前缀，命令行只留正文。
+fn clean_error(err: lumen_core::Error) -> String {
+    let text = err.to_string();
+    for prefix in ["请求无效: ", "未找到: ", "配置错误: ", "内部错误: "] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            return rest.to_string();
+        }
+    }
+    text
+}
+
+fn coerce_value(kind: &str, raw: &str) -> std::result::Result<serde_json::Value, String> {
+    match kind {
+        "number" => {
+            let number: f64 = raw.parse().map_err(|_| format!("`{raw}` 不是数字"))?;
+            Ok(serde_json::json!(number))
+        }
+        "boolean" => match raw {
+            "true" | "1" | "yes" => Ok(serde_json::json!(true)),
+            "false" | "0" | "no" => Ok(serde_json::json!(false)),
+            _ => Err(format!("`{raw}` 不是布尔值（true/false）")),
+        },
+        _ => Ok(serde_json::json!(raw)),
+    }
 }
 
 async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Result<(), String> {
@@ -271,6 +332,91 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
                 info.tools.len()
             );
             println!("  重启服务或点「重载插件」后生效");
+            Ok(())
+        }
+        PluginAction::ConfigGet { id } => {
+            let (manifest, dir) = load_plugin(config, &id)?;
+            let values = lumen_plugins::manifest::load_values(&config.data_dir, &manifest.id)
+                .map_err(clean_error)?;
+            if manifest.config.is_empty() {
+                println!("· {} 没有声明配置项", manifest.name);
+                return Ok(());
+            }
+            println!("{} 的配置项（{}）", manifest.name, dir.display());
+            for field in &manifest.config {
+                let current = values
+                    .get(&field.key)
+                    .cloned()
+                    .unwrap_or_else(|| field.default.clone());
+                let shown = if field.secret {
+                    if current.as_str().map(|v| !v.is_empty()).unwrap_or(false) {
+                        "••••".to_string()
+                    } else {
+                        "(空)".to_string()
+                    }
+                } else {
+                    render_value(&current)
+                };
+                println!(
+                    "  {:<16} {:<8} {}{}",
+                    field.key,
+                    field.kind,
+                    shown,
+                    field
+                        .description
+                        .as_deref()
+                        .map(|d| format!("  · {d}"))
+                        .unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        PluginAction::ConfigSet { id, values } => {
+            let (manifest, _) = load_plugin(config, &id)?;
+            if manifest.config.is_empty() {
+                return Err(format!("插件 `{}` 没有声明配置项", manifest.id));
+            }
+            let mut patch = serde_json::Map::new();
+            for pair in values {
+                let (key, raw) = pair
+                    .split_once('=')
+                    .ok_or_else(|| format!("`{pair}` 不是 key=value"))?;
+                let field = manifest
+                    .config
+                    .iter()
+                    .find(|field| field.key == key)
+                    .ok_or_else(|| {
+                        format!(
+                            "插件 `{}` 没有配置项 `{key}`；可选：{}",
+                            manifest.id,
+                            manifest
+                                .config
+                                .iter()
+                                .map(|f| f.key.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    })?;
+                patch.insert(key.to_string(), coerce_value(&field.kind, raw)?);
+            }
+            let current = lumen_plugins::manifest::load_values(&config.data_dir, &manifest.id)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            let mut merged = match current {
+                serde_json::Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            };
+            for (key, value) in patch {
+                merged.insert(key, value);
+            }
+            let merged = serde_json::Value::Object(merged);
+            let saved = lumen_plugins::manifest::save_values(&config.data_dir, &manifest, &merged)
+                .map_err(clean_error)?;
+            println!(
+                "✓ {} 的配置已保存：{}",
+                manifest.id,
+                serde_json::to_string(&saved).unwrap_or_default()
+            );
+            println!("  已加载的插件下次调用即生效；停用的插件下次启用时读取");
             Ok(())
         }
         PluginAction::Remove { id, yes } => {
