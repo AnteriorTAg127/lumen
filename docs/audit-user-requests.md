@@ -78,15 +78,17 @@ Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
 
 | 你的输入 | 状态 | 落地 |
 | --- | --- | --- |
-| 参考 AstrBot 的管理模式 + DSH 插件逻辑 | 部分→本轮推进 | 研究见 `docs/features/plugin-management.md`；已实现「插件声明式配置」（`[[config]]` + `GET/PUT /api/plugins/{id}/config`） |
+| 参考 AstrBot 的管理模式 + DSH 插件逻辑 | 已交付（0.12.1 → 0.16.0） | 研究见 `docs/features/plugin-management.md`；`[[config]]` 声明+表单+`config_get`（0.12.2）、`[[pages]]` + CSP sandbox iframe + postMessage 只读桥（0.14.0）、`lumen-plugins/1` 状态打包导出/导入（0.15.0）、远程仓库 `repo=https://…` 逐文件下载 + sha256（0.16.0）、插件市场与 `min_lumen` 双重拦截（0.13.0） |
 | 回看每一个输入、核对是否做完 | 已交付 | 本文档 |
-| 多监控磁盘，别写满 | 遵守 | 本轮清掉 `/tmp` 4.1 GB 残留（2.4G/1.1G/560M/443M），根分区 162 GB 可用、`/tmp` 回到 1.1 GB；`target/` 14 GB 未再膨胀 |
+| 多监控磁盘，别写满 | 遵守 | 每轮收尾查 `df -h` / `du -sh target`；`/tmp` 4.1 GB 残留已清（1.2 GB），`target/debug` 峰值 53 G 两次清理（`incremental` + `cargo clean -p`）→ 30 G；根分区稳定 26–28%（147 GB 可用） |
 | 明早 9 点验收 | 本次交付 | 见回复中的验收清单 |
 
 **仍然没做的（明确列出，不糊弄）**
 
 1. ~~**插件配置的 UI**~~：**已完成（0.12.2）**——设置页「插件 → 插件配置」按声明渲染表单，secret 不回显；插件侧 `config_get` 可读自己那份配置（`tests/host.rs::plugin_reads_saved_config`）。
-2. **插件市场**：AstrBot 有市场与版本规范，Lumen 目前只能本地目录安装（`/api/plugins/install` 传路径）。
-3. **插件页面扩展点**：AstrBot 允许插件注册 WebUI 页面，Lumen 还没有等价物。
+2. ~~**插件市场**~~：**已完成（0.13.0 + 0.16.0）**——本地目录与 http(s) 仓库、索引 sha256 + `min_lumen` 双重校验、加载期再拦版本不符；CLI 同样支持。
+3. ~~**插件页面扩展点**~~：**已完成（0.14.0）**——`[[pages]]` 声明、`text/html` + CSP `sandbox allow-scripts`、postMessage 白名单（`self`/`tools`/`config`），路径越界 404。
 4. **Suno / Veo / 可灵官方协议**：仍只有 OpenAI 兼容与 MiniMax 两套形状，其它厂商要各自映射。
-5. **e2e 覆盖**：`scripts/e2e-web.sh` 覆盖 skills/models/traces/stats/knowledge，未覆盖设置页网络面板与插件页。
+5. **e2e 覆盖**：`scripts/e2e-web.sh` 覆盖 skills/models/traces/stats/knowledge，未覆盖设置页网络面板、插件配置表单与插件页 iframe。
+6. **插件状态进入协作同步**：bundle 目前只能手工导出/导入，尚未纳入设备间同步包。
+7. **CLI 只覆盖安装/导出/导入**：`plugin page`、`plugin config get/set` 还没有命令行入口。
