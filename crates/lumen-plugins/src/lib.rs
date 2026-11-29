@@ -93,8 +93,13 @@ pub use hooks::{
 pub use host::{is_plugin_tool, PluginHost};
 pub use lint::{lint_dir, LintIssue, LintLevel, LintReport};
 pub use manifest::{
-    PluginConfigField, PluginHookDecl, PluginManifest, PluginToolDecl, CONFIG_KINDS, MAX_HOOKS,
+    check_dependency, PluginConfigField, PluginHookDecl, PluginManifest, PluginToolDecl,
+    CONFIG_KINDS, MAX_DEPENDENCIES, MAX_HOOKS,
 };
-pub use registry::{RegistryEntry, RegistryIndex};
+pub use registry::{
+    check_constraint, dependency_nodes, missing_dependencies, missing_details, parse_constraint,
+    requirement_label, resolve_order, resolve_order_nodes, satisfies, ConstraintError,
+    DependencyGap, DependencyNode, RegistryEntry, RegistryIndex, VersionConstraint,
+};
 pub use runtime::{build_engine, LoadedPlugin, DEFAULT_CALL_TIMEOUT, FUEL_PER_CALL};
 pub use tool::PluginTool;

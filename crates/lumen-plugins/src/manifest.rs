@@ -27,6 +27,16 @@
 //! | `[[config]]` | 否 | 用户可配置项，见 [`PluginConfigField`]。宿主按它生成表单、校验取值 |
 //! | `[[pages]]` | 否 | 插件自带页面，见 [`PluginPageDecl`]。宿主用 sandbox iframe 打开 |
 //! | `[[hooks]]` | 否 | 订阅的宿主钩子，见 [`PluginHookDecl`]。宿主在工具调用前后回调，见 [`crate::hooks`] |
+//! | `[dependencies]` | 否 | 依赖的其它插件：键是插件 id，值是版本约束（`*` / `>=1.2.3` / `=1.2.3`） |
+//!
+//! `[dependencies]` 只声明「我需要谁」，宿主负责算安装顺序、拦住缺失依赖、发现环：
+//!
+//! ```toml
+//! [dependencies]
+//! base-tools = ">=0.2.0"   # 不低于 0.2.0
+//! other = "*"              # 装了就行
+//! exact = "=1.2.3"         # 正好这一版
+//! ```
 //!
 //! `[[config]]` 借鉴 AstrBot 的 `_conf_schema.json`：插件声明、宿主渲染并校验，用户不碰代码。
 //!
@@ -44,6 +54,7 @@
 //! options = ["fast", "thorough"]
 //! ```
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -69,6 +80,9 @@ pub const MAX_TOOLS: usize = 64;
 
 /// 单个插件允许声明的钩子数量上限。
 pub const MAX_HOOKS: usize = 4;
+
+/// 单个插件允许声明的依赖数量上限。
+pub const MAX_DEPENDENCIES: usize = 16;
 
 /// 工具声明。
 ///
@@ -150,6 +164,12 @@ pub struct PluginManifest {
     /// `tool.before` / `tool.after` / `turn.before` / `turn.after`。
     #[serde(default)]
     pub hooks: Vec<PluginHookDecl>,
+    /// 需要哪些别的插件：键是插件 id，值是版本约束。
+    ///
+    /// 只接受三种形状：`*`、`>=1.2.3`、`=1.2.3`。宿主据此算安装顺序
+    /// （[`crate::registry::resolve_order`]）、拦住缺失依赖、发现环。
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, String>,
 }
 
 /// 钩子声明。
@@ -399,6 +419,17 @@ impl PluginManifest {
             }
         }
 
+        if self.dependencies.len() > MAX_DEPENDENCIES {
+            return Err(Error::bad_request(format!(
+                "插件 `{}` 声明了 {} 个依赖，超过上限 {MAX_DEPENDENCIES}",
+                self.id,
+                self.dependencies.len()
+            )));
+        }
+        for (key, constraint) in &self.dependencies {
+            check_dependency(&self.id, key, constraint)?;
+        }
+
         if self.config.len() > MAX_CONFIG_FIELDS {
             return Err(Error::bad_request(format!(
                 "插件 `{}` 声明了 {} 个配置项，超过上限 {MAX_CONFIG_FIELDS}",
@@ -511,6 +542,22 @@ fn validate_page_entry(entry: &str) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// 校验一条依赖声明：id 形状、不能依赖自己、版本约束形状。
+///
+/// 清单校验（[`PluginManifest::validate`]）和 `lumen plugin validate`
+/// 的体检规则共用这一份判断，两边文案因此一致。
+pub fn check_dependency(plugin_id: &str, key: &str, constraint: &str) -> Result<()> {
+    validate_ident("依赖的插件 id", key)?;
+    if key.trim() == plugin_id.trim() {
+        return Err(Error::bad_request(format!(
+            "插件 `{plugin_id}` 不能依赖自己"
+        )));
+    }
+    crate::registry::parse_constraint(constraint)
+        .map_err(|err| Error::bad_request(err.message(key.trim())))?;
     Ok(())
 }
 

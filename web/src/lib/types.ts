@@ -258,6 +258,22 @@ export interface MarketEntry {
   installedVersion: string | null;
   /** 已装版本低于仓库版本（两者都是合法 semver 才可能为真）。 */
   hasUpdate: boolean;
+  /** 仓库索引带 ed25519 签名（仓库维度的状态，同仓库每条都一样）。 */
+  signed?: boolean;
+  /** 依赖 id → 版本约束（老索引没有这个字段）。 */
+  dependencies?: Record<string, string>;
+  /** 仓库里声明了、本机没装的依赖（空数组或缺失表示依赖齐全）。 */
+  missingDependencies?: string[];
+}
+
+/** `POST /plugins/install-order` 的预览：先装谁、还缺什么、为什么排不出来。 */
+export interface InstallOrderResult {
+  /** 拓扑序：被依赖的插件在前；有 errors 时为空（先修问题再预览）。 */
+  order: string[];
+  /** 连候选集合也补不上的依赖，形如 `base-tools >=0.2.0（当前未安装）`。 */
+  missing: string[];
+  /** 缺失依赖 / 版本不满足 / 环（环给出闭环路径，如 `a → b → a`）。 */
+  errors: string[];
 }
 
 /** 市场安装结果：`PluginInfo` + 升级来源（非升级时为 null）。 */
@@ -265,11 +281,26 @@ export interface MarketInstallResult extends PluginInfo {
   upgradedFrom: string | null;
 }
 
+/** 仓库索引的签名状态：`trusted` 表示 keyId 命中设置里的信任公钥。 */
+export interface MarketSignature {
+  signed: boolean;
+  keyId: string | null;
+  trusted: boolean;
+  verified: boolean;
+  /** 设置里填了信任公钥（= 强制签名）。 */
+  enforced?: boolean;
+  /** 「已签名 · keyId abc…（可信）」这类可直接显示的短语。 */
+  label?: string;
+  /** 一句说明：为什么不可信、该怎么修。 */
+  detail?: string;
+}
+
 export interface MarketIndex {
   repo: string;
   name: string;
   generatedAt: string;
   currentVersion: string;
+  signature?: MarketSignature;
   plugins: MarketEntry[];
 }
 
@@ -345,6 +376,12 @@ export interface AppSettings {
   knowledge?: KnowledgeSettings;
   capabilities?: CapabilitySettings;
   network?: NetworkSettings;
+  plugins?: PluginSettings;
+}
+
+/** 插件设置：信任的市场仓库公钥（一行一个 32 字节 hex；空 = 不强制签名）。 */
+export interface PluginSettings {
+  trustedKeys: string[];
 }
 export interface MessageHit {
   messageId: string; sessionId: string; sessionTitle: string; seq: number; role: string;

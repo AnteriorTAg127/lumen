@@ -217,6 +217,48 @@ impl PluginHost {
 // ---------------------------------------------------------------------------
 
 impl HostInner {
+    /// 磁盘上已安装插件的 `(id, version)`：读每个子目录的 `plugin.toml`。
+    ///
+    /// 坏清单跳过——它自己都加载不了，不能给别人当依赖。
+    fn installed_on_disk(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let Ok(entries) = std::fs::read_dir(&self.plugins_dir) else {
+            return out;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir() && path.join("plugin.toml").is_file())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            if let Ok(manifest) = PluginManifest::from_dir(&dir) {
+                out.push((manifest.id, manifest.version.trim().to_string()));
+            }
+        }
+        out
+    }
+
+    /// 依赖不满足时的错误文案；依赖齐全（或没声明依赖）返回 `None`。
+    ///
+    /// 文案形如：``缺少依赖 `base-tools >=0.2.0`（当前未安装）``。
+    fn dependency_problem(&self, manifest: &PluginManifest) -> Option<String> {
+        if manifest.dependencies.is_empty() {
+            return None;
+        }
+        let installed: Vec<(String, String)> = self
+            .installed_on_disk()
+            .into_iter()
+            .filter(|(id, _)| id != &manifest.id)
+            .collect();
+        let gaps = crate::registry::missing_details(manifest, &installed);
+        if gaps.is_empty() {
+            return None;
+        }
+        let list: Vec<String> = gaps.iter().map(|gap| gap.describe()).collect();
+        Some(format!("缺少依赖 {}", list.join("、")))
+    }
+
     async fn scan(&self) -> Result<Vec<PluginInfo>> {
         std::fs::create_dir_all(&self.plugins_dir)?;
         let mut dirs: Vec<PathBuf> = Vec::new();
@@ -289,6 +331,10 @@ impl HostInner {
                     m.min_lumen.as_deref().unwrap_or_default(),
                     env!("CARGO_PKG_VERSION")
                 ));
+            } else if let Some(problem) = self.dependency_problem(m) {
+                // 依赖没装 / 版本不够：不加载，但保留记录，界面能看到「缺谁」。
+                status = "error".to_string();
+                last_error = Some(problem);
             } else {
                 let base = self.make_info(m, &dir, true, "loaded", None, existing.as_ref());
                 let config = crate::manifest::load_values(&self.config.data_dir, &m.id)
@@ -401,11 +447,46 @@ impl HostInner {
         }
 
         let target = self.plugins_dir.join(&manifest.id);
-        if target != src {
-            if target.exists() {
-                std::fs::remove_dir_all(&target)?;
-            }
+        let copied = target != src;
+        // 覆盖安装时先把旧目录挪到一边：依赖没满足就把它原样还原，
+        // 不让「装一半」既留下坏插件、又抹掉能用的旧版本。
+        let backup = if copied && target.exists() {
+            let bak =
+                self.plugins_dir
+                    .join(format!(".{}-rollback-{}", manifest.id, std::process::id()));
+            let _ = std::fs::remove_dir_all(&bak);
+            std::fs::rename(&target, &bak)?;
+            Some(bak)
+        } else {
+            None
+        };
+        if copied {
             copy_dir_all(&src, &target)?;
+        }
+
+        // 装完核对依赖：缺东西就把刚装进来的目录回滚删掉。
+        let installed: Vec<(String, String)> = self
+            .installed_on_disk()
+            .into_iter()
+            .filter(|(id, _)| id != &manifest.id)
+            .collect();
+        let gaps = crate::registry::missing_details(&manifest, &installed);
+        if !gaps.is_empty() {
+            if copied {
+                let _ = std::fs::remove_dir_all(&target);
+                if let Some(bak) = &backup {
+                    let _ = std::fs::rename(bak, &target);
+                }
+            }
+            let list: Vec<String> = gaps.iter().map(|gap| gap.describe()).collect();
+            return Err(Error::bad_request(format!(
+                "缺少依赖 {}，已回滚安装；先装依赖，或用 `lumen plugin deps {}` 看依赖树",
+                list.join("、"),
+                manifest.id
+            )));
+        }
+        if let Some(bak) = &backup {
+            let _ = std::fs::remove_dir_all(bak);
         }
 
         let info = self.sync_one(&target).await?;

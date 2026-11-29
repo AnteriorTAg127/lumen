@@ -37,6 +37,7 @@ async fn patch_settings(
 
     let next: AppSettings = serde_json::from_value(merged)
         .map_err(|err| ApiError::bad_request(format!("设置字段不合法：{err}")))?;
+    let mut next = next;
 
     if let Some(root) = next.workspace_root.as_deref() {
         if !root.trim().is_empty() {
@@ -48,6 +49,23 @@ async fn patch_settings(
     if let Some(raw) = next.network.proxy.as_deref() {
         lumen_llm::net::validate_proxy(raw).map_err(ApiError::bad_request)?;
     }
+
+    // 信任公钥写错会让整个市场装不上东西，这里挡在前头：一行一个 32 字节 ed25519 公钥 hex。
+    // 空白行直接丢掉，`0x` 前缀与大小写由归一化处理。
+    let keys = next.plugins.normalized_keys();
+    for (index, key) in keys.iter().enumerate() {
+        if !lumen_plugins::registry::is_valid_public_key(key) {
+            return Err(ApiError::bad_request(format!(
+                "信任公钥第 {} 个不合法：需要 32 字节 ed25519 公钥的十六进制（64 位 hex），可以用 `lumen plugin keygen` 生成",
+                index + 1
+            )));
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    next.plugins.trusted_keys = keys
+        .into_iter()
+        .filter(|key| seen.insert(key.clone()))
+        .collect();
 
     state.store.save_app_settings(next.clone()).await.api()?;
     // 代理是全局出网设置，存完立刻生效（不必重启服务）。

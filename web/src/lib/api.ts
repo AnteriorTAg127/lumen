@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  MarketIndex, MarketInstallResult, Persona, PersonaInput, PluginConfigSaved, PluginConfigView, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView, Provider, ProviderKind,
+  InstallOrderResult, MarketIndex, MarketInstallResult, Persona, PersonaInput, PluginConfigSaved, PluginConfigView, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView, Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
   StatsReport, ToolCallInput,
@@ -257,6 +257,11 @@ export const api = {
   marketInstall: (repo: string, id: string, upgrade = false) => via(
     () => post<MarketInstallResult>('/plugins/market/install', { repo, id, upgrade }),
     () => mock.marketInstall(repo, id, upgrade),
+  ),
+  /** 预览安装顺序：不传 repo 就看本机这批已装插件怎么排。 */
+  installOrder: (repo?: string) => via(
+    () => post<InstallOrderResult>('/plugins/install-order', repo?.trim() ? { repo: repo.trim() } : {}),
+    () => mock.installOrder(),
   ),
   exportPlugins: (secrets = false) => via(() => get<PluginBundle>(`/plugins/export${secrets ? '?secrets=true' : ''}`), () => mock.exportPlugins(secrets)),
   importPlugins: (bundle: PluginBundle, dryRun = false) => via(() => post<PluginImportReport>('/plugins/import', { bundle, dryRun }), () => mock.importPlugins(bundle, dryRun)),

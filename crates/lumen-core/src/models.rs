@@ -1193,6 +1193,37 @@ pub struct AppSettings {
     /// 出网设置：代理、直连域与连接超时。
     #[serde(default)]
     pub network: NetworkSettings,
+    /// 插件设置：市场仓库的信任公钥。
+    #[serde(default)]
+    pub plugins: PluginSettings,
+}
+
+/// 插件设置。
+///
+/// 目前只有一项：市场仓库的信任公钥（ed25519，32 字节 hex）。
+/// **默认空列表 = 不强制签名**，任何仓库（包括没有 `signature` 字段的老索引）照旧能装；
+/// 一旦填了公钥，未签名或 keyId 不匹配的仓库就会被拒装。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PluginSettings {
+    /// 一行一个公钥 hex；`0x` 前缀、大小写、空白都会被忽略。
+    pub trusted_keys: Vec<String>,
+}
+
+impl PluginSettings {
+    /// 归一化后的信任公钥：去空白、去 `0x`、小写、丢掉空串。
+    pub fn normalized_keys(&self) -> Vec<String> {
+        self.trusted_keys
+            .iter()
+            .map(|key| key.trim().trim_start_matches("0x").to_ascii_lowercase())
+            .filter(|key| !key.is_empty())
+            .collect()
+    }
+
+    /// 是否启用了强制签名。
+    pub fn enforces_signature(&self) -> bool {
+        !self.normalized_keys().is_empty()
+    }
 }
 
 /// 出网设置。国内直连 api.minimax.io / api.openai.com 常常不通，
@@ -1405,6 +1436,7 @@ impl Default for AppSettings {
             teams: TeamSettings::default(),
             capabilities: CapabilitySettings::default(),
             network: NetworkSettings::default(),
+            plugins: PluginSettings::default(),
         }
     }
 }

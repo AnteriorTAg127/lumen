@@ -16,7 +16,7 @@ members = [
 exclude = ["plugins/*"]
 
 [workspace.package]
-version = "0.26.0"
+version = "0.27.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -45,6 +45,10 @@ mime_guess = "2"
 base64 = "0.22"
 toml = "0.9"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+# 签名：插件仓库索引的 ed25519 签名链（只此一个密码学库；rand_core 只是它的 RNG 接口）
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 # serialization
 serde = { version = "1", features = ["derive"] }

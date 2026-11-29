@@ -292,6 +292,46 @@ curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$BASE/plugins/mark
 curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_REPO\",\"id\":\"hello\"}" | grep -q '"id":"hello"' && ok "市场安装插件成功" || bad "市场安装失败"
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/market?repo=/nonexistent" | grep -q '400' && ok "不存在的仓库 400" || bad "不存在的仓库未 400"
 
+# 插件签名链：keygen → index --sign → verify；改一个字节就失败；信任策略在安装口上裁决
+say "插件签名"
+SIG_KEYS="$DATA_DIR/signing-keys"
+SIG_REPO="$DATA_DIR/market-signed"
+rm -rf "$SIG_REPO" && mkdir -p "$SIG_REPO"
+cp -R "$MKT_REPO/hello" "$SIG_REPO/hello"
+"$BIN" plugin keygen --out "$SIG_KEYS" >/dev/null 2>&1
+"$BIN" plugin index "$SIG_REPO" --name smoke-signed --sign "$SIG_KEYS/signing.key" --data-dir "$DATA_DIR" >/dev/null 2>&1
+SIG_KEY_ID=$(cut -c1-16 "$SIG_KEYS/signing.pub")
+# 注意：不能 `verify | grep -q`——grep 提前退出会让 verify 吃到 SIGPIPE，pipefail 下整条断言假失败
+if SIG_VERIFY=$("$BIN" plugin verify "$SIG_REPO/index.json" --pub "$SIG_KEYS/signing.pub" 2>&1); then
+  check "$(printf '%s' "$SIG_VERIFY" | grep -c "签名有效（keyId $SIG_KEY_ID")" "1" \
+    "签名链：keygen → index --sign → verify 通过（keyId $SIG_KEY_ID）"
+else
+  bad "签名链验签失败：$SIG_VERIFY"
+fi
+
+TAMPERED="$DATA_DIR/index-tampered.json"
+python3 - "$SIG_REPO/index.json" "$TAMPERED" <<'PYIN'
+import json, pathlib, sys
+data = json.loads(pathlib.Path(sys.argv[1]).read_text())
+data["name"] = "tampered"
+pathlib.Path(sys.argv[2]).write_text(json.dumps(data, ensure_ascii=False))
+PYIN
+if "$BIN" plugin verify "$TAMPERED" --pub "$SIG_KEYS/signing.pub" >/dev/null 2>&1; then
+  bad "篡改索引后 verify 竟然通过了"
+else
+  check "$?" "1" "篡改索引后 verify 退出码 1"
+fi
+
+# 信任列表里塞一把无关公钥：签名看得到但不可信，安装必须 400 且文案提到「签名」
+"$BIN" plugin keygen --out "$DATA_DIR/other-keys" >/dev/null 2>&1
+OTHER_PUB=$(tr -d '\n' < "$DATA_DIR/other-keys/signing.pub")
+curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' \
+  -d "{\"plugins\":{\"trustedKeys\":[\"$OTHER_PUB\"]}}" >/dev/null
+check "$(curl -sS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' \
+  -d "{\"repo\":\"$SIG_REPO\",\"id\":\"hello\"}" | json '(d["code"], "签名" in d["error"])')" \
+  "('bad_request', True)" "信任公钥不匹配：安装 400 且文案含「签名」"
+curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' -d '{"plugins":{"trustedKeys":[]}}' >/dev/null
+
 # 升级语义：条目带已装版本与 hasUpdate；upgrade=true 才覆盖更高版本，降级一律 400
 MKT_LOW="$DATA_DIR/market-low"
 MKT_HIGH="$DATA_DIR/market-high"
@@ -315,6 +355,61 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/market?repo=$MKT_HIGH" | json '[(
 check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_HIGH\",\"id\":\"updemo\",\"upgrade\":true}" | json '(d["version"], d["upgradedFrom"])')" "('0.2.0', '0.1.0')" "upgrade=true 覆盖升级到 0.2.0"
 check "$(curl -sS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_LOW\",\"id\":\"updemo\"}" | json '(d["code"], "不降级" in d["error"])')" "('bad_request', True)" "已装高版本再装低版本 400 不降级"
 curl -sS "${AUTH[@]}" -o /dev/null -X DELETE "$BASE/plugins/updemo" || true
+
+# 插件依赖（清单里的 [dependencies]）：装之前先看顺序；缺依赖不加载（状态 error），
+# 但不影响改配置；CLI 能直接看依赖树。
+say "插件依赖"
+DEP_REPO="$DATA_DIR/market-deps"
+rm -rf "$DEP_REPO"
+mkdir -p "$DEP_REPO/base" "$DEP_REPO/web"
+printf '\0asm\1\0\0\0' > "$DEP_REPO/base/base.wasm"
+printf '\0asm\1\0\0\0' > "$DEP_REPO/web/web.wasm"
+cat > "$DEP_REPO/base/plugin.toml" <<'TOML'
+id = "base"
+name = "基础插件"
+version = "0.2.0"
+wasm = "base.wasm"
+TOML
+cat > "$DEP_REPO/web/plugin.toml" <<'TOML'
+id = "web"
+name = "Web 插件"
+version = "1.0.0"
+wasm = "web.wasm"
+
+[dependencies]
+base = ">=0.2.0"
+TOML
+"$BIN" plugin index "$DEP_REPO" --name smoke-deps --data-dir "$DATA_DIR" >/dev/null 2>&1
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/install-order" -H 'content-type: application/json' \
+  -d "{\"repo\":\"$DEP_REPO\"}" | json '(isinstance(d["order"], list), d["order"], d["errors"])')" \
+  "(True, ['base', 'web'], [])" "install-order 预览：先 base 后 web"
+
+# 缺依赖的插件：列表里照样看得到，状态是 error、原因写在 lastError 里
+NEEDY_DIR="$DATA_DIR/plugins/depneedy"
+mkdir -p "$NEEDY_DIR"
+printf '\0asm\1\0\0\0' > "$NEEDY_DIR/depneedy.wasm"
+cat > "$NEEDY_DIR/plugin.toml" <<'TOML'
+id = "depneedy"
+name = "缺依赖演示"
+version = "0.3.0"
+wasm = "depneedy.wasm"
+
+[dependencies]
+ghost = "*"
+
+[[config]]
+key = "greeting"
+kind = "string"
+label = "问候语"
+default = "hi"
+TOML
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json 'next(((p["status"], "缺少依赖" in (p.get("lastError") or "")) for p in d if p["id"] == "depneedy"), None)')" \
+  "('error', True)" "缺依赖的插件不加载并写明原因"
+check "$(curl -fsS "${AUTH[@]}" -X PUT "$BASE/plugins/depneedy/config" -H 'content-type: application/json' \
+  -d '{"values":{"greeting":"yo"}}' | json 'd["values"]["greeting"]')" "yo" "缺依赖不影响读写配置"
+"$BIN" plugin deps depneedy --data-dir "$DATA_DIR" 2>/dev/null | grep -q 'ghost \*.*✗' \
+  && ok "CLI 依赖树列出依赖并标未安装" || bad "CLI 依赖树没有列出依赖"
 
 # 插件页面（借鉴 AstrBot plugin pages）：[[pages]] 声明 → 宿主用 sandbox iframe 提供
 PAGE_PLUGIN="$DATA_DIR/plugins/pagedemo"
@@ -345,7 +440,8 @@ SYNC_PKG="$DATA_DIR/sync-state.b64"
 "$BIN" plugin sync export --out "$SYNC_PKG" --data-dir "$DATA_DIR" >/dev/null 2>&1
 check "$(base64 -d "$SYNC_PKG" 2>/dev/null | head -c 8)" "LMNSYNC2" "CLI 导出插件状态同步包"
 check "$(grep -c 'sk-cli' "$SYNC_PKG")" "0" "同步包默认抹掉密钥"
-check "$("$BIN" plugin sync import "$SYNC_PKG" --dry-run --data-dir "$DATA_DIR" 2>/dev/null | grep -c '配置')" "1" "CLI 导入同步包（试运行）"
+# 只认 cfgdemo 那一行：同步包里的插件数量会随其他用例增减，数「配置」总行数会假失败
+check "$("$BIN" plugin sync import "$SYNC_PKG" --dry-run --data-dir "$DATA_DIR" 2>/dev/null | grep -c 'cfgdemo.*配置')" "1" "CLI 导入同步包（试运行）"
 check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/plugin-state/export" -H 'content-type: application/json' -d '{"includeSecrets":false}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(len(d["sealedBase64"])>100 and d["redacted"])' | grep -c 'api_key')" "1" "接口导出同步包并标注被抹字段"
 # 插件状态覆盖 → 冲突 → 裁决（0.20.0）：覆盖本机配置时留一条 entity=plugin 的待裁决
 curl -fsS "${AUTH[@]}" -X PUT "$BASE/plugins/cfgdemo/config" -H 'content-type: application/json' -d '{"values":{"mode":"fast"}}' >/dev/null

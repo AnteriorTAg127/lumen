@@ -22,3 +22,5 @@ base64 = { workspace = true }
 semver = "1"
 async-trait = { workspace = true }
 sha2 = "0.11.0"
+ed25519-dalek = { workspace = true }
+rand_core = { workspace = true }

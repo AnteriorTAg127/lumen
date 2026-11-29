@@ -725,6 +725,11 @@ lumen plugin index plugins
 # 只校验不安装：清单、wasm 大小、摘要、权限中文说明、工具列表
 lumen plugin verify plugins/hello
 
+# 签名链：生成钥匙 → 签索引 → 验签（详见「插件签名」）
+lumen plugin keygen --out keys
+lumen plugin index plugins --sign keys/signing.key
+lumen plugin verify plugins/index.json --pub keys/signing.pub
+
 # 从仓库安装（target 是仓库里的插件 id）
 lumen plugin install hello --repo plugins
 
@@ -748,15 +753,20 @@ lumen plugin remove hello --yes
 | `remove <id>` | 卸载并清理它自己的 KV | `--yes` |
 | `enable` / `disable <id>` | 启停（重启或界面「重载插件」后生效） | — |
 | `verify <dir>` | 只校验不安装 | — |
-| `index <dir>` | 生成 `index.json` | `--out FILE`、`--name NAME` |
+| `verify <index.json>` | 验签 + 逐条复核 `sha256` | `--pub KEY_FILE`（不给就只做结构检查） |
+| `index <dir>` | 生成 `index.json` | `--out FILE`、`--name NAME`、`--sign KEY_FILE` |
+| `keygen` | 生成 ed25519 密钥对（`signing.key` 权限 600） | `--out DIR`、`--force` |
 
 `index.json` 长这样（`plugins/index.json` 是仓库里的真实产物）：
 
 ```json
 {
   "schema": 1,
+  "format": "lumen-index/1",
   "name": "plugins",
   "generatedAt": "2026-11-28T03:11:55.947Z",
+  "keyId": "9825d929f6d65bd6",
+  "signature": "kO3n…（base64，64 字节 ed25519 签名；没签名时两个字段都不写）",
   "plugins": [
     {
       "id": "hello",
@@ -778,6 +788,52 @@ lumen plugin remove hello --yes
 3. **权限**：安装前把 `kv` / `http` / `log` / `time` 逐条翻译成中文说明并要求确认（非交互环境加 `--yes`）。
 
 索引文件可以入库，也可以由发布流水线生成；CLI 与服务共用同一套插件表，所以可以在服务运行时安装，再点界面上的「重载插件」让工具立刻可用。
+
+### 插件签名
+
+`sha256` 只保证「wasm 与索引一致」，防不了「索引本身被改」——索引里换掉 `sha256` 与 `path`，摘要校验照样通过。仓库可以再加一条 **ed25519 签名链**：作者用私钥签索引，安装方用公钥验。
+
+```bash
+# 1) 生成一对钥匙：signing.key（32 字节私钥 hex，权限 600）+ signing.pub（公钥 hex）
+#    已存在会拒绝覆盖，确认换钥匙再加 --force（旧索引从此再也验不过）
+lumen plugin keygen --out keys
+
+# 2) 生成并签名索引：keyId 取公钥 hex 的前 16 位，写进 index.json
+lumen plugin index plugins --sign keys/signing.key
+
+# 3) 验签，并逐条复核 wasm 的 sha256
+lumen plugin verify plugins/index.json --pub keys/signing.pub
+# ✓ 签名有效（keyId 9825d929f6d65bd6，1 个插件）
+#   ✓ hello 0.1.0 sha256 ff43881f10f2…
+```
+
+**签名对象是规范化字节**：把 `signature` 置成空串 `""`（其余字段、包括 `keyId` 原样保留），按 `#[derive(Serialize)]` 的声明顺序——`schema → format → name → generatedAt → keyId → signature → plugins`——用 `serde_json::to_vec` 序列化成紧凑 JSON。字段顺序是协议的一部分：换语言重写签名工具时不能依赖 map 迭代顺序，要照着这份序列手写；写盘时的缩进/换行不参与签名，验签方重新序列化就能得到同一份字节。`keyId` 留在签名里，是为了密钥轮换后还能认出这版索引是哪把钥匙签的。
+
+**信任策略**在设置的「插件 → 信任的插件仓库公钥」里（`AppSettings.plugins.trustedKeys`，一行一个 32 字节公钥 hex）：
+
+- 默认空 = **不强制签名**，老仓库照常能装（向后兼容）；
+- 填了公钥之后，**没签名的仓库拒装**，**keyId 不在列表里的仓库也拒装**，报错会指出该加哪把钥匙；
+- 市场面板会显示签名胶囊（`已签名 · keyId abc…（可信）` / `未签名` / `签名不可信`），未通过信任策略时安装按钮直接禁用。
+
+改索引里任何一个字节、或换一份 `index.json`，`lumen plugin verify` 都会以退出码 1 结束，并打印「签名与索引内容不匹配」。
+
+### 插件依赖
+
+插件可以在清单里声明「我需要谁」：
+
+```toml
+[dependencies]
+base-tools = ">=0.2.0"
+text-kit = "*"
+```
+
+版本约束只接受三种写法：`*`（任意）、`>=1.2.3`、`=1.2.3`；键必须是合法插件 id，不能依赖自己，最多 16 条。宿主据此做三件事：
+
+- **算顺序**：`lumen plugin deps <id>` 打依赖树（遇到环标 `↻` 并停止展开）；`POST /api/plugins/install-order` 预览「按什么顺序装」，同层按 id 字典序排，保证同样的仓库每次给出同一份顺序；
+- **拦缺失**：依赖没装或版本不够，插件照旧出现在列表里，但 `status` 是 `error`、`lastError` 写明「缺少依赖 `base-tools >=0.2.0`（当前未安装）」——不静默降级，也不阻塞其它插件；
+- **拒半装**：`lumen plugin install` 若装完发现依赖不满足，会把刚落的目录回滚删掉再报错，不留一个永远加载不起来的插件。
+
+设置页的插件详情会逐条显示依赖是 `✓` 还是 `✗ 未安装`；市场里依赖没满足的条目给「缺依赖」标并禁用安装按钮。
 
 ---
 
@@ -1209,7 +1265,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **253 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **260 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 14 页（`/skills`、`/models`、`/traces`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / Prompt 模板 / 关于）做 **100 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
@@ -1220,7 +1276,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（253 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（260 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |

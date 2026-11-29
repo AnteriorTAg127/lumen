@@ -1,7 +1,7 @@
 //! 插件管理：列表、详情、扫描、安装、启停、卸载、重载。
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -27,6 +27,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/plugins/export", get(export_plugins))
         .route("/plugins/import", post(import_plugins))
         .route("/plugins/install", post(install_plugin))
+        // 装之前先看「按什么顺序装」：依赖在前、缺谁、有没有环
+        .route("/plugins/install-order", post(install_order))
         .route("/plugins/reload", post(reload_plugins))
         .route("/plugins/{id}", get(get_plugin).delete(remove_plugin))
         .route("/plugins/{id}/enabled", post(set_enabled))
@@ -417,6 +419,153 @@ async fn install_plugin(
     Ok(Json(plugin))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallOrderBody {
+    /// 仓库目录（含 index.json）、单个插件目录，或 http(s) 索引地址；留空则看本机已装的这批。
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+/// `POST /api/plugins/install-order`：预览「按什么顺序装」。
+///
+/// 返回 `{order, missing, errors}`：`order` 里被依赖的插件在前；`missing` 是连
+/// 候选集合也补不上的依赖（带当前版本）；`errors` 是人类可读的失败原因（缺失依赖 /
+/// 版本不满足 / 环，环会给出闭环路径如 `a → b → a`）。
+async fn install_order(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<InstallOrderBody>,
+) -> ApiResult<Json<Value>> {
+    let raw_repo = body.repo.as_deref().unwrap_or_default().trim().to_string();
+    let installed = installed_versions(&state).await;
+    let nodes = if crate::market_remote::is_remote(&raw_repo) {
+        let (_, index) = crate::market_remote::fetch_index(&raw_repo).await?;
+        lumen_plugins::registry::dependency_nodes(&index.plugins)
+    } else if raw_repo.is_empty() {
+        installed_nodes(&state).await?
+    } else {
+        let dir = market_repo(&state, body.repo.as_deref())?;
+        local_nodes(&dir)?
+    };
+    Ok(Json(install_order_payload(&nodes, &installed)))
+}
+
+/// 本机已装插件的排序输入（按目录里的清单读，读不到就跳过）。
+async fn installed_nodes(state: &AppState) -> Result<Vec<lumen_plugins::DependencyNode>, ApiError> {
+    let plugins = plugins_bridge::list(&state.plugins).await.api()?;
+    Ok(plugins
+        .iter()
+        .filter_map(|plugin| {
+            lumen_plugins::PluginManifest::from_dir(FsPath::new(&plugin.path)).ok()
+        })
+        .map(|m| (m.id, m.version, m.dependencies))
+        .collect())
+}
+
+/// 本地目录的排序输入：单个插件目录直接用清单；仓库目录逐个读清单（索引可能过期）。
+fn local_nodes(dir: &FsPath) -> Result<Vec<lumen_plugins::DependencyNode>, ApiError> {
+    if dir.join("plugin.toml").is_file() {
+        let manifest = lumen_plugins::PluginManifest::from_dir(dir).api()?;
+        return Ok(vec![(manifest.id, manifest.version, manifest.dependencies)]);
+    }
+    let index = lumen_plugins::registry::RegistryIndex::load(dir).api()?;
+    Ok(index
+        .plugins
+        .iter()
+        .map(
+            |entry| match lumen_plugins::PluginManifest::from_dir(&entry.dir(dir)) {
+                Ok(manifest) => (manifest.id, manifest.version, manifest.dependencies),
+                Err(_) => (
+                    entry.id.clone(),
+                    entry.version.clone(),
+                    entry.dependencies.clone(),
+                ),
+            },
+        )
+        .collect())
+}
+
+/// 组装 install-order 的响应体。
+///
+/// 排序时把「已装但不在候选里」的插件补成无依赖节点，免得已装依赖被当成缺失；
+/// 输出顺序再过滤回候选集合。
+fn install_order_payload(
+    nodes: &[lumen_plugins::DependencyNode],
+    installed: &HashMap<String, String>,
+) -> Value {
+    let candidates: BTreeSet<&str> = nodes.iter().map(|(id, _, _)| id.as_str()).collect();
+    let mut graph: Vec<lumen_plugins::DependencyNode> = nodes.to_vec();
+    for (id, version) in installed {
+        if !candidates.contains(id.as_str()) {
+            graph.push((id.clone(), version.clone(), BTreeMap::new()));
+        }
+    }
+    let (order, errors) = match lumen_plugins::registry::resolve_order_nodes(&graph) {
+        Ok(order) => (order, Vec::new()),
+        Err(errors) => (Vec::new(), errors),
+    };
+    let order: Vec<String> = order
+        .into_iter()
+        .filter(|id| candidates.contains(id.as_str()))
+        .collect();
+
+    let mut available: BTreeMap<String, String> = installed
+        .iter()
+        .map(|(id, version)| (id.clone(), version.clone()))
+        .collect();
+    for (id, version, _) in nodes {
+        available.insert(id.clone(), version.clone());
+    }
+    let mut missing: BTreeSet<String> = BTreeSet::new();
+    for (id, _, deps) in nodes {
+        for (key, constraint) in deps {
+            let satisfied = available
+                .get(key)
+                .map(|version| lumen_plugins::registry::satisfies(version, constraint))
+                .unwrap_or(false);
+            if satisfied {
+                continue;
+            }
+            let gap = lumen_plugins::registry::DependencyGap {
+                key: key.clone(),
+                constraint: constraint.trim().to_string(),
+                installed: available.get(key).cloned(),
+            };
+            missing.insert(format!("`{id}` 需要 {}", gap.line()));
+        }
+    }
+    json!({
+        "order": order,
+        "missing": missing.into_iter().collect::<Vec<_>>(),
+        "errors": errors,
+    })
+}
+
+/// 仓库条目声明的依赖里，本机满足不了的那些（`base-tools >=0.2.0（当前未安装）`）。
+fn entry_missing_dependencies(
+    entry: &lumen_plugins::RegistryEntry,
+    installed: &HashMap<String, String>,
+) -> Vec<String> {
+    entry
+        .dependencies
+        .iter()
+        .filter(|(key, constraint)| {
+            installed
+                .get(key.as_str())
+                .map(|version| lumen_plugins::registry::satisfies(version, constraint))
+                != Some(true)
+        })
+        .map(|(key, constraint)| {
+            lumen_plugins::registry::DependencyGap {
+                key: key.clone(),
+                constraint: constraint.trim().to_string(),
+                installed: installed.get(key.as_str()).cloned(),
+            }
+            .line()
+        })
+        .collect()
+}
+
 /// 插件安装目录（规范化后），用于读取清单与页面文件。
 async fn plugin_dir(state: &AppState, id: &str) -> Result<PathBuf, ApiError> {
     let info = state.plugins.get(id).await.api()?;
@@ -617,6 +766,32 @@ fn install_payload(plugin: PluginInfo, upgraded_from: Option<String>) -> Value {
     value
 }
 
+/// 设置里的信任公钥（`plugins.trustedKeys`，已归一化）。
+///
+/// 读设置失败时按"空列表"处理：那等于不强制签名，宁可放宽也不要因为设置库读不出来
+/// 连市场列表都打不开。
+async fn trusted_keys(state: &AppState) -> Vec<String> {
+    state
+        .store
+        .app_settings()
+        .await
+        .map(|settings| settings.plugins.normalized_keys())
+        .unwrap_or_default()
+}
+
+/// 给市场响应顶层的 `signature` 对象：状态 + 一句能直接显示的中文说明。
+fn signature_json(verdict: &lumen_plugins::registry::SignatureVerdict) -> Value {
+    json!({
+        "signed": verdict.signed,
+        "keyId": verdict.key_id,
+        "trusted": verdict.trusted,
+        "verified": verdict.verified,
+        "enforced": verdict.enforced,
+        "label": verdict.label(),
+        "detail": verdict.detail,
+    })
+}
+
 /// 列出仓库索引里的插件，并标出哪些已经装过。
 async fn market_index(
     State(state): State<Arc<AppState>>,
@@ -628,6 +803,9 @@ async fn market_index(
     }
     let repo = market_repo(&state, query.repo.as_deref())?;
     let index = lumen_plugins::registry::RegistryIndex::load(&repo).api()?;
+    // 列表只展示签名状态，不放行/拦截；真正的裁决在 market_install
+    let signature = lumen_plugins::registry::signature_verdict(&index, &trusted_keys(&state).await);
+    let signed = signature.signed;
     let installed = installed_versions(&state).await;
     let current = crate::VERSION;
     let entries: Vec<Value> = index
@@ -656,6 +834,9 @@ async fn market_index(
                 "compatible": compatible,
                 "installedVersion": installed_version,
                 "hasUpdate": has_update,
+                "dependencies": entry.dependencies,
+                "missingDependencies": entry_missing_dependencies(entry, &installed),
+                "signed": signed,
             })
         })
         .collect();
@@ -664,6 +845,7 @@ async fn market_index(
         "name": index.name,
         "generatedAt": index.generated_at,
         "currentVersion": current,
+        "signature": signature_json(&signature),
         "plugins": entries,
     })))
 }
@@ -671,6 +853,8 @@ async fn market_index(
 /// 远程仓库索引：直接取 `index.json`，条目形状与本地一致。
 async fn remote_market_index(state: &Arc<AppState>, repo: &str) -> ApiResult<Json<Value>> {
     let (base, index) = crate::market_remote::fetch_index(repo).await?;
+    let signature = lumen_plugins::registry::signature_verdict(&index, &trusted_keys(state).await);
+    let signed = signature.signed;
     let installed = installed_versions(state).await;
     let entries: Vec<Value> = index
         .plugins
@@ -681,12 +865,18 @@ async fn remote_market_index(state: &Arc<AppState>, repo: &str) -> ApiResult<Jso
                 entry,
                 installed_version.is_some(),
                 crate::market_remote::compatible(entry),
+                signed,
             );
             let (installed_version, has_update) = upgrade_state(installed_version, &entry.version);
             if let Some(object) = value.as_object_mut() {
                 // 远程条目的形状由 market_remote 决定，这里补两个与本机已装版本相关的字段
                 object.insert("installedVersion".to_string(), json!(installed_version));
                 object.insert("hasUpdate".to_string(), json!(has_update));
+                object.insert("dependencies".to_string(), json!(entry.dependencies));
+                object.insert(
+                    "missingDependencies".to_string(),
+                    json!(entry_missing_dependencies(entry, &installed)),
+                );
             }
             value
         })
@@ -696,6 +886,7 @@ async fn remote_market_index(state: &Arc<AppState>, repo: &str) -> ApiResult<Jso
         "name": index.name,
         "generatedAt": index.generated_at,
         "currentVersion": crate::VERSION,
+        "signature": signature_json(&signature),
         "plugins": entries,
     })))
 }
@@ -712,6 +903,8 @@ async fn market_install(
     let id = util::required(body.id.as_deref(), "id")?;
     if crate::market_remote::is_remote(&raw_repo) {
         let (base, index) = crate::market_remote::fetch_index(&raw_repo).await?;
+        // 先验钥匙再验内容：信任策略不通过，连插件文件都不下载
+        lumen_plugins::registry::authorize_signature(&index, &trusted_keys(&state).await).api()?;
         let entry = index.entry(&id).map_err(ApiError::from)?;
         if !entry
             .min_lumen
@@ -744,6 +937,7 @@ async fn market_install(
     }
     let repo = market_repo(&state, body.repo.as_deref())?;
     let index = lumen_plugins::registry::RegistryIndex::load(&repo).api()?;
+    lumen_plugins::registry::authorize_signature(&index, &trusted_keys(&state).await).api()?;
     let entry = index.entry(&id).api()?;
     let installed = installed_versions(&state).await;
     let upgraded_from = plan_install(

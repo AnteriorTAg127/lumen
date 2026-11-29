@@ -3,9 +3,36 @@
 //! 仓库就是一个含 `index.json` 的目录，里面每个插件是一个子目录（含
 //! `plugin.toml` 与 wasm）。索引记录每个插件的**wasm 摘要**与**最低 Lumen
 //! 版本**，安装前先核对，避免"装进来才发现跑不起来"。
+//!
+//! # 签名链（`lumen-index/1`）
+//!
+//! 摘要只能证明「文件和索引一致」；索引本身被改，摘要再准也没意义。签名补上这一段：
+//!
+//! ```text
+//! 作者私钥 ──sign──▶ index.json 的 signature 字段
+//!                                   │
+//! 宿主信任列表里的公钥 ──verify──────┘  通过才允许安装
+//! ```
+//!
+//! **签名的对象**（规范字节）有严格定义，否则序列化顺序一变就验不过：
+//!
+//! 1. 取整个 `index.json` 反序列化后的 [`RegistryIndex`]；
+//! 2. 把 `signature` 字段置为空串 `""`——字段本身保留占位，避免"签名覆盖不到自己"
+//!    这类歧义；`keyId` 保持原值（密钥轮换时可辨识是哪把钥匙签的）；
+//! 3. 用 `serde_json::to_vec` 序列化成紧凑 JSON：字段顺序就是结构体
+//!    `#[derive(Serialize)]` 的声明顺序（`schema`、`format`、`name`、`generatedAt`、
+//!    `keyId`、`signature`、`plugins`，条目内按 [`RegistryEntry`] 的声明顺序），
+//!    无空白、无缩进，非 ASCII 原样输出，`None` 输出 `null`；
+//! 4. 对这串字节做 ed25519 签名，`signature` 写回 base64（标准字母表，带 `=`）。
+//!
+//! 验签方只要用同一个结构体反序列化再走一遍 2~3 步，就得到逐字节相同的输入——
+//! 与磁盘上的缩进、键序、空白都无关。`keyId` 是**公钥 hex 的前 16 位**。
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -13,21 +40,46 @@ use lumen_core::{Error, Result};
 
 use crate::manifest::PluginManifest;
 
-/// 索引格式版本。结构变化时递增，旧索引直接拒绝加载。
+/// 索引结构版本。结构变化时递增，旧索引直接拒绝加载。
 pub const REGISTRY_SCHEMA: u32 = 1;
+
+/// 索引格式标识：带签名的新索引写这个值。
+pub const REGISTRY_FORMAT: &str = "lumen-index/1";
+
+/// 签名算法（文档与错误文案里展示用）。
+pub const SIGNATURE_ALG: &str = "ed25519";
+
+/// `keyId` 取公钥 hex 的前多少个字符。
+pub const KEY_ID_LEN: usize = 16;
+
+fn default_format() -> String {
+    REGISTRY_FORMAT.to_string()
+}
 
 /// 仓库索引文件默认名。
 pub const INDEX_FILE: &str = "index.json";
 
 /// `index.json` 的结构。
+///
+/// 字段声明顺序是**规范**的一部分：签名就是按这个顺序序列化出的字节（见模块文档）。
+/// 追加字段只能加在 `plugins` 之后，并同步递增 [`REGISTRY_FORMAT`]。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistryIndex {
     pub schema: u32,
+    /// 格式标识；0.26 之前的老索引没有这个字段，读入时按 `lumen-index/1` 补齐（无签名）。
+    #[serde(default = "default_format")]
+    pub format: String,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub generated_at: String,
+    /// 签名公钥的 keyId（公钥 hex 前 16 位）；没签名时这个字段不写进 JSON。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    /// 规范字节的 ed25519 签名（base64，64 字节）；没签名时这个字段不写进 JSON。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
     #[serde(default)]
     pub plugins: Vec<RegistryEntry>,
 }
@@ -50,6 +102,9 @@ pub struct RegistryEntry {
     /// 需要的最低 Lumen 版本（semver，含预发布时按原文比较）。
     #[serde(default)]
     pub min_lumen: Option<String>,
+    /// 依赖的其它插件（键是插件 id，值是版本约束）。旧索引没有这个字段时按「无依赖」处理。
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, String>,
     /// wasm 文件的 SHA-256（小写 hex）。
     #[serde(default)]
     pub sha256: String,
@@ -68,13 +123,32 @@ impl RegistryIndex {
                 repo.display()
             ))
         })?;
-        let index: RegistryIndex = serde_json::from_str(&text).map_err(|e| {
+        Self::parse(&text, &path)
+    }
+
+    /// 从具体文件读索引（`lumen plugin verify <index.json>` 用），校验同样严格。
+    pub fn load_file(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            Error::bad_request(format!("读取仓库索引 {} 失败：{e}", path.display()))
+        })?;
+        Self::parse(&text, path)
+    }
+
+    /// 解析 + schema/format 校验。
+    fn parse(text: &str, path: &Path) -> Result<Self> {
+        let index: RegistryIndex = serde_json::from_str(text).map_err(|e| {
             Error::bad_request(format!("解析仓库索引 {} 失败：{e}", path.display()))
         })?;
         if index.schema != REGISTRY_SCHEMA {
             return Err(Error::bad_request(format!(
                 "仓库索引 schema 为 {}，当前程序只支持 {REGISTRY_SCHEMA}",
                 index.schema
+            )));
+        }
+        if index.format != REGISTRY_FORMAT {
+            return Err(Error::bad_request(format!(
+                "仓库索引格式为 `{}`，当前程序只认识 `{REGISTRY_FORMAT}`；请用同一版本的 Lumen 重新生成索引",
+                index.format
             )));
         }
         Ok(index)
@@ -130,6 +204,7 @@ impl RegistryIndex {
                 permissions: manifest.permissions.clone(),
                 tools: manifest.tools.iter().map(|t| t.name.clone()).collect(),
                 min_lumen: manifest.min_lumen.clone(),
+                dependencies: manifest.dependencies.clone(),
                 sha256,
                 path: relative,
             });
@@ -137,12 +212,15 @@ impl RegistryIndex {
 
         Ok(RegistryIndex {
             schema: REGISTRY_SCHEMA,
+            format: default_format(),
             name: name.unwrap_or_else(|| {
                 repo.file_name()
                     .map(|name| name.to_string_lossy().to_string())
                     .unwrap_or_else(|| "lumen-plugins".into())
             }),
             generated_at: lumen_core::time::now_iso(),
+            key_id: None,
+            signature: None,
             plugins,
         })
     }
@@ -156,6 +234,101 @@ impl RegistryIndex {
             .map_err(|e| Error::internal(format!("序列化仓库索引失败：{e}")))?;
         std::fs::write(path, text + "\n")?;
         Ok(())
+    }
+
+    /// 签名要覆盖的规范化字节（见模块文档）。
+    ///
+    /// 把 `signature` 置为空串、其余原样，用 `serde_json::to_vec` 输出紧凑 JSON。
+    /// 发布出去的 `index.json` 有多少缩进都不影响结果——验签方重新走一遍就一致。
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
+        let mut canonical = self.clone();
+        canonical.signature = Some(String::new());
+        serde_json::to_vec(&canonical)
+            .map_err(|e| Error::internal(format!("序列化仓库索引规范字节失败：{e}")))
+    }
+
+    /// 索引声明的 keyId（公钥 hex 前 16 位）。
+    pub fn key_id(&self) -> Option<&str> {
+        self.key_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 结构自检：签名字段存在、base64 解得出 64 字节、keyId 是 16 位 hex。
+    ///
+    /// 这一步不需要公钥，因此可以离线判断"索引看起来像不像被签名过"：
+    /// - `Ok(None)`：没有签名（0.26 之前的老索引）；
+    /// - `Ok(Some(keyId))`：形状正确，真正的密码学校验见 [`Self::verify_with_key`]；
+    /// - `Err`：声明了签名但形状就是坏的（大概率被改过）。
+    pub fn verify_signature(&self) -> Result<Option<String>> {
+        let raw_signature = self.signature.as_deref().map(str::trim).unwrap_or_default();
+        if raw_signature.is_empty() {
+            return Ok(None);
+        }
+        let key_id = self.key_id().unwrap_or_default();
+        if key_id.len() != KEY_ID_LEN || !key_id.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::bad_request(format!(
+                "插件仓库签名校验失败：keyId `{key_id}` 不是 {KEY_ID_LEN} 位十六进制（索引可能被改过）"
+            )));
+        }
+        let decoded = decode_signature(raw_signature)?;
+        if decoded.len() != 64 {
+            return Err(Error::bad_request(format!(
+                "插件仓库签名校验失败：签名解出 {} 字节，ed25519 需要 64 字节（索引可能被改过）",
+                decoded.len()
+            )));
+        }
+        Ok(Some(key_id.to_ascii_lowercase()))
+    }
+
+    /// 用一把公钥做真实验签：keyId 必须与公钥对得上，签名必须覆盖规范字节。
+    pub fn verify_with_key(&self, public_key_hex: &str) -> Result<()> {
+        let Some(key_id) = self.verify_signature()? else {
+            return Err(Error::bad_request(
+                "插件仓库签名校验失败：这个索引没有签名（让作者用 `lumen plugin index --sign` 重新生成）",
+            ));
+        };
+        let expected = key_id_of(public_key_hex);
+        if expected != key_id {
+            return Err(Error::bad_request(format!(
+                "插件仓库签名校验失败：索引声明的 keyId 是 {key_id}，这把公钥的 keyId 是 {expected}（不是同一把钥匙）"
+            )));
+        }
+        let public = decode_key_hex(public_key_hex, "公钥")?;
+        let verifying = VerifyingKey::from_bytes(&public).map_err(|e| {
+            Error::bad_request(format!(
+                "插件仓库签名校验失败：公钥不是合法的 ed25519 点（{e}）"
+            ))
+        })?;
+        let decoded = decode_signature(self.signature.as_deref().unwrap_or_default())?;
+        let signature = Signature::from_slice(&decoded).map_err(|e| {
+            Error::bad_request(format!("插件仓库签名校验失败：签名格式非法（{e}）"))
+        })?;
+        verifying
+            .verify(&self.canonical_bytes()?, &signature)
+            .map_err(|_| {
+                Error::bad_request(
+                    "插件仓库签名校验失败：签名与索引内容不匹配（index.json 被改过，或签名时用的不是这把钥匙）",
+                )
+            })?;
+        Ok(())
+    }
+
+    /// 用私钥（32 字节 hex）签名，写入 `keyId` 与 `signature`，返回 keyId。
+    pub fn sign(&mut self, signing_key_hex: &str) -> Result<String> {
+        let key = signing_key_from_hex(signing_key_hex)?;
+        let public_hex = hex_encode(key.verifying_key().as_bytes());
+        let key_id = key_id_of(&public_hex);
+        self.format = default_format();
+        self.key_id = Some(key_id.clone());
+        // 先占位再取规范字节：签名覆盖的正是"signature 为空"的那一版
+        self.signature = Some(String::new());
+        let bytes = self.canonical_bytes()?;
+        let signature = key.sign(&bytes);
+        self.signature =
+            Some(base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()));
+        Ok(key_id)
     }
 }
 
@@ -186,6 +359,384 @@ pub fn meets_min_lumen(current: &str, min: &str) -> bool {
         Some(std::cmp::Ordering::Less) => false,
         Some(_) => true,
         None => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 插件依赖：版本约束
+// ---------------------------------------------------------------------------
+
+/// 依赖的版本约束。`plugin.toml` 的 `[dependencies]` 只接受三种形状：
+/// `*` / `>=1.2.3` / `=1.2.3`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionConstraint {
+    /// `*`：只要装了就行，不限版本。
+    Any,
+    /// `>=x.y.z`：不低于该版本。
+    AtLeast(semver::Version),
+    /// `=x.y.z`：正好这一版。
+    Exact(semver::Version),
+}
+
+/// 约束检查失败的原因。要能区分「约束写得不对」和「版本号本身非法」，
+/// 前者是清单错误，后者往往是被依赖插件的 `version` 有问题。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConstraintError {
+    /// 不是 `*` / `>=x.y.z` / `=x.y.z` 三种形状之一。
+    Shape(String),
+    /// 形状对，但约束里的版本号不是合法 semver。
+    ConstraintVersion(String),
+    /// 被检查的版本号本身非法，无法判断。
+    Version(String),
+}
+
+impl ConstraintError {
+    /// 面向用户的中文说明（`key` 是依赖的插件 id）。
+    pub fn message(&self, key: &str) -> String {
+        match self {
+            ConstraintError::Shape(raw) => format!(
+                "`{key}` 的版本约束 `{raw}` 不支持；可用 `*`、`>=1.2.3`、`=1.2.3`"
+            ),
+            ConstraintError::ConstraintVersion(raw) => format!(
+                "`{key}` 的版本约束 `{raw}` 里的版本号不是合法 semver；可用 `*`、`>=1.2.3`、`=1.2.3`"
+            ),
+            ConstraintError::Version(raw) => {
+                format!("版本号 `{raw}` 不是合法 semver，无法判断是否满足对 `{key}` 的约束")
+            }
+        }
+    }
+}
+
+/// 解析版本约束（两侧空白忽略）。
+pub fn parse_constraint(raw: &str) -> std::result::Result<VersionConstraint, ConstraintError> {
+    let raw = raw.trim();
+    if raw == "*" {
+        return Ok(VersionConstraint::Any);
+    }
+    let (at_least, rest) = if let Some(rest) = raw.strip_prefix(">=") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix('=') {
+        (false, rest)
+    } else {
+        return Err(ConstraintError::Shape(raw.to_string()));
+    };
+    let rest = rest.trim();
+    let version = semver::Version::parse(rest)
+        .map_err(|_| ConstraintError::ConstraintVersion(raw.to_string()))?;
+    Ok(if at_least {
+        VersionConstraint::AtLeast(version)
+    } else {
+        VersionConstraint::Exact(version)
+    })
+}
+
+/// 判断版本是否满足约束。任一侧非法都返回 `false`；需要原因用 [`check_constraint`]。
+pub fn satisfies(version: &str, constraint: &str) -> bool {
+    matches!(check_constraint(version, constraint), Ok(true))
+}
+
+/// 带原因的判断：约束形状非法 / 版本号非法时给出 [`ConstraintError`]。
+pub fn check_constraint(
+    version: &str,
+    constraint: &str,
+) -> std::result::Result<bool, ConstraintError> {
+    let parsed = parse_constraint(constraint)?;
+    // 先单独确认候选版本本身合法，这样「版本号非法」不会和「不满足」混在一起。
+    semver::Version::parse(version.trim())
+        .map_err(|_| ConstraintError::Version(version.trim().to_string()))?;
+    Ok(match parsed {
+        VersionConstraint::Any => true,
+        VersionConstraint::AtLeast(min) => matches!(
+            compare_versions(version, &min.to_string()),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        ),
+        VersionConstraint::Exact(want) => {
+            matches!(
+                compare_versions(version, &want.to_string()),
+                Some(std::cmp::Ordering::Equal)
+            )
+        }
+    })
+}
+
+/// 一条依赖请求的人类可读写法：`base-tools >=0.2.0`。
+pub fn requirement_label(key: &str, constraint: &str) -> String {
+    format!("{key} {}", constraint.trim())
+}
+
+/// 一条没被满足的依赖。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyGap {
+    /// 依赖的插件 id。
+    pub key: String,
+    /// 清单里写的版本约束。
+    pub constraint: String,
+    /// 已安装的版本；`None` 表示没装。
+    pub installed: Option<String>,
+}
+
+impl DependencyGap {
+    /// 依赖请求本身：`base-tools >=0.2.0`。
+    pub fn label(&self) -> String {
+        requirement_label(&self.key, &self.constraint)
+    }
+
+    /// 带原因的文案：`` `base-tools >=0.2.0`（当前未安装） ``。
+    pub fn describe(&self) -> String {
+        match &self.installed {
+            Some(version) => format!("`{}`（当前 {version}）", self.label()),
+            None => format!("`{}`（当前未安装）", self.label()),
+        }
+    }
+
+    /// 纯文本一行（给界面 / JSON 用）：`base-tools >=0.2.0（当前未安装）`。
+    pub fn line(&self) -> String {
+        match &self.installed {
+            Some(version) => format!("{}（当前 {version}）", self.label()),
+            None => format!("{}（当前未安装）", self.label()),
+        }
+    }
+}
+
+/// 清单里声明的依赖中，`installed`（id, version）满足不了的那些（按依赖表顺序）。
+pub fn missing_details(
+    manifest: &PluginManifest,
+    installed: &[(String, String)],
+) -> Vec<DependencyGap> {
+    let mut out = Vec::new();
+    for (key, constraint) in &manifest.dependencies {
+        let found = installed.iter().find(|(id, _)| id == key);
+        let satisfied = found
+            .map(|(_, version)| satisfies(version, constraint))
+            .unwrap_or(false);
+        if !satisfied {
+            out.push(DependencyGap {
+                key: key.clone(),
+                constraint: constraint.trim().to_string(),
+                installed: found.map(|(_, version)| version.clone()),
+            });
+        }
+    }
+    out
+}
+
+/// 清单里声明的依赖中，`installed`（id, version）满足不了的那些。
+///
+/// 每条形如 `base-tools >=0.2.0（当前未安装）` / `base-tools >=0.2.0（当前 0.1.0）`；
+/// 按 [`BTreeMap`] 顺序输出，结果稳定。
+pub fn missing_dependencies(
+    manifest: &PluginManifest,
+    installed: &[(String, String)],
+) -> Vec<String> {
+    missing_details(manifest, installed)
+        .iter()
+        .map(DependencyGap::line)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// 插件依赖：拓扑序
+// ---------------------------------------------------------------------------
+
+/// [`resolve_order_nodes`] 的输入单元：`(插件 id, 版本, 依赖表)`。
+///
+/// 之所以不直接用 [`PluginManifest`]，是因为远程市场只有 `index.json`、
+/// 没有 wasm 与完整清单，只能拿索引里的声明参与排序。
+pub type DependencyNode = (String, String, BTreeMap<String, String>);
+
+/// 从仓库索引构造排序输入。
+pub fn dependency_nodes(entries: &[RegistryEntry]) -> Vec<DependencyNode> {
+    entries
+        .iter()
+        .map(|e| (e.id.clone(), e.version.clone(), e.dependencies.clone()))
+        .collect()
+}
+
+/// 算插件的安装顺序（被依赖的排在前面）。
+///
+/// 确定性：就绪队列是 [`BTreeSet`]，每轮取字典序最小的那个，因此
+/// **同一层按 id 字典序**输出，且与输入顺序无关。
+///
+/// 失败时返回人类可读的错误列表：缺失依赖、版本不满足、依赖成环
+/// （环给出闭环路径，如 `a → b → a`）。
+pub fn resolve_order(
+    manifests: &[PluginManifest],
+) -> std::result::Result<Vec<String>, Vec<String>> {
+    let nodes: Vec<DependencyNode> = manifests
+        .iter()
+        .map(|m| {
+            (
+                m.id.clone(),
+                m.version.trim().to_string(),
+                m.dependencies.clone(),
+            )
+        })
+        .collect();
+    resolve_order_nodes(&nodes)
+}
+
+/// [`resolve_order`] 的「只有 id / 版本 / 依赖」版本，市场预览走这里。
+pub fn resolve_order_nodes(
+    nodes: &[DependencyNode],
+) -> std::result::Result<Vec<String>, Vec<String>> {
+    let mut versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut declared: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (id, version, deps) in nodes {
+        if versions.contains_key(id) {
+            continue; // 同 id 只认第一条，重复输入不会放大图
+        }
+        versions.insert(id.clone(), version.trim().to_string());
+        declared.insert(id.clone(), deps.clone());
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, deps) in &declared {
+        let mut targets: Vec<String> = Vec::new();
+        for (key, constraint) in deps {
+            if key == id {
+                errors.push(format!(
+                    "插件 `{id}` 依赖自己（`{id}` → `{id}`），永远不会装得上"
+                ));
+                continue;
+            }
+            let Some(version) = versions.get(key) else {
+                errors.push(format!(
+                    "插件 `{id}` 缺少依赖 `{}`",
+                    requirement_label(key, constraint)
+                ));
+                continue;
+            };
+            match check_constraint(version, constraint) {
+                Ok(true) => targets.push(key.clone()),
+                Ok(false) => errors.push(format!(
+                    "插件 `{id}` 需要 `{}`，但这里是 {version}",
+                    requirement_label(key, constraint)
+                )),
+                Err(err) => errors.push(format!("插件 `{id}` 的依赖 {}", err.message(key))),
+            }
+        }
+        edges.insert(id.clone(), targets);
+    }
+
+    // Kahn：`edges` 是「我依赖谁」，排序要反过来——先把没人依赖的（叶子依赖）排前面。
+    // 入度为 0 的节点按 id 字典序出队。
+    let mut indegree: BTreeMap<String, usize> =
+        declared.keys().map(|id| (id.clone(), 0usize)).collect();
+    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, targets) in &edges {
+        for target in targets {
+            if let Some(slot) = indegree.get_mut(id) {
+                *slot += 1;
+            }
+            dependents
+                .entry(target.clone())
+                .or_default()
+                .push(id.clone());
+        }
+    }
+    let mut ready: BTreeSet<String> = indegree
+        .iter()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut order: Vec<String> = Vec::with_capacity(declared.len());
+    while let Some(next) = ready.iter().next().cloned() {
+        ready.remove(&next);
+        if let Some(users) = dependents.get(&next).cloned() {
+            for user in users {
+                if let Some(slot) = indegree.get_mut(&user) {
+                    *slot = slot.saturating_sub(1);
+                    if *slot == 0 {
+                        ready.insert(user);
+                    }
+                }
+            }
+        }
+        order.push(next);
+    }
+
+    let stuck: Vec<String> = indegree
+        .iter()
+        .filter(|(_, degree)| **degree > 0)
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !stuck.is_empty() {
+        let alive: BTreeSet<String> = stuck.iter().cloned().collect();
+        let path = cycle_path(&stuck[0], &edges, &alive);
+        errors.push(format!("依赖成环：`{}`", path.join(" → ")));
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    // 分层：`order` 已是合法拓扑序，顺着它就能算出每个插件在第几层
+    // （没有依赖的在第 0 层，其余是「依赖里最深的 +1」）。
+    let mut depth: BTreeMap<String, usize> = BTreeMap::new();
+    for id in &order {
+        let level = edges
+            .get(id)
+            .and_then(|deps| deps.iter().filter_map(|dep| depth.get(dep)).max())
+            .map(|deepest| deepest + 1)
+            .unwrap_or(0);
+        depth.insert(id.clone(), level);
+    }
+    let mut layered: Vec<String> = order;
+    layered.sort_by(|left, right| {
+        depth
+            .get(left)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&depth.get(right).copied().unwrap_or(0))
+            .then_with(|| left.cmp(right))
+    });
+    Ok(layered)
+}
+
+/// 从 `start` 沿依赖边走，找到一条回到栈上的闭环路径（含首尾同一个 id）。
+fn cycle_path(
+    start: &str,
+    edges: &BTreeMap<String, Vec<String>>,
+    alive: &BTreeSet<String>,
+) -> Vec<String> {
+    fn walk(
+        node: &str,
+        edges: &BTreeMap<String, Vec<String>>,
+        alive: &BTreeSet<String>,
+        stack: &mut Vec<String>,
+        on_stack: &mut BTreeSet<String>,
+    ) -> bool {
+        stack.push(node.to_string());
+        on_stack.insert(node.to_string());
+        if let Some(targets) = edges.get(node) {
+            for target in targets {
+                if !alive.contains(target) {
+                    continue;
+                }
+                if on_stack.contains(target) {
+                    if let Some(pos) = stack.iter().position(|id| id == target) {
+                        stack.drain(..pos);
+                    }
+                    stack.push(target.clone());
+                    return true;
+                }
+                if walk(target, edges, alive, stack, on_stack) {
+                    return true;
+                }
+            }
+        }
+        on_stack.remove(node);
+        stack.pop();
+        false
+    }
+
+    let mut stack: Vec<String> = Vec::new();
+    let mut on_stack: BTreeSet<String> = BTreeSet::new();
+    if walk(start, edges, alive, &mut stack, &mut on_stack) {
+        stack
+    } else {
+        vec![start.to_string()]
     }
 }
 
@@ -274,6 +825,261 @@ pub fn describe_permission(cap: &str) -> &'static str {
         "http" => "对外发起 HTTP 请求（受宿主超时与体积限制）",
         _ => "未知能力（宿主不会授予）",
     }
+}
+
+// ---------------------------------------------------------------------------
+// 签名链：密钥、keyId 与信任裁决
+// ---------------------------------------------------------------------------
+
+/// 字节 → 小写 hex。
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// 小写 hex → 字节；长度为奇数或含非 hex 字符时报错。
+pub fn hex_decode(text: &str) -> Result<Vec<u8>> {
+    let text = text.trim();
+    // 允许 `0x` 前缀，方便从别处粘过来
+    let text = text.strip_prefix("0x").unwrap_or(text);
+    if text.len() % 2 != 0 {
+        return Err(Error::bad_request(format!(
+            "hex 长度必须是偶数，收到 {} 个字符",
+            text.len()
+        )));
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let pair = std::str::from_utf8(pair)
+            .map_err(|_| Error::bad_request("hex 里出现了非 ASCII 字符"))?;
+        let byte = u8::from_str_radix(pair, 16)
+            .map_err(|_| Error::bad_request(format!("`{pair}` 不是合法 hex")))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+/// 把一段 hex 解成 32 字节的 ed25519 密钥（`label` 用于错误提示）。
+fn decode_key_hex(text: &str, label: &str) -> Result<[u8; 32]> {
+    let bytes = hex_decode(text)?;
+    if bytes.len() != 32 {
+        return Err(Error::bad_request(format!(
+            "{label}应该是 32 字节（64 位 hex），收到 {} 字节",
+            bytes.len()
+        )));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn decode_signature(text: &str) -> Result<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .map_err(|e| {
+            Error::bad_request(format!(
+                "插件仓库签名校验失败：签名不是合法 base64（{e}）；索引可能被改过"
+            ))
+        })
+}
+
+fn signing_key_from_hex(text: &str) -> Result<SigningKey> {
+    Ok(SigningKey::from_bytes(&decode_key_hex(text, "私钥")?))
+}
+
+/// 生成一对 ed25519 密钥，返回 `(私钥 hex, 公钥 hex)`，各 32 字节。
+pub fn generate_signing_key() -> (String, String) {
+    let mut rng = rand_core::OsRng;
+    let key = SigningKey::generate(&mut rng);
+    (
+        hex_encode(key.as_bytes()),
+        hex_encode(key.verifying_key().as_bytes()),
+    )
+}
+
+/// 由私钥 hex 推出公钥 hex。
+pub fn public_key_hex(signing_key_hex: &str) -> Result<String> {
+    Ok(hex_encode(
+        signing_key_from_hex(signing_key_hex)?
+            .verifying_key()
+            .as_bytes(),
+    ))
+}
+
+/// keyId = 公钥 hex 的前 [`KEY_ID_LEN`] 位（小写）。
+///
+/// 只是公钥的短标识，不是密钥本身，可以公开显示。
+pub fn key_id_of(public_key_hex: &str) -> String {
+    let normalized = public_key_hex
+        .trim()
+        .trim_start_matches("0x")
+        .to_ascii_lowercase();
+    normalized.chars().take(KEY_ID_LEN).collect()
+}
+
+/// 一个仓库索引的签名状态（市场接口直接把它塞进响应）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureVerdict {
+    /// `index.json` 带签名（不代表可信，只代表作者签过）。
+    pub signed: bool,
+    /// 作者声明的 keyId；无签名时为 `None`。
+    pub key_id: Option<String>,
+    /// keyId 命中了信任列表里的某把公钥。
+    pub trusted: bool,
+    /// 用那把公钥真的验过签，且内容与签名一致。
+    pub verified: bool,
+    /// 是否启用了信任策略（信任列表非空）。
+    pub enforced: bool,
+    /// 一句中文说明，界面直接显示。
+    pub detail: String,
+}
+
+impl SignatureVerdict {
+    /// 未签名：不强制时照旧可用，强制时 `detail` 就是给用户看的指引。
+    fn unsigned(enforced: bool) -> Self {
+        Self {
+            signed: false,
+            key_id: None,
+            trusted: false,
+            verified: false,
+            enforced,
+            detail: if enforced {
+                UNSIGNED_HINT.into()
+            } else {
+                "未签名（信任列表为空，未强制校验）".into()
+            },
+        }
+    }
+
+    /// 有签名但没通过（keyId 对不上、验签失败、签名格式坏）。
+    fn failed(key_id: Option<&str>, detail: &str, enforced: bool) -> Self {
+        Self {
+            signed: true,
+            key_id: key_id.map(str::to_string),
+            trusted: false,
+            verified: false,
+            enforced,
+            detail: detail.into(),
+        }
+    }
+
+    /// 已签名但没开信任校验：能看到 keyId，但不代表可信。
+    fn signed_open(key_id: String) -> Self {
+        Self {
+            signed: true,
+            key_id: Some(key_id),
+            trusted: false,
+            verified: false,
+            enforced: false,
+            detail: "已签名（信任列表为空，未强制校验）".into(),
+        }
+    }
+
+    fn trusted(key_id: String) -> Self {
+        Self {
+            signed: true,
+            key_id: Some(key_id),
+            trusted: true,
+            verified: true,
+            enforced: true,
+            detail: "已签名且通过信任校验".into(),
+        }
+    }
+
+    /// 界面用的短标签：`已签名 · keyId abc…（可信）` / `未签名` / `签名不可信`。
+    pub fn label(&self) -> String {
+        if !self.signed {
+            return "未签名".into();
+        }
+        let short = self
+            .key_id
+            .as_deref()
+            .map(|id| format!("{}…", id.chars().take(8).collect::<String>()))
+            .unwrap_or_else(|| "—".into());
+        if self.trusted && self.verified {
+            format!("已签名 · keyId {short}（可信）")
+        } else if self.enforced {
+            format!("签名不可信 · keyId {short}")
+        } else {
+            format!("已签名 · keyId {short}（未强制校验）")
+        }
+    }
+}
+
+/// 没签名、但信任列表非空时给的指引：告诉用户两条出路，而不是只说"拒绝"。
+pub const UNSIGNED_HINT: &str = "这个仓库没有签名；若要强制签名，先在设置的「插件」里加信任公钥，或让作者用 `lumen plugin index --sign` 重新生成";
+
+/// 只看状态、不做裁决：市场列表要把它显示成胶囊，所以坏签名也只写进 `detail`，不报错。
+///
+/// - 信任列表为空 → `enforced=false`，只看作者签没签；
+/// - 信任列表非空 → 只有"签名有效且 keyId 命中列表"才算通过。
+pub fn signature_verdict(index: &RegistryIndex, trusted_keys: &[String]) -> SignatureVerdict {
+    let keys: Vec<String> = trusted_keys
+        .iter()
+        .map(|key| key.trim().trim_start_matches("0x").to_ascii_lowercase())
+        .filter(|key| !key.is_empty())
+        .collect();
+    let enforced = !keys.is_empty();
+    let key_id = match index.verify_signature() {
+        Ok(Some(key_id)) => key_id,
+        Ok(None) => return SignatureVerdict::unsigned(enforced),
+        // 声明了签名却解不开：这是"签名不可信"最硬的一种，直接判失败
+        Err(err) => return SignatureVerdict::failed(None, &plain_message(&err), enforced),
+    };
+    let Some(key) = keys.iter().find(|key| key_id_of(key) == key_id) else {
+        return if enforced {
+            SignatureVerdict::failed(
+                Some(&key_id),
+                &format!(
+                    "签名 keyId 是 {key_id}，不在信任列表里（{} 把公钥都没对上）。把作者的公钥加进设置的「插件」→「信任的插件仓库公钥」，或让作者用 `lumen plugin index --sign` 换你的公钥重签",
+                    keys.len()
+                ),
+                true,
+            )
+        } else {
+            SignatureVerdict::signed_open(key_id)
+        };
+    };
+    match index.verify_with_key(key) {
+        Ok(()) => SignatureVerdict::trusted(key_id),
+        Err(err) => SignatureVerdict::failed(Some(&key_id), &plain_message(&err), true),
+    }
+}
+
+/// 按信任策略裁决一个索引能不能用。
+///
+/// - 信任列表为空：**不强制签名**（向后兼容 0.26 之前的所有仓库），任何情况都放行；
+/// - 信任列表非空：必须签名、keyId 命中列表、且签名真的验过，否则拒绝并说明怎么修。
+pub fn authorize_signature(
+    index: &RegistryIndex,
+    trusted_keys: &[String],
+) -> Result<SignatureVerdict> {
+    let verdict = signature_verdict(index, trusted_keys);
+    if verdict.enforced && !(verdict.trusted && verdict.verified) {
+        return Err(Error::bad_request(format!(
+            "插件仓库签名校验失败：{}",
+            verdict.detail
+        )));
+    }
+    Ok(verdict)
+}
+
+/// 去掉 `Error` 的 `"请求无效: "` 前缀，只留正文（`detail` 要重新拼前缀）。
+fn plain_message(err: &Error) -> String {
+    match err {
+        Error::BadRequest(msg) | Error::Conflict(msg) | Error::NotFound(msg) => msg.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// 信任列表里的一段公钥是否合法（32 字节 hex）。设置接口用它挡掉手抖。
+pub fn is_valid_public_key(text: &str) -> bool {
+    decode_key_hex(text, "公钥").is_ok()
 }
 
 #[cfg(test)]

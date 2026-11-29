@@ -12,6 +12,7 @@
 //! | Warning | `[[pages]]` 的 entry 不存在 | 界面里会出现一个点开就 404 的入口 |
 //! | Warning | `secret` 配置项没有 `description` | 用户不知道该填什么，密钥又不敢乱试 |
 //! | Warning | `min_lumen` 高于当前宿主 | 装了也不会加载 |
+//! | Error | 依赖声明非法 / 依赖自己 / 依赖不满足形状 | 装上去永远 `缺少依赖`，白装 |
 //! | Warning | 工具没有 `description` | 模型挑工具全靠它 |
 //! | Warning | 目录里有未声明的 `.wasm` / `.html` | 打包时最容易漏的那一个 |
 //!
@@ -186,6 +187,7 @@ pub fn lint_manifest(dir: &Path, manifest: &PluginManifest) -> LintReport {
     check_pages(dir, manifest, &mut issues);
     check_secret_docs(manifest, &mut issues);
     check_min_lumen(manifest, &mut issues);
+    check_dependencies(manifest, &mut issues);
     check_tool_docs(manifest, &mut issues);
     check_stray_files(dir, manifest, &mut issues);
     LintReport {
@@ -287,7 +289,32 @@ fn check_min_lumen(manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
     }
 }
 
-/// ⑤ 工具没有 `description`：模型挑工具全靠它。
+/// ⑤ 依赖声明写错了：id 形状、依赖自己、版本约束不是 `*` / `>=x.y.z` / `=x.y.z`。
+///
+/// 清单校验（[`PluginManifest::validate`]）已经拦过一轮，这里再查一遍是给
+/// 手写 / 生成的清单留一条可读的体检项：`lumen plugin validate` 会把它列成 Error。
+fn check_dependencies(manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
+    if manifest.dependencies.len() > crate::manifest::MAX_DEPENDENCIES {
+        issues.push(LintIssue::error(
+            "dependencies",
+            format!(
+                "声明了 {} 个依赖，超过上限 {}",
+                manifest.dependencies.len(),
+                crate::manifest::MAX_DEPENDENCIES
+            ),
+        ));
+    }
+    for (key, constraint) in &manifest.dependencies {
+        if let Err(err) = crate::manifest::check_dependency(&manifest.id, key, constraint) {
+            issues.push(LintIssue::error(
+                format!("dependencies.{key}"),
+                err.to_string(),
+            ));
+        }
+    }
+}
+
+/// ⑥ 工具没有 `description`：模型挑工具全靠它。
 fn check_tool_docs(manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
     for tool in &manifest.tools {
         if tool.description.trim().is_empty() {
@@ -302,7 +329,7 @@ fn check_tool_docs(manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
     }
 }
 
-/// ⑥ 目录里有未声明的 `.wasm` / `.html`：多半是打包漏写清单。
+/// ⑦ 目录里有未声明的 `.wasm` / `.html`：多半是打包漏写清单。
 fn check_stray_files(dir: &Path, manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
     let declared_wasm = manifest.wasm.trim();
     let declared_pages: Vec<&str> = manifest

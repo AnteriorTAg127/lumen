@@ -1094,13 +1094,16 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `GET /api/plugins/{id}/pages/{name}` | 取页面 HTML | — | `text/html`，带 `Content-Security-Policy: sandbox allow-scripts; …`；越界 → 404 |
 | `GET /api/plugins/{id}/hooks` | 插件声明的钩子（只读清单，和是否已加载无关） | — | `{id, hooks:[{name,label}]}`；没声明时是 `[]` |
 | `POST /api/plugins/{id}/hooks/{point}/try` | 试跑一次钩子：真的执行 wasm | `{payload?}`；缺省按钩子点构造（`tool.*` 带 `tool/arguments/sessionId`，`turn.*` 带 `userText`） | `{plugin, point, allowed, deniedBy, reason, latencyMs, raw}`；`raw` 截断 2000 字符；未知 `point` 或插件未声明该钩子 → 400；调用失败按「失败即放行」给 `allowed:true` + `error` |
-| `GET /api/plugins/market?repo=` | 读仓库索引 | `repo` 为本地目录或 `http(s)` 地址 | `{repo,name,generatedAt,currentVersion,plugins:[…installed,compatible,installedVersion,hasUpdate]}`；`installedVersion` 是本机已装版本（没装为 `null`），`hasUpdate` 表示已装版本低于仓库版本 |
-| `POST /api/plugins/market/install` | 按索引安装 | `{repo, id, allowHashMismatch?, upgrade?}`；`upgrade` 默认 `false`，为 `true` 才允许用更高版本覆盖 | `PluginInfo` + `upgradedFrom`（非升级为 `null`）；摘要不符/版本过低 → 400，已装版本高于仓库 → 400 `bad_request`（不降级） |
+| `GET /api/plugins/market?repo=` | 读仓库索引 | `repo` 为本地目录或 `http(s)` 地址 | `{repo,name,generatedAt,currentVersion,signature:{signed,keyId,trusted,verified,enforced,label,detail},plugins:[…installed,compatible,installedVersion,hasUpdate,signed]}`；`installedVersion` 是本机已装版本（没装为 `null`），`hasUpdate` 表示已装版本低于仓库版本，`signed` 是仓库级签名状态（同仓库每条一样），顶层 `signature.enforced` 表示设置里填了信任公钥 |
+| `POST /api/plugins/market/install` | 按索引安装 | `{repo, id, allowHashMismatch?, upgrade?}`；`upgrade` 默认 `false`，为 `true` 才允许用更高版本覆盖 | `PluginInfo` + `upgradedFrom`（非升级为 `null`）；摘要不符/版本过低 → 400，已装版本高于仓库 → 400 `bad_request`（不降级）；信任列表非空时签名缺失或 keyId 不在列表 → 400 `bad_request`，文案以「插件仓库签名校验失败：」开头 |
+| `POST /api/plugins/install-order` | 按依赖拓扑序预览安装顺序 | `{repo?}`；缺省用设置里的仓库地址，接受本地目录或 `http(s)` | `{order:[id], missing:[…], errors:[…]}`；同层按 id 字典序，缺失依赖与环在 `missing`/`errors` 里逐条说明 |
 | `GET /api/plugins/export?secrets=` | 导出 `lumen-plugins/1` bundle | 默认抹掉 secret | `{format, exportedAt, lumen, plugins:[{id,version,enabled,minLumen,config,redacted}]}` |
 | `POST /api/plugins/import` | 导入 bundle | `{bundle, dryRun?}` | `{dryRun, applied:[{id,enabled,configKeys}], skipped:[{id,reason}]}` |
 | `POST /api/plugins/validate` | 插件清单体检（只读目录，不安装、不写库） | `{dir}`；绝对路径，或相对 `data_dir` 的路径 | `{ok,id,version,toolCount,pageCount,configCount,issues:[{level,field,message}]}`；`level` 为 `error`/`warning`，有 `error` 仍返回 200 且 `ok:false`，目录不存在 → 400 `bad_request` |
 
 `PluginInfo.hooks` 列出清单里声明的钩子名：`tool.before` 在工具执行前调用、有权拒绝这次调用；`tool.after` 在之后通知、不影响结果。没有声明时是 `[]`（不是 `null`）。
+
+清单的 `[dependencies]` 声明「我需要哪些插件」：键是插件 id，值是 `*` / `>=1.2.3` / `=1.2.3` 三种约束之一（最多 16 条，不能依赖自己）。加载期依赖不满足的插件 `status="error"`、`lastError` 写「缺少依赖 `x >=1.2.3`（当前未安装）」，但仍出现在列表里；安装时依赖不满足会回滚刚落的目录。仓库索引条目的 `dependencies` 与清单一致，市场响应里另给 `missingDependencies`。
 
 CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <name> --out <file>`；钩子是 `lumen plugin hooks list <id>` 与 `lumen plugin hooks try <id> <point> [--payload <json>]`。
 体检等价：`lumen plugin validate <dir> [--json]`——与 `POST /api/plugins/validate` 同一套规则，有 `error` 级问题时退出码 1。
@@ -1108,6 +1111,30 @@ CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <nam
 远程仓库的 `repo` 写法与本地目录等价（`https://example.com/plugins` 会读 `<repo>/index.json`）；
 索引、`plugin.toml`、wasm 与页面逐一下载，wasm 落盘前用索引里的 `sha256` 校验，临时目录装完即删。
 出网走同一套客户端，所以「设置 → 网络与代理」里的代理对它生效。CLI 等价：`lumen plugin install <id> --repo <dir|https://…>`。
+
+**仓库索引格式（`lumen-index/1`）**
+
+```json
+{
+  "schema": 1,
+  "format": "lumen-index/1",
+  "name": "plugins",
+  "generatedAt": "2026-11-29T11:02:41.518Z",
+  "keyId": "9825d929f6d65bd6",
+  "signature": "kO3n…（base64，64 字节 ed25519 签名）",
+  "plugins": [
+    {"id": "hello", "name": "Hello 插件", "version": "0.1.0", "permissions": ["kv", "log"],
+     "tools": ["hello_greet"], "dependencies": {"kit": ">=0.1.0"},
+     "sha256": "ff43881f10f2…", "path": "hello"}
+  ]
+}
+```
+
+`format` 缺省按 `lumen-index/1` 处理（老索引不带这个字段）。`keyId` 是签名公钥 hex 的前 16 位，用于密钥轮换时辨识；`signature` 是 ed25519 签名，base64 后 88 字符。
+
+**签名对象的规范化字节**：把 `signature` 置为空串 `""`（其余字段含 `keyId` 原样保留），按 `RegistryIndex` 的 `#[derive(Serialize)]` 声明顺序——`schema → format → name → generatedAt → keyId → signature → plugins`——用 `serde_json::to_vec` 序列化成紧凑 JSON（无空格、无换行、不排序键）。字段顺序即协议的一部分：换语言实现时不能依赖 map 的迭代顺序，要按这份序列手写。写盘时的缩进/换行不参与签名，验签方会重新序列化出同一份字节再比对。
+
+`lumen plugin index <dir> --sign <key-file>` 生成签名并写 `keyId`；`lumen plugin keygen [--out <dir>]` 生成 `signing.key`（32 字节私钥 hex，权限 600）/`signing.pub`（32 字节公钥 hex）；`lumen plugin verify <index.json> [--pub <key-file>]` 先验钥匙再验内容（逐条 `sha256`），失败退出码 1。
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -1325,6 +1352,7 @@ CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <nam
 | `memoryExtractEvery` | integer | 否 | 4 | 攒够几个用户回合才抽取一次记忆（1–20） |
 | `memoryMinImportance` | number | 否 | 0.45 | 低于此重要度的抽取结果直接丢弃 |
 | `capabilities` | object | 否 | 全空 | 能力模型绑定：`{decision,music,video,image,audio,embedding,rerank}`，每项 `{providerId,modelId}` 或 `null`；`PATCH` 时逐键深合并，传 `null` 即解绑 |
+| `plugins` | object | 否 | `{trustedKeys:[]}` | 插件仓库信任策略：`{trustedKeys:[hex,…]}`，一行一个 32 字节 ed25519 公钥 hex（`0x` 前缀与大小写都接受，落库前归一化去重）。**空数组 = 不强制签名**（向后兼容）；非空时未签名的仓库与 keyId 不在列表里的仓库一律拒装。元素不是 64 位 hex → 400 `bad_request` |
 | `network` | object | 否 | 跟随环境变量 | 出网代理：`{proxy,noProxy,connectTimeoutSecs}`。`proxy` 留空跟随环境变量、`direct`/`none` 强制直连、其余必须是 `http(s)://` 或 `socks5(h)://`；地址非法返回 400。保存后立即重建客户端，无需重启 |
 | `timeAwareness` / `showReasoning` | boolean | 否 | true | 时间感知与展示推理 |
 | `timezone` | string | 否 | `Asia/Shanghai` | 时区 |

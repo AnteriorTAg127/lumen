@@ -1,7 +1,7 @@
 import { Download, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { MarketEntry, MarketIndex, PluginConfigField, PluginConfigView, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import type { InstallOrderResult, Json, MarketEntry, MarketIndex, MarketSignature, PluginConfigField, PluginConfigView, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
 import PluginConflictsPanel from './PluginConflictsPanel';
 import { PluginPage } from './PluginPage';
 import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, errorMessage, useSettingsAction, useSettingsResource } from './common';
@@ -59,6 +59,8 @@ export function PluginsSettings({ onChange }: { onChange?: () => void }) {
   };
   if (error) return <SettingsError error={error} retry={retry}/>;
   if (!data) return <SettingsLoading label="正在加载插件"/>;
+  // 依赖行要判断「装了没、版本够不够」：用列表里的版本做本地对照。
+  const versions: Record<string, string> = Object.fromEntries(data.map(row => [row.id, row.version]));
   return <section className="page-card settings-form">
     <header className="settings-panel-header settings-panel-wrap"><h2>WASM 插件</h2><div className="settings-toolbar">
       <button type="button" className="button secondary" disabled={action.busy} onClick={() => void action.run(() => refresh('scan'))}><FolderSearch size={15}/> 扫描目录</button>
@@ -72,8 +74,9 @@ export function PluginsSettings({ onChange }: { onChange?: () => void }) {
       }}/>
     </div></header>
     <MarketPanel onInstalled={() => retry()}/>
+    <TrustedKeysPanel/>
     <PluginConflictsPanel onChanged={retry}/>
-    {data.map(plugin => <PluginItem key={plugin.id} plugin={plugin} busy={action.busy} onToggle={enabled => void action.run(async () => {
+    {data.map(plugin => <PluginItem key={plugin.id} plugin={plugin} versions={versions} busy={action.busy} onToggle={enabled => void action.run(async () => {
       upsert(await api.enablePlugin(plugin.id, enabled)); onChange?.(); return enabled ? '插件已启用' : '插件已停用';
     })} onDelete={() => { action.clear(); setConfirm(plugin); }}/>) }
     {!data.length && <p className="panel-empty">尚未安装插件</p>}
@@ -90,7 +93,7 @@ export function PluginsSettings({ onChange }: { onChange?: () => void }) {
   </section>;
 }
 
-function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; busy: boolean; onToggle: (enabled: boolean) => void; onDelete: () => void }) {
+function PluginItem({ plugin, versions, busy, onToggle, onDelete }: { plugin: PluginInfo; versions: Record<string, string>; busy: boolean; onToggle: (enabled: boolean) => void; onDelete: () => void }) {
   const [details, setDetails] = useState<PluginInfo>();
   const [detailError, setDetailError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -120,6 +123,7 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
   const item = details && details.updatedAt === plugin.updatedAt && details.enabled === plugin.enabled && details.status === plugin.status ? details : plugin;
   // 列表端点已经带 hooks；详情端点暂时没有这个字段——回落到列表那份，展开详情不会把徽标弄没。
   const hooks = item.hooks ?? plugin.hooks ?? [];
+  const depEntries = manifestDependencies(item.manifest);
   // 体检只读服务端目录：不改变插件状态，结果留在卡片里给用户逐个看。
   const runLint = async () => {
     setLintError('');
@@ -148,6 +152,16 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
           <dt>ID</dt><dd><code>{item.id}</code></dd><dt>作者</dt><dd>{item.author ?? '—'}</dd>
           <dt>安装时间</dt><dd><time dateTime={item.installedAt}>{formatTime(item.installedAt)}</time></dd>
           <dt>更新时间</dt><dd><time dateTime={item.updatedAt}>{formatTime(item.updatedAt)}</time></dd>
+          <dt>依赖</dt><dd className="plugin-deps">{depEntries.length === 0 ? '—' : depEntries.map(([key, constraint]) => {
+            const have = versions[key];
+            const ok = satisfiesVersion(have, constraint);
+            return <span key={key} className="plugin-dep">
+              <code>{key} {constraint}</code>{' '}
+              {ok
+                ? <span title={`已装 ${have}`}>✓</span>
+                : <span className="plugin-dep-missing" title={have ? `当前 ${have}，不满足约束` : '未安装'}>✗ {have ? `当前 ${have}` : '未安装'}</span>}
+            </span>;
+          })}</dd>
         </dl>
         <h3>清单体检</h3>
         <div className="settings-toolbar">
@@ -192,6 +206,26 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
 }
 
 
+/** 清单里的 `[dependencies]`：`{ "base-tools": ">=0.2.0" }`；老清单没有这一段。 */
+function manifestDependencies(manifest: Json | null): Array<[string, string]> {
+  const raw = (manifest as { dependencies?: unknown } | null)?.dependencies;
+  if (!raw || typeof raw !== 'object') return [];
+  return Object.entries(raw as Record<string, unknown>)
+    .filter((pair): pair is [string, string] => typeof pair[1] === 'string')
+    .sort((left, right) => left[0].localeCompare(right[0]));
+}
+
+/** 与后端 `satisfies` 对齐的三种形状；判不出来一律当不满足（宁可不给绿灯）。 */
+function satisfiesVersion(version: string | undefined, constraint: string): boolean {
+  if (version === undefined) return false;
+  const want = constraint.trim();
+  if (want === '*') return true;
+  const op = want.startsWith('>=') ? '>=' : want.startsWith('=') ? '=' : '';
+  if (!op) return false;
+  const diff = compareVersions(version, want.slice(op.length));
+  return op === '>=' ? diff >= 0 : diff === 0;
+}
+
 /** 组件侧的版本比较：只用来决定文案与禁用，真正的裁决在后端（semver）。 */
 function compareVersions(left: string, right: string): number {
   const parts = (value: string) => value.trim().replace(/^v/i, '').split('-')[0].split('.').map(part => Number.parseInt(part, 10) || 0);
@@ -209,7 +243,11 @@ function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const [installing, setInstalling] = useState('');
   const [notice, setNotice] = useState('');
   const [confirm, setConfirm] = useState<MarketEntry>();
+  const [plan, setPlan] = useState<InstallOrderResult>();
   const remove = useSettingsAction();
+  // 仓库级签名状态：enforced 表示设置里填了信任公钥，此时未通过就不能装
+  const signature = index?.signature;
+  const untrusted = Boolean(signature?.enforced && !(signature.trusted && signature.verified));
 
   /** quiet = 安装/升级/卸载后的自动重读：不刷新提示行，也不因空仓库弹错。 */
   const load = async (quiet = false) => {
@@ -219,8 +257,16 @@ function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
     try {
       localStorage.setItem(storageKey, target);
       setIndex(await api.marketIndex(target));
+      setPlan(undefined);
     } catch (cause) { setError(errorMessage(cause)); setIndex(undefined); }
     finally { setLoading(false); }
+  };
+
+  /** 装之前先看顺序：仓库里的依赖关系由后端拓扑排序算，缺谁也会列出来。 */
+  const previewOrder = async () => {
+    setError(''); setNotice('');
+    try { setPlan(await api.installOrder(repo.trim() || undefined)); }
+    catch (cause) { setPlan(undefined); setError(errorMessage(cause)); }
   };
 
   const install = async (entry: MarketEntry) => {
@@ -253,17 +299,31 @@ function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
       <div className="settings-toolbar">
         <input type="text" value={repo} placeholder="本地目录 /data/plugin-repo，或 https://example.com/plugins" onChange={event => setRepo(event.target.value)} aria-label="插件仓库地址"/>
         <button type="button" className="button secondary" disabled={loading} onClick={() => void load()}>{loading ? '读取中…' : '读取索引'}</button>
+        <button type="button" className="button secondary" disabled={loading || !repo.trim()} onClick={() => void previewOrder()}>预览安装顺序</button>
       </div>
     </div>
     {error && <div className="error-label settings-feedback" role="alert">{error}</div>}
     {notice && <div className="settings-status settings-feedback" role="status">{notice}</div>}
     {index && <div className="plugin-market-body">
       <p className="settings-help">{index.name} · 生成于 {formatTime(index.generatedAt)} · {index.plugins.length} 个插件 · 当前 Lumen {index.currentVersion}</p>
+      <p className="plugin-market-signature">
+        <span className={`settings-tag${signatureTagClass(signature)}`} title={signature?.detail ?? '索引未声明签名'}>{signatureLabel(signature)}</span>
+        {signature?.detail && <small className="settings-help"> · {signature.detail}</small>}
+      </p>
+      {plan && <div className="settings-status settings-feedback" role="status">
+        {plan.errors.length > 0
+          ? <>还排不出顺序：{plan.errors.join('；')}</>
+          : <>按这个顺序装：{plan.order.length ? plan.order.join(' → ') : '（没有要装的插件）'}{plan.missing.length ? ` · 还缺 ${plan.missing.join('；')}` : ''}</>}
+      </div>}
+      {untrusted && <div className="error-label settings-feedback" role="alert">这个仓库的签名没通过信任策略，安装已禁用。{signature?.detail}
+        <small className="settings-help">改设置里的「信任的插件仓库公钥」，或让作者用 <code>lumen plugin index --sign</code> 换你的钥匙重签。</small></div>}
       {index.plugins.length === 0 && <p className="settings-help">这个仓库还没有插件。</p>}
       <ul className="plugin-market-list">
         {index.plugins.map(entry => {
           const installedVersion = entry.installedVersion ?? (entry.installed ? entry.version : null);
           const newer = installedVersion !== null && compareVersions(installedVersion, entry.version) > 0;
+          const depsMissing = entry.missingDependencies ?? [];
+          const depsBlocked = depsMissing.length > 0;
           return <li key={entry.id} className={entry.installed ? 'is-installed' : ''}>
             <div>
               <strong>{entry.name}</strong>{' '}
@@ -272,10 +332,14 @@ function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
               {entry.hasUpdate && <span className="settings-tag">可升级</span>}
               {newer && <span className="settings-tag warn">已装 v{installedVersion} 高于仓库</span>}
               {!entry.compatible && <span className="settings-tag warn">需要 Lumen ≥ {entry.minLumen}</span>}
+              {depsBlocked && <span className="settings-tag warn">缺依赖</span>}
               <small>{entry.description ?? '—'}{entry.author ? ` · ${entry.author}` : ''}{entry.tools.length ? ` · ${entry.tools.length} 个工具` : ''}</small>
+              {depsBlocked && <p className="plugin-market-deps" role="note">依赖没满足：{depsMissing.join('；')}。先装好这些依赖，再装这个插件。</p>}
             </div>
             <div className="settings-toolbar">
-              <button type="button" className="button secondary" disabled={!entry.compatible || newer || installing === entry.id} onClick={() => void install(entry)}>
+              <button type="button" className="button secondary" disabled={!entry.compatible || newer || installing === entry.id || untrusted || depsBlocked}
+                title={untrusted ? signature?.detail ?? '仓库签名未通过信任策略' : depsBlocked ? `先装依赖：${depsMissing.join('；')}` : undefined}
+                onClick={() => void install(entry)}>
                 {installing === entry.id ? '处理中…' : entry.hasUpdate ? `升级到 ${entry.version}` : entry.installed ? '重新安装' : '安装'}
               </button>
               {entry.installed && <button type="button" className="button secondary" disabled={installing === entry.id} onClick={() => { remove.clear(); setConfirm(entry); }}>卸载</button>}
@@ -358,6 +422,74 @@ function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: string 
       </div>}
     </div>
   </details>;
+}
+
+/** 胶囊配色：可信为中性，不可信/未强制校验用 warn。 */
+function signatureTagClass(signature?: MarketSignature): string {
+  if (!signature?.signed) return signature?.enforced ? ' warn' : '';
+  if (signature.trusted && signature.verified) return '';
+  return ' warn';
+}
+
+/** 胶囊文案：三态（可信 / 未签名 / 不可信）；后端给了 label 就直接用。 */
+function signatureLabel(signature?: MarketSignature): string {
+  if (!signature) return '签名未知';
+  if (signature.label) return signature.label;
+  if (!signature.signed) return '未签名';
+  const short = signature.keyId ? `${signature.keyId.slice(0, 8)}…` : '—';
+  if (signature.trusted && signature.verified) return `已签名 · keyId ${short}（可信）`;
+  return signature.enforced ? `签名不可信 · keyId ${short}` : `已签名 · keyId ${short}（未强制校验）`;
+}
+
+/** 信任的仓库公钥：空 = 不强制签名；填了之后未签名或 keyId 不匹配的仓库一律拒装。 */
+function TrustedKeysPanel() {
+  const [text, setText] = useState('');
+  const [saved, setSaved] = useState<string[]>([]);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+
+  const apply = (next: string[]) => { setSaved(next); setText(next.join('\n')); };
+  const load = async () => {
+    setLoading(true); setError('');
+    try { apply((await api.settings()).plugins?.trustedKeys ?? []); }
+    catch (cause) { setError(errorMessage(cause)); }
+    finally { setLoading(false); }
+  };
+  useEffect(() => { void load(); }, []);
+
+  // 一行一个：容忍空行、前后空格、0x 前缀与多余逗号；后端还会再校验一次
+  const keys = text.split(/[\s,;]+/).map(key => key.trim()).filter(Boolean);
+  const dirty = keys.join('\n') !== saved.join('\n');
+
+  const save = async () => {
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const next = await api.updateSettings({ plugins: { trustedKeys: keys } });
+      apply(next.plugins?.trustedKeys ?? keys);
+      setNotice(keys.length
+        ? `已保存 ${keys.length} 把信任公钥：此后只有这些钥匙签的仓库能装`
+        : '已清空信任公钥，回到「不强制签名」：任何仓库都能装');
+    } catch (cause) { setError(errorMessage(cause)); }
+    finally { setBusy(false); }
+  };
+
+  return <div className="settings-model plugin-trust-keys" aria-busy={loading || busy}>
+    <label className="field">信任的插件仓库公钥（一行一个 hex）
+      <textarea rows={3} spellCheck={false} value={text} disabled={loading || busy}
+        placeholder="9825d929f6d65bd697a835dbf0a2cbbc45b787c35fe892a6d9dc09e10547b099"
+        onChange={event => setText(event.target.value)}/>
+    </label>
+    <small className="settings-help">32 字节 ed25519 公钥的十六进制，来自作者的 <code>signing.pub</code>（<code>lumen plugin keygen</code> 生成）。留空 = 不强制签名，兼容老仓库；只要填了，未签名的仓库和 keyId 不在列表里的仓库都会被拒绝安装。</small>
+    <div className="settings-toolbar">
+      <button type="button" className="button" disabled={loading || busy || !dirty} onClick={() => void save()}>{busy ? '保存中…' : '保存信任公钥'}</button>
+      <button type="button" className="button secondary" disabled={loading || busy} onClick={() => void load()}>重新读取</button>
+      {keys.length > 0 && <small className="settings-help">{keys.length} 把已填写</small>}
+    </div>
+    {error && <div className="error-label settings-feedback" role="alert">{error}</div>}
+    {notice && <div className="settings-status settings-feedback" role="status">{notice}</div>}
+  </div>;
 }
 
 function formatTime(value: string) {

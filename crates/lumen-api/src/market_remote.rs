@@ -141,7 +141,9 @@ pub async fn materialize(
 }
 
 /// 远程条目的展示用 JSON（与本地仓库同形）。
-pub fn entry_json(entry: &RegistryEntry, installed: bool, compatible: bool) -> Value {
+///
+/// `signed` 是仓库维度的签名状态（index.json 有没有 `signature`），每个条目都一样。
+pub fn entry_json(entry: &RegistryEntry, installed: bool, compatible: bool, signed: bool) -> Value {
     serde_json::json!({
         "id": entry.id,
         "name": entry.name,
@@ -155,6 +157,7 @@ pub fn entry_json(entry: &RegistryEntry, installed: bool, compatible: bool) -> V
         "path": entry.path,
         "installed": installed,
         "compatible": compatible,
+        "signed": signed,
     })
 }
 

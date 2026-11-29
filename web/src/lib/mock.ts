@@ -228,16 +228,39 @@ export const mock = {
     persist('plugins', db.plugins); return withHooks(clone(item));
   },
   deletePlugin: (id: string) => { db.plugins = db.plugins.filter(item => item.id !== id); persist('plugins', db.plugins); return deleted(id); },
-  marketIndex: (repo: string) => clone({
-    repo,
-    name: 'demo-registry',
-    generatedAt: date(),
-    currentVersion: '0.13.0',
-    plugins: [
-      { id: 'hello', name: '问候插件', version: '0.1.0', description: '演示插件', author: 'lumen', permissions: ['log'], tools: ['hello_greet'], minLumen: null, sha256: '', path: 'hello', installed: db.plugins.some(item => item.id === 'hello'), installedVersion: db.plugins.find(item => item.id === 'hello')?.version ?? null, hasUpdate: false, compatible: true },
-      { id: 'future', name: '未来插件', version: '9.0.0', description: '需要更新的宿主机', author: 'lumen', permissions: [], tools: [], minLumen: '99.0.0', sha256: '', path: 'future', installed: false, installedVersion: null, hasUpdate: false, compatible: false },
-    ],
-  }),
+  marketIndex: (repo: string) => {
+    // 演示仓库固定一把钥匙的 keyId；信任与否取决于设置里填没填公钥
+    const keyId = 'a1b2c3d4e5f60718';
+    const enforced = (db.settings.plugins?.trustedKeys ?? []).length > 0;
+    const signature = {
+      signed: true,
+      keyId,
+      trusted: enforced,
+      verified: enforced,
+      enforced,
+      label: enforced
+        ? `已签名 · keyId ${keyId.slice(0, 8)}…（可信）`
+        : `已签名 · keyId ${keyId.slice(0, 8)}…（未强制校验）`,
+      detail: enforced ? '已签名且通过信任校验' : '已签名（信任列表为空，未强制校验）',
+    };
+    return clone({
+      repo,
+      name: 'demo-registry',
+      generatedAt: date(),
+      currentVersion: '0.13.0',
+      signature,
+      plugins: [
+        { id: 'hello', name: '问候插件', version: '0.1.0', description: '演示插件', author: 'lumen', permissions: ['log'], tools: ['hello_greet'], minLumen: null, sha256: '', path: 'hello', installed: db.plugins.some(item => item.id === 'hello'), installedVersion: db.plugins.find(item => item.id === 'hello')?.version ?? null, hasUpdate: false, compatible: true, signed: true, dependencies: {} as Record<string, string>, missingDependencies: [] },
+        { id: 'needy', name: '缺依赖演示', version: '0.3.0', description: '依赖 base-tools，但本机没装', author: 'lumen', permissions: [], tools: [], minLumen: null, sha256: '', path: 'needy', installed: false, installedVersion: null, hasUpdate: false, compatible: true, signed: true, dependencies: { 'base-tools': '>=0.2.0' }, missingDependencies: ['base-tools >=0.2.0（当前未安装）'] },
+        { id: 'future', name: '未来插件', version: '9.0.0', description: '需要更新的宿主机', author: 'lumen', permissions: [], tools: [], minLumen: '99.0.0', sha256: '', path: 'future', installed: false, installedVersion: null, hasUpdate: false, compatible: false, signed: true, dependencies: {} as Record<string, string>, missingDependencies: [] },
+      ],
+    });
+  },
+  installOrder: () => {
+    // mock 没有真仓库：按 id 字典序给一个稳定顺序（真实顺序由后端拓扑排序算）。
+    const order = db.plugins.map(item => item.id).sort((left, right) => left.localeCompare(right));
+    return { order, missing: [] as string[], errors: [] as string[] };
+  },
   marketInstall: (repo: string, id: string, upgrade = false) => {
     const entry = find(db.plugins, id, '插件');
     const upgradedFrom = upgrade ? entry.version : null;

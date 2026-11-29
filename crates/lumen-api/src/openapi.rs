@@ -553,6 +553,13 @@ pub fn routes() -> Vec<Route> {
         ("POST", "/api/plugins/install", "plugins", "安装插件", false),
         (
             "POST",
+            "/api/plugins/install-order",
+            "plugins",
+            "预览插件安装顺序（order / missing / errors）",
+            false,
+        ),
+        (
+            "POST",
             "/api/plugins/{id}/enabled",
             "plugins",
             "启用/禁用插件",

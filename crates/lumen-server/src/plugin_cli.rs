@@ -59,8 +59,21 @@ pub enum PluginAction {
         #[arg(long)]
         json: bool,
     },
-    /// 只校验不安装：清单、wasm、权限、工具
-    Verify { path: PathBuf },
+    /// 只校验不安装：插件目录（清单、wasm、权限、工具）或仓库索引
+    /// `index.json`（签名 + 每条 sha256）
+    Verify {
+        /// 插件目录，或 `index.json`
+        path: PathBuf,
+        /// 验签用的公钥文件（`signing.pub`）；不给时只做签名结构自检
+        #[arg(long = "pub", value_name = "KEY_FILE")]
+        pub_key: Option<PathBuf>,
+    },
+    /// 打印插件的依赖树（只读，不建库；遇到环标 ↻ 并停止展开）
+    #[command(name = "deps")]
+    Deps {
+        /// 插件 id
+        id: String,
+    },
     /// 插件自带的页面：列出声明、把 html 导出到文件
     #[command(name = "page")]
     Page {
@@ -115,6 +128,18 @@ pub enum PluginAction {
         /// 仓库名，默认取目录名
         #[arg(long)]
         name: Option<String>,
+        /// 用这把私钥签名（`signing.key`，由 `lumen plugin keygen` 生成）
+        #[arg(long, value_name = "KEY_FILE")]
+        sign: Option<PathBuf>,
+    },
+    /// 生成一对 ed25519 密钥：`signing.key`（保密）+ `signing.pub`（交给用户信任）
+    Keygen {
+        /// 输出目录，默认当前目录
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// 已存在时覆盖（旧私钥一覆盖，之前的签名就再也验不过）
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -196,30 +221,37 @@ pub fn run(action: PluginAction, data_dir: Option<PathBuf>) -> i32 {
 
 fn run_inner(action: PluginAction, data_dir: Option<PathBuf>) -> std::result::Result<(), String> {
     // `index` 完全不碰数据库，先处理，避免为了生成索引而去建库。
-    if let PluginAction::Index { dir, out, name } = action {
-        let index = RegistryIndex::build(&dir, name).map_err(|e| e.to_string())?;
-        let out = out.unwrap_or_else(|| dir.join("index.json"));
-        index.write(&out).map_err(|e| e.to_string())?;
-        println!(
-            "✓ 已生成索引 {}（{} 个插件）",
-            out.display(),
-            index.plugins.len()
-        );
-        for entry in &index.plugins {
-            println!(
-                "  · {:<24} {:<8} {} 工具  sha256 {}…",
-                entry.id,
-                entry.version,
-                entry.tools.len(),
-                entry.sha256.chars().take(12).collect::<String>()
-            );
+    if let PluginAction::Index {
+        dir,
+        out,
+        name,
+        sign,
+    } = action
+    {
+        return run_index(&dir, out, name, sign.as_deref());
+    }
+
+    // `keygen` 只写两个文件，同样不建库。
+    if let PluginAction::Keygen { out, force } = action {
+        return run_keygen(out, force);
+    }
+
+    // `verify index.json` 只看文件：验签 + 每条 sha256，同样不建库。
+    if let PluginAction::Verify { path, pub_key } = &action {
+        if is_index_path(path) {
+            return run_verify_index(path, pub_key.as_deref());
         }
-        return Ok(());
     }
 
     // `validate` 也只读插件目录：连数据目录都不用建，先处理。
     if let PluginAction::Validate { dir, json } = action {
         return run_validate(&dir, json);
+    }
+
+    // `deps` 同样只读插件目录里的清单，不建库、不建目录。
+    if let PluginAction::Deps { id } = action {
+        let config = AppConfig::resolve(data_dir, None).map_err(|e| e.to_string())?;
+        return run_deps(&config, &id);
     }
 
     let config = AppConfig::resolve(data_dir, None).map_err(|e| e.to_string())?;
@@ -237,6 +269,198 @@ fn run_inner(action: PluginAction, data_dir: Option<PathBuf>) -> std::result::Re
             runtime.block_on(async move { dispatch(other, &config).await })
         }
     }
+}
+
+/// `lumen plugin index <dir>`：扫描目录生成 `index.json`；给了 `--sign` 就顺带签名。
+fn run_index(
+    dir: &Path,
+    out: Option<PathBuf>,
+    name: Option<String>,
+    sign: Option<&Path>,
+) -> std::result::Result<(), String> {
+    let mut index = RegistryIndex::build(dir, name).map_err(|e| e.to_string())?;
+    let key_id = match sign {
+        Some(key_file) => {
+            let secret = read_key_file(key_file)?;
+            let key_id = index.sign(&secret).map_err(|e| e.to_string())?;
+            Some(key_id)
+        }
+        None => None,
+    };
+    let out = out.unwrap_or_else(|| dir.join("index.json"));
+    index.write(&out).map_err(|e| e.to_string())?;
+    println!(
+        "✓ 已生成索引 {}（{} 个插件）",
+        out.display(),
+        index.plugins.len()
+    );
+    for entry in &index.plugins {
+        println!(
+            "  · {:<24} {:<8} {} 工具  sha256 {}…",
+            entry.id,
+            entry.version,
+            entry.tools.len(),
+            entry.sha256.chars().take(12).collect::<String>()
+        );
+    }
+    match key_id {
+        Some(key_id) => {
+            println!("✓ 已签名 keyId {key_id}（ed25519，覆盖 signature 置空后的规范字节）");
+            println!(
+                "· 把 signing.pub 里的公钥交给安装方，加进「设置 → 插件 → 信任的插件仓库公钥」"
+            );
+        }
+        None => println!("· 未签名（没给 --sign）：信任列表非空的宿主会拒绝安装这个仓库"),
+    }
+    Ok(())
+}
+
+/// `lumen plugin keygen`：写 `signing.key`（私钥）与 `signing.pub`（公钥），都是 32 字节 hex。
+///
+/// 私钥文件权限 600；已存在时默认不覆盖（覆盖后旧签名就验不过了）。
+fn run_keygen(out: Option<PathBuf>, force: bool) -> std::result::Result<(), String> {
+    let dir = out.unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 {} 失败：{e}", dir.display()))?;
+    let key_path = dir.join("signing.key");
+    let pub_path = dir.join("signing.pub");
+    if !force {
+        for path in [&key_path, &pub_path] {
+            if path.exists() {
+                return Err(format!(
+                    "{} 已存在；确认要换钥匙再加 --force（旧私钥一覆盖，之前签的索引就再也验不过）",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let (secret, public) = lumen_plugins::registry::generate_signing_key();
+    let key_id = lumen_plugins::registry::key_id_of(&public);
+    write_secret_file(&key_path, &secret)?;
+    std::fs::write(&pub_path, format!("{public}\n"))
+        .map_err(|e| format!("写入 {} 失败：{e}", pub_path.display()))?;
+    println!("✓ 已生成 ed25519 密钥对（keyId {key_id}）");
+    println!("  {:<34} 私钥（保密，别进 git）", key_path.display());
+    println!("  {:<34} 公钥（交给安装方信任）", pub_path.display());
+    println!(
+        "· 签名：lumen plugin index <dir> --sign {}",
+        key_path.display()
+    );
+    Ok(())
+}
+
+/// 写私钥文件：权限 600（仅本人可读写）。
+fn write_secret_file(path: &Path, secret_hex: &str) -> std::result::Result<(), String> {
+    std::fs::write(path, format!("{secret_hex}\n"))
+        .map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("设置 {} 权限失败：{e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// 读一把 hex 密钥/公钥文件（`signing.key` / `signing.pub`），容忍首尾空白。
+fn read_key_file(path: &Path) -> std::result::Result<String, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("读取密钥文件 {} 失败：{e}", path.display()))?;
+    let key = text.trim();
+    if key.is_empty() {
+        return Err(format!("密钥文件 {} 是空的", path.display()));
+    }
+    lumen_plugins::registry::hex_decode(key)
+        .map_err(|e| format!("{} 不是合法的十六进制密钥：{e}", path.display()))?;
+    Ok(key.to_string())
+}
+
+/// `verify` 的参数是索引文件还是插件目录？
+fn is_index_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .map(|ext| ext.eq_ignore_ascii_case("json"))
+            .unwrap_or(false)
+}
+
+/// `lumen plugin verify <index.json> [--pub signing.pub]`：先验钥匙，再验内容。
+///
+/// - 验签：有 `--pub` 就做真实验签（keyId 必须对得上）；没有就只做签名结构自检；
+/// - 逐条 sha256：本机有对应插件目录就重算 wasm 摘要；远程条目说明"随下载校验"。
+fn run_verify_index(path: &Path, pub_key: Option<&Path>) -> std::result::Result<(), String> {
+    let index = RegistryIndex::load_file(path).map_err(|e| e.to_string())?;
+    let count = index.plugins.len();
+    let key_id = index.verify_signature().map_err(|e| e.to_string())?;
+    match (key_id.as_deref(), pub_key) {
+        (Some(key_id), Some(key_file)) => {
+            let key = read_key_file(key_file)?;
+            index.verify_with_key(&key).map_err(|e| e.to_string())?;
+            println!("✓ 签名有效（keyId {key_id}，{count} 个插件）");
+        }
+        (Some(key_id), None) => {
+            println!("· 签名结构正常（keyId {key_id}，{count} 个插件）；没给 --pub，未做密码学校验")
+        }
+        (None, _) => {
+            println!("· 未签名：索引没有 signature 字段（宿主默认仍可安装，除非设了信任公钥）")
+        }
+    }
+
+    let root = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut bad = 0;
+    for entry in &index.plugins {
+        if entry.path.starts_with("http://") || entry.path.starts_with("https://") {
+            println!(
+                "  · {:<24} {:<8} 远程条目（摘要随下载校验）",
+                entry.id, entry.version
+            );
+            continue;
+        }
+        let dir = root.join(&entry.path);
+        if !dir.join("plugin.toml").is_file() {
+            println!(
+                "  · {:<24} {:<8} 跳过（本机没有 {}）",
+                entry.id,
+                entry.version,
+                dir.display()
+            );
+            continue;
+        }
+        let manifest = match PluginManifest::from_dir(&dir) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                bad += 1;
+                println!("  ✗ {:<24} 清单读不出来：{err}", entry.id);
+                continue;
+            }
+        };
+        let wasm = dir.join(&manifest.wasm);
+        match lumen_plugins::registry::file_sha256(&wasm) {
+            Ok(actual) if actual == entry.sha256 => println!(
+                "  ✓ {:<24} {:<8} sha256 {}…",
+                entry.id,
+                entry.version,
+                actual.chars().take(12).collect::<String>()
+            ),
+            Ok(actual) => {
+                bad += 1;
+                println!(
+                    "  ✗ {:<24} {:<8} 摘要不符：索引 {}… 实际 {}…",
+                    entry.id,
+                    entry.version,
+                    entry.sha256.chars().take(12).collect::<String>(),
+                    actual.chars().take(12).collect::<String>()
+                );
+            }
+            Err(err) => {
+                bad += 1;
+                println!("  ✗ {:<24} wasm 读不出来：{err}", entry.id);
+            }
+        }
+    }
+    if bad > 0 {
+        return Err(format!("{bad} 条内容校验失败（索引或插件文件被改过）"));
+    }
+    Ok(())
 }
 
 /// `lumen plugin page ...`：只读插件目录里的 html，不建库；服务在跑时也能用。
@@ -485,6 +709,97 @@ fn run_validate(dir: &Path, json: bool) -> std::result::Result<(), String> {
         report.error_count(),
         report.warning_count()
     ))
+}
+
+/// 依赖树最多展开两层（`dep` 的 `dep` 的 `dep` 不再往下画）。
+const MAX_DEP_DEPTH: usize = 2;
+
+/// `lumen plugin deps <id>`：打印依赖树，标出谁已装、谁版本不够、谁成环。
+///
+/// 只读插件目录里的清单：不建库、不发网络请求。缺依赖不影响退出码（这是查看命令），
+/// 但会列在末尾，方便照着装。
+fn run_deps(config: &AppConfig, id: &str) -> std::result::Result<(), String> {
+    let (manifest, dir) = load_plugin(config, id)?;
+    println!(
+        "{} {} 的依赖（{}）· {}",
+        manifest.name,
+        manifest.version,
+        manifest.dependencies.len(),
+        dir.display()
+    );
+    if manifest.dependencies.is_empty() {
+        println!("  · 没有声明 [dependencies]");
+        return Ok(());
+    }
+    let mut path = vec![manifest.id.clone()];
+    let mut gaps: Vec<String> = Vec::new();
+    print_deps(config, &manifest, 0, &mut path, &mut gaps);
+    if gaps.is_empty() {
+        println!("✓ 依赖都已就绪");
+    } else {
+        for gap in &gaps {
+            println!("✗ 缺少依赖 {gap}");
+        }
+        println!(
+            "· 先装上面这些依赖，再装 {}；仓库预览可用 POST /api/plugins/install-order",
+            manifest.id
+        );
+    }
+    Ok(())
+}
+
+/// 递归打印一层依赖：`↻` 表示绕回了自己这条链，停止展开。
+fn print_deps(
+    config: &AppConfig,
+    manifest: &PluginManifest,
+    depth: usize,
+    path: &mut Vec<String>,
+    gaps: &mut Vec<String>,
+) {
+    let indent = "  ".repeat(depth + 1);
+    for (key, constraint) in &manifest.dependencies {
+        let label = lumen_plugins::registry::requirement_label(key, constraint);
+        if path.iter().any(|seen| seen == key) {
+            println!("{indent}↻ {label}（成环，停止展开）");
+            continue;
+        }
+        let found = load_installed_manifest(config, key);
+        let status = match &found {
+            Some((dep, _)) if lumen_plugins::registry::satisfies(&dep.version, constraint) => {
+                format!("✓ {}", dep.version)
+            }
+            Some((dep, _)) => {
+                gaps.push(format!("{label}（当前 {}）", dep.version));
+                format!("✗ 需要 {constraint}，当前是 {}", dep.version)
+            }
+            None => {
+                gaps.push(format!("{label}（当前未安装）"));
+                "✗ 未安装".to_string()
+            }
+        };
+        println!("{indent}{label} {status}");
+        let Some((dep, _)) = found else { continue };
+        if dep.dependencies.is_empty() {
+            continue;
+        }
+        if depth + 1 >= MAX_DEP_DEPTH {
+            println!(
+                "{indent}  …（还有 {} 个依赖，用 deps {} 继续看）",
+                dep.dependencies.len(),
+                dep.id
+            );
+            continue;
+        }
+        path.push(dep.id.clone());
+        print_deps(config, &dep, depth + 1, path, gaps);
+        path.pop();
+    }
+}
+
+/// 已装插件的清单；没装或清单坏了都当「没装」处理。
+fn load_installed_manifest(config: &AppConfig, id: &str) -> Option<(PluginManifest, PathBuf)> {
+    let dir = config.plugins_dir.join(id);
+    PluginManifest::from_dir(&dir).ok().map(|m| (m, dir))
 }
 
 /// 页面不存在时的文案：顺手列出可用页面，用户不用再敲一次 `page list`。
@@ -846,7 +1161,7 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             println!("✓ {} 已停用", info.id);
             Ok(())
         }
-        PluginAction::Verify { path } => {
+        PluginAction::Verify { path, .. } => {
             let manifest = PluginManifest::from_dir(&path).map_err(|e| e.to_string())?;
             let wasm = path.join(&manifest.wasm);
             let sha256 = lumen_plugins::registry::file_sha256(&wasm).map_err(|e| e.to_string())?;
@@ -937,6 +1252,7 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
         }
         PluginAction::Page { .. } => unreachable!("page 已在 run_inner 里提前处理"),
         PluginAction::Validate { .. } => unreachable!("validate 已在 run_inner 里提前处理"),
+        PluginAction::Deps { .. } => unreachable!("deps 已在 run_inner 里提前处理"),
         PluginAction::Sync { action } => {
             use base64::Engine as _;
             let seal = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -1044,6 +1360,7 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
         }
         PluginAction::Hooks { .. } => unreachable!("hooks 已在 run_inner 里提前处理"),
         PluginAction::Index { .. } => unreachable!("index 已在 run_inner 里提前处理"),
+        PluginAction::Keygen { .. } => unreachable!("keygen 已在 run_inner 里提前处理"),
     }
 }
 
