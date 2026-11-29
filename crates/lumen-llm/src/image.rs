@@ -62,6 +62,12 @@ pub async fn generate_images(
             vendor_url(provider, "/v1/images/generations", "图像生成")?,
             minimax_body(model, &req),
         ),
+        // Suno / Veo / 可灵只做音乐与视频，生图没有对应形状。
+        other => {
+            return Err(Error::config(format!(
+                "生图只有 OpenAI 兼容与 MiniMax 两种形状，当前提供商被判成 {other:?}：请检查 Base URL"
+            )));
+        }
     };
     let raw = post_images(url, provider, model, &body).await?;
     collect(&raw)

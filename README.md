@@ -848,18 +848,21 @@ entry = "page.html"      # 相对 plugin.toml，必须以 .html 结尾，不许 
 宿主用 **`sandbox="allow-scripts"` 的 iframe** 打开它，并给这份 html 加上
 `Content-Security-Policy: sandbox allow-scripts; default-src 'none'` 响应头：页面跑在不透明源里，
 **拿不到宿主的 DOM、Cookie、localStorage 和接口**。它要数据只能 `postMessage` 求宿主代取，
-宿主只回答三个键：
+宿主只回答五个键：
 
 | key | 返回 |
 | --- | --- |
 | `self` | `{id, name, version, kind, status}` |
 | `tools` | 该插件的工具清单（`name` / `description` / `readOnly` / `dangerous`） |
 | `config` | 配置项的**结构**（`key` / `kind` / `label` / `hasValue`），不含任何取值 |
+| `sessions` | 最近 10 条会话的元数据 `{id, title, messageCount, updatedAt, pinned, archived}`——没有消息内容，也没有 `meta` |
+| `stats` | 全局累计 `{requests, promptTokens, cachedTokens, completionTokens, costUsd, cacheHitRate, avgTokensPerSec}`（取自 `api.stats` 的 `lifetime`） |
 
+白名单之外的键回 `{ok:false, error:'不支持的 key: X；可用 self / tools / config / sessions / stats'}`（`data` 仍带同一段文本，兼容旧页面）。
 协议是 `{type:'lumen:request', requestId, key}` → `{type:'lumen:data', requestId, ok, data}`，
 宿主只在 `event.source === iframe.contentWindow` 时回复。接口：
 `GET /api/plugins/{id}/pages`（清单）与 `GET /api/plugins/{id}/pages/{name}`（html，带 CSP）。
-`plugins/hello/page.html` 是可跑的示例：它把 `self` 与 `tools` 渲染成两卡片。
+`plugins/hello/page.html` 是可跑的示例：它把 `self` / `tools` / `sessions` / `stats` 渲染成四张卡片。
 
 没有浏览器或要打包存档时，命令行也能取页面：
 

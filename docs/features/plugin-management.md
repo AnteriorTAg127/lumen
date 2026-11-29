@@ -88,9 +88,17 @@ entry = "page.html"
 读不到宿主 Cookie / localStorage / DOM，也发不出跨源请求。想显示数据，只能：
 
 ```
-iframe → parent: {type:'lumen:request', requestId, key:'self'|'tools'|'config'}
+iframe → parent: {type:'lumen:request', requestId, key:'self'|'tools'|'config'|'sessions'|'stats'}
 parent → iframe: {type:'lumen:data', requestId, ok, data}
 ```
+
+| key | 返回 |
+| --- | --- |
+| `sessions` | 最近 10 条会话的元数据 `{id, title, messageCount, updatedAt, pinned, archived}`，不含消息内容与 `meta` |
+| `stats` | 全局累计 `{requests, promptTokens, cachedTokens, completionTokens, costUsd, cacheHitRate, avgTokensPerSec}`（`api.stats` 的 `lifetime`，缺失则退回顶层同名字段） |
+
+**桥永远只回元数据**：会话没有正文，`config` 不含取值，`stats` 只有聚合数字。白名单外的键回
+`{ok:false, error:'不支持的 key: X；可用 self / tools / config / sessions / stats'}`。
 
 宿主只认 `event.source === iframe.contentWindow`，`config` 只回结构（含 `hasValue`，不含取值），
 所以密钥类配置永远不会进到插件页面里。入口校验也收紧：entry 必须 `.html` 结尾、相对路径、不含 `..`，

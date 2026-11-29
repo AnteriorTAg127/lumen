@@ -139,3 +139,4 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 | M18 | 远程插件仓库 | `v0.16.0-a1` | `repo` 支持 http(s)：拉索引、逐文件下载（清单/wasm/页面）、sha256 校验后才装 |
 | M19 | 插件命令行与设置页 e2e | `v0.17.0-b2` | `plugin config-get/config-set`（同一条校验路径，`type` 别名兼容 AstrBot）；e2e 覆盖设置页插件表单、插件页 iframe 桥与网络面板（35 项断言 / 7 页） |
 | M20 | 插件页面 CLI 与状态同步 | `v0.18.0-c3` | `plugin page list/export`（越界路径、512 KB 上限）；`plugin sync export/import` + `/api/sync/plugin-state/{export,import,push}`，包格式升级 `LMNSYNC2`（`kind: session \| plugin-state`，兼容读 `LMNSYNC1`）；e2e 扩到 11 页 56 项 |
+| M21 | 生成协议五形状与插件页桥扩展 | `v0.19.0-d4` | 音乐/视频按厂商分派 Suno / Veo / Kling / MiniMax / OpenAI 五种形状（判定表 + 20 例回放）；插件页桥新增 `sessions` / `stats` 只读键（只回元数据） |

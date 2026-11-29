@@ -145,6 +145,10 @@ export interface PluginInfo {
   status: string; lastError: string | null; installedAt: IsoUtc; updatedAt: IsoUtc;
 }
 
+/** 插件页面桥 `sessions` 键的返回项：只有元数据，没有消息内容，也没有 `meta`。 */
+export type PluginPageSession = Pick<Session, 'id' | 'title' | 'messageCount' | 'updatedAt' | 'pinned'> & { archived: boolean };
+/** 插件页面桥 `stats` 键的返回：全局累计的只读聚合数字。 */
+export type PluginPageStats = Pick<StatsBase, 'requests' | 'promptTokens' | 'cachedTokens' | 'completionTokens' | 'costUsd' | 'cacheHitRate' | 'avgTokensPerSec'>;
 export interface PluginConfigField {
   key: string;
   kind: 'string' | 'number' | 'boolean' | 'select';

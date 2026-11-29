@@ -59,6 +59,10 @@ pub async fn generate_speech(
     match protocol(provider) {
         GenProtocol::OpenAi => openai_speech(provider, model, &text, voice, &format).await,
         GenProtocol::MiniMax => minimax_speech(provider, model, &text, voice, &format).await,
+        // Suno / Veo / 可灵只做音乐与视频，语音合成没有对应形状。
+        other => Err(Error::config(format!(
+            "语音合成只有 OpenAI 兼容与 MiniMax 两种形状，当前提供商被判成 {other:?}：请检查 Base URL"
+        ))),
     }
 }
 

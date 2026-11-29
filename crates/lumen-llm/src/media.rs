@@ -6,12 +6,18 @@
 //!
 //! # 协议维度
 //!
-//! 适配器按 [`protocol`] 分成两套：
+//! 适配器按 [`protocol`] / [`protocol_for`] 分成五套：
 //!
 //! | 协议 | 音乐 | 视频 |
 //! | --- | --- | --- |
 //! | [`GenProtocol::OpenAi`] | `POST {base}/music/generations` | `POST {base}/videos/generations` + 轮询 |
 //! | [`GenProtocol::MiniMax`] | `POST {root}/v1/music_generation`（hex 音频） | `POST {root}/v2/video_generation` + `GET {root}/v2/query/video_generation/{id}` |
+//! | [`GenProtocol::Suno`] | `POST {root}/api/v1/generate`（同步 `audio_url`，必要时 `GET {root}/api/v1/music/{id}`） | — |
+//! | [`GenProtocol::Veo`] | — | `POST {root}/v1beta/models/{model}:predictLongRunning` + `GET {root}/v1beta/{name}` |
+//! | [`GenProtocol::Kling`] | — | `POST {root}/v1/videos/text2video` + `GET {root}/v1/videos/text2video/{task_id}` |
+//!
+//! Suno 只出音乐、Veo / Kling 只出视频：形状与能力对不上时直接给一条配置错误，
+//! 而不是拿音乐请求去撞视频端点。
 //!
 //! `root` 是去掉末尾 `/v1` 的厂商根地址（[`crate::util::root`]）：MiniMax 的 base
 //! 默认带 `/v1`，视频却在 `/v2` 下，所以不能拿 base 直接拼。OpenAI 分支的历史行为
@@ -49,8 +55,8 @@
 //!   只能通过提供商的自定义 header 传固定值，无法按请求现算签名。
 //! - websocket / SSE 推流式进度：这里只做 HTTP 轮询。
 //! - 二段式接口（先换临时 token 再带 token 取结果）。
-//! - Veo 只回 `{"name":"operations/xxx"}` 且 `done` 缺省时不轮询：`name` 不是任务 id，
-//!   拼接出来的 `.../operations/xxx` 并不是各家通用的查询地址。
+//! - OpenAI 兼容分支遇到 `{"name":"operations/xxx"}` 不轮询：`name` 不是通用任务 id，
+//!   拼出来的 `.../operations/xxx` 也不是各家通用的查询地址；Veo 形状自己认这个字段。
 
 use std::time::Duration;
 
@@ -61,8 +67,8 @@ use lumen_core::{Error, Result};
 use serde_json::{json, Value};
 
 use crate::util::{
-    apply_headers, classify_reqwest_error, clean_text, default_base_url, ensure_ok, hex_decode,
-    http_client, split_data_url, trim_base, truncate, vendor_url,
+    apply_headers, base_of, classify_reqwest_error, clean_text, default_base_url, ensure_ok,
+    hex_decode, http_client, split_data_url, trim_base, truncate, vendor_url,
 };
 
 /// 提交阶段：任务入队通常很快，但上游排队时会慢一会儿。
@@ -190,6 +196,14 @@ impl MediaKind {
             MediaKind::Video => "video/mp4",
         }
     }
+
+    /// 同上，猜默认容器后缀；落盘层靠它挑文件名。
+    pub fn default_ext(self) -> &'static str {
+        match self {
+            MediaKind::Music => "mp3",
+            MediaKind::Video => "mp4",
+        }
+    }
 }
 
 /// 生成类能力走的线上协议。
@@ -199,10 +213,49 @@ pub enum GenProtocol {
     OpenAi,
     /// MiniMax 原生形状：`/v1/music_generation`、`/v2/video_generation`。
     MiniMax,
+    /// Suno 兼容中转：`/api/v1/generate`，同步回 `audio_url`。
+    Suno,
+    /// Google Veo：`models/{model}:predictLongRunning` 长任务。
+    Veo,
+    /// 可灵（含中转）：`/v1/videos/text2video` 任务 + 轮询。
+    Kling,
 }
 
-/// 按提供商类别选协议：MiniMax 走原生接口，其它仍按 OpenAI 兼容处理。
+/// 协议判定表——全仓只有这一处决定「谁用什么形状」：
+///
+/// | 顺序 | 条件（大小写不敏感） | 协议 | 端点形状 |
+/// | --- | --- | --- | --- |
+/// | 1 | base 含 `suno` | [`GenProtocol::Suno`] | `/api/v1/generate` + `/api/v1/music/{id}` |
+/// | 2 | base 含 `generativelanguage.googleapis.com`，或模型名以 `veo` 开头 | [`GenProtocol::Veo`] | `/v1beta/models/{model}:predictLongRunning` |
+/// | 3 | base 含 `klingai` 或 `kling` | [`GenProtocol::Kling`] | `/v1/videos/text2video` |
+/// | 4 | `ProviderKind::MiniMax` | [`GenProtocol::MiniMax`] | `/v1/music_generation`、`/v2/video_generation` |
+/// | 5 | 其它 | [`GenProtocol::OpenAi`] | `{base}/{kind}/generations` |
+///
+/// base 优先于类别：中转站常把 Suno / 可灵挂在 `open_ai` 类别下，靠域名或路径段
+/// （`https://xx/suno`、`https://api.klingai.com`）就能分流，不用再建新类别。
+/// 唯一要看模型名的只有 Veo——它的 base 与 Gemini 共用，没法只看地址区分。
 pub fn protocol(provider: &Provider) -> GenProtocol {
+    detect(provider, "")
+}
+
+/// 带模型名的判定：[`generate_media`] 用这个，其余调用方用 [`protocol`] 即可。
+pub fn protocol_for(provider: &Provider, model: &str) -> GenProtocol {
+    detect(provider, model)
+}
+
+fn detect(provider: &Provider, model: &str) -> GenProtocol {
+    let base = base_of(provider).to_ascii_lowercase();
+    if base.contains("suno") {
+        return GenProtocol::Suno;
+    }
+    if base.contains("generativelanguage.googleapis.com")
+        || model.trim().to_ascii_lowercase().starts_with("veo")
+    {
+        return GenProtocol::Veo;
+    }
+    if base.contains("klingai") || base.contains("kling") {
+        return GenProtocol::Kling;
+    }
     match provider.kind {
         ProviderKind::MiniMax => GenProtocol::MiniMax,
         _ => GenProtocol::OpenAi,
@@ -248,9 +301,12 @@ pub async fn generate_media(
     model: &str,
     req: MediaRequest,
 ) -> Result<GeneratedMedia> {
-    match protocol(provider) {
+    match protocol_for(provider, model) {
         GenProtocol::OpenAi => openai_media(provider, kind, model, req).await,
         GenProtocol::MiniMax => minimax_media(provider, kind, model, req).await,
+        GenProtocol::Suno => suno_media(provider, kind, model, req).await,
+        GenProtocol::Veo => veo_media(provider, kind, model, req).await,
+        GenProtocol::Kling => kling_media(provider, kind, model, req).await,
     }
 }
 
@@ -635,6 +691,618 @@ pub(crate) fn audio_ext(format: &str) -> String {
         other => other.to_string(),
     }
 }
+// ---------------------------------------------------------------------------
+// Suno：音乐专用，`wait_audio: true` 同步回 audio_url，拿不到才轮询
+// ---------------------------------------------------------------------------
+
+/// 提交端点：中转站基本都是 `/api/v1/generate`，与模型名无关（`chirp`、`suno-v4`、
+/// `suno-v3.5` 打的都是这一个），所以这里不做模型分支。
+const SUNO_SUBMIT_PATH: &str = "/api/v1/generate";
+/// 单曲查询：sunoapi 系中转用它。
+const SUNO_SONG_PATH: &str = "/api/v1/music";
+/// 另一批中转只在 feed 上按 ids 查，单曲查询 404 后切过去。
+const SUNO_FEED_PATH: &str = "/api/v1/feed";
+
+async fn suno_media(
+    provider: &Provider,
+    kind: MediaKind,
+    model: &str,
+    req: MediaRequest,
+) -> Result<GeneratedMedia> {
+    if kind != MediaKind::Music {
+        return Err(Error::config(format!(
+            "提供商「{}」按 Suno 形状只提供音乐生成：视频请改绑别的提供商，或把 Base URL 换成视频站点",
+            provider.name
+        )));
+    }
+    let url = vendor_url(provider, SUNO_SUBMIT_PATH, "音乐生成")?;
+    let raw = post_json(&url, provider, model, &suno_body(&req)).await?;
+    // 关键：多数中转站 `wait_audio: true` 时就是同步返回，别攥着 id 白等五分钟。
+    if let Some(media) = suno_ready(&raw)? {
+        return Ok(media);
+    }
+    let id = suno_id(&raw).ok_or_else(|| unknown_shape(&raw))?;
+    suno_poll(provider, model, &id).await
+}
+
+/// Suno 的 `prompt` 是歌词位、`tags` 是风格位：有词就把词放 `prompt`，描述退到
+/// `tags`；没词时描述留在 `prompt`，让上游自己写词。
+fn suno_body(req: &MediaRequest) -> Value {
+    let lyrics = clean_text(req.lyrics.as_deref());
+    let prompt = lyrics.unwrap_or_else(|| req.prompt.trim());
+    let tags = if lyrics.is_some() {
+        req.prompt.trim()
+    } else {
+        ""
+    };
+    json!({
+        "prompt": prompt,
+        "tags": tags,
+        // 标题只是展示用：取描述前 80 字，避免部分中转站对空标题报 400。
+        "title": truncate(req.prompt.trim(), 80),
+        // 没有「纯音乐」入参，统一让上游按 prompt 写词；要伴奏由调用方写进描述。
+        "make_instrumental": false,
+        // 同步等音频：中转站靠这一项直接回 audio_url。
+        "wait_audio": true,
+    })
+}
+
+/// Suno 的响应有时是裸数组，有时套在 `{code,message,data:[...]}` 里。
+fn suno_items(raw: &Value) -> Vec<&Value> {
+    match raw.get("data") {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(node @ Value::Object(_)) => vec![node],
+        _ => match raw {
+            Value::Array(items) => items.iter().collect(),
+            _ => vec![raw],
+        },
+    }
+}
+
+/// 一次 Suno 响应：能直接用的结果 / 明确的失败 / 还得继续等。
+fn suno_ready(raw: &Value) -> Result<Option<GeneratedMedia>> {
+    if let Some(code) = code_of(raw).filter(|code| code_failed(code)) {
+        return Err(Error::provider(format!(
+            "音乐生成失败：{}",
+            failure_message(raw, Some(&code))
+        )));
+    }
+    for item in suno_items(raw) {
+        let status = suno_status(item);
+        if status
+            .as_deref()
+            .is_some_and(|status| FAILURE_STATES.contains(&status))
+        {
+            return Err(Error::provider(format!(
+                "音乐生成失败：{}",
+                suno_message(item)
+            )));
+        }
+        if let Some(link) = suno_link(item) {
+            // meta 用命中的那一首，而不是整个数组：时长只挂在 `metadata.duration` 上。
+            return Ok(Some(linked_media(link, MediaKind::Music, None, item)));
+        }
+        // 已经 complete 却没有地址：再等也不会变出来，直接带上原文报错。
+        if status
+            .as_deref()
+            .is_some_and(|status| SUCCESS_STATES.contains(&status))
+        {
+            return Err(Error::provider(format!(
+                "音乐生成完成但响应里没有音频地址：{}",
+                truncate(&raw.to_string(), 500)
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// `GET {root}/api/v1/music/{id}`；单曲查询 404 时换 `GET {root}/api/v1/feed?ids={id}`。
+async fn suno_poll(provider: &Provider, model: &str, id: &str) -> Result<GeneratedMedia> {
+    let mut url = poll_url(&vendor_url(provider, SUNO_SONG_PATH, "音乐生成")?, id)?;
+    let mut on_feed = false;
+    let mut last_status = String::new();
+    for _ in 0..MAX_POLLS {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        let raw = match get_json(&url, provider, model).await {
+            Ok(raw) => raw,
+            Err(err) if !on_feed && is_not_found(&err) => {
+                on_feed = true;
+                tracing::debug!(task = id, "Suno 单曲查询 404，改用 feed?ids= 查询");
+                url = vendor_url(provider, SUNO_FEED_PATH, "音乐生成")?;
+                url.query_pairs_mut().append_pair("ids", id);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(media) = suno_ready(&raw)? {
+            return Ok(media);
+        }
+        if let Some(status) = suno_items(&raw).first().and_then(|item| suno_status(item)) {
+            last_status = status;
+        }
+    }
+    Err(Error::provider(format!(
+        "音乐生成超时：约 5 分钟内任务 {id} 一直是 {}，稍后到服务商控制台查看结果",
+        status_label(&last_status)
+    )))
+}
+
+fn suno_status(item: &Value) -> Option<String> {
+    let status = ["status", "state"]
+        .iter()
+        .find_map(|key| item.get(*key).and_then(Value::as_str))
+        .map(|text| text.trim().to_ascii_lowercase())
+        .filter(|text| !text.is_empty())?;
+    // Suno 官方与中转站写 `complete`，而通用成功集合认的是 `completed`：在这里归一，
+    // 免得「已完成但没地址」被当成进行中白等五分钟。
+    Some(match status.as_str() {
+        "complete" => "completed".to_string(),
+        _ => status,
+    })
+}
+
+fn suno_link(item: &Value) -> Option<String> {
+    ["audio_url", "audioUrl", "stream_audio_url", "url"]
+        .iter()
+        .find_map(|key| item.get(*key).and_then(link_of))
+}
+
+fn suno_id(raw: &Value) -> Option<String> {
+    suno_items(raw).into_iter().find_map(|item| {
+        ["id", "clip_id", "task_id"]
+            .iter()
+            .find_map(|key| clean_text(item.get(*key).and_then(Value::as_str)).map(str::to_string))
+    })
+}
+
+/// 失败文案：Suno 把原因放在 `error_message`，非 0 的 `code` 则配 `message`。
+fn suno_message(item: &Value) -> String {
+    [
+        "error_message",
+        "errorMessage",
+        "error",
+        "message",
+        "msg",
+        "detail",
+    ]
+    .iter()
+    .find_map(|key| item.get(*key).and_then(text_of))
+    .or_else(|| {
+        item.pointer("/metadata/error_message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    })
+    .map_or_else(|| "上游未说明原因".to_string(), |text| truncate(text, 300))
+}
+
+// ---------------------------------------------------------------------------
+// Veo（Google）：`predictLongRunning` 拿 operation name，等到 done 再下 mp4
+// ---------------------------------------------------------------------------
+
+/// Veo 的成片时长只有 4–8 秒；默认 8 秒（官方示例值）。
+const VEO_MIN_DURATION: u32 = 4;
+const VEO_MAX_DURATION: u32 = 8;
+const VEO_DEFAULT_DURATION: u32 = 8;
+/// 纯文生视频的默认画幅。
+const VEO_DEFAULT_RATIO: &str = "16:9";
+
+async fn veo_media(
+    provider: &Provider,
+    kind: MediaKind,
+    model: &str,
+    req: MediaRequest,
+) -> Result<GeneratedMedia> {
+    if kind != MediaKind::Video {
+        return Err(Error::config(format!(
+            "提供商「{}」按 Veo 形状只提供视频生成：音乐请改绑别的提供商",
+            provider.name
+        )));
+    }
+    let url = veo_url(
+        provider,
+        &format!("/v1beta/models/{}:predictLongRunning", model.trim()),
+    )?;
+    let mut body = json!({
+        "instances": [{ "prompt": req.prompt }],
+        "parameters": {
+            "aspectRatio": veo_ratio(&req),
+            "durationSeconds": req
+                .duration_secs
+                .unwrap_or(VEO_DEFAULT_DURATION)
+                .clamp(VEO_MIN_DURATION, VEO_MAX_DURATION),
+            // 一条请求只产一条片子：多采样既贵又要额外挑。
+            "sampleCount": 1,
+        },
+    });
+    if let Some(image) = clean_text(req.image_url.as_deref()) {
+        body["instances"][0]["image"] = veo_image(provider, model, image).await?;
+    }
+
+    let raw = post_json_with(&url, provider, model, &body, Auth::GoogleKey).await?;
+    veo_guard(&raw)?;
+    let name = clean_text(raw.get("name").and_then(Value::as_str))
+        .ok_or_else(|| unknown_shape(&raw))?
+        .to_string();
+    veo_poll(provider, model, &name).await
+}
+
+/// Veo 的 base 默认就带 `/v1beta`（Gemini 的默认地址），拼端点前先退掉版本段。
+fn veo_base(provider: &Provider) -> String {
+    let base = base_of(provider);
+    let trimmed = ["/v1beta", "/v1alpha", "/v1"]
+        .iter()
+        .find_map(|suffix| base.strip_suffix(suffix))
+        .unwrap_or(&base);
+    trimmed.trim_end_matches('/').to_string()
+}
+
+fn veo_url(provider: &Provider, path: &str) -> Result<reqwest::Url> {
+    let full = format!("{}{}", veo_base(provider), path);
+    let mut url = reqwest::Url::parse(&full)
+        .map_err(|_| Error::config("视频生成端点 URL 无效：请在「设置 → 提供商」检查 Base URL"))?;
+    url.set_fragment(None);
+    Ok(url)
+}
+
+/// Google 的错误信封：`{"error":{"code":403,"message":"..."}}`。
+fn veo_guard(raw: &Value) -> Result<()> {
+    let Some(error) = raw.get("error").filter(|error| !error.is_null()) else {
+        return Ok(());
+    };
+    let message = text_of(error).unwrap_or("上游未说明原因");
+    Err(Error::provider(format!(
+        "视频生成失败：{}",
+        truncate(message, 300)
+    )))
+}
+
+/// `done:true` 之后取视频地址；Veo 3 / 3.1 的三种已知落点都认。
+fn veo_video_uri(raw: &Value) -> Option<String> {
+    [
+        "/response/generateVideoResponse/generatedSamples/0/video/uri",
+        "/response/generatedVideos/0/video/uri",
+        "/response/videos/0/video/uri",
+        "/response/videos/0/uri",
+    ]
+    .iter()
+    .find_map(|path| clean_text(raw.pointer(path).and_then(Value::as_str)).map(str::to_string))
+}
+
+async fn veo_poll(provider: &Provider, model: &str, name: &str) -> Result<GeneratedMedia> {
+    let url = veo_url(
+        provider,
+        &format!("/v1beta/{}", name.trim_start_matches('/')),
+    )?;
+    for _ in 0..MAX_POLLS {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        let raw = get_json_with(&url, provider, model, Auth::GoogleKey).await?;
+        veo_guard(&raw)?;
+        match raw.get("done").and_then(Value::as_bool) {
+            Some(true) => {
+                let uri = veo_video_uri(&raw).ok_or_else(|| {
+                    Error::provider(format!(
+                        "视频生成完成但响应里没有视频地址：{}",
+                        truncate(&raw.to_string(), 500)
+                    ))
+                })?;
+                let bytes = fetch_binary(provider, model, &uri, Auth::GoogleKey, "视频").await?;
+                let ext = ext_from(Some(&uri), bytes.1.as_deref(), MediaKind::Video);
+                return Ok(GeneratedMedia {
+                    url: None,
+                    mime: mime_from(bytes.1.as_deref(), ext.as_deref(), MediaKind::Video),
+                    ext,
+                    bytes: Some(bytes.0),
+                    meta: meta_of(&raw),
+                });
+            }
+            Some(false) => {}
+            None => tracing::debug!(task = name, "Veo 轮询没有 done 字段，按进行中继续轮询"),
+        }
+    }
+    Err(Error::provider(format!(
+        "视频生成超时：约 5 分钟内操作 {name} 一直没有 done=true，稍后到服务商控制台查看结果"
+    )))
+}
+
+/// Veo 的 `instances[0].image` 只收内联字节：`data:` 直接拆，http(s) 先下回来再 base64。
+async fn veo_image(provider: &Provider, model: &str, link: &str) -> Result<Value> {
+    if link.starts_with("data:") {
+        let (mime, payload) = split_data_url(link, "image/png");
+        return Ok(json!({ "bytesBase64Encoded": payload, "mimeType": mime }));
+    }
+    let (bytes, content_type) =
+        fetch_binary(provider, model, link, Auth::GoogleKey, "首帧图").await?;
+    let payload = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(json!({
+        "bytesBase64Encoded": payload,
+        "mimeType": content_type.unwrap_or_else(|| "image/png".to_string()),
+    }))
+}
+
+fn veo_ratio(req: &MediaRequest) -> String {
+    if let Some(ratio) = clean_text(req.ratio.as_deref()) {
+        // Veo 只认 16:9 / 9:16（3.x 另有 1:1），其余交给尺寸推导。
+        if ["16:9", "9:16", "1:1"].contains(&ratio) {
+            return ratio.to_string();
+        }
+    }
+    clean_text(req.size.as_deref())
+        .and_then(ratio_of_size)
+        .unwrap_or(VEO_DEFAULT_RATIO)
+        .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// 可灵（Kling）：提交任务拿 task_id，轮询到 task_status=succeed
+// ---------------------------------------------------------------------------
+
+const KLING_TEXT_PATH: &str = "/v1/videos/text2video";
+/// 图生视频是可灵的另一个端点，body 多一个 `image`。
+const KLING_IMAGE_PATH: &str = "/v1/videos/image2video";
+const KLING_SUCCESS: &[&str] = &["succeed", "succeeded", "success", "completed", "complete"];
+const KLING_FAILURE: &[&str] = &["failed", "failure", "error", "cancelled", "canceled"];
+
+async fn kling_media(
+    provider: &Provider,
+    kind: MediaKind,
+    model: &str,
+    req: MediaRequest,
+) -> Result<GeneratedMedia> {
+    if kind != MediaKind::Video {
+        return Err(Error::config(format!(
+            "提供商「{}」按可灵形状只提供视频生成：音乐请改绑别的提供商",
+            provider.name
+        )));
+    }
+    let image = clean_text(req.image_url.as_deref());
+    let path = if image.is_some() {
+        KLING_IMAGE_PATH
+    } else {
+        KLING_TEXT_PATH
+    };
+    let mut body = json!({
+        "model_name": model,
+        "prompt": req.prompt,
+        // 可灵只认字符串 "5"/"10"：给数字会被判参数错误。
+        "duration": kling_duration(req.duration_secs),
+        "aspect_ratio": kling_ratio(&req),
+        "mode": kling_mode(model),
+    });
+    if let Some(image) = image {
+        body["image"] = json!(image);
+    }
+
+    let url = vendor_url(provider, path, "视频生成")?;
+    let raw = post_json(&url, provider, model, &body).await?;
+    kling_guard(&raw)?;
+    let task_id = clean_text(raw.pointer("/data/task_id").and_then(Value::as_str))
+        .or_else(|| clean_text(raw.get("task_id").and_then(Value::as_str)))
+        .ok_or_else(|| unknown_shape(&raw))?
+        .to_string();
+    kling_poll(provider, model, path, &task_id).await
+}
+
+async fn kling_poll(
+    provider: &Provider,
+    model: &str,
+    path: &str,
+    task_id: &str,
+) -> Result<GeneratedMedia> {
+    let url = poll_url(&vendor_url(provider, path, "视频生成")?, task_id)?;
+    let mut last_status = String::new();
+    for _ in 0..MAX_POLLS {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        let raw = get_json(&url, provider, model).await?;
+        kling_guard(&raw)?;
+        let data = raw
+            .get("data")
+            .filter(|data| data.is_object())
+            .unwrap_or(&raw);
+        let status = data
+            .get("task_status")
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if KLING_SUCCESS.contains(&status.as_str()) {
+            let link = clean_text(
+                data.pointer("/task_result/videos/0/url")
+                    .and_then(Value::as_str),
+            )
+            .ok_or_else(|| {
+                Error::provider(format!(
+                    "视频生成完成但响应里没有视频地址：{}",
+                    truncate(&raw.to_string(), 500)
+                ))
+            })?;
+            return Ok(linked_media(link.to_string(), MediaKind::Video, None, &raw));
+        }
+        if KLING_FAILURE.contains(&status.as_str()) {
+            return Err(Error::provider(format!(
+                "视频生成失败：{}",
+                kling_message(&raw, data)
+            )));
+        }
+        last_status = status;
+    }
+    Err(Error::provider(format!(
+        "视频生成超时：约 5 分钟内任务 {task_id} 一直是 {}，稍后到服务商控制台查看结果",
+        status_label(&last_status)
+    )))
+}
+
+/// 可灵的错误信封：`code != 0` 时整条响应按失败处理，文案在 `message`。
+fn kling_guard(raw: &Value) -> Result<()> {
+    if let Some(code) = code_of(raw).filter(|code| code_failed(code)) {
+        return Err(Error::provider(format!(
+            "视频生成失败：{}",
+            failure_message(raw, Some(&code))
+        )));
+    }
+    Ok(())
+}
+
+fn kling_message(raw: &Value, data: &Value) -> String {
+    ["task_status_msg", "status_msg", "message", "msg"]
+        .iter()
+        .find_map(|key| {
+            data.get(*key)
+                .and_then(text_of)
+                .or_else(|| raw.get(*key).and_then(text_of))
+        })
+        .map_or_else(|| "上游未说明原因".to_string(), |text| truncate(text, 300))
+}
+
+/// 可灵只认 5 秒与 10 秒；超过 5 秒一律按 10 秒要。
+fn kling_duration(secs: Option<u32>) -> &'static str {
+    match secs {
+        Some(secs) if secs > 5 => "10",
+        _ => "5",
+    }
+}
+
+fn kling_ratio(req: &MediaRequest) -> String {
+    if let Some(ratio) = clean_text(req.ratio.as_deref()) {
+        if ["16:9", "9:16", "1:1"].contains(&ratio) {
+            return ratio.to_string();
+        }
+    }
+    clean_text(req.size.as_deref())
+        .and_then(ratio_of_size)
+        .unwrap_or("16:9")
+        .to_string()
+}
+
+/// `mode` 只有 `std` / `pro` 两档：模型名带 `pro` 就走专业档。
+fn kling_mode(model: &str) -> &'static str {
+    if model.to_ascii_lowercase().contains("pro") {
+        "pro"
+    } else {
+        "std"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 三种新形状共用的结果归一
+// ---------------------------------------------------------------------------
+
+/// `1280x720` → `16:9`；只分横 / 竖 / 方三档，其余交给调用方的默认值。
+fn ratio_of_size(size: &str) -> Option<&'static str> {
+    let (width, height) = size.split_once(['x', 'X'])?;
+    let width: f64 = width.trim().parse().ok()?;
+    let height: f64 = height.trim().parse().ok()?;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let ratio = width / height;
+    Some(if ratio > 1.2 {
+        "16:9"
+    } else if ratio < 0.83 {
+        "9:16"
+    } else {
+        "1:1"
+    })
+}
+
+/// 认得的媒体后缀；只认这些，避免把 `api.example.com` 的 `.com` 当扩展名。
+const MEDIA_EXTS: &[&str] = &[
+    "mp3", "mp4", "wav", "m4a", "ogg", "opus", "flac", "aac", "webm", "mov",
+];
+
+fn ext_of_mime(mime: &str) -> Option<&'static str> {
+    let mime = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    Some(match mime.as_str() {
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        "audio/ogg" | "application/ogg" => "ogg",
+        "audio/opus" => "opus",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/aac" => "aac",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        _ => return None,
+    })
+}
+
+fn ext_of_link(link: &str) -> Option<&'static str> {
+    let path = link.split(['?', '#']).next().unwrap_or(link);
+    let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+    MEDIA_EXTS.iter().copied().find(|known| *known == ext)
+}
+
+/// 扩展名：Content-Type 最权威，其次 URL 后缀，最后按类别兜底。
+fn ext_from(link: Option<&str>, content_type: Option<&str>, kind: MediaKind) -> Option<String> {
+    content_type
+        .and_then(ext_of_mime)
+        .or_else(|| link.and_then(ext_of_link))
+        .map_or_else(
+            || Some(kind.default_ext().to_string()),
+            |ext| Some(ext.to_string()),
+        )
+}
+
+fn mime_from(content_type: Option<&str>, ext: Option<&str>, kind: MediaKind) -> Option<String> {
+    if let Some(mime) = clean_text(content_type) {
+        return Some(mime.to_string());
+    }
+    let mime = match ext {
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("m4a") => "audio/mp4",
+        Some("ogg") => "audio/ogg",
+        Some("opus") => "audio/opus",
+        Some("flac") => "audio/flac",
+        Some("aac") => "audio/aac",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        _ => kind.default_mime(),
+    };
+    Some(mime.to_string())
+}
+
+/// 只有外链的结果：`ext`/`mime` 按链接与响应头补齐，别让落盘层再猜一次。
+fn linked_media(
+    link: String,
+    kind: MediaKind,
+    content_type: Option<&str>,
+    raw: &Value,
+) -> GeneratedMedia {
+    let ext = ext_from(Some(&link), content_type, kind);
+    GeneratedMedia {
+        url: Some(link),
+        bytes: None,
+        mime: mime_from(content_type, ext.as_deref(), kind),
+        ext,
+        meta: meta_of(raw),
+    }
+}
+
+/// 上游 404：Suno 的查询路径存在两种中转实现，靠这个判断要不要换路径。
+fn is_not_found(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Upstream(failure)
+            if failure.status == Some(404) || failure.kind == FailureKind::NotFound
+    )
+}
+
+/// 超时文案里的状态：没收到过状态就给「未完成」。
+fn status_label(status: &str) -> &str {
+    if status.is_empty() {
+        "未完成"
+    } else {
+        status
+    }
+}
+
 fn endpoint(provider: &Provider, kind: MediaKind) -> Result<reqwest::Url> {
     if !matches!(provider.kind, ProviderKind::OpenAi) {
         return Err(Error::config(format!(
@@ -1071,23 +1739,50 @@ fn is_transient(err: &Error) -> bool {
     }
 }
 
+/// 出网鉴权：中转站一律 Bearer，Google 原生（Veo）只认 `x-goog-api-key`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Auth {
+    /// `Authorization: Bearer {api_key}`。
+    Bearer,
+    /// `x-goog-api-key: {api_key}`。
+    GoogleKey,
+}
+
+fn with_auth(
+    request: reqwest::RequestBuilder,
+    provider: &Provider,
+    auth: Auth,
+) -> reqwest::RequestBuilder {
+    let key = provider.api_key.as_deref().unwrap_or_default().trim();
+    match auth {
+        Auth::Bearer => request.bearer_auth(key),
+        Auth::GoogleKey => request.header("x-goog-api-key", key),
+    }
+}
+
 pub(crate) async fn post_json(
     url: &reqwest::Url,
     provider: &Provider,
     model: &str,
     body: &Value,
 ) -> Result<Value> {
+    post_json_with(url, provider, model, body, Auth::Bearer).await
+}
+
+async fn post_json_with(
+    url: &reqwest::Url,
+    provider: &Provider,
+    model: &str,
+    body: &Value,
+    auth: Auth,
+) -> Result<Value> {
+    let request = http_client()
+        .post(url.clone())
+        .header("content-type", "application/json")
+        .json(body);
     let response = tokio::time::timeout(
         SUBMIT_TIMEOUT,
-        apply_headers(
-            http_client()
-                .post(url.clone())
-                .header("content-type", "application/json")
-                .bearer_auth(provider.api_key.as_deref().unwrap_or_default().trim())
-                .json(body),
-            provider,
-        )
-        .send(),
+        apply_headers(with_auth(request, provider, auth), provider).send(),
     )
     .await
     .map_err(|_| Error::provider("媒体生成提交超时：120 秒内没有等到响应"))?
@@ -1096,14 +1791,64 @@ pub(crate) async fn post_json(
 }
 
 async fn get_json(url: &reqwest::Url, provider: &Provider, model: &str) -> Result<Value> {
-    let request = http_client()
-        .get(url.clone())
-        .bearer_auth(provider.api_key.as_deref().unwrap_or_default().trim());
-    let response = tokio::time::timeout(POLL_TIMEOUT, apply_headers(request, provider).send())
-        .await
-        .map_err(|_| Error::provider("媒体生成轮询超时：60 秒内没有等到响应"))?
-        .map_err(|err| Error::from(classify_reqwest_error(&err, &provider.name, model)))?;
+    get_json_with(url, provider, model, Auth::Bearer).await
+}
+
+async fn get_json_with(
+    url: &reqwest::Url,
+    provider: &Provider,
+    model: &str,
+    auth: Auth,
+) -> Result<Value> {
+    let request = http_client().get(url.clone());
+    let response = tokio::time::timeout(
+        POLL_TIMEOUT,
+        apply_headers(with_auth(request, provider, auth), provider).send(),
+    )
+    .await
+    .map_err(|_| Error::provider("媒体生成轮询超时：60 秒内没有等到响应"))?
+    .map_err(|err| Error::from(classify_reqwest_error(&err, &provider.name, model)))?;
     finish(response, provider, model).await
+}
+
+/// 下载产物字节（Veo 的 mp4、图生视频的首帧图），返回 `(字节, Content-Type)`。
+async fn fetch_binary(
+    provider: &Provider,
+    model: &str,
+    link: &str,
+    auth: Auth,
+    what: &str,
+) -> Result<(Vec<u8>, Option<String>)> {
+    let parsed = reqwest::Url::parse(link)
+        .map_err(|_| Error::config(format!("{what}地址不是合法 URL：{}", truncate(link, 200))))?;
+    // Google 生成物常放在另一个存储域名上，只有同主机才跟着带密钥。
+    let request = if same_host(&parsed, provider) {
+        with_auth(http_client().get(parsed), provider, auth)
+    } else {
+        http_client().get(parsed)
+    };
+    let mut response =
+        tokio::time::timeout(SUBMIT_TIMEOUT, apply_headers(request, provider).send())
+            .await
+            .map_err(|_| Error::provider(format!("{what}下载超时：120 秒内没有等到响应")))?
+            .map_err(|err| Error::from(classify_reqwest_error(&err, &provider.name, model)))?;
+    ensure_ok(&mut response, &provider.name, model).await?;
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    let bytes = tokio::time::timeout(SUBMIT_TIMEOUT, response.bytes())
+        .await
+        .map_err(|_| Error::provider(format!("{what}读取超时：120 秒内没读完响应体")))?
+        .map_err(|err| Error::from(classify_reqwest_error(&err, &provider.name, model)))?;
+    Ok((bytes.to_vec(), content_type))
+}
+
+fn same_host(url: &reqwest::Url, provider: &Provider) -> bool {
+    reqwest::Url::parse(&base_of(provider))
+        .ok()
+        .is_some_and(|base| base.host_str() == url.host_str())
 }
 
 async fn finish(

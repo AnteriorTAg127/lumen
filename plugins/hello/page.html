@@ -21,13 +21,16 @@
   dt { color: #78838f; font-size: 12px; }
   dd { margin: 0; font-variant-numeric: tabular-nums; }
   ul { margin: 0; padding-left: 18px; }
+  ol.titles { margin: 8px 0 0; padding-left: 20px; }
+  ol.titles li { color: #b9c4d4; }
+  ol.titles b { color: #dfe6f2; font-weight: 500; }
   code { background: #1d2430; border-radius: 4px; padding: 1px 5px; font-size: 12.5px; }
   .waiting { color: #6b7686; }
 </style>
 </head>
 <body>
   <h1>Hello 插件 · 自带页面</h1>
-  <p class="hint">这个页面跑在 <code>sandbox="allow-scripts"</code> 的 iframe 里，没有宿主 DOM、Cookie 和接口。</p>
+  <p class="hint">这个页面跑在 <code>sandbox="allow-scripts"</code> 的 iframe 里，没有宿主 DOM、Cookie 和接口；数据只能 <code>postMessage</code> 向宿主只读索取。</p>
 
   <section class="card">
     <h2>插件信息</h2>
@@ -37,6 +40,17 @@
   <section class="card">
     <h2>工具</h2>
     <ul id="tools"><li class="waiting">向宿主索取…</li></ul>
+  </section>
+
+  <section class="card">
+    <h2>最近会话（只读元数据）</h2>
+    <dl id="sessions"><dt>状态</dt><dd class="waiting">向宿主索取…</dd></dl>
+    <ol class="titles" id="session-titles"></ol>
+  </section>
+
+  <section class="card">
+    <h2>累计用量</h2>
+    <dl id="stats"><dt>状态</dt><dd class="waiting">向宿主索取…</dd></dl>
   </section>
 
 <script>
@@ -58,15 +72,29 @@
     const slot = pending.get(data.requestId);
     if (!slot) return;
     pending.delete(data.requestId);
-    data.ok ? slot.resolve(data.data) : slot.reject(new Error(String(data.data)));
+    data.ok ? slot.resolve(data.data) : slot.reject(new Error(String(data.error ?? data.data)));
   });
 
-  const show = async () => {
+  // 全部用 textContent 写入：会话标题是用户数据，不能当 HTML 拼。
+  const fill = (hostId, pairs) => {
+    const host = document.getElementById(hostId);
+    host.replaceChildren(...pairs.flatMap(([key, value]) => {
+      const dt = document.createElement('dt');
+      dt.textContent = key;
+      const dd = document.createElement('dd');
+      dd.textContent = String(value ?? '—');
+      return [dt, dd];
+    }));
+  };
+
+  const loadSelfAndTools = async () => {
     try {
       const self = await ask('self');
-      document.getElementById('self').innerHTML =
-        [['id', self.id], ['名称', self.name], ['版本', self.version], ['状态', self.status]]
-          .map(([k, v]) => `<dt>${k}</dt><dd>${String(v ?? '—')}</dd>`).join('');
+      fill('self', [['id', self.id], ['名称', self.name], ['版本', self.version], ['状态', self.status]]);
+    } catch (cause) {
+      document.getElementById('self').innerHTML = `<dt>状态</dt><dd class="waiting">${cause.message}</dd>`;
+    }
+    try {
       const tools = await ask('tools');
       document.getElementById('tools').innerHTML = tools.length
         ? tools.map((tool) => `<li><code>${tool.name}</code> — ${tool.description || '无说明'}</li>`).join('')
@@ -75,7 +103,50 @@
       document.getElementById('tools').innerHTML = `<li class="waiting">${cause.message}</li>`;
     }
   };
-  show();
+
+  const loadSessions = async () => {
+    try {
+      const sessions = await ask('sessions');
+      fill('sessions', [
+        ['回传条数', `${sessions.length} / 10`],
+        ['置顶', sessions.filter((session) => session.pinned).length],
+        ['归档', sessions.filter((session) => session.archived).length],
+      ]);
+      const latest = sessions.slice(0, 3);
+      const list = document.getElementById('session-titles');
+      list.replaceChildren(...latest.map((session) => {
+        const item = document.createElement('li');
+        const title = document.createElement('b');
+        title.textContent = session.title || '（无标题）';
+        item.append(title, ` · ${session.messageCount} 条消息`);
+        return item;
+      }));
+      if (!latest.length) list.innerHTML = '<li class="waiting">还没有会话</li>';
+    } catch (cause) {
+      document.getElementById('sessions').innerHTML = `<dt>状态</dt><dd class="waiting">${cause.message}</dd>`;
+    }
+  };
+
+  const loadStats = async () => {
+    try {
+      const stats = await ask('stats');
+      fill('stats', [
+        ['累计请求', stats.requests],
+        ['缓存命中率', `${(stats.cacheHitRate * 100).toFixed(1)}%`],
+        ['输入 Token', stats.promptTokens],
+        ['缓存读取', stats.cachedTokens],
+        ['输出 Token', stats.completionTokens],
+        ['累计成本', `$${stats.costUsd.toFixed(4)}`],
+        ['平均速度', `${stats.avgTokensPerSec.toFixed(1)} token/s`],
+      ]);
+    } catch (cause) {
+      document.getElementById('stats').innerHTML = `<dt>状态</dt><dd class="waiting">${cause.message}</dd>`;
+    }
+  };
+
+  loadSelfAndTools();
+  loadSessions();
+  loadStats();
 </script>
 </body>
 </html>
