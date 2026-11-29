@@ -1,9 +1,9 @@
-import { Boxes, GitBranch, Archive, BarChart3, ChevronDown, Gauge, CircleHelp, Ellipsis, GitFork, Library, MessageSquare, Pencil, Pin, Plus, Search, Settings2, MonitorSmartphone, Trash2, Download, Users, Wand2, Puzzle, X } from 'lucide-react';
+import { Boxes, GitBranch, ScrollText, Archive, BarChart3, ChevronDown, Gauge, CircleHelp, Ellipsis, GitFork, Library, MessageSquare, Pencil, Pin, Plus, Search, Settings2, MonitorSmartphone, Trash2, Download, Users, Wand2, Puzzle, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { localDay } from '../lib/format';
 import type { Session } from '../lib/types';
 
-export type Page = 'chat' | 'teams' | 'knowledge' | 'collab' | 'models' | 'skills' | 'plugins' | 'stats' | 'cost' | 'traces' | 'settings';
+export type Page = 'chat' | 'teams' | 'knowledge' | 'collab' | 'models' | 'skills' | 'plugins' | 'stats' | 'cost' | 'traces' | 'audit' | 'settings';
 export const urlFor = (page: Page) => page === 'chat' ? '/' : `/${page}`;
 export type SessionAction = 'pin' | 'rename' | 'fork' | 'archive' | 'export' | 'delete';
 export function LumenMark({ large = false }: { large?: boolean }) {
@@ -50,6 +50,7 @@ export function Sidebar({ sessions, activeId, page, demo, loading, creating, onN
       <a href="/skills" className={`side-link ${page === 'skills' ? 'selected' : ''}`} aria-current={page === 'skills' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('skills'); }}><Wand2 size={16}/> 技能</a>
       <a href="/plugins" className={`side-link ${page === 'plugins' ? 'selected' : ''}`} aria-current={page === 'plugins' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('plugins'); }}><Puzzle size={16}/> 插件</a>
       <a href="/traces" className={`side-link ${page === 'traces' ? 'selected' : ''}`} aria-current={page === 'traces' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('traces'); }}><GitBranch size={16}/> 回合轨迹</a>
+      <a href="/audit" className={`side-link ${page === 'audit' ? 'selected' : ''}`} aria-current={page === 'audit' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('audit'); }}><ScrollText size={16}/> 审批日志</a>
       <a href="/settings" className={`side-link ${page === 'settings' ? 'selected' : ''}`} onClick={event => { event.preventDefault(); onNavigate('settings'); }}><Settings2 size={16}/> 工作台设置</a>
       <div className="workspace-status"><span className="online-dot"/><div><strong>{demo ? '演示工作区' : '本地工作区'}</strong><small>{demo ? 'Mock 模式' : '本地优先'}</small></div><CircleHelp size={16} className="muted" aria-hidden="true"/></div>
     </div>

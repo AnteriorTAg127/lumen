@@ -2,7 +2,7 @@ import { mock } from './mock';
 import { demoRequested } from './mock-data';
 import { readSse } from './sse';
 import type { PluginBundle, PluginImportReport,
-  AppSettings, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
+  AppSettings, ApprovalAuditEvent, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
   ChatBody, ChatEvent, CompactInput, CompactResult, ContextBlock, ContextResult, ContextStatus,
   DecompressResult, Deleted, DiscoverModelsInput, DiscoverModelsResult, DiscoveredModel, ExportFormat,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
@@ -292,6 +292,11 @@ export const api = {
     () => mock.tryPluginHook(id, point, payload),
   ),
   approvals: () => via(() => get<ApprovalRequest[]>('/approvals'), mock.approvals),
+  /** 统一审批日志（工具审批 + 插件授权），倒序、只读；kind 省略表示全部。 */
+  audit: (options: { kind?: 'tool' | 'plugin'; sessionId?: string; limit?: number } = {}) => via(
+    () => get<ApprovalAuditEvent[]>(`/audit${query({ kind: options.kind, sessionId: options.sessionId, limit: options.limit })}`),
+    () => mock.audit(options),
+  ),
   decideApproval: (id: string, decision: ApprovalInputDecision) => via(() => post<ApprovalResult>(`/approvals/${segment(id)}`, { decision }), () => mock.decideApproval(id, decision)),
   // 技能是磁盘上的 SKILL.md，没有离线副本可回放：这里全部直连后端，不进 mock 分支。
   listSkills: (input: { query?: string; enabledOnly?: boolean } = {}) => get<SkillListResult>(`/skills${query({ query: input.query, enabledOnly: input.enabledOnly })}`),

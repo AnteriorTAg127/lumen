@@ -186,6 +186,27 @@ export interface PluginGrantEvent {
 }
 export interface PluginGrantEvents { id: string; events: PluginGrantEvent[] }
 
+/**
+ * 统一审批日志的一行：`GET /api/audit`。
+ *
+ * `kind='tool'` 是工具调用的审批决定（`allow` / `deny` / `always`），
+ * `kind='plugin'` 是插件能力授权（`grant` / `revoke` / `auto`）。
+ * 只读：后端没有删除或修改接口。
+ */
+export type ApprovalAuditKind = 'tool' | 'plugin';
+export type ApprovalAuditAction = 'allow' | 'deny' | 'always' | 'grant' | 'revoke' | 'auto';
+export interface ApprovalAuditEvent {
+  id: number;
+  kind: ApprovalAuditKind;
+  subject: string;
+  action: ApprovalAuditAction;
+  actor: string;
+  at: IsoUtc;
+  sessionId: string | null;
+  note: string | null;
+  meta: string | null;
+}
+
 /** 插件页面桥 `sessions` 键的返回项：只有元数据，没有消息内容，也没有 `meta`。 */
 export type PluginPageSession = Pick<Session, 'id' | 'title' | 'messageCount' | 'updatedAt' | 'pinned'> & { archived: boolean };
 /** 插件页面桥 `stats` 键的返回：全局累计的只读聚合数字。 */
@@ -317,6 +338,9 @@ export interface PluginLintIssue {
   message: string;
 }
 
+/** 信任档位：当前密钥 / 退役密钥 / 未信任 / 未强制 / 未签名。 */
+export type MarketTrust = 'active' | 'retired' | 'untrusted' | 'unverified' | 'unsigned';
+
 /** `POST /api/plugins/validate` 的结果：只读目录，不安装。 */
 export interface PluginLintReport {
   ok: boolean;
@@ -352,6 +376,10 @@ export interface MarketEntry {
   hasUpdate: boolean;
   /** 仓库索引带 ed25519 签名（仓库维度的状态，同仓库每条都一样）。 */
   signed?: boolean;
+  /** 这条插件所签仓库的信任档位（老服务没有这个字段）。 */
+  trust?: MarketTrust;
+  /** 命中信任列表那把钥匙的前 8 位 hex；未命中为 null。 */
+  trustKeyPrefix?: string | null;
   /** 依赖 id → 版本约束（老索引没有这个字段）。 */
   dependencies?: Record<string, string>;
   /** 仓库里声明了、本机没装的依赖（空数组或缺失表示依赖齐全）。 */
@@ -390,6 +418,8 @@ export interface PluginGraph {
 /** 市场安装结果：`PluginInfo` + 升级来源（非升级时为 null）。 */
 export interface MarketInstallResult extends PluginInfo {
   upgradedFrom: string | null;
+  /** 旧密钥签名时提示重签；当前密钥/未强制校验为 null。 */
+  signatureWarning?: string | null;
 }
 
 /** 仓库索引的签名状态：`trusted` 表示 keyId 命中设置里的信任公钥。 */
@@ -400,6 +430,10 @@ export interface MarketSignature {
   verified: boolean;
   /** 设置里填了信任公钥（= 强制签名）。 */
   enforced?: boolean;
+  /** 仓库维度的信任档位。 */
+  trust?: MarketTrust;
+  /** 命中钥匙的前 8 位 hex。 */
+  trustKeyPrefix?: string | null;
   /** 「已签名 · keyId abc…（可信）」这类可直接显示的短语。 */
   label?: string;
   /** 一句说明：为什么不可信、该怎么修。 */
@@ -492,7 +526,10 @@ export interface AppSettings {
 
 /** 插件设置：信任的市场仓库公钥（一行一个 32 字节 hex；空 = 不强制签名）。 */
 export interface PluginSettings {
+  /** 当前密钥：新包用，签名必须验过。 */
   trustedKeys: string[];
+  /** 已退役密钥：旧包还能装，命中时提示重签。 */
+  retiredKeys: string[];
 }
 export interface MessageHit {
   messageId: string; sessionId: string; sessionTitle: string; seq: number; role: string;

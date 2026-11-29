@@ -3,8 +3,8 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.12.0-u`（`3c26e2b`），`cargo test --workspace` 317 passed、smoke 183 项、e2e 21 项，
-Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
+版本基线：`v0.34.0-w11`，`cargo test --workspace` 495 passed、smoke 285 项、e2e 178 项（21 页），
+Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 
 ## 一、初始目标（m00001）
 
@@ -128,6 +128,7 @@ Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
 6. ~~**插件之间不能声明依赖**~~：**已完成（0.27.0）**——`[dependencies]` + 拓扑序 + 缺失拦截 + 安装回滚；签名链也已补（0.27.0）。
 7. ~~**权限只在安装期警告**~~：**已完成（0.32.0）**——权威点移到加载/启用期：`http` 默认不授予、未授权即 `blocked`（工具/指令/钩子不注册、`/pages` 409），`kv`/`log`/`time` 首次加载自动授予并留 `auto` 审计；本地目录安装、`lumen plugin install`、改磁盘 `plugin.toml` 再重载都要过同一道闸门。`plugin_grants` + `plugin_grant_events`（schema v8）、`GET|POST /api/plugins/{id}/grants`、`lumen plugin grants|grant|revoke`、插件页「能力授权」卡片；见 [`docs/features/plugin-capability-grants.md`](features/plugin-capability-grants.md)。
 8. **`target/debug` 仍在 70 G 量级**：靠删 `incremental` 与按 crate `cargo clean` 维持，没有自动化的磁盘看门（比如 CI 里不跑 debug 全量）。
+9. ~~**能力授权与工具审批是两套日志**~~：**已完成（0.33.0）**——`approval_events`（schema v9）把工具审批的 `allow/always/deny` 与插件授权的 `grant/revoke/auto` 汇成一本只追加的账本，`GET /api/audit`、`lumen audit` 与侧栏「审批日志」页共用；`plugin_grant_events` 保留为旧端点 `/grants/events` 的权威来源，新表只写一条镜像事件。保留最近 5000 条，无删除/修改接口；见 [`docs/features/approval-ledger.md`](features/approval-ledger.md)。
 | 0.31.0 | `v0.31.0-s7` | 插件指令参数模板（`args` 位置映射、少参回用法行、多参留在 `args`）；独立 `/plugins` 全宽页（详情 + 配置历史 + 钩子试跑 + 页面预览 + 市场 + 权限审计矩阵）；456 tests / 274 smoke / 158 e2e |
 
 ## 八、0.31.0 的复核：你说的每一条现在在哪

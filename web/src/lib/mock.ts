@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, ApprovalAuditEvent, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -234,6 +234,15 @@ function mockPluginGraph(): PluginGraph {
   return { nodes, edges, order, cycles, missing };
 }
 
+/** 演示模式的工具审批样例：页面至少能看到一条绿、一条红。 */
+const mockAuditToolSeed = (): ApprovalAuditEvent[] => {
+  const sessionId = db.sessions[0]?.id ?? null;
+  return [
+    { id: 2, kind: 'tool', subject: 'shell', action: 'deny', actor: 'user', at: date(), sessionId, note: '拒绝（演示数据）', meta: null },
+    { id: 1, kind: 'tool', subject: 'fs_write', action: 'allow', actor: 'user', at: date(), sessionId, note: '允许一次（演示数据）', meta: null },
+  ];
+};
+
 export const mock = {
   meta: (): Meta => ({ name: 'lumen', version: '0.1.0 (Mock)', features: { wasmPlugins: true, contextManagement: true },
     counts: { sessions: db.sessions.length, memories: db.memory.length, plugins: db.plugins.length, providers: db.providers.length }, toolCount: tools().length }),
@@ -324,6 +333,25 @@ export const mock = {
     return { content: 'README.md\nsrc\ndocs', isError: false, display: null };
   },
   toolLogs: mockLogs, stats, sessionStats, cancel: mockCancel, approvals: mockApprovals, decideApproval: mockResolve,
+  /** 统一审批日志：插件授权来自演示状态，工具审批给两条固定样例。 */
+  audit: (options: { kind?: 'tool' | 'plugin'; sessionId?: string; limit?: number } = {}): ApprovalAuditEvent[] => {
+    const events: ApprovalAuditEvent[] = [...mockAuditToolSeed()];
+    for (const [pluginId, state] of pluginGrantState) {
+      for (const event of state.events) {
+        events.push({
+          id: event.id, kind: 'plugin', subject: `${pluginId}:${event.capability}`, action: event.action,
+          actor: event.action === 'auto' ? 'system' : 'user', at: event.at, sessionId: null,
+          note: event.action === 'auto' ? '默认授予' : '页面授权',
+          meta: JSON.stringify({ pluginId, capability: event.capability }),
+        });
+      }
+    }
+    return events
+      .filter(event => !options.kind || event.kind === options.kind)
+      .filter(event => !options.sessionId || event.sessionId === options.sessionId)
+      .sort((a, b) => b.at.localeCompare(a.at) || b.id - a.id)
+      .slice(0, options.limit ?? 100);
+  },
   memories: () => clone(db.memory),
   createMemory: (input: MemoryInput) => saveMemory(input),
   updateMemory: (id: string, input: MemoryInput) => saveMemory(input, id, true),
@@ -401,19 +429,31 @@ export const mock = {
   },
   deletePlugin: (id: string) => { db.plugins = db.plugins.filter(item => item.id !== id); persist('plugins', db.plugins); return deleted(id); },
   marketIndex: (repo: string) => {
-    // 演示仓库固定一把钥匙的 keyId；信任与否取决于设置里填没填公钥
+    // 演示仓库固定一把钥匙的 keyId；信任与否取决于设置里填没填公钥。
+    // 只有退役钥匙时模拟「这批包是旧密钥签的」：能装，但要打标重签。
     const keyId = 'a1b2c3d4e5f60718';
-    const enforced = (db.settings.plugins?.trustedKeys ?? []).length > 0;
+    const activeKeys = db.settings.plugins?.trustedKeys ?? [];
+    const retiredKeys = db.settings.plugins?.retiredKeys ?? [];
+    const enforced = activeKeys.length > 0;
+    const trust: MarketTrust = enforced ? 'active' : retiredKeys.length > 0 ? 'retired' : 'unverified';
     const signature = {
       signed: true,
       keyId,
-      trusted: enforced,
-      verified: enforced,
+      trusted: trust !== 'unverified',
+      verified: trust !== 'unverified',
       enforced,
-      label: enforced
+      trust,
+      trustKeyPrefix: keyId.slice(0, 8),
+      label: trust === 'active'
         ? `已签名 · keyId ${keyId.slice(0, 8)}…（可信）`
-        : `已签名 · keyId ${keyId.slice(0, 8)}…（未强制校验）`,
-      detail: enforced ? '已签名且通过信任校验' : '已签名（信任列表为空，未强制校验）',
+        : trust === 'retired'
+          ? `已签名 · keyId ${keyId.slice(0, 8)}…（旧密钥，建议重签）`
+          : `已签名 · keyId ${keyId.slice(0, 8)}…（未强制校验）`,
+      detail: trust === 'active'
+        ? '已签名且通过信任校验'
+        : trust === 'retired'
+          ? `旧密钥签名：keyId ${keyId.slice(0, 8)}…（建议用新密钥重签后重新索引）`
+          : '已签名（信任列表为空，未强制校验）',
     };
     return clone({
       repo,
@@ -422,9 +462,9 @@ export const mock = {
       currentVersion: '0.13.0',
       signature,
       plugins: [
-        { id: 'hello', name: '问候插件', version: '0.1.0', description: '演示插件', author: 'lumen', permissions: ['log'], tools: 1, pages: [], hooks: [], minLumen: null, sha256: '', path: 'hello', installed: db.plugins.some(item => item.id === 'hello'), installedVersion: db.plugins.find(item => item.id === 'hello')?.version ?? null, hasUpdate: false, compatible: true, signed: true, dependencies: {} as Record<string, string>, missingDependencies: [] },
-        { id: 'needy', name: '缺依赖演示', version: '0.3.0', description: '依赖 base-tools，但本机没装', author: 'lumen', permissions: [], tools: 0, pages: [], hooks: [], minLumen: null, sha256: '', path: 'needy', installed: false, installedVersion: null, hasUpdate: false, compatible: true, signed: true, dependencies: { 'base-tools': '>=0.2.0' }, missingDependencies: ['base-tools >=0.2.0（当前未安装）'] },
-        { id: 'future', name: '未来插件', version: '9.0.0', description: '需要更新的宿主机', author: 'lumen', permissions: [], tools: 0, pages: [], hooks: [], minLumen: '99.0.0', sha256: '', path: 'future', installed: false, installedVersion: null, hasUpdate: false, compatible: false, signed: true, dependencies: {} as Record<string, string>, missingDependencies: [] },
+        { id: 'hello', name: '问候插件', version: '0.1.0', description: '演示插件', author: 'lumen', permissions: ['log'], tools: 1, pages: [], hooks: [], minLumen: null, sha256: '', path: 'hello', installed: db.plugins.some(item => item.id === 'hello'), installedVersion: db.plugins.find(item => item.id === 'hello')?.version ?? null, hasUpdate: false, compatible: true, signed: true, trust, trustKeyPrefix: signature.trustKeyPrefix, dependencies: {} as Record<string, string>, missingDependencies: [] },
+        { id: 'needy', name: '缺依赖演示', version: '0.3.0', description: '依赖 base-tools，但本机没装', author: 'lumen', permissions: [], tools: 0, pages: [], hooks: [], minLumen: null, sha256: '', path: 'needy', installed: false, installedVersion: null, hasUpdate: false, compatible: true, signed: true, trust, trustKeyPrefix: signature.trustKeyPrefix, dependencies: { 'base-tools': '>=0.2.0' }, missingDependencies: ['base-tools >=0.2.0（当前未安装）'] },
+        { id: 'future', name: '未来插件', version: '9.0.0', description: '需要更新的宿主机', author: 'lumen', permissions: [], tools: 0, pages: [], hooks: [], minLumen: '99.0.0', sha256: '', path: 'future', installed: false, installedVersion: null, hasUpdate: false, compatible: false, signed: true, trust, trustKeyPrefix: signature.trustKeyPrefix, dependencies: {} as Record<string, string>, missingDependencies: [] },
       ],
     });
   },
@@ -465,9 +505,15 @@ export const mock = {
     const entry = find(db.plugins, id, '插件');
     const upgradedFrom = upgrade ? entry.version : null;
     const version = upgrade ? '0.2.0' : entry.version;
+    const retiredOnly = (db.settings.plugins?.trustedKeys ?? []).length === 0
+      && (db.settings.plugins?.retiredKeys ?? []).length > 0;
     Object.assign(entry, { version, path: `${repo}/${id}`, updatedAt: date() });
     persist('plugins', db.plugins);
-    return normalizePlugin(clone({ ...entry, upgradedFrom }));
+    return normalizePlugin(clone({
+      ...entry,
+      upgradedFrom,
+      signatureWarning: retiredOnly ? '旧密钥签名：…（建议用新密钥重签后重新索引）' : null,
+    }));
   },
   exportPlugins: async (secrets = false) => ({
     format: 'lumen-plugins/1',

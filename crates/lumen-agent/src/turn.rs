@@ -25,7 +25,7 @@ use lumen_core::models::{
 };
 use lumen_core::{ids, time, tokens, Error, Result};
 use lumen_llm::{ChatRequest, StreamEvent};
-use lumen_store::Store;
+use lumen_store::{NewAuditEvent, Store};
 use lumen_tools::{ToolContext, ToolOutput};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -1134,6 +1134,10 @@ async fn execute_tool(
             decision,
         })
         .await;
+        // 审批决定要能事后查：写一条 `kind=tool` 的审计事件。
+        // 这里是回合主链路，写库用 `.await`（不 fire-and-forget），但失败只告警——
+        // 账本坏了不该让用户正在等的这次工具调用跟着失败。
+        record_tool_approval(svc, &session.id, &name, call, &request.id, decision).await;
         if matches!(decision, ApprovalDecision::Deny) {
             if let Some(stage_id) = staged_id.as_deref() {
                 let _ = lumen_tools::staging::discard(&ctx, stage_id);
@@ -1217,6 +1221,40 @@ async fn execute_tool(
         output,
         duration_ms,
     })
+}
+
+/// 把一次工具审批决定写进统一审计账本（`approval_events`，`kind='tool'`）。
+///
+/// 三种决定都记：允许一次 → `allow`，总是允许 → `always`，拒绝 → `deny`。
+/// 超时与「停止回合」在 `ApprovalHub::wait` 里同样落成 `Deny`，这里如实记为拒绝，
+/// 备注里点明可能是超时或主动停止，避免误读成用户明确点了拒绝。
+async fn record_tool_approval(
+    svc: &AgentService,
+    session_id: &str,
+    tool: &str,
+    call: &ToolCall,
+    approval_id: &str,
+    decision: ApprovalDecision,
+) {
+    let (action, note) = match decision {
+        ApprovalDecision::Approve => ("allow", "允许一次"),
+        ApprovalDecision::AlwaysAllow => ("always", "总是允许（本会话后续不再询问）"),
+        ApprovalDecision::Deny => ("deny", "拒绝（含审批超时或主动停止）"),
+    };
+    let meta = serde_json::json!({
+        "tool": tool,
+        "callId": call.id,
+        "approvalId": approval_id,
+        "mode": "ask",
+    })
+    .to_string();
+    let event = NewAuditEvent::new("tool", tool, action)
+        .session(session_id)
+        .note(note)
+        .meta(meta);
+    if let Err(err) = svc.store.record_audit(event).await {
+        tracing::warn!(%err, tool, "写审批审计事件失败（回合继续）");
+    }
 }
 
 /// 问一遍 `tool.before` 订阅者。

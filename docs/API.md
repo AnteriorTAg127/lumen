@@ -1098,8 +1098,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `GET /api/plugins/{id}/pages/{name}` | 取页面 HTML | — | `text/html`，带 `Content-Security-Policy: sandbox allow-scripts; …`；越界 → 404 |
 | `GET /api/plugins/{id}/hooks` | 插件声明的钩子（只读清单，和是否已加载无关） | — | `{id, hooks:[{name,label}]}`；没声明时是 `[]` |
 | `POST /api/plugins/{id}/hooks/{point}/try` | 试跑一次钩子：真的执行 wasm | `{payload?}`；缺省按钩子点构造（`tool.*` 带 `tool/arguments/sessionId`，`turn.*` 带 `userText`） | `{plugin, point, allowed, deniedBy, reason, latencyMs, raw}`；`raw` 截断 2000 字符；未知 `point` 或插件未声明该钩子 → 400；调用失败按「失败即放行」给 `allowed:true` + `error` |
-| `GET /api/plugins/market?repo=` | 读仓库索引 | `repo` 为本地目录或 `http(s)` 地址 | `{repo,name,generatedAt,currentVersion,signature:{signed,keyId,trusted,verified,enforced,label,detail},plugins:[…permissions,pages,hooks,tools,dependencies,missingDependencies,installed,compatible,installedVersion,hasUpdate,signed]}`；`permissions` 是能力名数组，`pages`/`hooks` 是页面名与钩子名数组，`tools` 是工具**数量**，`dependencies` 是 id → 版本约束；`installedVersion` 是本机已装版本（没装为 `null`），`hasUpdate` 表示已装版本低于仓库版本，`signed` 是仓库级签名状态（同仓库每条一样），顶层 `signature.enforced` 表示设置里填了信任公钥 |
-| `POST /api/plugins/market/install` | 按索引安装 | `{repo, id, allowHashMismatch?, upgrade?}`；`upgrade` 默认 `false`，为 `true` 才允许用更高版本覆盖 | `PluginInfo` + `upgradedFrom`（非升级为 `null`）；摘要不符/版本过低 → 400，已装版本高于仓库 → 400 `bad_request`（不降级）；信任列表非空时签名缺失或 keyId 不在列表 → 400 `bad_request`，文案以「插件仓库签名校验失败：」开头 |
+| `GET /api/plugins/market?repo=` | 读仓库索引 | `repo` 为本地目录或 `http(s)` 地址 | `{repo,name,generatedAt,currentVersion,signature:{signed,keyId,trusted,verified,enforced,trust,trustKeyPrefix,label,detail},plugins:[…permissions,pages,hooks,tools,dependencies,missingDependencies,installed,compatible,installedVersion,hasUpdate,signed,trust,trustKeyPrefix]}`；`permissions` 是能力名数组，`pages`/`hooks` 是页面名与钩子名数组，`tools` 是工具**数量**，`dependencies` 是 id → 版本约束；`installedVersion` 是本机已装版本（没装为 `null`），`hasUpdate` 表示已装版本低于仓库版本。`signed` 是仓库级签名状态（同仓库每条一样）；`trust` 是逐条的验签结论：`active`（当前密钥命中）/`retired`（退役密钥命中，可装但建议重签）/`untrusted`（列表非空但都没命中，拒装）/`unverified`（列表为空、未强制）/`unsigned`（索引没签名）；`trustKeyPrefix` 是命中公钥（其余情况是 `keyId`）的前 8 字符 |
+| `POST /api/plugins/market/install` | 按索引安装 | `{repo, id, allowHashMismatch?, upgrade?}`；`upgrade` 默认 `false`，为 `true` 才允许用更高版本覆盖 | `PluginInfo` + `upgradedFrom`（非升级为 `null`）+ `signatureWarning`（仅 `trust=retired` 时是重签提示字符串，其余为 `null`）；摘要不符/版本过低 → 400，已装版本高于仓库 → 400 `bad_request`（不降级）；当前密钥列表非空时签名缺失或 keyId 不在任何列表 → 400 `bad_request`，文案以「插件仓库签名校验失败：」开头；命中退役密钥 → 200，允许安装并带 `signatureWarning` |
 | `POST /api/plugins/install-order` | 按依赖拓扑序预览安装顺序 | `{repo?}`；缺省用设置里的仓库地址，接受本地目录或 `http(s)` | `{order:[id], missing:[…], errors:[…]}`；同层按 id 字典序，缺失依赖与环在 `missing`/`errors` 里逐条说明，环的文案是「检测到依赖环：a → b → a」 |
 | `GET /api/plugins/graph` | 本机插件依赖图（只读） | 无 | `{nodes:[id], edges:[[from,to]], order:[id], cycles:[[id,…]], missing:[[id,label]]}`；`edges` 方向是「依赖方 → 被依赖方」（含自依赖 `a → a`），`order` 是可加载部分的分层拓扑序（被依赖的在前、同层按 id 字典序，环上的插件不在里面），`cycles` 每项是一条闭环路径且首尾同 id（`["a","b","a"]`，自依赖 `["a","a"]`），`missing` 的标签形如 `base >=0.2.0` |
 | `GET /api/plugins/export?secrets=` | 导出 `lumen-plugins/1` bundle | 默认抹掉 secret | `{format, exportedAt, lumen, plugins:[{id,version,enabled,minLumen,config,redacted}]}` |
@@ -1391,7 +1391,7 @@ CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <nam
 | `memoryExtractEvery` | integer | 否 | 4 | 攒够几个用户回合才抽取一次记忆（1–20） |
 | `memoryMinImportance` | number | 否 | 0.45 | 低于此重要度的抽取结果直接丢弃 |
 | `capabilities` | object | 否 | 全空 | 能力模型绑定：`{decision,music,video,image,audio,embedding,rerank}`，每项 `{providerId,modelId}` 或 `null`；`PATCH` 时逐键深合并，传 `null` 即解绑 |
-| `plugins` | object | 否 | `{trustedKeys:[]}` | 插件仓库信任策略：`{trustedKeys:[hex,…]}`，一行一个 32 字节 ed25519 公钥 hex（`0x` 前缀与大小写都接受，落库前归一化去重）。**空数组 = 不强制签名**（向后兼容）；非空时未签名的仓库与 keyId 不在列表里的仓库一律拒装。元素不是 64 位 hex → 400 `bad_request` |
+| `plugins` | object | 否 | `{trustedKeys:[],retiredKeys:[]}` | 插件仓库信任策略：`{trustedKeys:[hex,…],retiredKeys:[hex,…]}`，一行一个 32 字节 ed25519 公钥 hex（`0x` 前缀与大小写都接受，落库前归一化去重，active 优先、同时出现在两栏的钥匙只留在 active）。**`trustedKeys` 空数组 = 不强制签名**（向后兼容），此时 `retiredKeys` 只用于给旧包打标；`trustedKeys` 非空时未签名的仓库与 keyId 不在两栏里的仓库一律拒装。任一元素不是 64 位 hex → 400 `bad_request` |
 | `network` | object | 否 | 跟随环境变量 | 出网代理：`{proxy,noProxy,connectTimeoutSecs}`。`proxy` 留空跟随环境变量、`direct`/`none` 强制直连、其余必须是 `http(s)://` 或 `socks5(h)://`；地址非法返回 400。保存后立即重建客户端，无需重启 |
 | `timeAwareness` / `showReasoning` | boolean | 否 | true | 时间感知与展示推理 |
 | `timezone` | string | 否 | `Asia/Shanghai` | 时区 |
@@ -1626,6 +1626,52 @@ fixture
 }
 ```
 
+
+### 审批日志
+
+工具审批与插件能力授权共用的只追加账本，倒序返回，**没有删除或修改端点**。
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/audit` | 查审批与授权记录 | `kind`、`subject`、`sessionId`、`limit` | `ApprovalEvent[]` | 400 `bad_request`：`kind` 不是 `tool` / `plugin` |
+
+| 查询参数 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `kind` | string | 否 | 全部 | `tool`（工具审批）或 `plugin`（插件能力授权） |
+| `subject` | string | 否 | 全部 | 精确匹配：工具名，或 `<pluginId>:<capability>` |
+| `sessionId` | string | 否 | 全部 | 工具审批所属会话；插件授权没有会话 |
+| `limit` | number | 否 | 100 | 上限 500，按 `id` 倒序 |
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | number | 自增主键，越大越新 |
+| `kind` | string | `tool` / `plugin` |
+| `subject` | string | 工具名或 `<pluginId>:<capability>` |
+| `action` | string | `allow` / `deny` / `always` / `grant` / `revoke` / `auto` |
+| `actor` | string | `user`；`auto` 默认授予为 `system` |
+| `at` | string | ISO-8601 UTC |
+| `sessionId` | string \| null | 工具审批的会话 |
+| `note` | string \| null | 中文备注：允许一次 / 页面授权 / 默认授予 … |
+| `meta` | string \| null | JSON 字符串：`tool`、`callId`、`approvalId`、`pluginId`、`capability` 等 |
+
+```json
+[
+  {
+    "id": 42,
+    "kind": "plugin",
+    "subject": "netdemo:http",
+    "action": "grant",
+    "actor": "user",
+    "at": "2026-11-30T03:20:11.412Z",
+    "sessionId": null,
+    "note": "页面授权",
+    "meta": "{\"pluginId\":\"netdemo\",\"capability\":\"http\",\"source\":\"api\"}"
+  }
+]
+```
+
+保留策略：写入后在同一个事务里裁到最近 5000 条。旧表 `plugin_grant_events` 保留，
+`GET /api/plugins/{id}/grants/events` 的契约不变；新表是统一视图的镜像。
 
 ### 静态资源和 SPA
 

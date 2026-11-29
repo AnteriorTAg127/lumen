@@ -18,6 +18,7 @@ use lumen_store::Store;
 use lumen_tools::ToolRegistry;
 use tracing_subscriber::EnvFilter;
 
+mod audit_cli;
 mod pair_cli;
 mod plugin_cli;
 
@@ -91,6 +92,21 @@ enum Command {
         #[command(subcommand)]
         action: pair_cli::DeviceAction,
     },
+    /// 审批日志：工具审批与插件授权合在一起的只读账本
+    Audit {
+        /// 只看某一类：tool / plugin
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// 只看某个动作：allow / deny / always / grant / revoke / auto
+        #[arg(long, value_name = "ACTION")]
+        action: Option<String>,
+        /// 最多显示多少条（默认 50，上限 500）
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+        /// 输出 JSON（字段与 GET /api/audit 一致）
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -110,6 +126,21 @@ fn main() -> ExitCode {
         Some(Command::Device { action }) => {
             let data_dir = cli.data_dir.clone();
             return ExitCode::from(pair_cli::run_device(action, data_dir) as u8);
+        }
+        Some(Command::Audit {
+            kind,
+            action,
+            limit,
+            json,
+        }) => {
+            let data_dir = cli.data_dir.clone();
+            let args = audit_cli::AuditArgs {
+                kind,
+                action,
+                limit,
+                json,
+            };
+            return ExitCode::from(audit_cli::run(args, data_dir) as u8);
         }
         Some(Command::Serve) | None => {}
     }

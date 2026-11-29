@@ -1,0 +1,47 @@
+/* 审批日志页：一张只读账本，筛选在顶部，行内六列。 */
+.audit-page .page-inner { max-width: 1320px; }
+.audit-shell { display: grid; gap: 14px; min-width: 0; }
+
+.audit-hero { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 16px; padding: clamp(18px, 3vw, 28px); background: linear-gradient(115deg, var(--hero-tint), var(--field)); border: 1px solid var(--line); border-radius: var(--radius); }
+.audit-kicker { display: flex; align-items: center; gap: 7px; color: var(--accent); font-size: 13px; font-weight: 650; }
+.audit-hero h1 { margin: 8px 0; font-size: clamp(23px, 2.8vw, 32px); letter-spacing: -.035em; }
+.audit-hero p { margin: 0; max-width: 62ch; color: var(--muted); }
+
+.audit-filters { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 10px; padding: 12px; background: var(--aside); border: 1px solid var(--line); border-radius: 12px; }
+.audit-chips { display: inline-flex; gap: 4px; padding: 3px; background: var(--field); border: 1px solid var(--soft-line); border-radius: 10px; }
+.audit-chip { padding: 5px 12px; color: var(--muted); background: transparent; border: 0; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+.audit-chip:hover { color: var(--body); background: var(--surface-hover); }
+.audit-chip[data-active='true'] { color: var(--accent); background: var(--surface); box-shadow: var(--shadow); }
+.audit-session { flex: 1; min-width: 220px; max-width: 420px; }
+.audit-session input { font-family: var(--mono); font-size: 12px; }
+
+.audit-error { margin: 0; padding: 9px 12px; color: var(--danger); background: var(--diff-del-bg); border: 1px solid var(--line); border-radius: 10px; font-size: 13px; }
+
+.audit-list { display: grid; align-content: start; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; }
+.audit-list-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--soft-line); }
+.audit-list-head span { font-weight: 650; font-size: 13px; }
+.audit-list-head small { color: var(--dim); font-size: 11.5px; }
+.audit-empty { margin: 0; padding: 36px 16px; color: var(--dim); text-align: center; font-size: 13px; }
+
+.audit-row { display: grid; grid-template-columns: 152px 84px 92px minmax(120px, 1.2fr) 104px minmax(0, 1.6fr); align-items: center; gap: 10px; padding: 9px 14px; border-bottom: 1px solid var(--soft-line); font-size: 12.5px; }
+.audit-row:last-child { border-bottom: 0; }
+.audit-row:hover { background: var(--surface-hover); }
+.audit-time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.audit-kind { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+.audit-kind[data-kind='tool'] svg { color: var(--accent); }
+.audit-kind[data-kind='plugin'] svg { color: var(--accent-third); }
+.audit-subject { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 11.5px; color: var(--body); }
+.audit-session { color: var(--dim); font-family: var(--mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.audit-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+
+.audit-action { justify-self: start; padding: 1px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 650; white-space: nowrap; color: var(--muted); background: var(--field); border: 1px solid var(--line); }
+.audit-action[data-action='allow'] { color: var(--green); border-color: color-mix(in oklab, var(--green) 45%, var(--line)); background: color-mix(in oklab, var(--green) 10%, var(--field)); }
+.audit-action[data-action='deny'] { color: var(--danger); border-color: color-mix(in oklab, var(--danger) 45%, var(--line)); background: color-mix(in oklab, var(--danger) 9%, var(--field)); }
+.audit-action[data-action='always'] { color: var(--accent); border-color: color-mix(in oklab, var(--accent) 45%, var(--line)); background: color-mix(in oklab, var(--accent) 10%, var(--field)); }
+
+.audit-more { margin: 12px auto; }
+
+@media (max-width: 860px) {
+  .audit-row { grid-template-columns: 120px 72px 84px minmax(0, 1fr); }
+  .audit-session, .audit-note { display: none; }
+}

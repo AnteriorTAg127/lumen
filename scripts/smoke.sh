@@ -43,6 +43,11 @@ curl -fsS "$BASE/health" >/dev/null || { echo "服务没起来，日志：" >&2;
 
 json() { python3 -c 'import json,sys;d=json.load(sys.stdin);print(eval(sys.argv[1],{"d":d}))' "$1"; }
 
+# ---------- 审批日志 ----------
+say "审批日志"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/audit" | json 'isinstance(d, list) and len(d) == 0')" \
+  "True" "初始审批日志是空数组（还没有任何审批或授权）"
+
 # ---------- meta ----------
 say "健康检查与元信息"
 HEALTH_OK=$(curl -fsS "$BASE/health" | json 'd["ok"]')
@@ -162,6 +167,11 @@ if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
   check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/netdemo/grants" \
     -H 'content-type: application/json' -d '{"capability":"http","grant":true}' | json 'd["plugin"]["status"]')" \
     "loaded" "授权 http 后立即 loaded"
+  check "$(curl -fsS "${AUTH[@]}" "$BASE/audit?kind=plugin&subject=netdemo:http" \
+    | json 'any(e["kind"] == "plugin" and e["action"] == "grant" and e["subject"] == "netdemo:http" for e in d)')" \
+    "True" "授权后审批日志能查到 plugin/grant"
+  check "$(curl -fsS "${AUTH[@]}" "$BASE/audit?kind=plugin" | json 'len(d) >= 1 and all(e["kind"] == "plugin" for e in d)')" \
+    "True" "?kind=plugin 过滤生效"
   check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/netdemo/grants" \
     -H 'content-type: application/json' -d '{"capability":"http","grant":false}' | json 'd["plugin"]["status"]')" \
     "blocked" "撤销 http 后再次 blocked"

@@ -865,6 +865,14 @@ lumen plugin verify plugins/index.json --pub keys/signing.pub
 - 填了公钥之后，**没签名的仓库拒装**，**keyId 不在列表里的仓库也拒装**，报错会指出该加哪把钥匙；
 - 市场面板会显示签名胶囊（`已签名 · keyId abc…（可信）` / `未签名` / `签名不可信`），未通过信任策略时安装按钮直接禁用。
 
+**换钥匙不能把老包一起废掉**，所以信任列表分两段：`trustedKeys`（当前密钥，新包必须命中）和 `retiredKeys`（已退役密钥，只用于放过旧包）。轮换三步：
+
+1. `lumen plugin keygen --out keys2` 生成新钥匙；
+2. 设置里把新公钥加进「当前密钥」，旧公钥挪到「已退役密钥」——新包只认新钥匙，旧包还能装；
+3. 用新钥匙 `lumen plugin index plugins --sign keys2/signing.key` 重新索引、重签旧插件。市场里旧签名条目显示灰色「旧密钥」胶囊、安装响应带 `signatureWarning`；旧包都换完就把退役公钥删掉。
+
+验旧索引可以显式给退役钥匙：`lumen plugin verify plugins/index.json --pub keys2/signing.pub --retired keys/signing.pub`。`trustedKeys` 为空时仍然不强制签名——退役列表只负责打标，不会把「不强制」悄悄变成「强制」。
+
 改索引里任何一个字节、或换一份 `index.json`，`lumen plugin verify` 都会以退出码 1 结束，并打印「签名与索引内容不匹配」。
 
 ### 插件依赖
@@ -1209,6 +1217,34 @@ curl -sS http://127.0.0.1:7787/api/plugins/netdemo/grants/events
 
 设计取舍、失败模式与「为什么不放在安装期」：[`docs/features/plugin-capability-grants.md`](docs/features/plugin-capability-grants.md)。
 
+### 审批日志
+
+工具审批过去只活在内存里：弹窗点完就没了，重启之后谁也说不清「昨天那个 `shell` 是谁批的」。
+0.33.0 起，工具审批与插件能力授权写进同一本只追加的账本 `approval_events`，
+一个页面、一个 CLI、一个接口就能一起查。
+
+| 类型 | 对象 | 动作 |
+| --- | --- | --- |
+| 工具审批 | 工具名，例如 `shell` | `allow`（允许一次）/ `always`（总是允许）/ `deny`（拒绝，含超时与停止） |
+| 插件授权 | `<pluginId>:<capability>`，例如 `netdemo:http` | `grant` / `revoke` / `auto`（常规能力首次加载） |
+
+```bash
+lumen audit                     # 最近 50 条
+lumen audit --kind tool --json  # 只看工具审批，给脚本消费
+```
+
+```bash
+# 倒序、只读；kind 只接受 tool/plugin，limit 默认 100、上限 500
+curl -sS http://127.0.0.1:7787/api/audit?kind=plugin&limit=20
+curl -sS "http://127.0.0.1:7787/api/audit?sessionId=$SID"
+```
+
+页面在侧栏「回合轨迹」之后的**审批日志**：顶部按类型与会话筛选，行内是时间、动作徽标
+（允许绿 / 拒绝红 / 总是允许蓝 / 授权、撤销、默认授予灰）、对象与备注。
+账本只保留最近 **5000** 条，写入后按 id 裁旧；没有删除或修改接口——审计不可改。
+
+字段与写入点：[`docs/features/approval-ledger.md`](docs/features/approval-ledger.md)。
+
 ## 技能（Skills）
 
 工具告诉模型「能做什么」，技能告诉它「该怎么做」：一段可被 `git diff`、能被用户直接编辑的
@@ -1399,7 +1435,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **282 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **285 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 21 页（独立插件页 `/plugins` 与其依赖关系图、聊天页 `/`、`/skills`、`/models`、`/traces`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于）做 **178 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
@@ -1410,7 +1446,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（282 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（285 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |

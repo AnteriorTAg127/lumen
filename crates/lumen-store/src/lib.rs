@@ -6,6 +6,7 @@
 //! - 搜索用 LIKE 而非 FTS5：中文分词在 FTS5 默认 tokenizer 下不可用，本地数据量
 //!   也不需要倒排索引，直接子串匹配更可靠。
 
+pub mod audit;
 pub mod db;
 mod migrate_v2;
 mod migrate_v3;
@@ -14,6 +15,7 @@ mod migrate_v5;
 mod migrate_v6;
 mod migrate_v7;
 mod migrate_v8;
+mod migrate_v9;
 pub mod schema;
 
 mod attempts;
@@ -41,6 +43,7 @@ mod traces;
 mod usage;
 
 pub use attempts::{AttemptContext, AttemptFilter};
+pub use audit::{AuditFilter, NewAuditEvent, AUDIT_RETAIN};
 pub use budgets::{
     budget_window_keys, Admission, AdmissionRequest, DEFAULT_BUDGET_ACTION,
     DEFAULT_DAY_LIMIT_MICROUSD, DEFAULT_DAY_LIMIT_TOKENS, DEFAULT_MONTH_LIMIT_MICROUSD,

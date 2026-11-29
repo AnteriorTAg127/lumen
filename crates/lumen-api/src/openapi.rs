@@ -839,6 +839,13 @@ pub fn routes() -> Vec<Route> {
         ("GET", "/api/search", "search", "跨会话消息搜索", false),
         ("GET", "/api/approvals", "approvals", "待审批请求", false),
         (
+            "GET",
+            "/api/audit",
+            "approvals",
+            "统一审批日志（工具审批 + 插件授权，倒序，只读）",
+            false,
+        ),
+        (
             "POST",
             "/api/approvals/{id}",
             "approvals",

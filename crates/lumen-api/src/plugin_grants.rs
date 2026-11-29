@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use lumen_core::Result;
 use lumen_plugins::{default_granted, GrantResolver};
-use lumen_store::Store;
+use lumen_store::{NewAuditEvent, Store};
 
 /// 读缓存的有效期。
 const CACHE_TTL: Duration = Duration::from_millis(200);
@@ -72,6 +72,32 @@ impl StoreGrants {
         }
     }
 
+    /// 把一个授权动作镜像进统一审批账本（`approval_events`，`kind='plugin'`）。
+    ///
+    /// 旧表 `plugin_grant_events` 仍是授权历史的权威来源（`/grants/events` 与 e2e
+    /// 都在用），这里只写一条镜像，不搬历史、不重复写。镜像失败只告警：
+    /// 授权本身已经落库，账本不该反过来否决用户的操作。
+    async fn mirror_audit(&self, plugin_id: &str, capability: &str, action: &str, source: &str) {
+        let meta = serde_json::json!({
+            "pluginId": plugin_id,
+            "capability": capability,
+            "source": source,
+        })
+        .to_string();
+        let mut event = NewAuditEvent::new("plugin", format!("{plugin_id}:{capability}"), action)
+            .note(audit_note(source))
+            .meta(meta);
+        if action == "auto" {
+            event = event.actor("system");
+        }
+        if let Err(err) = self.store.record_audit(event).await {
+            tracing::warn!(
+                %err, plugin = %plugin_id, capability, action,
+                "写审批审计镜像失败（授权本身已生效）"
+            );
+        }
+    }
+
     /// 该插件最近的授权事件（倒序），给 `GET /plugins/{id}/grants/events` 用。
     pub async fn recent_events(
         &self,
@@ -111,6 +137,8 @@ impl GrantResolver for StoreGrants {
                                 Some("默认授予".to_string()),
                             )
                             .await?;
+                        self.mirror_audit(plugin_id, capability, "auto", "auto")
+                            .await;
                         stored.push(capability.clone());
                     }
                 }
@@ -143,9 +171,21 @@ impl GrantResolver for StoreGrants {
             self.store
                 .record_event(plugin_id, capability, action, Some(note.to_string()))
                 .await?;
+            self.mirror_audit(plugin_id, capability, action, note).await;
             tracing::info!(plugin = %plugin_id, capability, action, note, "能力授权已写入");
         }
         self.invalidate(plugin_id);
         Ok(changed)
+    }
+}
+
+/// 旧事件表的 `note` 是调用方给的短标记（`api` / `cli` / `auto`），
+/// 审计账本要给人看，转成中文；不认识的来源原样保留。
+fn audit_note(source: &str) -> String {
+    match source {
+        "api" => "页面授权".to_string(),
+        "cli" => "CLI 授权".to_string(),
+        "auto" => "默认授予".to_string(),
+        other => other.to_string(),
     }
 }
