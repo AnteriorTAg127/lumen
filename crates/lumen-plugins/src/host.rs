@@ -575,6 +575,12 @@ impl HostInner {
         };
 
         if let Some(m) = &manifest {
+            // 钩子声明与实际能力不符：只警告，不影响加载。
+            // 这是透明度（用户装之前就知道它会读什么、能不能拦），不是安全边界——
+            // 真正的边界是能力授权与钩子点本身的 payload/返回动作。
+            for warning in m.hook_warnings() {
+                tracing::warn!(plugin = %m.id, warning = %warning, "钩子声明与实际能力不符");
+            }
             let incompatible = match m.min_lumen.as_deref() {
                 Some(min) => !crate::registry::meets_min_lumen(env!("CARGO_PKG_VERSION"), min),
                 None => false,

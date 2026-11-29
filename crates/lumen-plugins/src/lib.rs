@@ -97,21 +97,21 @@ pub use grants::{
 };
 pub use hooks::{
     collect_turn_notes, current_host, run_tool_after, run_tool_before, run_turn_after,
-    turn_after_payload, turn_before_payload, HookOutcome, HookPoint, HOOK_TIMEOUT, MAX_NOTE_CHARS,
-    MAX_TURN_NOTES,
+    turn_after_payload, turn_before_payload, HookOutcome, HookPoint, ALWAYS_READS, HOOK_FIELDS,
+    HOOK_KINDS, HOOK_TIMEOUT, MAX_NOTE_CHARS, MAX_TURN_NOTES,
 };
 pub use host::{is_plugin_tool, usage_line, CommandOutcome, CommandSpec, PluginHost};
 pub use lint::{lint_dir, LintIssue, LintLevel, LintReport};
 pub use manifest::{
     check_dependency, PluginCommandDecl, PluginConfigField, PluginHookDecl, PluginManifest,
     PluginToolDecl, CONFIG_KINDS, MAX_COMMANDS, MAX_COMMAND_ARGS, MAX_COMMAND_ARG_NAME_LEN,
-    MAX_COMMAND_NAME_LEN, MAX_DEPENDENCIES, MAX_HOOKS,
+    MAX_COMMAND_NAME_LEN, MAX_DEPENDENCIES, MAX_HOOKS, MAX_HOOK_DESCRIPTION_LEN,
 };
 pub use registry::{
     check_constraint, cycle_message, dependency_graph, dependency_graph_nodes, dependency_nodes,
     missing_dependencies, missing_details, parse_constraint, requirement_label, resolve_order,
     resolve_order_nodes, satisfies, ConstraintError, DependencyGap, DependencyNode, Graph,
-    RegistryEntry, RegistryIndex, VersionConstraint,
+    HookEntry, RegistryEntry, RegistryIndex, VersionConstraint,
 };
 pub use runtime::{build_engine, HostContext, LoadedPlugin, DEFAULT_CALL_TIMEOUT, FUEL_PER_CALL};
 pub use tool::PluginTool;

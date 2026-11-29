@@ -11,6 +11,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use lumen_core::models::PluginInfo;
 use lumen_plugins::config_history;
+use lumen_plugins::HookEntry;
 use lumen_plugins::HookPoint;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -80,11 +81,15 @@ pub struct EnabledBody {
     pub enabled: Option<bool>,
 }
 
-/// 插件列表。每项在 `PluginInfo` 之外补一个 `hooks: [name...]`。
+/// 插件列表。每项在 `PluginInfo` 之外补 `hooks: [name...]` 与 `hookDetails: [{...}]`。
 ///
 /// `hooks` 在清单里是 `[[hooks]] name = "tool.before"`（对象数组），前端想直接渲染
 /// 「工具调用前 / 后」这类徽标，用压平后的字符串数组更省事；声明顺序保持清单顺序，
 /// 没有声明时是空数组。`PluginInfo` 在 lumen-core 里，本轮不动它的形状，所以在路由层补。
+///
+/// `hookDetails` 是同一个数组的声明面（`title` / `kind` / `description` / `reads` /
+/// `writes`），给「钩子 · 工具调用前（拦截）· 读工具名与参数」那一行用。老插件没写
+/// 这些字段时给 `null` / `[]`，前端退回只显示名字；`hooks` 的字符串数组契约不变。
 /// `GET /api/commands`：已注册的斜杠指令（`{name, description, plugin, tool}`）。
 ///
 /// 指令来自已加载且启用的插件，按名字升序、全局唯一（重名时插件 id 字典序先到先得）。
@@ -117,9 +122,11 @@ async fn list_plugins(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<
         .into_iter()
         .map(|plugin| {
             let hooks = declared_hooks(&plugin);
+            let hook_details = declared_hook_details(&plugin);
             let mut value = serde_json::to_value(&plugin).unwrap_or_else(|_| json!({}));
             if let Some(object) = value.as_object_mut() {
                 object.insert("hooks".to_string(), json!(hooks));
+                object.insert("hookDetails".to_string(), json!(hook_details));
             }
             value
         })
@@ -140,6 +147,25 @@ fn declared_hooks(plugin: &PluginInfo) -> Vec<String> {
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
                 .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 从落库的清单 JSON 里取钩子的声明面（`description` / `reads` / `writes` 等）。
+///
+/// 与 [`declared_hooks`] 同源、同序：`hooks` 是名字数组，`hookDetails` 是完整的
+/// [`HookEntry`]（`title` / `kind` 由钩子点推导，老清单没写也能显示「拦截 / 通知」）。
+fn declared_hook_details(plugin: &PluginInfo) -> Vec<Value> {
+    plugin
+        .manifest
+        .get("hooks")
+        .and_then(Value::as_array)
+        .map(|hooks| {
+            hooks
+                .iter()
+                .filter_map(HookEntry::from_manifest_hook)
+                .map(|entry| entry.to_detail_json())
                 .collect()
         })
         .unwrap_or_default()
@@ -259,9 +285,10 @@ pub struct HookTryBody {
     pub payload: Option<Value>,
 }
 
-/// 列出插件声明的钩子：`{id, hooks: [{name, label}]}`。
+/// 列出插件声明的钩子：`{id, hooks: [{name, label, title, kind, description, reads, writes}]}`。
 ///
 /// 只读清单（和「是否已加载 / 已启用」无关），顺序与清单一致；重复名只留第一条。
+/// `label` 是 `title` 的旧名（0.34 之前只有这两个字段），保留给老客户端。
 async fn list_plugin_hooks(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -275,7 +302,17 @@ async fn list_plugin_hooks(
     }
     let hooks: Vec<Value> = names
         .iter()
-        .map(|name| json!({ "name": name, "label": hook_label(name) }))
+        .map(|name| {
+            let entry = manifest
+                .hook(name)
+                .map(HookEntry::from_decl)
+                .unwrap_or_else(|| HookEntry::named(name.clone()));
+            let mut value = entry.to_detail_json();
+            if let Some(object) = value.as_object_mut() {
+                object.insert("label".to_string(), json!(entry.label()));
+            }
+            value
+        })
         .collect();
     Ok(Json(json!({ "id": id, "hooks": hooks })))
 }
@@ -352,17 +389,6 @@ async fn try_plugin_hook(
         "raw": raw,
         "error": error,
     })))
-}
-
-/// 钩子点的中文说明；未登记的点原样显示（白名单是 `HookPoint::parse`）。
-fn hook_label(name: &str) -> &str {
-    match name {
-        "tool.before" => "工具调用前",
-        "tool.after" => "工具调用后",
-        "turn.before" => "回合开始前",
-        "turn.after" => "回合结束后",
-        other => other,
-    }
 }
 
 /// 插件没有声明该钩子时的 400 文案（与 `call_hook` 的说法一致）。
@@ -1060,7 +1086,9 @@ async fn market_index(
                 // 市场只展示工具数量；工具名属于插件详情，不在这里摊开。
                 "tools": entry.tools.len(),
                 "pages": entry.pages,
-                "hooks": entry.hooks,
+                // `hooks` 保持字符串数组（老契约），`hookDetails` 是声明面。
+                "hooks": entry.hooks.iter().map(|hook| hook.name.clone()).collect::<Vec<_>>(),
+                "hookDetails": entry.hooks.iter().map(HookEntry::to_detail_json).collect::<Vec<_>>(),
                 "minLumen": entry.min_lumen,
                 "sha256": entry.sha256,
                 "path": entry.path,

@@ -2,7 +2,7 @@ import { mock } from './mock';
 import { demoRequested } from './mock-data';
 import { readSse } from './sse';
 import type { PluginBundle, PluginImportReport,
-  AppSettings, ApprovalAuditEvent, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
+  AppSettings, ApprovalAuditEvent, ApprovalAuditRollup, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
   ChatBody, ChatEvent, CompactInput, CompactResult, ContextBlock, ContextResult, ContextStatus,
   DecompressResult, Deleted, DiscoverModelsInput, DiscoverModelsResult, DiscoveredModel, ExportFormat,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
@@ -293,9 +293,14 @@ export const api = {
   ),
   approvals: () => via(() => get<ApprovalRequest[]>('/approvals'), mock.approvals),
   /** 统一审批日志（工具审批 + 插件授权），倒序、只读；kind 省略表示全部。 */
-  audit: (options: { kind?: 'tool' | 'plugin'; sessionId?: string; limit?: number } = {}) => via(
-    () => get<ApprovalAuditEvent[]>(`/audit${query({ kind: options.kind, sessionId: options.sessionId, limit: options.limit })}`),
+  audit: (options: { kind?: 'tool' | 'plugin'; sessionId?: string; subject?: string; limit?: number } = {}) => via(
+    () => get<ApprovalAuditEvent[]>(`/audit${query({ kind: options.kind, sessionId: options.sessionId, subject: options.subject, limit: options.limit })}`),
     () => mock.audit(options),
+  ),
+  /** 聚合视图：按对象 / 按天 / 合计；`days` 只影响按天窗口。 */
+  auditSummary: (options: { kind?: 'tool' | 'plugin'; subject?: string; sessionId?: string; days?: number } = {}) => via(
+    () => get<ApprovalAuditRollup>(`/audit/summary${query({ kind: options.kind, subject: options.subject, sessionId: options.sessionId, days: options.days })}`),
+    () => mock.auditSummary(options),
   ),
   decideApproval: (id: string, decision: ApprovalInputDecision) => via(() => post<ApprovalResult>(`/approvals/${segment(id)}`, { decision }), () => mock.decideApproval(id, decision)),
   // 技能是磁盘上的 SKILL.md，没有离线副本可回放：这里全部直连后端，不进 mock 分支。

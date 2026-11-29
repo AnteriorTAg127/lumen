@@ -193,14 +193,152 @@ pub struct PluginManifest {
 /// ```toml
 /// [[hooks]]
 /// name = "tool.before"   # tool.before | tool.after | turn.before | turn.after
+/// description = "工作目录外的写入一律拒绝"   # 可选，≤200 字符，市场/插件页直接展示
+/// kind = "gate"                             # gate | notify，缺省按钩子点推导
+/// reads = ["tool.name", "tool.args"]        # 能拿到什么（声明面，不是安全边界）
+/// writes = []                               # 能改什么（目前只有 turn.before 能写 note）
 /// ```
 ///
 /// 同名钩子允许多个插件同时订阅：宿主按插件 id 字典序依次回调。
 /// `tool.before` 遇到第一个 `deny` 立即短路；`turn.before` 只取每个插件的 `note`（最多 4 条）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// 后四个字段都是**可选声明**，老清单不带它们照样加载。它们的作用是让用户在安装前
+/// 就知道这个钩子会干什么、能拿到什么、能不能拦；`kind` 不改变宿主行为——能不能拦
+/// 始终由 [`crate::hooks::HookPoint::can_deny`] 说了算，声明与能力不符只会被 lint 与
+/// 加载日志指出来。契约见 `docs/features/plugin-hook-contract.md`。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PluginHookDecl {
     /// 钩子名，必须在白名单内（见 [`crate::hooks::HookPoint`]）。
     pub name: String,
+    /// 人读的一句话：它做什么。市场条目与插件页直接展示。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// `gate`（会拦截）/ `notify`（只通知）。缺省按钩子点推导。
+    ///
+    /// 只是**声明**：宿主仍按钩子点决定是否采纳返回值，声明写错不会让 `tool.after`
+    /// 突然拦得住调用，只会被 lint 与加载日志标出来。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// 这个钩子能读到的 payload 字段（白名单见 [`crate::hooks::HOOK_FIELDS`]）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<String>,
+    /// 这个钩子能改写的宿主状态。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub writes: Vec<String>,
+}
+
+/// `[[hooks]] description` 的最大字符数（按 `char` 计）。
+///
+/// 市场条目一行放不下一段话：200 字符够写「做什么 + 什么条件下拦」，再长就该进 README。
+pub const MAX_HOOK_DESCRIPTION_LEN: usize = 200;
+
+impl PluginHookDecl {
+    /// 作者声明的 `kind`（去空白、转小写）；没写或写空视为没声明。
+    pub fn declared_kind(&self) -> Option<String> {
+        let kind = self
+            .kind
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if kind.is_empty() {
+            None
+        } else {
+            Some(kind)
+        }
+    }
+
+    /// 声明对应的钩子点；名字不在白名单里时返回 `None`（校验层会先报错）。
+    pub fn point(&self) -> Option<crate::hooks::HookPoint> {
+        crate::hooks::HookPoint::parse(&self.name)
+    }
+
+    /// **实际**能力：按钩子点推导，不看声明。
+    pub fn effective_kind(&self) -> &'static str {
+        self.point().map(|p| p.kind()).unwrap_or("notify")
+    }
+
+    /// 声明的 `kind` 与钩子点的实际能力不符时的说法。
+    pub fn kind_mismatch(&self) -> Option<String> {
+        let declared = self.declared_kind()?;
+        let point = self.point()?;
+        if declared == point.kind() {
+            return None;
+        }
+        let consequence = if point.can_deny() {
+            "宿主会采纳它的 deny"
+        } else {
+            "它的返回值被忽略"
+        };
+        Some(format!(
+            "钩子 `{}` 声明 kind = \"{declared}\"，但这个点的实际能力是 `{}`（{consequence}）；改成 \"{}\" 或删掉这个字段",
+            self.name.trim(),
+            point.kind(),
+            point.kind()
+        ))
+    }
+
+    /// `reads` / `writes` 里写错或写超能力的字段，逐条给一句人话。
+    ///
+    /// 只用于 lint 与加载日志：这些是**声明**，不影响宿主塞给插件的 payload。
+    pub fn field_notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        let Some(point) = self.point() else {
+            return notes;
+        };
+        let available = point.reads();
+        for field in &self.reads {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            if !crate::hooks::field_known(field) {
+                notes.push(format!(
+                    "钩子 `{}` 的 reads 里有未知字段 `{field}`；可用：{}",
+                    self.name.trim(),
+                    crate::hooks::HOOK_FIELDS.join(" / ")
+                ));
+            } else if !available.contains(&field) && !crate::hooks::ALWAYS_READS.contains(&field) {
+                notes.push(format!(
+                    "钩子 `{}` 读不到 `{field}`：这个点只带 {}",
+                    self.name.trim(),
+                    available.join(" / ")
+                ));
+            }
+        }
+        for field in &self.writes {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            if !crate::hooks::field_known(field) {
+                notes.push(format!(
+                    "钩子 `{}` 的 writes 里有未知字段 `{field}`；可用：{}",
+                    self.name.trim(),
+                    crate::hooks::HOOK_FIELDS.join(" / ")
+                ));
+            } else if !point.writes().contains(&field) {
+                let hint = if point.writes().is_empty() {
+                    format!("{} 的返回值被丢弃，改不了任何东西", self.name.trim())
+                } else {
+                    format!("这个点只能写 {}", point.writes().join(" / "))
+                };
+                notes.push(format!(
+                    "钩子 `{}` 写不了 `{field}`：{hint}",
+                    self.name.trim()
+                ));
+            }
+        }
+        notes
+    }
+
+    /// 这个钩子声明的全部问题（kind 不符 + 字段超能力），按声明顺序。
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = self.kind_mismatch().into_iter().collect::<Vec<_>>();
+        warnings.extend(self.field_notes());
+        warnings
+    }
 }
 
 /// 斜杠指令声明（AstrBot「Star 注册命令」的对等物）。
@@ -538,6 +676,26 @@ impl PluginManifest {
                     self.id
                 )));
             }
+            // description 与 kind 是清单的**硬**约束：写坏就报错，别让市场条目
+            // 拿到半截文案。reads/writes 只是声明面，写错走 lint（见 lint.rs）。
+            if let Some(description) = hook.description.as_deref() {
+                let chars = description.trim().chars().count();
+                if chars > MAX_HOOK_DESCRIPTION_LEN {
+                    return Err(Error::bad_request(format!(
+                        "插件 `{}` 的钩子 `{name}` description 有 {chars} 字符，超过上限 {MAX_HOOK_DESCRIPTION_LEN}",
+                        self.id
+                    )));
+                }
+            }
+            if let Some(kind) = hook.declared_kind() {
+                if !crate::hooks::HOOK_KINDS.contains(&kind.as_str()) {
+                    return Err(Error::bad_request(format!(
+                        "插件 `{}` 的钩子 `{name}` kind = \"{kind}\" 不认识；可用 {}",
+                        self.id,
+                        crate::hooks::HOOK_KINDS.join(" / ")
+                    )));
+                }
+            }
         }
 
         if self.dependencies.len() > MAX_DEPENDENCIES {
@@ -638,6 +796,19 @@ impl PluginManifest {
             .map(|h| h.name.trim().to_string())
             .filter(|name| !name.is_empty())
             .collect()
+    }
+
+    /// 声明的钩子（按名字查找，比较时去首尾空白）。
+    pub fn hook(&self, name: &str) -> Option<&PluginHookDecl> {
+        self.hooks.iter().find(|h| h.name.trim() == name.trim())
+    }
+
+    /// 钩子声明面本身的问题（kind 与钩子点不符、reads/writes 写超能力）。
+    ///
+    /// 不阻断加载：这些是**透明度**问题，不是安全问题（安全边界是能力授权）。
+    /// 加载时打 warning 日志（`PluginHost::sync_one`），体检时进 [`crate::lint`]。
+    pub fn hook_warnings(&self) -> Vec<String> {
+        self.hooks.iter().flat_map(|hook| hook.warnings()).collect()
     }
 
     /// 落库用的 manifest JSON（保留 tools / permissions，供 [`lumen_store::Store::list_plugins`] 回读）。

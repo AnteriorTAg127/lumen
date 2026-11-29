@@ -160,7 +160,9 @@ pub fn entry_json(
         // 市场只展示工具数量；工具名属于插件详情，不在这里摊开。
         "tools": entry.tools.len(),
         "pages": entry.pages,
-        "hooks": entry.hooks,
+        // `hooks` 保持字符串数组（老契约）；`hookDetails` 给「钩子 · 工具调用前（拦截）· 读…」那一行。
+        "hooks": entry.hooks.iter().map(|hook| hook.name.clone()).collect::<Vec<_>>(),
+        "hookDetails": entry.hooks.iter().map(|hook| hook.to_detail_json()).collect::<Vec<_>>(),
         "minLumen": entry.min_lumen,
         "sha256": entry.sha256,
         "path": entry.path,

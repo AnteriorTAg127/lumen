@@ -1,7 +1,7 @@
 import { Download, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { InstallOrderResult, Json, MarketEntry, MarketIndex, MarketSignature, PluginConfigField, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import type { InstallOrderResult, Json, MarketEntry, MarketIndex, MarketSignature, PluginConfigField, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
 import PluginConflictsPanel from './PluginConflictsPanel';
 import { Modal } from '../Modal';
 import { PluginPage } from './PluginPage';
@@ -18,8 +18,53 @@ export const hookSemantics: Record<string, string> = {
   'tool.after': '只做通知，不影响结果',
 };
 export const hookLabel = (name: string) => hookLabels[name] ?? name;
-/** 列表端点带 hooks；详情 / 启停 / 扫描暂时不带。合并时保留列表里已有的那份，别让徽标闪没。 */
-const keepHooks = (plugin: PluginInfo, previous?: PluginInfo): PluginInfo => ({ ...plugin, hooks: plugin.hooks ?? previous?.hooks ?? [] });
+
+/** 钩子能读/写的字段：中文名（白名单见 `crates/lumen-plugins/src/hooks.rs` 的 `HOOK_FIELDS`）。 */
+const hookFieldLabels: Record<string, string> = {
+  'tool.name': '工具名',
+  'tool.args': '参数',
+  'tool.result': '结果预览',
+  'turn.text': '用户输入',
+  'turn.note': '本轮提示',
+  'session.id': '会话 id',
+  'plugin.config': '插件配置',
+  'plugin.kv': '插件键值',
+};
+export const hookFieldName = (field: string) => hookFieldLabels[field] ?? field;
+/** `gate` 会拦截（宿主采纳 deny）；`notify` 只通知，返回值被忽略。 */
+export const hookKindName = (kind: string) => (kind === 'gate' ? '拦截' : '通知');
+/** `读：工具名 / 参数`；没声明 reads 时说明它不读宿主数据。 */
+export const hookReadsText = (reads: string[]) =>
+  reads.length > 0 ? `读：${reads.map(hookFieldName).join(' / ')}` : '不读任何宿主数据';
+/** `写：本轮提示`；没有写能力时是空串（大多数钩子点都改不了东西）。 */
+export const hookWritesText = (writes: string[]) => (writes.length > 0 ? `写：${writes.map(hookFieldName).join(' / ')}` : '');
+/** 一行摘要：`工具调用前（拦截）· 读：工具名 / 参数`。市场条目与插件页都用它。 */
+export const hookLine = (hook: PluginHookDetail) => `${hook.title || hookLabel(hook.name)}（${hookKindName(hook.kind)}）· ${hookReadsText(hook.reads)}`;
+/** 完整一行：摘要 + 写能力（有才加）。 */
+export const hookDetailLine = (hook: PluginHookDetail) => [hookLine(hook), hookWritesText(hook.writes)].filter(Boolean).join(' · ');
+/**
+ * 钩子的声明面：优先用后端给的 `hookDetails`；老后端只有名字时按钩子点推导，
+ * 至少「能不能拦」不会显示错（`kind` 由钩子点决定，不是插件自己说了算）。
+ */
+export const hookDetailsOf = (plugin: { hooks?: string[]; hookDetails?: PluginHookDetail[] }): PluginHookDetail[] => {
+  const details = plugin.hookDetails ?? [];
+  if (details.length > 0) return details;
+  return (plugin.hooks ?? []).map(name => ({
+    name,
+    title: hookLabel(name),
+    kind: name === 'tool.before' ? 'gate' : 'notify',
+    description: null,
+    reads: [],
+    writes: [],
+  }));
+};
+
+/** 列表端点带 hooks / hookDetails；详情 / 启停 / 扫描暂时不带。合并时保留列表里已有的那份，别让徽标闪没。 */
+const keepHooks = (plugin: PluginInfo, previous?: PluginInfo): PluginInfo => ({
+  ...plugin,
+  hooks: plugin.hooks ?? previous?.hooks ?? [],
+  hookDetails: plugin.hookDetails ?? previous?.hookDetails ?? [],
+});
 
 /** 跳到独立的插件页：路由归 App 管，这里只改地址再触发一次 popstate。 */
 const openPluginsPage = () => {
@@ -137,8 +182,14 @@ function PluginItem({ plugin, versions, busy, onToggle, onDelete }: { plugin: Pl
     catch { setPages([]); }
   };
   const item = details && details.updatedAt === plugin.updatedAt && details.enabled === plugin.enabled && details.status === plugin.status ? details : plugin;
-  // 列表端点已经带 hooks；详情端点暂时没有这个字段——回落到列表那份，展开详情不会把徽标弄没。
-  const hooks = item.hooks ?? plugin.hooks ?? [];
+  // 列表端点已经带 hooks / hookDetails；详情端点暂时没有这两个字段——
+  // 回落到列表那份，展开详情不会把徽标弄没。
+  const hookRows = hookDetailsOf({
+    ...plugin,
+    ...item,
+    hooks: item.hooks ?? plugin.hooks ?? [],
+    hookDetails: item.hookDetails ?? plugin.hookDetails,
+  });
   const depEntries = manifestDependencies(item.manifest);
   // 体检只读服务端目录：不改变插件状态，结果留在卡片里给用户逐个看。
   const runLint = async () => {
@@ -192,15 +243,22 @@ function PluginItem({ plugin, versions, busy, onToggle, onDelete }: { plugin: Pl
             <p style={{ color: issue.level === 'error' ? 'var(--danger)' : 'var(--warn, #d9a03c)' }}>{issue.level === 'error' ? '✗' : '⚠'} {issue.message}</p>
           </li>)}</ul>)}
         <h3>提供的工具</h3>{item.tools.length ? <ul className="settings-plugin-tools">{item.tools.map(tool => <li key={tool.name}><code>{tool.name}</code>{tool.description && <p>{tool.description}</p>}<small>{tool.readOnly ? '只读' : '可写'}{tool.dangerous ? ' · 敏感操作' : ''}</small></li>)}</ul> : <p className="settings-help">该插件没有提供工具。</p>}
-        {hooks.length > 0 && <>
+        {hookRows.length > 0 && <>
           <h3>钩子</h3>
-          <div className="plugin-hooks">{hooks.map(name => <span key={name}>
-            <span className={`plugin-hooks-badge settings-tag${hookSemantics[name] ? '' : ' is-unknown'}${name === 'tool.before' ? ' is-gate' : ''}`}
-              title={hookSemantics[name] ? `${name} · ${hookSemantics[name]}` : name}>{hookLabel(name)}</span>
+          <div className="plugin-hooks">{hookRows.map(hook => <span key={hook.name}>
+            <span className={`plugin-hooks-badge settings-tag${hook.kind === 'gate' ? ' is-gate' : ' is-notify'}`}
+              title={`${hook.name} · ${hookDetailLine(hook)}${hook.description ? ` · ${hook.description}` : ''}`}>{hookLine(hook)}</span>
             <button type="button" className="button secondary" disabled={Boolean(trialPoint)}
-              title={`用默认 payload 试跑 ${name}`} aria-label={`试跑 ${name}`}
-              onClick={() => void tryHook(name)}>{trialPoint === name ? '试跑中…' : '试跑'}</button>
+              title={`用默认 payload 试跑 ${hook.name}`} aria-label={`试跑 ${hook.name}`}
+              onClick={() => void tryHook(hook.name)}>{trialPoint === hook.name ? '试跑中…' : '试跑'}</button>
           </span>)}</div>
+          {hookRows.some(hook => hook.description) && <p className="settings-help">
+            {hookRows.filter(hook => hook.description).map(hook => `${hook.title}：${hook.description}`).join('；')}
+          </p>}
+          <p className="plugin-hooks-note settings-help">
+            「拦截 / 通知」按钩子点推导（只有 <code>tool.before</code> 能拒绝调用）；
+            试跑只证明它能跑通，不能证明它没有副作用。
+          </p>
           {trial && <div className="plugin-hook-try" role="status" aria-live="polite">
             <span className={`settings-tag${trial.allowed ? '' : ' warn'}`}>{trial.allowed ? 'allow' : 'deny'}</span>{' '}
             <span>{hookLabel(trial.point)} · {trial.latencyMs} ms{trial.reason ? ` · ${trial.reason}` : ''}</span>
@@ -208,9 +266,6 @@ function PluginItem({ plugin, versions, busy, onToggle, onDelete }: { plugin: Pl
             {trial.raw && <details className="settings-disclosure"><summary>原始返回</summary><pre className="settings-json">{trial.raw}</pre></details>}
           </div>}
           {trialError && <p className="error-label" role="alert">{trialError}</p>}
-          {hooks.some(name => hookSemantics[name]) && <p className="plugin-hooks-note settings-help">
-            {hooks.filter(name => hookSemantics[name]).map(name => `${hookLabels[name]}：${hookSemantics[name]}`).join('；')}。
-          </p>}
         </>}
         {item.permissions !== null && <details className="settings-disclosure"><summary>权限</summary><pre className="settings-json">{JSON.stringify(item.permissions, null, 2)}</pre></details>}
         {item.manifest !== null && <details className="settings-disclosure"><summary>清单</summary><pre className="settings-json">{JSON.stringify(item.manifest, null, 2)}</pre></details>}
@@ -268,15 +323,21 @@ function MarketCapabilities({ entry }: { entry: MarketEntry }) {
   const known = marketCapabilities.filter(item => entry.permissions.includes(item.cap));
   const unknown = entry.permissions.filter(cap => !marketCapability(cap));
   const pages = entry.pages ?? [];
-  const hooks = entry.hooks ?? [];
+  const hookRows = hookDetailsOf(entry);
   return <>
     {(known.length > 0 || unknown.length > 0) && <p className="plugin-market-caps" aria-label="申请的能力">
       {known.map(item => <span key={item.cap} title={item.detail}
         className={`plugin-market-cap${item.network ? ' is-network' : ''}`}>{item.badge}</span>)}
       {unknown.map(cap => <span key={cap} className="plugin-market-cap is-unknown" title="宿主不会授予未知能力">{cap}</span>)}
     </p>}
-    {(pages.length > 0 || hooks.length > 0) && <small className="plugin-market-surface">
-      页面标识：{pages.length > 0 ? pages.join(' / ') : '无页面'}{hooks.length > 0 ? ` · 钩子：${hooks.map(hookLabel).join(' / ')}` : ''}
+    {pages.length > 0 && <small className="plugin-market-surface">
+      页面标识：{pages.join(' / ')}
+    </small>}
+    {hookRows.length > 0 && <small className="plugin-market-surface" title="能不能拦按钩子点推导：只有 tool.before 会拦截">
+      钩子 · {hookRows.map(hookLine).join(' · ')}
+    </small>}
+    {hookRows.some(hook => hook.description) && <small className="plugin-market-surface">
+      {hookRows.filter(hook => hook.description).map(hook => `${hook.title}：${hook.description}`).join('；')}
     </small>}
     {usesNetwork(entry) && <p className="plugin-market-http-warning" role="note">安装后它可以请求任意 http(s) 地址，包括 127.0.0.1 和内网。</p>}
   </>;

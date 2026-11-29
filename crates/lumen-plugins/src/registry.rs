@@ -23,6 +23,8 @@
 //!    `#[derive(Serialize)]` 的声明顺序（`schema`、`format`、`name`、`generatedAt`、
 //!    `keyId`、`signature`、`plugins`，条目内按 [`RegistryEntry`] 的声明顺序），
 //!    无空白、无缩进，非 ASCII 原样输出，`None` 输出 `null`；
+//!    唯一的例外是 `plugins[].hooks[]`：只有名字的条目写成裸字符串
+//!    （[`HookEntry`] 的自定义序列化），保证 0.34 之前生成的索引逐字节不变。
 //! 4. 对这串字节做 ed25519 签名，`signature` 写回 base64（标准字母表，带 `=`）。
 //!
 //! 验签方只要用同一个结构体反序列化再走一遍 2~3 步，就得到逐字节相同的输入——
@@ -33,6 +35,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -85,6 +88,229 @@ pub struct RegistryIndex {
     pub plugins: Vec<RegistryEntry>,
 }
 
+/// 索引里的一条钩子声明：`name` + 可选的人读声明面。
+///
+/// 序列化有**两个形态**，这是老索引兼容的关键：
+///
+/// - 只有名字（其余字段全空）→ 写成裸字符串 `"tool.before"`；
+/// - 带 `description` / `reads` / `writes` 等 → 写成对象。
+///
+/// 因此 0.34 之前的索引（`hooks: ["tool.before"]`）反序列化再序列化回来逐字节不变，
+/// 已签名的老仓库不会因为这次升级验签失败——见 `crates/lumen-plugins/tests/hook_contract.rs`
+/// 里 `old_index_hooks_strings_keep_canonical_bytes`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookEntry {
+    /// 钩子名（`tool.before` 等）。
+    pub name: String,
+    /// 中文名（`工具调用前`）；可由 `name` 推导，索引里可选。
+    pub title: Option<String>,
+    /// 实际能力：`gate` / `notify`；由钩子点推导，索引里可选。
+    pub kind: Option<String>,
+    /// 它做什么（清单里的 `description`）。
+    pub description: Option<String>,
+    /// 能读到的 payload 字段（清单里的 `reads`）。
+    pub reads: Vec<String>,
+    /// 能改写的宿主状态（清单里的 `writes`）。
+    pub writes: Vec<String>,
+}
+
+impl HookEntry {
+    /// 只有名字的一条（老索引形态）。
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
+    /// 从清单声明建条目：`title` / `kind` 由钩子点填好，市场条目不需要再推导一遍。
+    pub fn from_decl(decl: &crate::manifest::PluginHookDecl) -> Self {
+        let description = decl
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        let reads = clean_fields(&decl.reads);
+        let writes = clean_fields(&decl.writes);
+        // 只写了 `name` 的老清单继续落成裸字符串：仓库把索引重签一遍时，
+        // `canonical_bytes()` 与升级前的构建结果逐字节相同，已签名仓库不会白丢签名。
+        // 展示层要的 title / kind 由 `to_detail_json()` 按钩子点推导，不靠索引里存。
+        if description.is_none()
+            && decl.declared_kind().is_none()
+            && reads.is_empty()
+            && writes.is_empty()
+        {
+            return Self::named(decl.name.trim());
+        }
+        let point = decl.point();
+        Self {
+            name: decl.name.trim().to_string(),
+            title: point.map(|p| p.label().to_string()),
+            kind: point.map(|p| p.kind().to_string()),
+            description,
+            reads,
+            writes,
+        }
+    }
+
+    /// 从落库的清单 JSON 的一条 `hooks[]` 建条目（`GET /api/plugins` 走这条）。
+    pub fn from_manifest_hook(hook: &serde_json::Value) -> Option<Self> {
+        let name = hook.get("name").and_then(serde_json::Value::as_str)?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let point = crate::hooks::HookPoint::parse(name);
+        let fields = |key: &str| -> Vec<String> {
+            hook.get(key)
+                .and_then(serde_json::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(Self {
+            name: name.to_string(),
+            title: point.map(|p| p.label().to_string()),
+            kind: point.map(|p| p.kind().to_string()),
+            description: hook
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string),
+            reads: fields("reads"),
+            writes: fields("writes"),
+        })
+    }
+
+    /// 实际能力：永远按钩子点推导，不信索引里的 `kind`。
+    pub fn effective_kind(&self) -> &'static str {
+        crate::hooks::HookPoint::parse(&self.name)
+            .map(|p| p.kind())
+            .unwrap_or("notify")
+    }
+
+    /// 中文名：索引里没写就从名字推导。
+    pub fn label(&self) -> String {
+        self.title
+            .clone()
+            .unwrap_or_else(|| crate::hooks::label(&self.name))
+    }
+
+    /// 只带名字（序列化成裸字符串，与老索引逐字节一致）。
+    fn is_bare(&self) -> bool {
+        self.title.is_none()
+            && self.kind.is_none()
+            && self.description.is_none()
+            && self.reads.is_empty()
+            && self.writes.is_empty()
+    }
+
+    /// API/前端用的详情对象：`title` / `kind` 一定填好，缺省字段是 `null` / `[]`。
+    pub fn to_detail_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name,
+            "title": self.label(),
+            "kind": self.effective_kind(),
+            "description": self.description,
+            "reads": self.reads,
+            "writes": self.writes,
+        })
+    }
+}
+
+/// 去空白、丢空串：清单里手写的 `reads = [" tool.name ", ""]` 不该进索引。
+fn clean_fields(fields: &[String]) -> Vec<String> {
+    fields
+        .iter()
+        .map(|field| field.trim())
+        .filter(|field| !field.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+impl Serialize for HookEntry {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        if self.is_bare() {
+            return serializer.serialize_str(&self.name);
+        }
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("name", &self.name)?;
+        if let Some(title) = &self.title {
+            map.serialize_entry("title", title)?;
+        }
+        if let Some(kind) = &self.kind {
+            map.serialize_entry("kind", kind)?;
+        }
+        if let Some(description) = &self.description {
+            map.serialize_entry("description", description)?;
+        }
+        if !self.reads.is_empty() {
+            map.serialize_entry("reads", &self.reads)?;
+        }
+        if !self.writes.is_empty() {
+            map.serialize_entry("writes", &self.writes)?;
+        }
+        map.end()
+    }
+}
+
+/// 反序列化形状：裸字符串 = 老索引，对象 = 带声明面的新索引。
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HookEntryRepr {
+    Name(String),
+    Full {
+        name: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        reads: Vec<String>,
+        #[serde(default)]
+        writes: Vec<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for HookEntry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match HookEntryRepr::deserialize(deserializer)? {
+            HookEntryRepr::Name(name) => Self::named(name),
+            HookEntryRepr::Full {
+                name,
+                title,
+                kind,
+                description,
+                reads,
+                writes,
+            } => Self {
+                name,
+                title,
+                kind,
+                description,
+                reads,
+                writes,
+            },
+        })
+    }
+}
+
 /// 索引里的单个插件条目。
 ///
 /// `pages` / `hooks` 是 0.31 追加的字段：空值不写进 JSON，老索引（以及用它算出的
@@ -109,9 +335,12 @@ pub struct RegistryEntry {
     /// 自带的页面名（`[[pages]] name`）：安装前就能看到它会往设置里加哪些界面。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<String>,
-    /// 订阅的钩子名（`[[hooks]] name`）。
+    /// 订阅的钩子（`[[hooks]]`）：老索引是裸字符串数组，新索引会带上
+    /// `description` / `reads` / `writes` / `title` / `kind`。
+    ///
+    /// 只带名字时不写对象，与老索引逐字节一致（见 [`HookEntry`]）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hooks: Vec<String>,
+    pub hooks: Vec<HookEntry>,
     /// 需要的最低 Lumen 版本（semver，含预发布时按原文比较）。
     #[serde(default)]
     pub min_lumen: Option<String>,
@@ -217,7 +446,7 @@ impl RegistryIndex {
                 permissions: manifest.permissions.clone(),
                 tools: manifest.tools.iter().map(|t| t.name.clone()).collect(),
                 pages: manifest.pages.iter().map(|p| p.name.clone()).collect(),
-                hooks: manifest.hooks.iter().map(|h| h.name.clone()).collect(),
+                hooks: manifest.hooks.iter().map(HookEntry::from_decl).collect(),
                 min_lumen: manifest.min_lumen.clone(),
                 dependencies: manifest.dependencies.clone(),
                 sha256,

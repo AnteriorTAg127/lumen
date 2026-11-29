@@ -14,6 +14,8 @@
 //! | Warning | `min_lumen` 高于当前宿主 | 装了也不会加载 |
 //! | Error | 依赖声明非法 / 依赖自己 / 依赖不满足形状 | 装上去永远 `缺少依赖`，白装 |
 //! | Warning | 工具没有 `description` | 模型挑工具全靠它 |
+//! | Warning | 钩子没有 `description` | 市场和插件页只能显示名字，看不出它做什么 |
+//! | Warning | 钩子的 `kind` / `reads` / `writes` 与实际能力不符 | 让人以为能拦、能改，实际做不到 |
 //! | Warning | 目录里有未声明的 `.wasm` / `.html` | 打包时最容易漏的那一个 |
 //!
 //! 体检**只读**：不建库、不安装、不改任何文件。所有规则都返回
@@ -189,6 +191,7 @@ pub fn lint_manifest(dir: &Path, manifest: &PluginManifest) -> LintReport {
     check_min_lumen(manifest, &mut issues);
     check_dependencies(manifest, &mut issues);
     check_tool_docs(manifest, &mut issues);
+    check_hooks(manifest, &mut issues);
     check_stray_files(dir, manifest, &mut issues);
     LintReport {
         id: manifest.id.clone(),
@@ -329,7 +332,34 @@ fn check_tool_docs(manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
     }
 }
 
-/// ⑦ 目录里有未声明的 `.wasm` / `.html`：多半是打包漏写清单。
+/// ⑦ 钩子要说得清：没有 description、声明面与实际能力不符都只是警告。
+///
+/// 这里是**透明度**检查，不是安全边界：钩子能读什么、能不能拦，最终由
+/// `hooks.rs` 里那个钩子点的 payload 与返回动作决定，`kind` / `reads` / `writes`
+/// 只是声明。声明错了不阻止加载（老插件照常跑），但要让作者看见。
+fn check_hooks(manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
+    for hook in &manifest.hooks {
+        let name = hook.name.trim();
+        let field = format!("hooks.{name}");
+        if !hook
+            .description
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+        {
+            issues.push(LintIssue::warning(
+                &field,
+                format!(
+                    "钩子 `{name}` 没有 description：市场和插件页只能显示名字，用户看不出它做什么"
+                ),
+            ));
+        }
+        for warning in hook.warnings() {
+            issues.push(LintIssue::warning(&field, warning));
+        }
+    }
+}
+
+/// ⑧ 目录里有未声明的 `.wasm` / `.html`：多半是打包漏写清单。
 fn check_stray_files(dir: &Path, manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
     let declared_wasm = manifest.wasm.trim();
     let declared_pages: Vec<&str> = manifest

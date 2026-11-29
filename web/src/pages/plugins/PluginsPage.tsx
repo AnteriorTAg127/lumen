@@ -14,7 +14,8 @@ import { PluginPage } from '../../components/settings/PluginPage';
 import PluginConflictsPanel from '../../components/settings/PluginConflictsPanel';
 import {
   MarketPanel, PluginConfigPanel, TrustedKeysPanel,
-  formatTime, hookLabel, hookSemantics, manifestDependencies, satisfiesVersion, statusName,
+  formatTime, hookDetailLine, hookFieldName, hookLabel, hookKindName, hookLine, hookDetailsOf,
+  manifestDependencies, satisfiesVersion, statusName,
 } from '../../components/settings/PluginsSettings';
 import { DeleteConfirmation, errorMessage, useSettingsAction, useSettingsResource } from '../../components/settings/common';
 import { api } from '../../lib/api';
@@ -106,8 +107,11 @@ export function PluginsPage(): JSX.Element {
   const toolCount = plugins.reduce((sum, plugin) => sum + plugin.tools.length, 0);
   const selected = plugins.find(plugin => plugin.id === selectedId) ?? plugins[0];
 
-  /** 列表里的 hooks 是列表端点补的字段；启停/扫描的返回没有，合并时保住原来那份。 */
-  const mergeHooks = (next: PluginInfo, items: PluginInfo[] | undefined) => ({ ...next, hooks: next.hooks ?? items?.find(row => row.id === next.id)?.hooks ?? [] });
+  /** 列表里的 hooks / hookDetails 是列表端点补的字段；启停/扫描的返回没有，合并时保住原来那份。 */
+  const mergeHooks = (next: PluginInfo, items: PluginInfo[] | undefined) => {
+    const previous = items?.find(row => row.id === next.id);
+    return { ...next, hooks: next.hooks ?? previous?.hooks ?? [], hookDetails: next.hookDetails ?? previous?.hookDetails };
+  };
 
   const refresh = (kind: 'scan' | 'reload') => void action.run(async () => {
     const rows = await (kind === 'scan' ? api.scanPlugins() : api.reloadPlugins());
@@ -286,7 +290,7 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
     return () => { alive = false; };
   }, [plugin.id, plugin.status]);
 
-  const hooks = plugin.hooks ?? [];
+  const hookRows = hookDetailsOf(plugin);
   const deps = manifestDependencies(plugin.manifest);
 
   // 体检只读服务端目录：不改插件状态，结果留在详情里逐个看。
@@ -344,18 +348,28 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
     </section>
 
     <section className="plugins-block">
-      <h3>钩子 <span className="plugins-count">{hooks.length}</span></h3>
-      {hooks.length === 0 ? <p className="plugins-hint">没有声明钩子：插件只能通过自己的工具被调用。</p> : <>
-        <div className="plugins-hooks">{hooks.map(name => <span key={name} className="plugins-hook">
-          <span className={`plugins-hook-badge${name === 'tool.before' ? ' is-gate' : ''}${hookSemantics[name] ? '' : ' is-unknown'}`}
-            title={hookSemantics[name] ? `${name} · ${hookSemantics[name]}` : name}>{hookLabel(name)}</span>
+      <h3>钩子 <span className="plugins-count">{hookRows.length}</span></h3>
+      {hookRows.length === 0 ? <p className="plugins-hint">没有声明钩子：插件只能通过自己的工具被调用。</p> : <>
+        <div className="plugins-hooks">{hookRows.map(hook => <span key={hook.name} className="plugins-hook">
+          <span className={`plugins-hook-badge${hook.kind === 'gate' ? ' is-gate' : ' is-notify'}`}
+            title={`${hook.name} · ${hookKindName(hook.kind)}：${hook.kind === 'gate' ? '它返回 deny 时这次工具调用就被拒绝' : '它的返回值被忽略，只做通知'}`}>{hookLine(hook)}</span>
           <button type="button" className="plugins-button is-tiny" disabled={Boolean(trialPoint)}
-            title={`用默认 payload 试跑 ${name}`} aria-label={`试跑钩子 ${name}`}
-            onClick={() => void tryHook(name)}>{trialPoint === name ? '试跑中…' : '试跑'}</button>
+            title={`用默认 payload 试跑 ${hook.name}`} aria-label={`试跑钩子 ${hook.name}`}
+            onClick={() => void tryHook(hook.name)}>{trialPoint === hook.name ? '试跑中…' : '试跑'}</button>
         </span>)}</div>
-        {hooks.some(name => hookSemantics[name]) && <p className="plugins-hint">
-          {hooks.filter(name => hookSemantics[name]).map(name => `${hookLabel(name)}：${hookSemantics[name]}`).join('；')}。
-        </p>}
+        <div className="plugins-hook-decls">{hookRows.map(hook => <div key={hook.name} className="plugins-hook-decl">
+          <p className="plugins-hook-desc">{hook.description ?? '这个钩子没有写 description：它干什么只能靠钩子点和插件源码判断。'}</p>
+          <p className="plugins-hook-fields">
+            <small>{hookDetailLine(hook)}</small>
+            {hook.reads.map(field => <span key={`r:${field}`} className="plugins-hook-chip" title="能在 payload 里读到的字段">读 {hookFieldName(field)}</span>)}
+            {hook.writes.map(field => <span key={`w:${field}`} className="plugins-hook-chip is-write" title="能改写宿主状态的字段">写 {hookFieldName(field)}</span>)}
+            {hook.writes.length === 0 && <span className="plugins-hook-chip is-none" title="这个钩子的返回值被忽略">改不了任何东西</span>}
+          </p>
+        </div>)}</div>
+        <p className="plugins-hint">
+          「拦截 / 通知」按钩子点推导（只有 <code>tool.before</code> 能拒绝调用），插件自己写的 <code>kind</code> 只用来对账。
+          试跑只证明它能跑通，不能证明它没有副作用。
+        </p>
         {trial && <div className="plugins-trial" role="status" aria-live="polite">
           <span className={`plugins-badge${trial.allowed ? '' : ' is-warn'}`}>{trial.allowed ? 'allow' : 'deny'}</span>
           <span>{hookLabel(trial.point)} · {trial.latencyMs} ms{trial.reason ? ` · ${trial.reason}` : ''}</span>

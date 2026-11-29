@@ -350,3 +350,130 @@ base = ">=0.2.0"
         "摘要字段不能因为加字段就丢：{netkit}"
     );
 }
+
+/// 市场条目的钩子详情：`hooks` 保持字符串数组（老契约），`hookDetails` 带声明面。
+///
+/// 「钩子 · 工具调用前（拦截）· 读工具名与参数」这一行就靠 `title` / `kind` /
+/// `reads` 渲染；老插件没写这些字段时它们是缺省值，前端退回只显示名字。
+#[tokio::test]
+async fn market_entry_carries_hook_details() {
+    let (_dir, app, repo) = fixture().await;
+    let guarded = repo.join("guarded");
+    std::fs::create_dir_all(&guarded).unwrap();
+    std::fs::write(
+        guarded.join("plugin.toml"),
+        r#"id = "guarded"
+name = "守卫"
+version = "0.2.0"
+wasm = "plugin.wasm"
+
+[[hooks]]
+name = "tool.before"
+description = "工作目录之外的写入一律拒绝"
+kind = "gate"
+reads = ["tool.name", "tool.args"]
+writes = []
+
+[[hooks]]
+name = "turn.before"
+description = "给本轮补一句环境提示"
+reads = ["turn.text"]
+writes = ["turn.note"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(guarded.join("plugin.wasm"), quiet_wat()).unwrap();
+    build_index(&repo);
+
+    let (status, body) = send(
+        &app,
+        "GET",
+        &format!("/api/plugins/market?repo={}", repo.display()),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entry = body["plugins"]
+        .as_array()
+        .expect("市场条目是数组")
+        .iter()
+        .find(|plugin| plugin["id"] == "guarded")
+        .expect("仓库里的插件都要列出来");
+
+    // 老契约：`hooks` 还是字符串数组。
+    assert_eq!(entry["hooks"], json!(["tool.before", "turn.before"]));
+
+    let details = entry["hookDetails"].as_array().expect("hookDetails 是数组");
+    assert_eq!(details.len(), 2, "{entry}");
+    assert_eq!(
+        details[0],
+        json!({
+            "name": "tool.before",
+            "title": "工具调用前",
+            "kind": "gate",
+            "description": "工作目录之外的写入一律拒绝",
+            "reads": ["tool.name", "tool.args"],
+            "writes": [],
+        }),
+        "拦截型钩子要有 title / kind / description"
+    );
+    assert_eq!(details[1]["kind"], "notify", "没写 kind 按钩子点推导");
+    assert_eq!(details[1]["writes"], json!(["turn.note"]));
+    assert_eq!(details[1]["title"], "回合开始前");
+}
+
+/// `GET /api/plugins` 与 `GET /api/plugins/{id}/hooks` 也要带同样的声明面。
+#[tokio::test]
+async fn plugin_list_and_hooks_endpoint_carry_hook_details() {
+    let (_dir, app, _repo) = fixture().await;
+    let plugins_dir = _dir.0.join("plugins").join("guard");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    std::fs::write(
+        plugins_dir.join("plugin.toml"),
+        r#"id = "guard"
+name = "守卫"
+version = "0.2.0"
+wasm = "plugin.wasm"
+
+[[hooks]]
+name = "tool.before"
+description = "工作目录之外的写入一律拒绝"
+kind = "gate"
+reads = ["tool.name", "tool.args"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(plugins_dir.join("plugin.wasm"), quiet_wat()).unwrap();
+    let (status, body) = send(&app, "POST", "/api/plugins/scan", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = send(&app, "GET", "/api/plugins", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = body
+        .as_array()
+        .expect("插件列表是数组")
+        .iter()
+        .find(|plugin| plugin["id"] == "guard")
+        .expect("扫描过的插件要列出来");
+    assert_eq!(row["hooks"], json!(["tool.before"]), "老契约不变：{row}");
+    assert_eq!(row["hookDetails"][0]["kind"], "gate", "{row}");
+    assert_eq!(
+        row["hookDetails"][0]["description"],
+        "工作目录之外的写入一律拒绝"
+    );
+    assert_eq!(
+        row["hookDetails"][0]["reads"],
+        json!(["tool.name", "tool.args"])
+    );
+
+    let (status, body) = send(&app, "GET", "/api/plugins/guard/hooks", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["hooks"][0]["name"], "tool.before");
+    assert_eq!(
+        body["hooks"][0]["label"], "工具调用前",
+        "label 是 title 的旧名"
+    );
+    assert_eq!(body["hooks"][0]["title"], "工具调用前");
+    assert_eq!(body["hooks"][0]["kind"], "gate");
+    assert_eq!(body["hooks"][0]["writes"], json!([]));
+}

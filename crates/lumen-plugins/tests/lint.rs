@@ -177,6 +177,61 @@ fn tool_without_description_is_warning() {
     assert!(report.issues[0].message.contains("没有 description"));
 }
 
+/// 钩子只有名字：市场和插件页只能显示「工具调用前」，用户看不出它做什么。
+#[test]
+fn hook_without_description_is_warning() {
+    let dir = clean_plugin("hook-doc");
+    let manifest = format!("{}\n[[hooks]]\nname = \"tool.before\"\n", CLEAN.trim_end());
+    std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    let report = lint_dir(&dir).unwrap();
+    assert_eq!(
+        fields(&report),
+        vec![("hooks.tool.before", LintLevel::Warning)]
+    );
+    assert!(report.issues[0].message.contains("没有 description"));
+}
+
+/// 声明与实际能力不符：`tool.after` 标成 `gate`、reads 里写了这个点拿不到的字段——
+/// 都只是 warning（透明），插件照常可用（`report.ok()`）。
+#[test]
+fn hook_declaration_mismatch_is_warning() {
+    let dir = clean_plugin("hook-kind");
+    let manifest = format!(
+        "{}\n[[hooks]]\nname = \"tool.after\"\ndescription = \"结果回来记一笔\"\nkind = \"gate\"\nreads = [\"tool.result\", \"turn.text\"]\n",
+        CLEAN.trim_end()
+    );
+    std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    let report = lint_dir(&dir).unwrap();
+    assert_eq!(
+        fields(&report),
+        vec![
+            ("hooks.tool.after", LintLevel::Warning),
+            ("hooks.tool.after", LintLevel::Warning),
+        ]
+    );
+    assert!(
+        report.ok(),
+        "声明面问题不该升级成 Error：{:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|issue| issue.message.contains("声明 kind = \"gate\"")),
+        "要指出 kind 与实际能力不符：{:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|issue| issue.message.contains("turn.text")),
+        "要指出 turn.text 在这个钩子点读不到：{:?}",
+        report.issues
+    );
+}
+
 #[test]
 fn stray_wasm_and_html_are_warned() {
     let dir = clean_plugin("stray");

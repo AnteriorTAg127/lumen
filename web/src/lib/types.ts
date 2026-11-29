@@ -145,6 +145,8 @@ export interface PluginInfo {
   status: string; lastError: string | null; installedAt: IsoUtc; updatedAt: IsoUtc;
   /** 已声明的钩子名（`tool.before` / `tool.after` / `turn.before` / `turn.after`）。旧后端没有该字段，统一按 `[]` 处理。 */
   hooks?: string[];
+  /** 同一批钩子的声明面（`description` / `reads` / `writes` / 拦截还是通知）。旧后端没有该字段。 */
+  hookDetails?: PluginHookDetail[];
 }
 
 /**
@@ -205,6 +207,41 @@ export interface ApprovalAuditEvent {
   sessionId: string | null;
   note: string | null;
   meta: string | null;
+}
+
+/** 聚合视图里的一个对象：`GET /api/audit/summary` 的 `bySubject`。 */
+export interface ApprovalAuditBucket {
+  subject: string;
+  kind: ApprovalAuditKind;
+  allow: number;
+  deny: number;
+  always: number;
+  grant: number;
+  revoke: number;
+  auto: number;
+  lastAt: IsoUtc;
+}
+
+/** 聚合视图里的一天（UTC `YYYY-MM-DD`），缺的日期后端已补 0。 */
+export interface ApprovalAuditDay { day: string; count: number; deny: number }
+
+/** 过滤后整个集合的合计。 */
+export interface ApprovalAuditTotals {
+  total: number;
+  allow: number;
+  deny: number;
+  always: number;
+  grant: number;
+  revoke: number;
+  auto: number;
+  firstAt: IsoUtc | null;
+  lastAt: IsoUtc | null;
+}
+
+export interface ApprovalAuditRollup {
+  bySubject: ApprovalAuditBucket[];
+  byDay: ApprovalAuditDay[];
+  totals: ApprovalAuditTotals;
 }
 
 /** 插件页面桥 `sessions` 键的返回项：只有元数据，没有消息内容，也没有 `meta`。 */
@@ -282,9 +319,44 @@ export interface PluginCommandsView {
   pluginAvailable: boolean;
 }
 
-/** `GET /api/plugins/{id}/hooks`：清单里声明的钩子（名字 + 中文说明）。 */
-export interface PluginHookInfo {
+/**
+ * 钩子能读到的 payload 字段白名单（`[[hooks]] reads` / `writes`）。
+ *
+ * `plugin.config` / `plugin.kv` 不是 payload 字段，是插件一直能读的自家配置与 KV，
+ * 所以每个钩子点都能声明它们。
+ */
+export type PluginHookField =
+  | 'tool.name'
+  | 'tool.args'
+  | 'tool.result'
+  | 'turn.text'
+  | 'turn.note'
+  | 'session.id'
+  | 'plugin.config'
+  | 'plugin.kv';
+
+/** `gate` 会拦截（宿主采纳 deny）；`notify` 只通知，返回值被忽略。 */
+export type PluginHookKind = 'gate' | 'notify';
+
+/**
+ * 钩子的声明面：市场条目与插件页用它渲染
+ * 「钩子 · 工具调用前（拦截）· 读工具名与参数」。
+ *
+ * `title` / `kind` 由钩子点推导，`description` 来自清单（可能没写）；
+ * 声明与实际能力不符时服务端只给 lint 警告，不阻止加载——这是透明度，不是安全边界。
+ */
+export interface PluginHookDetail {
   name: string;
+  title: string;
+  kind: PluginHookKind;
+  description: string | null;
+  reads: string[];
+  writes: string[];
+}
+
+/** `GET /api/plugins/{id}/hooks`：清单里声明的钩子（声明面 + 旧字段 `label`）。 */
+export interface PluginHookInfo extends PluginHookDetail {
+  /** `title` 的旧名，0.34 之前只有 `name` / `label`。 */
   label: string;
 }
 
@@ -365,6 +437,8 @@ export interface MarketEntry {
   pages: string[];
   /** 订阅的钩子名（安装前可见）。 */
   hooks: string[];
+  /** 钩子的声明面（它做什么、读什么、能不能拦）。老索引没有这个字段。 */
+  hookDetails?: PluginHookDetail[];
   minLumen: string | null;
   sha256: string;
   path: string;

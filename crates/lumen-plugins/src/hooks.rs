@@ -147,6 +147,103 @@ impl HookPoint {
             .collect::<Vec<_>>()
             .join(" / ")
     }
+
+    /// 中文名：市场条目与插件页直接展示这个。
+    pub fn label(self) -> &'static str {
+        match self {
+            HookPoint::ToolBefore => "工具调用前",
+            HookPoint::ToolAfter => "工具调用后",
+            HookPoint::TurnBefore => "回合开始前",
+            HookPoint::TurnAfter => "回合结束后",
+        }
+    }
+
+    /// 这个点**实际**能不能拦：只有 `tool.before` 的 `deny` 会被采纳。
+    ///
+    /// 清单里的 `kind` 只是作者的声明；宿主永远按这个函数决定是否拦截
+    /// （见 `docs/features/plugin-hook-contract.md`）。
+    pub fn can_deny(self) -> bool {
+        matches!(self, HookPoint::ToolBefore)
+    }
+
+    /// 实际能力：`gate`（会拦）/ `notify`（返回值被忽略）。
+    pub fn kind(self) -> &'static str {
+        if self.can_deny() {
+            "gate"
+        } else {
+            "notify"
+        }
+    }
+
+    /// 这个点能读到的 payload 字段（[`ALWAYS_READS`] 对所有点都成立）。
+    ///
+    /// 字段名与 [`before_payload`] / [`after_payload`] / [`turn_before_payload`] /
+    /// [`turn_after_payload`] 里真正塞进去的键一一对应，不含「将来可能有」的东西。
+    pub fn reads(self) -> &'static [&'static str] {
+        match self {
+            HookPoint::ToolBefore => &["tool.name", "tool.args", "session.id"],
+            HookPoint::ToolAfter => &["tool.name", "tool.args", "tool.result", "session.id"],
+            HookPoint::TurnBefore => &["turn.text", "session.id"],
+            // `turn.after` 的 payload 里是 `assistantPreview`，白名单里没有对应的字段名，
+            // 所以这个点只能声明 `session.id`（回复预览读得到，但声明不出来）。
+            HookPoint::TurnAfter => &["session.id"],
+        }
+    }
+
+    /// 这个点能改写的宿主状态。
+    ///
+    /// 只有 `turn.before` 能贡献一条 `note`；其余点的返回值被宿主丢弃，
+    /// `tool.before` 的 `deny` 是「否决」而不是「改写」，所以也不算写。
+    pub fn writes(self) -> &'static [&'static str] {
+        match self {
+            HookPoint::TurnBefore => &["turn.note"],
+            _ => &[],
+        }
+    }
+}
+
+/// 清单里 `kind` 的两个取值。
+pub const HOOK_KINDS: [&str; 2] = ["gate", "notify"];
+
+/// `reads` / `writes` 允许出现的字段名。
+///
+/// 这是一张**透明度**白名单，不是安全边界：写错只会被 lint 与加载日志指出来，
+/// 宿主能塞给插件的仍然只有 payload 里那几个键。
+pub const HOOK_FIELDS: [&str; 8] = [
+    "tool.name",
+    "tool.args",
+    "tool.result",
+    "turn.text",
+    "turn.note",
+    "session.id",
+    "plugin.config",
+    "plugin.kv",
+];
+
+/// 任何钩子点都能碰到的东西：插件自己的配置与键值（受能力授权约束，与钩子点无关）。
+pub const ALWAYS_READS: [&str; 2] = ["plugin.config", "plugin.kv"];
+
+/// 字段名是否在白名单里（大小写敏感，与 [`HOOK_FIELDS`] 逐字比对）。
+pub fn field_known(field: &str) -> bool {
+    let field = field.trim();
+    HOOK_FIELDS.contains(&field)
+}
+
+/// `kind` 的中文说法：`gate` → 拦截，`notify` → 通知。
+pub fn kind_label(kind: &str) -> &'static str {
+    if kind.trim() == "gate" {
+        "拦截"
+    } else {
+        "通知"
+    }
+}
+
+/// 钩子点的中文名；未知名字原样返回（老清单/手写索引不该因此崩）。
+pub fn label(name: &str) -> String {
+    match HookPoint::parse(name) {
+        Some(point) => point.label().to_string(),
+        None => name.trim().to_string(),
+    }
 }
 
 impl std::fmt::Display for HookPoint {

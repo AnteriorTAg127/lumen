@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, ApprovalAuditEvent, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -86,12 +86,24 @@ function saveMemory(input: MemoryInput, id = input.id ?? makeId('mem_'), isUpdat
 const tools = () => [...clone(builtinTools), ...db.plugins.filter(plugin => plugin.enabled).flatMap(plugin => clone(plugin.tools))];
 /** 离线演示：hello 插件声明了 tool.before，设置页能直接看到「工具调用前」徽标。 */
 const demoPluginHooks: Record<string, string[]> = { hello: ['tool.before'] };
+/** 离线演示：钩子的声明面（description / kind / reads / writes），形状对齐 `GET /api/plugins` 的 hookDetails。 */
+export const demoPluginHookDetails: Record<string, PluginHookDetail[]> = {
+  hello: [{
+    name: 'tool.before',
+    title: '工具调用前',
+    kind: 'gate',
+    description: '每次工具调用前看一眼工具名与参数，命中只读白名单以外的写操作就拒绝。',
+    reads: ['tool.name', 'tool.args', 'session.id'],
+    writes: [],
+  }],
+};
 /** 离线演示：清单里的 permissions 是能力白名单数组（见 crates/lumen-store/src/plugins.rs），mock 种子数据里是 {}，这里归一。 */
 const demoPluginPermissions: Record<string, string[]> = { hello: ['kv', 'log'] };
 /** 老数据没有 hooks / permissions 字段：这里补齐成线上契约的形状（hooks 永不为 null，permissions 是字符串数组）。 */
 const normalizePlugin = <T extends PluginInfo>(plugin: T): T => ({
   ...plugin,
   hooks: plugin.hooks ?? demoPluginHooks[plugin.id] ?? [],
+  hookDetails: plugin.hookDetails ?? demoPluginHookDetails[plugin.id] ?? [],
   permissions: Array.isArray(plugin.permissions) ? plugin.permissions : demoPluginPermissions[plugin.id] ?? [],
 });
 /**
@@ -243,6 +255,25 @@ const mockAuditToolSeed = (): ApprovalAuditEvent[] => {
   ];
 };
 
+/** 演示模式的全部审计事件：工具审批样例 + 插件授权镜像，按时间倒序。 */
+const allAuditEvents = (): ApprovalAuditEvent[] => {
+  const events: ApprovalAuditEvent[] = [...mockAuditToolSeed()];
+  for (const [pluginId, state] of pluginGrantState) {
+    for (const event of state.events) {
+      events.push({
+        id: event.id, kind: 'plugin', subject: `${pluginId}:${event.capability}`, action: event.action,
+        actor: event.action === 'auto' ? 'system' : 'user', at: event.at, sessionId: null,
+        note: event.action === 'auto' ? '默认授予' : '页面授权',
+        meta: JSON.stringify({ pluginId, capability: event.capability }),
+      });
+    }
+  }
+  return events.sort((a, b) => b.at.localeCompare(a.at) || b.id - a.id);
+};
+
+const bucketTotal = (bucket: ApprovalAuditBucket): number =>
+  bucket.allow + bucket.deny + bucket.always + bucket.grant + bucket.revoke + bucket.auto;
+
 export const mock = {
   meta: (): Meta => ({ name: 'lumen', version: '0.1.0 (Mock)', features: { wasmPlugins: true, contextManagement: true },
     counts: { sessions: db.sessions.length, memories: db.memory.length, plugins: db.plugins.length, providers: db.providers.length }, toolCount: tools().length }),
@@ -334,23 +365,54 @@ export const mock = {
   },
   toolLogs: mockLogs, stats, sessionStats, cancel: mockCancel, approvals: mockApprovals, decideApproval: mockResolve,
   /** 统一审批日志：插件授权来自演示状态，工具审批给两条固定样例。 */
-  audit: (options: { kind?: 'tool' | 'plugin'; sessionId?: string; limit?: number } = {}): ApprovalAuditEvent[] => {
-    const events: ApprovalAuditEvent[] = [...mockAuditToolSeed()];
-    for (const [pluginId, state] of pluginGrantState) {
-      for (const event of state.events) {
-        events.push({
-          id: event.id, kind: 'plugin', subject: `${pluginId}:${event.capability}`, action: event.action,
-          actor: event.action === 'auto' ? 'system' : 'user', at: event.at, sessionId: null,
-          note: event.action === 'auto' ? '默认授予' : '页面授权',
-          meta: JSON.stringify({ pluginId, capability: event.capability }),
-        });
-      }
-    }
-    return events
+  audit: (options: { kind?: 'tool' | 'plugin'; sessionId?: string; subject?: string; limit?: number } = {}): ApprovalAuditEvent[] => allAuditEvents()
+    .filter(event => !options.kind || event.kind === options.kind)
+    .filter(event => !options.sessionId || event.sessionId === options.sessionId)
+    .filter(event => !options.subject || event.subject === options.subject)
+    .slice(0, options.limit ?? 100),
+  /** 聚合视图的离线版：和 `lumen-store::audit_rollup` 同样的形状与排序。 */
+  auditSummary: (options: { kind?: 'tool' | 'plugin'; subject?: string; sessionId?: string; days?: number } = {}): ApprovalAuditRollup => {
+    const events = allAuditEvents()
       .filter(event => !options.kind || event.kind === options.kind)
       .filter(event => !options.sessionId || event.sessionId === options.sessionId)
-      .sort((a, b) => b.at.localeCompare(a.at) || b.id - a.id)
-      .slice(0, options.limit ?? 100);
+      .filter(event => !options.subject || event.subject === options.subject);
+    const buckets = new Map<string, ApprovalAuditBucket>();
+    for (const event of events) {
+      const bucket = buckets.get(event.subject) ?? {
+        subject: event.subject, kind: event.kind, allow: 0, deny: 0, always: 0,
+        grant: 0, revoke: 0, auto: 0, lastAt: event.at,
+      };
+      bucket[event.action] += 1;
+      if (event.at > bucket.lastAt) bucket.lastAt = event.at;
+      buckets.set(event.subject, bucket);
+    }
+    const bySubject = [...buckets.values()]
+      .sort((left, right) => bucketTotal(right) - bucketTotal(left) || left.subject.localeCompare(right.subject))
+      .slice(0, 100);
+    const days = Math.min(90, Math.max(1, options.days ?? 14));
+    const today = new Date();
+    const byDay = Array.from({ length: days }, (_, index) => {
+      const point = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - (days - 1 - index)));
+      const day = point.toISOString().slice(0, 10);
+      const rows = events.filter(event => event.at.slice(0, 10) === day);
+      return { day, count: rows.length, deny: rows.filter(event => event.action === 'deny').length };
+    });
+    const at = events.map(event => event.at).sort();
+    return {
+      bySubject,
+      byDay,
+      totals: {
+        total: events.length,
+        allow: events.filter(event => event.action === 'allow').length,
+        deny: events.filter(event => event.action === 'deny').length,
+        always: events.filter(event => event.action === 'always').length,
+        grant: events.filter(event => event.action === 'grant').length,
+        revoke: events.filter(event => event.action === 'revoke').length,
+        auto: events.filter(event => event.action === 'auto').length,
+        firstAt: at[0] ?? null,
+        lastAt: at.at(-1) ?? null,
+      },
+    };
   },
   memories: () => clone(db.memory),
   createMemory: (input: MemoryInput) => saveMemory(input),
@@ -462,7 +524,7 @@ export const mock = {
       currentVersion: '0.13.0',
       signature,
       plugins: [
-        { id: 'hello', name: '问候插件', version: '0.1.0', description: '演示插件', author: 'lumen', permissions: ['log'], tools: 1, pages: [], hooks: [], minLumen: null, sha256: '', path: 'hello', installed: db.plugins.some(item => item.id === 'hello'), installedVersion: db.plugins.find(item => item.id === 'hello')?.version ?? null, hasUpdate: false, compatible: true, signed: true, trust, trustKeyPrefix: signature.trustKeyPrefix, dependencies: {} as Record<string, string>, missingDependencies: [] },
+        { id: 'hello', name: '问候插件', version: '0.1.0', description: '演示插件', author: 'lumen', permissions: ['log'], tools: 1, pages: [], hooks: ['tool.before'], hookDetails: demoPluginHookDetails.hello, minLumen: null, sha256: '', path: 'hello', installed: db.plugins.some(item => item.id === 'hello'), installedVersion: db.plugins.find(item => item.id === 'hello')?.version ?? null, hasUpdate: false, compatible: true, signed: true, trust, trustKeyPrefix: signature.trustKeyPrefix, dependencies: {} as Record<string, string>, missingDependencies: [] },
         { id: 'needy', name: '缺依赖演示', version: '0.3.0', description: '依赖 base-tools，但本机没装', author: 'lumen', permissions: [], tools: 0, pages: [], hooks: [], minLumen: null, sha256: '', path: 'needy', installed: false, installedVersion: null, hasUpdate: false, compatible: true, signed: true, trust, trustKeyPrefix: signature.trustKeyPrefix, dependencies: { 'base-tools': '>=0.2.0' }, missingDependencies: ['base-tools >=0.2.0（当前未安装）'] },
         { id: 'future', name: '未来插件', version: '9.0.0', description: '需要更新的宿主机', author: 'lumen', permissions: [], tools: 0, pages: [], hooks: [], minLumen: '99.0.0', sha256: '', path: 'future', installed: false, installedVersion: null, hasUpdate: false, compatible: false, signed: true, trust, trustKeyPrefix: signature.trustKeyPrefix, dependencies: {} as Record<string, string>, missingDependencies: [] },
       ],

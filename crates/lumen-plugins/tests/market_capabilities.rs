@@ -81,7 +81,14 @@ fn index_entry_carries_permissions_pages_hooks_and_dependencies() {
         ["overview", "settings-page"],
         "页面名要按清单顺序带出来"
     );
-    assert_eq!(entry.hooks, ["tool.before"]);
+    assert_eq!(
+        entry
+            .hooks
+            .iter()
+            .map(|hook| hook.name.as_str())
+            .collect::<Vec<_>>(),
+        ["tool.before"]
+    );
     assert_eq!(
         entry.dependencies.get("base").map(String::as_str),
         Some(">=0.2.0")

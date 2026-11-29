@@ -403,6 +403,14 @@ plugin.toml [[config]]  →  GET/PUT /api/plugins/{id}/config  →  设置页表
 `lumen plugin hooks list|try`、`POST /api/plugins/{id}/hooks/{point}/try` 会用默认 payload 真跑一次，
 返回 allow/deny、理由与耗时毫秒（CLI 在一次性临时库里执行，不碰数据目录）。
 
+钩子的**副作用面**也写进清单：`[[hooks]]` 新增可选的 `description`（≤200 字符）、`kind`（`gate`/`notify`）、
+`reads` / `writes`（白名单：`tool.name` / `tool.args` / `tool.result` / `turn.text` / `turn.note` /
+`session.id` / `plugin.config` / `plugin.kv`）。市场条目显示成一行「钩子 · 工具调用前（拦截）· 读：工具名 / 参数」，
+插件页展开 description 与读写标签；`kind` 与实际能力不符（例如 `tool.after` 标成 `gate`）进 lint 与加载日志，
+但**不阻止加载**——这是透明度，不是安全边界：能读什么、能不能拦始终由钩子点与能力授权决定。
+完整契约（每个钩子点的真实 payload、能做的动作、「试跑 ≠ 安全」）见
+[`plugin-hook-contract.md`](plugin-hook-contract.md)。
+
 ## 五、下一轮（按优先级）
 
 1. ~~**市场**~~：**已完成（0.13.0）**——仓库索引（`index.json`，含 wasm SHA-256 与 `min_lumen`）→ 设置页「插件市场」面板 → `POST /api/plugins/market/install` 按 id 校验后安装；清单新增 `repository`/`license`/`min_lumen`，加载阶段再拦一次版本不符的插件。远程下载已在 0.16.0 补上：`repo` 是 http(s) 时拉 `<repo>/index.json`，再逐文件取清单、wasm 与页面，落盘前用索引里的 sha256 校验。
