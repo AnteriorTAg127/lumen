@@ -1089,8 +1089,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 |
 | --- | --- | --- | --- |
-| `GET /api/plugins/{id}/config` | 读取配置项声明与当前值 | — | `{id, fields, values}`；`secret` 字段不进 `values`，只给 `hasValue` |
-| `PUT /api/plugins/{id}/config` | 保存配置 | `{values}` | `{id, values}`；未知键/类型不符 → 400 |
+| `GET /api/plugins/{id}/config` | 读取配置项声明与当前值 | — | `{id, fields, values}`；`fields[]` 每项是 `{key, kind, label, description, options, secret, default, hasValue, min, max, maxChars, maxBytes}`：`kind` 取 9 种之一，`min`/`max` 只对 `int`/`float` 有意义，`maxChars`（已按缺省 8000 / 硬顶 20000 算好）只对 `text` 给值、`maxBytes`（16 KiB / 硬顶 64 KiB）只对 `json` 给值，不适用的给 `null`；`secret` 字段不进 `values`，只给 `hasValue` |
+| `PUT /api/plugins/{id}/config` | 保存配置 | `{values}` | `{id, values}`；未知键 → 400 `插件 \`id\` 没有配置项 \`x\``；类型/范围不符 → 400 `配置项 \`hosts\` 需要 json（对象或数组），收到字符串`（文案指到字段）；`file` 按插件目录校验存在性与越界，`../x` 直接 400 |
 | `GET /api/plugins/{id}/config/history` | 配置的历史版本（新 → 旧） | — | `{id, versions:[{savedAt, file, keys, changed}]}`；`changed` 是相对上一版变化的键（首版为全部键），最多 20 版 |
 | `GET /api/plugins/{id}/config/history/{file}` | 读某一版配置 | `file` 取自列表 | `{id, file, savedAt, values}`；`secret` 字段掩码成 `••••`；文件名非法（含 `../`）或不在列表里 → 400 `bad_request` |
 | `POST /api/plugins/{id}/config/rollback` | 回滚到某一版：按当前清单校验后写回，并把自己记成一条新快照 | `{file}` | `{id, values, savedAt}`；`values` 里 `secret` 掩码成 `••••`；旧值过不了当前清单 → 400 `bad_request` |
@@ -1634,7 +1634,8 @@ fixture
 
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
 | --- | --- | --- | --- | --- |
-| `GET /api/audit` | 查审批与授权记录 | `kind`、`action`、`subject`、`sessionId`、`since`、`limit` | `ApprovalEvent[]` | 400 `bad_request`：`kind` / `action` / `since` 非法 |
+| `GET /api/audit` | 查审批与授权记录（数组，兼容老客户端） | `kind`、`action`、`subject`、`sessionId`、`since`、`limit` | `ApprovalEvent[]` | 400 `bad_request`：`kind` / `action` / `since` 非法 |
+| `GET /api/audit/page` | 游标分页的审批日志 | `kind`、`action`、`subject`、`sessionId`、`since`、`limit`、`cursor` | `{ items, nextCursor, total }` | 同上；`cursor` 须为整数 |
 | `GET /api/audit/summary` | 审批日志聚合视图 | `kind`、`action`、`subject`、`sessionId`、`since`、`days` | `AuditRollup` | 400 `bad_request`：`kind` / `action` / `since` 非法 |
 | `GET /api/audit/export` | 导出审批日志 | `format`、`kind`、`action`、`subject`、`sessionId`、`since` | JSON 或 CSV | 400 `bad_request`：`format` 不是 `json` / `csv`，或过滤条件非法 |
 
@@ -1645,6 +1646,8 @@ fixture
 | `sessionId` | string | 否 | 全部 | 工具审批所属会话；插件授权没有会话 |
 | `since` | string | 否 | 全部 | 时间下界：RFC3339 或 `YYYY-MM-DD`；SQL `at >= ?`，非法值 400 |
 | `limit` | number | 否 | 100 | 上限 500，按 `id` 倒序 |
+| `action` | string | 否 | 全部 | `allow` / `deny` / `always` / `grant` / `revoke` / `auto`；`/api/audit/page` 可用，`/api/audit` 不认 |
+| `cursor` | number | 否 | 第一页 | 仅 `/api/audit/page`：上一页最后一条的 `id`，下一页取 `id < cursor` |
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -1655,8 +1658,25 @@ fixture
 | `actor` | string | `user`；`auto` 默认授予为 `system` |
 | `at` | string | ISO-8601 UTC |
 | `sessionId` | string \| null | 工具审批的会话 |
+| `sessionTitle` | string \| null | `LEFT JOIN sessions` 的标题；会话已删或没有会话时为 `null` |
 | `note` | string \| null | 中文备注：允许一次 / 页面授权 / 默认授予 … |
-| `meta` | string \| null | JSON 字符串：`tool`、`callId`、`approvalId`、`pluginId`、`capability` 等 |
+| `meta` | string \| null | **原始** JSON 字符串：`tool`、`callId`、`approvalId`、`pluginId`、`capability` 等；原样保留 |
+| `metaView` | object | `meta` 的只读派生，字段见下表 |
+
+`metaView` 解析规则：已知键且类型是字符串才填；`source` 翻成
+`页面授权` / `CLI 授权` / `默认授予`；`arguments` 压成一行、超 120 字符截断，
+只有 `argumentsBytes` 时显示 `{…} N 字节`（`argumentsTruncated` 为真再补「已截断」）。
+认不出的键和类型不对的已知键进 `rawKeys`（排序，不丢弃）；`meta` 不是 JSON 对象时
+`rawInvalid=true`，其它字段为空。
+
+| `metaView` 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `tool` / `callId` / `mode` / `approvalId` | string \| null | 工具审批的已知键 |
+| `capability` / `pluginId` | string \| null | 插件授权的已知键 |
+| `grantedAtNote` | string \| null | 由 `source` 翻译的授权来源 |
+| `argumentsPreview` | string \| null | 参数的一行预览或字节数摘要 |
+| `rawKeys` | string[] | 未解析的键，排序后保留 |
+| `rawInvalid` | boolean | `meta` 不是 JSON 对象 |
 
 ```json
 [
@@ -1668,11 +1688,46 @@ fixture
     "actor": "user",
     "at": "2026-11-30T03:20:11.412Z",
     "sessionId": null,
+    "sessionTitle": null,
     "note": "页面授权",
-    "meta": "{\"pluginId\":\"netdemo\",\"capability\":\"http\",\"source\":\"api\"}"
+    "meta": "{\"pluginId\":\"netdemo\",\"capability\":\"http\",\"source\":\"api\"}",
+    "metaView": {
+      "tool": null,
+      "argumentsPreview": null,
+      "callId": null,
+      "mode": null,
+      "approvalId": null,
+      "capability": "http",
+      "pluginId": "netdemo",
+      "grantedAtNote": "页面授权",
+      "rawKeys": [],
+      "rawInvalid": false
+    }
   }
 ]
 ```
+
+`GET /api/audit` 的数组形状是 0.36.0 的兼容承诺：只是每项多了 `sessionTitle` 与
+`metaView`，老客户端按原字段读不受影响；它不认 `cursor`（传了 400），需要翻页请用
+`/api/audit/page`。
+
+#### 游标分页
+
+`GET /api/audit/page?limit=3&cursor=123` 返回一页并带上过滤后的总数：
+
+```json
+{
+  "items": [ { "id": 120, "kind": "tool", "subject": "shell", "sessionTitle": "审批详情联调", "metaView": { "tool": "shell", "argumentsPreview": "{\"cmd\":\"echo hi\"}", "rawKeys": [], "rawInvalid": false } } ],
+  "nextCursor": 118,
+  "total": 8
+}
+```
+
+- `cursor` 是上一页最后一条的 `id`；SQL 在过滤条件后追加 `AND a.id < ?`，仍按
+  `id DESC` 取 `limit` 条（内部多取一条只用于判断 `nextCursor`）；
+- `nextCursor=null` 表示到底；`total` 是**过滤后**的总条数，翻页时保持不变；
+- 列表页「加载更多」就是带 `nextCursor` 再请求一次，并在列表头显示
+  「已加载 N / 共 M 条」。
 
 #### 聚合视图
 

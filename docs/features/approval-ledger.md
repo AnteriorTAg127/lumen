@@ -117,6 +117,72 @@ WHERE id NOT IN (SELECT id FROM approval_events ORDER BY id DESC LIMIT 5000);
 返回 `ApprovalEvent` 数组，字段与库一致（camelCase）。
 `openapi.rs` 已登记，`crates/lumen-api/tests/openapi.rs` 的 op / path 计数同步 +1。
 
+## 一行记录怎么读
+
+数组里的每一项仍是 `ApprovalEvent`，但直接读 `meta` 只是一串 JSON。0.36.0 起每项多两个
+**只读派生字段**，原始 `meta` 一个字节都不改：
+
+- `sessionTitle`：`LEFT JOIN sessions` 得到的会话标题。会话还在时是标题，会话被删或本来
+  就没有会话时是 `null`；`sessionId` 本身不受影响，历史仍在。
+- `metaView`：`AuditMetaView`，把 `meta` 里认识的键翻成字段：
+
+| 字段 | 来源键 | 规则 |
+| --- | --- | --- |
+| `tool` / `callId` / `mode` / `approvalId` | 同名键 | 只接受字符串；类型不对进 `rawKeys` |
+| `capability` / `pluginId` | 同名键 | 插件授权的对象与能力 |
+| `grantedAtNote` | `source` | `api` → 页面授权，`cli` → CLI 授权，`auto` → 默认授予，其它原样 |
+| `argumentsPreview` | `arguments` 或 `argumentsBytes` | 有 `arguments` 就压成一行 JSON、超过 120 字符截断加 `…`；只有字节数时显示 `{…} N 字节`，被截断再补 `（已截断）` |
+| `rawKeys` | 其余键 | 不认识的键、以及类型不对的已知键，排序后保留，**不丢弃** |
+| `rawInvalid` | — | `meta` 不是 JSON 对象（含解析失败）时为 `true`，此时其它字段为空，原始串仍可读 |
+
+前端只在展开一行时才显示原始 JSON：`kind=tool` 读成「工具 `shell` · 参数 `{…}`」，
+`kind=plugin` 读成「能力 `http` · `netdemo`」；会话列优先显示标题（截断 24 字符，
+`title` 给全名），没有标题才回落 `sessionId` 前 12 位。
+
+派生放在 store 的 `AuditMetaView::from_meta`，而不是 `row_to_event` 里：列表、单条、
+导出可以各自决定要不要 `metaView`，解析规则也只有一处。
+
+## 游标分页
+
+`GET /api/audit` 为了兼容 0.36.0 的老客户端**保持数组形状**（只是每项多了上面两个字段）。
+真分页走新接口：
+
+`GET /api/audit/page?kind=&action=&subject=&sessionId=&since=&limit=&cursor=`
+
+- 过滤参数与 `/api/audit` 同一套，另加 `action`（`allow` / `deny` / …，用于「只看被拒绝」）；
+- `cursor` 是上一页最后一条的 `id`，不传表示第一页；
+- `limit` 默认 100、上限 500；
+- 返回 `{ items, nextCursor, total }`：`total` 是**过滤后**的总条数，`nextCursor` 为 `null`
+  表示到底。
+
+SQL 就是「同一组 AND 再加一条严格小于」：
+
+```sql
+SELECT a.id, a.kind, a.subject, a.action, a.actor, a.at, a.session_id, s.title, a.note, a.meta
+FROM approval_events a
+LEFT JOIN sessions s ON s.id = a.session_id
+WHERE 1 = 1
+  /* AND a.kind = ? AND a.action = ? AND a.subject = ? AND a.session_id = ? AND a.at >= ? */
+  AND a.id < ?                    -- 只有带 cursor 时才有这一条
+ORDER BY a.id DESC
+LIMIT ?;                          -- 传 limit + 1，多取一条只用来判断还有没有下一页
+
+SELECT COUNT(*) FROM approval_events a WHERE 1 = 1 /* 同一组 AND，不含 cursor */;
+```
+
+`nextCursor` 取本页最后一条的 id（多取的第 `limit + 1` 条不返回）。证明「不重不漏」：
+
+1. `id` 是自增主键、唯一且只增，排序键与游标键是同一个，翻页不会因为时间相同而抖动；
+2. 下一页条件是 `a.id < cursor`（严格小于），上一页已返回的 id 不可能再出现，**不重**；
+3. 页与页之间没有其它条件，所有 `id < 第一页首条` 的记录会按 `limit` 逐段取完，
+   直到 `nextCursor = null`，**不漏**；
+4. 翻页期间新写入的事件 id 更大，只会落在下次刷新的第一页之前，不会插进已翻过的页；
+5. 保留策略只裁最老的记录（`id` 最小的一端）。如果翻页过程中发生了裁剪，被裁掉的是
+   尚未读到的尾部，此时 `total` 会变小——这是「只保留最近 5000 条」的预期语义，不是重复。
+
+store 测试 `cursor_pages_are_disjoint_and_complete` 用 7 条记录、`limit=3` 跑完整条链，
+断言页大小为 `[3, 3, 1]`、并集正好是全部 7 个 id、且 `BTreeSet` 去重后长度不变。
+
 ## 聚合视图
 
 列表只能一条条看，回答不了「哪个插件申请过最多授权」「哪个工具最常被拒绝」
@@ -141,8 +207,8 @@ SELECT subject, MAX(kind),
        SUM(CASE WHEN action = 'revoke' THEN 1 ELSE 0 END) AS revoke,
        SUM(CASE WHEN action = 'auto'   THEN 1 ELSE 0 END) AS auto,
        MAX(at) AS last_at
-FROM approval_events
-WHERE 1 = 1 /* AND kind = ? AND action = ? AND subject = ? AND session_id = ? AND at >= ? */
+FROM approval_events a
+WHERE 1 = 1 /* AND a.kind = ? AND a.action = ? AND a.subject = ? AND a.session_id = ? AND a.at >= ? */
 GROUP BY subject
 ORDER BY COUNT(*) DESC, subject ASC
 LIMIT 100;
@@ -150,9 +216,9 @@ LIMIT 100;
 -- 按天：先套同一组过滤，再按 UTC 日期分组
 SELECT substr(at, 1, 10) AS day, COUNT(*),
        SUM(CASE WHEN action = 'deny' THEN 1 ELSE 0 END) AS deny
-FROM approval_events
+FROM approval_events a
 WHERE 1 = 1 /* 同一组 AND 条件 */
-  AND substr(at, 1, 10) >= ?          -- 窗口第一天
+  AND substr(a.at, 1, 10) >= ?          -- 窗口第一天
 GROUP BY day
 ORDER BY day ASC;
 
@@ -161,7 +227,7 @@ SELECT COUNT(*),
        SUM(CASE WHEN action = 'allow' THEN 1 ELSE 0 END),
        /* deny / always / grant / revoke / auto 同理 */
        MIN(at), MAX(at)
-FROM approval_events
+FROM approval_events a
 WHERE 1 = 1 /* 同一组 AND 条件 */;
 ```
 
@@ -197,11 +263,16 @@ lumen audit --summary --days 7 --json
 - kind chip（全部 / 工具 / 插件）+ 会话输入框；
 - 时间预设：最近 1 小时 / 24 小时 / 7 天 / 全部，写进 `?since=`，可直接分享 `/audit?since=…`；
 - 导出：JSON / CSV 两个菜单项，沿用当前类型、对象、会话与时间过滤；
-- 列表六列：时间、类型、动作徽标、对象、会话、备注；插件对象链到 `/plugins?plugin=<pluginId>`，
-  工具有会话时链到 `/?session=<sessionId>`；
+- 列表六列：时间、类型、动作徽标、对象、会话、备注，行尾箭头展开详情；会话列显示标题
+  （截断 24 字符，`title` 给全名），没有标题回落 `sessionId` 前 12 位；
+  插件对象链到 `/plugins?plugin=<pluginId>`，工具有会话时链到 `/?session=<sessionId>`；
+- 展开一行：工具读成「工具 `shell` · 参数 `{…}`」，插件读成「能力 `http` · `netdemo`」，
+  需要核对时再显示原始 `meta` JSON；
 - 动作颜色：`allow` 绿、`deny` 红、`always` 蓝，`grant` / `revoke` / `auto` 灰；
 - 空态：「还没有记录：工具审批与插件授权会出现在这里」；
-- 「加载更多」每次 +100，上限 500。
+- 「只看被拒绝」快捷 chip：服务端按 `action=deny` 过滤，写进 `?action=deny`，只影响下面的列表；
+- 游标分页：「加载更多」按 `nextCursor` 追加（默认每页 50，可用 `?limit=` 调），
+  列表头显示「已加载 N / 共 M 条」。
 
 侧栏入口在「回合轨迹」之后，图标 `ScrollText`。
 

@@ -42,7 +42,7 @@ Lumen 的插件是 wasm（`wasmi` 解释执行、能力白名单），形态更�
 ```toml
 [[config]]
 key = "api_key"
-kind = "string"        # string | number | boolean | select
+kind = "string"        # 9 种 kind，见下表
 label = "API Key"
 description = "去服务商控制台创建"
 secret = true          # 读接口不回显，只回 hasValue
@@ -52,15 +52,60 @@ key = "mode"
 kind = "select"
 default = "fast"
 options = ["fast", "thorough"]
+
+[[config]]
+key = "prompt"
+kind = "text"
+max_chars = 8000       # 可选，缺省 8000，硬顶 20000
+
+[[config]]
+key = "retries"
+kind = "int"
+min = 1
+max = 5
+
+[[config]]
+key = "ratio"
+kind = "float"
+min = 0.0
+max = 1.0
+
+[[config]]
+key = "hosts"
+kind = "json"
+max_bytes = 16384      # 可选，缺省 16 KiB，硬顶 64 KiB
+
+[[config]]
+key = "template"
+kind = "file"          # 插件目录内的相对路径
 ```
+
+九种 kind 一律「声明—校验—默认值」三件事齐全，缺一样就是清单错误或 lint 警告：
+
+| kind | 值 | 校验 | 默认值 | 界面控件 | 上限 |
+| --- | --- | --- | --- | --- | --- |
+| `string` | 字符串 | 是字符串 | `""` | 单行输入（secret 用 password） | — |
+| `text` | 字符串，换行原样保留 | 字符数 ≤ `max_chars` | `""` | 6 行 textarea，显示「已用 / 上限」 | 缺省 8000，硬顶 20000 |
+| `number` | JSON number | 是数字 | `0` | `input[type=number]` | — |
+| `int` | `i64`（`1.0` 不算整数） | 整数 + `min`/`max` | `0`，被 `min` 夹住时取 `min` | number，`step=1`、带 min/max | — |
+| `float` | `f64`（整数输入按 f64 存） | 数字 + `min`/`max` | `0`（受 `min` 限制） | number，`step=any` | — |
+| `boolean` | 布尔 | 是布尔 | `false` | checkbox | — |
+| `select` | 字符串 | 必须在 `options` 里 | `options[0]` | 下拉 | — |
+| `json` | 对象或数组 | 顶层只能是 object/array，且 `serde_json` 序列化后 ≤ `max_bytes` | `{}`（声明的 `default` 不合格也退回 `{}`） | 等宽 textarea + 实时校验，不合法时红框并禁用保存 | 缺省 16 KiB，硬顶 64 KiB |
+| `file` | 字符串（相对插件目录的路径） | 存在、是文件、`canonicalize` 后仍在插件目录内、≤ 2 MiB | `""`（表示没选） | 文本输入 + 页面文件候选（`datalist`） | 2 MiB |
+
+`file` 为什么只做「相对路径」而不是文件选择器：宿主只有 `GET /api/plugins/{id}/pages` 这一个枚举口子，
+它列出的是插件声明的页面（`[[pages]].entry`）。为配置项新开一个「列任意目录」的接口，等于把
+插件目录变成可浏览的文件系统；而 `file` 要的只是「插件自己带的一个资源」。所以候选列表最多给到
+页面文件，其余靠用户手写相对路径——写错在保存时就被 `manifest.rs` 的纯函数挡下（见 `save_values_in`）。
 
 | 层 | 文件 | 内容 |
 | --- | --- | --- |
-| 声明与校验 | `crates/lumen-plugins/src/manifest.rs` | `PluginConfigField`、`CONFIG_KINDS`、`MAX_CONFIG_FIELDS = 32`；查重、kind 白名单、select 必须有 options、默认值自检 |
-| 取值 | 同上 | `config_dir(data_dir)`、`load_values`、`save_values`（按清单校验、补默认值、拒绝未知键、`tmp + rename` 原子写） |
-| 接口 | `crates/lumen-api/src/routes/plugins.rs` | `GET /api/plugins/{id}/config`（fields + values；secret 只给 `hasValue`）、`PUT` 校验后落盘；未知插件 404、非法 id 400 |
-| 测试 | `crates/lumen-plugins/tests/config_schema.rs` | 3 例：默认值与 secret、重复 key / 坏 kind / select 缺 options、保存+读回+类型错误+未知键 |
-| 宿主表单 | `web/src/components/settings/PluginsSettings.tsx` | 每个插件一段「插件配置」抽屉：按 `kind` 渲染 string/number/boolean/select，secret 用 password + 「已保存，留空表示不修改」占位，保存只提交改动过的密钥 |
+| 声明与校验 | `crates/lumen-plugins/src/manifest.rs` | `PluginConfigField`（含 `min`/`max`/`max_chars`/`max_bytes`）、`CONFIG_KINDS`（9 种）、`MAX_CONFIG_FIELDS = 32`；查重、kind 白名单、select 必须有 options、`declaration_error()` 拒绝自相矛盾的声明（`max_chars` 超硬顶、`min > max`、给非数字 kind 写 `min`）、默认值自检 |
+| 取值 | 同上 | `config_dir(data_dir)`、`load_values`、`save_values`（只做形状校验，3 参，签名未变）、`save_values_in`（多一个插件目录，`file` 才有存在性与越界检查）；都补默认值、拒绝未知键、`tmp + rename` 原子写 |
+| 接口 | `crates/lumen-api/src/routes/plugins.rs` | `GET /api/plugins/{id}/config`（fields 带 `kind`/`min`/`max`/`maxChars`/`maxBytes`/`options` + values；secret 只给 `hasValue`）、`PUT` 走同一套 `check`、`file` 用 `save_values_in` 传真实插件目录；未知插件 404、非法 id 400 |
+| 测试 | `crates/lumen-plugins/tests/config_schema.rs`（14 例）、`crates/lumen-api/tests/plugin_config_api.rs`（1 例）、`crates/lumen-plugins/tests/lint.rs`（15 例） | 默认值与 secret；text 超长、int 拒 `1.5`、float 收整数、json 非对象/数组与超字节、file 越界与不存在；老四种 kind 行为逐字未变；API 的元数据字段与 400 文案；lint 的三条新警告 |
+| 宿主表单 | `web/src/components/settings/PluginsSettings.tsx` | 每个插件一段「插件配置」抽屉：按 `kind` 渲染 textarea / number（带 min/max/step）/ password / select / checkbox / 等宽 json 编辑框（实时校验，不合法禁用保存）/ file 路径框；secret 用「已保存，留空表示不修改」占位，保存只提交改动过的密钥 |
 | 注入插件 | `crates/lumen-plugins/src/{abi,runtime,host}.rs` | ABI op `config_get`（不需要能力）：`HostState.config` 在 `LoadedPlugin::open` 时由 `load_values` 合并默认值后注入；插件 `host_call("config_get", {})` 即得自己那份 JSON |
 
 实测（临时实例端口 7820，fixture 插件 `demo`）：
@@ -71,6 +116,16 @@ options = ["fast", "thorough"]
 - `GET /api/plugins/nope/config` → **404**
 - 前端实测（临时实例 7831，fixture 插件 `demo`）：设置页「插件」展开「插件配置」→ 4 个字段渲染为 password / select / number / checkbox；把 `mode` 改成 `thorough`、`api_key` 填 `sk-ui-1234` 后保存 → 页面提示「配置已保存，下次插件调用即生效」，`GET` 回读 `mode:"thorough"`、`api_key.hasValue:true` 且值不回显
 - 插件侧实测（`crates/lumen-plugins/tests/host.rs::plugin_reads_saved_config`）：`save_values` 写入 `{"greeting":"你好，世界"}`，WAT 插件调 `config_get` 读到该值，未设置的 `retries` 自动补默认 `3`
+
+九种 kind 的实测（临时实例 7905，fixture 插件 `kitchen`，九种 kind 一样一个）：
+
+- `GET /api/plugins/kitchen/config` 的 `fields`（节选，逐字）：`{"key":"prompt","kind":"text","maxChars":2000,"min":null,"max":null,"maxBytes":null,…}`、`{"key":"retries","kind":"int","min":1,"max":5,"default":1,…}`、`{"key":"ratio","kind":"float","min":0.0,"max":1.0,"default":0.0,…}`、`{"key":"hosts","kind":"json","maxBytes":4096,"default":{},…}`、`{"key":"template","kind":"file","default":"",…}`；用不上的元数据一律 `null`（`number` 没有 `min`/`max` 就是 `null`，不是 `0`）
+- `PUT {"values":{"retries":1.5}}` → **400** `{"error":"配置项 `retries` 需要整数，收到浮点数","code":"bad_request","detail":null}`
+- `PUT {"values":{"template":"../lumen.db"}}` → **400** `{"error":"配置项 `template` 是相对插件目录的路径，不能包含 `..`：`../lumen.db`","code":"bad_request","detail":null}`
+- `PUT {"values":{"hosts":"a,b"}}` → **400** `{"error":"配置项 `hosts` 需要 json（对象或数组），收到字符串","code":"bad_request","detail":null}`
+- `PUT {"values":{"template":"templates/nope.tpl"}}` → **400** `{"error":"配置项 `template` 指向的文件 `templates/nope.tpl` 不存在（相对插件目录 `…/plugins/kitchen`）","code":"bad_request","detail":null}`——路径是宿主自己拼的，不信任请求里的任何前缀
+- 合法保存（`prompt` 两行、`retries:3`、`ratio:1`、`hosts:{"a":["b"]}`、`template:"templates/prompt.tpl"`）→ 200；回读 `values` 里 `ratio` 已按 `f64` 存成 `1.0`、`prompt` 的换行原样保留、`template` 与 `api_key` 的 `hasValue` 都为 `true`
+- 前端（截图 `/tmp/config-kinds.png`）：`prompt` 是 6 行 textarea 并显示「49 / 2000 字符」，`timeout`/`retries`/`ratio` 是 `input[type=number]`（后两者带 min/max），`hosts` 写坏的 JSON 当场红框 +「不是合法 JSON：改好之前不能保存」，「保存配置」按钮同时置灰
 
 ## 四之三、插件页面：给界面，不给权限
 

@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.36.0-y13`，`cargo test --workspace` 521 passed、smoke 285 项、e2e 191 项（22 页），
+版本基线：`v0.37.0-z14`，`cargo test --workspace` 534 passed、smoke 295 项、e2e 198 项（23 页），
 Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 
 ## 一、初始目标（m00001）
@@ -151,3 +151,12 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 「多监控磁盘，别又弄炸了」 | 每轮收尾固定 `df -h` / `du -sh target`；0.30.0 回收嵌前端副本 41.3 GiB，0.33.0 又定位到 **cargo 1.100 把集成测试可执行文件堆在 `target/debug/build/<pkg>/<unit-hash>/out/`**（`lumen-api` 一度 8.5 G），一次 `find` 删掉后 39 G → 11 G；成因与命令写进 `docs/features/engineering.md §5` | `du -sh target`（现 6.8 G）、`df -h /` |
 | 「我安装了 cargo-clean-targets，target 限制 32G 内」 | 本机没有这个 bin，可用的是 `cargo target-gc scan/clean`；维持 ≤32 GiB 的既定顺序：①`find target/debug/build -maxdepth 5 -path "*/lumen-*/out/*" -type f -size +10M -delete`（回收测试二进制副本，最省事）②`rm -rf target/debug/incremental` ③按 crate `cargo clean -p` ④兜底 `cargo clean --profile dev`（release 保留） | `du -sh target`、`df -h /` |
 | 「不要什么事都自己干，子代理是个好东西」 | 自 m06206 起每轮 1–2 个子代理（`a6/deepseek-v4.1-flash-1017`），我只做接线、审 diff、跑门禁、提交；本轮两个子代理并行（指令参数模板 / 独立插件管理页），第三个在跑（插件页 e2e） | `docs/features/README.md` 的 M 表逐版可追溯 |
+
+## 九、0.37.0 的复核：这一轮补的两处「能查但读不懂」
+
+| 你的要求（原话要点） | 现在的状态 | 自己怎么验 |
+| --- | --- | --- |
+| 「参考 AstrBot 的管理模式」——配置项类型 | **九种 kind**（`string/text/number/int/float/boolean/select/json/file`）：多行文本带字数上限、整数拒 `1.0`、结构化 JSON 只收对象/数组且限字节、文件只收插件目录内相对路径（存在/是文件/不越界/≤2 MiB）；声明自相矛盾是清单硬错误，语义可疑只 lint 警告；老四种 kind 的清单一个字不用改 | `lumen plugin validate plugins/kinddemo`；设置页插件配置面板（`/settings` → 插件 → 展开配置） |
+| 「审批日志能查但读不懂」 | 一行记录现在有会话标题（`LEFT JOIN sessions`，**表不加外键**：会删/改历史）、摘要（工具名 + 参数预览 + 调用 id + 审批 id + 能力 + 插件 + source）、展开看原始 JSON；`GET /api/audit/page` 游标分页（不重不漏，`total` 实时），老 `/api/audit` 仍返回数组 | `/audit` 页「加载更多」与「已加载 N / 共 M 条」；`curl /api/audit/page?limit=3` |
+| 「多监控磁盘」 | 本轮 `target` 峰值 33 GiB → `scripts/target-budget.sh --enforce` 回收到 14 GiB；现在 11 GiB（根分区 20% 可用） | `du -sh target`、`df -h /` |
+| 「子代理是个好东西」 | 本轮两个子代理并行（配置类型 / 审计详情），我只做接线、审 diff、跑门禁与提交；新页面与接口的 e2e 断言由我自己补（远程市场） | `docs/features/README.md` 的 M42/M43 两行 |
