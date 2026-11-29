@@ -1077,6 +1077,7 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
 | --- | --- | --- | --- | --- |
 | `GET /api/plugins` | 插件列表 | — | `PluginInfo[]` | — |
+| `GET /api/commands` | 插件斜杠指令（发了就直接跑工具，不进模型） | — | `{items:[{name,description,plugin,tool}],pluginAvailable}`；按 `name` 升序，只含已启用的插件 | 服务里没装插件宿主时 `items:[]` 且 `pluginAvailable:false`，不返回 500 |
 | `GET /api/plugins/{id}` | 插件详情 | — | `PluginInfo` | 404 `not_found` |
 | `POST /api/plugins/scan` | 扫描插件目录 | — | `PluginInfo[]` | 见宿主错误 |
 | `POST /api/plugins/install` | 安装服务端本地插件 | `InstallBody` | `PluginInfo` | 400 `bad_request`/`config_error`；500 `io_error`/`internal_error`/`tool_error` |
@@ -1105,6 +1106,27 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `POST /api/plugins/validate` | 插件清单体检（只读目录，不安装、不写库） | `{dir}`；绝对路径，或相对 `data_dir` 的路径 | `{ok,id,version,toolCount,pageCount,configCount,issues:[{level,field,message}]}`；`level` 为 `error`/`warning`，有 `error` 仍返回 200 且 `ok:false`，目录不存在 → 400 `bad_request` |
 
 `PluginInfo.hooks` 列出清单里声明的钩子名：`tool.before` 在工具执行前调用、有权拒绝这次调用；`tool.after` 在之后通知、不影响结果。没有声明时是 `[]`（不是 `null`）。
+
+#### 清单里的 `[[commands]]`
+
+`plugin.toml` 多声明一段，`/hello 世界` 就变成「直接跑工具」的快捷方式：
+
+```toml
+[[tools]]
+name = "hello_greet"
+description = "向指定名字打招呼"
+
+[[commands]]
+name = "hello"            # 用户打 `/hello 世界`；`^[a-z][a-z0-9_-]{0,31}$`
+description = "打个招呼"   # 可选；composer 下拉里跟在名字后面
+tool = "hello_greet"      # 必须是同一个清单里已声明的工具
+```
+
+一个插件最多 16 条指令，指令名在插件内唯一、并且**全局唯一**：两个插件注册同名指令时按插件 id 字典序先到先得，后者被跳过并记一条 warn（不报错、不影响加载）。
+
+命中后宿主把参数原样交给工具：`{"text": "<`/hello` 之后的原文>", "args": ["世界"]}`——`args` 按空白切分，`text` 保留内部空白，怎么解释由插件决定。这一轮的事件与普通回合一致（`turn_started` → `message_created` → 文本 → `message_updated` → `usage` → `context_updated` → `turn_finished`），区别只有三处：`usage` 的 tokens 全 0、`providerId`/`modelId` 记成 `plugin-command`、跳过记忆抽取与自动折叠（没有模型输入可抽），`turn.after` 钩子照发。没命中的 `/foo 你好` 不算错误，整句原样进模型。
+
+CLI 等价：`lumen plugin commands [--json]`——与 `GET /api/commands` 同一份结果（只读目录扫描，不建库、不启动服务）。
 
 清单的 `[dependencies]` 声明「我需要哪些插件」：键是插件 id，值是 `*` / `>=1.2.3` / `=1.2.3` 三种约束之一（最多 16 条，不能依赖自己）。加载期依赖不满足的插件 `status="error"`、`lastError` 写「缺少依赖 `x >=1.2.3`（当前未安装）」，但仍出现在列表里；安装时依赖不满足会回滚刚落的目录。仓库索引条目的 `dependencies` 与清单一致，市场响应里另给 `missingDependencies`。
 

@@ -23,6 +23,8 @@ use crate::util;
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/plugins", get(list_plugins))
+        // 斜杠指令：`/hello` 这类不进模型的快捷方式（AstrBot「Star 注册命令」）
+        .route("/commands", get(list_commands))
         .route("/plugins/scan", post(scan_plugins))
         .route("/plugins/validate", post(validate_plugin_dir))
         .route("/plugins/export", get(export_plugins))
@@ -74,6 +76,22 @@ pub struct EnabledBody {
 /// `hooks` 在清单里是 `[[hooks]] name = "tool.before"`（对象数组），前端想直接渲染
 /// 「工具调用前 / 后」这类徽标，用压平后的字符串数组更省事；声明顺序保持清单顺序，
 /// 没有声明时是空数组。`PluginInfo` 在 lumen-core 里，本轮不动它的形状，所以在路由层补。
+/// `GET /api/commands`：已注册的斜杠指令（`{name, description, plugin, tool}`）。
+///
+/// 指令来自已加载且启用的插件，按名字升序、全局唯一（重名时插件 id 字典序先到先得）。
+/// 宿主没装插件时是空列表 + `pluginAvailable: false`——客户端据此隐藏下拉，而不是当 500 处理。
+async fn list_commands(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let items: Vec<Value> = state
+        .plugins
+        .commands()
+        .iter()
+        .map(|spec| spec.to_json())
+        .collect();
+    // `AppState` 里的插件宿主是必填字段，所以恒为 true；字段保留是为了让客户端
+    // 能区分「服务没插件系统」与「装了插件但没声明指令」。
+    Json(json!({ "items": items, "pluginAvailable": true }))
+}
+
 async fn list_plugins(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<Value>>> {
     let plugins = plugins_bridge::list(&state.plugins).await.api()?;
     let items = plugins

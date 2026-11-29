@@ -204,6 +204,22 @@ export interface PluginPageInfo {
   entry: string;
 }
 
+/** 一条插件斜杠指令：`/name 参数` 命中后直接跑 `tool`，一个模型请求都不发。 */
+export interface PluginCommandInfo {
+  name: string;
+  description: string;
+  /** 声明它的插件 id。 */
+  plugin: string;
+  /** 实际执行的插件工具名。 */
+  tool: string;
+}
+
+/** `GET /api/commands`：已注册指令 + 宿主是否可用（不可用时客户端隐藏下拉）。 */
+export interface PluginCommandsView {
+  items: PluginCommandInfo[];
+  pluginAvailable: boolean;
+}
+
 /** `GET /api/plugins/{id}/hooks`：清单里声明的钩子（名字 + 中文说明）。 */
 export interface PluginHookInfo {
   name: string;

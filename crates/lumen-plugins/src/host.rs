@@ -45,7 +45,7 @@ use lumen_core::config::AppConfig;
 use lumen_core::models::{PluginInfo, ToolSource, ToolSpec};
 use lumen_core::{time, Error, Result};
 use lumen_store::Store;
-use lumen_tools::ToolRegistry;
+use lumen_tools::{ToolOutput, ToolRegistry};
 
 use crate::abi::DbRuntime;
 use crate::manifest::{path_within, PluginManifest};
@@ -210,6 +210,101 @@ impl PluginHost {
     pub fn call_hook(&self, plugin_id: &str, hook: &str, args: Value) -> Result<Value> {
         self.inner.call_hook(plugin_id, hook, args)
     }
+
+    /// 已注册的斜杠指令，按指令名升序。
+    ///
+    /// 全局唯一性在这里判定：重名时按插件 id 字典序先到先得，后者被跳过并 warn，
+    /// 不报错——装了两个都叫 `/hello` 的插件时，先装的继续可用。
+    pub fn commands(&self) -> Vec<CommandSpec> {
+        let mut specs = collect_commands(&self.inner.loaded.read());
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs
+    }
+
+    /// 按名字执行一条指令；没注册这个指令返回 `None`（调用方按普通消息继续）。
+    ///
+    /// 参数以 `{"text": "<args 原文>", "args": [按空白切分的词]}` 交给工具；
+    /// 工具执行失败是 `Some(Err(..))`，不会吞成 `None`。
+    pub async fn run_command(&self, name: &str, args: &str) -> Option<Result<ToolOutput>> {
+        let spec = collect_commands(&self.inner.loaded.read())
+            .into_iter()
+            .find(|spec| spec.name == name)?;
+        let payload = command_payload(args);
+        let inner = Arc::clone(&self.inner);
+        let plugin_id = spec.plugin.clone();
+        let tool = spec.tool.clone();
+        // wasm 调用会 block_on 存储层，必须离开 tokio worker。
+        let joined =
+            tokio::task::spawn_blocking(move || inner.call_tool(&plugin_id, &tool, payload)).await;
+        Some(match joined {
+            Ok(Ok(value)) => Ok(ToolOutput::ok(
+                serde_json::to_string_pretty(&value).unwrap_or_default(),
+            )
+            .with_display(value)),
+            Ok(Err(err)) => Err(err),
+            Err(err) => Err(Error::tool(format!("插件指令 `/{name}` 执行失败：{err}"))),
+        })
+    }
+}
+
+/// 一条已注册的斜杠指令（AstrBot「Star 注册命令」的宿主侧视图）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// 指令名，不含前导 `/`。
+    pub name: String,
+    pub description: String,
+    /// 归属插件 id。
+    pub plugin: String,
+    /// 命中后执行的工具名。
+    pub tool: String,
+}
+
+impl CommandSpec {
+    /// API / CLI 的 JSON 形态：`{name, description, plugin, tool}`。
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "name": self.name,
+            "description": self.description,
+            "plugin": self.plugin,
+            "tool": self.tool,
+        })
+    }
+}
+
+/// 指令参数的统一形状：原文 + 按空白切分的词。
+fn command_payload(args: &str) -> Value {
+    serde_json::json!({
+        "text": args,
+        "args": args.split_whitespace().collect::<Vec<_>>(),
+    })
+}
+
+/// 收集已启用插件的指令，重名先到先得（插件 id 字典序）并 warn。
+fn collect_commands(loaded: &BTreeMap<String, Arc<LoadedPlugin>>) -> Vec<CommandSpec> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut specs = Vec::new();
+    for plugin in loaded.values() {
+        if !plugin.info.enabled {
+            continue;
+        }
+        for command in &plugin.manifest.commands {
+            if !seen.insert(command.name.clone()) {
+                tracing::warn!(
+                    plugin = %plugin.info.id,
+                    command = %command.name,
+                    "指令重名，按插件 id 字典序先到先得，本次跳过"
+                );
+                continue;
+            }
+            specs.push(CommandSpec {
+                name: command.name.clone(),
+                description: command.description.clone(),
+                plugin: plugin.info.id.clone(),
+                tool: command.tool.clone(),
+            });
+        }
+    }
+    specs
 }
 
 // ---------------------------------------------------------------------------

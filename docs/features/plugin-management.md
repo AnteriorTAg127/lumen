@@ -264,6 +264,79 @@ CLI config-set ├→ save_values ─→ 与上一版比较 → 变了才 append
 - `cargo test --workspace` 433 项；新增 `crates/lumen-plugins/tests/config_history.rs` 8 例：保存两次得 2 条、值不变不记、`changed` 首版为全部键后只列变化键、写 25 次只剩 20、回滚写回旧值并再记一条、`../x.json` 400、快照权限 600、回滚按当前清单校验；
 - smoke 263 项（原 260 + 3）：保存两次后 history ≥ 2 条、`GET .../history/{file}` 里 `api_key` 是 `••••`、回滚后 `GET /config` 的 `mode` 回到旧值。
 
+## 四之八、指令：不进模型的快捷方式
+
+钩子改的是「一次工具调用」，指令改的是「一整轮」。AstrBot 的 Star 可以注册命令，用户打
+`/hello` 就直接进插件函数；在 Lumen 里这件事被压到清单上——`[[commands]]` 指向本插件的一个工具，
+命中后宿主自己跑工具、自己写消息，**一个 provider 请求都不发**。
+
+```toml
+[[tools]]
+name = "hello_greet"
+description = "向指定名字打招呼"
+
+[[commands]]
+name = "hello"           # `^[a-z][a-z0-9_-]{0,31}$`，插件内唯一、宿主侧全局唯一
+description = "打个招呼"  # 可选；composer 下拉与 `GET /api/commands` 都用它
+tool = "hello_greet"     # 必须是本插件已声明的工具
+```
+
+### 为什么值得单独做一条路
+
+- **省一次 prompt**：`/stats`、`/remember 一句话` 这类活答案由代码决定，让模型转述只是把确定的东西变不确定，还按 token 计费。
+- **省一份上下文**：普通回合要把整段历史发给模型；指令回合不读历史、不建 prompt，长会话里也不会「因为查个状态顺手折叠一次」。
+- **可预测**：工具返回什么，用户就看到什么。没有模型改写、没有半路拒答，调试插件时看到的就是真身。
+
+代价是**表达力只到工具为止**：指令不能让模型接着往下想。需要模型参与就发普通消息，或者让工具自己调
+（插件手里没有 provider，这条边界是刻意的）。
+
+### 参数：原样交给插件，不猜语义
+
+```json
+{ "text": "世界 你好", "args": ["世界", "你好"] }
+```
+
+`text` 是 `/hello` 之后那段的原文（保留内部空白），`args` 按空白切分。宿主不解析位置参数、
+不做引号分组——`/remind 10m 喝水` 与 `/echo "a b"` 的解释权都在插件：想结构化就自己拆 `args`，
+想整段当自然语言就只读 `text`。这条取舍的理由和 `[[config]]` 一样：宿主少一个语法，插件就少一次
+「升级后被宿主的新规则改行为」。
+
+### 事件序列：和普通回合同一条管道
+
+命中的回合复用现有 `ChatEvent`，不新增事件类型：
+
+```text
+turn_started → message_created(用户) → message_created(助手) → text_delta
+             → message_updated → usage → context_updated → turn_finished
+```
+
+- `usage` 的 tokens 全 0、`costUsd` 0，`providerId`/`modelId` 记成 `plugin-command`：统计里**看得见这一轮**（`requests` +1），但 prompt 不增长；轨迹也不会出现「有消息没账」的空窗。
+- 助手消息照常落库（`meta.pluginCommand.name` 记下命中哪条指令），刷新页面还在；`status` 与工具成败一致——工具报错时消息 `error`，正文是「插件指令 `/hello` 执行失败：…」。
+- 跳过记忆抽取与自动折叠：这一轮没有模型输入，抽出来只会是用户自己的原话。`turn.after` **照发**——钩子订的是「回合结束了」，不是「模型跑过了」。
+
+### 命中与不命中
+
+第一段（去掉 `/`）能对上已注册指令才算命中；对不上就是普通文本：`/foo 你好` 整句进模型，
+不报错、不吞字。理由是斜杠在中文输入里太常见（`/api/commands`、路径、正则），把「打错指令」变成红色错误
+只会让用户不敢用。宿主侧重名也不报错：两个插件都注册 `hello` 时按插件 id 字典序先到先得，
+后者被跳过并记一条 warn——装一个插件不该让整机起不来，用户想要的 `hello` 至少有一个能用。
+
+### 三个接入点，一份数据
+
+| 位置 | 用法 | 实现 |
+| --- | --- | --- |
+| 回合层 | 用户发 `/hello 世界` | `turn.rs` 在 `build_system_prompt` 之后、任何 provider 请求之前短路：`host.run_command(name, args)` |
+| 接口 | 前端下拉的数据源 | `GET /api/commands` → `{items:[{name,description,plugin,tool}],pluginAvailable}`；没装宿主时 `items:[]` + `pluginAvailable:false`，不 500 |
+| CLI | 终端里看装了哪些指令 | `lumen plugin commands [--json]`：只读目录扫描（和 `plugin deps` / `hooks` 一样不建库、不起服务） |
+
+composer 的补全很克制：输入框以 `/` 开头且**还没打空格**时才浮出下拉（`name — description`），
+点一下填成 `/hello `，`Escape` 收起；一条指令都没有时整块不渲染，输入框行为和没有这个功能时完全一样。
+
+实测（`BIN=target/debug/lumen PORT=7891 bash scripts/smoke.sh`）：
+
+- `cargo test --workspace` 444 项；新增 `crates/lumen-plugins/tests/commands.rs` 8 例（清单解析、非法 name/未声明 tool/重复与超限被拒、重名先到先得、`run_command` 命中/未命中/工具报错、`text`+`args` 切分）与 `crates/lumen-agent/tests/plugin_commands.rs` 3 例（`/hello 世界` 时 mock provider 的请求计数为 **0**、助手消息是工具输出、usage 全 0；`/unknown` 与正文里的 `/api/commands` 都走模型）；
+- smoke 268 项（原 263 + 5）：`GET /api/commands` 列出 fixture 的 `hello`、`lumen plugin commands` 输出含 `/hello`、发 `/hello` 后会话里出现插件写的助手消息、该轮 `lifetime.promptTokens` 增量为 0。
+
 ## 四之二、市场：装了才校验已经太晚
 
 仓库 = 一个含 `index.json` 的目录，条目里带 `sha256`、`min_lumen`、权限与工具清单。

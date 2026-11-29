@@ -81,6 +81,12 @@ pub const MAX_TOOLS: usize = 64;
 /// 单个插件允许声明的钩子数量上限。
 pub const MAX_HOOKS: usize = 4;
 
+/// 单个插件允许声明的斜杠指令上限。
+pub const MAX_COMMANDS: usize = 16;
+
+/// 指令名长度上限（不含前导 `/`）。
+pub const MAX_COMMAND_NAME_LEN: usize = 32;
+
 /// 单个插件允许声明的依赖数量上限。
 pub const MAX_DEPENDENCIES: usize = 16;
 
@@ -164,6 +170,10 @@ pub struct PluginManifest {
     /// `tool.before` / `tool.after` / `turn.before` / `turn.after`。
     #[serde(default)]
     pub hooks: Vec<PluginHookDecl>,
+    /// 斜杠指令（AstrBot「Star 注册命令」的最小对等物）：
+    /// 用户发 `/name 参数` 时宿主直接调 `tool`，一个模型请求都不发。
+    #[serde(default)]
+    pub commands: Vec<PluginCommandDecl>,
     /// 需要哪些别的插件：键是插件 id，值是版本约束。
     ///
     /// 只接受三种形状：`*`、`>=1.2.3`、`=1.2.3`。宿主据此算安装顺序
@@ -185,6 +195,40 @@ pub struct PluginManifest {
 pub struct PluginHookDecl {
     /// 钩子名，必须在白名单内（见 [`crate::hooks::HookPoint`]）。
     pub name: String,
+}
+
+/// 斜杠指令声明（AstrBot「Star 注册命令」的对等物）。
+///
+/// ```toml
+/// [[commands]]
+/// name = "hello"          # `/hello 世界`
+/// description = "打个招呼"
+/// tool = "hello_greet"    # 必须是本插件 [[tools]] 里声明过的工具
+/// ```
+///
+/// 命中后宿主直接执行 `tool`，**不调用模型**：参数以
+/// `{"text": "<args 原文>", "args": ["<按空白切分的词>"]}` 传给工具，
+/// 怎么解释由插件自己决定。指令名在宿主侧全局唯一：重名按插件 id 字典序先到先得。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginCommandDecl {
+    /// 指令名（不含 `/`）：`^[a-z][a-z0-9_-]{0,31}$`，插件内唯一。
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// 命中的工具名，必须在本插件的 `[[tools]]` 里声明过。
+    pub tool: String,
+}
+
+impl PluginCommandDecl {
+    /// 命令行的展示行：`/name  args — description`。
+    pub fn display(&self) -> String {
+        let name = self.name.trim();
+        if self.description.trim().is_empty() {
+            format!("/{name}")
+        } else {
+            format!("/{name} — {}", self.description.trim())
+        }
+    }
 }
 
 /// 插件页面声明。
@@ -395,6 +439,34 @@ impl PluginManifest {
             }
         }
 
+        if self.commands.len() > MAX_COMMANDS {
+            return Err(Error::bad_request(format!(
+                "插件 `{}` 声明了 {} 个指令，超过上限 {MAX_COMMANDS}",
+                self.id,
+                self.commands.len()
+            )));
+        }
+        let mut command_names = std::collections::BTreeSet::new();
+        for command in &self.commands {
+            validate_command_name(&command.name)?;
+            if !command_names.insert(command.name.as_str()) {
+                return Err(Error::bad_request(format!(
+                    "插件 `{}` 的指令名 `{}` 重复",
+                    self.id, command.name
+                )));
+            }
+            if self.tool(&command.tool).is_none() {
+                let available: Vec<&str> = self.tools.iter().map(|t| t.name.as_str()).collect();
+                return Err(Error::bad_request(format!(
+                    "插件 `{}` 的指令 `{}` 指向未声明的工具 `{}`；已声明工具：{}",
+                    self.id,
+                    command.name,
+                    command.tool,
+                    available.join("、")
+                )));
+            }
+        }
+
         if self.hooks.len() > MAX_HOOKS {
             return Err(Error::bad_request(format!(
                 "插件 `{}` 声明了 {} 个钩子，超过上限 {MAX_HOOKS}",
@@ -500,6 +572,16 @@ impl PluginManifest {
         self.hooks.iter().any(|h| h.name.trim() == hook)
     }
 
+    /// 声明的指令（保持清单顺序）。
+    pub fn command(&self, name: &str) -> Option<&PluginCommandDecl> {
+        self.commands.iter().find(|c| c.name == name)
+    }
+
+    /// 声明的指令名（保持清单顺序）。
+    pub fn command_names(&self) -> Vec<String> {
+        self.commands.iter().map(|c| c.name.clone()).collect()
+    }
+
     /// 声明的钩子名（去空白，保持清单顺序）。
     pub fn hook_names(&self) -> Vec<String> {
         self.hooks
@@ -513,6 +595,32 @@ impl PluginManifest {
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
+}
+
+/// 指令名必须是 `^[a-z][a-z0-9_-]{0,31}$`。
+fn validate_command_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::bad_request("指令 name 不能为空"));
+    }
+    if name.chars().count() > MAX_COMMAND_NAME_LEN {
+        return Err(Error::bad_request(format!(
+            "指令 name `{name}` 超过 {MAX_COMMAND_NAME_LEN} 个字符"
+        )));
+    }
+    let mut chars = name.chars();
+    if !chars.next().is_some_and(|c| c.is_ascii_lowercase()) {
+        return Err(Error::bad_request(format!(
+            "指令 name `{name}` 必须以小写字母开头"
+        )));
+    }
+    if let Some(bad) =
+        chars.find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_' || *c == '-'))
+    {
+        return Err(Error::bad_request(format!(
+            "指令 name `{name}` 含非法字符 `{bad}`：只允许小写字母、数字、`_`、`-`"
+        )));
+    }
+    Ok(())
 }
 
 /// 页面入口必须是插件目录内的 `.html` 相对路径。

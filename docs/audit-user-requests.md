@@ -115,6 +115,7 @@ Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
 | 0.26.0 | `v0.26.0-m2` | 回合钩子 `turn.before`/`turn.after`：note 只进 `<runtime_state>`（800 字符 / 4 条 / 按 id 排序 / deny 即不参与），system 与历史字节不变（三轮严格前缀测试钉住）；`lumen plugin hooks list/try` + `POST /api/plugins/{id}/hooks/{point}/try` + 设置页「试跑」 |
 | 0.27.0 | `v0.27.0-n3` | 插件依赖（`[dependencies]` → 拓扑序 / 缺依赖 `status=error` / 装失败回滚 / `install-order` 预览 / `plugin deps`）与仓库 ed25519 签名（`keygen`/`index --sign`/`verify --pub`，`plugins.trustedKeys` 非空即强制，市场签名胶囊） |
 | 0.28.0 | `v0.28.0-p4` | 插件配置的历史快照与回滚（20 版、值不变不记、secret 落盘但接口掩码）；e2e 补签名三态、缺依赖禁用、依赖详情与拓扑序预览（17 页 124 项）；target 预算 32 GiB 与回收顺序写进文档 |
+| 0.29.0 | `v0.29.0-q5` | 插件斜杠指令：`[[commands]]` → 不进模型直接跑工具（usage 全 0、事件序列与普通回合一致）、未命中按普通文本走模型、`GET /api/commands` + `lumen plugin commands` + composer 指令面板 |
 
 **现在真正还差的（诚实清单）**
 

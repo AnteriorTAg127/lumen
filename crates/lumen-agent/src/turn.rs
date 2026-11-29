@@ -172,6 +172,151 @@ struct ToolExec {
     duration_ms: u64,
 }
 
+/// 斜杠指令的短路执行（AstrBot「Star 注册命令」）。
+///
+/// 命中时按**和普通回合同一条事件序列**把工具输出当成助手消息下发：
+/// `TurnStarted` → `MessageCreated`(用户) → `MessageCreated`(助手, streaming) →
+/// `TextDelta` → `MessageUpdated` → `Usage` → `ContextUpdated`。
+/// 与普通回合的差别只有：没有 provider 请求、没有工具调用事件、没有记忆抽取/自动折叠，
+/// 以及 `Usage` 是一条 tokens 全 0 的账（`provider_id`/`model_id` 都是 `plugin-command`），
+/// 让统计与轨迹不出现空窗。返回 `Ok(None)` 表示「不是已注册的指令」，调用方继续走模型。
+async fn run_plugin_command(
+    svc: &AgentService,
+    req: &TurnRequest,
+    sink: &mut Sink<'_>,
+    session: &Session,
+    turn_id: &str,
+    user_message: Message,
+    system: &str,
+) -> Result<Option<TurnOutcome>> {
+    // 重新生成、带附件的消息都不走指令通道：那种输入本来就要进模型。
+    if req.regenerate_message_id.is_some() || !req.parts.is_empty() {
+        return Ok(None);
+    }
+    let Some((name, args)) = split_slash_command(&req.text) else {
+        return Ok(None);
+    };
+    let Some(host) = lumen_plugins::current_host() else {
+        return Ok(None);
+    };
+    // 没有注册这个指令 → None → 按普通消息继续走模型。
+    let Some(result) = host.run_command(name, args).await else {
+        return Ok(None);
+    };
+
+    let (text, status) = match result {
+        Ok(output) => (output.content, MessageStatus::Complete),
+        Err(err) => (
+            format!("插件指令 `/{name}` 执行失败：{err}"),
+            MessageStatus::Error,
+        ),
+    };
+
+    let session_id = session.id.clone();
+    let mut user_message = user_message;
+    user_message.seq = svc.store.next_message_seq(&session_id).await?;
+    let user_message = svc.store.insert_message(user_message).await?;
+    svc.store
+        .touch_session(&session_id, &time::now_iso())
+        .await?;
+
+    let assistant_id = ids::new_id();
+    sink.send(ChatEvent::TurnStarted {
+        turn_id: turn_id.to_string(),
+        trace_id: turn_id.to_string(),
+        session_id: session_id.clone(),
+        user_message: Some(user_message.clone()),
+        assistant_message_id: assistant_id.clone(),
+    })
+    .await;
+    sink.send(ChatEvent::MessageCreated {
+        message: user_message.clone(),
+    })
+    .await;
+
+    // 助手消息：先以 streaming 形态落库并下发，再补一个整段 delta，最后定稿——
+    // 前端不需要为指令写第二套渲染。
+    let seq = svc.store.next_message_seq(&session_id).await?;
+    let mut assistant = Message::new(&session_id, seq, Role::Assistant);
+    assistant.id = assistant_id;
+    assistant.status = MessageStatus::Streaming;
+    assistant.meta = serde_json::json!({"traceId": turn_id, "pluginCommand": {"name": name}});
+    assistant.model = Some("plugin-command".to_string());
+    assistant.parts.push(ContentPart::text(&text));
+    assistant.token_estimate = assistant.estimate_tokens();
+    let assistant = svc.store.insert_message(assistant).await?;
+    sink.send(ChatEvent::MessageCreated {
+        message: assistant.clone(),
+    })
+    .await;
+    sink.send(ChatEvent::TextDelta {
+        message_id: assistant.id.clone(),
+        delta: text.clone(),
+    })
+    .await;
+
+    let mut final_message = assistant;
+    final_message.status = status;
+    final_message.token_estimate = final_message.estimate_tokens();
+    let final_message = svc.store.update_message(final_message).await?;
+    sink.send(ChatEvent::MessageUpdated {
+        message: final_message.clone(),
+    })
+    .await;
+
+    // 零用量账：请求数 +1，prompt/completion/cost 全是 0——统计看得见「这一回合用了指令，不是模型」。
+    let mut usage = Usage::default();
+    usage.finalize();
+    sink.send(ChatEvent::Usage {
+        message_id: final_message.id.clone(),
+        usage: usage.clone(),
+    })
+    .await;
+    let event = svc
+        .store
+        .new_usage_event(
+            &session_id,
+            Some(final_message.id.clone()),
+            "plugin-command",
+            "plugin-command",
+            &usage,
+        )
+        .await;
+    if let Err(err) = svc.store.insert_usage_event(event).await {
+        tracing::warn!(error = %err, "用量事件写入失败");
+    }
+
+    let manager = ContextManager::new(svc.store.clone(), svc.config.clone());
+    let system_tokens = tokens::estimate_tokens(system);
+    if let Ok(status) = manager
+        .status_with_system(&session_id, Some(system_tokens))
+        .await
+    {
+        sink.send(context_event(&status)).await;
+    }
+
+    Ok(Some(TurnOutcome {
+        message_id: final_message.id,
+        usage,
+        steps: 0,
+        canceled: false,
+        created_blocks: Vec::new(),
+    }))
+}
+
+/// 把 `/hello 世界 你好` 拆成 `("hello", "世界 你好")`。
+///
+/// 只认最简单的形状：`/` 打头、第一段非空；`/` 后面直接是空白不算命中。
+fn split_slash_command(text: &str) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix('/')?;
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let name = &rest[..end];
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, rest[end..].trim_start()))
+}
+
 async fn drive(
     svc: &AgentService,
     req: &TurnRequest,
@@ -217,6 +362,24 @@ async fn drive(
         &svc.registry,
     )
     .await?;
+    // ---- 4.5 插件斜杠指令：命中即本地执行，一个 provider 请求都不发 ----
+    //
+    // 放在 system prompt 之后、`turn.before` 与路由规划之前：这里还没有任何模型请求，
+    // 也不该为一句话的快捷指令去跑钩子和计费链路。没命中就原样往下走（`/foo 你好`
+    // 只是普通文本），所以这里返回 `None` 不是错误。
+    if let Some(outcome) = run_plugin_command(
+        svc,
+        req,
+        &mut sink,
+        &session,
+        &turn_id,
+        user_message.clone(),
+        &system,
+    )
+    .await?
+    {
+        return Ok(outcome);
+    }
     // 运行时状态不进 system：拼到本轮第一条用户消息最前面，保持 system 与历史前缀字节稳定。
     let mut turn_state =
         prompt::build_turn_state(&svc.store, &svc.config, &session, &settings).await;

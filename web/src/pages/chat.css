@@ -50,6 +50,14 @@
 .tool-body pre.tool-error-text { color: var(--danger); }
 .composer-wrap { position: relative; }
 .chat-jump-bottom { position: absolute; inset: auto auto 100% 50%; transform: translateX(-50%); white-space: nowrap; z-index: 2; box-shadow: var(--shadow); }
+/* 插件斜杠指令下拉：输入框以 `/` 开头、还没打空格时浮在 composer 上方。
+   点击填 `/name `，Escape 收起；没有指令时组件根本不渲染这一块。 */
+.composer-commands { position: absolute; inset: auto 0 calc(100% - 2px) 0; z-index: 3; display: grid; gap: 2px; max-height: 232px; overflow: auto; padding: 5px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); }
+.composer-command { display: flex; align-items: baseline; gap: 8px; padding: 6px 8px; border: 0; border-radius: 7px; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
+.composer-command:hover, .composer-command:focus-visible { background: var(--field); }
+.composer-command-name { flex: none; color: var(--violet); font: 12px var(--mono); }
+.composer-command-desc { flex: 1; overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.composer-command-plugin { flex: none; color: var(--dim); font: 10px var(--mono); }
 .chat-config-error { flex-wrap: wrap; }
 .composer .stop-button { background: var(--surface); border: 1px solid var(--line); color: var(--violet); box-shadow: none; }
 .chat-folded { display: flex; align-items: center; gap: 8px; padding: 8px 12px; text-align: left; color: var(--muted); background: var(--field); border: 1px dashed var(--line); border-radius: 8px; min-width: 0; }

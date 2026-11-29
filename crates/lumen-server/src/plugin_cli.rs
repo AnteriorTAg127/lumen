@@ -86,6 +86,13 @@ pub enum PluginAction {
         #[command(subcommand)]
         action: HooksAction,
     },
+    /// 斜杠指令：列出所有插件注册的 `/name` 指令（只读，不建库）
+    #[command(name = "commands", visible_alias = "cmds")]
+    Commands {
+        /// 输出 JSON（字段与 `GET /api/commands` 一致）
+        #[arg(long)]
+        json: bool,
+    },
     /// 读取插件的配置项声明与当前值
     #[command(name = "config-get", visible_alias = "config")]
     ConfigGet { id: String },
@@ -246,6 +253,12 @@ fn run_inner(action: PluginAction, data_dir: Option<PathBuf>) -> std::result::Re
     // `validate` 也只读插件目录：连数据目录都不用建，先处理。
     if let PluginAction::Validate { dir, json } = action {
         return run_validate(&dir, json);
+    }
+
+    // `commands` 只读插件目录里的清单：不建库、不建目录。
+    if let PluginAction::Commands { json } = action {
+        let config = AppConfig::resolve(data_dir, None).map_err(|e| e.to_string())?;
+        return run_commands(&config, json);
     }
 
     // `deps` 同样只读插件目录里的清单，不建库、不建目录。
@@ -528,6 +541,117 @@ fn run_hooks(config: &AppConfig, action: HooksAction) -> std::result::Result<(),
         HooksAction::List { id } => run_hooks_list(config, &id),
         HooksAction::Try { id, point, payload } => run_hooks_try(config, &id, &point, payload),
     }
+}
+
+/// `lumen plugin commands [--json]`：列出所有插件声明的斜杠指令。
+///
+/// 只读目录扫描（和 `deps` / `hooks` 一样不建库），所以无法知道插件是否被停用——
+/// 列出的是「清单里声明的」指令。全局唯一性按插件 id 字典序先到先得，与宿主一致。
+fn run_commands(config: &AppConfig, json: bool) -> std::result::Result<(), String> {
+    let mut manifests: Vec<PluginManifest> = Vec::new();
+    for (id, manifest) in scan_manifests(config) {
+        if manifest.id != id {
+            eprintln!(
+                "! 目录 `{id}` 里的清单 id 是 `{}`，按目录名加载，已跳过",
+                manifest.id
+            );
+            continue;
+        }
+        manifests.push(manifest);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rows: Vec<(String, String, String, String)> = Vec::new();
+    for manifest in &manifests {
+        for command in &manifest.commands {
+            if !seen.insert(command.name.clone()) {
+                eprintln!(
+                    "! 指令 `{}` 在插件 `{}` 里重名，按插件 id 字典序先到先得，已跳过",
+                    command.name, manifest.id
+                );
+                continue;
+            }
+            rows.push((
+                command.name.clone(),
+                manifest.id.clone(),
+                command.description.clone(),
+                command.tool.clone(),
+            ));
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if json {
+        let items: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(name, plugin, description, tool)| {
+                serde_json::json!({
+                    "name": name,
+                    "description": description,
+                    "plugin": plugin,
+                    "tool": tool,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({ "items": items, "pluginAvailable": true });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+        return Ok(());
+    }
+
+    if rows.is_empty() {
+        println!(
+            "· 没有插件声明指令（目录：{}）",
+            config.plugins_dir.display()
+        );
+        return Ok(());
+    }
+    println!("指令（{}）", config.plugins_dir.display());
+    for (name, plugin, description, tool) in &rows {
+        println!(
+            "/{:<13} {:<12} {:<16} {}",
+            name,
+            plugin,
+            tool,
+            if description.trim().is_empty() {
+                "—"
+            } else {
+                description.trim()
+            }
+        );
+    }
+    println!("共 {} 条指令", rows.len());
+    Ok(())
+}
+
+/// 只读扫描插件目录：按目录名升序返回清单（坏清单跳过并 warn 到 stderr）。
+fn scan_manifests(config: &AppConfig) -> Vec<(String, PluginManifest)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&config.plugins_dir) else {
+        return out;
+    };
+    let mut dirs: Vec<(String, std::path::PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().to_string(),
+                entry.path(),
+            )
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (id, dir) in dirs {
+        if !dir.join("plugin.toml").is_file() {
+            continue;
+        }
+        match PluginManifest::from_dir(&dir) {
+            Ok(manifest) => out.push((id, manifest)),
+            Err(err) => eprintln!("! 跳过插件 `{id}`：{err}"),
+        }
+    }
+    out
 }
 
 /// 列出清单里声明的钩子：每行 `tool.before  工具调用前`。
@@ -1359,6 +1483,7 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             }
         }
         PluginAction::Hooks { .. } => unreachable!("hooks 已在 run_inner 里提前处理"),
+        PluginAction::Commands { .. } => unreachable!("commands 已在 run_inner 里提前处理"),
         PluginAction::Index { .. } => unreachable!("index 已在 run_inner 里提前处理"),
         PluginAction::Keygen { .. } => unreachable!("keygen 已在 run_inner 里提前处理"),
     }

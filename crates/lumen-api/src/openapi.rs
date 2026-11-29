@@ -535,6 +535,13 @@ pub fn routes() -> Vec<Route> {
             "插件列表（每项带 hooks：已声明的钩子名）",
             false,
         ),
+        (
+            "GET",
+            "/api/commands",
+            "plugins",
+            "插件斜杠指令列表（不进模型的快捷方式）",
+            false,
+        ),
         ("GET", "/api/plugins/{id}", "plugins", "插件详情", false),
         (
             "POST",

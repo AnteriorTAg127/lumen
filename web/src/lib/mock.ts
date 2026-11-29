@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, BlockDetails, PluginBundle, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -88,6 +88,11 @@ const tools = () => [...clone(builtinTools), ...db.plugins.filter(plugin => plug
 const demoPluginHooks: Record<string, string[]> = { hello: ['tool.before'] };
 /** 老数据没有 hooks 字段：这里补齐成 `[]`，与线上契约（永不为 null）一致。 */
 const withHooks = <T extends PluginInfo>(plugin: T): T => ({ ...plugin, hooks: plugin.hooks ?? demoPluginHooks[plugin.id] ?? [] });
+/** 演示用的指令清单：只从启用中的插件里取，按名字排序（与后端一致）。 */
+const demoPluginCommands: Record<string, Omit<PluginCommandInfo, 'plugin'>[]> = {
+  hello: [{ name: 'hello', description: '打个招呼', tool: 'hello_greet' }],
+};
+
 
 export const mock = {
   meta: (): Meta => ({ name: 'lumen', version: '0.1.0 (Mock)', features: { wasmPlugins: true, contextManagement: true },
@@ -234,6 +239,12 @@ export const mock = {
     description: db.settings.network?.proxy ? `代理 ${db.settings.network.proxy}` : '直连（跟随环境变量）',
     usesProxy: Boolean(db.settings.network?.proxy),
     detail: '链路已通（上游返回鉴权失败，属正常：只验证连通性）',
+  }),
+  commands: (): PluginCommandsView => ({
+    items: db.plugins.filter(plugin => plugin.enabled)
+      .flatMap(plugin => (demoPluginCommands[plugin.id] ?? []).map(item => ({ ...item, plugin: plugin.id })))
+      .sort((left, right) => left.name.localeCompare(right.name)),
+    pluginAvailable: true,
   }),
   plugins: () => clone(db.plugins).map(withHooks),
   plugin: (id: string) => withHooks(clone(find(db.plugins, id, '插件'))),

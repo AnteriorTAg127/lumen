@@ -9,7 +9,7 @@ import { onDraft } from '../lib/composer';
 import { formatBytes, MAX_IMAGES_PER_MESSAGE, readImageFile, type LoadedImage } from '../lib/image';
 import { useShortcuts } from '../lib/shortcuts';
 import { canRecognize, recognize, type SpeechHandle } from '../lib/speech';
-import type { AppSettings, ApprovalMode, ChatBody, ContentPartInput, Message, ModelRow, Persona, Session } from '../lib/types';
+import type { AppSettings, ApprovalMode, ChatBody, ContentPartInput, Message, ModelRow, Persona, PluginCommandInfo, Session } from '../lib/types';
 import { errorText, type ChatController, type LiveTool, type TurnDiagnostic } from '../store/useChat';
 
 const modes: { id: ApprovalMode; name: string }[] = [{ id: 'auto', name: '自动' }, { id: 'ask', name: '询问审批' }, { id: 'read_only', name: '只读' }];
@@ -106,6 +106,9 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   // 底部粘附的界面状态：up = 用户已脱离底部（显示「回到底部」），unread = 上滚后新增的助手内容条数。
   const [flowUi, setFlowUi] = useState({ up: false, unread: 0 });
   const [confirm, setConfirm] = useState<{ message: Message; action: 'remove' | 'regenerate' }>();
+  // 插件斜杠指令：清单只在进页面时取一次；取不到就当没有，输入框行为完全不变。
+  const [commands, setCommands] = useState<PluginCommandInfo[]>([]);
+  const [commandClosed, setCommandClosed] = useState(false);
   const [removing, setRemoving] = useState(false);
   const busy = useRef(false);
   const writingSelection = useRef(false);
@@ -125,6 +128,13 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const unreadBase = useRef<FlowStats>({ count: 0, lastId: '', lastSize: 0 });
   const lastFocused = useRef<number>();
   const { owned, represented } = useMemo(() => associate(chat.messages, chat.tools), [chat.messages, chat.tools]);
+  useEffect(() => {
+    let alive = true;
+    void api.commands()
+      .then(view => { if (alive) setCommands(view.pluginAvailable ? view.items : []); })
+      .catch(() => { if (alive) setCommands([]); });
+    return () => { alive = false; };
+  }, []);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing || event.repeat || approvalOpen || confirm) return;
@@ -250,6 +260,11 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const archived = session?.status === 'archived';
   const pending = loading || chat.loading || chat.streaming || chat.recovering || chat.ownTurn || creating || removing;
   const blocked = pending || !!(chat.error || initialError) || archived;
+  // 只有「以 / 开头且还没打空格」才算在挑指令；命中一条都没有时不显示下拉。
+  const slash = text.startsWith('/') && !/\s/.test(text) ? text.slice(1) : null;
+  const commandMatches = slash === null ? [] : commands.filter(item => item.name.startsWith(slash.toLowerCase()));
+  const commandOpen = !commandClosed && !blocked && commandMatches.length > 0;
+  const applyCommand = (name: string) => { setText(`/${name} `); setCommandClosed(true); area.current?.focus(); };
   const persist = async (input: { providerId?: string; modelId?: string; personaId?: string }) => {
     if (!id) return;
     writingSelection.current = true;
@@ -395,6 +410,14 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
       <div className="composer-wrap">
         {flowUi.up && <button type="button" className={`chat-jump-bottom button secondary ${flowUi.unread > 0 ? 'has-unread' : ''}`} onClick={() => { pin(); stickToBottom(); }}><ArrowDown size={14}/> <span aria-live="polite">{flowUi.unread > 0 ? `回到底部 · ${flowUi.unread} 条` : '回到底部'}</span></button>}
         {configurationError && <p className="chat-config-error error-label">{configurationError}<button type="button" className="button secondary" onClick={onRetryConfiguration}>重新读取模型与人设</button></p>}
+        {commandOpen && <div className="composer-commands" role="listbox" aria-label="插件指令">
+          {commandMatches.map(item => <button key={`${item.plugin}/${item.name}`} type="button" role="option" aria-selected={false} className="composer-command" title={item.description || item.tool}
+            onMouseDown={event => { event.preventDefault(); applyCommand(item.name); }}>
+            <span className="composer-command-name">/{item.name}</span>
+            <span className="composer-command-desc">{item.description || item.tool}</span>
+            <span className="composer-command-plugin">{item.plugin}</span>
+          </button>)}
+        </div>}
         <form className="composer glass" onSubmit={event => { event.preventDefault(); void send(); }}>
           {(images.length > 0 || attachments.length > 0) && <div className="attachment-list composer-files">
             {images.map((image, index) => <span className="file-chip image-chip" key={`${image.name}-${index}`}>
@@ -407,10 +430,11 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
               return <span className="file-chip" key={`${name}-${index}`}><FileText size={14}/><span>{name}</span><button type="button" className="icon-button" title={`移除 ${name}`} onClick={() => setAttachments(items => items.filter((_, i) => i !== index))}><X size={13}/></button></span>;
             })}
           </div>}
-          <textarea aria-label="输入消息" placeholder={archived ? '会话已归档；恢复后可继续对话' : '输入消息，开始一个想法…支持粘贴或拖拽图片'} disabled={archived} ref={area} value={text} rows={2} onChange={event => setText(event.target.value)} onPaste={event => {
+          <textarea aria-label="输入消息" placeholder={archived ? '会话已归档；恢复后可继续对话' : '输入消息，开始一个想法…支持粘贴或拖拽图片'} disabled={archived} ref={area} value={text} rows={2} onChange={event => { setText(event.target.value); setCommandClosed(false); }} onPaste={event => {
             const files = Array.from(event.clipboardData?.files ?? []);
             if (files.length) { event.preventDefault(); void attachFiles(files); }
           }} onKeyDown={event => {
+            if (event.key === 'Escape' && commandOpen) { event.preventDefault(); event.stopPropagation(); setCommandClosed(true); return; }
             if (!event.nativeEvent.isComposing && event.keyCode !== 229 && !event.repeat && event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) { event.preventDefault(); void send(); }
           }}/>
           <div className="composer-actions"><div className="composer-controls">
