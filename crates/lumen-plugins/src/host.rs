@@ -79,7 +79,7 @@ impl PluginHost {
             Error::config(format!("创建插件目录 {} 失败: {e}", plugins_dir.display()))
         })?;
         let runtime = DbRuntime::new().map_err(Error::internal)?;
-        Ok(Arc::new(Self {
+        let host = Arc::new(Self {
             inner: Arc::new(HostInner {
                 store,
                 config,
@@ -88,7 +88,10 @@ impl PluginHost {
                 runtime,
                 loaded: RwLock::new(BTreeMap::new()),
             }),
-        }))
+        });
+        // 登记给钩子调用方（agent 回合拿不到宿主引用，见 `crate::hooks::current_host`）。
+        crate::hooks::register_host(&host);
+        Ok(host)
     }
 
     /// 插件目录（`AppConfig.plugins_dir`）。
@@ -186,6 +189,26 @@ impl PluginHost {
     /// `PluginTool` 已经把它放到 `spawn_blocking` 里。
     pub fn call_tool(&self, plugin_id: &str, tool: &str, args: Value) -> Result<Value> {
         self.inner.call_tool(plugin_id, tool, args)
+    }
+
+    /// 订阅了某个钩子的已加载插件 id，按 id 字典序（`loaded` 是 `BTreeMap`）。
+    ///
+    /// 只算启用的插件；钩子白名单已在清单校验里挡过，这里按去空白后的名字比较。
+    pub fn hook_subscribers(&self, hook: &str) -> Vec<String> {
+        self.inner
+            .loaded
+            .read()
+            .values()
+            .filter(|plugin| plugin.info.enabled && plugin.manifest.hook_subscribed(hook))
+            .map(|plugin| plugin.info.id.clone())
+            .collect()
+    }
+
+    /// 回调插件钩子：`op = "hook"`，走和工具调用同一条 wasm 调用路径。
+    ///
+    /// 同步 API，语义与 [`PluginHost::call_tool`] 一致（独立线程 + 8.5s 硬超时）。
+    pub fn call_hook(&self, plugin_id: &str, hook: &str, args: Value) -> Result<Value> {
+        self.inner.call_hook(plugin_id, hook, args)
     }
 }
 
@@ -519,17 +542,7 @@ impl HostInner {
     }
 
     pub(crate) fn call_tool(&self, plugin_id: &str, tool: &str, args: Value) -> Result<Value> {
-        let plugin = match self.loaded.read().get(plugin_id).cloned() {
-            Some(p) => p,
-            None => {
-                return Err(Error::not_found(format!(
-                    "插件 `{plugin_id}` 未加载（未安装、已禁用或加载失败）"
-                )))
-            }
-        };
-        if !plugin.info.enabled {
-            return Err(Error::bad_request(format!("插件 `{plugin_id}` 已禁用")));
-        }
+        let plugin = self.loaded(plugin_id)?;
         if plugin.manifest.tool(tool).is_none() {
             let names: Vec<&str> = plugin
                 .manifest
@@ -549,14 +562,56 @@ impl HostInner {
 
         // 插件调用放到独立线程：host_call 里要 block_on 存储层，不能占用 tokio worker；
         // 同时给外层一个硬超时。
+        self.invoke_on_thread(plugin, tool, &args)
+    }
+
+    /// 钩子回调：`op` 固定 `"hook"`，其余与工具调用同一条路径。
+    pub(crate) fn call_hook(&self, plugin_id: &str, hook: &str, args: Value) -> Result<Value> {
+        let plugin = self.loaded(plugin_id)?;
+        if !plugin.manifest.hook_subscribed(hook) {
+            let names = plugin.manifest.hook_names();
+            return Err(Error::bad_request(format!(
+                "插件 `{plugin_id}` 没有声明钩子 `{hook}`；已声明：{}",
+                if names.is_empty() {
+                    "（无）".to_string()
+                } else {
+                    names.join(", ")
+                }
+            )));
+        }
+        self.invoke_on_thread(plugin, crate::hooks::HOOK_OP, &args)
+    }
+
+    /// 取已加载且启用的插件。
+    fn loaded(&self, plugin_id: &str) -> Result<Arc<LoadedPlugin>> {
+        let plugin = match self.loaded.read().get(plugin_id).cloned() {
+            Some(p) => p,
+            None => {
+                return Err(Error::not_found(format!(
+                    "插件 `{plugin_id}` 未加载（未安装、已禁用或加载失败）"
+                )))
+            }
+        };
+        if !plugin.info.enabled {
+            return Err(Error::bad_request(format!("插件 `{plugin_id}` 已禁用")));
+        }
+        Ok(plugin)
+    }
+
+    /// 把一次 guest 调用丢到独立线程 + 外层硬超时。
+    ///
+    /// `op` 是 `lumen_invoke` 的第一个参数：工具名，或钩子回调的 `"hook"`。
+    fn invoke_on_thread(&self, plugin: Arc<LoadedPlugin>, op: &str, args: &Value) -> Result<Value> {
+        let plugin_id = plugin.info.id.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let task_plugin = plugin.clone();
-        let tool_name = tool.to_string();
+        let op_name = op.to_string();
+        let thread_args = args.clone();
         let thread_name = format!("lumen-plugin-{plugin_id}");
         std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                let out = task_plugin.invoke(&tool_name, &args);
+                let out = task_plugin.invoke(&op_name, &thread_args);
                 let _ = tx.send(out);
             })
             .map_err(|e| Error::internal(format!("启动插件调用线程失败: {e}")))?;
@@ -567,16 +622,16 @@ impl HostInner {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 tracing::error!(
                     plugin = %plugin_id,
-                    tool = %tool,
+                    op = %op,
                     "插件调用超过硬超时，线程被弃置"
                 );
                 Err(Error::tool(format!(
-                    "插件 `{plugin_id}` 工具 `{tool}` 超过 {}s 硬超时，已放弃等待（插件线程可能仍在运行）",
+                    "插件 `{plugin_id}` 的 `{op}` 超过 {}s 硬超时，已放弃等待（插件线程可能仍在运行）",
                     wait.as_secs()
                 )))
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Error::tool(format!(
-                "插件 `{plugin_id}` 工具 `{tool}` 的调用线程异常退出"
+                "插件 `{plugin_id}` 的 `{op}` 调用线程异常退出"
             ))),
         }
     }

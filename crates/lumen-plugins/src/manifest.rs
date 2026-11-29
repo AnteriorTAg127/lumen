@@ -26,6 +26,7 @@
 //! | `[[tools]]` | 否 | 工具声明，见 [`PluginToolDecl`] |
 //! | `[[config]]` | 否 | 用户可配置项，见 [`PluginConfigField`]。宿主按它生成表单、校验取值 |
 //! | `[[pages]]` | 否 | 插件自带页面，见 [`PluginPageDecl`]。宿主用 sandbox iframe 打开 |
+//! | `[[hooks]]` | 否 | 订阅的宿主钩子，见 [`PluginHookDecl`]。宿主在工具调用前后回调，见 [`crate::hooks`] |
 //!
 //! `[[config]]` 借鉴 AstrBot 的 `_conf_schema.json`：插件声明、宿主渲染并校验，用户不碰代码。
 //!
@@ -65,6 +66,9 @@ pub const MAX_PAGE_BYTES: u64 = 512 * 1024;
 
 /// 单个插件允许声明的工具数量上限。
 pub const MAX_TOOLS: usize = 64;
+
+/// 单个插件允许声明的钩子数量上限。
+pub const MAX_HOOKS: usize = 4;
 
 /// 工具声明。
 ///
@@ -142,6 +146,23 @@ pub struct PluginManifest {
     /// 插件自带的页面（AstrBot 的 plugin pages）：宿主用 sandbox iframe 打开。
     #[serde(default)]
     pub pages: Vec<PluginPageDecl>,
+    /// 订阅的宿主钩子（AstrBot 事件模型的最小对等物）：`tool.before` / `tool.after`。
+    #[serde(default)]
+    pub hooks: Vec<PluginHookDecl>,
+}
+
+/// 钩子声明。
+///
+/// ```toml
+/// [[hooks]]
+/// name = "tool.before"   # tool.before | tool.after
+/// ```
+///
+/// 同名钩子允许多个插件同时订阅：宿主按插件 id 字典序依次回调，遇到第一个 `deny` 立即短路。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginHookDecl {
+    /// 钩子名，必须在白名单内（见 [`crate::hooks::HookPoint`]）。
+    pub name: String,
 }
 
 /// 插件页面声明。
@@ -352,6 +373,30 @@ impl PluginManifest {
             }
         }
 
+        if self.hooks.len() > MAX_HOOKS {
+            return Err(Error::bad_request(format!(
+                "插件 `{}` 声明了 {} 个钩子，超过上限 {MAX_HOOKS}",
+                self.id,
+                self.hooks.len()
+            )));
+        }
+        let mut hook_names = std::collections::BTreeSet::new();
+        for hook in &self.hooks {
+            let name = hook.name.trim();
+            if crate::hooks::HookPoint::parse(name).is_none() {
+                return Err(Error::bad_request(format!(
+                    "不支持的钩子 `{name}`；可用 {}",
+                    crate::hooks::HookPoint::list()
+                )));
+            }
+            if !hook_names.insert(name) {
+                return Err(Error::bad_request(format!(
+                    "插件 `{}` 的钩子 `{name}` 重复声明",
+                    self.id
+                )));
+            }
+        }
+
         if self.config.len() > MAX_CONFIG_FIELDS {
             return Err(Error::bad_request(format!(
                 "插件 `{}` 声明了 {} 个配置项，超过上限 {MAX_CONFIG_FIELDS}",
@@ -415,6 +460,20 @@ impl PluginManifest {
     /// 查找工具声明。
     pub fn tool(&self, name: &str) -> Option<&PluginToolDecl> {
         self.tools.iter().find(|t| t.name == name)
+    }
+
+    /// 是否订阅了某个钩子（按去空白后的名字比较）。
+    pub fn hook_subscribed(&self, hook: &str) -> bool {
+        self.hooks.iter().any(|h| h.name.trim() == hook)
+    }
+
+    /// 声明的钩子名（去空白，保持清单顺序）。
+    pub fn hook_names(&self) -> Vec<String> {
+        self.hooks
+            .iter()
+            .map(|h| h.name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect()
     }
 
     /// 落库用的 manifest JSON（保留 tools / permissions，供 [`lumen_store::Store::list_plugins`] 回读）。

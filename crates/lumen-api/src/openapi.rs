@@ -528,7 +528,13 @@ pub fn routes() -> Vec<Route> {
         ),
         ("PATCH", "/api/skills/{name}", "skills", "启停技能", false),
         ("DELETE", "/api/skills/{name}", "skills", "删除技能", false),
-        ("GET", "/api/plugins", "plugins", "插件列表", false),
+        (
+            "GET",
+            "/api/plugins",
+            "plugins",
+            "插件列表（每项带 hooks：已声明的 tool.before / tool.after）",
+            false,
+        ),
         ("GET", "/api/plugins/{id}", "plugins", "插件详情", false),
         (
             "POST",

@@ -132,6 +132,60 @@ else
   ok "跳过插件调用（未构建 hello.wasm）"
 fi
 
+# 插件钩子（借鉴 AstrBot 的事件模型，Lumen 只做 tool.before / tool.after）：
+# 声明的钩子会出现在插件列表里；tool.before 返回 deny 时这次工具调用直接失败，
+# 失败文案进工具结果（模型看得见），删掉声明后同一调用恢复正常。
+say "插件钩子"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json 'isinstance(next((p["hooks"] for p in d if p["id"] == "hello"), []), list)')" \
+  "True" "插件列表每项带 hooks 数组"
+
+HOOK_DIR="$DATA_DIR/plugins/hookdemo"
+mkdir -p "$HOOK_DIR"
+python3 - "$HOOK_DIR" <<'PY'
+import json, pathlib, sys
+
+target = pathlib.Path(sys.argv[1])
+reply = json.dumps({"action": "deny", "reason": "冒烟钩子拒绝"}, ensure_ascii=False, separators=(",", ":"))
+raw = reply.encode()
+# WAT 的 data 段只吃字节转义，中文按 UTF-8 逐字节写成 \XX
+escaped = "".join("\\%02x" % byte for byte in raw)
+(target / "hookdemo.wasm").write_text(
+    '(module\n'
+    '  (memory (export "memory") 2)\n'
+    '  (data (i32.const 2048) "%s")\n'
+    '  (func (export "lumen_alloc") (param i32) (result i32) (i32.const 4096))\n'
+    '  (func (export "lumen_invoke") (param i32 i32 i32 i32) (result i64)\n'
+    '    (i64.or (i64.shl (i64.const 2048) (i64.const 32)) (i64.extend_i32_u (i32.const %d)))))\n'
+    % (escaped, len(raw))
+)
+(target / "plugin.toml").write_text(
+    'id = "hookdemo"\nname = "钩子演示"\nversion = "0.1.0"\nwasm = "hookdemo.wasm"\n\n'
+    '[[hooks]]\nname = "tool.before"\n'
+)
+PY
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null && ok "钩子插件已扫描" || bad "钩子插件扫描失败"
+
+HSID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"钩子冒烟"}' | json 'd["id"]')
+curl -fsS -N "${AUTH[@]}" -X POST "$BASE/sessions/$HSID/messages" -H 'content-type: application/json' \
+  -d '{"text":"现在几点了？"}' >"$DATA_DIR/hook-deny.sse"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$HSID/messages" | grep -c '被插件 hookdemo 拒绝：冒烟钩子拒绝')" \
+  "1" "tool.before 拒绝时工具结果带拒绝原因"
+
+# 删掉钩子声明后同一会话再问一次：不再被拦，工具正常拿到结果
+python3 - "$HOOK_DIR/plugin.toml" <<'PY'
+import pathlib, sys
+
+pathlib.Path(sys.argv[1]).write_text(
+    'id = "hookdemo"\nname = "钩子演示"\nversion = "0.1.0"\nwasm = "hookdemo.wasm"\n'
+)
+PY
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null
+curl -fsS -N "${AUTH[@]}" -X POST "$BASE/sessions/$HSID/messages" -H 'content-type: application/json' \
+  -d '{"text":"现在几点了？"}' >"$DATA_DIR/hook-allow.sse"
+check "$(grep -c '被插件 hookdemo 拒绝' "$DATA_DIR/hook-allow.sse")" "0" "删掉钩子后不再拦截"
+grep -q '"isError":false' "$DATA_DIR/hook-allow.sse" && ok "删掉钩子后工具调用恢复正常" || bad "删掉钩子后工具调用仍失败"
+
 # 插件配置（借鉴 AstrBot `_conf_schema.json`）：声明 → 宿主渲染 → 校验 → 落盘
 CFG_DIR="$DATA_DIR/plugins/cfgdemo"
 mkdir -p "$CFG_DIR"

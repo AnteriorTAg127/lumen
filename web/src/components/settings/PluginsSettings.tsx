@@ -9,12 +9,26 @@ import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, err
 const statuses: Record<string, string> = { loaded: '已加载', disabled: '已停用', error: '加载失败', installed: '已安装', unloaded: '未加载' };
 const statusName = (status: string) => statuses[status] ?? status;
 
+/** 目前只有两个钩子点；未知名字原样展示。 */
+const hookLabels: Record<string, string> = { 'tool.before': '工具调用前', 'tool.after': '工具调用后' };
+/** 语义差异是用户最需要知道的一句：before 能否决调用，after 只做通知。 */
+const hookSemantics: Record<string, string> = {
+  'tool.before': '有权拒绝这次工具调用',
+  'tool.after': '只做通知，不影响结果',
+};
+const hookLabel = (name: string) => hookLabels[name] ?? name;
+/** 列表端点带 hooks；详情 / 启停 / 扫描暂时不带。合并时保留列表里已有的那份，别让徽标闪没。 */
+const keepHooks = (plugin: PluginInfo, previous?: PluginInfo): PluginInfo => ({ ...plugin, hooks: plugin.hooks ?? previous?.hooks ?? [] });
+
 export function PluginsSettings({ onChange }: { onChange?: () => void }) {
   const { data, setData, error, retry } = useSettingsResource(api.plugins);
   const [path, setPath] = useState('');
   const [confirm, setConfirm] = useState<PluginInfo>();
   const action = useSettingsAction();
-  const upsert = (plugin: PluginInfo) => setData(items => [plugin, ...(items ?? []).filter(item => item.id !== plugin.id)]);
+  const upsert = (plugin: PluginInfo) => setData(items => {
+    const next = keepHooks(plugin, (items ?? []).find(item => item.id === plugin.id));
+    return [next, ...(items ?? []).filter(item => item.id !== plugin.id)];
+  });
   const filePicker = useRef<HTMLInputElement>(null);
   const exportAll = async () => {
     const bundle = await api.exportPlugins();
@@ -39,7 +53,8 @@ export function PluginsSettings({ onChange }: { onChange?: () => void }) {
   };
   const refresh = async (kind: 'scan' | 'reload') => {
     const rows = await (kind === 'scan' ? api.scanPlugins() : api.reloadPlugins());
-    setData(rows); onChange?.();
+    setData(items => rows.map(row => keepHooks(row, (items ?? []).find(item => item.id === row.id))));
+    onChange?.();
     return kind === 'scan' ? `扫描完成 · ${rows.length} 个插件` : `重载完成 · ${rows.length} 个插件`;
   };
   if (error) return <SettingsError error={error} retry={retry}/>;
@@ -99,6 +114,8 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
     catch { setPages([]); }
   };
   const item = details && details.updatedAt === plugin.updatedAt && details.enabled === plugin.enabled && details.status === plugin.status ? details : plugin;
+  // 列表端点已经带 hooks；详情端点暂时没有这个字段——回落到列表那份，展开详情不会把徽标弄没。
+  const hooks = item.hooks ?? plugin.hooks ?? [];
   // 体检只读服务端目录：不改变插件状态，结果留在卡片里给用户逐个看。
   const runLint = async () => {
     setLintError('');
@@ -134,6 +151,15 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
             <p style={{ color: issue.level === 'error' ? 'var(--danger)' : 'var(--warn, #d9a03c)' }}>{issue.level === 'error' ? '✗' : '⚠'} {issue.message}</p>
           </li>)}</ul>)}
         <h3>提供的工具</h3>{item.tools.length ? <ul className="settings-plugin-tools">{item.tools.map(tool => <li key={tool.name}><code>{tool.name}</code>{tool.description && <p>{tool.description}</p>}<small>{tool.readOnly ? '只读' : '可写'}{tool.dangerous ? ' · 敏感操作' : ''}</small></li>)}</ul> : <p className="settings-help">该插件没有提供工具。</p>}
+        {hooks.length > 0 && <>
+          <h3>钩子</h3>
+          <div className="plugin-hooks">{hooks.map(name => <span key={name}
+            className={`plugin-hooks-badge settings-tag${hookSemantics[name] ? '' : ' is-unknown'}${name === 'tool.before' ? ' is-gate' : ''}`}
+            title={hookSemantics[name] ? `${name} · ${hookSemantics[name]}` : name}>{hookLabel(name)}</span>)}</div>
+          {hooks.some(name => hookSemantics[name]) && <p className="plugin-hooks-note settings-help">
+            {hooks.filter(name => hookSemantics[name]).map(name => `${hookLabels[name]}：${hookSemantics[name]}`).join('；')}。
+          </p>}
+        </>}
         {item.permissions !== null && <details className="settings-disclosure"><summary>权限</summary><pre className="settings-json">{JSON.stringify(item.permissions, null, 2)}</pre></details>}
         {item.manifest !== null && <details className="settings-disclosure"><summary>清单</summary><pre className="settings-json">{JSON.stringify(item.manifest, null, 2)}</pre></details>}
       </div>

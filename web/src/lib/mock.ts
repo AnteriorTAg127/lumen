@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, BlockDetails, PluginBundle, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, BlockDetails, PluginBundle, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -63,6 +63,10 @@ function saveMemory(input: MemoryInput, id = input.id ?? makeId('mem_'), isUpdat
   return clone(item);
 }
 const tools = () => [...clone(builtinTools), ...db.plugins.filter(plugin => plugin.enabled).flatMap(plugin => clone(plugin.tools))];
+/** 离线演示：hello 插件声明了 tool.before，设置页能直接看到「工具调用前」徽标。 */
+const demoPluginHooks: Record<string, string[]> = { hello: ['tool.before'] };
+/** 老数据没有 hooks 字段：这里补齐成 `[]`，与线上契约（永不为 null）一致。 */
+const withHooks = <T extends PluginInfo>(plugin: T): T => ({ ...plugin, hooks: plugin.hooks ?? demoPluginHooks[plugin.id] ?? [] });
 
 export const mock = {
   meta: (): Meta => ({ name: 'lumen', version: '0.1.0 (Mock)', features: { wasmPlugins: true, contextManagement: true },
@@ -210,18 +214,18 @@ export const mock = {
     usesProxy: Boolean(db.settings.network?.proxy),
     detail: '链路已通（上游返回鉴权失败，属正常：只验证连通性）',
   }),
-  plugins: () => clone(db.plugins),
-  plugin: (id: string) => clone(find(db.plugins, id, '插件')),
+  plugins: () => clone(db.plugins).map(withHooks),
+  plugin: (id: string) => withHooks(clone(find(db.plugins, id, '插件'))),
   installPlugin: (path: string) => {
     const id = path.trim().split(/[\\/]+/).filter(Boolean).at(-1)?.replace(/\.wasm$/i, '');
     if (!id) throw new Error('请填写插件安装路径');
     const item = makePlugin(id, path, true);
-    db.plugins = [...db.plugins.filter(entry => entry.id !== id), item]; persist('plugins', db.plugins); return clone(item);
+    db.plugins = [...db.plugins.filter(entry => entry.id !== id), item]; persist('plugins', db.plugins); return withHooks(clone(item));
   },
   enablePlugin: (id: string, enabled: boolean) => {
     const item = find(db.plugins, id, '插件');
     Object.assign(item, { enabled, status: enabled ? 'loaded' : 'disabled', updatedAt: date() });
-    persist('plugins', db.plugins); return clone(item);
+    persist('plugins', db.plugins); return withHooks(clone(item));
   },
   deletePlugin: (id: string) => { db.plugins = db.plugins.filter(item => item.id !== id); persist('plugins', db.plugins); return deleted(id); },
   marketIndex: (repo: string) => clone({
@@ -240,7 +244,7 @@ export const mock = {
     const version = upgrade ? '0.2.0' : entry.version;
     Object.assign(entry, { version, path: `${repo}/${id}`, updatedAt: date() });
     persist('plugins', db.plugins);
-    return clone({ ...entry, upgradedFrom });
+    return withHooks(clone({ ...entry, upgradedFrom }));
   },
   exportPlugins: async (secrets = false) => ({
     format: 'lumen-plugins/1',

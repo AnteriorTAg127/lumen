@@ -400,6 +400,39 @@ cp ../../target/plugins-wasm/wasm32-unknown-unknown/release/lumen_plugin_hello.w
 - 每次调用重置 2 亿燃料，死循环会被抓成 trap；插件 wasm 最大 32 MiB，guest 内存上限 64 MiB
 - 插件加载失败时 `last_error` 会给出原因（清单不合法、wasm 路径越界、semver 错误、缺少导入等），也可以 `LUMEN_LOG=lumen=debug` 看详细日志
 
+### 插件钩子
+
+插件除了暴露工具，还能在**工具调用前后**被宿主回调，并且有权拒绝这次调用——借鉴 AstrBot 的事件模型，
+但只做 `tool.before` / `tool.after` 两个点（理由与取舍见 [`docs/features/plugin-hooks.md`](docs/features/plugin-hooks.md)）。
+在 `plugin.toml` 里声明订阅：
+
+```toml
+# plugins/guard/plugin.toml
+[[hooks]]
+name = "tool.before"        # 白名单：tool.before / tool.after；同名钩子允许多个插件同时订阅
+```
+
+宿主用现成的 `lumen_invoke` 回调，`op = "hook"`，入参是 `{"hook","tool","arguments","sessionId"}`
+（`tool.after` 再多一段 `result:{isError,preview}`）。插件返回 `{"action":"allow"}` 或
+`{"action":"deny","reason":"…"}`；`deny` 让这次工具调用直接失败，工具结果里是
+`被插件 guard 拒绝：…`，模型看得见。手写 WAT 也能玩（真实插件用 SDK，这里只演示形状）：
+
+```wat
+(module
+  (memory (export "memory") 2)
+  ;; {"action":"deny","reason":"guard"}
+  (data (i32.const 2048) "{\"action\":\"deny\",\"reason\":\"guard\"}")
+  (func (export "lumen_alloc") (param i32) (result i32) (i32.const 4096))
+  (func (export "lumen_invoke") (param i32 i32 i32 i32) (result i64)
+    (i64.or (i64.shl (i64.const 2048) (i64.const 32))
+            (i64.extend_i32_u (i32.const 34)))))
+```
+
+顺序按插件 id 字典序，遇到第一个 `deny` 立即停；返回非法 JSON、超过 5 秒、插件报错一律
+**视为放行并记 warn**——插件崩了不该卡住用户的操作。`tool.after` 只是通知：返回值忽略、
+`tokio::spawn` 后台执行，不拖慢回合。钩子读不到会话正文、记忆、密钥，它只有「放行」或
+「拒绝并给理由」这一项权力。`GET /api/plugins` 的每项带 `hooks: [name...]` 便于界面标出订阅。
+
 ---
 
 ## MCP 服务
@@ -872,6 +905,8 @@ lumen plugin page export hello overview --out page.html
 lumen plugin page export hello overview --out -     # `-` 表示打到标准输出
 ```
 
+插件详情（设置 → 插件 → 插件详情）会显示清单里声明的钩子：`tool.before` 有权拒绝这次工具调用，`tool.after` 只做通知、不影响结果。
+
 ### 插件市场
 
 插件市场就是一个含 `index.json` 的目录（`lumen plugin index <dir>` 生成）。索引里记着每个插件的
@@ -1171,7 +1206,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
 | `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **239 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
-| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 14 页（`/skills`、`/models`、`/traces`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / Prompt 模板 / 关于）做 **98 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
+| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 14 页（`/skills`、`/models`、`/traces`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / Prompt 模板 / 关于）做 **100 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
 

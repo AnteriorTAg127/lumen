@@ -969,6 +969,29 @@ async fn execute_tool(
         }
     }
 
+    // 插件钩子 `tool.before`：审批判定之后、真正调用之前问一遍订阅者。
+    // 任何一方 deny 就整次失败——走和工具失败同一条路径（进消息历史、模型能看到），
+    // 真实调用与暂存提交都不发生（写工具已经暂存过，这里顺手丢掉，不留副作用）。
+    let hook_arguments = call.args();
+    let hook_outcome = tool_before_hook(&name, &hook_arguments, &session.id).await;
+    if let Some(outcome) = hook_outcome.filter(|outcome| !outcome.allowed) {
+        if let Some(stage_id) = staged_id.as_deref() {
+            let _ = lumen_tools::staging::discard(&ctx, stage_id);
+        }
+        let rejected = ToolOutput::err(outcome.message());
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if let Some(log_id) = log_id.as_deref() {
+            let _ = svc
+                .store
+                .log_tool_finish(log_id, &rejected.content, true, duration_ms)
+                .await;
+        }
+        return Ok(ToolExec {
+            output: rejected,
+            duration_ms,
+        });
+    }
+
     if !write_tool {
         emit_tool_started(sink, call, &name, &mut started_sent).await;
         output = match svc.registry.call(&ctx, &name, args).await {
@@ -1001,10 +1024,44 @@ async fn execute_tool(
             .log_tool_finish(log_id, &output.content, output.is_error, duration_ms)
             .await;
     }
+    // 钩子 `tool.after`：无论成败都通知订阅者，返回值忽略、fire-and-forget，
+    // 钩子慢或挂掉都不该拖住回合。
+    spawn_tool_after_hook(&name, &call.args(), &session.id, &output);
     Ok(ToolExec {
         output,
         duration_ms,
     })
+}
+
+/// 问一遍 `tool.before` 订阅者。
+///
+/// 没有插件宿主（没装插件、单测没构造宿主）时返回 `None`，钩子层完全不介入；
+/// 钩子自己出错（非法 JSON / 超时 / 插件报错）在 [`lumen_plugins::run_tool_before`]
+/// 内部已经按「放行」处理，这里只关心真拒绝。
+async fn tool_before_hook(
+    tool: &str,
+    arguments: &Value,
+    session_id: &str,
+) -> Option<lumen_plugins::HookOutcome> {
+    let host = lumen_plugins::current_host()?;
+    Some(lumen_plugins::run_tool_before(&host, tool, arguments, session_id).await)
+}
+
+/// 通知 `tool.after` 订阅者：丢进后台任务，回合不等它。
+fn spawn_tool_after_hook(tool: &str, arguments: &Value, session_id: &str, output: &ToolOutput) {
+    let Some(host) = lumen_plugins::current_host() else {
+        return;
+    };
+    let tool = tool.to_string();
+    let arguments = arguments.clone();
+    let session_id = session_id.to_string();
+    let is_error = output.is_error;
+    // 预览按字符截断在 `run_tool_after` 里做，这里只负责把结果搬进 'static 任务。
+    let content = output.content.clone();
+    tokio::spawn(async move {
+        lumen_plugins::run_tool_after(&host, &tool, &arguments, &session_id, is_error, &content)
+            .await;
+    });
 }
 
 /// 审批强度排序：只读 > 询问 > 自动。取两者中更严的一个。

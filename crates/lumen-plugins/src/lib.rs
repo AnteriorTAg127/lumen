@@ -75,6 +75,7 @@
 
 pub mod abi;
 pub mod bundle;
+pub mod hooks;
 pub mod host;
 pub mod lint;
 pub mod manifest;
@@ -84,9 +85,14 @@ pub mod tool;
 pub mod registry;
 
 pub use abi::{HOST_ERR, HOST_NEED_CAPACITY, MAX_RESULT_BYTES};
+pub use hooks::{
+    current_host, run_tool_after, run_tool_before, HookOutcome, HookPoint, HOOK_TIMEOUT,
+};
 pub use host::{is_plugin_tool, PluginHost};
 pub use lint::{lint_dir, LintIssue, LintLevel, LintReport};
-pub use manifest::{PluginConfigField, PluginManifest, PluginToolDecl, CONFIG_KINDS};
+pub use manifest::{
+    PluginConfigField, PluginHookDecl, PluginManifest, PluginToolDecl, CONFIG_KINDS, MAX_HOOKS,
+};
 pub use registry::{RegistryEntry, RegistryIndex};
 pub use runtime::{build_engine, LoadedPlugin, DEFAULT_CALL_TIMEOUT, FUEL_PER_CALL};
 pub use tool::PluginTool;

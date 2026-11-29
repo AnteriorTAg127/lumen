@@ -29,6 +29,12 @@
 .settings-plugin-tools li { padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; }
 .settings-plugin-tools p { font-size: 12px; }
 .settings-tag { border: 1px solid var(--line); color: var(--muted); border-radius: 999px; padding: 3px 7px; font-size: 11px; }
+/* 插件钩子：与 .settings-tag 同款的徽标，before 用强调色区分「能否决调用」 */
+.plugin-hooks { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.plugin-hooks-badge { padding: 3px 8px; }
+.plugin-hooks-badge.is-gate { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.plugin-hooks-badge.is-unknown { color: var(--text); font-family: var(--mono); }
+.plugin-hooks-note { margin: 0; }
 .settings-meta { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; }
 .settings-meta dd { margin: 0; overflow-wrap: anywhere; color: var(--text); }
 .settings-json { overflow: auto; margin: 0; padding: 9px; max-height: 260px; color: var(--text); font: 11px/1.5 var(--mono); }

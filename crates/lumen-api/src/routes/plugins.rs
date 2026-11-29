@@ -55,9 +55,43 @@ pub struct EnabledBody {
     pub enabled: Option<bool>,
 }
 
-async fn list_plugins(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<PluginInfo>>> {
+/// 插件列表。每项在 `PluginInfo` 之外补一个 `hooks: [name...]`。
+///
+/// `hooks` 在清单里是 `[[hooks]] name = "tool.before"`（对象数组），前端想直接渲染
+/// 「工具调用前 / 后」这类徽标，用压平后的字符串数组更省事；声明顺序保持清单顺序，
+/// 没有声明时是空数组。`PluginInfo` 在 lumen-core 里，本轮不动它的形状，所以在路由层补。
+async fn list_plugins(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<Value>>> {
     let plugins = plugins_bridge::list(&state.plugins).await.api()?;
-    Ok(Json(plugins))
+    let items = plugins
+        .into_iter()
+        .map(|plugin| {
+            let hooks = declared_hooks(&plugin);
+            let mut value = serde_json::to_value(&plugin).unwrap_or_else(|_| json!({}));
+            if let Some(object) = value.as_object_mut() {
+                object.insert("hooks".to_string(), json!(hooks));
+            }
+            value
+        })
+        .collect();
+    Ok(Json(items))
+}
+
+/// 从落库的清单 JSON 里取钩子名（`manifest.hooks[].name`，去空白、保序）。
+fn declared_hooks(plugin: &PluginInfo) -> Vec<String> {
+    plugin
+        .manifest
+        .get("hooks")
+        .and_then(Value::as_array)
+        .map(|hooks| {
+            hooks
+                .iter()
+                .filter_map(|hook| hook.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn get_plugin(

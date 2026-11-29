@@ -143,6 +143,8 @@ export interface PluginInfo {
   id: string; name: string; version: string; description: string | null; author: string | null;
   path: string; enabled: boolean; kind: string; tools: ToolSpec[]; permissions: Json; manifest: Json;
   status: string; lastError: string | null; installedAt: IsoUtc; updatedAt: IsoUtc;
+  /** 已声明的钩子名（`tool.before` / `tool.after`）。旧后端没有该字段，统一按 `[]` 处理。 */
+  hooks?: string[];
 }
 
 /** 插件页面桥 `sessions` 键的返回项：只有元数据，没有消息内容，也没有 `meta`。 */

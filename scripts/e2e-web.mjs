@@ -393,6 +393,14 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('设置页有「插件」选项卡', !!tab);
       if (tab && !tab.classList.contains('selected')) tab.click();
       add('插件列表含 E2E Demo', text().includes('E2E Demo'), '');
+      // 钩子区块在「插件详情」里：清单里声明了 [[hooks]] name = "tool.before"，
+      // 列表端点把它压平成 hooks: ["tool.before"]，前端翻成「工具调用前」。
+      const details = [...document.querySelectorAll('details')].find(node => (node.textContent || '').includes('插件详情'));
+      if (details && !details.open) details.querySelector('summary')?.click();
+      const hooks = document.querySelector('.plugin-hooks');
+      add('插件详情出现「工具调用前」钩子徽标', !!hooks && (hooks.textContent || '').includes('工具调用前'),
+        hooks ? hooks.textContent.trim() : '没有 .plugin-hooks 容器');
+      add('插件详情有 .plugin-hooks 容器', !!hooks);
       const config = [...document.querySelectorAll('details')].find(node => (node.textContent || '').includes('插件配置'));
       // 原生 <details> 只有点 summary 才会展开，点容器本身什么都不发生。
       if (config && !config.open) config.querySelector('summary')?.click();

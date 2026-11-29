@@ -127,6 +127,11 @@ name = "e2edemo_ping"
 description = "回显"
 op = "log"
 
+# 钩子：工具调用前的拦截点。设置页「插件详情 → 钩子」的两条断言靠它，
+# 徽标文案是「工具调用前」，容器类名是 .plugin-hooks。
+[[hooks]]
+name = "tool.before"
+
 [[config]]
 key = "mode"
 type = "select"

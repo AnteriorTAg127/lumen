@@ -168,6 +168,10 @@ plugin.toml [[config]]  →  GET/PUT /api/plugins/{id}/config  →  设置页表
 
 四步都有测试与实测，插件的配置从此不靠环境变量、不靠改代码。
 
+工具调用前后的**插件钩子**（`[[hooks]] name = "tool.before" / "tool.after"`，`tool.before` 可拒绝这次调用）
+是同一套「声明 → 宿主执行」思路的下一步，契约、失败即放行的理由与安全边界见
+[`plugin-hooks.md`](plugin-hooks.md)。
+
 ## 五、下一轮（按优先级）
 
 1. ~~**市场**~~：**已完成（0.13.0）**——仓库索引（`index.json`，含 wasm SHA-256 与 `min_lumen`）→ 设置页「插件市场」面板 → `POST /api/plugins/market/install` 按 id 校验后安装；清单新增 `repository`/`license`/`min_lumen`，加载阶段再拦一次版本不符的插件。远程下载已在 0.16.0 补上：`repo` 是 http(s) 时拉 `<repo>/index.json`，再逐文件取清单、wasm 与页面，落盘前用索引里的 sha256 校验。

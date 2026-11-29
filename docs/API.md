@@ -1098,6 +1098,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `POST /api/plugins/import` | 导入 bundle | `{bundle, dryRun?}` | `{dryRun, applied:[{id,enabled,configKeys}], skipped:[{id,reason}]}` |
 | `POST /api/plugins/validate` | 插件清单体检（只读目录，不安装、不写库） | `{dir}`；绝对路径，或相对 `data_dir` 的路径 | `{ok,id,version,toolCount,pageCount,configCount,issues:[{level,field,message}]}`；`level` 为 `error`/`warning`，有 `error` 仍返回 200 且 `ok:false`，目录不存在 → 400 `bad_request` |
 
+`PluginInfo.hooks` 列出清单里声明的钩子名：`tool.before` 在工具执行前调用、有权拒绝这次调用；`tool.after` 在之后通知、不影响结果。没有声明时是 `[]`（不是 `null`）。
+
 CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <name> --out <file>`。
 体检等价：`lumen plugin validate <dir> [--json]`——与 `POST /api/plugins/validate` 同一套规则，有 `error` 级问题时退出码 1。
 
@@ -1840,6 +1842,8 @@ export interface PluginInfo {
   id: string; name: string; version: string; description: string | null; author: string | null;
   path: string; enabled: boolean; kind: string; tools: ToolSpec[]; permissions: Json; manifest: Json;
   status: string; lastError: string | null; installedAt: IsoUtc; updatedAt: IsoUtc;
+  /** 已声明的钩子名（`tool.before` / `tool.after`）；没有声明时是 `[]`，不会是 null。旧服务端可能省略该字段。 */
+  hooks?: string[];
 }
 export interface ApprovalRequest {
   id: string; sessionId: string; callId: string; tool: string; arguments: Json; reason: string | null; createdAt: IsoUtc;
