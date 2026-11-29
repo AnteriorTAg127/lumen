@@ -320,7 +320,7 @@ pub fn rollback(
     }
 
     let (merged, saved_at) =
-        crate::manifest::save_values_with_snapshot(data_dir, manifest, &values)?;
+        crate::manifest::save_values_with_snapshot(data_dir, None, manifest, &values)?;
     let saved_at = match saved_at {
         Some(saved_at) => saved_at,
         None => list_versions(data_dir, plugin_id)?

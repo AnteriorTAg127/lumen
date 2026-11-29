@@ -322,6 +322,10 @@ mod tests {
             default: json!(""),
             options: Vec::new(),
             secret: true,
+            max_chars: None,
+            max_bytes: None,
+            min: None,
+            max: None,
         }];
         manifest
     }

@@ -11,6 +11,10 @@
 //! | Warning | wasm 缺失 / 0 字节 | 多半是打包漏了；装上会 `加载失败` |
 //! | Warning | `[[pages]]` 的 entry 不存在 | 界面里会出现一个点开就 404 的入口 |
 //! | Warning | `secret` 配置项没有 `description` | 用户不知道该填什么，密钥又不敢乱试 |
+//! | Warning | `text` 没声明 `max_chars` | 长提示词可能在界面上被截断 |
+//! | Warning | `file` 的默认值指向不存在的文件 | 界面一打开就是个选不中的值 |
+//! | Warning | `json` 的默认值不是对象/数组 | 会被当成 `{}`，声明和实际不是一回事 |
+//! | Warning | 声明了当前 kind 用不上的 `min`/`max`/`max_chars`/`max_bytes` | 静默忽略最容易踩 |
 //! | Warning | `min_lumen` 高于当前宿主 | 装了也不会加载 |
 //! | Error | 依赖声明非法 / 依赖自己 / 依赖不满足形状 | 装上去永远 `缺少依赖`，白装 |
 //! | Warning | 工具没有 `description` | 模型挑工具全靠它 |
@@ -36,7 +40,9 @@ use serde_json::{json, Value};
 
 use lumen_core::{Error, Result};
 
-use crate::manifest::{PluginManifest, MAX_PAGE_BYTES};
+use crate::manifest::{
+    path_within, PluginManifest, DEFAULT_TEXT_MAX_CHARS, MAX_CONFIG_FILE_BYTES, MAX_PAGE_BYTES,
+};
 use crate::runtime::MAX_WASM_BYTES;
 
 /// 当前宿主版本（`min_lumen` 拿它比）。
@@ -188,6 +194,7 @@ pub fn lint_manifest(dir: &Path, manifest: &PluginManifest) -> LintReport {
     check_wasm(dir, manifest, &mut issues);
     check_pages(dir, manifest, &mut issues);
     check_secret_docs(manifest, &mut issues);
+    check_config_kinds(dir, manifest, &mut issues);
     check_min_lumen(manifest, &mut issues);
     check_dependencies(manifest, &mut issues);
     check_tool_docs(manifest, &mut issues);
@@ -272,6 +279,100 @@ fn check_secret_docs(manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
             ));
         }
     }
+}
+
+/// ③b 配置项的取值形态：声明与界面能不能对上。
+///
+/// 清单校验只管「这四种声明自洽吗」；这一段管「装到界面上好不好用」：
+/// `text` 没给字符上限、`file` 的默认值在目录里找不到、`json` 的默认值不是
+/// 对象/数组、以及给当前 kind 用不上的参数。
+fn check_config_kinds(dir: &Path, manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
+    for field in &manifest.config {
+        let name = format!("config.{}", field.key);
+        match field.kind.as_str() {
+            "text" => {
+                if field.max_chars.is_none() {
+                    issues.push(LintIssue::warning(
+                        name.clone(),
+                        format!(
+                            "配置项 `{}` 是 text 但没声明 max_chars（默认 {} 字符，长提示词可能在界面上被截断）",
+                            field.key, DEFAULT_TEXT_MAX_CHARS
+                        ),
+                    ));
+                }
+            }
+            "json" => {
+                if !field.default.is_null()
+                    && !field.default.is_object()
+                    && !field.default.is_array()
+                {
+                    issues.push(LintIssue::warning(
+                        name.clone(),
+                        format!(
+                            "配置项 `{}` 是 json，但默认值不是对象或数组（会按 `{{}}` 处理）",
+                            field.key
+                        ),
+                    ));
+                }
+            }
+            "file" => {
+                let raw = field.default.as_str().unwrap_or("").trim().to_string();
+                if let Some(problem) = file_default_problem(dir, &raw) {
+                    issues.push(LintIssue::warning(
+                        name.clone(),
+                        format!("配置项 `{}` 的默认值 `{raw}` 用不了：{problem}", field.key),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        // 声明了当前 kind 用不上的参数：不报错，但要说一声，免得以为生效了。
+        let unused = match field.kind.as_str() {
+            "int" | "float" => field.max_chars.is_some() || field.max_bytes.is_some(),
+            "text" => field.min.is_some() || field.max.is_some() || field.max_bytes.is_some(),
+            "json" => field.min.is_some() || field.max.is_some() || field.max_chars.is_some(),
+            _ => {
+                field.min.is_some()
+                    || field.max.is_some()
+                    || field.max_chars.is_some()
+                    || field.max_bytes.is_some()
+            }
+        };
+        if unused {
+            issues.push(LintIssue::warning(
+                name,
+                format!(
+                    "配置项 `{}` 是 {}，多余的 min/max/max_chars/max_bytes 会被忽略",
+                    field.key, field.kind
+                ),
+            ));
+        }
+    }
+}
+
+/// `file` 默认值能用吗：返回问题描述，`None` 表示没问题（空串 = 没选，也算没问题）。
+fn file_default_problem(dir: &Path, raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let path = dir.join(raw);
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(_) => return Some("不存在".to_string()),
+    };
+    if !meta.is_file() {
+        return Some("不是文件".to_string());
+    }
+    if !path_within(dir, &path) {
+        return Some("解析后跑到了插件目录外".to_string());
+    }
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Some(format!(
+            "有 {} 字节，超过 {MAX_CONFIG_FILE_BYTES} 字节上限",
+            meta.len()
+        ));
+    }
+    None
 }
 
 /// ④ `min_lumen` 高于当前宿主：装了也不会加载。

@@ -555,6 +555,17 @@ async fn get_plugin_config(
             .get(&field.key)
             .cloned()
             .unwrap_or_else(|| field.default_value());
+        // 新 kind 的元数据：前端据此选控件、显示上限（老 kind 这里是 null）。
+        let max_chars = if field.kind == "text" {
+            json!(field.text_limit())
+        } else {
+            Value::Null
+        };
+        let max_bytes = if field.kind == "json" {
+            json!(field.json_limit())
+        } else {
+            Value::Null
+        };
         fields.push(json!({
             "key": field.key,
             "kind": field.kind,
@@ -563,6 +574,10 @@ async fn get_plugin_config(
             "options": field.options,
             "secret": field.secret,
             "default": field.default_value(),
+            "min": field.min,
+            "max": field.max,
+            "maxChars": max_chars,
+            "maxBytes": max_bytes,
             "hasValue": !matches!(&current, Value::Null)
                 && !(current.as_str() == Some("") ),
         }));
@@ -577,16 +592,24 @@ async fn get_plugin_config(
     ))
 }
 
-/// 保存插件配置：按清单校验类型与枚举，合并默认值后原子落盘。
+/// 保存插件配置：按清单校验类型、枚举、边界与文件路径，合并默认值后原子落盘。
 async fn put_plugin_config(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(body): Json<ConfigBody>,
 ) -> ApiResult<Json<Value>> {
     let manifest = plugin_manifest(&state, &id)?;
-    let merged =
-        lumen_plugins::manifest::save_values(&state.config.data_dir, &manifest, &body.values)
-            .api()?;
+    // `file` 字段要查「在插件目录里存在、是文件、没越界、没超限」，所以把真实目录传下去。
+    // 用请求里的 id（`plugin_manifest` 已经过字符白名单）而不是清单自称的 id：清单是插件写的，
+    // 目录是我们读它的那一个。
+    let dir = state.config.plugins_dir.join(&id);
+    let merged = lumen_plugins::manifest::save_values_in(
+        &state.config.data_dir,
+        &dir,
+        &manifest,
+        &body.values,
+    )
+    .api()?;
     Ok(Json(json!({ "id": id, "values": merged })))
 }
 

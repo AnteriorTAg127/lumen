@@ -1,7 +1,8 @@
 import { Download, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-react';
+import type { CSSProperties } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { InstallOrderResult, Json, MarketEntry, MarketIndex, MarketSignature, PluginConfigField, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import type { InstallOrderResult, Json, MarketEntry, MarketIndex, MarketSignature, PluginConfigField, PluginConfigKind, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
 import { HookPayloadPanel, PAYLOAD_SOURCE_LABEL, useHookPayload } from '../../pages/plugins/HookPayload';
 import PluginConflictsPanel from './PluginConflictsPanel';
 import { Modal } from '../Modal';
@@ -503,6 +504,42 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   </section>;
 }
 
+/** 多行框的样式就地写：`settings.css` 不在这一轮的改动范围里。 */
+const configAreaStyle: CSSProperties = {
+  width: '100%', boxSizing: 'border-box', padding: '7px 10px', borderRadius: 8,
+  border: '1px solid var(--line)', background: 'var(--surface-2)', color: 'var(--text)',
+  font: '12px/1.6 var(--mono)', resize: 'vertical',
+};
+const configAreaMonoStyle: CSSProperties = { ...configAreaStyle, whiteSpace: 'pre', overflowX: 'auto' };
+const configAreaBadStyle: CSSProperties = { ...configAreaMonoStyle, borderColor: 'var(--danger)' };
+
+const isNumericKind = (kind: PluginConfigKind) => kind === 'number' || kind === 'int' || kind === 'float';
+
+/** 草稿里的文本形态：`json` 的草稿一直是原文（能保留用户写坏的中间态），其余按字符串。 */
+function draftText(field: PluginConfigField, value: unknown): string {
+  if (value === undefined || value === null) return '';
+  if (field.kind === 'json' && typeof value !== 'string') return JSON.stringify(value, null, 2);
+  return String(value);
+}
+
+/** 实时 JSON 校验：空文本不算错（清空 = 回到 `{}`），其余必须解析成对象或数组。 */
+function jsonProblem(text: string): string {
+  const raw = text.trim();
+  if (!raw) return '';
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return '不是合法 JSON'; }
+  if (typeof parsed !== 'object' || parsed === null) return '顶层只能是对象或数组';
+  return '';
+}
+
+/** 默认值怎么写给人看：`float` 的 0 写成 `0.0`，否则看不出它和 `int` 的区别。 */
+function defaultText(field: PluginConfigField): string {
+  if (field.kind === 'float' && typeof field.default === 'number' && Number.isInteger(field.default)) {
+    return `${field.default}.0`;
+  }
+  return JSON.stringify(field.default);
+}
+
 export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: string }) {
   const [view, setView] = useState<PluginConfigView>();
   const [draft, setDraft] = useState<Record<string, unknown>>({});
@@ -514,6 +551,8 @@ export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: 
   const [versions, setVersions] = useState<PluginConfigVersion[]>([]);
   const [viewing, setViewing] = useState<PluginConfigVersionView>();
   const [restoring, setRestoring] = useState<PluginConfigVersion>();
+  /** `file` 字段的候选：只列后端已经暴露的页面文件，开不出任意目录浏览。 */
+  const [files, setFiles] = useState<string[]>([]);
   const rollback = useSettingsAction();
 
   /** 历史只是附加信息：读不到时别把表单本身挡住。 */
@@ -532,15 +571,41 @@ export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: 
     try {
       const next = await api.pluginConfig(pluginId);
       setView(next); setDraft({ ...next.values }); setTouched({});
+      if (next.fields.some(field => field.kind === 'file')) {
+        try {
+          const pages = await api.pluginPages(pluginId);
+          setFiles(Array.from(new Set(pages.pages.map(page => page.entry))));
+        } catch { setFiles([]); }
+      }
       await refreshHistory();
     } catch (cause) { setError(errorMessage(cause)); }
     finally { setLoading(false); }
   };
 
+  /** `json` 草稿的实时校验：有错就红框、禁用保存，别等 PUT 回来才发现。 */
+  const jsonErrors: Record<string, string> = {};
+  for (const field of view?.fields ?? []) {
+    if (field.kind !== 'json') continue;
+    const problem = jsonProblem(draftText(field, draft[field.key]));
+    if (problem) jsonErrors[field.key] = problem;
+  }
+  const blocked = Object.keys(jsonErrors).length > 0;
+
   const save = async () => {
-    if (!view || busy) return;
+    if (!view || busy || blocked) return;
     const values: Record<string, unknown> = { ...view.values };
-    for (const field of view.fields) if (!field.secret || touched[field.key]) values[field.key] = draft[field.key];
+    for (const field of view.fields) {
+      if (field.secret && !touched[field.key]) continue;
+      if (field.kind === 'json') {
+        // 草稿里是原始文本：落盘前换成真结构，后端再校一次顶层类型与字节数。
+        const raw = draftText(field, draft[field.key]).trim();
+        values[field.key] = raw ? JSON.parse(raw) : {};
+        continue;
+      }
+      // 数字框清空 = 不填，交给清单里声明的默认值。
+      if (isNumericKind(field.kind) && draft[field.key] === '') continue;
+      values[field.key] = draft[field.key];
+    }
     setBusy(true); setError(''); setNotice('');
     try {
       const saved = await api.savePluginConfig(pluginId, values);
@@ -587,24 +652,53 @@ export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: 
         {loading && !view && <p className="settings-help">正在读取 {name} 的配置…</p>}
         {view && view.fields.length === 0 && <p className="settings-help">该插件没有声明配置项。在 <code>plugin.toml</code> 里加 <code>[[config]]</code> 即可让宿主渲染这张表单。</p>}
         {view && view.fields.length > 0 && <div className="plugin-config-grid">
-          {view.fields.map(field => <label key={field.key} className="plugin-config-field" htmlFor={`plugin-config-${pluginId}-${field.key}`}>
-            <span className="plugin-config-label">{field.label ?? field.key}{field.secret && <em>（密钥）</em>}</span>
-            {field.kind === 'boolean'
-              ? <input id={`plugin-config-${pluginId}-${field.key}`} type="checkbox" checked={Boolean(draft[field.key])} onChange={event => setValue(field, event.target.checked)}/>
-              : field.kind === 'select'
-                ? <select id={`plugin-config-${pluginId}-${field.key}`} value={String(draft[field.key] ?? '')} onChange={event => setValue(field, event.target.value)}>
-                    {field.options.map(option => <option key={option} value={option}>{option}</option>)}
-                  </select>
-                : <input id={`plugin-config-${pluginId}-${field.key}`} type={field.kind === 'number' ? 'number' : field.secret ? 'password' : 'text'}
-                    value={draft[field.key] === undefined || draft[field.key] === null ? '' : String(draft[field.key])}
-                    placeholder={field.secret && field.hasValue ? '已保存，留空表示不修改' : ''}
-                    autoComplete={field.secret ? 'new-password' : 'off'}
-                    onChange={event => setValue(field, field.kind === 'number' ? (event.target.value === '' ? '' : Number(event.target.value)) : event.target.value)}/>}
-            <small className="plugin-config-hint">{field.description ?? `默认值：${JSON.stringify(field.default)}`}{field.secret && field.hasValue ? ' · 已保存' : ''}</small>
-          </label>)}
+          {view.fields.map(field => {
+            const id = `plugin-config-${pluginId}-${field.key}`;
+            const problem = jsonErrors[field.key] ?? '';
+            const value = draftText(field, draft[field.key]);
+            return <label key={field.key} className="plugin-config-field" htmlFor={id}>
+              <span className="plugin-config-label">{field.label ?? field.key}{field.secret && <em>（密钥）</em>}</span>
+              {field.kind === 'boolean'
+                ? <input id={id} type="checkbox" checked={Boolean(draft[field.key])} onChange={event => setValue(field, event.target.checked)}/>
+                : field.kind === 'select'
+                  ? <select id={id} value={String(draft[field.key] ?? '')} onChange={event => setValue(field, event.target.value)}>
+                      {field.options.map(option => <option key={option} value={option}>{option}</option>)}
+                    </select>
+                  : field.kind === 'text'
+                    ? <textarea id={id} rows={6} style={configAreaStyle} value={value} maxLength={field.maxChars ?? undefined}
+                        placeholder={field.description ?? '支持多行'} onChange={event => setValue(field, event.target.value)}/>
+                    : field.kind === 'json'
+                      ? <textarea id={id} rows={8} spellCheck={false} style={problem ? configAreaBadStyle : configAreaMonoStyle} value={value}
+                          aria-invalid={Boolean(problem)} placeholder={'{\n  "a": 1\n}'} onChange={event => setValue(field, event.target.value)}/>
+                      : field.kind === 'file'
+                        ? <>
+                            <input id={id} type="text" value={value} list={files.length > 0 ? `${id}-files` : undefined}
+                              placeholder="相对插件目录，例如 templates/prompt.tpl" autoComplete="off"
+                              onChange={event => setValue(field, event.target.value)}/>
+                            {files.length > 0 && <datalist id={`${id}-files`}>
+                              {files.map(file => <option key={file} value={file}/>)}
+                            </datalist>}
+                          </>
+                        : <input id={id} type={isNumericKind(field.kind) ? 'number' : field.secret ? 'password' : 'text'}
+                            min={field.min ?? undefined} max={field.max ?? undefined}
+                            step={field.kind === 'int' ? 1 : field.kind === 'float' ? 'any' : undefined}
+                            value={draft[field.key] === undefined || draft[field.key] === null ? '' : String(draft[field.key])}
+                            placeholder={field.secret && field.hasValue ? '已保存，留空表示不修改' : ''}
+                            autoComplete={field.secret ? 'new-password' : 'off'}
+                            onChange={event => setValue(field, event.target.value === '' ? '' : isNumericKind(field.kind) ? Number(event.target.value) : event.target.value)}/>}
+              <small className="plugin-config-hint">
+                {field.description ?? `默认值：${defaultText(field)}`}
+                {field.kind === 'text' ? ` · ${value.length} / ${field.maxChars ?? 8000} 字符` : ''}
+                {field.kind === 'json' ? ` · 上限 ${Math.round((field.maxBytes ?? 16384) / 1024)} KiB` : ''}
+                {field.kind === 'file' ? ' · 相对插件目录，文件必须真实存在' : ''}
+                {field.secret && field.hasValue ? ' · 已保存' : ''}
+              </small>
+              {problem && <small className="plugin-config-hint" style={{ color: 'var(--danger)' }}>{problem}：改好之前不能保存</small>}
+            </label>;
+          })}
         </div>}
         {view && view.fields.length > 0 && <div className="settings-toolbar">
-          <button type="button" className="button" disabled={busy} onClick={() => void save()}>{busy ? '保存中…' : '保存配置'}</button>
+          <button type="button" className="button" disabled={busy || blocked} title={blocked ? '有 json 字段还不是合法写法' : undefined} onClick={() => void save()}>{busy ? '保存中…' : '保存配置'}</button>
           <button type="button" className="button secondary" disabled={busy} onClick={() => { setDraft({ ...view.values }); setTouched({}); setNotice(''); setError(''); }}>还原</button>
         </div>}
         {versions.length >= 2 && <details className="settings-disclosure plugin-config-history">

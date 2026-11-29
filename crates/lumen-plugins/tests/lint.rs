@@ -276,3 +276,59 @@ fn manifest_and_report_line_up() {
     assert_eq!(report.id, manifest.id);
     assert_eq!(report.tool_count, manifest.tools.len());
 }
+
+#[test]
+fn config_kinds_get_warned_about_but_still_load() {
+    let dir = temp_dir("kinds");
+    std::fs::write(
+        dir.join("plugin.toml"),
+        r#"
+id = "kinds"
+name = "Kinds"
+version = "0.1.0"
+wasm = "kinds.wasm"
+
+[[config]]
+key = "prompt"
+kind = "text"
+
+[[config]]
+key = "mapping"
+kind = "json"
+default = "not-an-object"
+
+[[config]]
+key = "template"
+kind = "file"
+default = "templates/missing.tpl"
+
+[[config]]
+key = "mode"
+kind = "select"
+options = ["a", "b"]
+min = 1
+"#
+        .trim_start(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("kinds.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    let report = lint_dir(&dir).expect("坏默认值不该让清单加载失败");
+    assert!(report.ok(), "全是警告，不阻断：{:?}", report.issues);
+    assert_eq!(
+        fields(&report),
+        vec![
+            ("config.prompt", LintLevel::Warning),
+            ("config.mapping", LintLevel::Warning),
+            ("config.template", LintLevel::Warning),
+            ("config.mode", LintLevel::Warning),
+        ],
+        "{:?}",
+        report.issues
+    );
+    assert!(report.issues[0].message.contains("没声明 max_chars"));
+    assert!(report.issues[0].message.contains("截断"));
+    assert!(report.issues[1].message.contains("不是对象或数组"));
+    assert!(report.issues[2].message.contains("不存在"));
+    assert!(report.issues[3].message.contains("会被忽略"));
+    std::fs::remove_dir_all(&dir).ok();
+}

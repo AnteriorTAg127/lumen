@@ -419,7 +419,8 @@ pub struct PluginPageDecl {
 pub struct PluginConfigField {
     /// 配置键，`[A-Za-z0-9_.-]`，插件内唯一。
     pub key: String,
-    /// 控件类型：`string` / `number` / `boolean` / `select`。
+    /// 控件类型，取值见 [`CONFIG_KINDS`]。
+    ///
     /// 也接受 `type`（AstrBot 的 `_conf_schema.json` 用这个名字）。
     #[serde(alias = "type")]
     pub kind: String,
@@ -436,12 +437,63 @@ pub struct PluginConfigField {
     /// 密钥类字段：读接口不回显，只回 `hasValue`。
     #[serde(default)]
     pub secret: bool,
+    /// `text`：字符上限（按 `char` 计）。缺省 [`DEFAULT_TEXT_MAX_CHARS`]，硬上限
+    /// [`MAX_TEXT_MAX_CHARS`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<usize>,
+    /// `json`：序列化成 JSON 文本后的字节上限。缺省 [`DEFAULT_JSON_MAX_BYTES`]，
+    /// 硬上限 [`MAX_JSON_MAX_BYTES`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+    /// `int` / `float`：下界（含）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<Value>,
+    /// `int` / `float`：上界（含）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<Value>,
 }
 
 /// 允许的控件类型。
-pub const CONFIG_KINDS: [&str; 4] = ["string", "number", "boolean", "select"];
+///
+/// | kind | 值形态 | 额外声明 |
+/// | --- | --- | --- |
+/// | `string` | 字符串 | — |
+/// | `text` | 多行字符串 | `max_chars` |
+/// | `number` | 任意数字 | — |
+/// | `int` | `i64` | `min` / `max` |
+/// | `float` | `f64`（整数输入也收） | `min` / `max` |
+/// | `boolean` | 布尔 | — |
+/// | `select` | `options` 之一 | `options` |
+/// | `json` | 对象或数组 | `max_bytes` |
+/// | `file` | 插件目录内的相对路径 | — |
+pub const CONFIG_KINDS: [&str; 9] = [
+    "string", "text", "number", "int", "float", "boolean", "select", "json", "file",
+];
 /// 单个插件允许声明的配置项上限。
 pub const MAX_CONFIG_FIELDS: usize = 32;
+/// `text` 未声明 `max_chars` 时的默认字符上限。
+pub const DEFAULT_TEXT_MAX_CHARS: usize = 8_000;
+/// `text` 的 `max_chars` 硬上限。
+pub const MAX_TEXT_MAX_CHARS: usize = 20_000;
+/// `json` 未声明 `max_bytes` 时的默认字节上限。
+pub const DEFAULT_JSON_MAX_BYTES: usize = 16 * 1024;
+/// `json` 的 `max_bytes` 硬上限。
+pub const MAX_JSON_MAX_BYTES: usize = 64 * 1024;
+/// `file` 指向的文件大小上限（2 MiB，和插件页面同一量级）。
+pub const MAX_CONFIG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 取值的中文类型名，用于「收到 X」这类错误文案。
+pub fn value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "空值",
+        Value::Bool(_) => "布尔值",
+        Value::Number(number) if number.is_f64() => "浮点数",
+        Value::Number(_) => "整数",
+        Value::String(_) => "字符串",
+        Value::Array(_) => "数组",
+        Value::Object(_) => "对象",
+    }
+}
 
 impl PluginConfigField {
     /// 展示名：优先 `label`，否则用 key。
@@ -449,44 +501,365 @@ impl PluginConfigField {
         self.label.as_deref().unwrap_or(&self.key)
     }
 
+    /// 控件类型的中文名（用于错误文案与界面提示）。
+    ///
+    /// ASCII 开头的标签（`json（对象或数组）`、`select 的候选值之一`）前面留一个空格，
+    /// 让「需要 json（对象或数组）」读起来不挤；中文标签（`整数`）紧贴动词。
+    pub fn kind_label(&self) -> String {
+        let mut label = match self.kind.as_str() {
+            "string" => "字符串".to_string(),
+            "text" => "多行字符串".to_string(),
+            "number" => "数字".to_string(),
+            "int" => "整数".to_string(),
+            "float" => "浮点数".to_string(),
+            "boolean" => "布尔值 true/false".to_string(),
+            "select" => format!("select 的候选值之一（{}）", self.options.join(" / ")),
+            "json" => "json（对象或数组）".to_string(),
+            "file" => "插件目录内的相对路径".to_string(),
+            other => format!("`{other}`"),
+        };
+        if label.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            label.insert(0, ' ');
+        }
+        label
+    }
+
+    /// `text` 生效的字符上限：声明的 `max_chars`，缺省 8000，最多 20000。
+    pub fn text_limit(&self) -> usize {
+        self.max_chars
+            .unwrap_or(DEFAULT_TEXT_MAX_CHARS)
+            .min(MAX_TEXT_MAX_CHARS)
+    }
+
+    /// `json` 生效的字节上限：声明的 `max_bytes`，缺省 16 KiB，最多 64 KiB。
+    pub fn json_limit(&self) -> usize {
+        self.max_bytes
+            .unwrap_or(DEFAULT_JSON_MAX_BYTES)
+            .min(MAX_JSON_MAX_BYTES)
+    }
+
     /// 该字段的默认值（没有就按类型给空值）。
+    ///
+    /// `int` / `float` 是 0（落在声明的 `min`/`max` 里），`json` 是 `{}`，
+    /// `text` / `file` 是空串（= 没填 / 没选文件）。
     pub fn default_value(&self) -> Value {
         if !self.default.is_null() {
+            // 声明的默认值优先。`json` 写坏了（不是对象/数组）降级成 `{}`，
+            // 让清单还能加载、`lumen plugin lint` 去给 Warning；其余类型的默认值
+            // 不自洽会在清单校验阶段直接被拦下。
+            if self.kind == "json" && self.check(&self.default).is_err() {
+                return json!({});
+            }
             return self.default.clone();
         }
         match self.kind.as_str() {
             "number" => json!(0),
+            "int" => json!(self.clamped_int()),
+            "float" => json!(self.clamped_float()),
+            "json" => json!({}),
             "boolean" => json!(false),
             "select" => self
                 .options
                 .first()
                 .map(|v| json!(v))
                 .unwrap_or_else(|| json!("")),
+            // string / text / file：空串表示没填、没选文件。
             _ => json!(""),
         }
     }
 
-    /// 校验一个用户取值。
-    pub fn check(&self, value: &Value) -> Result<()> {
+    /// 声明自洽性：`min`/`max` 的形状与大小、`max_chars`/`max_bytes` 的硬上限。
+    ///
+    /// 返回一句可直接拼在「插件 `id` 的」后面的问题描述；`None` 表示声明没问题。
+    pub fn declaration_error(&self) -> Option<String> {
         let key = &self.key;
-        let ok = match self.kind.as_str() {
-            "string" => value.is_string(),
-            "number" => value.is_number(),
-            "boolean" => value.is_boolean(),
-            "select" => value
-                .as_str()
-                .map(|v| self.options.iter().any(|o| o == v))
-                .unwrap_or(false),
+        match self.kind.as_str() {
+            "text" => {
+                let max = self.max_chars?;
+                if max == 0 || max > MAX_TEXT_MAX_CHARS {
+                    return Some(format!(
+                        "配置项 `{key}` 的 `max_chars` 是 {max}，必须在 1..={MAX_TEXT_MAX_CHARS} 之间"
+                    ));
+                }
+            }
+            "json" => {
+                let max = self.max_bytes?;
+                if max == 0 || max > MAX_JSON_MAX_BYTES {
+                    return Some(format!(
+                        "配置项 `{key}` 的 `max_bytes` 是 {max}，必须在 1..={MAX_JSON_MAX_BYTES} 之间"
+                    ));
+                }
+            }
+            "int" | "float" => {
+                let noun = if self.kind == "int" {
+                    "整数"
+                } else {
+                    "数字"
+                };
+                let mut bounds = Vec::new();
+                for (name, bound) in [("min", &self.min), ("max", &self.max)] {
+                    let Some(value) = bound else { continue };
+                    let Some(number) = self.bound_value(value) else {
+                        return Some(format!(
+                            "配置项 `{key}` 的 `{name}` 必须是{noun}，现在是 {value}"
+                        ));
+                    };
+                    bounds.push(number);
+                }
+                if bounds.len() == 2 && bounds[0] > bounds[1] {
+                    let min = self.min.as_ref().map(Value::to_string).unwrap_or_default();
+                    let max = self.max.as_ref().map(Value::to_string).unwrap_or_default();
+                    return Some(format!(
+                        "配置项 `{key}` 的 `min`（{min}）比 `max`（{max}）大"
+                    ));
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// 校验一个用户取值（不带插件目录：`file` 只做形状校验）。
+    pub fn check(&self, value: &Value) -> Result<()> {
+        self.check_with_dir(value, None)
+    }
+
+    /// 校验一个用户取值，`dir` 是插件目录。
+    ///
+    /// 比 [`Self::check`] 多查 `file` 字段：文件存在、是文件、规范化后仍在插件目录内、
+    /// 不超过 [`MAX_CONFIG_FILE_BYTES`]。
+    pub fn check_in(&self, dir: &Path, value: &Value) -> Result<()> {
+        self.check_with_dir(value, Some(dir))
+    }
+
+    /// 把一个通过校验的取值归一化后再落盘：`float` 统一按 f64 存（`3` 存成 `3.0`）。
+    pub fn normalize(&self, value: &Value) -> Value {
+        if self.kind == "float" {
+            if let Some(number) = value.as_f64() {
+                return json!(number);
+            }
+        }
+        value.clone()
+    }
+
+    fn check_with_dir(&self, value: &Value, dir: Option<&Path>) -> Result<()> {
+        let key = &self.key;
+        match self.kind.as_str() {
+            "string" => {
+                if !value.is_string() {
+                    return Err(self.type_error(value));
+                }
+            }
+            "text" => {
+                let Some(text) = value.as_str() else {
+                    return Err(self.type_error(value));
+                };
+                let chars = text.chars().count();
+                let limit = self.text_limit();
+                if chars > limit {
+                    return Err(Error::bad_request(format!(
+                        "配置项 `{key}` 有 {chars} 个字符，超过上限 {limit}（`max_chars` 最 {MAX_TEXT_MAX_CHARS}）"
+                    )));
+                }
+            }
+            "number" => {
+                if !value.is_number() {
+                    return Err(self.type_error(value));
+                }
+            }
+            "int" => {
+                let Some(number) = value.as_i64() else {
+                    return Err(self.type_error(value));
+                };
+                let too_small = self
+                    .min
+                    .as_ref()
+                    .and_then(Value::as_i64)
+                    .is_some_and(|min| number < min);
+                let too_big = self
+                    .max
+                    .as_ref()
+                    .and_then(Value::as_i64)
+                    .is_some_and(|max| number > max);
+                if too_small || too_big {
+                    return Err(Error::bad_request(format!(
+                        "配置项 `{key}` 需要{}，收到 {number}",
+                        self.bounds_text("整数")
+                    )));
+                }
+            }
+            "float" => {
+                let Some(number) = value.as_f64() else {
+                    return Err(self.type_error(value));
+                };
+                if !number.is_finite() {
+                    return Err(self.type_error(value));
+                }
+                let too_small = self
+                    .min
+                    .as_ref()
+                    .and_then(Value::as_f64)
+                    .is_some_and(|min| number < min);
+                let too_big = self
+                    .max
+                    .as_ref()
+                    .and_then(Value::as_f64)
+                    .is_some_and(|max| number > max);
+                if too_small || too_big {
+                    return Err(Error::bad_request(format!(
+                        "配置项 `{key}` 需要{}，收到 {number}",
+                        self.bounds_text("数字")
+                    )));
+                }
+            }
+            "boolean" => {
+                if !value.is_boolean() {
+                    return Err(self.type_error(value));
+                }
+            }
+            "select" => {
+                let hit = value
+                    .as_str()
+                    .is_some_and(|v| self.options.iter().any(|o| o == v));
+                if !hit {
+                    return Err(self.type_error(value));
+                }
+            }
+            "json" => {
+                if !value.is_object() && !value.is_array() {
+                    return Err(self.type_error(value));
+                }
+                let bytes = serde_json::to_vec(value).map(|raw| raw.len()).unwrap_or(0);
+                let limit = self.json_limit();
+                if bytes > limit {
+                    return Err(Error::bad_request(format!(
+                        "配置项 `{key}` 序列化后 {bytes} 字节，超过上限 {limit}（`max_bytes` 最大 {MAX_JSON_MAX_BYTES}）"
+                    )));
+                }
+            }
+            "file" => {
+                let Some(raw) = value.as_str() else {
+                    return Err(self.type_error(value));
+                };
+                self.check_relative_path(raw)?;
+                if let Some(dir) = dir {
+                    self.check_file_in(dir, raw)?;
+                }
+            }
             other => {
                 return Err(Error::bad_request(format!(
                     "配置项 `{key}` 的 kind `{other}` 不受支持"
                 )))
             }
-        };
-        if !ok {
+        }
+        Ok(())
+    }
+
+    fn type_error(&self, value: &Value) -> Error {
+        Error::bad_request(format!(
+            "配置项 `{}` 需要{}，收到{}",
+            self.key,
+            self.kind_label(),
+            value_kind(value)
+        ))
+    }
+
+    /// 「1 到 10 之间的整数」「不小于 1 的整数」…（范围错误文案）。
+    fn bounds_text(&self, noun: &str) -> String {
+        match (self.min.as_ref(), self.max.as_ref()) {
+            (Some(min), Some(max)) => format!(" {min} 到 {max} 之间的{noun}"),
+            (Some(min), None) => format!("不小于 {min} 的{noun}"),
+            (None, Some(max)) => format!("不大于 {max} 的{noun}"),
+            (None, None) => noun.to_string(),
+        }
+    }
+
+    /// 声明的边界值（`int` 只认整数，`float` 认任意数字）。
+    fn bound_value(&self, value: &Value) -> Option<f64> {
+        if self.kind == "int" {
+            value.as_i64().map(|v| v as f64)
+        } else {
+            value.as_f64()
+        }
+    }
+
+    fn clamped_int(&self) -> i64 {
+        let mut value = 0i64;
+        if let Some(min) = self.min.as_ref().and_then(Value::as_i64) {
+            value = value.max(min);
+        }
+        if let Some(max) = self.max.as_ref().and_then(Value::as_i64) {
+            value = value.min(max);
+        }
+        value
+    }
+
+    fn clamped_float(&self) -> f64 {
+        let mut value = 0f64;
+        if let Some(min) = self.min.as_ref().and_then(Value::as_f64) {
+            value = value.max(min);
+        }
+        if let Some(max) = self.max.as_ref().and_then(Value::as_f64) {
+            value = value.min(max);
+        }
+        value
+    }
+
+    /// `file` 的形状检查：原样、相对路径、不含 `..`。空串表示没选文件。
+    fn check_relative_path(&self, raw: &str) -> Result<()> {
+        let key = &self.key;
+        if raw.is_empty() {
+            return Ok(());
+        }
+        if raw.trim() != raw {
             return Err(Error::bad_request(format!(
-                "配置项 `{key}` 需要 {}，收到 {}",
-                self.kind, value
+                "配置项 `{key}` 的路径首尾有空白：`{raw}`"
+            )));
+        }
+        let path = Path::new(raw);
+        if path.is_absolute() {
+            return Err(Error::bad_request(format!(
+                "配置项 `{key}` 需要插件目录内的相对路径，不能用绝对路径：`{raw}`"
+            )));
+        }
+        if path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::Prefix(_)))
+        {
+            return Err(Error::bad_request(format!(
+                "配置项 `{key}` 是相对插件目录的路径，不能包含 `..`：`{raw}`"
+            )));
+        }
+        Ok(())
+    }
+
+    /// `file` 的存在性与边界检查（需要插件目录）。
+    fn check_file_in(&self, dir: &Path, raw: &str) -> Result<()> {
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let key = &self.key;
+        let path = dir.join(raw);
+        let meta = std::fs::metadata(&path).map_err(|_| {
+            Error::bad_request(format!(
+                "配置项 `{key}` 指向的文件 `{raw}` 不存在（相对插件目录 `{}`）",
+                dir.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(Error::bad_request(format!(
+                "配置项 `{key}` 的 `{raw}` 是目录，不是文件"
+            )));
+        }
+        if !path_within(dir, &path) {
+            return Err(Error::bad_request(format!(
+                "配置项 `{key}` 的 `{raw}` 解析后跑到了插件目录外"
+            )));
+        }
+        if meta.len() > MAX_CONFIG_FILE_BYTES {
+            return Err(Error::bad_request(format!(
+                "配置项 `{key}` 的文件 `{raw}` 有 {} 字节，超过上限 {MAX_CONFIG_FILE_BYTES}",
+                meta.len()
             )));
         }
         Ok(())
@@ -727,8 +1100,11 @@ impl PluginManifest {
             }
             if !CONFIG_KINDS.contains(&field.kind.as_str()) {
                 return Err(Error::bad_request(format!(
-                    "插件 `{}` 的配置项 `{}` 的 kind `{}` 无效（可选 string/number/boolean/select）",
-                    self.id, field.key, field.kind
+                    "插件 `{}` 的配置项 `{}` 的 kind `{}` 无效（可选 {}）",
+                    self.id,
+                    field.key,
+                    field.kind,
+                    CONFIG_KINDS.join(" / ")
                 )));
             }
             if field.kind == "select" && field.options.is_empty() {
@@ -737,6 +1113,14 @@ impl PluginManifest {
                     self.id, field.key
                 )));
             }
+            if let Some(problem) = field.declaration_error() {
+                return Err(Error::bad_request(format!(
+                    "插件 `{}` 的{problem}",
+                    self.id
+                )));
+            }
+            // 默认值自检：`json` 的坏默认值已经降级成 `{}`（lint 会给 Warning），
+            // 其余类型写错了在这里就是硬错误。
             field.check(&field.default_value())?;
         }
 
@@ -1023,12 +1407,27 @@ pub fn load_values(data_dir: &Path, plugin_id: &str) -> Result<Value> {
 /// 写盘成功后会在 `<data>/plugin-config/history/<id>/` 留一份快照（[`crate::config_history`]）；
 /// 值没变则不记。快照逻辑放在这里，API / CLI / 导入 / 设备同步就都自动有历史。
 pub fn save_values(data_dir: &Path, manifest: &PluginManifest, values: &Value) -> Result<Value> {
-    Ok(save_values_with_snapshot(data_dir, manifest, values)?.0)
+    Ok(save_values_with_snapshot(data_dir, None, manifest, values)?.0)
+}
+
+/// 同 [`save_values`]，但知道插件目录：`file` 字段会额外校验「存在、是文件、
+/// 规范化后仍在插件目录内、不超过 [`MAX_CONFIG_FILE_BYTES`]」。
+///
+/// 手里有插件目录的调用方（HTTP API）走这个；只剩清单的路径（设备同步、配置回滚）
+/// 走 [`save_values`]——那里没有可信目录，不猜、只做形状校验。
+pub fn save_values_in(
+    data_dir: &Path,
+    plugin_dir: &Path,
+    manifest: &PluginManifest,
+    values: &Value,
+) -> Result<Value> {
+    Ok(save_values_with_snapshot(data_dir, Some(plugin_dir), manifest, values)?.0)
 }
 
 /// 同 [`save_values`]，另外返回本次新快照的 `savedAt`（值没变、没记快照时为 `None`）。
 pub(crate) fn save_values_with_snapshot(
     data_dir: &Path,
+    plugin_dir: Option<&Path>,
     manifest: &PluginManifest,
     values: &Value,
 ) -> Result<(Value, Option<String>)> {
@@ -1039,8 +1438,11 @@ pub(crate) fn save_values_with_snapshot(
     for field in &manifest.config {
         match input.get(&field.key) {
             Some(value) => {
-                field.check(value)?;
-                merged.insert(field.key.clone(), value.clone());
+                match plugin_dir {
+                    Some(dir) => field.check_in(dir, value)?,
+                    None => field.check(value)?,
+                }
+                merged.insert(field.key.clone(), field.normalize(value));
             }
             None => {
                 merged.insert(field.key.clone(), field.default_value());
@@ -1094,7 +1496,7 @@ fn normalized_values(manifest: &PluginManifest, values: &Value) -> serde_json::M
             .get(&field.key)
             .cloned()
             .unwrap_or_else(|| field.default_value());
-        normalized.insert(field.key.clone(), value);
+        normalized.insert(field.key.clone(), field.normalize(&value));
     }
     normalized
 }

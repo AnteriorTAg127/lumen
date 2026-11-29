@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use lumen_plugins::manifest::{load_values, save_values, PluginManifest};
+use lumen_plugins::manifest::{load_values, save_values, save_values_in, PluginManifest};
 use serde_json::json;
 
 const MANIFEST: &str = r#"
@@ -174,4 +174,294 @@ default = "a"
     assert_eq!(manifest.config.len(), 1);
     assert_eq!(manifest.config[0].kind, "select");
     assert_eq!(manifest.config[0].default, serde_json::json!("a"));
+}
+
+// ---------------------------------------------------------------------------
+// 0.36.0：补齐到 AstrBot `_conf_schema.json` 的那几种 kind
+// ---------------------------------------------------------------------------
+
+const KINDS_MANIFEST: &str = r#"
+id = "kitchen"
+name = "全类型"
+version = "0.1.0"
+wasm = "kitchen.wasm"
+
+[[config]]
+key = "prompt"
+kind = "text"
+max_chars = 20
+
+[[config]]
+key = "retries"
+kind = "int"
+min = 1
+max = 5
+
+[[config]]
+key = "ratio"
+kind = "float"
+min = 0.0
+max = 10.0
+
+[[config]]
+key = "hosts"
+kind = "json"
+max_bytes = 64
+
+[[config]]
+key = "template"
+kind = "file"
+"#;
+
+fn kinds_manifest() -> PluginManifest {
+    PluginManifest::parse(KINDS_MANIFEST).expect("全类型清单应能解析")
+}
+
+#[test]
+fn new_kinds_declare_limits_and_sane_defaults() {
+    let manifest = kinds_manifest();
+    let field = |key: &str| manifest.config.iter().find(|f| f.key == key).unwrap();
+    assert_eq!(field("prompt").text_limit(), 20);
+    assert_eq!(field("hosts").json_limit(), 64);
+    assert_eq!(field("prompt").default_value(), json!(""), "text 默认空串");
+    assert_eq!(field("retries").default_value(), json!(1), "int 默认取 min");
+    assert_eq!(field("ratio").default_value(), json!(0.0), "float 默认 0");
+    assert_eq!(field("hosts").default_value(), json!({}), "json 默认空对象");
+    assert_eq!(
+        field("template").default_value(),
+        json!(""),
+        "file 默认未选"
+    );
+
+    // 不声明上限时的默认值：8000 字符 / 16 KiB。
+    let bare = PluginManifest::parse(
+        r#"
+id = "bare"
+name = "Bare"
+version = "0.1.0"
+wasm = "bare.wasm"
+
+[[config]]
+key = "prompt"
+kind = "text"
+
+[[config]]
+key = "blob"
+kind = "json"
+"#,
+    )
+    .unwrap();
+    assert_eq!(bare.config[0].text_limit(), 8000);
+    assert_eq!(bare.config[1].json_limit(), 16 * 1024);
+
+    // 声明越界：硬上限面前没有宽容，清单阶段就拒。
+    let too_long = KINDS_MANIFEST.replace("max_chars = 20", "max_chars = 20001");
+    assert!(
+        PluginManifest::parse(&too_long).is_err(),
+        "max_chars 硬上限"
+    );
+    let bad_bounds = KINDS_MANIFEST.replace("min = 1\nmax = 5", "min = 9\nmax = 5");
+    let err = PluginManifest::parse(&bad_bounds).unwrap_err();
+    assert!(err.to_string().contains("比 `max`"), "{err}");
+    let float_min = KINDS_MANIFEST.replace("min = 1\nmax = 5", "min = 1.5\nmax = 5");
+    let err = PluginManifest::parse(&float_min).unwrap_err();
+    assert!(err.to_string().contains("必须是整数"), "{err}");
+}
+
+#[test]
+fn text_field_caps_characters_and_keeps_newlines() {
+    let dir = temp_dir("text");
+    let manifest = kinds_manifest();
+
+    let err = save_values(&dir, &manifest, &json!({"prompt": "行".repeat(21)})).unwrap_err();
+    assert_eq!(err.code(), "bad_request");
+    assert!(
+        err.to_string().contains("有 21 个字符，超过上限 20"),
+        "{err}"
+    );
+
+    // 多行原样保留（这正是 text 存在的理由：string 会把换行压平）。
+    let prompt = "第一行\n第二行\n第三行";
+    let saved = save_values(&dir, &manifest, &json!({ "prompt": prompt })).unwrap();
+    assert_eq!(saved["prompt"], json!(prompt));
+    assert_eq!(
+        load_values(&dir, "kitchen").unwrap()["prompt"],
+        json!(prompt)
+    );
+
+    // JSON 里的 `\n` 也算一个字符：20000 个换行正好卡在上限上。
+    let default_cap = PluginManifest::parse(
+        r#"
+id = "cap"
+name = "Cap"
+version = "0.1.0"
+wasm = "cap.wasm"
+
+[[config]]
+key = "prompt"
+kind = "text"
+"#,
+    )
+    .unwrap();
+    let err = save_values(&dir, &default_cap, &json!({"prompt": "x".repeat(8001)})).unwrap_err();
+    assert!(err.to_string().contains("超过上限 8000"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn int_field_rejects_fractional_and_checks_bounds() {
+    let dir = temp_dir("int");
+    let manifest = kinds_manifest();
+
+    for bad in [json!(1.5), json!(1.0), json!("3"), json!(true)] {
+        let err = save_values(&dir, &manifest, &json!({ "retries": bad })).unwrap_err();
+        assert!(err.to_string().contains("整数"), "{bad} 应被拒绝: {err}");
+    }
+    let err = save_values(&dir, &manifest, &json!({"retries": 9})).unwrap_err();
+    assert!(err.to_string().contains("1 到 5 之间的整数"), "{err}");
+    let saved = save_values(&dir, &manifest, &json!({"retries": 3})).unwrap();
+    assert_eq!(saved["retries"], json!(3));
+    assert!(saved["retries"].is_i64(), "int 存成 i64: {saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn float_field_takes_integers_and_stores_f64() {
+    let dir = temp_dir("float");
+    let manifest = kinds_manifest();
+
+    // 整数输入也收，落盘统一按 f64。
+    let saved = save_values(&dir, &manifest, &json!({"ratio": 3})).unwrap();
+    assert!(saved["ratio"].is_f64(), "3 要按 f64 存: {saved}");
+    assert_eq!(saved["ratio"], json!(3.0));
+    let again = load_values(&dir, "kitchen").unwrap();
+    assert!(again["ratio"].is_f64(), "回读还是浮点: {again}");
+
+    let err = save_values(&dir, &manifest, &json!({"ratio": 11.5})).unwrap_err();
+    assert!(err.to_string().contains("0.0 到 10.0 之间的数字"), "{err}");
+    let err = save_values(&dir, &manifest, &json!({"ratio": "high"})).unwrap_err();
+    assert!(err.to_string().contains("浮点数"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn json_field_requires_object_or_array_and_caps_bytes() {
+    let dir = temp_dir("json");
+    let manifest = kinds_manifest();
+
+    let err = save_values(&dir, &manifest, &json!({"hosts": "a,b"})).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("配置项 `hosts` 需要 json（对象或数组）"),
+        "{err}"
+    );
+    assert!(err.to_string().contains("收到字符串"), "{err}");
+    for bad in [json!(1), json!(null), json!(true)] {
+        assert!(save_values(&dir, &manifest, &json!({ "hosts": bad })).is_err());
+    }
+
+    let saved = save_values(&dir, &manifest, &json!({"hosts": ["a", "b"]})).unwrap();
+    assert_eq!(saved["hosts"], json!(["a", "b"]), "数组要原样存");
+
+    // 序列化后 3 × 40 字节 > max_bytes = 64
+    let big = vec!["x".repeat(40), "x".repeat(40), "x".repeat(40)];
+    let err = save_values(&dir, &manifest, &json!({ "hosts": big })).unwrap_err();
+    assert!(err.to_string().contains("超过上限 64"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_field_must_exist_and_stay_inside_the_plugin_dir() {
+    let root = temp_dir("file");
+    let data = root.join("data");
+    let plugin = root.join("plugins").join("kitchen");
+    std::fs::create_dir_all(plugin.join("templates")).unwrap();
+    std::fs::write(plugin.join("plugin.toml"), KINDS_MANIFEST).unwrap();
+    std::fs::write(plugin.join("templates/hello.tpl"), "hi {{who}}").unwrap();
+    let manifest = PluginManifest::from_dir(&plugin).unwrap();
+
+    for (tag, value) in [
+        ("parent", "../lumen.db"),
+        ("nested", "templates/../../lumen.db"),
+        ("absolute", "/etc/passwd"),
+        ("missing", "templates/nope.tpl"),
+        ("dir", "templates"),
+    ] {
+        let err =
+            save_values_in(&data, &plugin, &manifest, &json!({ "template": value })).unwrap_err();
+        assert_eq!(err.code(), "bad_request", "{tag}: {err}");
+    }
+    let err = save_values_in(
+        &data,
+        &plugin,
+        &manifest,
+        &json!({"template": "../lumen.db"}),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("不能包含 `..`"), "{err}");
+    let err = save_values_in(
+        &data,
+        &plugin,
+        &manifest,
+        &json!({"template": "templates/nope.tpl"}),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("不存在"), "{err}");
+
+    let saved = save_values_in(
+        &data,
+        &plugin,
+        &manifest,
+        &json!({"template": "templates/hello.tpl"}),
+    )
+    .unwrap();
+    assert_eq!(saved["template"], json!("templates/hello.tpl"));
+
+    // 没有插件目录时只查形状（设备同步、回滚走这条路）：存在性留给 API 层。
+    let saved = save_values(
+        &data,
+        &manifest,
+        &json!({"template": "templates/missing.tpl"}),
+    )
+    .unwrap();
+    assert_eq!(saved["template"], json!("templates/missing.tpl"));
+    assert!(
+        save_values(&data, &manifest, &json!({"template": "../lumen.db"})).is_err(),
+        "形状校验不带目录也要做"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn legacy_kinds_behave_exactly_as_before() {
+    let dir = temp_dir("legacy");
+    let manifest = PluginManifest::parse(MANIFEST).unwrap();
+    // 老清单一个字都没改：三种老 kind 照样解析、照样补默认值。
+    assert_eq!(manifest.config.len(), 3);
+    let saved = save_values(
+        &dir,
+        &manifest,
+        &json!({"api_key": "sk-test", "mode": "thorough", "timeout": 30}),
+    )
+    .unwrap();
+    assert_eq!(saved["timeout"], json!(30));
+    assert!(
+        saved["timeout"].is_u64() || saved["timeout"].is_i64(),
+        "number 不收窄成 f64"
+    );
+
+    // 老 kind 的行为不变：number 仍然收 1.5，也仍然不认字符串。
+    let saved = save_values(&dir, &manifest, &json!({"timeout": 1.5})).unwrap();
+    assert_eq!(saved["timeout"], json!(1.5), "number 依旧是任意数字");
+    let err = save_values(&dir, &manifest, &json!({"timeout": "soon"})).unwrap_err();
+    assert!(err.to_string().contains("配置项 `timeout` 需要"), "{err}");
+
+    // AstrBot 的 `dict` / `list` 这种名字我们不认，得用 `json`。
+    let dict = MANIFEST.replace("kind = \"number\"", "kind = \"dict\"");
+    let err = PluginManifest::parse(&dict).unwrap_err();
+    assert!(
+        err.to_string().contains("json"),
+        "提示里要给出可选 kind: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
