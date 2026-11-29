@@ -548,6 +548,20 @@ pub fn routes() -> Vec<Route> {
         ),
         (
             "GET",
+            "/api/plugins/export",
+            "plugins",
+            "导出插件启用状态与配置（密钥默认抹掉）",
+            false,
+        ),
+        (
+            "POST",
+            "/api/plugins/import",
+            "plugins",
+            "导入插件状态（只对齐已安装插件，支持预演）",
+            false,
+        ),
+        (
+            "GET",
             "/api/plugins/market",
             "plugins",
             "列出插件仓库索引（含已安装与兼容标记）",

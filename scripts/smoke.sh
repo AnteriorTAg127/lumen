@@ -200,6 +200,20 @@ grep -q 'hi from plugin' "$DATA_DIR/page.body" && grep -qi 'sandbox allow-script
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/pagedemo/pages/nope" | grep -q '404' && ok "未知插件页面 404" || bad "未知插件页面未 404"
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/pagedemo/pages/overview" | grep -q '200' && ok "插件页面可访问" || bad "插件页面访问失败"
 
+# 插件状态打包（启发自 DSH「补丁行 + 可回滚」）：导出启用与配置，导入只对齐已装插件
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/plugins/cfgdemo/config" -H 'content-type: application/json' -d '{"values":{"mode":"fast"}}' >/dev/null
+BUNDLE_JSON=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/export")
+grep -q '"format":"lumen-plugins/1"' <<<"$BUNDLE_JSON" && ok "导出 bundle 格式正确" || bad "导出格式异常"
+grep -q '"id":"cfgdemo"' <<<"$BUNDLE_JSON" && ok "导出含已装插件" || bad "导出缺少插件"
+grep -q 'sk-smoke' <<<"$BUNDLE_JSON" && bad "导出泄漏密钥" || ok "导出默认抹掉密钥"
+grep -q '"redacted":\["api_key"\]' <<<"$BUNDLE_JSON" && ok "导出标注被抹掉的键" || bad "导出未标注 redacted"
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/plugins/cfgdemo/config" -H 'content-type: application/json' -d '{"values":{"mode":"thorough"}}' >/dev/null
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/import" -H 'content-type: application/json' -d "{\"bundle\":$BUNDLE_JSON,\"dryRun\":true}" | grep -q '"dryRun":true' && ok "导入预演不落盘" || bad "导入预演异常"
+curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | grep -q '"mode":"thorough"' && ok "预演确实没改配置" || bad "预演改了配置"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/import" -H 'content-type: application/json' -d "{\"bundle\":$BUNDLE_JSON}" | grep -q '"applied"' && ok "导入执行成功" || bad "导入失败"
+curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | grep -q '"mode":"fast"' && ok "导入恢复了配置" || bad "导入没有恢复配置"
+curl -sS "${AUTH[@]}" -X POST "$BASE/plugins/import" -H 'content-type: application/json' -d '{"bundle":{"format":"other/9","plugins":[]}}' | grep -q 'bundle 格式' && ok "未知 bundle 格式被拒" || bad "未知格式未被拒"
+
 # ---------- 审批 ----------
 say "工具审批（Ask / ReadOnly）"
 APPROVE_SSE="$DATA_DIR/approve.sse"

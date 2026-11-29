@@ -168,6 +168,28 @@ export interface PluginPageInfo {
   entry: string;
 }
 
+export interface PluginBundlePlugin {
+  id: string;
+  version: string;
+  enabled: boolean;
+  minLumen: string | null;
+  config: Record<string, unknown>;
+  redacted: string[];
+}
+
+export interface PluginBundle {
+  format: string;
+  exportedAt: string;
+  lumen: string;
+  plugins: PluginBundlePlugin[];
+}
+
+export interface PluginImportReport {
+  dryRun: boolean;
+  applied: { id: string; enabled: boolean | null; configKeys: string[] }[];
+  skipped: { id: string; reason: string }[];
+}
+
 export interface PluginPagesView {
   id: string;
   pages: PluginPageInfo[];

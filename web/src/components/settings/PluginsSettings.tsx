@@ -1,5 +1,5 @@
-import { FolderSearch, RefreshCw, Trash2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Download, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
 import type { MarketIndex, PluginConfigField, PluginConfigView, PluginInfo, PluginPageInfo } from '../../lib/types';
 import { PluginPage } from './PluginPage';
@@ -14,6 +14,28 @@ export function PluginsSettings({ onChange }: { onChange?: () => void }) {
   const [confirm, setConfirm] = useState<PluginInfo>();
   const action = useSettingsAction();
   const upsert = (plugin: PluginInfo) => setData(items => [plugin, ...(items ?? []).filter(item => item.id !== plugin.id)]);
+  const filePicker = useRef<HTMLInputElement>(null);
+  const exportAll = async () => {
+    const bundle = await api.exportPlugins();
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `lumen-plugins-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    return `已导出 ${bundle.plugins.length} 个插件的启用状态与配置（密钥默认不导出）`;
+  };
+  const importAll = async (file: File) => {
+    const bundle = JSON.parse(await file.text()) as Parameters<typeof api.importPlugins>[0];
+    const report = await api.importPlugins(bundle, false);
+    retry();
+    const applied = report.applied.length;
+    const skipped = report.skipped.length;
+    return applied || skipped
+      ? `导入完成 · 应用 ${applied} 项，跳过 ${skipped} 项`
+      : 'bundle 里没有可对齐的插件';
+  };
   const refresh = async (kind: 'scan' | 'reload') => {
     const rows = await (kind === 'scan' ? api.scanPlugins() : api.reloadPlugins());
     setData(rows); onChange?.();
@@ -25,6 +47,13 @@ export function PluginsSettings({ onChange }: { onChange?: () => void }) {
     <header className="settings-panel-header settings-panel-wrap"><h2>WASM 插件</h2><div className="settings-toolbar">
       <button type="button" className="button secondary" disabled={action.busy} onClick={() => void action.run(() => refresh('scan'))}><FolderSearch size={15}/> 扫描目录</button>
       <button type="button" className="button secondary" disabled={action.busy} onClick={() => void action.run(() => refresh('reload'))}><RefreshCw size={15}/> 重载插件</button>
+      <button type="button" className="button secondary" disabled={action.busy} onClick={() => void action.run(exportAll)}><Download size={15}/> 导出状态</button>
+      <button type="button" className="button secondary" disabled={action.busy} onClick={() => filePicker.current?.click()}><Upload size={15}/> 导入状态</button>
+      <input ref={filePicker} type="file" accept="application/json,.json" hidden onChange={event => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (file) void action.run(() => importAll(file));
+      }}/>
     </div></header>
     <MarketPanel onInstalled={() => retry()}/>
     {data.map(plugin => <PluginItem key={plugin.id} plugin={plugin} busy={action.busy} onToggle={enabled => void action.run(async () => {

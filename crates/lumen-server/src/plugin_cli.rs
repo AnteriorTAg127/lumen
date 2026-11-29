@@ -53,6 +53,22 @@ pub enum PluginAction {
     Disable { id: String },
     /// 只校验不安装：清单、wasm、权限、工具
     Verify { path: PathBuf },
+    /// 导出插件状态（启用与否 + 配置）到 bundle 文件；`-` 表示打印到标准输出
+    Export {
+        /// 输出文件；`-` 打印到标准输出
+        path: String,
+        /// 连密钥类配置一起导出（默认抹掉，导入时保留本机原值）
+        #[arg(long)]
+        secrets: bool,
+    },
+    /// 从 bundle 文件导入插件状态（只对齐已安装插件）
+    Import {
+        /// 输入文件；`-` 从标准输入读
+        path: String,
+        /// 只报告会改什么，不落盘
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// 扫描目录生成仓库索引 index.json
     Index {
         /// 仓库目录（每个含 plugin.toml 的子目录算一个插件）
@@ -275,6 +291,70 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
                 );
             }
             println!("提示：真正的实例化检查发生在安装/重载时（宿主会用 wasmi 校验导入导出）");
+            Ok(())
+        }
+        PluginAction::Export { path, secrets } => {
+            let plugins = host.list().await.map_err(|e| e.to_string())?;
+            let bundle = lumen_plugins::bundle::export(&host, &plugins, secrets)
+                .map_err(|e| e.to_string())?;
+            let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+            if path == "-" {
+                println!("{text}");
+            } else {
+                std::fs::write(&path, format!("{text}\n")).map_err(|e| e.to_string())?;
+                println!(
+                    "✓ 已导出 {} 个插件的状态到 {path}",
+                    bundle["plugins"].as_array().map(Vec::len).unwrap_or(0)
+                );
+            }
+            Ok(())
+        }
+        PluginAction::Import { path, dry_run } => {
+            let text = if path == "-" {
+                let mut buffer = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer)
+                    .map_err(|e| e.to_string())?;
+                buffer
+            } else {
+                std::fs::read_to_string(&path).map_err(|e| e.to_string())?
+            };
+            let bundle: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| format!("bundle 不是合法 JSON：{e}"))?;
+            let report = lumen_plugins::bundle::import(&host, &bundle, dry_run)
+                .await
+                .map_err(|e| e.to_string())?;
+            if report.applied.is_empty() && report.skipped.is_empty() {
+                println!("（bundle 里没有可对齐的插件）");
+            }
+            for item in &report.applied {
+                let mut parts = Vec::new();
+                if let Some(enabled) = item.enabled {
+                    parts.push(if enabled {
+                        "启用".to_string()
+                    } else {
+                        "停用".to_string()
+                    });
+                }
+                if !item.config_keys.is_empty() {
+                    parts.push(format!("配置 {}", item.config_keys.join(", ")));
+                }
+                println!(
+                    "{}  {:<24} {}",
+                    if dry_run { "·" } else { "✓" },
+                    item.id,
+                    parts.join(" · ")
+                );
+            }
+            for (id, reason) in &report.skipped {
+                println!(
+                    "!  {:<24} {}",
+                    if id.is_empty() { "(无 id)" } else { id },
+                    reason
+                );
+            }
+            if dry_run {
+                println!("（--dry-run：没有写入任何东西）");
+            }
             Ok(())
         }
         PluginAction::Index { .. } => unreachable!("index 已在 run_inner 里提前处理"),

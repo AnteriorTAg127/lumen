@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, BlockDetails, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, BlockDetails, PluginBundle, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -238,6 +238,24 @@ export const mock = {
     const entry = find(db.plugins, id, '插件');
     return clone({ ...entry, path: `${repo}/${id}` });
   },
+  exportPlugins: async (secrets = false) => ({
+    format: 'lumen-plugins/1',
+    exportedAt: new Date().toISOString(),
+    lumen: 'mock',
+    plugins: (await db.plugins).map(plugin => ({
+      id: plugin.id,
+      version: plugin.version,
+      enabled: plugin.enabled,
+      minLumen: null,
+      config: secrets ? { demo: 'mock' } : {},
+      redacted: secrets ? [] : ['api_key'],
+    })),
+  }),
+  importPlugins: async (bundle: PluginBundle, dryRun = false) => ({
+    dryRun,
+    applied: bundle.plugins.map(plugin => ({ id: plugin.id, enabled: plugin.enabled, configKeys: Object.keys(plugin.config) })),
+    skipped: [],
+  }),
   pluginPages: (id: string) => {
     find(db.plugins, id, '插件');
     return clone({ id, pages: [{ name: 'overview', title: '概览', entry: 'page.html' }] });

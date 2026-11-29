@@ -73,6 +73,7 @@
 //! 的调用链不需要关心这一点。
 
 pub mod abi;
+pub mod bundle;
 pub mod host;
 pub mod manifest;
 pub mod runtime;

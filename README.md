@@ -807,6 +807,33 @@ lumen device revoke dev_ca51d12f80ee4c62bef8935416b10645 --yes
 
 ---
 
+### 插件状态的导出与导入
+
+设置 → 插件右上角有「导出状态 / 导入状态」，命令行是 `lumen plugin export <file>` 与
+`lumen plugin import <file> [--dry-run]`。导出的是一份可复核的声明，不是整机打包：
+
+```json
+{
+  "format": "lumen-plugins/1",
+  "exportedAt": "2026-11-29T02:40:00Z",
+  "lumen": "0.15.0",
+  "plugins": [
+    { "id": "hello", "version": "0.1.0", "enabled": true,
+      "minLumen": null, "config": { "mode": "fast" }, "redacted": ["api_key"] }
+  ]
+}
+```
+
+三条约束都写在导入路径上：
+
+1. **只对齐已安装的插件**：本机没有的 id 直接跳过并说明原因，不会顺手装一个新插件；
+2. **版本必须一致**：bundle 里 `0.1.0`、本机 `0.2.0` → 跳过（避免把旧配置塞进新清单）；
+3. **密钥默认不导出**：清单里 `secret = true` 的字段从 `config` 里挖掉、只留 id 在 `redacted` 里，
+   导入时这些键保留本机原值（要连密钥一起搬，用 `--secrets` / `?secrets=true` 显式要求）。
+
+`--dry-run`（或 `{"dryRun":true}`）只报告「会改哪些插件的哪些键」，不落盘。
+配置合并语义是**按键覆盖**：bundle 里提到的键覆盖本机值，没提到的保持不动，未知键交给清单校验拒绝。
+
 ### 插件页面
 
 插件可以在清单里声明自带页面（AstrBot 的 plugin pages 等价物）：
@@ -1050,7 +1077,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **198 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **207 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 `/skills`、`/models`、`/traces`、`/stats`、`/knowledge` 五页做 DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
@@ -1061,7 +1088,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（198 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（207 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |

@@ -21,6 +21,8 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/plugins", get(list_plugins))
         .route("/plugins/scan", post(scan_plugins))
+        .route("/plugins/export", get(export_plugins))
+        .route("/plugins/import", post(import_plugins))
         .route("/plugins/install", post(install_plugin))
         .route("/plugins/reload", post(reload_plugins))
         .route("/plugins/{id}", get(get_plugin).delete(remove_plugin))
@@ -62,6 +64,42 @@ async fn get_plugin(
 ) -> ApiResult<Json<PluginInfo>> {
     let plugin = plugins_bridge::get(&state.plugins, &id).await.api()?;
     Ok(Json(plugin))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ExportQuery {
+    /// 是否把密钥类配置一起导出（默认不带，导入时保留本机原值）
+    #[serde(default)]
+    pub secrets: bool,
+}
+
+/// 导出插件状态：启用与否 + 配置（密钥默认抹掉，只留 `redacted` 名单）。
+async fn export_plugins(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ExportQuery>,
+) -> ApiResult<Json<Value>> {
+    let plugins = state.plugins.list().await.api()?;
+    let bundle = lumen_plugins::bundle::export(&state.plugins, &plugins, query.secrets).api()?;
+    Ok(Json(bundle))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportBody {
+    pub bundle: Value,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// 导入插件状态：只对齐已安装插件，版本不一致的跳过而不是硬装。
+async fn import_plugins(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ImportBody>,
+) -> ApiResult<Json<Value>> {
+    let report = lumen_plugins::bundle::import(&state.plugins, &body.bundle, body.dry_run)
+        .await
+        .api()?;
+    Ok(Json(report.to_json()))
 }
 
 #[derive(Debug, Default, Deserialize)]

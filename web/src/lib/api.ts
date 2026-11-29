@@ -1,7 +1,7 @@
 import { mock } from './mock';
 import { demoRequested } from './mock-data';
 import { readSse } from './sse';
-import type {
+import type { PluginBundle, PluginImportReport,
   AppSettings, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
   ChatBody, ChatEvent, CompactInput, CompactResult, ContextBlock, ContextResult, ContextStatus,
   DecompressResult, Deleted, DiscoverModelsInput, DiscoverModelsResult, DiscoveredModel, ExportFormat,
@@ -245,6 +245,8 @@ export const api = {
   deletePlugin: (id: string) => via(() => del<Deleted>(`/plugins/${segment(id)}`), () => mock.deletePlugin(id)),
   marketIndex: (repo: string) => via(() => get<MarketIndex>(`/plugins/market?repo=${encodeURIComponent(repo)}`), () => mock.marketIndex(repo)),
   marketInstall: (repo: string, id: string) => via(() => post<PluginInfo>('/plugins/market/install', { repo, id }), () => mock.marketInstall(repo, id)),
+  exportPlugins: (secrets = false) => via(() => get<PluginBundle>(`/plugins/export${secrets ? '?secrets=true' : ''}`), () => mock.exportPlugins(secrets)),
+  importPlugins: (bundle: PluginBundle, dryRun = false) => via(() => post<PluginImportReport>('/plugins/import', { bundle, dryRun }), () => mock.importPlugins(bundle, dryRun)),
   pluginPages: (id: string) => via(() => get<PluginPagesView>(`/plugins/${segment(id)}/pages`), () => mock.pluginPages(id)),
   pluginConfig: (id: string) => via(() => get<PluginConfigView>(`/plugins/${segment(id)}/config`), () => mock.pluginConfig(id)),
   savePluginConfig: (id: string, values: Record<string, unknown>) => via(() => put<PluginConfigSaved>(`/plugins/${segment(id)}/config`, { values }), () => mock.savePluginConfig(id, values)),
