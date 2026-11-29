@@ -107,4 +107,11 @@ rm -rf target/debug/incremental     # 首选：只丢增量缓存，约 -8 GiB�
 cargo target-gc clean --profile-cache --confirm   # 再不够时丢 profile 缓存（会明显变慢）
 ```
 
-顺序固定：先 incremental，再 profile cache，最后才 `cargo clean -p <crate>`。任何时候都不在 `pnpm build` 进行中跑 Rust 测试——`rust-embed` 会在编译期抓到空 `web/dist`，`tests::index_is_embedded` 会红。
+顺序固定：先 incremental，再 profile cache，最后才 `cargo clean -p <crate>`。
+本机还见过一个不常见的胖子：**cargo 1.100 把集成测试的可执行文件放进 `target/debug/build/<pkg>/<unit-hash>/out/`**，每换一次 unit hash 就多一份（`lumen-api` 一度 8.5 GiB、整个 debug 36 GiB）。这些是可删的副本，清掉不影响源码与下次构建（只是对应测试目标要重编一次）：
+
+```bash
+du -sh target/debug/build/* | sort -h | tail -5
+find target/debug/build -maxdepth 5 -path "*/lumen-*/out/*" -type f -size +10M -delete
+```
+任何时候都不在 `pnpm build` 进行中跑 Rust 测试——`rust-embed` 会在编译期抓到空 `web/dist`，`tests::index_is_embedded` 会红。
