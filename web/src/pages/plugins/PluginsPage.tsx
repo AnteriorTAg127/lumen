@@ -51,7 +51,9 @@ function marketBadges(plugin: PluginInfo, index?: MarketIndex): Badge[] {
   if (entry.hasUpdate) badges.push({ text: `可升级 v${entry.version}`, title: `本机 v${entry.installedVersion ?? plugin.version}，仓库 v${entry.version}` });
   if (!entry.compatible) badges.push({ text: `需 Lumen ≥ ${entry.minLumen ?? '?'}`, warn: true, title: '宿主机版本低于仓库要求，装不上' });
   if ((entry.missingDependencies ?? []).length) badges.push({ text: '仓库里缺依赖', warn: true, title: (entry.missingDependencies ?? []).join('；') });
-  if (entry.signed === false) badges.push({ text: '未签名', warn: true, title: '仓库里的这份没有 ed25519 签名' });
+  if (entry.trust === 'retired') badges.push({ text: '旧密钥', title: '旧密钥签名：能装，但建议用新密钥重签后重新索引' });
+  else if (entry.trust === 'untrusted') badges.push({ text: '未信任', warn: true, title: '签名不在信任列表里，装不上' });
+  else if (entry.signed === false) badges.push({ text: '未签名', warn: true, title: '仓库里的这份没有 ed25519 签名' });
   else if (index?.signature?.enforced && !index.signature.verified) badges.push({ text: '签名不可信', warn: true, title: index.signature.detail ?? '签名没通过信任列表' });
   return badges;
 }

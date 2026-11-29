@@ -1021,6 +1021,25 @@ pub fn verify_entry(
     Ok((manifest, dir))
 }
 
+/// [`verify_entry`] 的信任层重载：先按验签裁决决定能不能装，再走原有清单/摘要校验。
+///
+/// 保留 [`verify_entry`] 的四参数形状，现有调用点不需要跟着改。
+pub fn verify_entry_trusted(
+    repo: &Path,
+    entry: &RegistryEntry,
+    current_version: &str,
+    allow_hash_mismatch: bool,
+    verdict: &SignatureVerdict,
+) -> Result<(PluginManifest, PathBuf)> {
+    if !verdict.allows_install() {
+        return Err(Error::bad_request(format!(
+            "插件仓库签名校验失败：{}",
+            verdict.detail
+        )));
+    }
+    verify_entry(repo, entry, current_version, allow_hash_mismatch)
+}
+
 /// 权限的中文说明，安装确认时展示。
 pub fn describe_permission(cap: &str) -> &'static str {
     match cap {
@@ -1126,6 +1145,63 @@ pub fn key_id_of(public_key_hex: &str) -> String {
     normalized.chars().take(KEY_ID_LEN).collect()
 }
 
+/// 一把签名公钥在信任策略里的位置。
+///
+/// 签名本身永远用 ed25519 真实验过；这里只决定「验过之后算哪一档」。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Trust {
+    /// 命中「当前密钥」：新包用，必须验过。
+    Active,
+    /// 命中「已退役密钥」：旧包还能装，但打标提醒用新密钥重签。
+    Retired {
+        /// 归一化后的完整公钥。
+        key: String,
+    },
+    /// 两边都没命中，或签名根本验不过。
+    #[default]
+    Untrusted,
+}
+
+impl Trust {
+    /// 命中的退役公钥；`Active` / `Untrusted` 为 `None`。
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            Trust::Retired { key } => Some(key),
+            _ => None,
+        }
+    }
+}
+
+/// 只看签名：keyId 命中了 active 还是 retired，以及是否真的验过。
+///
+/// 这是纯函数版的信任判定，市场列表与安装裁决共用它；签名仍然只用 ed25519
+/// 验证，信任判定是集合比较。
+pub fn trust_of(index: &RegistryIndex, active: &[String], retired: &[String]) -> Trust {
+    let key_id = match index.verify_signature() {
+        Ok(Some(key_id)) => key_id,
+        // 未签名，或签名结构坏到连 keyId 都拿不到
+        Ok(None) | Err(_) => return Trust::Untrusted,
+    };
+    for key in normalize_trust_keys(active) {
+        if key_id_of(&key) == key_id && index.verify_with_key(&key).is_ok() {
+            return Trust::Active;
+        }
+    }
+    for key in normalize_trust_keys(retired) {
+        if key_id_of(&key) == key_id && index.verify_with_key(&key).is_ok() {
+            return Trust::Retired { key };
+        }
+    }
+    Trust::Untrusted
+}
+
+fn normalize_trust_keys(keys: &[String]) -> Vec<String> {
+    keys.iter()
+        .map(|key| key.trim().trim_start_matches("0x").to_ascii_lowercase())
+        .filter(|key| !key.is_empty())
+        .collect()
+}
+
 /// 一个仓库索引的签名状态（市场接口直接把它塞进响应）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1134,14 +1210,17 @@ pub struct SignatureVerdict {
     pub signed: bool,
     /// 作者声明的 keyId；无签名时为 `None`。
     pub key_id: Option<String>,
-    /// keyId 命中了信任列表里的某把公钥。
+    /// keyId 命中了信任列表里的某把公钥（含退役）。
     pub trusted: bool,
     /// 用那把公钥真的验过签，且内容与签名一致。
     pub verified: bool,
-    /// 是否启用了信任策略（信任列表非空）。
+    /// 是否启用了信任策略（**当前密钥**列表非空；退役密钥不产生强制力）。
     pub enforced: bool,
     /// 一句中文说明，界面直接显示。
     pub detail: String,
+    /// 命中的是哪一档；不参与 JSON 序列化（对外形状由 API 手工拼）。
+    #[serde(skip)]
+    pub trust: Trust,
 }
 
 impl SignatureVerdict {
@@ -1158,6 +1237,7 @@ impl SignatureVerdict {
             } else {
                 "未签名（信任列表为空，未强制校验）".into()
             },
+            trust: Trust::Untrusted,
         }
     }
 
@@ -1170,6 +1250,7 @@ impl SignatureVerdict {
             verified: false,
             enforced,
             detail: detail.into(),
+            trust: Trust::Untrusted,
         }
     }
 
@@ -1182,6 +1263,7 @@ impl SignatureVerdict {
             verified: false,
             enforced: false,
             detail: "已签名（信任列表为空，未强制校验）".into(),
+            trust: Trust::Untrusted,
         }
     }
 
@@ -1193,25 +1275,84 @@ impl SignatureVerdict {
             verified: true,
             enforced: true,
             detail: "已签名且通过信任校验".into(),
+            trust: Trust::Active,
         }
     }
 
-    /// 界面用的短标签：`已签名 · keyId abc…（可信）` / `未签名` / `签名不可信`。
+    /// 退役密钥验过：允许安装，但带一句重签提示。
+    fn retired(key_id: String, key: &str, enforced: bool) -> Self {
+        let short: String = key_id.chars().take(8).collect();
+        Self {
+            signed: true,
+            key_id: Some(key_id),
+            trusted: true,
+            verified: true,
+            enforced,
+            detail: format!("旧密钥签名：keyId {short}…（建议用新密钥重签后重新索引）"),
+            trust: Trust::Retired {
+                key: key.to_string(),
+            },
+        }
+    }
+
+    /// 界面用的短标签：`已签名 · keyId abc…（可信）` / `未签名` / `签名不可信` /
+    /// `已签名 · keyId abc…（旧密钥，建议重签）`。
     pub fn label(&self) -> String {
         if !self.signed {
             return "未签名".into();
         }
-        let short = self
+        let short: String = self
             .key_id
             .as_deref()
-            .map(|id| format!("{}…", id.chars().take(8).collect::<String>()))
+            .map(|id| id.chars().take(8).collect())
             .unwrap_or_else(|| "—".into());
         if self.trusted && self.verified {
-            format!("已签名 · keyId {short}（可信）")
+            if matches!(self.trust, Trust::Retired { .. }) {
+                format!("已签名 · keyId {short}…（旧密钥，建议重签）")
+            } else {
+                format!("已签名 · keyId {short}…（可信）")
+            }
         } else if self.enforced {
-            format!("签名不可信 · keyId {short}")
+            format!("签名不可信 · keyId {short}…")
         } else {
-            format!("已签名 · keyId {short}（未强制校验）")
+            format!("已签名 · keyId {short}…（未强制校验）")
+        }
+    }
+
+    /// 能否安装：没开强制策略就放行；开了则必须命中 active 或 retired。
+    pub fn allows_install(&self) -> bool {
+        !self.enforced || matches!(self.trust, Trust::Active | Trust::Retired { .. })
+    }
+
+    /// 退役密钥命中时的安装提示；其他情况为 `None`。
+    pub fn warning(&self) -> Option<String> {
+        match self.trust {
+            Trust::Retired { .. } => Some(self.detail.clone()),
+            _ => None,
+        }
+    }
+
+    /// API 用的信任档位：`active` / `retired` / `untrusted` / `unverified` / `unsigned`。
+    pub fn trust_slug(&self) -> &'static str {
+        if !self.signed {
+            return "unsigned";
+        }
+        match self.trust {
+            Trust::Active => "active",
+            Trust::Retired { .. } => "retired",
+            Trust::Untrusted if self.enforced => "untrusted",
+            Trust::Untrusted => "unverified",
+        }
+    }
+
+    /// 命中钥匙的前 8 位 hex；用于 API 的 `trustKeyPrefix`。
+    pub fn trust_key_prefix(&self) -> Option<String> {
+        match &self.trust {
+            Trust::Retired { key } => Some(key.chars().take(8).collect()),
+            _ => self
+                .key_id
+                .as_deref()
+                .map(|id| id.chars().take(8).collect()),
         }
     }
 }
@@ -1221,14 +1362,15 @@ pub const UNSIGNED_HINT: &str = "这个仓库没有签名；若要强制签名�
 
 /// 只看状态、不做裁决：市场列表要把它显示成胶囊，所以坏签名也只写进 `detail`，不报错。
 ///
-/// - 信任列表为空 → `enforced=false`，只看作者签没签；
-/// - 信任列表非空 → 只有"签名有效且 keyId 命中列表"才算通过。
-pub fn signature_verdict(index: &RegistryIndex, trusted_keys: &[String]) -> SignatureVerdict {
-    let keys: Vec<String> = trusted_keys
-        .iter()
-        .map(|key| key.trim().trim_start_matches("0x").to_ascii_lowercase())
-        .filter(|key| !key.is_empty())
-        .collect();
+/// - 当前密钥为空 → `enforced=false`，只展示作者签没签；
+/// - 当前密钥非空 → 先按 active 验，再按 retired 验；都不中才算不可信。
+pub fn signature_verdict(
+    index: &RegistryIndex,
+    active_keys: &[String],
+    retired_keys: &[String],
+) -> SignatureVerdict {
+    let keys = normalize_trust_keys(active_keys);
+    let retired = normalize_trust_keys(retired_keys);
     let enforced = !keys.is_empty();
     let key_id = match index.verify_signature() {
         Ok(Some(key_id)) => key_id,
@@ -1236,36 +1378,51 @@ pub fn signature_verdict(index: &RegistryIndex, trusted_keys: &[String]) -> Sign
         // 声明了签名却解不开：这是"签名不可信"最硬的一种，直接判失败
         Err(err) => return SignatureVerdict::failed(None, &plain_message(&err), enforced),
     };
-    let Some(key) = keys.iter().find(|key| key_id_of(key) == key_id) else {
-        return if enforced {
-            SignatureVerdict::failed(
-                Some(&key_id),
-                &format!(
-                    "签名 keyId 是 {key_id}，不在信任列表里（{} 把公钥都没对上）。把作者的公钥加进设置的「插件」→「信任的插件仓库公钥」，或让作者用 `lumen plugin index --sign` 换你的公钥重签",
-                    keys.len()
-                ),
-                true,
-            )
-        } else {
-            SignatureVerdict::signed_open(key_id)
+    if let Some(key) = keys.iter().find(|key| key_id_of(key) == key_id) {
+        return match index.verify_with_key(key) {
+            Ok(()) => SignatureVerdict::trusted(key_id),
+            Err(err) => SignatureVerdict::failed(Some(&key_id), &plain_message(&err), enforced),
         };
-    };
-    match index.verify_with_key(key) {
-        Ok(()) => SignatureVerdict::trusted(key_id),
-        Err(err) => SignatureVerdict::failed(Some(&key_id), &plain_message(&err), true),
     }
+    if let Some(key) = retired.iter().find(|key| key_id_of(key) == key_id) {
+        return match index.verify_with_key(key) {
+            Ok(()) => SignatureVerdict::retired(key_id, key, enforced),
+            Err(err) => SignatureVerdict::failed(Some(&key_id), &plain_message(&err), enforced),
+        };
+    }
+    if !enforced {
+        return SignatureVerdict::signed_open(key_id);
+    }
+    let scope = if retired.is_empty() {
+        format!("{} 把公钥都没对上", keys.len())
+    } else {
+        format!(
+            "当前 {} 把、退役 {} 把公钥都没对上",
+            keys.len(),
+            retired.len()
+        )
+    };
+    SignatureVerdict::failed(
+        Some(&key_id),
+        &format!(
+            "签名 keyId 是 {key_id}，不在信任列表里（{scope}）。把作者的公钥加进设置的「插件」→「信任的插件仓库公钥」，或让作者用 `lumen plugin index --sign` 换你的公钥重签"
+        ),
+        true,
+    )
 }
 
 /// 按信任策略裁决一个索引能不能用。
 ///
-/// - 信任列表为空：**不强制签名**（向后兼容 0.26 之前的所有仓库），任何情况都放行；
-/// - 信任列表非空：必须签名、keyId 命中列表、且签名真的验过，否则拒绝并说明怎么修。
+/// - **当前密钥**列表为空：不强制签名（向后兼容），任何情况都放行；
+/// - 非空：必须签名、keyId 命中当前或退役列表、且签名真的验过，否则拒绝并说明怎么修。
+///   命中退役列表时放行，由调用方用 [`SignatureVerdict::warning`] 打标。
 pub fn authorize_signature(
     index: &RegistryIndex,
-    trusted_keys: &[String],
+    active_keys: &[String],
+    retired_keys: &[String],
 ) -> Result<SignatureVerdict> {
-    let verdict = signature_verdict(index, trusted_keys);
-    if verdict.enforced && !(verdict.trusted && verdict.verified) {
+    let verdict = signature_verdict(index, active_keys, retired_keys);
+    if !verdict.allows_install() {
         return Err(Error::bad_request(format!(
             "插件仓库签名校验失败：{}",
             verdict.detail

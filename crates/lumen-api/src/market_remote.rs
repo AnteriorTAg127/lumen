@@ -142,8 +142,14 @@ pub async fn materialize(
 
 /// 远程条目的展示用 JSON（与本地仓库同形）。
 ///
-/// `signed` 是仓库维度的签名状态（index.json 有没有 `signature`），每个条目都一样。
-pub fn entry_json(entry: &RegistryEntry, installed: bool, compatible: bool, signed: bool) -> Value {
+/// `signature` 是仓库维度的签名裁决（`index.json` 的签名 + 本地信任策略），
+/// 每个条目共享同一档 `trust`，但字段仍然逐条带上，前端不必回看顶层。
+pub fn entry_json(
+    entry: &RegistryEntry,
+    installed: bool,
+    compatible: bool,
+    signature: &lumen_plugins::registry::SignatureVerdict,
+) -> Value {
     serde_json::json!({
         "id": entry.id,
         "name": entry.name,
@@ -160,7 +166,9 @@ pub fn entry_json(entry: &RegistryEntry, installed: bool, compatible: bool, sign
         "path": entry.path,
         "installed": installed,
         "compatible": compatible,
-        "signed": signed,
+        "signed": signature.signed,
+        "trust": signature.trust_slug(),
+        "trustKeyPrefix": signature.trust_key_prefix(),
     })
 }
 

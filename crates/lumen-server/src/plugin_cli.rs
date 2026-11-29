@@ -95,6 +95,10 @@ pub enum PluginAction {
         /// 验签用的公钥文件（`signing.pub`）；不给时只做签名结构自检
         #[arg(long = "pub", value_name = "KEY_FILE")]
         pub_key: Option<PathBuf>,
+        /// 已退役密钥文件（可重复）；`--pub` 验不过时逐个退到这些钥匙，
+        /// 命中只打印「旧密钥签名」警告，不当作失败
+        #[arg(long = "retired", value_name = "KEY_FILE")]
+        retired: Vec<PathBuf>,
     },
     /// 打印插件的依赖树（只读，不建库；遇到环标 ↻ 并停止展开）
     #[command(name = "deps")]
@@ -286,9 +290,14 @@ fn run_inner(action: PluginAction, data_dir: Option<PathBuf>) -> std::result::Re
     }
 
     // `verify index.json` 只看文件：验签 + 每条 sha256，同样不建库。
-    if let PluginAction::Verify { path, pub_key } = &action {
+    if let PluginAction::Verify {
+        path,
+        pub_key,
+        retired,
+    } = &action
+    {
         if is_index_path(path) {
-            return run_verify_index(path, pub_key.as_deref());
+            return run_verify_index(path, pub_key.as_deref(), retired);
         }
     }
 
@@ -444,24 +453,61 @@ fn is_index_path(path: &Path) -> bool {
             .unwrap_or(false)
 }
 
-/// `lumen plugin verify <index.json> [--pub signing.pub]`：先验钥匙，再验内容。
+/// `lumen plugin verify <index.json> [--pub signing.pub] [--retired old.pub]`：
+/// 先验钥匙，再验内容。
 ///
-/// - 验签：有 `--pub` 就做真实验签（keyId 必须对得上）；没有就只做签名结构自检；
+/// - 验签：`--pub`（当前密钥）优先做真实验签；验不过再逐个试 `--retired`，
+///   命中只打印「旧密钥签名」警告并继续走内容校验；
+/// - 都没给时只做签名结构自检；给了却都验不过才报错；
 /// - 逐条 sha256：本机有对应插件目录就重算 wasm 摘要；远程条目说明"随下载校验"。
-fn run_verify_index(path: &Path, pub_key: Option<&Path>) -> std::result::Result<(), String> {
+fn run_verify_index(
+    path: &Path,
+    pub_key: Option<&Path>,
+    retired_keys: &[PathBuf],
+) -> std::result::Result<(), String> {
     let index = RegistryIndex::load_file(path).map_err(|e| e.to_string())?;
     let count = index.plugins.len();
     let key_id = index.verify_signature().map_err(|e| e.to_string())?;
-    match (key_id.as_deref(), pub_key) {
-        (Some(key_id), Some(key_file)) => {
+    let mut active_ok = false;
+    let mut active_error: Option<String> = None;
+    if let Some(key_file) = pub_key {
+        let key = read_key_file(key_file)?;
+        match index.verify_with_key(&key) {
+            Ok(()) => active_ok = true,
+            Err(err) => active_error = Some(err.to_string()),
+        }
+    }
+    let mut retired_ok = false;
+    if !active_ok {
+        for key_file in retired_keys {
             let key = read_key_file(key_file)?;
-            index.verify_with_key(&key).map_err(|e| e.to_string())?;
+            if index.verify_with_key(&key).is_ok() {
+                retired_ok = true;
+                break;
+            }
+        }
+    }
+    match key_id.as_deref() {
+        Some(key_id) if active_ok => {
             println!("✓ 签名有效（keyId {key_id}，{count} 个插件）");
         }
-        (Some(key_id), None) => {
-            println!("· 签名结构正常（keyId {key_id}，{count} 个插件）；没给 --pub，未做密码学校验")
+        Some(key_id) if retired_ok => {
+            println!(
+                "⚠ 旧密钥签名（keyId {key_id}，{count} 个插件）：验签通过，建议用新密钥重签后重新索引"
+            );
         }
-        (None, _) => {
+        Some(key_id) => {
+            if let Some(err) = active_error {
+                return Err(format!("公钥验签失败（keyId {key_id}）：{err}"));
+            }
+            if !retired_keys.is_empty() {
+                return Err(format!("提供的退役公钥都验不过（keyId {key_id}）"));
+            }
+            println!(
+                "· 签名结构正常（keyId {key_id}，{count} 个插件）；没给 --pub，未做密码学校验"
+            );
+        }
+        None => {
             println!("· 未签名：索引没有 signature 字段（宿主默认仍可安装，除非设了信任公钥）")
         }
     }

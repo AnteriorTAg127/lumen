@@ -976,25 +976,33 @@ fn plan_install(
 }
 
 /// 安装结果：`PluginInfo` 原样 + `upgradedFrom`（非升级时为 `null`）。
-fn install_payload(plugin: PluginInfo, upgraded_from: Option<String>) -> Value {
+///
+/// 退役密钥命中时再带一个 `signatureWarning`：包能装，但界面要提示重签。
+fn install_payload(
+    plugin: PluginInfo,
+    upgraded_from: Option<String>,
+    signature: &lumen_plugins::registry::SignatureVerdict,
+) -> Value {
     let mut value = serde_json::to_value(&plugin).unwrap_or_else(|_| json!({}));
     if let Some(object) = value.as_object_mut() {
         object.insert("upgradedFrom".to_string(), json!(upgraded_from));
+        object.insert("signatureWarning".to_string(), json!(signature.warning()));
     }
     value
 }
 
-/// 设置里的信任公钥（`plugins.trustedKeys`，已归一化）。
+/// 设置里的插件信任策略：`(当前密钥, 退役密钥)`，均已归一化。
 ///
-/// 读设置失败时按"空列表"处理：那等于不强制签名，宁可放宽也不要因为设置库读不出来
+/// 读设置失败时按"两边都空"处理：那等于不强制签名，宁可放宽也不要因为设置库读不出来
 /// 连市场列表都打不开。
-async fn trusted_keys(state: &AppState) -> Vec<String> {
-    state
-        .store
-        .app_settings()
-        .await
-        .map(|settings| settings.plugins.normalized_keys())
-        .unwrap_or_default()
+async fn trust_lists(state: &AppState) -> (Vec<String>, Vec<String>) {
+    match state.store.app_settings().await {
+        Ok(settings) => (
+            settings.plugins.normalized_keys(),
+            settings.plugins.normalized_retired_keys(),
+        ),
+        Err(_) => (Vec::new(), Vec::new()),
+    }
 }
 
 /// 给市场响应顶层的 `signature` 对象：状态 + 一句能直接显示的中文说明。
@@ -1005,6 +1013,8 @@ fn signature_json(verdict: &lumen_plugins::registry::SignatureVerdict) -> Value 
         "trusted": verdict.trusted,
         "verified": verdict.verified,
         "enforced": verdict.enforced,
+        "trust": verdict.trust_slug(),
+        "trustKeyPrefix": verdict.trust_key_prefix(),
         "label": verdict.label(),
         "detail": verdict.detail,
     })
@@ -1022,8 +1032,11 @@ async fn market_index(
     let repo = market_repo(&state, query.repo.as_deref())?;
     let index = lumen_plugins::registry::RegistryIndex::load(&repo).api()?;
     // 列表只展示签名状态，不放行/拦截；真正的裁决在 market_install
-    let signature = lumen_plugins::registry::signature_verdict(&index, &trusted_keys(&state).await);
+    let (active_keys, retired_keys) = trust_lists(&state).await;
+    let signature = lumen_plugins::registry::signature_verdict(&index, &active_keys, &retired_keys);
     let signed = signature.signed;
+    let trust = signature.trust_slug();
+    let trust_key_prefix = signature.trust_key_prefix();
     let installed = installed_versions(&state).await;
     let current = crate::VERSION;
     let entries: Vec<Value> = index
@@ -1058,6 +1071,8 @@ async fn market_index(
                 "dependencies": entry.dependencies,
                 "missingDependencies": entry_missing_dependencies(entry, &installed),
                 "signed": signed,
+                "trust": trust,
+                "trustKeyPrefix": trust_key_prefix.clone(),
             })
         })
         .collect();
@@ -1074,8 +1089,8 @@ async fn market_index(
 /// 远程仓库索引：直接取 `index.json`，条目形状与本地一致。
 async fn remote_market_index(state: &Arc<AppState>, repo: &str) -> ApiResult<Json<Value>> {
     let (base, index) = crate::market_remote::fetch_index(repo).await?;
-    let signature = lumen_plugins::registry::signature_verdict(&index, &trusted_keys(state).await);
-    let signed = signature.signed;
+    let (active_keys, retired_keys) = trust_lists(state).await;
+    let signature = lumen_plugins::registry::signature_verdict(&index, &active_keys, &retired_keys);
     let installed = installed_versions(state).await;
     let entries: Vec<Value> = index
         .plugins
@@ -1086,7 +1101,7 @@ async fn remote_market_index(state: &Arc<AppState>, repo: &str) -> ApiResult<Jso
                 entry,
                 installed_version.is_some(),
                 crate::market_remote::compatible(entry),
-                signed,
+                &signature,
             );
             let (installed_version, has_update) = upgrade_state(installed_version, &entry.version);
             if let Some(object) = value.as_object_mut() {
@@ -1125,7 +1140,10 @@ async fn market_install(
     if crate::market_remote::is_remote(&raw_repo) {
         let (base, index) = crate::market_remote::fetch_index(&raw_repo).await?;
         // 先验钥匙再验内容：信任策略不通过，连插件文件都不下载
-        lumen_plugins::registry::authorize_signature(&index, &trusted_keys(&state).await).api()?;
+        let (active_keys, retired_keys) = trust_lists(&state).await;
+        let signature =
+            lumen_plugins::registry::authorize_signature(&index, &active_keys, &retired_keys)
+                .api()?;
         let entry = index.entry(&id).map_err(ApiError::from)?;
         if !entry
             .min_lumen
@@ -1154,11 +1172,17 @@ async fn market_install(
         .await?;
         let result = plugins_bridge::install(&state.plugins, &dir).await;
         crate::market_remote::cleanup(&dir);
-        return Ok(Json(install_payload(result.api()?, upgraded_from)));
+        return Ok(Json(install_payload(
+            result.api()?,
+            upgraded_from,
+            &signature,
+        )));
     }
     let repo = market_repo(&state, body.repo.as_deref())?;
     let index = lumen_plugins::registry::RegistryIndex::load(&repo).api()?;
-    lumen_plugins::registry::authorize_signature(&index, &trusted_keys(&state).await).api()?;
+    let (active_keys, retired_keys) = trust_lists(&state).await;
+    let signature =
+        lumen_plugins::registry::authorize_signature(&index, &active_keys, &retired_keys).api()?;
     let entry = index.entry(&id).api()?;
     let installed = installed_versions(&state).await;
     let upgraded_from = plan_install(
@@ -1167,13 +1191,14 @@ async fn market_install(
         &entry.version,
         body.upgrade,
     )?;
-    let (_, dir) = lumen_plugins::registry::verify_entry(
+    let (_, dir) = lumen_plugins::registry::verify_entry_trusted(
         &repo,
         entry,
         crate::VERSION,
         body.allow_hash_mismatch.unwrap_or(false),
+        &signature,
     )
     .api()?;
     let plugin = plugins_bridge::install(&state.plugins, &dir).await.api()?;
-    Ok(Json(install_payload(plugin, upgraded_from)))
+    Ok(Json(install_payload(plugin, upgraded_from, &signature)))
 }

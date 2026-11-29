@@ -326,7 +326,8 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
       const plugin = await api.marketInstall(repo.trim(), entry.id, entry.hasUpdate);
       onInstalled();
       await load(true);
-      setNotice(plugin.upgradedFrom ? `已升级 ${plugin.upgradedFrom} → ${plugin.version}` : `已安装 ${plugin.name} ${plugin.version}`);
+      const done = plugin.upgradedFrom ? `已升级 ${plugin.upgradedFrom} → ${plugin.version}` : `已安装 ${plugin.name} ${plugin.version}`;
+      setNotice(plugin.signatureWarning ? `${done} · ${plugin.signatureWarning}` : done);
     } catch (cause) { setError(errorMessage(cause)); }
     finally { setInstalling(''); }
   };
@@ -386,6 +387,9 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
               <code>{installedVersion === null ? `v${entry.version}` : entry.hasUpdate ? `v${installedVersion} → v${entry.version}` : `v${installedVersion}`}</code>
               {entry.installed && <span className="settings-tag">已安装</span>}
               {entry.hasUpdate && <span className="settings-tag">可升级</span>}
+              {entry.trust === 'active' && <span className="settings-tag" style={{ color: 'var(--green)', borderColor: 'var(--green)' }} title="由当前密钥签名">已签名</span>}
+              {entry.trust === 'retired' && <span className="settings-tag" title={entry.trustKeyPrefix ? `旧密钥 ${entry.trustKeyPrefix}… 签名，建议用当前密钥重签后重新索引` : '旧密钥签名，建议重签'}>旧密钥</span>}
+              {entry.trust === 'untrusted' && <span className="settings-tag" style={{ color: 'var(--danger)', borderColor: 'var(--danger)' }} title="签名不在信任列表里">未信任</span>}
               {newer && <span className="settings-tag warn">已装 v{installedVersion} 高于仓库</span>}
               {!entry.compatible && <span className="settings-tag warn">需要 Lumen ≥ {entry.minLumen}</span>}
               {depsBlocked && <span className="settings-tag warn">缺依赖</span>}
@@ -582,51 +586,86 @@ function signatureLabel(signature?: MarketSignature): string {
   return signature.enforced ? `签名不可信 · keyId ${short}` : `已签名 · keyId ${short}（未强制校验）`;
 }
 
-/** 信任的仓库公钥：空 = 不强制签名；填了之后未签名或 keyId 不匹配的仓库一律拒装。 */
+/** 一行一个公钥：容忍空行、前后空格、0x 前缀与多余逗号；后端还会再校验一次。 */
+const parseTrustKeys = (text: string) => text.split(/[\s,;]+/).map(key => key.trim()).filter(Boolean);
+
+/**
+ * 信任的仓库公钥，分两栏：
+ * - 当前密钥（active）：新包必须由它签名；
+ * - 已退役密钥（retired）：只用于放过旧包，装完提示重签。
+ * 两栏都为空 = 不强制签名，老仓库照旧能装。
+ */
 export function TrustedKeysPanel() {
-  const [text, setText] = useState('');
-  const [saved, setSaved] = useState<string[]>([]);
+  const [activeText, setActiveText] = useState('');
+  const [retiredText, setRetiredText] = useState('');
+  const [savedActive, setSavedActive] = useState<string[]>([]);
+  const [savedRetired, setSavedRetired] = useState<string[]>([]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
 
-  const apply = (next: string[]) => { setSaved(next); setText(next.join('\n')); };
+  const apply = (active: string[], retired: string[]) => {
+    setSavedActive(active); setSavedRetired(retired);
+    setActiveText(active.join('\n')); setRetiredText(retired.join('\n'));
+  };
   const load = async () => {
     setLoading(true); setError('');
-    try { apply((await api.settings()).plugins?.trustedKeys ?? []); }
-    catch (cause) { setError(errorMessage(cause)); }
+    try {
+      const settings = await api.settings();
+      apply(settings.plugins?.trustedKeys ?? [], settings.plugins?.retiredKeys ?? []);
+    } catch (cause) { setError(errorMessage(cause)); }
     finally { setLoading(false); }
   };
   useEffect(() => { void load(); }, []);
 
-  // 一行一个：容忍空行、前后空格、0x 前缀与多余逗号；后端还会再校验一次
-  const keys = text.split(/[\s,;]+/).map(key => key.trim()).filter(Boolean);
-  const dirty = keys.join('\n') !== saved.join('\n');
+  const activeKeys = parseTrustKeys(activeText);
+  const retiredKeys = parseTrustKeys(retiredText);
+  const dirty = activeKeys.join('\n') !== savedActive.join('\n')
+    || retiredKeys.join('\n') !== savedRetired.join('\n');
 
   const save = async () => {
     setBusy(true); setError(''); setNotice('');
     try {
-      const next = await api.updateSettings({ plugins: { trustedKeys: keys } });
-      apply(next.plugins?.trustedKeys ?? keys);
-      setNotice(keys.length
-        ? `已保存 ${keys.length} 把信任公钥：此后只有这些钥匙签的仓库能装`
-        : '已清空信任公钥，回到「不强制签名」：任何仓库都能装');
+      // 一次 PATCH 同时写两栏：少一次往返，也不会出现「刚删了当前、退役还没写」的中间态。
+      const next = await api.updateSettings({ plugins: { trustedKeys: activeKeys, retiredKeys } });
+      apply(next.plugins?.trustedKeys ?? activeKeys, next.plugins?.retiredKeys ?? retiredKeys);
+      if (activeKeys.length === 0) {
+        setNotice(retiredKeys.length
+          ? `当前密钥为空：回到「不强制签名」，任何仓库都能装；${retiredKeys.length} 把退役密钥仅用于给旧包打标`
+          : '已清空信任公钥，回到「不强制签名」：任何仓库都能装');
+      } else {
+        setNotice(retiredKeys.length
+          ? `已保存 ${activeKeys.length} 把当前密钥、${retiredKeys.length} 把退役密钥：新包必须由当前密钥签名，旧包可装但会提示重签`
+          : `已保存 ${activeKeys.length} 把当前密钥：此后只有这些钥匙签的仓库能装`);
+      }
     } catch (cause) { setError(errorMessage(cause)); }
     finally { setBusy(false); }
   };
 
   return <div className="settings-model plugin-trust-keys" aria-busy={loading || busy}>
-    <label className="field">信任的插件仓库公钥（一行一个 hex）
-      <textarea rows={3} spellCheck={false} value={text} disabled={loading || busy}
-        placeholder="9825d929f6d65bd697a835dbf0a2cbbc45b787c35fe892a6d9dc09e10547b099"
-        onChange={event => setText(event.target.value)}/>
-    </label>
-    <small className="settings-help">32 字节 ed25519 公钥的十六进制，来自作者的 <code>signing.pub</code>（<code>lumen plugin keygen</code> 生成）。留空 = 不强制签名，兼容老仓库；只要填了，未签名的仓库和 keyId 不在列表里的仓库都会被拒绝安装。</small>
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 16 }}>
+      <div>
+        <label className="field">当前密钥（一行一个 hex）
+          <textarea rows={3} spellCheck={false} value={activeText} disabled={loading || busy}
+            placeholder="9825d929f6d65bd697a835dbf0a2cbbc45b787c35fe892a6d9dc09e10547b099"
+            onChange={event => setActiveText(event.target.value)}/>
+        </label>
+        <small className="settings-help">新包必须由这些钥匙签名。留空 = 不强制签名，兼容老仓库；只要填了，未签名或 keyId 不在列表里的仓库都会被拒绝安装。</small>
+      </div>
+      <div>
+        <label className="field">已退役密钥（一行一个 hex）
+          <textarea rows={3} spellCheck={false} value={retiredText} disabled={loading || busy}
+            placeholder="旧 signing.pub：换钥匙后先放这里，等旧包重签完再删"
+            onChange={event => setRetiredText(event.target.value)}/>
+        </label>
+        <small className="settings-help">退役密钥只用于放过旧包，装完提示重签：市场里会显示灰色「旧密钥」胶囊，安装响应也带重签提醒。旧包都重签之后可以清空。</small>
+      </div>
+    </div>
     <div className="settings-toolbar">
-      <button type="button" className="button" disabled={loading || busy || !dirty} onClick={() => void save()}>{busy ? '保存中…' : '保存信任公钥'}</button>
+      <button type="button" className="button" disabled={loading || busy || !dirty} onClick={() => void save()}>{busy ? '保存中…' : '保存信任密钥'}</button>
       <button type="button" className="button secondary" disabled={loading || busy} onClick={() => void load()}>重新读取</button>
-      {keys.length > 0 && <small className="settings-help">{keys.length} 把已填写</small>}
+      {activeKeys.length + retiredKeys.length > 0 && <small className="settings-help">当前 {activeKeys.length} 把 · 退役 {retiredKeys.length} 把</small>}
     </div>
     {error && <div className="error-label settings-feedback" role="alert">{error}</div>}
     {notice && <div className="settings-status settings-feedback" role="status">{notice}</div>}

@@ -132,14 +132,14 @@ fn empty_trust_list_does_not_enforce() {
     // 默认策略：信任列表为空 → 不强制签名，老仓库照旧能用
     let (repo, _root) = repo_with_plugin("open-empty");
     let index = RegistryIndex::build(&repo, None).unwrap();
-    let verdict = authorize_signature(&index, &[]).unwrap();
+    let verdict = authorize_signature(&index, &[], &[]).unwrap();
     assert!(!verdict.signed);
     assert!(!verdict.enforced);
     assert_eq!(verdict.label(), "未签名");
 
     // 签了名但没开信任列表：只展示 keyId，不当作可信
     let (signed, _secret, _public, _root) = signed_index("open-signed");
-    let verdict = authorize_signature(&signed, &[]).unwrap();
+    let verdict = authorize_signature(&signed, &[], &[]).unwrap();
     assert!(verdict.signed && !verdict.enforced && !verdict.trusted);
     assert_eq!(
         verdict.label(),
@@ -154,7 +154,7 @@ fn empty_trust_list_does_not_enforce() {
 fn untrusted_key_id_is_rejected() {
     let (index, _secret, _public, _root) = signed_index("untrusted");
     let (_other_secret, other_public) = generate_signing_key();
-    let err = authorize_signature(&index, &[other_public])
+    let err = authorize_signature(&index, &[other_public], &[])
         .unwrap_err()
         .to_string();
     assert!(err.contains("签名校验失败"), "应报签名校验失败：{err}");
@@ -163,7 +163,7 @@ fn untrusted_key_id_is_rejected() {
     let (_s, trusted_public, _r) = {
         let (index2, _s2, p2, r2) = signed_index("untrusted-ok");
         assert!(
-            authorize_signature(&index2, std::slice::from_ref(&p2))
+            authorize_signature(&index2, std::slice::from_ref(&p2), &[])
                 .unwrap()
                 .trusted
         );
@@ -177,7 +177,7 @@ fn unsigned_repo_rejected_when_enforced() {
     let (repo, _root) = repo_with_plugin("enforced");
     let index = RegistryIndex::build(&repo, None).unwrap();
     let (_secret, public) = generate_signing_key();
-    let err = authorize_signature(&index, &[public])
+    let err = authorize_signature(&index, &[public], &[])
         .unwrap_err()
         .to_string();
     assert!(err.contains("签名"), "文案必须提到签名：{err}");
@@ -186,7 +186,7 @@ fn unsigned_repo_rejected_when_enforced() {
         "要给出怎么签名的指引：{err}"
     );
     // 列表里混了空串也不该把"强制"打开
-    let verdict = signature_verdict(&index, &["".to_string(), "  ".to_string()]);
+    let verdict = signature_verdict(&index, &["".to_string(), "  ".to_string()], &[]);
     assert!(!verdict.enforced, "空白公钥不算信任列表");
     assert!(!verdict.signed && !verdict.trusted && !verdict.verified);
 }
@@ -194,12 +194,12 @@ fn unsigned_repo_rejected_when_enforced() {
 #[test]
 fn verdict_label_covers_three_states() {
     let (index, _secret, public, _root) = signed_index("labels");
-    let trusted = signature_verdict(&index, std::slice::from_ref(&public));
+    let trusted = signature_verdict(&index, std::slice::from_ref(&public), &[]);
     assert!(trusted.trusted && trusted.verified);
     assert!(trusted.label().contains("（可信）"), "{}", trusted.label());
 
     let (_other_secret, other) = generate_signing_key();
-    let untrusted = signature_verdict(&index, &[other]);
+    let untrusted = signature_verdict(&index, &[other], &[]);
     assert!(!untrusted.trusted);
     assert!(
         untrusted.label().contains("签名不可信"),
@@ -208,7 +208,7 @@ fn verdict_label_covers_three_states() {
     );
 
     let (repo, _root) = repo_with_plugin("labels-unsigned");
-    let unsigned = signature_verdict(&RegistryIndex::build(&repo, None).unwrap(), &[]);
+    let unsigned = signature_verdict(&RegistryIndex::build(&repo, None).unwrap(), &[], &[]);
     assert_eq!(unsigned.label(), "未签名");
 }
 
@@ -217,7 +217,7 @@ fn verdict_label_covers_three_states() {
 fn trust_entries_tolerate_0x_and_case() {
     let (index, _secret, public, _root) = signed_index("prefix");
     let decorated = format!(" 0x{} ", public.to_uppercase());
-    let verdict = authorize_signature(&index, &[decorated]).unwrap();
+    let verdict = authorize_signature(&index, &[decorated], &[]).unwrap();
     assert!(verdict.trusted && verdict.verified, "归一化后应命中");
     assert_eq!(key_id_of(&public.to_uppercase()), key_id_of(&public));
 }

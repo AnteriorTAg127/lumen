@@ -1116,6 +1116,33 @@ pub struct PluginGrantEvent {
     pub note: Option<String>,
 }
 
+/// 一条统一审批日志（`approval_events` 的一行）。
+///
+/// 两类来源共用一张表：`kind = 'tool'` 是工具调用的审批决定（`allow` / `deny` /
+/// `always`），`kind = 'plugin'` 是插件能力授权（`grant` / `revoke` / `auto`）。
+/// 只追加、不可修改；`meta` 是附加信息的 JSON 字符串（工具调用 id、插件 id 等），
+/// 解析失败也不影响这一行的可读性。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalEvent {
+    pub id: i64,
+    /// `tool` 或 `plugin`。
+    pub kind: String,
+    /// 工具名，或 `<pluginId>:<capability>`。
+    pub subject: String,
+    /// `allow` / `deny` / `always` / `grant` / `revoke` / `auto`。
+    pub action: String,
+    /// 谁做的决定；当前只有 `user`，留给以后的服务账号。
+    pub actor: String,
+    pub at: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub meta: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // 审批
 // ---------------------------------------------------------------------------
@@ -1216,30 +1243,46 @@ pub struct AppSettings {
 
 /// 插件设置。
 ///
-/// 目前只有一项：市场仓库的信任公钥（ed25519，32 字节 hex）。
-/// **默认空列表 = 不强制签名**，任何仓库（包括没有 `signature` 字段的老索引）照旧能装；
-/// 一旦填了公钥，未签名或 keyId 不匹配的仓库就会被拒装。
+/// 市场仓库的信任公钥（ed25519，32 字节 hex）分两档：
+///
+/// - `trusted_keys`（当前密钥 / active）：新包用，签名必须验过。
+/// - `retired_keys`（已退役密钥 / retired）：旧包用，验签通过即放行，但 UI 与安装响应
+///   会打标提醒用新密钥重签。retired 不参与「是否强制验签」的判断。
+///
+/// **`trusted_keys` 默认空列表 = 不强制签名**，任何仓库（包括没有 `signature` 字段的
+/// 老索引）照旧能装；一旦填了公钥，未签名或 keyId 不匹配的仓库就会被拒装。
+/// 新增 `retired_keys` 只是扩大「可接受」集合，不改变这条既有语义。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PluginSettings {
-    /// 一行一个公钥 hex；`0x` 前缀、大小写、空白都会被忽略。
+    /// 当前密钥，一行一个公钥 hex；`0x` 前缀、大小写、空白都会被忽略。
     pub trusted_keys: Vec<String>,
+    /// 已退役密钥：只用于放过旧包，命中时提示重签。缺省为空（老配置照旧）。
+    pub retired_keys: Vec<String>,
 }
 
 impl PluginSettings {
     /// 归一化后的信任公钥：去空白、去 `0x`、小写、丢掉空串。
     pub fn normalized_keys(&self) -> Vec<String> {
-        self.trusted_keys
-            .iter()
-            .map(|key| key.trim().trim_start_matches("0x").to_ascii_lowercase())
-            .filter(|key| !key.is_empty())
-            .collect()
+        normalize_public_keys(&self.trusted_keys)
     }
 
-    /// 是否启用了强制签名。
+    /// 归一化后的退役公钥，规则与 [`Self::normalized_keys`] 一致。
+    pub fn normalized_retired_keys(&self) -> Vec<String> {
+        normalize_public_keys(&self.retired_keys)
+    }
+
+    /// 是否启用了强制签名。只看当前密钥：退役密钥不产生强制力。
     pub fn enforces_signature(&self) -> bool {
         !self.normalized_keys().is_empty()
     }
+}
+
+fn normalize_public_keys(keys: &[String]) -> Vec<String> {
+    keys.iter()
+        .map(|key| key.trim().trim_start_matches("0x").to_ascii_lowercase())
+        .filter(|key| !key.is_empty())
+        .collect()
 }
 
 /// 出网设置。国内直连 api.minimax.io / api.openai.com 常常不通，

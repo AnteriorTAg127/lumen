@@ -61,11 +61,29 @@ async fn patch_settings(
             )));
         }
     }
+    // 退役密钥只用于放过旧包，形状要求与当前密钥一致；写错同样会挡住保存。
+    let retired_keys = next.plugins.normalized_retired_keys();
+    for (index, key) in retired_keys.iter().enumerate() {
+        if !lumen_plugins::registry::is_valid_public_key(key) {
+            return Err(ApiError::bad_request(format!(
+                "退役公钥第 {} 个不合法：需要 32 字节 ed25519 公钥的十六进制（64 位 hex），可以用 `lumen plugin keygen` 生成",
+                index + 1
+            )));
+        }
+    }
+    // 当前密钥优先：同一把钥匙同时出现在两栏时，退役栏里的重复项被剔掉。
     let mut seen = std::collections::BTreeSet::new();
-    next.plugins.trusted_keys = keys
+    let active: Vec<String> = keys
         .into_iter()
         .filter(|key| seen.insert(key.clone()))
         .collect();
+    let mut seen_retired = std::collections::BTreeSet::new();
+    let retired: Vec<String> = retired_keys
+        .into_iter()
+        .filter(|key| seen_retired.insert(key.clone()) && !active.contains(key))
+        .collect();
+    next.plugins.trusted_keys = active;
+    next.plugins.retired_keys = retired;
 
     state.store.save_app_settings(next.clone()).await.api()?;
     // 代理是全局出网设置，存完立刻生效（不必重启服务）。
