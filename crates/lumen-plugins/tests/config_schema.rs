@@ -30,10 +30,8 @@ default = 15
 "#;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "lumen-plugin-config-{tag}-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("lumen-plugin-config-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -45,7 +43,7 @@ fn parses_config_fields_with_defaults() {
     assert_eq!(manifest.config.len(), 3);
     let mode = manifest.config.iter().find(|f| f.key == "mode").unwrap();
     assert_eq!(mode.default_value(), json!("fast"));
-    assert!(mode.secret == false);
+    assert!(!mode.secret);
     assert_eq!(mode.display(), "mode");
     let key = manifest.config.iter().find(|f| f.key == "api_key").unwrap();
     assert!(key.secret);
@@ -60,11 +58,17 @@ fn rejects_bad_config_declarations() {
 
     let bad_kind = MANIFEST.replace("kind = \"number\"", "kind = \"slider\"");
     let err = PluginManifest::parse(&bad_kind).unwrap_err();
-    assert!(err.to_string().contains("kind"), "错误信息应指出 kind: {err}");
+    assert!(
+        err.to_string().contains("kind"),
+        "错误信息应指出 kind: {err}"
+    );
 
     let no_options = MANIFEST.replace("options = [\"fast\", \"thorough\"]", "");
     let err = PluginManifest::parse(&no_options).unwrap_err();
-    assert!(err.to_string().contains("options"), "select 缺 options: {err}");
+    assert!(
+        err.to_string().contains("options"),
+        "select 缺 options: {err}"
+    );
 }
 
 #[test]
@@ -86,7 +90,10 @@ fn saves_and_loads_values_with_type_check() {
     assert_eq!(again["mode"], json!("thorough"), "落盘后要能读回来");
 
     let err = save_values(&dir, &manifest, &json!({ "timeout": "soon" })).unwrap_err();
-    assert!(err.to_string().contains("timeout"), "类型错误要报字段名: {err}");
+    assert!(
+        err.to_string().contains("timeout"),
+        "类型错误要报字段名: {err}"
+    );
 
     let err = save_values(&dir, &manifest, &json!({ "nope": 1 })).unwrap_err();
     assert!(err.to_string().contains("nope"), "未知配置项要拒绝: {err}");

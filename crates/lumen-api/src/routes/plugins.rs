@@ -75,7 +75,10 @@ async fn get_plugin_config(
     let mut values = serde_json::Map::new();
     let mut fields = Vec::new();
     for field in &manifest.config {
-        let current = stored.get(&field.key).cloned().unwrap_or_else(|| field.default_value());
+        let current = stored
+            .get(&field.key)
+            .cloned()
+            .unwrap_or_else(|| field.default_value());
         fields.push(json!({
             "key": field.key,
             "kind": field.kind,
@@ -93,7 +96,9 @@ async fn get_plugin_config(
         }
         values.insert(field.key.clone(), current);
     }
-    Ok(Json(json!({ "id": id, "fields": fields, "values": values })))
+    Ok(Json(
+        json!({ "id": id, "fields": fields, "values": values }),
+    ))
 }
 
 /// 保存插件配置：按清单校验类型与枚举，合并默认值后原子落盘。
@@ -103,16 +108,14 @@ async fn put_plugin_config(
     Json(body): Json<ConfigBody>,
 ) -> ApiResult<Json<Value>> {
     let manifest = plugin_manifest(&state, &id)?;
-    let merged = lumen_plugins::manifest::save_values(&state.config.data_dir, &manifest, &body.values)
-        .api()?;
+    let merged =
+        lumen_plugins::manifest::save_values(&state.config.data_dir, &manifest, &body.values)
+            .api()?;
     Ok(Json(json!({ "id": id, "values": merged })))
 }
 
 /// 从插件目录读出清单；插件不存在时给出与其它接口一致的 404。
-fn plugin_manifest(
-    state: &AppState,
-    id: &str,
-) -> ApiResult<lumen_plugins::PluginManifest> {
+fn plugin_manifest(state: &AppState, id: &str) -> ApiResult<lumen_plugins::PluginManifest> {
     if !id
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')

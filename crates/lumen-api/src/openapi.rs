@@ -518,8 +518,20 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         ("DELETE", "/api/plugins/{id}", "plugins", "卸载插件", false),
-        ("GET", "/api/plugins/{id}/config", "plugins", "读取插件配置项与取值", false),
-        ("PUT", "/api/plugins/{id}/config", "plugins", "保存插件配置", false),
+        (
+            "GET",
+            "/api/plugins/{id}/config",
+            "plugins",
+            "读取插件配置项与取值",
+            false,
+        ),
+        (
+            "PUT",
+            "/api/plugins/{id}/config",
+            "plugins",
+            "保存插件配置",
+            false,
+        ),
         (
             "POST",
             "/api/plugins/reload",

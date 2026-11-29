@@ -192,8 +192,7 @@ impl PluginConfigField {
         if !ok {
             return Err(Error::bad_request(format!(
                 "配置项 `{key}` 需要 {}，收到 {}",
-                self.kind,
-                value
+                self.kind, value
             )));
         }
         Ok(())
@@ -417,6 +416,69 @@ pub fn path_within(root: &Path, target: &Path) -> bool {
     target.starts_with(&root)
 }
 
+// ---------------------------------------------------------------------------
+// 用户取值：存放与校验
+// ---------------------------------------------------------------------------
+
+/// 插件配置目录：`<data_dir>/plugin-config`。
+pub fn config_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("plugin-config")
+}
+
+/// 读取某个插件已保存的取值（文件不存在视为空）。
+pub fn load_values(data_dir: &Path, plugin_id: &str) -> Result<Value> {
+    let path = config_dir(data_dir).join(format!("{plugin_id}.json"));
+    if !path.is_file() {
+        return Ok(json!({}));
+    }
+    let text = std::fs::read_to_string(&path)?;
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| Error::bad_request(format!("读取插件配置 {} 失败: {e}", path.display())))?;
+    Ok(value)
+}
+
+/// 按清单校验并落盘，返回合并了默认值的完整取值。
+pub fn save_values(data_dir: &Path, manifest: &PluginManifest, values: &Value) -> Result<Value> {
+    let input = values
+        .as_object()
+        .ok_or_else(|| Error::bad_request("`values` 必须是对象"))?;
+    let mut merged = serde_json::Map::new();
+    for field in &manifest.config {
+        match input.get(&field.key) {
+            Some(value) => {
+                field.check(value)?;
+                merged.insert(field.key.clone(), value.clone());
+            }
+            None => {
+                merged.insert(field.key.clone(), field.default_value());
+            }
+        }
+    }
+    if let Some(unknown) = input
+        .keys()
+        .find(|key| !manifest.config.iter().any(|field| &field.key == *key))
+    {
+        return Err(Error::bad_request(format!(
+            "插件 `{}` 没有配置项 `{unknown}`",
+            manifest.id
+        )));
+    }
+
+    let dir = config_dir(data_dir);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{}.json", manifest.id));
+    let tmp = dir.join(format!("{}.json.tmp", manifest.id));
+    std::fs::write(
+        &tmp,
+        serde_json::to_vec_pretty(&Value::Object(merged.clone()))?,
+    )?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(Value::Object(merged))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,66 +531,4 @@ parameters = { type = "object", properties = { name = { type = "string", descrip
         let bad_id = SAMPLE.replace("id = \"hello\"", "id = \"../hello\"");
         assert!(PluginManifest::parse(&bad_id).is_err());
     }
-}
-
-// ---------------------------------------------------------------------------
-// 用户取值：存放与校验
-// ---------------------------------------------------------------------------
-
-/// 插件配置目录：`<data_dir>/plugin-config`。
-pub fn config_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("plugin-config")
-}
-
-/// 读取某个插件已保存的取值（文件不存在视为空）。
-pub fn load_values(data_dir: &Path, plugin_id: &str) -> Result<Value> {
-    let path = config_dir(data_dir).join(format!("{plugin_id}.json"));
-    if !path.is_file() {
-        return Ok(json!({}));
-    }
-    let text = std::fs::read_to_string(&path)?;
-    if text.trim().is_empty() {
-        return Ok(json!({}));
-    }
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|e| Error::bad_request(format!("读取插件配置 {} 失败: {e}", path.display())))?;
-    Ok(value)
-}
-
-/// 按清单校验并落盘，返回合并了默认值的完整取值。
-pub fn save_values(data_dir: &Path, manifest: &PluginManifest, values: &Value) -> Result<Value> {
-    let input = values
-        .as_object()
-        .ok_or_else(|| Error::bad_request("`values` 必须是对象"))?;
-    let mut merged = serde_json::Map::new();
-    for field in &manifest.config {
-        match input.get(&field.key) {
-            Some(value) => {
-                field.check(value)?;
-                merged.insert(field.key.clone(), value.clone());
-            }
-            None => {
-                merged.insert(field.key.clone(), field.default_value());
-            }
-        }
-    }
-    if let Some(unknown) = input.keys().find(|key| {
-        !manifest
-            .config
-            .iter()
-            .any(|field| &field.key == *key)
-    }) {
-        return Err(Error::bad_request(format!(
-            "插件 `{}` 没有配置项 `{unknown}`",
-            manifest.id
-        )));
-    }
-
-    let dir = config_dir(data_dir);
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.json", manifest.id));
-    let tmp = dir.join(format!("{}.json.tmp", manifest.id));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&Value::Object(merged.clone()))?)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(Value::Object(merged))
 }
