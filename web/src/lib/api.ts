@@ -2,7 +2,7 @@ import { mock } from './mock';
 import { demoRequested } from './mock-data';
 import { readSse } from './sse';
 import type { PluginBundle, PluginImportReport,
-  AppSettings, ApprovalAuditEvent, ApprovalAuditRollup, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
+  AppSettings, ApprovalAuditEvent, ApprovalAuditPage, ApprovalAuditRollup, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
   ChatBody, ChatEvent, CompactInput, CompactResult, ContextBlock, ContextResult, ContextStatus,
   DecompressResult, Deleted, DiscoverModelsInput, DiscoverModelsResult, DiscoveredModel, ExportFormat,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
@@ -307,6 +307,11 @@ export const api = {
   audit: (options: { kind?: 'tool' | 'plugin'; sessionId?: string; subject?: string; since?: string; limit?: number } = {}) => via(
     () => get<ApprovalAuditEvent[]>(`/audit${query({ kind: options.kind, sessionId: options.sessionId, subject: options.subject, since: options.since, limit: options.limit })}`),
     () => mock.audit(options),
+  ),
+  /** 游标分页的审批日志：`items / nextCursor / total`，列表页只走这一条。 */
+  auditPage: (options: { kind?: 'tool' | 'plugin'; action?: string; sessionId?: string; subject?: string; since?: string; limit?: number; cursor?: number } = {}) => via(
+    () => get<ApprovalAuditPage>(`/audit/page${query({ kind: options.kind, action: options.action, sessionId: options.sessionId, subject: options.subject, since: options.since, limit: options.limit, cursor: options.cursor })}`),
+    () => mock.auditPage(options),
   ),
   /** 聚合视图：按对象 / 按天 / 合计；`since` 优先于 `days`，只影响按天窗口。 */
   auditSummary: (options: { kind?: 'tool' | 'plugin'; subject?: string; sessionId?: string; since?: string; days?: number } = {}) => via(

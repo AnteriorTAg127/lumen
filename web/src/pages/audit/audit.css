@@ -73,7 +73,7 @@
 .audit-list-head small { color: var(--dim); font-size: 11.5px; }
 .audit-empty { margin: 0; padding: 36px 16px; color: var(--dim); text-align: center; font-size: 13px; }
 
-.audit-row { display: grid; grid-template-columns: 152px 84px 92px minmax(120px, 1.2fr) 104px minmax(0, 1.6fr); align-items: center; gap: 10px; padding: 9px 14px; border-bottom: 1px solid var(--soft-line); font-size: 12.5px; }
+.audit-row { display: grid; grid-template-columns: 152px 84px 92px minmax(120px, 1.2fr) 104px minmax(0, 1.6fr) 28px; align-items: center; gap: 10px; padding: 9px 14px; border-bottom: 1px solid var(--soft-line); font-size: 12.5px; }
 .audit-row:last-child { border-bottom: 0; }
 .audit-row:hover { background: var(--surface-hover); }
 .audit-time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -98,7 +98,7 @@
 
 @media (max-width: 860px) {
   .audit-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .audit-row { grid-template-columns: 120px 72px 84px minmax(0, 1fr); }
+  .audit-row { grid-template-columns: 120px 72px 84px minmax(0, 1fr) 28px; }
   .audit-session, .audit-note { display: none; }
 }
 /* 时间预设 + 导出菜单：菜单挂在按钮下方，不推开页头高度。 */
@@ -119,3 +119,19 @@
 .audit-table-subject .audit-link,
 .audit-subject .audit-link { text-decoration: underline dotted color-mix(in oklab, var(--accent) 65%, transparent); text-underline-offset: 3px; border-bottom: 0; }
 .audit-link:hover { color: var(--accent); border-bottom-color: var(--accent); }
+
+/* 行内展开：会话标题 / 结构化 meta / 原始 JSON 都收在这里。 */
+.audit-expand { display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; color: var(--dim); background: transparent; border: 1px solid transparent; border-radius: 7px; cursor: pointer; }
+.audit-expand:hover { color: var(--body); background: var(--field); border-color: var(--soft-line); }
+.audit-expand svg { transition: transform .15s ease; }
+.audit-expand[aria-expanded='true'] { color: var(--accent); background: var(--field); }
+.audit-expand[aria-expanded='true'] svg { transform: rotate(90deg); }
+.audit-row[data-expanded='true'] { background: color-mix(in oklab, var(--accent) 4%, var(--surface)); }
+.audit-detail { grid-column: 1 / -1; display: grid; gap: 6px; min-width: 0; padding: 8px 10px 9px; background: var(--field); border: 1px solid var(--soft-line); border-radius: 9px; }
+.audit-detail-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin: 0; color: var(--muted); font-size: 12px; }
+.audit-detail-line code { padding: 1px 6px; color: var(--body); background: var(--surface); border: 1px solid var(--soft-line); border-radius: 6px; font-family: var(--mono); font-size: 11.5px; word-break: break-all; }
+.audit-detail-meta { padding: 1px 7px; color: var(--dim); background: var(--surface); border: 1px solid var(--soft-line); border-radius: 999px; font-size: 10.5px; }
+.audit-detail-warn { margin: 0; color: var(--danger); font-size: 11.5px; }
+.audit-detail-raw { margin: 0; padding: 7px 9px; max-height: 160px; overflow: auto; color: var(--muted); background: var(--surface); border: 1px solid var(--soft-line); border-radius: 7px; font-family: var(--mono); font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.audit-chip-deny { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--line); }
+.audit-chip-deny[data-active='true'] { color: var(--danger); background: color-mix(in oklab, var(--danger) 9%, var(--surface)); border-color: color-mix(in oklab, var(--danger) 40%, var(--line)); }

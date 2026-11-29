@@ -1137,6 +1137,12 @@ pub struct ApprovalEvent {
     pub at: String,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// 关联会话的标题（只读派生，来自 `LEFT JOIN sessions`，不落库）。
+    ///
+    /// 会话被删后历史仍然保留，此时这里是 `None`，前端回落到 `session_id`
+    /// 前 12 位——这也是 `approval_events` 不建外键的原因。
+    #[serde(default)]
+    pub session_title: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]

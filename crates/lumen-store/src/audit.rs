@@ -82,6 +82,164 @@ pub struct AuditRollup {
     pub totals: AuditTotals,
 }
 
+/// 一条审计记录的只读派生视图：把 `meta` JSON 里认识的键翻译成字段，
+/// 认不出的键收进 [`AuditMetaView::raw_keys`]，原始 `meta` 字符串保持不动。
+///
+/// 解析规则（[`AuditMetaView::from_meta`]）：
+///
+/// - `null` / 空串：得到空视图，`raw_invalid = false`（本来就没有 meta）；
+/// - 解析失败或不是 JSON 对象：得到空视图，`raw_invalid = true`，原始串仍保留；
+/// - 已知键类型正确就填字段，类型不对（例如 `tool` 是数字）则该键进 `raw_keys`；
+/// - 未知键一律进 `raw_keys`，所以以后写 meta 的代码加字段也不会被悄悄吃掉。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditMetaView {
+    pub tool: Option<String>,
+    /// 参数预览：优先 `arguments` 的紧凑 JSON，其次 `argumentsBytes` 的字节数。
+    pub arguments_preview: Option<String>,
+    pub call_id: Option<String>,
+    pub mode: Option<String>,
+    pub approval_id: Option<String>,
+    pub capability: Option<String>,
+    pub plugin_id: Option<String>,
+    /// 插件授权的来源（`api` / `cli` / `auto`）翻成中文说明。
+    pub granted_at_note: Option<String>,
+    /// 没被结构化识别、但仍可从原始 `meta` 里读到的键。
+    pub raw_keys: Vec<String>,
+    /// `meta` 不是 JSON 对象（含解析失败）时为 `true`。
+    #[serde(default)]
+    pub raw_invalid: bool,
+}
+
+impl AuditMetaView {
+    /// 从原始 `meta` 派生。这是 `row_to_event` 之外的独立函数：列表接口拿到
+    /// `ApprovalEvent` 后再调用它，`meta` 本身不做任何改写。
+    pub fn from_meta(meta: Option<&str>) -> Self {
+        let Some(raw) = meta.map(str::trim).filter(|raw| !raw.is_empty()) else {
+            return Self::default();
+        };
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str(raw) else {
+            return Self {
+                raw_invalid: true,
+                ..Self::default()
+            };
+        };
+
+        let mut view = Self::default();
+        let mut raw_keys = Vec::new();
+        let mut arguments_bytes = None;
+        let mut arguments_truncated = false;
+
+        for (key, value) in &map {
+            match key.as_str() {
+                "tool" => view.tool = string_field(key, value, &mut raw_keys),
+                "arguments" => {
+                    view.arguments_preview = Some(truncate_preview(&compact_json(value), 120));
+                }
+                "callId" => view.call_id = string_field(key, value, &mut raw_keys),
+                "mode" => view.mode = string_field(key, value, &mut raw_keys),
+                "approvalId" => view.approval_id = string_field(key, value, &mut raw_keys),
+                "capability" => view.capability = string_field(key, value, &mut raw_keys),
+                "pluginId" => view.plugin_id = string_field(key, value, &mut raw_keys),
+                "source" => {
+                    view.granted_at_note = string_field(key, value, &mut raw_keys)
+                        .map(|source| grant_source_note(&source))
+                }
+                "argumentsBytes" => match value.as_i64() {
+                    Some(bytes) => arguments_bytes = Some(bytes),
+                    None => raw_keys.push(key.clone()),
+                },
+                "argumentsTruncated" => match value.as_bool() {
+                    Some(flag) => arguments_truncated = flag,
+                    None => raw_keys.push(key.clone()),
+                },
+                _ => raw_keys.push(key.clone()),
+            }
+        }
+
+        if view.arguments_preview.is_none() {
+            if let Some(bytes) = arguments_bytes {
+                let mut preview = format!("{{…}} {bytes} 字节");
+                if arguments_truncated {
+                    preview.push_str("（已截断）");
+                }
+                view.arguments_preview = Some(preview);
+            }
+        }
+        raw_keys.sort();
+        view.raw_keys = raw_keys;
+        view
+    }
+
+    /// 前端 `kind=tool` / `kind=plugin` 的一行人话；`None` 表示没有可用摘要。
+    pub fn summary(&self, kind: &str) -> Option<String> {
+        match kind {
+            "tool" => {
+                let tool = self.tool.clone()?;
+                let args = self
+                    .arguments_preview
+                    .clone()
+                    .unwrap_or_else(|| "{…}".to_string());
+                Some(format!("工具 {tool} · 参数 {args}"))
+            }
+            "plugin" => {
+                let capability = self.capability.clone()?;
+                match &self.plugin_id {
+                    Some(plugin) => Some(format!("能力 {capability} · {plugin}")),
+                    None => Some(format!("能力 {capability}")),
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// 游标分页的一页：`next_cursor` 为空表示到底，`total` 是过滤后的总条数
+/// （不受游标影响）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditPage {
+    pub items: Vec<ApprovalEvent>,
+    pub next_cursor: Option<i64>,
+    pub total: i64,
+}
+
+fn string_field(
+    key: &str,
+    value: &serde_json::Value,
+    raw_keys: &mut Vec<String>,
+) -> Option<String> {
+    match value.as_str() {
+        Some(text) => Some(text.to_string()),
+        None => {
+            raw_keys.push(key.to_string());
+            None
+        }
+    }
+}
+
+fn compact_json(value: &serde_json::Value) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+}
+
+/// 按字符（不是字节）截断，避免把中文切成半个。
+fn truncate_preview(value: &str, max: usize) -> String {
+    let mut out: String = value.chars().take(max).collect();
+    if value.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+fn grant_source_note(source: &str) -> String {
+    match source {
+        "api" => "页面授权".to_string(),
+        "cli" => "CLI 授权".to_string(),
+        "auto" => "默认授予".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// 一条待写入的审计事件：`id` 与 `at` 由数据库/本模块生成。
 #[derive(Debug, Clone)]
 pub struct NewAuditEvent {
@@ -143,6 +301,9 @@ pub struct AuditFilter {
     /// 只给日期时保留 `YYYY-MM-DD`（按字符串前缀比较即当天零点起），
     /// 给 RFC3339 时统一成 UTC 毫秒精度，和 `approval_events.at` 的写法一致。
     pub since: Option<String>,
+    /// 游标：只返回 `id < cursor` 的记录。游标就是上一页最后一条的 `id`，
+    /// 因为列表固定按 `id DESC` 排序，所以严格小于既不会重复也不会漏行。
+    pub cursor: Option<i64>,
     pub limit: i64,
     /// 聚合视图的按天窗口；[`Store::list_audit`] 忽略它。
     /// `since` 非空时按 `since` 的日期起算，本字段被忽略。
@@ -157,6 +318,7 @@ impl AuditFilter {
             subject: None,
             session_id: None,
             since: None,
+            cursor: None,
             limit,
             days: AUDIT_ROLLUP_DAYS,
         }
@@ -207,6 +369,7 @@ impl Store {
             actor,
             at,
             session_id,
+            session_title: None,
             note,
             meta,
         };
@@ -246,22 +409,13 @@ impl Store {
     pub async fn audit_event(&self, id: i64) -> Result<Option<ApprovalEvent>> {
         self.call(move |conn| {
             conn.query_row(
-                "SELECT id, kind, subject, action, actor, at, session_id, note, meta
-                 FROM approval_events WHERE id = ?1",
+                "SELECT a.id, a.kind, a.subject, a.action, a.actor, a.at,
+                        a.session_id, s.title, a.note, a.meta
+                 FROM approval_events a
+                 LEFT JOIN sessions s ON s.id = a.session_id
+                 WHERE a.id = ?1",
                 params![id],
-                |row| {
-                    Ok(ApprovalEvent {
-                        id: row.get(0)?,
-                        kind: row.get(1)?,
-                        subject: row.get(2)?,
-                        action: row.get(3)?,
-                        actor: row.get(4)?,
-                        at: row.get(5)?,
-                        session_id: row.get(6)?,
-                        note: row.get(7)?,
-                        meta: row.get(8)?,
-                    })
-                },
+                row_to_event,
             )
             .optional()
             .map_err(db_err)
@@ -269,11 +423,39 @@ impl Store {
         .await
     }
 
-    /// 倒序查审计事件。
+    /// 倒序查审计事件；`filter.cursor` 非空时只返回更早的页。
     pub async fn list_audit(&self, filter: AuditFilter) -> Result<Vec<ApprovalEvent>> {
         self.call(move |conn| {
             let limit = filter.limit.clamp(1, AUDIT_RETAIN);
             query_audit(conn, &filter, limit)
+        })
+        .await
+    }
+
+    /// 游标分页：多取一条判断是否还有下一页，`total` 是过滤后的总条数。
+    ///
+    /// 游标是上一页最后一条的 `id`，下一页查 `id < cursor`；`id` 主键唯一且
+    /// 固定 `ORDER BY id DESC`，所以翻页不重不漏。`total` 不随游标缩小，
+    /// 前端才能显示「已加载 N / 共 M 条」。
+    pub async fn list_audit_page(&self, filter: AuditFilter) -> Result<AuditPage> {
+        self.call(move |conn| {
+            let limit = filter.limit.clamp(1, AUDIT_RETAIN);
+            let mut items = query_audit(conn, &filter, limit + 1)?;
+            let has_more = items.len() as i64 > limit;
+            if has_more {
+                items.truncate(limit as usize);
+            }
+            let next_cursor = if has_more {
+                items.last().map(|event| event.id)
+            } else {
+                None
+            };
+            let total = count_audit(conn, &filter)?;
+            Ok(AuditPage {
+                items,
+                next_cursor,
+                total,
+            })
         })
         .await
     }
@@ -348,50 +530,77 @@ fn audit_where(filter: &AuditFilter) -> (String, Vec<Value>) {
         ("session_id", &filter.session_id),
     ] {
         if let Some(value) = value {
-            sql.push_str(" AND ");
+            sql.push_str(" AND a.");
             sql.push_str(column);
             sql.push_str(" = ?");
             values.push(Value::Text(value.clone()));
         }
     }
     if let Some(since) = &filter.since {
-        sql.push_str(" AND at >= ?");
+        sql.push_str(" AND a.at >= ?");
         values.push(Value::Text(since.clone()));
+    }
+    if let Some(cursor) = filter.cursor {
+        sql.push_str(" AND a.id < ?");
+        values.push(Value::Integer(cursor));
     }
     (sql, values)
 }
 
+/// 过滤后的总条数；游标只管翻页，不参与 `total`（否则「共 M 条」会越翻越小）。
+fn count_audit(conn: &Connection, filter: &AuditFilter) -> Result<i64> {
+    let mut unbounded = filter.clone();
+    unbounded.cursor = None;
+    let (where_sql, values) = audit_where(&unbounded);
+    conn.query_row(
+        &format!("SELECT COUNT(*) FROM approval_events a{where_sql}"),
+        params_from_iter(values),
+        |row| row.get(0),
+    )
+    .map_err(db_err)
+}
+
 /// 按过滤条件倒序取最多 `limit` 条。列表与导出共用同一段 WHERE 和列顺序。
+///
+/// `LEFT JOIN sessions` 只用来补 `session_title`：`approval_events` 本身没有
+/// 外键，会话删了事件仍在，join 不到时标题就是 `NULL`。
 fn query_audit(conn: &Connection, filter: &AuditFilter, limit: i64) -> Result<Vec<ApprovalEvent>> {
     let (where_sql, mut values) = audit_where(filter);
     let mut sql = format!(
-        "SELECT id, kind, subject, action, actor, at, session_id, note, meta
-         FROM approval_events{where_sql}"
+        "SELECT a.id, a.kind, a.subject, a.action, a.actor, a.at,
+                a.session_id, s.title, a.note, a.meta
+         FROM approval_events a
+         LEFT JOIN sessions s ON s.id = a.session_id{where_sql}"
     );
-    sql.push_str(" ORDER BY id DESC LIMIT ?");
+    sql.push_str(" ORDER BY a.id DESC LIMIT ?");
     values.push(Value::Integer(limit));
 
     let mut stmt = conn.prepare(&sql).map_err(db_err)?;
     let rows = stmt
-        .query_map(params_from_iter(values), |row| {
-            Ok(ApprovalEvent {
-                id: row.get(0)?,
-                kind: row.get(1)?,
-                subject: row.get(2)?,
-                action: row.get(3)?,
-                actor: row.get(4)?,
-                at: row.get(5)?,
-                session_id: row.get(6)?,
-                note: row.get(7)?,
-                meta: row.get(8)?,
-            })
-        })
+        .query_map(params_from_iter(values), row_to_event)
         .map_err(db_err)?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row.map_err(db_err)?);
     }
     Ok(out)
+}
+
+/// 一行的读取顺序：`id, kind, subject, action, actor, at, session_id,
+/// session_title, note, meta`。只被 `query_audit` 与 `audit_event` 共用。
+fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalEvent> {
+    Ok(ApprovalEvent {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        subject: row.get(2)?,
+        action: row.get(3)?,
+        actor: row.get(4)?,
+        at: row.get(5)?,
+        session_id: row.get(6)?,
+        session_title: row.get(7)?,
+        note: row.get(8)?,
+        meta: row.get(9)?,
+    })
 }
 
 /// `by_subject`：一个对象一行，按总动作数倒序，同数按 subject 升序。
@@ -408,7 +617,7 @@ fn subject_buckets(conn: &Connection, where_sql: &str, base: &[Value]) -> Result
                 SUM(CASE WHEN action = 'revoke' THEN 1 ELSE 0 END),
                 SUM(CASE WHEN action = 'auto' THEN 1 ELSE 0 END),
                 MAX(at)
-         FROM approval_events{where_sql}
+         FROM approval_events a{where_sql}
          GROUP BY subject
          ORDER BY COUNT(*) DESC, subject ASC
          LIMIT ?"
@@ -452,7 +661,7 @@ fn daily_counts(
     let sql = format!(
         "SELECT substr(at, 1, 10) AS day, COUNT(*),
                 SUM(CASE WHEN action = 'deny' THEN 1 ELSE 0 END)
-         FROM approval_events{where_sql} AND substr(at, 1, 10) >= ?
+         FROM approval_events a{where_sql} AND substr(at, 1, 10) >= ?
          GROUP BY day
          ORDER BY day ASC"
     );
@@ -497,7 +706,7 @@ fn totals(conn: &Connection, where_sql: &str, values: &[Value]) -> Result<AuditT
                 COALESCE(SUM(CASE WHEN action = 'revoke' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN action = 'auto' THEN 1 ELSE 0 END), 0),
                 MIN(at), MAX(at)
-         FROM approval_events{where_sql}"
+         FROM approval_events a{where_sql}"
     );
     let mut stmt = conn.prepare(&sql).map_err(db_err)?;
     stmt.query_row(params_from_iter(values), |row| {

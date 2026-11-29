@@ -408,3 +408,108 @@ async fn audit_export_json_and_csv_keep_filter_and_bom() {
     let (status, _headers, _raw) = get_raw(&app, "/api/audit/export?format=csv&kind=user").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "导出和列表共用 kind 校验");
 }
+
+/// `/api/audit/page` 的游标与总数；同时确认老接口 `/api/audit` 仍是数组，
+/// 以及 `metaView` 不替换原始 `meta`。
+#[tokio::test]
+async fn audit_page_cursor_and_meta_view() {
+    let (_dir, app, store) = fixture().await;
+    let session = store
+        .create_session(lumen_core::models::Session::new("审批详情联调"))
+        .await
+        .unwrap();
+
+    for index in 0..3 {
+        store
+            .record_audit(
+                NewAuditEvent::new("tool", "shell", if index == 1 { "deny" } else { "allow" })
+                    .session(&session.id)
+                    .meta(format!(
+                        r#"{{"tool":"shell","callId":"call-{index}","approvalId":"apr-{index}","mode":"ask","argumentsBytes":42,"arguments":{{"cmd":"echo {index}"}}}}"#
+                    )),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .record_audit(
+            NewAuditEvent::new("plugin", "demo:http", "grant")
+                .meta(r#"{"pluginId":"demo","capability":"http","source":"api"}"#),
+        )
+        .await
+        .unwrap();
+    store
+        .record_audit(NewAuditEvent::new("tool", "fs_write", "allow").session(&session.id))
+        .await
+        .unwrap();
+
+    let (status, first) = get(&app, "/api/audit/page?limit=2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["total"], 5, "total 是过滤后的总条数");
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let cursor = first["nextCursor"].as_i64().expect("还有下一页时给游标");
+    assert_eq!(cursor, items[1]["id"].as_i64().unwrap());
+    assert_eq!(items[0]["sessionTitle"], "审批详情联调");
+    assert!(
+        items
+            .iter()
+            .any(|item| item["metaView"]["capability"] == "http"
+                && item["metaView"]["pluginId"] == "demo"
+                && item["metaView"]["grantedAtNote"] == "页面授权"),
+        "插件行的 metaView 能读出能力、插件与授权来源"
+    );
+
+    let (status, second) = get(&app, &format!("/api/audit/page?limit=2&cursor={cursor}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let second_items = second["items"].as_array().unwrap();
+    assert_eq!(second_items.len(), 2);
+    assert_eq!(second["total"], 5, "翻页不缩小 total");
+    let first_ids: Vec<i64> = items
+        .iter()
+        .map(|item| item["id"].as_i64().unwrap())
+        .collect();
+    let second_ids: Vec<i64> = second_items
+        .iter()
+        .map(|item| item["id"].as_i64().unwrap())
+        .collect();
+    assert!(
+        second_ids.iter().all(|id| !first_ids.contains(id)),
+        "第二页与第一页不重叠"
+    );
+    assert!(
+        second_ids.iter().all(|id| *id < cursor),
+        "游标是上一页最后一条的 id，下一页严格更小"
+    );
+    let shell = second_items
+        .iter()
+        .find(|item| item["subject"] == "shell")
+        .expect("第二页里有 shell 工具审批");
+    assert_eq!(shell["metaView"]["tool"], "shell");
+    assert_eq!(shell["metaView"]["callId"], "call-2");
+    assert_eq!(shell["metaView"]["mode"], "ask");
+    assert_eq!(shell["metaView"]["argumentsPreview"], r#"{"cmd":"echo 2"}"#);
+    assert!(shell["meta"].as_str().is_some(), "原始 meta 原样保留");
+    assert!(shell["metaView"]["rawKeys"].as_array().unwrap().is_empty());
+    let next = second["nextCursor"].as_i64().unwrap();
+    let (status, third) = get(&app, &format!("/api/audit/page?limit=2&cursor={next}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(third["items"].as_array().unwrap().len(), 1);
+    assert!(third["nextCursor"].is_null(), "最后一页没有游标");
+    assert_eq!(third["total"], 5);
+
+    // 过滤条件同样生效；deny 只有一条。
+    let (status, denied) = get(&app, "/api/audit/page?limit=10&action=deny").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(denied["total"], 1);
+    assert_eq!(denied["items"][0]["action"], "deny");
+
+    // 0.36.0 的老形状：仍然是数组，只是每项多了 sessionTitle / metaView。
+    let (status, legacy) = get(&app, "/api/audit?limit=2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rows(&legacy).len(), 2);
+    assert!(legacy[0].get("metaView").is_some());
+    // 老接口不认 cursor，保持参数集不变（400 比静默忽略更安全）。
+    let (status, _) = get(&app, "/api/audit?limit=2&cursor=1").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

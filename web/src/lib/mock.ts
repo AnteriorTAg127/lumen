@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -246,12 +246,65 @@ function mockPluginGraph(): PluginGraph {
   return { nodes, edges, order, cycles, missing };
 }
 
+/** `meta` 的离线派生：与 `lumen_store::audit::AuditMetaView` 的规则保持一致。 */
+const metaViewOf = (meta: string | null): ApprovalAuditMetaView => {
+  const view: ApprovalAuditMetaView = {
+    tool: null, argumentsPreview: null, callId: null, mode: null, approvalId: null,
+    capability: null, pluginId: null, grantedAtNote: null, rawKeys: [], rawInvalid: false,
+  };
+  if (!meta?.trim()) return view;
+  let parsed: unknown;
+  try { parsed = JSON.parse(meta); } catch { view.rawInvalid = true; return view; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    view.rawInvalid = true;
+    return view;
+  }
+  const map = parsed as Record<string, unknown>;
+  const bad = new Set<string>();
+  const text = (key: string): string | null => {
+    const value = map[key];
+    if (typeof value === 'string') return value;
+    if (value !== undefined) bad.add(key);
+    return null;
+  };
+  view.tool = text('tool');
+  view.callId = text('callId');
+  view.mode = text('mode');
+  view.approvalId = text('approvalId');
+  view.capability = text('capability');
+  view.pluginId = text('pluginId');
+  const source = text('source');
+  if (source) view.grantedAtNote = source === 'api' ? '页面授权' : source === 'cli' ? 'CLI 授权' : source === 'auto' ? '默认授予' : source;
+  if ('arguments' in map) {
+    const raw = JSON.stringify(map.arguments) ?? 'null';
+    const chars = Array.from(raw);
+    view.argumentsPreview = chars.length > 120 ? `${chars.slice(0, 120).join('')}…` : raw;
+  } else if (typeof map.argumentsBytes === 'number') {
+    view.argumentsPreview = `{…} ${map.argumentsBytes} 字节${map.argumentsTruncated === true ? '（已截断）' : ''}`;
+  } else if (map.argumentsBytes !== undefined) {
+    bad.add('argumentsBytes');
+  }
+  if (map.argumentsTruncated !== undefined && typeof map.argumentsTruncated !== 'boolean') bad.add('argumentsTruncated');
+  const known = new Set(['tool', 'arguments', 'callId', 'mode', 'approvalId', 'capability', 'pluginId', 'source', 'argumentsBytes', 'argumentsTruncated']);
+  for (const key of Object.keys(map)) if (!known.has(key)) bad.add(key);
+  view.rawKeys = [...bad].sort();
+  return view;
+};
+
 /** 演示模式的工具审批样例：页面至少能看到一条绿、一条红。 */
 const mockAuditToolSeed = (): ApprovalAuditEvent[] => {
-  const sessionId = db.sessions[0]?.id ?? null;
+  const session = db.sessions[0];
+  const sessionId = session?.id ?? null;
+  const shellMeta = JSON.stringify({
+    tool: 'shell', callId: 'call-demo-1', approvalId: 'apr-demo-1', mode: 'ask',
+    argumentsBytes: 24, arguments: { cmd: 'echo lumen' },
+  });
+  const writeMeta = JSON.stringify({ tool: 'fs_write', callId: 'call-demo-2', mode: 'ask', argumentsBytes: 2048, argumentsTruncated: true });
   return [
-    { id: 2, kind: 'tool', subject: 'shell', action: 'deny', actor: 'user', at: date(), sessionId, note: '拒绝（演示数据）', meta: null },
-    { id: 1, kind: 'tool', subject: 'fs_write', action: 'allow', actor: 'user', at: date(), sessionId, note: '允许一次（演示数据）', meta: null },
+    { id: 2, kind: 'tool', subject: 'shell', action: 'deny', actor: 'user', at: date(), sessionId,
+      sessionTitle: session?.title ?? null, note: '拒绝（演示数据）', meta: shellMeta, metaView: metaViewOf(shellMeta) },
+    { id: 1, kind: 'tool', subject: 'fs_write', action: 'allow', actor: 'user', at: date(), sessionId,
+      sessionTitle: session?.title ?? null, note: '允许一次（演示数据）', meta: writeMeta, metaView: metaViewOf(writeMeta) },
   ];
 };
 
@@ -260,16 +313,27 @@ const allAuditEvents = (): ApprovalAuditEvent[] => {
   const events: ApprovalAuditEvent[] = [...mockAuditToolSeed()];
   for (const [pluginId, state] of pluginGrantState) {
     for (const event of state.events) {
+      const meta = JSON.stringify({ pluginId, capability: event.capability, source: event.action === 'auto' ? 'auto' : 'api' });
       events.push({
         id: event.id, kind: 'plugin', subject: `${pluginId}:${event.capability}`, action: event.action,
-        actor: event.action === 'auto' ? 'system' : 'user', at: event.at, sessionId: null,
+        actor: event.action === 'auto' ? 'system' : 'user', at: event.at, sessionId: null, sessionTitle: null,
         note: event.action === 'auto' ? '默认授予' : '页面授权',
-        meta: JSON.stringify({ pluginId, capability: event.capability }),
+        meta, metaView: metaViewOf(meta),
       });
     }
   }
   return events.sort((a, b) => b.at.localeCompare(a.at) || b.id - a.id);
 };
+
+type AuditQueryOptions = { kind?: 'tool' | 'plugin'; action?: string; sessionId?: string; subject?: string; since?: string };
+
+/** `/audit` 与 `/audit/page` 共用的过滤：字段之间是 AND。 */
+const filteredAudit = (options: AuditQueryOptions): ApprovalAuditEvent[] => allAuditEvents()
+  .filter(event => !options.kind || event.kind === options.kind)
+  .filter(event => !options.action || event.action === options.action)
+  .filter(event => !options.sessionId || event.sessionId === options.sessionId)
+  .filter(event => !options.subject || event.subject === options.subject)
+  .filter(event => !options.since || event.at >= options.since);
 
 const bucketTotal = (bucket: ApprovalAuditBucket): number =>
   bucket.allow + bucket.deny + bucket.always + bucket.grant + bucket.revoke + bucket.auto;
@@ -390,20 +454,22 @@ export const mock = {
   },
   toolLogs: mockLogs, stats, sessionStats, cancel: mockCancel, approvals: mockApprovals, decideApproval: mockResolve,
   /** 统一审批日志：插件授权来自演示状态，工具审批给两条固定样例。 */
-  audit: (options: { kind?: 'tool' | 'plugin'; sessionId?: string; subject?: string; since?: string; limit?: number } = {}): ApprovalAuditEvent[] => allAuditEvents()
-    .filter(event => !options.kind || event.kind === options.kind)
-    .filter(event => !options.sessionId || event.sessionId === options.sessionId)
-    .filter(event => !options.subject || event.subject === options.subject)
-    .filter(event => !options.since || event.at >= options.since)
-    .slice(0, options.limit ?? 100),
+  audit: (options: AuditQueryOptions & { limit?: number } = {}): ApprovalAuditEvent[] =>
+    filteredAudit(options).slice(0, options.limit ?? 100),
+  /** 离线游标分页：游标是上一页最后一条的 id，按演示数组的位置续读。 */
+  auditPage: (options: AuditQueryOptions & { limit?: number; cursor?: number } = {}): ApprovalAuditPage => {
+    const all = filteredAudit(options);
+    const limit = Math.max(1, Math.min(options.limit ?? 100, 500));
+    const start = options.cursor == null
+      ? 0
+      : Math.max(0, all.findIndex(event => event.id === options.cursor) + 1);
+    const items = all.slice(start, start + limit);
+    const nextCursor = start + limit < all.length ? items[items.length - 1]?.id ?? null : null;
+    return { items, nextCursor, total: all.length };
+  },
   /** 导出离线副本：和线上一样带 BOM、CRLF、5000 条上限与截断标记。 */
   auditExport: (options: { kind?: 'tool' | 'plugin'; action?: string; sessionId?: string; subject?: string; since?: string } = {}, format: 'json' | 'csv' = 'json'): { blob: Blob; truncated: boolean } => {
-    const all = allAuditEvents()
-      .filter(event => !options.kind || event.kind === options.kind)
-      .filter(event => !options.action || event.action === options.action)
-      .filter(event => !options.sessionId || event.sessionId === options.sessionId)
-      .filter(event => !options.subject || event.subject === options.subject)
-      .filter(event => !options.since || event.at >= options.since);
+    const all = filteredAudit(options);
     const items = all.slice(0, 5000);
     const truncated = all.length > 5000;
     if (format === 'json') {
@@ -651,13 +717,23 @@ export const mock = {
   },
   pluginConfig: (id: string) => {
     find(db.plugins, id, '插件');
+    const saved = db.pluginConfig?.[id] ?? {};
+    // 和真接口一样：9 种 kind 的元数据都给齐（null 表示没声明上限），secret 不回显。
+    const empty = { options: [] as string[], min: null, max: null, maxChars: null, maxBytes: null };
+    const values: Record<string, unknown> = { mode: 'fast' };
+    for (const [key, value] of Object.entries(saved)) if (key !== 'api_key') values[key] = value;
     return clone({
       id,
       fields: [
-        { key: 'api_key', kind: 'string' as const, label: 'API Key', description: '密钥只保存在本机，读接口不回显。', default: '', options: [], secret: true, hasValue: false },
-        { key: 'mode', kind: 'select' as const, label: '模式', description: null, default: 'fast', options: ['fast', 'thorough'], secret: false, hasValue: true },
+        { ...empty, key: 'api_key', kind: 'string' as const, label: 'API Key', description: '密钥只保存在本机，读接口不回显。', default: '', secret: true, hasValue: false },
+        { ...empty, key: 'mode', kind: 'select' as const, label: '模式', description: null, default: 'fast', options: ['fast', 'thorough'], secret: false, hasValue: true },
+        { ...empty, key: 'prompt', kind: 'text' as const, label: '提示词', description: '支持换行，整段提示不用挤成一行。', default: '', maxChars: 8000, secret: false, hasValue: false },
+        { ...empty, key: 'retries', kind: 'int' as const, label: '重试次数', description: null, default: 1, min: 1, max: 5, secret: false, hasValue: false },
+        { ...empty, key: 'ratio', kind: 'float' as const, label: '采样比例', description: null, default: 0.5, min: 0, max: 1, secret: false, hasValue: false },
+        { ...empty, key: 'hosts', kind: 'json' as const, label: '主机映射', description: '对象或数组，序列化后不超过 16 KiB。', default: {}, maxBytes: 16384, secret: false, hasValue: false },
+        { ...empty, key: 'template', kind: 'file' as const, label: '模板文件', description: '相对插件目录的路径，文件必须真实存在。', default: '', secret: false, hasValue: false },
       ],
-      values: { mode: db.pluginConfig?.[id]?.mode ?? 'fast' },
+      values,
     });
   },
   savePluginConfig: (id: string, values: Record<string, unknown>) => {

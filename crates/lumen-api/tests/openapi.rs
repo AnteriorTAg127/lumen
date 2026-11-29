@@ -83,15 +83,17 @@ async fn openapi_lists_every_route() {
     // `paths.len()` 是路径条数（一个路径可挂多个方法），对账看的是后者。
     assert_eq!(
         operation_count(paths),
-        193,
+        194,
         "openapi 的 method×path 条数与实际路由不一致（新增/删除端点后同步改这个数字）"
     );
-    assert_eq!(paths.len(), 155, "路径条数与实际路由去重后的路径数不一致");
+    assert_eq!(paths.len(), 156, "路径条数与实际路由去重后的路径数不一致");
 
     // 0.20.0 补登记的几条：插件页桥、冲突裁决、插件状态、出网探针。
     let documented = [
         // 0.35.0：审批日志导出（CSV 带 BOM，超 5000 条置 x-lumen-truncated）。
         ("/api/audit/export", "get"),
+        // 0.36.0：审批日志游标分页（nextCursor + total，含 metaView）。
+        ("/api/audit/page", "get"),
         // 0.28.0：插件斜杠指令（`/hello` 不进模型的快捷方式）。
         ("/api/commands", "get"),
         // 0.23.0：插件清单体检（只读目录，不安装）。

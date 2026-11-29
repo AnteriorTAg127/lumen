@@ -205,8 +205,35 @@ export interface ApprovalAuditEvent {
   actor: string;
   at: IsoUtc;
   sessionId: string | null;
+  /** 会话标题（后端 LEFT JOIN 派生）；会话已删或没有会话时为 null。 */
+  sessionTitle: string | null;
   note: string | null;
+  /** 原始 meta JSON，原样保留；想读人话用 metaView。 */
   meta: string | null;
+  metaView: ApprovalAuditMetaView;
+}
+
+/** `meta` 的只读派生：认识的键翻成字段，认不出的留在 `rawKeys`。 */
+export interface ApprovalAuditMetaView {
+  tool: string | null;
+  argumentsPreview: string | null;
+  callId: string | null;
+  mode: string | null;
+  approvalId: string | null;
+  capability: string | null;
+  pluginId: string | null;
+  grantedAtNote: string | null;
+  rawKeys: string[];
+  /** meta 不是 JSON 对象（含解析失败）。 */
+  rawInvalid: boolean;
+}
+
+/** `GET /api/audit/page`：游标分页 + 过滤后的总数。 */
+export interface ApprovalAuditPage {
+  items: ApprovalAuditEvent[];
+  /** 下一页游标；null 表示已到底。 */
+  nextCursor: number | null;
+  total: number;
 }
 
 /** 聚合视图里的一个对象：`GET /api/audit/summary` 的 `bySubject`。 */
@@ -254,13 +281,27 @@ export interface ApprovalAuditRollup {
 export type PluginPageSession = Pick<Session, 'id' | 'title' | 'messageCount' | 'updatedAt' | 'pinned'> & { archived: boolean };
 /** 插件页面桥 `stats` 键的返回：全局累计的只读聚合数字。 */
 export type PluginPageStats = Pick<StatsBase, 'requests' | 'promptTokens' | 'cachedTokens' | 'completionTokens' | 'costUsd' | 'cacheHitRate' | 'avgTokensPerSec'>;
+/**
+ * 配置项类型，对齐 AstrBot 的 `_conf_schema.json`：
+ * 文本/多行文本、数字/整数/浮点、布尔、下拉、结构化 JSON、插件目录内的文件。
+ */
+export type PluginConfigKind = 'string' | 'text' | 'number' | 'int' | 'float' | 'boolean' | 'select' | 'json' | 'file';
+
 export interface PluginConfigField {
   key: string;
-  kind: 'string' | 'number' | 'boolean' | 'select';
+  kind: PluginConfigKind;
   label: string | null;
   description: string | null;
   default: unknown;
   options: string[];
+  /** `int` / `float` 声明的下界（没声明是 null）。 */
+  min: number | null;
+  /** `int` / `float` 声明的上界（没声明是 null）。 */
+  max: number | null;
+  /** `text` 的字符上限（后端已把缺省 8000 / 硬顶 20000 算好）。 */
+  maxChars: number | null;
+  /** `json` 的字节上限（缺省 16 KiB / 硬顶 64 KiB）。 */
+  maxBytes: number | null;
   secret: boolean;
   hasValue: boolean;
 }

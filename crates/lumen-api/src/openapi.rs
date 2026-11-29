@@ -854,6 +854,13 @@ pub fn routes() -> Vec<Route> {
         ),
         (
             "GET",
+            "/api/audit/page",
+            "approvals",
+            "审批日志游标分页（items / nextCursor / total，含 metaView）",
+            false,
+        ),
+        (
+            "GET",
             "/api/audit/summary",
             "approvals",
             "审批日志聚合视图（按对象 / 按天 / 合计）",

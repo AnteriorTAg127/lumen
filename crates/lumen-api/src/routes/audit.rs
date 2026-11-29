@@ -1,4 +1,5 @@
-//! 统一审批日志的只读接口：`GET /api/audit` 与 `GET /api/audit/summary`。
+//! 统一审批日志的只读接口：`GET /api/audit`、`GET /api/audit/page` 与
+//! `GET /api/audit/summary`。
 //!
 //! 审计不可改：这里只有 `GET`，没有删除或修改端点；保留策略（最近 5000 条）
 //! 在存储层写入时裁剪，不是用户能触发的操作。参数语义见
@@ -8,6 +9,8 @@
 //! - `subject`：工具名或 `<pluginId>:<capability>`，精确匹配；
 //! - `sessionId`：工具审批记录的会话，插件授权没有会话；
 //! - `limit`：默认 100，上限 500，倒序（最新在前）；
+//! - `cursor`：只在 `/audit/page` 上生效，是上一页最后一条的 `id`，下一页查
+//!   `id < cursor`；`/audit` 保持 0.36.0 的数组形状，不认这个参数；
 //! - `days`：只给聚合接口的按天窗口，默认 14，范围 1–90；
 //! - `since`：RFC3339 或 `YYYY-MM-DD`，SQL 里是 `at >= ?`；同时给 `days` 时
 //!   `since` 优先（见 `audit_rollup` 的按天窗口）。
@@ -24,7 +27,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use lumen_core::models::ApprovalEvent;
 use lumen_core::time;
-use lumen_store::audit::normalize_since;
+use lumen_store::audit::{normalize_since, AuditMetaView};
 use lumen_store::{AuditFilter, AuditRollup, AUDIT_RETAIN};
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +45,7 @@ const MAX_DAYS: i64 = 90;
 pub(crate) fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/audit", get(list))
+        .route("/audit/page", get(page))
         .route("/audit/summary", get(summary))
         .route("/audit/export", get(export))
 }
@@ -55,6 +59,46 @@ struct AuditQuery {
     session_id: Option<String>,
     since: Option<String>,
     limit: Option<i64>,
+}
+
+/// `/audit/page` 的过滤条件：在列表条件上多一个游标。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PageQuery {
+    kind: Option<String>,
+    action: Option<String>,
+    subject: Option<String>,
+    session_id: Option<String>,
+    since: Option<String>,
+    limit: Option<i64>,
+    cursor: Option<i64>,
+}
+
+/// 列表项：原始 `ApprovalEvent` 平铺，再加一个只读的 `metaView`。
+///
+/// `meta` 字符串原样保留，老客户端按旧字段读不受影响；新客户端只读
+/// `metaView`，点开详情再看 `meta`。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditItem {
+    #[serde(flatten)]
+    event: ApprovalEvent,
+    meta_view: AuditMetaView,
+}
+
+impl AuditItem {
+    fn new(event: ApprovalEvent) -> Self {
+        let meta_view = AuditMetaView::from_meta(event.meta.as_deref());
+        Self { event, meta_view }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditPageResponse {
+    items: Vec<AuditItem>,
+    next_cursor: Option<i64>,
+    total: i64,
 }
 
 /// 聚合视图的过滤条件：没有 `action`（那会改变「合计」的含义），`days` 只缩
@@ -135,19 +179,40 @@ fn validate_since(value: Option<String>) -> ApiResult<Option<String>> {
     }
 }
 
+/// 0.36.0 的列表接口：仍然返回数组，只是每项多了 `sessionTitle` 与 `metaView`。
+/// 新客户端请用 `/audit/page`，那里才有游标和总数。
 async fn list(
     State(state): State<Arc<AppState>>,
     Query(args): Query<AuditQuery>,
-) -> ApiResult<Json<Vec<ApprovalEvent>>> {
-    let kind = validate_kind(args.kind)?;
-    let action = validate_action(args.action)?;
+) -> ApiResult<Json<Vec<AuditItem>>> {
     let mut filter = AuditFilter::new(util::clamp_limit(args.limit, DEFAULT_LIMIT, MAX_LIMIT));
-    filter.kind = kind;
-    filter.action = action;
+    filter.kind = validate_kind(args.kind)?;
+    filter.action = validate_action(args.action)?;
     filter.subject = util::non_empty(args.subject);
     filter.session_id = util::non_empty(args.session_id);
     filter.since = validate_since(args.since)?;
-    Ok(Json(state.store.list_audit(filter).await?))
+    let items = state.store.list_audit(filter).await?;
+    Ok(Json(items.into_iter().map(AuditItem::new).collect()))
+}
+
+/// 游标分页：`{ items, nextCursor, total }`。过滤条件与 `/audit` 一致。
+async fn page(
+    State(state): State<Arc<AppState>>,
+    Query(args): Query<PageQuery>,
+) -> ApiResult<Json<AuditPageResponse>> {
+    let mut filter = AuditFilter::new(util::clamp_limit(args.limit, DEFAULT_LIMIT, MAX_LIMIT));
+    filter.kind = validate_kind(args.kind)?;
+    filter.action = validate_action(args.action)?;
+    filter.subject = util::non_empty(args.subject);
+    filter.session_id = util::non_empty(args.session_id);
+    filter.since = validate_since(args.since)?;
+    filter.cursor = args.cursor;
+    let page = state.store.list_audit_page(filter).await?;
+    Ok(Json(AuditPageResponse {
+        items: page.items.into_iter().map(AuditItem::new).collect(),
+        next_cursor: page.next_cursor,
+        total: page.total,
+    }))
 }
 
 async fn summary(

@@ -1,4 +1,4 @@
-import { ChevronDown, Download, KeyRound, RefreshCw, ScrollText, ShieldCheck, ShieldX, Terminal, Undo2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download, KeyRound, RefreshCw, ScrollText, ShieldCheck, ShieldX, Terminal, Undo2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from '../../lib/api';
@@ -9,7 +9,15 @@ import type {
 } from '../../lib/types';
 import './audit.css';
 
-const pageSize = 100;
+/** 每页条数默认 50；`?limit=` 可调（1–500），方便演示游标翻页。 */
+const DEFAULT_PAGE_SIZE = 50;
+function initialPageSize() {
+  const raw = Number(new URLSearchParams(location.search).get('limit'));
+  return Number.isFinite(raw) && raw >= 1 ? Math.min(500, Math.floor(raw)) : DEFAULT_PAGE_SIZE;
+}
+/** 标题最多显示 24 个字符，完整标题放 title 属性；没有标题回落 id 前 12 位。 */
+const sessionLabel = (event: ApprovalAuditEvent) =>
+  event.sessionTitle ? [...event.sessionTitle].slice(0, 24).join('') : event.sessionId ? event.sessionId.slice(0, 12) : '—';
 const stamp = (iso: string) => new Date(iso).toLocaleString('zh-CN', { hour12: false });
 const shortStamp = (iso: string) => new Date(iso).toLocaleString('zh-CN', {
   month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
@@ -95,15 +103,20 @@ function Kpi({ label, icon, tone, value, hint }: {
 
 export function AuditPage() {
   const [kind, setKind] = useState<KindFilter>('all');
+  const [denyOnly, setDenyOnly] = useState(() => new URLSearchParams(location.search).get('action') === 'deny');
   const [sessionId, setSessionId] = useState(() => new URLSearchParams(location.search).get('session') ?? '');
   const [appliedSession, setAppliedSession] = useState(sessionId.trim());
   const [subject, setSubject] = useState(() => new URLSearchParams(location.search).get('subject') ?? '');
   const [since, setSince] = useState(() => new URLSearchParams(location.search).get('since') ?? '');
   const [range, setRange] = useState<RangeKey | 'custom'>(() => detectRange(since));
-  const [limit, setLimit] = useState(pageSize);
+  const [pageSize] = useState(initialPageSize);
   const [items, setItems] = useState<ApprovalAuditEvent[]>([]);
+  const [nextCursor, setNextCursor] = useState<number | null>(null);
+  const [total, setTotal] = useState(0);
+  const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const [rollup, setRollup] = useState<ApprovalAuditRollup | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [summaryLoading, setSummaryLoading] = useState(true);
   const [error, setError] = useState('');
   const [summaryError, setSummaryError] = useState('');
@@ -112,24 +125,62 @@ export function AuditPage() {
   const [exporting, setExporting] = useState(false);
   const [notice, setNotice] = useState('');
 
+  // 第一页：过滤条件变化或刷新时重取。游标分页只追加，不重建整表。
   useEffect(() => {
     let alive = true;
     setLoading(true);
-    api.audit({
+    setExpanded(new Set());
+    api.auditPage({
       kind: kind === 'all' ? undefined : kind,
+      action: denyOnly ? 'deny' : undefined,
       sessionId: appliedSession || undefined,
       subject: subject || undefined,
       since: since || undefined,
-      limit,
-    }).then(rows => {
+      limit: pageSize,
+    }).then(page => {
       if (!alive) return;
-      setItems(rows);
+      setItems(page.items);
+      setNextCursor(page.nextCursor);
+      setTotal(page.total);
       setError('');
     }, cause => {
       if (alive) setError(cause instanceof Error ? cause.message : '读取审批日志失败');
     }).finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [kind, appliedSession, subject, since, limit, tick]);
+  }, [kind, denyOnly, appliedSession, subject, since, pageSize, tick]);
+
+  const loadMore = async () => {
+    if (nextCursor == null || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await api.auditPage({
+        kind: kind === 'all' ? undefined : kind,
+        action: denyOnly ? 'deny' : undefined,
+        sessionId: appliedSession || undefined,
+        subject: subject || undefined,
+        since: since || undefined,
+        limit: pageSize,
+        cursor: nextCursor,
+      });
+      setItems(current => {
+        const seen = new Set(current.map(event => event.id));
+        return [...current, ...page.items.filter(event => !seen.has(event.id))];
+      });
+      setNextCursor(page.nextCursor);
+      setTotal(page.total);
+      setError('');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '加载更多失败');
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const toggleExpanded = (id: number) => setExpanded(current => {
+    const next = new Set(current);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
 
   // 概览不跟 subject 走：点了表格行只筛下面的列表，表格本身要一直在。
   useEffect(() => {
@@ -157,22 +208,23 @@ export function AuditPage() {
       setSince(nextSince);
       setRange(detectRange(nextSince));
       setSubject(search.get('subject') ?? '');
+      setDenyOnly(search.get('action') === 'deny');
     };
     window.addEventListener('popstate', restore);
     return () => window.removeEventListener('popstate', restore);
   }, []);
 
-  /** `?since=` 与 `?subject=` 是页面状态：分享 / 刷新 / 从聚合表或工具行跳回来都能还原。 */
-  const syncUrl = useCallback((nextSince: string, nextSubject: string) => {
+  /** `?since=`、`?subject=`、`?action=` 是页面状态：分享 / 刷新 / 跳回来都能还原。 */
+  const syncUrl = useCallback((nextSince: string, nextSubject: string, nextDeny = denyOnly) => {
     const search = new URLSearchParams(location.search);
     if (nextSince) search.set('since', nextSince); else search.delete('since');
     if (nextSubject) search.set('subject', nextSubject); else search.delete('subject');
+    if (nextDeny) search.set('action', 'deny'); else search.delete('action');
     const qs = search.toString();
     history.replaceState(null, '', `${location.pathname}${qs ? `?${qs}` : ''}${location.hash}`);
-  }, []);
+  }, [denyOnly]);
 
   const applyFilters = useCallback(() => {
-    setLimit(pageSize);
     setAppliedSession(sessionId.trim());
   }, [sessionId]);
 
@@ -181,15 +233,19 @@ export function AuditPage() {
     const next = preset?.ms ? new Date(Date.now() - preset.ms).toISOString() : '';
     setRange(key);
     setSince(next);
-    setLimit(pageSize);
     syncUrl(next, subject);
   };
 
   const toggleSubject = (value: string) => {
     const next = subject === value ? '' : value;
     setSubject(next);
-    setLimit(pageSize);
     syncUrl(since, next);
+  };
+
+  const toggleDenyOnly = () => {
+    const next = !denyOnly;
+    setDenyOnly(next);
+    syncUrl(since, subject, next);
   };
 
   const refresh = () => setTick(value => value + 1);
@@ -224,7 +280,8 @@ export function AuditPage() {
   const totals = rollup?.totals;
   const bySubject = rollup?.bySubject ?? [];
   const byDay = rollup?.byDay ?? [];
-  const hasMore = items.length >= limit && limit < 500;
+  const hasMore = nextCursor !== null;
+  const loaded = loading && !items.length ? '读取中…' : `已加载 ${items.length} / 共 ${total} 条`;
   const shownError = error || summaryError;
 
   return <section className="section-page audit-page"><div className="page-inner audit-shell">
@@ -333,10 +390,14 @@ export function AuditPage() {
       </div>
       <div className="audit-chips" role="group" aria-label="类型">
         {(['all', 'tool', 'plugin'] as const).map(value => <button key={value} type="button" className="audit-chip" data-active={kind === value} aria-pressed={kind === value}
-          onClick={() => { setKind(value); setLimit(pageSize); setSubject(''); syncUrl(since, ''); }}>{value === 'all' ? '全部' : kindLabels[value]}</button>)}
+          onClick={() => { setKind(value); setSubject(''); syncUrl(since, ''); }}>{value === 'all' ? '全部' : kindLabels[value]}</button>)}
       </div>
       {subject && <button type="button" className="audit-chip audit-chip-subject" data-active="true"
-        onClick={() => { setSubject(''); setLimit(pageSize); syncUrl(since, ''); }} title="清除对象筛选">对象：{subject} ×</button>}
+        onClick={() => { setSubject(''); syncUrl(since, ''); }} title="清除对象筛选">对象：{subject} ×</button>}
+      <button type="button" className="audit-chip audit-chip-deny" data-active={denyOnly}
+        aria-pressed={denyOnly} onClick={toggleDenyOnly} title="只筛下面的列表，不影响上方概览">
+        <ShieldX size={13}/> 只看被拒绝
+      </button>
       <label className="field audit-session"><span>会话</span><input value={sessionId} onChange={event => setSessionId(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') applyFilters(); }} placeholder="留空看全部，或填会话 ID" spellCheck={false}/></label>
       <button type="button" className="button secondary" onClick={applyFilters}>筛选</button>
     </div>
@@ -344,25 +405,44 @@ export function AuditPage() {
     {shownError && <p className="audit-error" role="status">{shownError}</p>}
 
     <div className="audit-list" aria-live="polite">
-      <div className="audit-list-head"><span>{loading && !items.length ? '读取中…' : `${items.length} 条`}</span><small>{subject ? `对象 ${subject} · ` : ''}倒序 · 每页 {pageSize} 条 · 只读</small></div>
-      {!loading && !items.length && <p className="audit-empty">{subject ? `对象 ${subject} 没有记录` : '还没有记录：工具审批与插件授权会出现在这里'}</p>}
-      {items.map(event => <article className="audit-row" key={event.id}>
-        <time className="audit-time" dateTime={event.at} title={event.at}>{stamp(event.at)}</time>
-        <span className="audit-kind" data-kind={event.kind}>{event.kind === 'tool' ? <Terminal size={13}/> : <ShieldCheck size={13}/>}{kindLabels[event.kind] ?? event.kind}</span>
-        <span className="audit-action" data-action={event.action}>{actionLabels[event.action] ?? event.action}</span>
-        <code className="audit-subject" title={event.meta ?? undefined}>
-          {event.kind === 'plugin'
-            ? <a className="audit-link" href={`/plugins?plugin=${encodeURIComponent(pluginIdOf(event.subject))}`}>{event.subject}</a>
-            : event.subject}
-        </code>
-        <span className="audit-session" title={event.sessionId ?? undefined}>
-          {event.sessionId
-            ? <a className="audit-link" href={`/?session=${encodeURIComponent(event.sessionId)}`}>{event.sessionId.slice(0, 12)}</a>
-            : '—'}
-        </span>
-        <span className="audit-note" title={event.note ?? undefined}>{event.note ?? '—'}</span>
-      </article>)}
-      {hasMore && <button type="button" className="button secondary audit-more" onClick={() => setLimit(value => Math.min(value + pageSize, 500))} disabled={loading}>{loading ? '正在读取…' : `加载更多（最多 500 条）`}</button>}
+      <div className="audit-list-head"><span>{loaded}</span><small>{subject ? `对象 ${subject} · ` : ''}{denyOnly ? '只看拒绝 · ' : ''}倒序 · 每页 {pageSize} 条 · 只读</small></div>
+      {!loading && !items.length && <p className="audit-empty">{subject ? `对象 ${subject} 没有记录` : denyOnly ? '没有被拒绝的记录' : '还没有记录：工具审批与插件授权会出现在这里'}</p>}
+      {items.map(event => {
+        const open = expanded.has(event.id);
+        const raw = event.meta ?? '（这条记录没有 meta）';
+        return <article className="audit-row" key={event.id} data-expanded={open}>
+          <time className="audit-time" dateTime={event.at} title={event.at}>{stamp(event.at)}</time>
+          <span className="audit-kind" data-kind={event.kind}>{event.kind === 'tool' ? <Terminal size={13}/> : <ShieldCheck size={13}/>}{kindLabels[event.kind] ?? event.kind}</span>
+          <span className="audit-action" data-action={event.action}>{actionLabels[event.action] ?? event.action}</span>
+          <code className="audit-subject" title={event.subject}>
+            {event.kind === 'plugin'
+              ? <a className="audit-link" href={`/plugins?plugin=${encodeURIComponent(pluginIdOf(event.subject))}`}>{event.subject}</a>
+              : event.subject}
+          </code>
+          <span className="audit-session" title={event.sessionTitle ?? event.sessionId ?? undefined}>
+            {event.sessionId
+              ? <a className="audit-link" href={`/?session=${encodeURIComponent(event.sessionId)}`}>{sessionLabel(event)}</a>
+              : '—'}
+          </span>
+          <span className="audit-note" title={event.note ?? undefined}>{event.note ?? '—'}</span>
+          <button type="button" className="audit-expand" aria-expanded={open}
+            aria-label={open ? '收起这一行详情' : '展开这一行详情'} onClick={() => toggleExpanded(event.id)}>
+            <ChevronRight size={15}/>
+          </button>
+          {open && <div className="audit-detail">
+            <p className="audit-detail-line">
+              {event.kind === 'tool'
+                ? <>工具 <code>{event.metaView.tool ?? event.subject}</code> · 参数 <code>{event.metaView.argumentsPreview ?? '{…}'}</code></>
+                : <>能力 <code>{event.metaView.capability ?? event.subject.split(':')[1] ?? '—'}</code> · <code>{event.metaView.pluginId ?? pluginIdOf(event.subject)}</code></>}
+              {event.metaView.callId && <span className="audit-detail-meta">调用 {event.metaView.callId}</span>}
+              {event.metaView.grantedAtNote && <span className="audit-detail-meta">{event.metaView.grantedAtNote}</span>}
+            </p>
+            {event.metaView.rawInvalid && <p className="audit-detail-warn">meta 不是 JSON 对象，下面保留原文。</p>}
+            <pre className="audit-detail-raw">{raw}</pre>
+          </div>}
+        </article>;
+      })}
+      {hasMore && <button type="button" className="button secondary audit-more" onClick={() => void loadMore()} disabled={loading || loadingMore}>{loadingMore ? '正在读取…' : `加载更多（还剩 ${Math.max(total - items.length, 0)} 条）`}</button>}
     </div>
   </div></section>;
 }

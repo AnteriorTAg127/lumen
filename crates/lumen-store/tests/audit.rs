@@ -311,3 +311,131 @@ async fn rollup_action_filter_also_filters_by_day() {
     );
     assert_eq!(rollup.by_day.last().unwrap().deny, 1);
 }
+
+/// 会话标题是 join 出来的派生字段：有会话时带标题，会话删了历史仍在、
+/// 标题回落到 `None`（所以 `approval_events` 不能加外键）。
+#[tokio::test]
+async fn join_brings_session_title_and_keeps_history_after_delete() {
+    let (_dir, store) = store().await;
+    let session = store
+        .create_session(lumen_core::models::Session::new("审批日志联调"))
+        .await
+        .unwrap();
+    let saved = store
+        .record_audit(NewAuditEvent::new("tool", "shell", "deny").session(&session.id))
+        .await
+        .unwrap();
+
+    let rows = all(&store).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].session_id.as_deref(), Some(session.id.as_str()));
+    assert_eq!(rows[0].session_title.as_deref(), Some("审批日志联调"));
+
+    let one = store.audit_event(saved.id).await.unwrap().unwrap();
+    assert_eq!(one.session_title.as_deref(), Some("审批日志联调"));
+
+    store.delete_session(&session.id).await.unwrap();
+    let rows = all(&store).await;
+    assert_eq!(rows.len(), 1, "会话删除后审批历史仍在（没有外键级联）");
+    assert_eq!(rows[0].session_id.as_deref(), Some(session.id.as_str()));
+    assert_eq!(rows[0].session_title, None, "join 不到会话时标题为空");
+    assert_eq!(
+        store
+            .audit_event(saved.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .session_title,
+        None
+    );
+}
+
+/// `metaView` 只认识已知键；类型不对或未知的键进 `raw_keys`，坏 JSON 只置
+/// `raw_invalid`，原始字符串一个字节都不改。
+#[test]
+fn meta_view_parses_known_keys_and_keeps_the_rest() {
+    use lumen_store::audit::AuditMetaView;
+
+    let tool = AuditMetaView::from_meta(Some(
+        r#"{"tool":"shell","callId":"call-1","approvalId":"apr-1","mode":42,"arguments":{"cmd":"echo hi"},"extra":true}"#,
+    ));
+    assert_eq!(tool.tool.as_deref(), Some("shell"));
+    assert_eq!(tool.call_id.as_deref(), Some("call-1"));
+    assert_eq!(tool.approval_id.as_deref(), Some("apr-1"));
+    assert_eq!(tool.mode, None, "类型不对的 mode 不当字符串硬读");
+    assert_eq!(
+        tool.arguments_preview.as_deref(),
+        Some(r#"{"cmd":"echo hi"}"#)
+    );
+    assert_eq!(tool.raw_keys, ["extra", "mode"], "未知键与坏类型都保留");
+    assert!(!tool.raw_invalid);
+
+    let truncated = AuditMetaView::from_meta(Some(
+        r#"{"tool":"shell","argumentsBytes":2048,"argumentsTruncated":true}"#,
+    ));
+    assert_eq!(
+        truncated.arguments_preview.as_deref(),
+        Some("{…} 2048 字节（已截断）")
+    );
+
+    let plugin = AuditMetaView::from_meta(Some(
+        r#"{"pluginId":"demo","capability":"http","source":"cli"}"#,
+    ));
+    assert_eq!(plugin.capability.as_deref(), Some("http"));
+    assert_eq!(plugin.plugin_id.as_deref(), Some("demo"));
+    assert_eq!(plugin.granted_at_note.as_deref(), Some("CLI 授权"));
+    assert_eq!(
+        plugin.summary("plugin").as_deref(),
+        Some("能力 http · demo")
+    );
+
+    let broken = AuditMetaView::from_meta(Some("not-json"));
+    assert!(broken.raw_invalid, "解析失败不丢 meta，只是无法结构化");
+    assert!(broken.tool.is_none() && broken.raw_keys.is_empty());
+    assert_eq!(
+        AuditMetaView::from_meta(Some("  ")),
+        AuditMetaView::default(),
+        "空 meta 不报错"
+    );
+}
+
+/// 游标按 id 降序翻页：上一页最后一条的 id 是下一页的 `id < cursor`，
+/// 各页并起来正好是全集，既不重复也不漏。
+#[tokio::test]
+async fn cursor_pages_are_disjoint_and_complete() {
+    let (_dir, store) = store().await;
+    let mut expected = Vec::new();
+    for index in 0..7 {
+        let saved = store
+            .record_audit(NewAuditEvent::new("tool", format!("tool-{index}"), "allow"))
+            .await
+            .unwrap();
+        expected.push(saved.id);
+    }
+    expected.reverse();
+
+    let mut filter = AuditFilter::new(3);
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut pages = Vec::new();
+    loop {
+        filter.cursor = cursor;
+        let page = store.list_audit_page(filter.clone()).await.unwrap();
+        assert_eq!(page.total, 7, "total 不随游标缩小");
+        pages.push(page.items.len());
+        seen.extend(page.items.iter().map(|event| event.id));
+        match page.next_cursor {
+            Some(next) => {
+                assert!(Some(next) < cursor.or(Some(i64::MAX)), "游标严格下降");
+                cursor = Some(next);
+            }
+            None => break,
+        }
+    }
+
+    assert_eq!(pages, [3, 3, 1]);
+    assert_eq!(seen, expected, "并起来正好是全部 7 条，顺序不变");
+    let unique: std::collections::BTreeSet<_> = seen.iter().copied().collect();
+    assert_eq!(unique.len(), seen.len(), "没有重复行");
+    assert_eq!(seen.len(), 7, "没有漏行");
+}
