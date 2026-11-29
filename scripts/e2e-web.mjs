@@ -22,7 +22,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // ---------- 参数 ----------
 function parseArgs(argv) {
-  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '', marketRepo: '', trustedKey: '', foreignKey: '' };
+  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '', marketRepo: '', trustedKey: '', foreignKey: '', cmdSession: '' };
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index];
     const value = argv[index + 1];
@@ -32,8 +32,9 @@ function parseArgs(argv) {
     else if (key === '--market-repo' && value) { args.marketRepo = value; index += 1; }
     else if (key === '--trusted-key' && value) { args.trustedKey = value; index += 1; }
     else if (key === '--foreign-key' && value) { args.foreignKey = value; index += 1; }
+    else if (key === '--cmd-session' && value) { args.cmdSession = value; index += 1; }
     else if (key === '--help' || key === '-h') {
-      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR] [--trusted-key HEX] [--foreign-key HEX]');
+      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR] [--trusted-key HEX] [--foreign-key HEX] [--cmd-session ID]');
       process.exit(0);
     }
   }
@@ -304,11 +305,268 @@ async function attachBrowserEvents(endpoint) {
   return { downloads, behaviorError, close: () => cdp.close() };
 }
 
-// ---------- 十四个页面的断言 ----------
+// ---------- 十八个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
-// 需要 CDP 事件（下载、文件选择器）的页面另带 after({ cdp, downloads })，返回额外断言。
+// 需要 CDP 事件（下载、文件选择器）或真实交互的页面另带 after({ cdp, downloads })，返回额外断言。
+
+/** 聊天页地址：?session= 钉死到播种出来的空会话，免得斜杠指令那轮写进别人的会话。 */
+const chatPathFor = id => (id ? `/?session=${encodeURIComponent(id)}` : '/');
+
 const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version: '' },
-  keys = { trusted: '', foreign: '', base: '' }) => [
+  keys = { trusted: '', foreign: '', base: '', cmdSession: '' }) => [
+  {
+    // 插件斜杠指令（聊天页）：输入 `/` → GET /api/commands → `.composer-commands` 面板。
+    // 这一组没法用纯 DOM 表达式断言：输入框是受控组件（直接写 value 再派发 input 会被 React 丢掉）、
+    // 条目把应用指令挂在 onMouseDown 上（click 不触发）、Escape 与 Enter 都要求焦点真在输入框里。
+    // 所以交互全放在 after 里用 CDP 键鼠事件做（全选 → 退格 → 插入文本 = 真实敲键），逐条打印实测值。
+    key: 'commands-panel',
+    path: chatPathFor(keys.cmdSession),
+    title: '聊天页 · 插件斜杠指令',
+    timeout: 20000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const area = document.querySelector('textarea[aria-label="输入消息"]');
+      const messages = document.querySelectorAll('.message-stack .message').length;
+      const loading = !!document.querySelector('.flow-status');
+      // ?session= 指向播种的空会话：一条消息都没有，跑完 requests=1 / promptTokens=0 才干净。
+      // 「加载骨架还在」时不能开始打字：那会儿的首个 input 会让位给取数后的重渲染。
+      add('聊天页可交互：输入框可用、目标会话已就绪且没有消息',
+        !!area && !area.disabled && messages === 0 && !loading,
+        (area ? (area.disabled ? 'textarea 被禁用' : 'textarea 可用') : '没有 textarea[aria-label=输入消息]')
+        + ' · 消息 ' + messages + ' 条 · 载入中：' + (loading ? '是' : '否'));
+      return { checks };
+    })()`,
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const sessionId = keys.cmdSession || '';
+
+      // 像用户一样改输入框：全选 → 退格 → 插入文本，全是 CDP 的真实编辑动作。
+      // 直接写 .value 再派发 input 在页面首帧会被 React 静默丢掉（首屏取数后的重渲染把值刷回空），
+      // 而「退格清空 + 插入」保证值一定真的变了，受控组件的 onChange 与重渲染都稳定跟上。
+      const type = async value => {
+        const focused = await evaluate(cdp, `(() => {
+          const area = document.querySelector('textarea[aria-label="输入消息"]');
+          if (!area) return false;
+          area.focus();
+          area.select();
+          return document.activeElement === area;
+        })()`);
+        if (!focused) return null;
+        for (const phase of ['rawKeyDown', 'keyUp']) {
+          await cdp.send('Input.dispatchKeyEvent', {
+            type: phase, key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8,
+          });
+        }
+        if (value) await cdp.send('Input.insertText', { text: value });
+        return evaluate(cdp, `(() => {
+          const area = document.querySelector('textarea[aria-label="输入消息"]');
+          return area ? area.value : null;
+        })()`);
+      };
+      const composer = () => evaluate(cdp, `(() => {
+        const area = document.querySelector('textarea[aria-label="输入消息"]');
+        if (!area) return null;
+        return { value: area.value, focused: document.activeElement === area, disabled: area.disabled };
+      })()`);
+      // 面板快照：每行是 `/{name}` + 说明 + 插件 id（见 ChatPage.tsx 的 .composer-command-*）。
+      const panel = () => evaluate(cdp, `(() => {
+        const box = document.querySelector('.composer-commands');
+        if (!box) return null;
+        return {
+          role: box.getAttribute('role') || '',
+          label: box.getAttribute('aria-label') || '',
+          rows: [...box.querySelectorAll('.composer-command')].map(row => ({
+            name: (row.querySelector('.composer-command-name')?.textContent || '').trim(),
+            desc: (row.querySelector('.composer-command-desc')?.textContent || '').trim(),
+            plugin: (row.querySelector('.composer-command-plugin')?.textContent || '').trim(),
+          })),
+        };
+      })()`);
+      // 面板由异步的 GET /api/commands 驱动、开关都走 React 渲染：统一轮询，别睡固定时长。
+      const waitPanel = async predicate => {
+        const deadline = Date.now() + 8000;
+        let last;
+        while (Date.now() < deadline) {
+          last = await panel();
+          if (predicate(last)) return last;
+          await sleep(150);
+        }
+        return last;
+      };
+      const describe = rows => (rows || []).map(row => `${row.name} — ${row.desc} · ${row.plugin}`).join(' / ') || '没有条目';
+
+      // ① 输入 `/` → 面板出现，且含播种的 /greet（说明 / / 插件 id 三段都渲染出来了）。
+      await type('/');
+      const opened = await waitPanel(snapshot => !!snapshot && snapshot.rows.length > 0);
+      add('输入 / 后 .composer-commands 出现且列出 /greet（名称 — 说明 · 插件 id）',
+        !!opened && opened.role === 'listbox' && opened.label === '插件指令'
+        && opened.rows.some(row => row.name === '/greet' && row.plugin === 'cmddemo'),
+        opened
+          ? `role=${opened.role || '缺失'} · aria-label=${opened.label || '缺失'} · ${opened.rows.length} 项：${describe(opened.rows)}`
+          : '8 秒内没有 .composer-commands 面板');
+
+      // ② `/gr` 只剩前缀匹配项；再输入一定不命中的 `/zz`，面板必须自己消失（证明真在按前缀过滤）。
+      await type('/gr');
+      const filtered = await waitPanel(snapshot => !!snapshot && snapshot.rows.length > 0
+        && snapshot.rows.every(row => row.name.startsWith('/gr')));
+      const matched = (filtered?.rows ?? []).map(row => row.name);
+      await type('/zz');
+      const noMatch = await waitPanel(snapshot => !snapshot);
+      add('输入 /gr 后只剩匹配项（改输入 /zz 无命中则面板消失）',
+        matched.length > 0 && matched.every(name => name.startsWith('/gr')) && !noMatch,
+        `/gr → ${matched.length} 项：${matched.join(' / ') || '（空）'}；/zz → ${noMatch ? '面板还在' : '面板消失'}`
+        + `（面板每项都以 /gr 开头：${matched.length > 0 && matched.every(name => name.startsWith('/gr')) ? '是' : '否'}）`);
+
+      // ③ Escape 只关面板：焦点与输入内容都保留，也不该落下「已停止」之类的停止痕迹。
+      await type('/gr');
+      const beforeEscape = await waitPanel(snapshot => !!snapshot && snapshot.rows.length > 0);
+      const wired = await composer();
+      // 真键盘事件：面板的 Escape 分支挂在 textarea 的 onKeyDown 上，焦点不在输入框里就走另一条分支。
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
+      });
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
+      });
+      const afterEscape = await waitPanel(snapshot => !snapshot);
+      const kept = await composer();
+      const body = (await evaluate(cdp, "(document.body.innerText || '').replace(/\\s+/g, ' ')")) || '';
+      const sideEffects = ['已停止', '已请求停止', '正在等待确认'].filter(word => body.includes(word));
+      add('Escape 关掉面板、输入框保留 /gr 且没有停止类副作用',
+        !!beforeEscape && wired?.focused === true && !afterEscape && kept?.value === '/gr' && kept?.focused === true
+        && sideEffects.length === 0,
+        `面板 ${beforeEscape ? '开着' : '没开'} → ${afterEscape ? '还开着' : '已关闭'}`
+        + ` · Escape 前焦点${wired?.focused ? '在输入框' : '不在输入框'} · 之后输入框=${JSON.stringify(kept?.value ?? '')}`
+        + ` · 停止类文案：${sideEffects.length ? sideEffects.join(' / ') : '无'}`);
+
+      // ④ 点条目（onMouseDown，不是 click）→ 输入框变成 `/greet `，末尾留一个空格。
+      await type('/gr');
+      await waitPanel(snapshot => !!snapshot && snapshot.rows.length > 0);
+      const spot = await evaluate(cdp, `(() => {
+        const row = [...document.querySelectorAll('.composer-command')]
+          .find(node => (node.querySelector('.composer-command-name')?.textContent || '').trim() === '/greet');
+        if (!row) return null;
+        const rect = row.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return {
+          x, y,
+          hit: hit ? String(hit.className || hit.tagName) : '',
+          inside: !!hit && (hit === row || row.contains(hit)),
+        };
+      })()`);
+      let route = '没有可点的 /greet 条目';
+      let applied = null;
+      if (spot) {
+        if (spot.inside) {
+          // CDP 真实鼠标：命中点就是条目本身，测的是用户真的点得到。
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: spot.x, y: spot.y });
+          await cdp.send('Input.dispatchMouseEvent', {
+            type: 'mousePressed', x: spot.x, y: spot.y, button: 'left', buttons: 1, clickCount: 1,
+          });
+          await cdp.send('Input.dispatchMouseEvent', {
+            type: 'mouseReleased', x: spot.x, y: spot.y, button: 'left', buttons: 0, clickCount: 1,
+          });
+          route = `CDP 真实鼠标 (${spot.x},${spot.y})，命中 ${spot.hit}`;
+        } else {
+          // 被浮层挡住时退化成直接派发 mousedown：事件语义相同，只是不再证明命中目标。
+          await evaluate(cdp, `(() => {
+            const row = [...document.querySelectorAll('.composer-command')]
+              .find(node => (node.querySelector('.composer-command-name')?.textContent || '').trim() === '/greet');
+            if (!row) return false;
+            row.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+            return true;
+          })()`);
+          route = `合成 mousedown（(${spot.x},${spot.y}) 命中 ${spot.hit || '未知元素'}，不是条目）`;
+        }
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline) {
+          const state = await composer();
+          if (state?.value === '/greet ') { applied = state; break; }
+          await sleep(100);
+        }
+        applied ??= await composer();
+      }
+      const afterClickPanel = await panel();
+      add('点 /greet 条目把输入框填成 "/greet "（末尾一个空格）',
+        !!spot && applied?.value === '/greet ' && !afterClickPanel,
+        `点击路径：${route} · 输入框=${JSON.stringify(applied?.value ?? '')}`
+        + ` · 面板${afterClickPanel ? '还开着' : '已关闭'}`);
+
+      // ⑤ 补齐 `/greet 世界` 后回车发送：助手气泡里是 hello_greet 的真实返回（问候文案）。
+      const typed = await type('/greet 世界');
+      const panelBeforeSend = await panel();
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', unmodifiedText: '\r',
+        windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+      });
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+      });
+      const waitReply = async () => {
+        const deadline = Date.now() + 15000;
+        let last;
+        while (Date.now() < deadline) {
+          last = await evaluate(cdp, `(() => {
+            const stack = document.querySelector('.message-stack');
+            return {
+              streaming: !!document.querySelector('[aria-label="正在生成"]'),
+              alerts: [...document.querySelectorAll('[role=alert], .message-error')].map(node => (node.textContent || '').trim()),
+              messages: [...(stack ? stack.querySelectorAll('.message') : [])].map(node => ({
+                role: node.classList.contains('message-assistant') ? 'assistant'
+                  : node.classList.contains('message-user') ? 'user' : 'other',
+                // 只取正文（助手是 .assistant-content 里的 .markdown，用户是 .user-bubble）：
+                // 气泡头「Lumen 23:51 m00002 Trace」那行界面装饰不算助手说的话。
+                text: (((node.classList.contains('message-assistant')
+                  ? node.querySelector('.assistant-content .markdown')
+                  : node.querySelector('.user-bubble')) || node).innerText || '').replace(/\\s+/g, ' ').trim(),
+              })),
+            };
+          })()`);
+          const reply = (last?.messages ?? []).find(message => message.role === 'assistant');
+          if (reply && reply.text.includes('你好，世界！') && !last.streaming) return last;
+          await sleep(200);
+        }
+        return last;
+      };
+      const reply = await waitReply();
+      const said = (reply?.messages ?? []).find(message => message.role === 'user');
+      const answer = (reply?.messages ?? []).find(message => message.role === 'assistant');
+      add('发送 /greet 世界 后助手气泡出现 hello_greet 的真实返回（你好，世界！）',
+        typed === '/greet 世界' && !panelBeforeSend && !!said && !!answer
+        && said.text.includes('/greet 世界') && answer.text.includes('你好，世界！')
+        && (reply?.messages ?? []).length === 2 && (reply?.alerts ?? []).length === 0,
+        `输入框=${JSON.stringify(typed)} · 面板${panelBeforeSend ? '还开着' : '已关闭'}`
+        + ` · 消息 ${(reply?.messages ?? []).length} 条（${(reply?.messages ?? []).map(message => message.role).join(' / ') || '无'}）`
+        + ` · 助手正文=${JSON.stringify((answer?.text ?? '').slice(0, 160))}`);
+
+      // ⑥ 这一轮没走模型：会话 stats 里只有一条 0 token 的用量记录（plugin-command）。
+      if (!sessionId) {
+        add('这一轮没走模型：会话 stats 的 promptTokens=0 且 requests ≥ 1', false,
+          '没有 --cmd-session（scripts/e2e-web.sh 播种的空会话 id），拿不到干净会话的 stats');
+        return checks;
+      }
+      let stats = null;
+      let statsError = '';
+      try {
+        const response = await fetch(`${keys.base}/api/sessions/${encodeURIComponent(sessionId)}/stats`);
+        stats = await response.json();
+        if (!response.ok) statsError = `HTTP ${response.status} ${JSON.stringify(stats).slice(0, 120)}`;
+      } catch (error) { statsError = error.message; }
+      add('这一轮没走模型：会话 stats 的 promptTokens=0 且 requests ≥ 1',
+        !!stats && !statsError && stats.promptTokens === 0 && stats.completionTokens === 0
+        && Number(stats.requests) >= 1,
+        statsError
+          ? `GET /api/sessions/${sessionId}/stats 失败：${statsError}`
+          : `GET /api/sessions/${sessionId}/stats → promptTokens=${stats?.promptTokens}`
+            + ` completionTokens=${stats?.completionTokens} requests=${stats?.requests}`);
+
+      return checks;
+    },
+  },
   {
     key: 'skills',
     path: '/skills',
@@ -1264,7 +1522,7 @@ async function main() {
 
   try {
     for (const page of pageChecks(providerName, args.marketRepo, upgradeFixture,
-      { trusted: args.trustedKey, foreign: args.foreignKey, base: args.base })) {
+      { trusted: args.trustedKey, foreign: args.foreignKey, base: args.base, cmdSession: args.cmdSession })) {
       const target = page.url ?? page.path;
       say(`${target} · ${page.title}`);
       const errors = [];

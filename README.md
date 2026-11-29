@@ -968,6 +968,12 @@ lumen device revoke dev_ca51d12f80ee4c62bef8935416b10645 --yes
 `--dry-run`（或 `{"dryRun":true}`）只报告「会改哪些插件的哪些键」，不落盘。
 配置合并语义是**按键覆盖**：bundle 里提到的键覆盖本机值，没提到的保持不动，未知键交给清单校验拒绝。
 
+需要把配置历史也搬走时，同步包用 `includeHistory`（API）或 `--history`（CLI）：
+`lumen plugin sync export --out sync.b64 --history` / `import sync.b64 --history`。
+历史最多每插件 20 条，按 `capturedAt` 合并、同名快照跳过；历史里的 `secret` 字段**始终**掩码，
+导入后回填目标机当前值，`dryRun` 不写历史文件。详见
+[插件配置历史随同步包](docs/features/plugin-config-history-sync.md)。
+
 ### 插件页面
 
 插件可以在清单里声明自带页面（AstrBot 的 plugin pages 等价物）：
@@ -1321,8 +1327,8 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **268 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
-| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 17 页（`/skills`、`/models`、`/traces`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于）做 **124 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **271 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 18 页（聊天页 `/`、`/skills`、`/models`、`/traces`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于）做 **132 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
 
@@ -1332,7 +1338,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（268 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（271 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |

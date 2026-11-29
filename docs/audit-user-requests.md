@@ -89,7 +89,7 @@ Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
 2. ~~**插件市场**~~：**已完成（0.13.0 + 0.16.0）**——本地目录与 http(s) 仓库、索引 sha256 + `min_lumen` 双重校验、加载期再拦版本不符；CLI 同样支持。
 3. ~~**插件页面扩展点**~~：**已完成（0.14.0）**——`[[pages]]` 声明、`text/html` + CSP `sandbox allow-scripts`、postMessage 白名单（`self`/`tools`/`config`），路径越界 404。
 4. ~~**Suno / Veo / 可灵官方协议**~~：**已完成（0.19.0）**——`GenProtocol` 五形状（OpenAi / MiniMax / Suno / Veo / Kling），`protocol_for` 判定表 + 20 例厂商回放；Veo 走 predictLongRunning + 下载 mp4、Suno 同步 `audio_url` 不等轮询、Kling 轮询 `task_status`。
-5. ~~**e2e 覆盖**~~：**已完成（0.17.0）**——`scripts/e2e-web.sh` 现覆盖 **17 个页面 124 项断言**（0.28.0，含插件市场签名三态、缺依赖禁用与依赖详情）：技能、模型、轨迹、统计、知识库、设置页·插件（配置表单渲染/密钥 password/`示例页面` iframe sandbox/宿主侧桥状态）、设置页·网络与代理（`.network-grid` 与「测一次」）、设置页·提供商/人设/Prompt 模板/关于、设置页·插件市场（索引、版本门槛、安装→卸载→重读）、插件状态导出（`Browser.downloadWillBegin`）与导入（`Page.fileChooserOpened`）。
+5. ~~**e2e 覆盖**~~：**已完成（0.17.0）**——`scripts/e2e-web.sh` 现覆盖 **18 个页面 132 项断言**（0.30.0，含聊天页 `/` 指令面板、插件市场签名三态、缺依赖禁用与依赖详情）：技能、模型、轨迹、统计、知识库、设置页·插件（配置表单渲染/密钥 password/`示例页面` iframe sandbox/宿主侧桥状态）、设置页·网络与代理（`.network-grid` 与「测一次」）、设置页·提供商/人设/Prompt 模板/关于、设置页·插件市场（索引、版本门槛、安装→卸载→重读）、插件状态导出（`Browser.downloadWillBegin`）与导入（`Page.fileChooserOpened`）。
 6. ~~**插件状态进入协作同步**~~：**已完成（0.18.0）**——同步包升级 `LMNSYNC2`，明文带 `kind`（`session` / `plugin-state`），`/api/sync/plugin-state/{export,import,push}` 三条端点 + `plugin sync export/import` CLI，密钥默认不随包走，`LMNSYNC1` 仍可读。
 7. ~~**CLI 覆盖**~~：**已补齐（0.17.0 / 0.18.0）**——`plugin config-get/config-set`、`plugin page list/export`、`plugin sync export/import` 全部有命令行入口，且与 HTTP 走同一条校验路径。
 
@@ -115,6 +115,7 @@ Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
 | 0.26.0 | `v0.26.0-m2` | 回合钩子 `turn.before`/`turn.after`：note 只进 `<runtime_state>`（800 字符 / 4 条 / 按 id 排序 / deny 即不参与），system 与历史字节不变（三轮严格前缀测试钉住）；`lumen plugin hooks list/try` + `POST /api/plugins/{id}/hooks/{point}/try` + 设置页「试跑」 |
 | 0.27.0 | `v0.27.0-n3` | 插件依赖（`[dependencies]` → 拓扑序 / 缺依赖 `status=error` / 装失败回滚 / `install-order` 预览 / `plugin deps`）与仓库 ed25519 签名（`keygen`/`index --sign`/`verify --pub`，`plugins.trustedKeys` 非空即强制，市场签名胶囊） |
 | 0.28.0 | `v0.28.0-p4` | 插件配置的历史快照与回滚（20 版、值不变不记、secret 落盘但接口掩码）；e2e 补签名三态、缺依赖禁用、依赖详情与拓扑序预览（17 页 124 项）；target 预算 32 GiB 与回收顺序写进文档 |
+| 0.30.0 | `v0.30.0-r6` | 斜杠指令的浏览器级 e2e（真键盘/真鼠标、`promptTokens=0`）与配置历史跨机同步（同步包 `history` 层、恒掩码、`file` 幂等、超限保留最新，`includeHistory`/`--history`） |
 | 0.29.0 | `v0.29.0-q5` | 插件斜杠指令：`[[commands]]` → 不进模型直接跑工具（usage 全 0、事件序列与普通回合一致）、未命中按普通文本走模型、`GET /api/commands` + `lumen plugin commands` + composer 指令面板 |
 
 **现在真正还差的（诚实清单）**

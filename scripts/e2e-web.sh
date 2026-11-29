@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走十七个页面做 DOM 断言。
+# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走十八个页面做 DOM 断言。
 #
 # 用法：
 #   bash scripts/e2e-web.sh
@@ -530,12 +530,58 @@ printf '%s' "$ORDER_JSON" | json 'd["errors"] == [] and d["order"].index("kit") 
   && ok "install-order 预览排出真实顺序（kit 在 depdemo 前 · nope 在 depbad 前）" \
   || die "install-order 预览不对：$(printf '%s' "$ORDER_JSON" | head -c 400)"
 
+# 插件斜杠指令：聊天页输入 `/` 拉 GET /api/commands 渲染 `.composer-commands` 面板，
+# 点条目填 `/name `，发送时由 host.run_command 直接调插件工具（不走模型）。
+# wasm 直接用现成的 hello：hello_greet 是真实工具、返回固定问候文本，断言不用猜错误文案。
+# 但 id / name 必须另起：市场里的 hello（名字「Hello 插件」）在设置页会被装上再卸掉，
+# 那条断言要「卸载后卡片消失」，本机同 id 或同名前缀会让它永远为假。
+PLUGIN_DIR="$DATA_DIR/plugins/cmddemo"
+mkdir -p "$PLUGIN_DIR"
+cp "$ROOT/plugins/hello/hello.wasm" "$PLUGIN_DIR/hello.wasm"
+cat > "$PLUGIN_DIR/plugin.toml" <<'TOML'
+id = "cmddemo"
+name = "指令演示插件"
+version = "0.1.0"
+description = "E2E 播种的插件：声明斜杠指令 /greet → hello_greet"
+wasm = "hello.wasm"
+permissions = ["kv", "log"]
+
+# 指令只能指向本清单声明过的工具（manifest 校验），所以 hello_greet 要在这里声明一遍；
+# 参数声明不参与校验，指令 payload 是 {"text": …, "args": […]}，greet 落到默认名字「世界」。
+[[tools]]
+name = "hello_greet"
+description = "向指定名字打招呼"
+read_only = true
+dangerous = false
+parameters = { type = "object", properties = { name = { type = "string", description = "名字" } }, required = [] }
+
+[[commands]]
+name = "greet"
+description = "用 hello_greet 打招呼"
+tool = "hello_greet"
+TOML
+SCAN_PLUGINS=$(curl -fsS -X POST "$BASE/plugins/scan")
+printf '%s' "$SCAN_PLUGINS" | grep -q '"id":"e2edemo"' && ok "扫描到插件 e2edemo" || die "插件播种失败"
+printf '%s' "$SCAN_PLUGINS" | grep -q '"id":"cmddemo"' && ok "扫描到插件 cmddemo（声明斜杠指令 /greet）" \
+  || die "指令插件没有加载：$(printf '%s' "$SCAN_PLUGINS" | head -c 300)"
+COMMANDS_JSON=$(curl -fsS "$BASE/commands")
+printf '%s' "$COMMANDS_JSON" | json 'any(c["name"] == "greet" and c["tool"] == "hello_greet" and c["plugin"] == "cmddemo" for c in d["items"])' | grep -q True \
+  && ok "GET /commands 列出 greet → hello_greet（plugin=cmddemo）" \
+  || die "GET /commands 里没有 greet：$(printf '%s' "$COMMANDS_JSON" | head -c 300)"
+
+# /greet 那轮专门用一个空会话：它一条历史回合都没有，跑完 requests=1、promptTokens=0
+# 才能干净地证明「斜杠指令不走模型」。播种会话 e2e 里已经有 mock 回合，token 不为 0。
+CMD_SID=$(curl -fsS -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"e2e-commands","providerId":"prov_mock"}' | json 'd["id"]')
+[[ "$CMD_SID" == s_* ]] && ok "创建指令会话 $CMD_SID（空会话，专供斜杠指令回合）" \
+  || die "创建指令会话失败：$CMD_SID"
+
 printf '\n\033[1m播种：通过 %d 项，失败 %d 项\033[0m\n' "$PASS" "$FAIL"
 
 # ---------- 浏览器 ----------
-say "真实浏览器：十七个页面"
+say "真实浏览器：十八个页面"
 CHROME_ARGS=(--base "$BASE_URL" --out "$OUT" --market-repo "$MARKET_REPO"
-  --trusted-key "$MARKET_PUB" --foreign-key "$FOREIGN_PUB")
+  --trusted-key "$MARKET_PUB" --foreign-key "$FOREIGN_PUB" --cmd-session "$CMD_SID")
 [[ -n "${CHROME_BIN:-}" ]] && CHROME_ARGS+=(--chrome "$CHROME_BIN")
 set +e
 node "$ROOT/scripts/e2e-web.mjs" "${CHROME_ARGS[@]}" &
