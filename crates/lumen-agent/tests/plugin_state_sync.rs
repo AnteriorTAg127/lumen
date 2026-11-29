@@ -7,7 +7,9 @@
 //! 4. 兼容：`LMNSYNC1` + `lumen-sync-v1` 的老会话包仍能 `import()`，且不会被误判成 plugin-state；
 //! 5. 未安装插件进 `skipped`，`dryRun` 不落盘；
 //! 6. 覆盖即冲突：导入真的改了本机值就写一条 `entity: "plugin"` 的冲突（密钥占位），
-//!    裁决 `local` 不动值、`remote` 按包里的值写回，`••••` 永不写回。
+//!    裁决 `local` 不动值、`remote` 按包里的值写回，`••••` 永不写回；
+//! 7. 配置历史随包：`includeHistory` 打开后另一台机器能看到快照并回滚到旧值，
+//!    历史里的密钥一律掩码；不打开时载荷里没有历史。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,6 +24,7 @@ use lumen_agent::sync::{
 use lumen_core::config::AppConfig;
 use lumen_core::models::devices::SyncConflict;
 use lumen_core::models::Session;
+use lumen_plugins::config_history::{history_dir, list_versions, read_version, rollback};
 use lumen_plugins::manifest::{load_values, save_values, PluginManifest};
 use lumen_plugins::PluginHost;
 use lumen_store::Store;
@@ -181,7 +184,7 @@ async fn plugin_state_roundtrip_rolls_config_back() {
 
     let export = env
         .sync
-        .export_plugin_state(&env.host, None, true)
+        .export_plugin_state(&env.host, None, true, false)
         .await
         .expect("导出插件状态");
     assert_eq!(export.plugins, 1, "只该有一个插件");
@@ -201,7 +204,7 @@ async fn plugin_state_roundtrip_rolls_config_back() {
 
     let imported = env
         .sync
-        .import_plugin_state(&env.host, &export.sealed, false)
+        .import_plugin_state(&env.host, &export.sealed, false, false)
         .await
         .expect("导入插件状态");
     assert!(!imported.dry_run);
@@ -248,7 +251,7 @@ async fn secrets_stay_home_by_default() {
 
     let export = env
         .sync
-        .export_plugin_state(&env.host, None, false)
+        .export_plugin_state(&env.host, None, false, false)
         .await
         .expect("导出插件状态");
     assert_eq!(export.redacted, vec!["token".to_string()], "密钥键名记账");
@@ -275,7 +278,7 @@ async fn secrets_stay_home_by_default() {
         json!({ "endpoint": "http://b.local", "token": "tk-local-only", "retries": 5 }),
     );
     env.sync
-        .import_plugin_state(&env.host, &export.sealed, false)
+        .import_plugin_state(&env.host, &export.sealed, false, false)
         .await
         .expect("导入插件状态");
     let values = env.config("cfg");
@@ -302,7 +305,7 @@ async fn unknown_kind_is_rejected() {
     );
     let err = env
         .sync
-        .import_plugin_state(&env.host, &sealed, true)
+        .import_plugin_state(&env.host, &sealed, true, false)
         .await
         .expect_err("未知 kind 应当报错");
     assert_eq!(err.code(), "bad_request");
@@ -322,7 +325,7 @@ async fn unknown_kind_is_rejected() {
     );
     let err = env
         .sync
-        .import_plugin_state(&env.host, &session_pkg, true)
+        .import_plugin_state(&env.host, &session_pkg, true, false)
         .await
         .expect_err("会话包不该当插件状态导入");
     assert!(
@@ -379,7 +382,7 @@ async fn v1_session_packages_still_import() {
     // 同一个老包走 plugin-state 入口：判成 session，而不是被误当成插件状态。
     let err = env
         .sync
-        .import_plugin_state(&env.host, &sealed, true)
+        .import_plugin_state(&env.host, &sealed, true, false)
         .await
         .expect_err("session 不是 plugin-state");
     assert!(err.to_string().contains("`session`"), "{err}");
@@ -419,7 +422,7 @@ async fn missing_plugins_are_skipped_and_dry_run_changes_nothing() {
 
     let report = env
         .sync
-        .import_plugin_state(&env.host, &sealed, true)
+        .import_plugin_state(&env.host, &sealed, true, false)
         .await
         .expect("dryRun 导入");
     assert!(report.dry_run);
@@ -438,7 +441,7 @@ async fn missing_plugins_are_skipped_and_dry_run_changes_nothing() {
 
     let report = env
         .sync
-        .import_plugin_state(&env.host, &sealed, false)
+        .import_plugin_state(&env.host, &sealed, false, false)
         .await
         .expect("正式导入");
     assert!(!report.dry_run);
@@ -481,7 +484,7 @@ async fn overwrite_writes_plugin_conflict_with_masked_secrets() {
 
     let report = env
         .sync
-        .import_plugin_state(&env.host, &sealed, false)
+        .import_plugin_state(&env.host, &sealed, false, false)
         .await
         .expect("导入插件状态");
     assert_eq!(report.conflicts, 1, "覆盖了本机配置就该留一条冲突");
@@ -520,7 +523,7 @@ async fn overwrite_writes_plugin_conflict_with_masked_secrets() {
     // 再导一次同样的包：值已经一致，不该再产生冲突。
     let again = env
         .sync
-        .import_plugin_state(&env.host, &sealed, false)
+        .import_plugin_state(&env.host, &sealed, false, false)
         .await
         .expect("重复导入");
     assert_eq!(again.conflicts, 0, "值没变就不记冲突");
@@ -560,7 +563,7 @@ async fn resolve_plugin_conflict_rolls_back_only_on_remote() {
     );
     let report = env
         .sync
-        .import_plugin_state(&env.host, &sealed, false)
+        .import_plugin_state(&env.host, &sealed, false, false)
         .await
         .expect("导入插件状态");
     assert_eq!(report.conflicts, 1);
@@ -606,7 +609,7 @@ async fn resolve_plugin_conflict_rolls_back_only_on_remote() {
     env.host.set_enabled("cfg", true).await.expect("重新启用");
     let again = env
         .sync
-        .import_plugin_state(&env.host, &sealed, false)
+        .import_plugin_state(&env.host, &sealed, false, false)
         .await
         .expect("再导入");
     assert_eq!(again.conflicts, 1);
@@ -709,10 +712,142 @@ fn export_shape_is_camel_case() {
         plugins: 2,
         redacted: vec!["token".into()],
         peer: Some("dev-2".into()),
+        history: 3,
     };
     let value = serde_json::to_value(&export).expect("可序列化");
-    for key in ["sealed", "plugins", "redacted", "peer"] {
+    for key in ["sealed", "plugins", "redacted", "peer", "history"] {
         assert!(value.get(key).is_some(), "缺字段 {key}");
     }
     assert_eq!(value["peer"], json!("dev-2"));
+    assert_eq!(value["history"], json!(3));
+}
+
+// ---------------------------------------------------------------------------
+// 7. 配置历史随包往返
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn history_travels_and_rolls_back_on_the_other_side() {
+    let env = TestEnv::new("history");
+    env.seed_plugin("cfg").await;
+    env.seed_config(
+        "cfg",
+        json!({ "endpoint": "http://a.local", "token": "tk-1", "retries": 3 }),
+    );
+    env.seed_config(
+        "cfg",
+        json!({ "endpoint": "http://b.local", "token": "tk-2", "retries": 4 }),
+    );
+
+    let export = env
+        .sync
+        .export_plugin_state(&env.host, None, false, true)
+        .await
+        .expect("带历史导出");
+    assert!(
+        export.history >= 2,
+        "包里应带两条历史，实际 {}",
+        export.history
+    );
+    assert!(
+        !contains(&export.sealed, b"tk-1") && !contains(&export.sealed, b"tk-2"),
+        "历史里的明文密钥不能进同步包"
+    );
+
+    let plain = open(&env.secret(), &export.sealed).expect("解包");
+    let payload: Value = serde_json::from_slice(&plain).expect("明文是 JSON");
+    assert_eq!(payload["includeHistory"], json!(true));
+    let versions = payload["history"]["cfg"]
+        .as_array()
+        .expect("history 按插件 id 分组");
+    assert_eq!(versions.len(), export.history);
+    for version in versions {
+        assert!(
+            version["values"].get("token").is_none(),
+            "历史条目要掩码：{version}"
+        );
+        assert_eq!(version["redacted"], json!(["token"]));
+        assert!(version["file"].is_string() && version["capturedAt"].is_string());
+    }
+
+    // 换一台机器：本机配置不同，历史目录为空。
+    env.seed_config(
+        "cfg",
+        json!({ "endpoint": "http://local.local", "token": "tk-local", "retries": 4 }),
+    );
+    let history = history_dir(&env.data_dir, "cfg");
+    std::fs::remove_dir_all(&history).expect("模拟新机：清空历史");
+    assert!(list_versions(&env.data_dir, "cfg").unwrap().is_empty());
+
+    let imported = env
+        .sync
+        .import_plugin_state(&env.host, &export.sealed, false, true)
+        .await
+        .expect("导入插件状态与历史");
+    assert!(
+        imported.history_entries >= 2,
+        "导入的历史条数 {}",
+        imported.history_entries
+    );
+    let listed = list_versions(&env.data_dir, "cfg").unwrap();
+    assert!(listed.len() >= 2, "另一台机器上应能看到历史：{listed:?}");
+    for version in &listed {
+        let snapshot = read_version(&env.data_dir, "cfg", &version.file).expect("读历史");
+        assert_eq!(
+            snapshot["values"]["token"], "tk-local",
+            "包里掩码掉的密钥应保留本机值"
+        );
+    }
+
+    // 回滚到导入的最旧一版：端点应回到源机器的 a.local。
+    let oldest = listed.last().expect("至少一版");
+    let (values, _) = rollback(&env.data_dir, &env.manifest("cfg"), "cfg", &oldest.file)
+        .expect("回滚到导入的历史");
+    assert_eq!(values["endpoint"], json!("http://a.local"));
+    assert_eq!(values["retries"], json!(3));
+}
+
+#[tokio::test]
+async fn history_is_opt_in_on_both_sides() {
+    let env = TestEnv::new("history-off");
+    env.seed_plugin("cfg").await;
+    env.seed_config(
+        "cfg",
+        json!({ "endpoint": "http://a.local", "token": "tk-1", "retries": 3 }),
+    );
+    env.seed_config(
+        "cfg",
+        json!({ "endpoint": "http://b.local", "token": "tk-2", "retries": 4 }),
+    );
+
+    let export = env
+        .sync
+        .export_plugin_state(&env.host, None, false, false)
+        .await
+        .expect("不带历史导出");
+    assert_eq!(export.history, 0);
+    let plain = open(&env.secret(), &export.sealed).expect("解包");
+    let payload: Value = serde_json::from_slice(&plain).expect("明文是 JSON");
+    assert_eq!(payload["includeHistory"], json!(false));
+    assert_eq!(payload["history"], json!({}), "没打开时载荷不带历史");
+
+    // 即使包里带了历史，导入侧不打开也一条都不写。
+    let with_history = env
+        .sync
+        .export_plugin_state(&env.host, None, false, true)
+        .await
+        .expect("带历史导出");
+    assert!(with_history.history >= 2);
+    let history = history_dir(&env.data_dir, "cfg");
+    std::fs::remove_dir_all(&history).expect("清空历史");
+    let imported = env
+        .sync
+        .import_plugin_state(&env.host, &with_history.sealed, false, false)
+        .await
+        .expect("不带历史导入");
+    assert_eq!(imported.history_entries, 0);
+    assert!(
+        list_versions(&env.data_dir, "cfg").unwrap().is_empty(),
+        "不打开 includeHistory 不该落任何快照"
+    );
 }

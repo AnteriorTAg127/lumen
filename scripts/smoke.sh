@@ -494,6 +494,18 @@ check "$(grep -c 'sk-cli' "$SYNC_PKG")" "0" "同步包默认抹掉密钥"
 # 只认 cfgdemo 那一行：同步包里的插件数量会随其他用例增减，数「配置」总行数会假失败
 check "$("$BIN" plugin sync import "$SYNC_PKG" --dry-run --data-dir "$DATA_DIR" 2>/dev/null | grep -c 'cfgdemo.*配置')" "1" "CLI 导入同步包（试运行）"
 check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/plugin-state/export" -H 'content-type: application/json' -d '{"includeSecrets":false}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(len(d["sealedBase64"])>100 and d["redacted"])' | grep -c 'api_key')" "1" "接口导出同步包并标注被抹字段"
+# 配置历史随同步包走：includeHistory 导出 → 删一份快照 → 导入补回；预演不落盘
+CFG_HIST_DIR="$DATA_DIR/plugin-config/history/cfgdemo"
+HIST_EXPORT=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/plugin-state/export" -H 'content-type: application/json' -d '{"includeHistory":true}')
+check "$(printf '%s' "$HIST_EXPORT" | json 'd["history"] >= 1')" "True" "接口导出同步包带配置历史"
+HIST_SEALED=$(printf '%s' "$HIST_EXPORT" | json 'd["sealedBase64"]')
+rm -f "$CFG_HIST_DIR/$(ls "$CFG_HIST_DIR" | sort | head -n1)"
+HIST_IMPORT=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/plugin-state/import" -H 'content-type: application/json' -d "{\"sealedBase64\":\"$HIST_SEALED\",\"includeHistory\":true}")
+check "$(printf '%s' "$HIST_IMPORT" | json 'd["historyEntries"] >= 1')" "True" "导入同步包补回配置历史"
+rm -f "$CFG_HIST_DIR/$(ls "$CFG_HIST_DIR" | sort | head -n1)"
+HIST_LEFT=$(ls "$CFG_HIST_DIR" | wc -l | tr -d ' ')
+curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/plugin-state/import" -H 'content-type: application/json' -d "{\"sealedBase64\":\"$HIST_SEALED\",\"includeHistory\":true,\"dryRun\":true}" >/dev/null
+check "$(ls "$CFG_HIST_DIR" | wc -l | tr -d ' ')" "$HIST_LEFT" "带历史的导入预演不落盘"
 # 插件状态覆盖 → 冲突 → 裁决（0.20.0）：覆盖本机配置时留一条 entity=plugin 的待裁决
 curl -fsS "${AUTH[@]}" -X PUT "$BASE/plugins/cfgdemo/config" -H 'content-type: application/json' -d '{"values":{"mode":"fast"}}' >/dev/null
 CONFLICT_PKG=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/plugin-state/export" -H 'content-type: application/json' -d '{"includeSecrets":false}' | json 'd["sealedBase64"]')

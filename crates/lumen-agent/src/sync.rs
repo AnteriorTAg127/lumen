@@ -135,6 +135,8 @@ pub struct PluginStateExport {
     pub plugins: usize,
     pub redacted: Vec<String>,
     pub peer: Option<String>,
+    /// 打进包里的配置历史快照条数（`include_history = false` 时恒为 0）。
+    pub history: usize,
 }
 
 /// 一条落到本机的插件状态变更。
@@ -168,6 +170,8 @@ pub struct PluginStateImport {
     /// 每条对应一行 `sync_conflicts`，用
     /// [`SyncService::resolve_plugin_conflict`] 裁决。
     pub conflicts: usize,
+    /// 这次真正写进本机配置历史目录的快照条数（`dry_run` 时恒为 0）。
+    pub history_entries: usize,
 }
 
 /// 插件状态冲突的实体名：`sync_conflicts.entity`。
@@ -677,14 +681,22 @@ impl SyncService {
     ///
     /// 条目内容直接复用 `lumen_plugins::bundle::export`：密钥类配置默认挖掉并记进
     /// `redacted`，导入侧保留本机原值。`peer` 给出时用该配对设备的共享密钥封装。
+    ///
+    /// `include_history = true` 时改用 `bundle::export_with_history`，把每个插件的
+    /// 配置快照挂进载荷的 `history`（密钥**始终**掩码，与 `include_secrets` 无关）。
     pub async fn export_plugin_state(
         &self,
         host: &PluginHost,
         peer: Option<&str>,
         include_secrets: bool,
+        include_history: bool,
     ) -> Result<PluginStateExport> {
         let plugins = host.list().await?;
-        let bundle = bundle::export(host, &plugins, include_secrets)?;
+        let bundle = if include_history {
+            bundle::export_with_history(host, &plugins, include_secrets)?
+        } else {
+            bundle::export(host, &plugins, include_secrets)?
+        };
         let entries = bundle
             .get("plugins")
             .and_then(Value::as_array)
@@ -704,6 +716,16 @@ impl SyncService {
                 }
             }
         }
+        let history = bundle
+            .get("history")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let history_count: usize = history
+            .values()
+            .filter_map(Value::as_array)
+            .map(Vec::len)
+            .sum();
         let source = self.source().await?;
         let payload = json!({
             "schema": SYNC_SCHEMA,
@@ -711,8 +733,10 @@ impl SyncService {
             "deviceId": source.device_id,
             "generatedAt": now_iso(),
             "includeSecrets": include_secrets,
+            "includeHistory": include_history,
             "plugins": entries,
             "redacted": redacted.clone(),
+            "history": history,
         });
         let plain = serde_json::to_vec(&payload)?;
         let key = match peer {
@@ -725,6 +749,7 @@ impl SyncService {
             plugins: plugins.len(),
             redacted,
             peer: peer.map(str::to_string),
+            history: history_count,
         })
     }
 
@@ -743,6 +768,7 @@ impl SyncService {
         host: &PluginHost,
         sealed: &[u8],
         dry_run: bool,
+        include_history: bool,
     ) -> Result<PluginStateImport> {
         let plain = self.unseal(sealed).await?;
         let value: Value = serde_json::from_slice(&plain)
@@ -774,17 +800,21 @@ impl SyncService {
             .get("plugins")
             .and_then(Value::as_array)
             .ok_or_else(|| Error::bad_request("插件状态包缺少 plugins 数组"))?;
-        let bundle_like = json!({
+        let mut bundle_like = json!({
             "format": bundle::FORMAT,
             "plugins": entries,
         });
+        if include_history {
+            bundle_like["history"] = value.get("history").cloned().unwrap_or_else(|| json!({}));
+        }
         // 覆盖之前先给本机拍一份快照：冲突里的 `local` 必须是导入前的值。
         let baseline = if dry_run {
             Vec::new()
         } else {
             self.plugin_baseline(host, entries).await
         };
-        let report = bundle::import(host, &bundle_like, dry_run).await?;
+        let report =
+            bundle::import_with_history(host, &bundle_like, dry_run, include_history).await?;
         let conflicts = if dry_run {
             0
         } else {
@@ -807,6 +837,7 @@ impl SyncService {
                 .collect(),
             dry_run: report.dry_run,
             conflicts,
+            history_entries: report.history_entries,
         })
     }
 
@@ -1048,6 +1079,7 @@ impl SyncService {
         host: &PluginHost,
         device_id: &str,
         include_secrets: bool,
+        include_history: bool,
     ) -> Result<Value> {
         let device = self.peer_device(device_id).await?;
         let base_url = device.base_url.trim().trim_end_matches('/').to_string();
@@ -1058,12 +1090,13 @@ impl SyncService {
             )));
         }
         let export = self
-            .export_plugin_state(host, Some(&device.id), include_secrets)
+            .export_plugin_state(host, Some(&device.id), include_secrets, include_history)
             .await?;
         let url = format!("{base_url}/api/sync/plugin-state/import");
         let body = json!({
             "sealedBase64": base64_encode(&export.sealed),
             "dryRun": false,
+            "includeHistory": include_history,
         });
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
@@ -1101,6 +1134,7 @@ impl SyncService {
             "deviceId": device.id,
             "plugins": export.plugins,
             "redacted": export.redacted,
+            "history": export.history,
             "remote": remote,
         }))
     }

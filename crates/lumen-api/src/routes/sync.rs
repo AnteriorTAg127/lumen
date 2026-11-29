@@ -274,6 +274,10 @@ struct PluginExportBody {
     /// 默认 false：密钥类配置挖掉，只在 `redacted` 里留键名。
     #[serde(default)]
     include_secrets: bool,
+    /// 默认 false：不打包配置历史。打开后 `history` 里每个插件最多 20 条快照，
+    /// 密钥**始终**掩码（不受 `includeSecrets` 影响）。
+    #[serde(default)]
+    include_history: bool,
 }
 
 async fn plugin_export(
@@ -286,6 +290,7 @@ async fn plugin_export(
             &state.plugins,
             body.peer_id.as_deref(),
             body.include_secrets,
+            body.include_history,
         )
         .await?;
     Ok(Json(json!({
@@ -293,6 +298,7 @@ async fn plugin_export(
         "plugins": result.plugins,
         "redacted": result.redacted,
         "peer": result.peer,
+        "history": result.history,
     })))
 }
 
@@ -303,6 +309,9 @@ struct PluginImportBody {
     /// 只报告会发生什么，不落盘。默认 false。
     #[serde(default)]
     dry_run: bool,
+    /// 默认 false：忽略包里的 `history`。打开后才把历史快照并进本机。
+    #[serde(default)]
+    include_history: bool,
 }
 
 async fn plugin_import(
@@ -319,7 +328,7 @@ async fn plugin_import(
         .map_err(|err| ApiError::bad_request(format!("同步包不是合法的 base64：{err}")))?;
     let result = state
         .sync
-        .import_plugin_state(&state.plugins, &bytes, body.dry_run)
+        .import_plugin_state(&state.plugins, &bytes, body.dry_run, body.include_history)
         .await?;
     Ok(Json(result))
 }
@@ -330,6 +339,9 @@ struct PluginPushBody {
     device_id: String,
     #[serde(default)]
     include_secrets: bool,
+    /// 默认 false：只推启用状态与配置，不带配置历史。
+    #[serde(default)]
+    include_history: bool,
 }
 
 async fn plugin_push(
@@ -338,7 +350,12 @@ async fn plugin_push(
 ) -> ApiResult<Json<Value>> {
     let result = state
         .sync
-        .push_plugin_state(&state.plugins, &body.device_id, body.include_secrets)
+        .push_plugin_state(
+            &state.plugins,
+            &body.device_id,
+            body.include_secrets,
+            body.include_history,
+        )
         .await?;
     Ok(Json(result))
 }

@@ -161,6 +161,9 @@ pub enum SyncAction {
         /// 连密钥一起导出（默认抹掉 secret 字段）
         #[arg(long)]
         secrets: bool,
+        /// 连配置历史一起导出（历史里的密钥始终掩码）
+        #[arg(long)]
+        history: bool,
     },
     /// 导入插件状态同步包
     Import {
@@ -169,6 +172,9 @@ pub enum SyncAction {
         /// 只看会做什么，不落盘
         #[arg(long)]
         dry_run: bool,
+        /// 合并包里的配置历史（默认忽略）
+        #[arg(long)]
+        history: bool,
     },
     /// 查看冲突计数（待裁决 / 已裁决）
     Stats,
@@ -1391,9 +1397,13 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
                     .map_err(|err| format!("同步包不是合法的 base64：{err}"))
             };
             match action {
-                SyncAction::Export { out, secrets } => {
+                SyncAction::Export {
+                    out,
+                    secrets,
+                    history,
+                } => {
                     let exported = sync
-                        .export_plugin_state(&host, None, secrets)
+                        .export_plugin_state(&host, None, secrets, history)
                         .await
                         .map_err(|e| e.to_string())?;
                     let text = seal(&exported.sealed);
@@ -1401,8 +1411,13 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
                         println!("{text}");
                     } else {
                         std::fs::write(&out, format!("{text}\n")).map_err(|e| e.to_string())?;
+                        let history_note = if history {
+                            format!("，带 {} 条配置历史", exported.history)
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "✓ 已导出 {} 个插件的状态同步包到 {out}（{} 字节，抹掉 {} 个密钥字段）",
+                            "✓ 已导出 {} 个插件的状态同步包到 {out}（{} 字节，抹掉 {} 个密钥字段{history_note}）",
                             exported.plugins,
                             exported.sealed.len(),
                             exported.redacted.len()
@@ -1410,7 +1425,11 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
                     }
                     Ok(())
                 }
-                SyncAction::Import { path, dry_run } => {
+                SyncAction::Import {
+                    path,
+                    dry_run,
+                    history,
+                } => {
                     let text = if path == "-" {
                         let mut buffer = String::new();
                         std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer)
@@ -1421,7 +1440,7 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
                     };
                     let sealed = unseal(&text)?;
                     let report = sync
-                        .import_plugin_state(&host, &sealed, dry_run)
+                        .import_plugin_state(&host, &sealed, dry_run, history)
                         .await
                         .map_err(|e| e.to_string())?;
                     if report.applied.is_empty() && report.skipped.is_empty() {
@@ -1444,6 +1463,9 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
                     }
                     for item in &report.skipped {
                         println!("!  {:<24} {}", item.id, item.reason);
+                    }
+                    if report.history_entries > 0 {
+                        println!("✓ 合并 {} 条配置历史", report.history_entries);
                     }
                     Ok(())
                 }

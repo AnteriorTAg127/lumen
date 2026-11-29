@@ -11,17 +11,18 @@
 //!
 //! 快照里的密钥是**原值**——回滚需要把它写回去；对外接口负责掩码成 `••••`。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use chrono::{SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use lumen_core::{Error, Result};
 
-use crate::manifest::{config_dir, PluginManifest};
+use crate::manifest::{config_dir, load_values, PluginManifest};
 
 /// 每个插件最多保留多少份快照。
 pub const MAX_VERSIONS: usize = 20;
@@ -51,27 +52,8 @@ pub fn history_dir(data_dir: &Path, plugin_id: &str) -> PathBuf {
 /// 列出某个插件的历史版本，新 → 旧。
 pub fn list_versions(data_dir: &Path, plugin_id: &str) -> Result<Vec<ConfigVersion>> {
     let dir = history_dir(data_dir, plugin_id);
-    let mut names = snapshot_names(&dir)?;
-    names.reverse(); // 文件名前缀是固定宽度的 UTC 时间，倒序即新 → 旧
-
-    let mut snapshots: Vec<Snapshot> = Vec::new();
-    for file in names {
-        let text = match std::fs::read_to_string(dir.join(&file)) {
-            Ok(text) => text,
-            Err(err) => {
-                tracing::warn!(plugin = plugin_id, file = %file, %err, "跳过读不出的配置快照");
-                continue;
-            }
-        };
-        match parse_snapshot(&text) {
-            Some((saved_at, values)) => snapshots.push(Snapshot {
-                saved_at,
-                file,
-                values,
-            }),
-            None => tracing::warn!(plugin = plugin_id, file = %file, "跳过解析不了的配置快照"),
-        }
-    }
+    let mut snapshots = read_snapshots(&dir, plugin_id)?;
+    snapshots.reverse(); // 文件名前缀是固定宽度的 UTC 时间，倒序即新 → 旧
 
     let mut versions = Vec::with_capacity(snapshots.len());
     for index in 0..snapshots.len() {
@@ -110,6 +92,199 @@ pub fn read_version(data_dir: &Path, plugin_id: &str, file: &str) -> Result<Valu
     let (saved_at, values) = parse_snapshot(&text)
         .ok_or_else(|| Error::bad_request(format!("历史版本 `{file}` 内容不可解析")))?;
     Ok(json!({ "savedAt": saved_at, "values": values }))
+}
+
+/// 导出某个插件的配置历史，旧 → 新排列，最多 `limit` 条（不超过 [`MAX_VERSIONS`]）。
+///
+/// 每条的对外形状是 `{"file", "capturedAt", "values", "redacted"}`。`secret = true`
+/// 的配置键会从 `values` 里挖掉、只留键名进 `redacted`：历史要跟着同步包跨机走，
+/// 宁可回滚后重填密钥，也不让快照把明文密钥带出去。
+///
+/// 清单从 `<data>/plugins/<id>/plugin.toml` 读取；读不到时返回空列表并 `warn`
+/// —— 不知道哪些键是密钥，就不能猜着导出。bundle 导出走
+/// [`export_versions_with_secrets`]，用调用方已经持有的清单，不依赖这个约定。
+pub fn export_versions(data_dir: &Path, plugin_id: &str, limit: usize) -> Result<Vec<Value>> {
+    if !is_plain_plugin_id(plugin_id) {
+        return Err(Error::bad_request(format!("非法的插件 id `{plugin_id}`")));
+    }
+    let manifest = match PluginManifest::from_dir(&data_dir.join("plugins").join(plugin_id)) {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            tracing::warn!(plugin = plugin_id, error = %err, "读不到插件清单，跳过配置历史导出");
+            return Ok(Vec::new());
+        }
+    };
+    let secrets: Vec<String> = manifest
+        .config
+        .iter()
+        .filter(|field| field.secret)
+        .map(|field| field.key.clone())
+        .collect();
+    export_versions_with_secrets(data_dir, plugin_id, limit, &secrets)
+}
+
+/// [`export_versions`] 的内核：密钥键由调用方给出，避免重复读清单。
+pub fn export_versions_with_secrets(
+    data_dir: &Path,
+    plugin_id: &str,
+    limit: usize,
+    secret_keys: &[String],
+) -> Result<Vec<Value>> {
+    if !is_plain_plugin_id(plugin_id) {
+        return Err(Error::bad_request(format!("非法的插件 id `{plugin_id}`")));
+    }
+    let limit = limit.min(MAX_VERSIONS);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut snapshots = read_snapshots(&history_dir(data_dir, plugin_id), plugin_id)?;
+    snapshots.sort_by_key(|snapshot| snapshot.sort_key());
+    let start = snapshots.len().saturating_sub(limit);
+    Ok(snapshots[start..]
+        .iter()
+        .map(|snapshot| {
+            let (values, redacted) = mask_values(&snapshot.values, secret_keys);
+            json!({
+                "file": snapshot.file,
+                "capturedAt": snapshot.saved_at,
+                "values": values,
+                "redacted": redacted,
+            })
+        })
+        .collect())
+}
+
+/// 把同步包里的历史条目合并进本机，返回真正写入的条数。
+///
+/// 规则（与 `docs/features/plugin-config-history-sync.md` 一致）：
+/// - `file` 必须是合法的快照文件名；本机已有同名文件或本批里重复的一律跳过；
+/// - `capturedAt` 必须能解析成 RFC 3339，落盘时统一成 UTC 毫秒；
+/// - `values` 必须是对象；`redacted` 列出的键用本机当前值补回——包里那些键是掩码后的，
+///   不能拿占位符覆盖真实密钥；
+/// - 合并后总量仍受 [`MAX_VERSIONS`] 约束，按 `capturedAt` 保留最新的那些，旧的删掉。
+pub fn import_versions(data_dir: &Path, plugin_id: &str, versions: &[Value]) -> Result<usize> {
+    if !is_plain_plugin_id(plugin_id) {
+        return Err(Error::bad_request(format!("非法的插件 id `{plugin_id}`")));
+    }
+    if versions.is_empty() {
+        return Ok(0);
+    }
+    let local_values = load_values(data_dir, plugin_id).unwrap_or_else(|err| {
+        tracing::warn!(plugin = plugin_id, error = %err, "读不到本机配置，历史里的密钥键按缺省处理");
+        json!({})
+    });
+    let dir = history_dir(data_dir, plugin_id);
+    let existing_names = snapshot_names(&dir)?;
+    let existing_set: HashSet<&str> = existing_names.iter().map(String::as_str).collect();
+    let existing = read_snapshots(&dir, plugin_id)?;
+
+    struct Incoming {
+        saved_at: String,
+        file: String,
+        values: Value,
+    }
+
+    let mut incoming: Vec<Incoming> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (index, raw) in versions.iter().enumerate() {
+        let object = raw
+            .as_object()
+            .ok_or_else(|| Error::bad_request(format!("历史条目 #{index} 不是对象")))?;
+        let file = object
+            .get("file")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if !is_version_file(file) {
+            return Err(Error::bad_request(format!(
+                "历史条目 #{index} 的 `file` 不合法：`{file}`"
+            )));
+        }
+        let captured_at = object
+            .get("capturedAt")
+            .or_else(|| object.get("savedAt"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let captured_at = DateTime::parse_from_rfc3339(captured_at).map_err(|err| {
+            Error::bad_request(format!(
+                "历史条目 #{index} 的 `capturedAt` 不是 RFC 3339 时间（`{captured_at}`）：{err}"
+            ))
+        })?;
+        let saved_at = captured_at
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let mut values = object
+            .get("values")
+            .and_then(Value::as_object)
+            .cloned()
+            .ok_or_else(|| Error::bad_request(format!("历史条目 #{index} 的 `values` 不是对象")))?;
+        if let Some(redacted) = object.get("redacted") {
+            let list = redacted.as_array().ok_or_else(|| {
+                Error::bad_request(format!("历史条目 #{index} 的 `redacted` 不是数组"))
+            })?;
+            for key in list {
+                let key = key.as_str().ok_or_else(|| {
+                    Error::bad_request(format!("历史条目 #{index} 的 `redacted` 里有非字符串键"))
+                })?;
+                if let Some(local) = local_values.get(key) {
+                    values.insert(key.to_string(), local.clone());
+                }
+            }
+        }
+        if existing_set.contains(file) || !seen.insert(file.to_string()) {
+            continue;
+        }
+        incoming.push(Incoming {
+            saved_at,
+            file: file.to_string(),
+            values: Value::Object(values),
+        });
+    }
+    if incoming.is_empty() {
+        return Ok(0);
+    }
+
+    // 合并时间线：按 capturedAt 排序，只留最新 MAX_VERSIONS 条（老文件要删掉）。
+    let mut timeline: Vec<(i64, String)> = existing
+        .iter()
+        .map(|snapshot| (snapshot.timestamp(), snapshot.file.clone()))
+        .collect();
+    timeline.extend(
+        incoming
+            .iter()
+            .map(|entry| (timestamp_millis(&entry.saved_at), entry.file.clone())),
+    );
+    timeline.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    let keep_from = timeline.len().saturating_sub(MAX_VERSIONS);
+    let keep: HashSet<&str> = timeline[keep_from..]
+        .iter()
+        .map(|(_, file)| file.as_str())
+        .collect();
+
+    for file in &existing_names {
+        if !keep.contains(file.as_str()) {
+            if let Err(err) = std::fs::remove_file(dir.join(file)) {
+                tracing::warn!(plugin = plugin_id, file, error = %err, "删除超限的旧快照失败");
+            }
+        }
+    }
+    std::fs::create_dir_all(&dir)?;
+    let mut written = 0;
+    for entry in incoming
+        .iter()
+        .filter(|entry| keep.contains(entry.file.as_str()))
+    {
+        let temp = dir.join(format!(".{}.tmp", entry.file));
+        let body = serde_json::to_vec_pretty(&json!({
+            "savedAt": entry.saved_at,
+            "values": entry.values,
+        }))?;
+        write_private(&temp, &body)?;
+        std::fs::rename(&temp, dir.join(&entry.file))?;
+        written += 1;
+    }
+    Ok(written)
 }
 
 /// 回滚到某一版：读旧值 → 按当前清单校验 → 写回 → 再记一条快照。
@@ -240,6 +415,57 @@ fn snapshot_names(dir: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// 读出目录里所有能解析的快照，按文件名升序（即旧 → 新）。
+fn read_snapshots(dir: &Path, plugin_id: &str) -> Result<Vec<Snapshot>> {
+    let mut snapshots = Vec::new();
+    for file in snapshot_names(dir)? {
+        let text = match std::fs::read_to_string(dir.join(&file)) {
+            Ok(text) => text,
+            Err(err) => {
+                tracing::warn!(plugin = plugin_id, file = %file, %err, "跳过读不出的配置快照");
+                continue;
+            }
+        };
+        match parse_snapshot(&text) {
+            Some((saved_at, values)) => snapshots.push(Snapshot {
+                saved_at,
+                file,
+                values,
+            }),
+            None => tracing::warn!(plugin = plugin_id, file = %file, "跳过解析不了的配置快照"),
+        }
+    }
+    Ok(snapshots)
+}
+
+fn timestamp_millis(saved_at: &str) -> i64 {
+    DateTime::parse_from_rfc3339(saved_at)
+        .map(|time| time.timestamp_millis())
+        .unwrap_or(i64::MIN)
+}
+
+/// 插件 id 只允许字母、数字、`_`、`-`：拼进路径前先挡掉穿越。
+fn is_plain_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_FILE_NAME_LEN
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// 把密钥键从值里挖掉，返回 `(掩码后的值, 被挖掉的键名)`。
+fn mask_values(values: &Value, secret_keys: &[String]) -> (Value, Vec<String>) {
+    let mut object: Map<String, Value> = values.as_object().cloned().unwrap_or_default();
+    let mut redacted = Vec::new();
+    for key in secret_keys {
+        if object.remove(key).is_some() {
+            redacted.push(key.clone());
+        }
+    }
+    redacted.sort();
+    (Value::Object(object), redacted)
+}
+
 fn trim(dir: &Path) -> Result<()> {
     let mut names = snapshot_names(dir)?;
     while names.len() > MAX_VERSIONS {
@@ -299,6 +525,16 @@ struct Snapshot {
     saved_at: String,
     file: String,
     values: Value,
+}
+
+impl Snapshot {
+    fn timestamp(&self) -> i64 {
+        timestamp_millis(&self.saved_at)
+    }
+
+    fn sort_key(&self) -> (i64, String) {
+        (self.timestamp(), self.file.clone())
+    }
 }
 
 #[cfg(test)]

@@ -86,7 +86,10 @@ pub mod tool;
 pub mod registry;
 
 pub use abi::{HOST_ERR, HOST_NEED_CAPACITY, MAX_RESULT_BYTES};
-pub use config_history::{list_versions, read_version, rollback, ConfigVersion, MAX_VERSIONS};
+pub use config_history::{
+    export_versions, export_versions_with_secrets, import_versions, list_versions, read_version,
+    rollback, ConfigVersion, MAX_VERSIONS,
+};
 pub use hooks::{
     collect_turn_notes, current_host, run_tool_after, run_tool_before, run_turn_after,
     turn_after_payload, turn_before_payload, HookOutcome, HookPoint, HOOK_TIMEOUT, MAX_NOTE_CHARS,

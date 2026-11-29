@@ -12,16 +12,41 @@ use serde_json::{json, Map, Value};
 use lumen_core::models::PluginInfo;
 use lumen_core::{Error, Result};
 
+use crate::config_history::{self, MAX_VERSIONS};
 use crate::host::PluginHost;
 use crate::manifest::{load_values, save_values, PluginManifest};
 
 /// bundle 的格式标识，导入时严格比对。
 pub const FORMAT: &str = "lumen-plugins/1";
 
-/// 导出结果。
+/// 导出结果（不带配置历史，保持既有调用方与包形状不变）。
 pub fn export(host: &PluginHost, plugins: &[PluginInfo], include_secrets: bool) -> Result<Value> {
+    export_inner(host, plugins, include_secrets, false)
+}
+
+/// 导出结果，额外挂上每个插件的配置历史。
+///
+/// 包形状是 `history: { <pluginId>: [{file, capturedAt, values, redacted}] }`，
+/// 每个插件最多 [`MAX_VERSIONS`] 条、旧 → 新。历史里的密钥**始终**掩码，
+/// 即使 `include_secrets = true`：同步包要落到另一台机器的磁盘上，留明文密钥
+/// 等于把「导入」变成一次静默的凭据外带。
+pub fn export_with_history(
+    host: &PluginHost,
+    plugins: &[PluginInfo],
+    include_secrets: bool,
+) -> Result<Value> {
+    export_inner(host, plugins, include_secrets, true)
+}
+
+fn export_inner(
+    host: &PluginHost,
+    plugins: &[PluginInfo],
+    include_secrets: bool,
+    include_history: bool,
+) -> Result<Value> {
     let data_dir = &host.config().data_dir;
     let mut items = Vec::new();
+    let mut history = Map::new();
     for plugin in plugins {
         let dir = Path::new(&plugin.path);
         let manifest = PluginManifest::from_dir(dir).ok();
@@ -30,6 +55,29 @@ pub fn export(host: &PluginHost, plugins: &[PluginInfo], include_secrets: bool) 
             Some(manifest) => redact_values(manifest, values, include_secrets),
             None => (values, Vec::new()),
         };
+        if include_history {
+            if let Some(manifest) = &manifest {
+                let secrets: Vec<String> = manifest
+                    .config
+                    .iter()
+                    .filter(|field| field.secret)
+                    .map(|field| field.key.clone())
+                    .collect();
+                match config_history::export_versions_with_secrets(
+                    data_dir,
+                    &plugin.id,
+                    MAX_VERSIONS,
+                    &secrets,
+                ) {
+                    Ok(versions) => {
+                        history.insert(plugin.id.clone(), Value::Array(versions));
+                    }
+                    Err(err) => {
+                        tracing::warn!(plugin = %plugin.id, %err, "导出插件配置历史失败，跳过");
+                    }
+                }
+            }
+        }
         items.push(json!({
             "id": plugin.id,
             "version": plugin.version,
@@ -39,12 +87,16 @@ pub fn export(host: &PluginHost, plugins: &[PluginInfo], include_secrets: bool) 
             "redacted": redacted,
         }));
     }
-    Ok(json!({
+    let mut bundle = json!({
         "format": FORMAT,
         "exportedAt": lumen_core::time::now_iso(),
         "lumen": env!("CARGO_PKG_VERSION"),
         "plugins": items,
-    }))
+    });
+    if include_history {
+        bundle["history"] = Value::Object(history);
+    }
+    Ok(bundle)
 }
 
 /// 一条导入动作的结果。
@@ -61,6 +113,8 @@ pub struct Report {
     pub applied: Vec<Applied>,
     pub skipped: Vec<(String, String)>,
     pub dry_run: bool,
+    /// 这次真正写进本机配置历史目录的快照条数（`dry_run` 时恒为 0）。
+    pub history_entries: usize,
 }
 
 impl Report {
@@ -76,12 +130,26 @@ impl Report {
                 "id": id,
                 "reason": reason,
             })).collect::<Vec<_>>(),
+            "historyEntries": self.history_entries,
         })
     }
 }
 
 /// 导入：只对齐已安装插件；`dry_run` 时只报告会发生什么。
+///
+/// 带 `history` 的 bundle 会顺带合并配置历史（`import_with_history` 的默认行为）；
+/// 旧 bundle 没有这个键时行为完全不变。
 pub async fn import(host: &PluginHost, bundle: &Value, dry_run: bool) -> Result<Report> {
+    import_with_history(host, bundle, dry_run, true).await
+}
+
+/// 导入，并显式决定是否合并 `history`。
+pub async fn import_with_history(
+    host: &PluginHost,
+    bundle: &Value,
+    dry_run: bool,
+    include_history: bool,
+) -> Result<Report> {
     let format = bundle.get("format").and_then(Value::as_str).unwrap_or("");
     if format != FORMAT {
         return Err(Error::bad_request(format!(
@@ -162,6 +230,30 @@ pub async fn import(host: &PluginHost, bundle: &Value, dry_run: bool) -> Result<
 
         if applied.enabled.is_some() || !applied.config_keys.is_empty() {
             report.applied.push(applied);
+        }
+    }
+
+    if include_history && !dry_run {
+        if let Some(history) = bundle.get("history") {
+            let history = history
+                .as_object()
+                .ok_or_else(|| Error::bad_request("bundle 的 `history` 必须是对象"))?;
+            for (id, versions) in history {
+                if !installed.iter().any(|plugin| &plugin.id == id) {
+                    tracing::warn!(plugin = %id, "本机没有安装这个插件，跳过它的配置历史");
+                    continue;
+                }
+                let Some(versions) = versions.as_array() else {
+                    tracing::warn!(plugin = %id, "配置历史不是数组，跳过");
+                    continue;
+                };
+                match config_history::import_versions(&data_dir, id, versions) {
+                    Ok(written) => report.history_entries += written,
+                    Err(err) => {
+                        tracing::warn!(plugin = %id, %err, "导入插件配置历史失败，跳过");
+                    }
+                }
+            }
         }
     }
     Ok(report)

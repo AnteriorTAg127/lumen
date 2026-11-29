@@ -259,6 +259,10 @@ CLI config-set ├→ save_values ─→ 与上一版比较 → 变了才 append
 - **不跨插件**：目录按 plugin id 分。卸载插件只删 `plugins/<id>/`，`plugin-config/<id>.json` 与它的历史仍留在磁盘上（重装同一插件还能接着用），要清就手动删 `<data>/plugin-config/history/<id>/`。
 - **只回滚值，不回滚清单**：`[[config]]` 的声明属于插件版本，跟 wasm 一起走。
 
+### 跨机同步
+
+历史本身也能跟着同步包走：`includeHistory`（API）或 `--history`（CLI）打开后，每个插件最多带 20 条快照，同名 `file` 跳过，历史里的 secret 始终掩码。实现、限制与回填规则见 [插件配置历史随同步包](plugin-config-history-sync.md)。
+
 实测（临时实例端口 7893，`BIN=target/debug/lumen PORT=7893 bash scripts/smoke.sh`）：
 
 - `cargo test --workspace` 433 项；新增 `crates/lumen-plugins/tests/config_history.rs` 8 例：保存两次得 2 条、值不变不记、`changed` 首版为全部键后只列变化键、写 25 次只剩 20、回滚写回旧值并再记一条、`../x.json` 400、快照权限 600、回滚按当前清单校验；

@@ -2761,9 +2761,9 @@ interface AttemptRecord extends Timestamped {
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| POST | `/api/sync/plugin-state/export` | `{peerId?, includeSecrets?}` → `{sealedBase64, plugins, redacted, peer}` |
-| POST | `/api/sync/plugin-state/import` | `{sealedBase64, dryRun?}` → `{applied, skipped, dryRun}` |
-| POST | `/api/sync/plugin-state/push` | `{deviceId, includeSecrets?}`：**现导现推**到对端 `/api/sync/plugin-state/import` |
+| POST | `/api/sync/plugin-state/export` | `{peerId?, includeSecrets?, includeHistory?}` → `{sealedBase64, plugins, redacted, peer, history}` |
+| POST | `/api/sync/plugin-state/import` | `{sealedBase64, dryRun?, includeHistory?}` → `{applied, skipped, dryRun, conflicts, historyEntries}` |
+| POST | `/api/sync/plugin-state/push` | `{deviceId, includeSecrets?, includeHistory?}`：**现导现推**到对端 `/api/sync/plugin-state/import` |
 
 裁决插件状态冲突走上面「冲突裁决」表里的 `/apply`。
 
@@ -2771,12 +2771,14 @@ interface AttemptRecord extends Timestamped {
 
 ```
 LMNSYNC2 | 12 字节 nonce | AES-256-GCM({schema:2, kind:"plugin-state", deviceId, generatedAt,
-                                          includeSecrets, plugins:[…], redacted:[…]})
+                                          includeSecrets, includeHistory, plugins:[…], redacted:[…],
+                                          history:{ "<pluginId>": [{file, capturedAt, values, redacted}] }})
 ```
 
 - 密钥 `HKDF-SHA256(共享密钥, salt="lumen-sync-v2", info="bundle")`，AAD 为魔数；不传 `peerId` 时用本机 `data_dir/secret.key`，传了就用该配对设备的 `meta.syncKey`（对端才解得开）。
 - 兼容：`LMNSYNC1` 老包按 `schema=1` + `kind="session"` + `HKDF(…, "lumen-sync-v1")` 处理，仍可导入；明文缺 `kind` 时当会话包。`kind` 不是 `session`/`plugin-state` → 400，文案带实际值：`不认识的同步包类型 \`bogus\`；只支持 session / plugin-state`。
 - **密钥默认不传**：清单里 `secret = true` 的配置键在导出侧挖掉，只有键名进 `redacted`；导入时该键保留本机原值。要连密钥一起同步必须显式 `includeSecrets: true`。
+- **配置历史随包**（0.29）：`includeHistory: true` 时每个插件带最多 20 条快照，响应里的 `history` 是条数。历史里的 secret **始终**掩码（不受 `includeSecrets` 影响）；导入侧 `includeHistory: true` 才合并，同名 `file` 跳过、按 `capturedAt` 合并后仍保留最新 20 条，`redacted` 键回填目标机当前值，`dryRun` 不写文件。响应里的 `historyEntries` 是这次真正写入的条数。CLI 对应 `lumen plugin sync export|import --history`。详见 [插件配置历史随同步包](features/plugin-config-history-sync.md)。
 - **只对齐已安装插件**：包里出现、本机没装的插件进 `skipped`（`reason: "本机没有安装这个插件"`），不自动安装（插件安装仍要过市场校验）。
 - 配置按键覆盖：包里出现的键覆盖本机，未出现的键保留；覆盖后按清单校验类型，失败整条请求 400。
 - **覆盖即冲突**：导入（非 `dryRun`）真的改动了本机已有配置或启用状态时，逐条写一条同步冲突，与消息冲突同一个池子、同一套裁决接口：
@@ -2791,7 +2793,7 @@ LMNSYNC2 | 12 字节 nonce | AES-256-GCM({schema:2, kind:"plugin-state", deviceI
 导出（密钥已抹）：
 
 ```json
-{"sealedBase64":"TE1OU1lOQzJfFLIIJ7k1S53c…","plugins":1,"redacted":["api_key"],"peer":null}
+{"sealedBase64":"TE1OU1lOQzJfFLIIJ7k1S53c…","plugins":1,"redacted":["api_key"],"peer":null,"history":2}
 ```
 
 明文（用本机 `secret.key` 解开后）：`{"schema":2,"kind":"plugin-state","plugins":[{"id":"probe","version":"0.1.0","enabled":true,"config":{"endpoint":"http://seed.local"},"redacted":["api_key"]}],"redacted":["api_key"]}` —— `api_key` 只剩键名。
@@ -2799,7 +2801,7 @@ LMNSYNC2 | 12 字节 nonce | AES-256-GCM({schema:2, kind:"plugin-state", deviceI
 导入：
 
 ```json
-{"applied":[{"id":"probe","enabled":null,"configKeys":["endpoint"]}],"skipped":[],"dryRun":false,"conflicts":1}
+{"applied":[{"id":"probe","enabled":null,"configKeys":["endpoint"]}],"skipped":[],"dryRun":false,"conflicts":1,"historyEntries":2}
 ```
 
 `enabled` 为 `null` 表示本机状态与包里一致、没有改动；`configKeys` 只列包里实际出现的键；`conflicts` 是这次写出的插件状态冲突条数（示例里 1 条：`endpoint` 被覆盖了）。
