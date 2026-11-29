@@ -18,6 +18,7 @@ import {
 import { DeleteConfirmation, errorMessage, useSettingsAction, useSettingsResource } from '../../components/settings/common';
 import { api } from '../../lib/api';
 import type { MarketIndex, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import { DependencyGraph } from './DependencyGraph';
 import { PermissionAudit } from './PermissionAudit';
 import './plugins.css';
 
@@ -58,6 +59,8 @@ export function PluginsPage(): JSX.Element {
   const [selectedId, setSelectedId] = useState('');
   const [removing, setRemoving] = useState<PluginInfo>();
   const [market, setMarket] = useState<MarketIndex>();
+  /** 依赖图跟着插件状态走：扫描 / 启停 / 卸载之后 +1，卡片据此重算。 */
+  const [graphToken, setGraphToken] = useState(0);
   const filePicker = useRef<HTMLInputElement>(null);
 
   // 选中项跟着数据走：被卸载/扫描换了 id 之后自动落到第一个，别留空详情。
@@ -91,6 +94,7 @@ export function PluginsPage(): JSX.Element {
   const refresh = (kind: 'scan' | 'reload') => void action.run(async () => {
     const rows = await (kind === 'scan' ? api.scanPlugins() : api.reloadPlugins());
     setData(items => rows.map(row => mergeHooks(row, items)));
+    setGraphToken(token => token + 1);
     return kind === 'scan' ? `扫描完成 · ${rows.length} 个插件` : `重载完成 · ${rows.length} 个插件`;
   });
 
@@ -118,6 +122,7 @@ export function PluginsPage(): JSX.Element {
   const toggle = (plugin: PluginInfo, enabled: boolean) => void action.run(async () => {
     const saved = await api.enablePlugin(plugin.id, enabled);
     setData(items => (items ?? []).map(row => row.id === saved.id ? mergeHooks(saved, items) : row));
+    setGraphToken(token => token + 1);
     return enabled ? `已启用「${plugin.name}」` : `已停用「${plugin.name}」`;
   });
 
@@ -194,6 +199,8 @@ export function PluginsPage(): JSX.Element {
       </div>
     </div>
 
+    <DependencyGraph selectedId={selected?.id ?? ''} onSelect={setSelectedId} refreshToken={graphToken}/>
+
     <section className="plugins-card plugins-market" aria-labelledby="plugins-market-title">
       <header className="plugins-card-head">
         <div>
@@ -211,6 +218,7 @@ export function PluginsPage(): JSX.Element {
       onConfirm={async () => {
         await api.deletePlugin(removing.id);
         setData(items => items?.filter(row => row.id !== removing.id));
+        setGraphToken(token => token + 1);
         return `已卸载「${removing.name}」`;
       }}/>}
   </div></div>;

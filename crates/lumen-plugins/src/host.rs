@@ -363,13 +363,11 @@ fn collect_commands(loaded: &BTreeMap<String, Arc<LoadedPlugin>>) -> Vec<Command
 // ---------------------------------------------------------------------------
 
 impl HostInner {
-    /// 磁盘上已安装插件的 `(id, version)`：读每个子目录的 `plugin.toml`。
-    ///
-    /// 坏清单跳过——它自己都加载不了，不能给别人当依赖。
-    fn installed_on_disk(&self) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = Vec::new();
+    /// 磁盘上能解析的插件清单（按目录排序；坏清单跳过——它自己都加载不了，
+    /// 既不能给别人当依赖，也不该参与环检测）。
+    fn manifests_on_disk(&self) -> Vec<PluginManifest> {
         let Ok(entries) = std::fs::read_dir(&self.plugins_dir) else {
-            return out;
+            return Vec::new();
         };
         let mut dirs: Vec<PathBuf> = entries
             .filter_map(|entry| entry.ok())
@@ -377,12 +375,17 @@ impl HostInner {
             .filter(|path| path.is_dir() && path.join("plugin.toml").is_file())
             .collect();
         dirs.sort();
-        for dir in dirs {
-            if let Ok(manifest) = PluginManifest::from_dir(&dir) {
-                out.push((manifest.id, manifest.version.trim().to_string()));
-            }
-        }
-        out
+        dirs.iter()
+            .filter_map(|dir| PluginManifest::from_dir(dir).ok())
+            .collect()
+    }
+
+    /// 磁盘上已安装插件的 `(id, version)`：读每个子目录的 `plugin.toml`。
+    fn installed_on_disk(&self) -> Vec<(String, String)> {
+        self.manifests_on_disk()
+            .into_iter()
+            .map(|manifest| (manifest.id, manifest.version.trim().to_string()))
+            .collect()
     }
 
     /// 依赖不满足时的错误文案；依赖齐全（或没声明依赖）返回 `None`。
@@ -403,6 +406,28 @@ impl HostInner {
         }
         let list: Vec<String> = gaps.iter().map(|gap| gap.describe()).collect();
         Some(format!("缺少依赖 {}", list.join("、")))
+    }
+
+    /// 依赖成环时的错误文案；不在任何环里返回 `None`。
+    ///
+    /// 环是**整张图**的性质（`a` 指着 `b`、`b` 指着 `a`，两边都得是 `error`），所以只能把
+    /// 磁盘上的清单拼成一张图再找。自依赖在清单校验阶段就被拒了（`不能依赖自己`），
+    /// 能走到这里的一定是两个以上的插件互相指。
+    fn cycle_problem(&self, manifest: &PluginManifest) -> Option<String> {
+        if manifest.dependencies.is_empty() {
+            return None; // 没声明依赖不可能在环里，省掉一次全目录解析
+        }
+        let nodes: Vec<crate::registry::DependencyNode> = self
+            .manifests_on_disk()
+            .into_iter()
+            .map(|m| (m.id, m.version.trim().to_string(), m.dependencies))
+            .collect();
+        let graph = crate::registry::dependency_graph_nodes(&nodes);
+        graph
+            .cycles
+            .iter()
+            .find(|cycle| cycle.iter().any(|id| id == &manifest.id))
+            .map(|cycle| crate::registry::cycle_message(cycle))
     }
 
     async fn scan(&self) -> Result<Vec<PluginInfo>> {
@@ -477,8 +502,11 @@ impl HostInner {
                     m.min_lumen.as_deref().unwrap_or_default(),
                     env!("CARGO_PKG_VERSION")
                 ));
-            } else if let Some(problem) = self.dependency_problem(m) {
-                // 依赖没装 / 版本不够：不加载，但保留记录，界面能看到「缺谁」。
+            } else if let Some(problem) =
+                self.dependency_problem(m).or_else(|| self.cycle_problem(m))
+            {
+                // 依赖没装 / 版本不够 / 成环：不加载，但保留记录，
+                // 界面与 `GET /api/plugins/graph` 能看到「缺谁、环在哪」。
                 status = "error".to_string();
                 last_error = Some(problem);
             } else {

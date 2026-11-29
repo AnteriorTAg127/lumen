@@ -566,6 +566,13 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         (
+            "GET",
+            "/api/plugins/graph",
+            "plugins",
+            "插件依赖图（nodes / edges / order / cycles / missing）",
+            false,
+        ),
+        (
             "POST",
             "/api/plugins/{id}/enabled",
             "plugins",

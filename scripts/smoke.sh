@@ -379,13 +379,19 @@ check "$("$BIN" plugin validate "$CFG_DIR" 2>/dev/null | grep -c '工具')" "1" 
 
 # 插件市场：仓库索引 → 摘要/最低版本校验 → 安装
 MKT_REPO="$DATA_DIR/market-repo"
-mkdir -p "$MKT_REPO/hello" "$MKT_REPO/future"
+mkdir -p "$MKT_REPO/hello" "$MKT_REPO/future" "$MKT_REPO/httpdemo"
 cp "$PLUGIN_SRC/plugin.toml" "$PLUGIN_SRC/hello.wasm" "$MKT_REPO/hello/" 2>/dev/null || true
 cp "$PLUGIN_SRC/page.html" "$MKT_REPO/hello/" 2>/dev/null || true
 printf 'id = "future"\nname = "未来插件"\nversion = "9.0.0"\nmin_lumen = "99.0.0"\nwasm = "future.wasm"\n' > "$MKT_REPO/future/plugin.toml"
 printf '\0asm\1\0\0\0' > "$MKT_REPO/future/future.wasm"
+# 播种一个要联网的插件：市场条目必须把能力与页面摊在安装之前
+printf 'id = "httpdemo"\nname = "联网演示"\nversion = "0.2.0"\nwasm = "httpdemo.wasm"\npermissions = ["http", "kv"]\n\n[[pages]]\nname = "overview"\ntitle = "概览"\nentry = "overview.html"\n\n[[hooks]]\nname = "tool.before"\n' > "$MKT_REPO/httpdemo/plugin.toml"
+printf '\0asm\1\0\0\0' > "$MKT_REPO/httpdemo/httpdemo.wasm"
 "$BIN" plugin index "$MKT_REPO" --name smoke-market --data-dir "$DATA_DIR" >/dev/null 2>&1
-curl -fsS "${AUTH[@]}" "$BASE/plugins/market?repo=$MKT_REPO" | grep -q '"compatible":false' && ok "市场标出最低版本不兼容" || bad "市场兼容标记异常"
+MKT_JSON="$(curl -fsS "${AUTH[@]}" "$BASE/plugins/market?repo=$MKT_REPO")"
+printf '%s' "$MKT_JSON" | json 'all("permissions" in p for p in d["plugins"]) and any("pages" in p and p["pages"] for p in d["plugins"])' | grep -q 'True' && ok "市场条目带 permissions / pages 字段" || bad "市场条目缺 permissions / pages 字段"
+printf '%s' "$MKT_JSON" | json 'any(p["id"] == "httpdemo" and "http" in p["permissions"] for p in d["plugins"])' | grep -q 'True' && ok "声明 http 的条目 permissions 含 http" || bad "http 能力没有进市场条目"
+printf '%s' "$MKT_JSON" | grep -q '"compatible":false' && ok "市场标出最低版本不兼容" || bad "市场兼容标记异常"
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_REPO\",\"id\":\"future\"}" | grep -q '400' && ok "低版本插件被拒装" || bad "低版本插件没有被拒"
 curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_REPO\",\"id\":\"hello\"}" | grep -q '"id":"hello"' && ok "市场安装插件成功" || bad "市场安装失败"
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/market?repo=/nonexistent" | grep -q '400' && ok "不存在的仓库 400" || bad "不存在的仓库未 400"
@@ -508,6 +514,22 @@ check "$(curl -fsS "${AUTH[@]}" -X PUT "$BASE/plugins/depneedy/config" -H 'conte
   -d '{"values":{"greeting":"yo"}}' | json 'd["values"]["greeting"]')" "yo" "缺依赖不影响读写配置"
 "$BIN" plugin deps depneedy --data-dir "$DATA_DIR" 2>/dev/null | grep -q 'ghost \*.*✗' \
   && ok "CLI 依赖树列出依赖并标未安装" || bad "CLI 依赖树没有列出依赖"
+
+# 依赖图（环检测与可视化的数据源）：播种一对互相依赖的插件，接口要报环，
+# 扫描时仍然 status=error——「两边都装了」不等于「装得起来」。
+CYC_A="$DATA_DIR/plugins/cycle_a"
+CYC_B="$DATA_DIR/plugins/cycle_b"
+mkdir -p "$CYC_A" "$CYC_B"
+printf '\0asm\1\0\0\0' > "$CYC_A/cycle_a.wasm"
+printf '\0asm\1\0\0\0' > "$CYC_B/cycle_b.wasm"
+printf 'id = "cycle_a"\nname = "环 A"\nversion = "1.0.0"\nwasm = "cycle_a.wasm"\n\n[dependencies]\ncycle_b = "*"\n' > "$CYC_A/plugin.toml"
+printf 'id = "cycle_b"\nname = "环 B"\nversion = "1.0.0"\nwasm = "cycle_b.wasm"\n\n[dependencies]\ncycle_a = "*"\n' > "$CYC_B/plugin.toml"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/graph" | json '(all(k in d for k in ("nodes", "edges", "order", "cycles", "missing")), [c for c in d["cycles"] if "cycle_a" in c])')" \
+  "(True, [['cycle_a', 'cycle_b', 'cycle_a']])" \
+  "GET /plugins/graph 给出 nodes / edges / cycles，cycle_a 在环上"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json '[(p["status"], "检测到依赖环" in (p.get("lastError") or "")) for p in d if p["id"] in ("cycle_a", "cycle_b")]')" \
+  "[('error', True), ('error', True)]" "成环的插件加载期仍是 error"
 
 # 插件页面（借鉴 AstrBot plugin pages）：[[pages]] 声明 → 宿主用 sandbox iframe 提供
 PAGE_PLUGIN="$DATA_DIR/plugins/pagedemo"

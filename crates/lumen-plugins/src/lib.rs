@@ -103,9 +103,10 @@ pub use manifest::{
     MAX_COMMAND_NAME_LEN, MAX_DEPENDENCIES, MAX_HOOKS,
 };
 pub use registry::{
-    check_constraint, dependency_nodes, missing_dependencies, missing_details, parse_constraint,
-    requirement_label, resolve_order, resolve_order_nodes, satisfies, ConstraintError,
-    DependencyGap, DependencyNode, RegistryEntry, RegistryIndex, VersionConstraint,
+    check_constraint, cycle_message, dependency_graph, dependency_graph_nodes, dependency_nodes,
+    missing_dependencies, missing_details, parse_constraint, requirement_label, resolve_order,
+    resolve_order_nodes, satisfies, ConstraintError, DependencyGap, DependencyNode, Graph,
+    RegistryEntry, RegistryIndex, VersionConstraint,
 };
 pub use runtime::{build_engine, LoadedPlugin, DEFAULT_CALL_TIMEOUT, FUEL_PER_CALL};
 pub use tool::PluginTool;

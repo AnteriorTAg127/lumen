@@ -239,3 +239,71 @@
   .permission-legend li span { grid-column: 1 / -1; }
   .plugins-intro-actions { justify-content: flex-start; }
 }
+/* ---------------------------------------------------------------- 依赖关系图 */
+.plugins-graph { display: flex; flex-direction: column; gap: 11px; margin-top: 16px; }
+.plugins-graph h2 { display: inline-flex; align-items: center; gap: 6px; }
+.plugins-graph-loading { display: flex; align-items: center; gap: 7px; margin: 2px; color: var(--muted); font-size: 12px; }
+.plugins-graph-spin { animation: plugins-graph-spin 1.1s linear infinite; }
+@keyframes plugins-graph-spin { to { transform: rotate(360deg); } }
+
+.plugins-graph-body { display: grid; gap: 12px; min-width: 0; }
+@media (min-width: 1080px) { .plugins-graph-body { grid-template-columns: minmax(0, 1fr) 280px; align-items: start; } }
+.plugins-graph-canvas {
+  min-width: 0; overflow-x: auto; padding: 4px; border-radius: 10px;
+  border: 1px solid var(--soft-line); background:
+    radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--line) 70%, transparent) 1px, transparent 0) 0 0 / 16px 16px,
+    color-mix(in srgb, var(--field), transparent 45%);
+}
+.plugins-graph-canvas svg { display: block; max-width: none; }
+
+.plugins-graph-edge { fill: none; stroke: color-mix(in srgb, var(--muted) 62%, transparent); stroke-width: 1.4; }
+.plugins-graph-edge.is-cycle { stroke: var(--danger); stroke-width: 1.7; stroke-dasharray: 5 3; }
+.plugins-graph-head { fill: color-mix(in srgb, var(--muted) 70%, transparent); }
+.plugins-graph-head.is-danger { fill: var(--danger); }
+
+.plugins-graph-node { cursor: pointer; }
+.plugins-graph-node rect {
+  fill: var(--surface); stroke: var(--line); stroke-width: 1;
+  transition: stroke .14s ease, fill .14s ease;
+}
+.plugins-graph-node text {
+  fill: var(--body); font: 11.5px var(--mono); pointer-events: none;
+}
+.plugins-graph-node:hover rect { stroke: color-mix(in srgb, var(--accent) 52%, var(--line)); fill: var(--surface-hover); }
+.plugins-graph-node:focus-visible { outline: none; }
+.plugins-graph-node:focus-visible rect { stroke: var(--accent); stroke-width: 1.6; }
+.plugins-graph-node.is-active rect {
+  stroke: var(--accent); stroke-width: 1.8;
+  fill: color-mix(in srgb, var(--accent) 11%, var(--surface));
+}
+.plugins-graph-node.is-cycle rect {
+  stroke: color-mix(in srgb, var(--danger) 58%, var(--line));
+  fill: color-mix(in srgb, var(--danger) 7%, var(--surface));
+}
+.plugins-graph-node.is-cycle text { fill: var(--danger); }
+.plugins-graph-node.is-cycle.is-active rect { stroke: var(--danger); stroke-width: 1.8; }
+.plugins-graph-node-mark { fill: var(--danger); }
+
+.plugins-graph-notes { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.plugins-graph-summary { margin: 0; color: var(--muted); font-size: 11.5px; }
+.plugins-graph-order {
+  margin: 0; padding: 6px 8px; border-radius: 8px; border: 1px dashed var(--line);
+  color: var(--body); font: 11px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.plugins-graph-cycles { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.plugins-graph-cycles li {
+  padding: 6px 8px; border-radius: 8px; font: 11.5px var(--mono);
+  border: 1px solid color-mix(in srgb, var(--danger) 42%, var(--line));
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface)); color: var(--danger);
+  overflow-wrap: anywhere;
+}
+.plugins-graph-muted { margin: 0; color: var(--dim); font-size: 11px; line-height: 1.6; }
+
+.plugins-graph-missing { border-top: 1px solid var(--soft-line); padding-top: 9px; }
+.plugins-graph-eyebrow {
+  display: inline-flex; align-items: center; gap: 5px; margin: 0 0 5px;
+  color: var(--danger); font-size: 11px; letter-spacing: .03em; text-transform: uppercase;
+}
+.plugins-graph-missing ul { display: grid; gap: 3px; margin: 0; padding: 0; list-style: none; }
+.plugins-graph-missing li { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.plugins-graph-missing code { color: var(--text); font: 11px var(--mono); }

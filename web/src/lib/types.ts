@@ -311,7 +311,12 @@ export interface MarketEntry {
   description: string | null;
   author: string | null;
   permissions: string[];
-  tools: string[];
+  /** 提供的工具数量（工具名属于插件详情，市场只摊数量）。 */
+  tools: number;
+  /** 自带的页面名：安装前就能看到它会往设置里加哪些界面。 */
+  pages: string[];
+  /** 订阅的钩子名（安装前可见）。 */
+  hooks: string[];
   minLumen: string | null;
   sha256: string;
   path: string;
@@ -337,6 +342,25 @@ export interface InstallOrderResult {
   missing: string[];
   /** 缺失依赖 / 版本不满足 / 环（环给出闭环路径，如 `a → b → a`）。 */
   errors: string[];
+}
+
+/**
+ * `GET /plugins/graph`：本机所有插件的依赖图（画图用，不含版本号——那是 `PluginInfo` 的事）。
+ *
+ * 后端一次算全：`nodes` / `edges` 是图，`order` 是能排出来的那部分，`cycles` 是环，
+ * `missing` 是缺口。前端不重复推导，免得两边对同一个环给出不同说法。
+ */
+export interface PluginGraph {
+  /** 节点 id，字典序。 */
+  nodes: string[];
+  /** 有向边 `[依赖方, 被依赖方]`；自依赖是 `[a, a]`，留着才能画出来。 */
+  edges: [string, string][];
+  /** 可加载部分的分层拓扑序（被依赖的在前、同层按 id 字典序）；环上的插件不在里面。 */
+  order: string[];
+  /** 每条环给一条闭环路径，首尾同 id：`['a', 'b', 'a']`，自依赖是 `['a', 'a']`。 */
+  cycles: string[][];
+  /** 缺口：`[依赖方, 缺的依赖或版本不符的依赖]`，标签形如 `base >=0.2.0`。 */
+  missing: [string, string][];
 }
 
 /** 市场安装结果：`PluginInfo` + 升级来源（非升级时为 null）。 */

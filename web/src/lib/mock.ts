@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGraph, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -99,6 +99,99 @@ const demoPluginCommands: Record<string, Omit<PluginCommandInfo, 'plugin'>[]> = 
   hello: [{ name: 'hello', description: '打个招呼', tool: 'hello_greet' }],
 };
 
+
+/** 版本比较：mock 只需要「够不够」，不实现完整 semver。 */
+function mockVersionAtLeast(version: string, floor: string): boolean {
+  const left = version.split('.').map(part => Number.parseInt(part, 10) || 0);
+  const right = floor.split('.').map(part => Number.parseInt(part, 10) || 0);
+  for (let index = 0; index < Math.max(left.length, right.length, 3); index += 1) {
+    const diff = (left[index] ?? 0) - (right[index] ?? 0);
+    if (diff !== 0) return diff > 0;
+  }
+  return true;
+}
+
+/** 约束判定与后端同一套口径：`*` / `>=x.y.z` / `=x.y.z`。 */
+function mockSatisfies(version: string, constraint: string): boolean {
+  const raw = constraint.trim();
+  if (!raw || raw === '*') return true;
+  if (raw.startsWith('>=')) return mockVersionAtLeast(version, raw.slice(2).trim());
+  if (raw.startsWith('=')) return version === raw.slice(1).trim();
+  return true;
+}
+
+/**
+ * 离线演示的依赖图：照 `PluginInfo.manifest.dependencies` 自己算一遍。
+ *
+ * 真算法在 `crates/lumen-plugins/src/registry.rs`（Tarjan 求环），这里只求**形状一致**：
+ * 节点字典序、边是 `[依赖方, 被依赖方]`、`order` 按深度分层、环给闭环路径。
+ */
+function mockPluginGraph(): PluginGraph {
+  const rows = clone(db.plugins).map(normalizePlugin);
+  const declared = (row: PluginInfo): Record<string, string> => {
+    const raw = (row.manifest as Record<string, unknown> | undefined)?.dependencies;
+    if (!raw || typeof raw !== 'object') return {};
+    return Object.fromEntries(
+      Object.entries(raw as Record<string, unknown>)
+        .filter(([, value]) => typeof value === 'string')
+        .map(([key, value]) => [key, value as string]),
+    );
+  };
+  const versions = new Map(rows.map(row => [row.id, row.version]));
+  const nodes = [...versions.keys()].sort((left, right) => left.localeCompare(right));
+  const edges: [string, string][] = [];
+  const missing: [string, string][] = [];
+  const adjacency = new Map<string, string[]>(nodes.map(id => [id, []]));
+  for (const row of rows) {
+    for (const [key, constraint] of Object.entries(declared(row))) {
+      const label = `${key} ${constraint.trim()}`;
+      if (key === row.id) { edges.push([row.id, key]); continue; } // 自依赖：进边，环单独算
+      const version = versions.get(key);
+      if (!version || !mockSatisfies(version, constraint)) { missing.push([row.id, label]); continue; }
+      edges.push([row.id, key]);
+      adjacency.get(row.id)?.push(key);
+    }
+  }
+  edges.sort((left, right) => left[0].localeCompare(right[0]) || left[1].localeCompare(right[1]));
+  missing.sort((left, right) => left[0].localeCompare(right[0]) || left[1].localeCompare(right[1]));
+
+  // 环：自依赖各算一条，其余用 DFS 找回边（节点很少，够用）。
+  const cycles: string[][] = nodes.filter(id => edges.some(([from, to]) => from === id && to === id)).map(id => [id, id]);
+  const state = new Map<string, 1 | 2>();
+  const stack: string[] = [];
+  const walk = (id: string) => {
+    state.set(id, 1);
+    stack.push(id);
+    for (const next of adjacency.get(id) ?? []) {
+      if (state.get(next) === 1) {
+        const at = stack.lastIndexOf(next);
+        if (at >= 0) cycles.push([...stack.slice(at), next]);
+      } else if (!state.has(next)) {
+        walk(next);
+      }
+    }
+    stack.pop();
+    state.set(id, 2);
+  };
+  for (const id of nodes) if (!state.has(id)) walk(id);
+  const cyclic = new Set(cycles.flat());
+
+  // 分层：没有可满足依赖的在第 0 层，其余是「依赖里最深的 +1」；环上的插件不进 order。
+  const depth = new Map<string, number>();
+  for (let round = 0; round < nodes.length; round += 1) {
+    for (const id of nodes) {
+      if (cyclic.has(id)) continue;
+      const targets = (adjacency.get(id) ?? []).filter(target => !cyclic.has(target));
+      const level = targets.length === 0 ? 0 : Math.max(...targets.map(target => depth.get(target) ?? 0)) + 1;
+      depth.set(id, Math.min(level, nodes.length));
+    }
+  }
+  const order = nodes
+    .filter(id => !cyclic.has(id))
+    .sort((left, right) => (depth.get(left) ?? 0) - (depth.get(right) ?? 0) || left.localeCompare(right));
+  cycles.sort((left, right) => left.join(' → ').localeCompare(right.join(' → ')));
+  return { nodes, edges, order, cycles, missing };
+}
 
 export const mock = {
   meta: (): Meta => ({ name: 'lumen', version: '0.1.0 (Mock)', features: { wasmPlugins: true, contextManagement: true },
@@ -288,12 +381,13 @@ export const mock = {
       currentVersion: '0.13.0',
       signature,
       plugins: [
-        { id: 'hello', name: '问候插件', version: '0.1.0', description: '演示插件', author: 'lumen', permissions: ['log'], tools: ['hello_greet'], minLumen: null, sha256: '', path: 'hello', installed: db.plugins.some(item => item.id === 'hello'), installedVersion: db.plugins.find(item => item.id === 'hello')?.version ?? null, hasUpdate: false, compatible: true, signed: true, dependencies: {} as Record<string, string>, missingDependencies: [] },
-        { id: 'needy', name: '缺依赖演示', version: '0.3.0', description: '依赖 base-tools，但本机没装', author: 'lumen', permissions: [], tools: [], minLumen: null, sha256: '', path: 'needy', installed: false, installedVersion: null, hasUpdate: false, compatible: true, signed: true, dependencies: { 'base-tools': '>=0.2.0' }, missingDependencies: ['base-tools >=0.2.0（当前未安装）'] },
-        { id: 'future', name: '未来插件', version: '9.0.0', description: '需要更新的宿主机', author: 'lumen', permissions: [], tools: [], minLumen: '99.0.0', sha256: '', path: 'future', installed: false, installedVersion: null, hasUpdate: false, compatible: false, signed: true, dependencies: {} as Record<string, string>, missingDependencies: [] },
+        { id: 'hello', name: '问候插件', version: '0.1.0', description: '演示插件', author: 'lumen', permissions: ['log'], tools: 1, pages: [], hooks: [], minLumen: null, sha256: '', path: 'hello', installed: db.plugins.some(item => item.id === 'hello'), installedVersion: db.plugins.find(item => item.id === 'hello')?.version ?? null, hasUpdate: false, compatible: true, signed: true, dependencies: {} as Record<string, string>, missingDependencies: [] },
+        { id: 'needy', name: '缺依赖演示', version: '0.3.0', description: '依赖 base-tools，但本机没装', author: 'lumen', permissions: [], tools: 0, pages: [], hooks: [], minLumen: null, sha256: '', path: 'needy', installed: false, installedVersion: null, hasUpdate: false, compatible: true, signed: true, dependencies: { 'base-tools': '>=0.2.0' }, missingDependencies: ['base-tools >=0.2.0（当前未安装）'] },
+        { id: 'future', name: '未来插件', version: '9.0.0', description: '需要更新的宿主机', author: 'lumen', permissions: [], tools: 0, pages: [], hooks: [], minLumen: '99.0.0', sha256: '', path: 'future', installed: false, installedVersion: null, hasUpdate: false, compatible: false, signed: true, dependencies: {} as Record<string, string>, missingDependencies: [] },
       ],
     });
   },
+  pluginGraph: (): PluginGraph => mockPluginGraph(),
   installOrder: () => {
     // mock 没有真仓库：按 id 字典序给一个稳定顺序（真实顺序由后端拓扑排序算）。
     const order = db.plugins.map(item => item.id).sort((left, right) => left.localeCompare(right));

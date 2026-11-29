@@ -7,9 +7,9 @@ use std::path::PathBuf;
 
 use lumen_plugins::manifest::{check_dependency, PluginManifest};
 use lumen_plugins::registry::{
-    check_constraint, dependency_nodes, missing_dependencies, parse_constraint, resolve_order,
-    resolve_order_nodes, satisfies, ConstraintError, DependencyNode, RegistryIndex,
-    VersionConstraint,
+    check_constraint, cycle_message, dependency_graph_nodes, dependency_nodes,
+    missing_dependencies, parse_constraint, resolve_order, resolve_order_nodes, satisfies,
+    ConstraintError, DependencyNode, RegistryIndex, VersionConstraint,
 };
 
 /// 手写一份最小清单：`wasm` 是必填项，其余字段能省就省。
@@ -286,4 +286,110 @@ fn registry_index_carries_dependencies() {
     let loaded = RegistryIndex::load(&dir).unwrap();
     let order = resolve_order_nodes(&dependency_nodes(&loaded.plugins)).unwrap();
     assert_eq!(order, ids(&["base", "web"]));
+}
+
+// ---------------------------------------------------------------------------
+// 依赖图：`Graph` 是「排序 + 画图」共用的那份结果，环要一条不漏。
+// ---------------------------------------------------------------------------
+
+/// 自依赖也是环：`cycles` 里是 `[solo, solo]`，图上一条自指的边。
+#[test]
+fn graph_reports_self_dependency_as_cycle() {
+    let graph = dependency_graph_nodes(&[node("solo", "1.0.0", &[("solo", "*")])]);
+    assert_eq!(
+        graph.cycles,
+        vec![ids(&["solo", "solo"])],
+        "{:?}",
+        graph.cycles
+    );
+    assert_eq!(
+        graph.edges,
+        vec![("solo".to_string(), "solo".to_string())],
+        "自指的边得画出来，否则图上根本看不出问题"
+    );
+    assert!(
+        graph.order.is_empty(),
+        "自依赖的插件排不进安装顺序：{:?}",
+        graph.order
+    );
+    assert!(graph.missing.is_empty(), "{:?}", graph.missing);
+    assert_eq!(cycle_message(&graph.cycles[0]), "检测到依赖环：solo → solo");
+}
+
+/// 两个插件互相依赖：一条边都摘不掉，只能报环。
+#[test]
+fn graph_reports_mutual_dependency_cycle() {
+    let graph = dependency_graph_nodes(&[
+        node("a", "1.0.0", &[("b", "*")]),
+        node("b", "1.0.0", &[("a", "*")]),
+    ]);
+    assert_eq!(
+        graph.cycles,
+        vec![ids(&["a", "b", "a"])],
+        "{:?}",
+        graph.cycles
+    );
+    assert_eq!(graph.nodes, ids(&["a", "b"]));
+    assert_eq!(
+        graph.edges,
+        vec![
+            ("a".to_string(), "b".to_string()),
+            ("b".to_string(), "a".to_string())
+        ]
+    );
+    assert!(graph.order.is_empty(), "{:?}", graph.order);
+    assert_eq!(cycle_message(&graph.cycles[0]), "检测到依赖环：a → b → a");
+}
+
+/// 三节点的环：路径要首尾闭合，且从字典序最小的节点起步（文案稳定）。
+#[test]
+fn graph_reports_three_node_cycle() {
+    let graph = dependency_graph_nodes(&[
+        node("a", "1.0.0", &[("b", "*")]),
+        node("b", "1.0.0", &[("c", "*")]),
+        node("c", "1.0.0", &[("a", "*")]),
+    ]);
+    assert_eq!(
+        graph.cycles,
+        vec![ids(&["a", "b", "c", "a"])],
+        "{:?}",
+        graph.cycles
+    );
+    assert!(graph.order.is_empty(), "{:?}", graph.order);
+    assert_eq!(
+        cycle_message(&graph.cycles[0]),
+        "检测到依赖环：a → b → c → a"
+    );
+}
+
+/// 无环时 `cycles` 必须是空的，而且 `order` 与老的拓扑序逐位一致、重算稳定。
+#[test]
+fn graph_without_cycles_keeps_order_stable() {
+    let nodes = vec![
+        node("web", "1.0.0", &[("ui", "*"), ("base", ">=0.2.0")]),
+        node("ui", "1.0.0", &[("base", ">=0.2.0")]),
+        node("zeta", "1.0.0", &[]),
+        node("base", "1.0.0", &[]),
+    ];
+    let graph = dependency_graph_nodes(&nodes);
+    assert!(graph.cycles.is_empty(), "{:?}", graph.cycles);
+    assert!(graph.missing.is_empty(), "{:?}", graph.missing);
+    assert_eq!(graph.order, ids(&["base", "zeta", "ui", "web"]));
+    // 同一份输入再算一次：顺序不该靠 HashMap 的运气。
+    assert_eq!(dependency_graph_nodes(&nodes).order, graph.order);
+    // 边是声明方向（依赖方 → 被依赖方），按字典序排好。
+    assert_eq!(
+        graph.edges,
+        vec![
+            ("ui".to_string(), "base".to_string()),
+            ("web".to_string(), "base".to_string()),
+            ("web".to_string(), "ui".to_string())
+        ]
+    );
+    // 图和排序器不能各说各话：无环时两边给出同一个顺序。
+    assert_eq!(
+        resolve_order_nodes(&nodes).unwrap(),
+        graph.order,
+        "Graph::order 与 resolve_order 必须是同一个顺序"
+    );
 }

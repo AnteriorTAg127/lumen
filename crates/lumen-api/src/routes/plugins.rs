@@ -32,6 +32,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/plugins/install", post(install_plugin))
         // 装之前先看「按什么顺序装」：依赖在前、缺谁、有没有环
         .route("/plugins/install-order", post(install_order))
+        // 画图用：节点 / 边 / 拓扑序 / 所有环 / 缺失依赖（只读）
+        .route("/plugins/graph", get(plugin_graph))
         .route("/plugins/reload", post(reload_plugins))
         .route("/plugins/{id}", get(get_plugin).delete(remove_plugin))
         .route("/plugins/{id}/enabled", post(set_enabled))
@@ -90,6 +92,16 @@ async fn list_commands(State(state): State<Arc<AppState>>) -> Json<Value> {
     // `AppState` 里的插件宿主是必填字段，所以恒为 true；字段保留是为了让客户端
     // 能区分「服务没插件系统」与「装了插件但没声明指令」。
     Json(json!({ "items": items, "pluginAvailable": true }))
+}
+
+/// `GET /api/plugins/graph`：插件依赖图。
+///
+/// 节点是本机落库的所有插件，边来自清单里的 `[dependencies]`，`cycles` 给的是**每条环的
+/// 闭环路径**（`a → b → a`，自依赖是 `a → a`），前端照着画箭头、标红环就够了。
+/// 数据源是落库的 `PluginInfo.manifest`：跑一次 `/plugins/scan`，图就跟着变。
+async fn plugin_graph(State(state): State<Arc<AppState>>) -> ApiResult<Json<lumen_plugins::Graph>> {
+    let plugins = plugins_bridge::list(&state.plugins).await.api()?;
+    Ok(Json(lumen_plugins::registry::dependency_graph(&plugins)))
 }
 
 async fn list_plugins(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<Value>>> {
@@ -587,10 +599,21 @@ fn install_order_payload(
             graph.push((id.clone(), version.clone(), BTreeMap::new()));
         }
     }
-    let (order, errors) = match lumen_plugins::registry::resolve_order_nodes(&graph) {
+    let (order, mut errors) = match lumen_plugins::registry::resolve_order_nodes(&graph) {
         Ok(order) => (order, Vec::new()),
-        Err(errors) => (Vec::new(), errors),
+        // 环在这里换一种措辞：「检测到依赖环：a → b → a」比「依赖成环」更像一句给人看的话。
+        // 排序器仍然按老文案产出环（测试钉着它），所以先滤掉再按图补一遍。
+        Err(errors) => (
+            Vec::new(),
+            errors
+                .into_iter()
+                .filter(|line| !line.starts_with("依赖成环："))
+                .collect::<Vec<String>>(),
+        ),
     };
+    for cycle in &lumen_plugins::registry::dependency_graph_nodes(&graph).cycles {
+        errors.push(lumen_plugins::registry::cycle_message(cycle));
+    }
     let order: Vec<String> = order
         .into_iter()
         .filter(|id| candidates.contains(id.as_str()))
@@ -913,7 +936,10 @@ async fn market_index(
                 "description": entry.description,
                 "author": entry.author,
                 "permissions": entry.permissions,
-                "tools": entry.tools,
+                // 市场只展示工具数量；工具名属于插件详情，不在这里摊开。
+                "tools": entry.tools.len(),
+                "pages": entry.pages,
+                "hooks": entry.hooks,
                 "minLumen": entry.min_lumen,
                 "sha256": entry.sha256,
                 "path": entry.path,

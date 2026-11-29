@@ -74,6 +74,14 @@ pub enum PluginAction {
         /// 插件 id
         id: String,
     },
+    /// 打印整个 plugins 目录的依赖图：节点 / 边 / 拓扑序 / 环 / 缺依赖
+    /// （只读，不建库；有环时退出码 1）
+    #[command(name = "graph")]
+    Graph {
+        /// 输出 JSON（字段与 `GET /api/plugins/graph` 一致）
+        #[arg(long)]
+        json: bool,
+    },
     /// 插件自带的页面：列出声明、把 html 导出到文件
     #[command(name = "page")]
     Page {
@@ -271,6 +279,12 @@ fn run_inner(action: PluginAction, data_dir: Option<PathBuf>) -> std::result::Re
     if let PluginAction::Deps { id } = action {
         let config = AppConfig::resolve(data_dir, None).map_err(|e| e.to_string())?;
         return run_deps(&config, &id);
+    }
+
+    // `graph` 也一样只看清单：不建库、不建目录，有环时还要能干净地退出码 1。
+    if let PluginAction::Graph { json } = action {
+        let config = AppConfig::resolve(data_dir, None).map_err(|e| e.to_string())?;
+        return run_graph(&config, json);
     }
 
     let config = AppConfig::resolve(data_dir, None).map_err(|e| e.to_string())?;
@@ -945,6 +959,83 @@ fn print_deps(
     }
 }
 
+/// `lumen plugin graph [--json]`：把整个 plugins 目录的依赖关系画成一张图。
+///
+/// 与 `GET /api/plugins/graph` 走同一个 [`lumen_plugins::registry::dependency_graph_nodes`]，
+/// 所以命令行的拓扑序、环、缺依赖跟界面上看到的一模一样。只读清单：不建库、不建目录。
+///
+/// 有环就是排不出安装顺序，属于失败，退出码 1；缺依赖只是提示（查看命令，不拦着）。
+fn run_graph(config: &AppConfig, json: bool) -> std::result::Result<(), String> {
+    let nodes: Vec<lumen_plugins::DependencyNode> = scan_manifests(config)
+        .into_iter()
+        .map(|(_, manifest)| {
+            (
+                manifest.id,
+                manifest.version.trim().to_string(),
+                manifest.dependencies,
+            )
+        })
+        .collect();
+    let graph = lumen_plugins::registry::dependency_graph_nodes(&nodes);
+
+    if json {
+        let payload = serde_json::to_string_pretty(&graph).map_err(|e| e.to_string())?;
+        println!("{payload}");
+    } else {
+        println!(
+            "依赖图：{} 个插件、{} 条边（{}）",
+            graph.nodes.len(),
+            graph.edges.len(),
+            config.plugins_dir.display()
+        );
+        println!(
+            "  · 节点：{}",
+            join_or(&graph.nodes, "、", "没有装任何插件")
+        );
+        let edges: Vec<String> = graph
+            .edges
+            .iter()
+            .map(|(from, to)| format!("{from} → {to}"))
+            .collect();
+        println!("  · 边：{}", join_or(&edges, "、", "没有声明依赖"));
+        if graph.cycles.is_empty() {
+            println!("  · 拓扑序：{}", join_or(&graph.order, " → ", "空"));
+        } else {
+            // 有环的插件排不进去，`order` 只剩环外的部分，别让人误以为环里的被漏了。
+            println!(
+                "  · 拓扑序：{}（环上的插件排不进去）",
+                join_or(&graph.order, " → ", "一个都排不出来")
+            );
+        }
+        for cycle in &graph.cycles {
+            println!("  ✗ {}", lumen_plugins::registry::cycle_message(cycle));
+        }
+        for (dependent, label) in &graph.missing {
+            println!("  ! 缺少依赖：{dependent} → {label}");
+        }
+        if graph.cycles.is_empty() && graph.missing.is_empty() {
+            println!("✓ 依赖关系是有向无环图，依赖也都齐了");
+        }
+    }
+
+    if graph.cycles.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} 个依赖环，安装顺序排不出来（先解开环再装）",
+        graph.cycles.len()
+    ))
+}
+
+/// 把列表拼成一行；空列表用 `empty` 兜底（免得打出一行只有标题的空话）。
+fn join_or(items: &[String], sep: &str, empty: &str) -> String {
+    if items.is_empty() {
+        empty.to_string()
+    } else {
+        items.join(sep)
+    }
+}
+
 /// 已装插件的清单；没装或清单坏了都当「没装」处理。
 fn load_installed_manifest(config: &AppConfig, id: &str) -> Option<(PluginManifest, PathBuf)> {
     let dir = config.plugins_dir.join(id);
@@ -1402,6 +1493,7 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
         PluginAction::Page { .. } => unreachable!("page 已在 run_inner 里提前处理"),
         PluginAction::Validate { .. } => unreachable!("validate 已在 run_inner 里提前处理"),
         PluginAction::Deps { .. } => unreachable!("deps 已在 run_inner 里提前处理"),
+        PluginAction::Graph { .. } => unreachable!("graph 已在 run_inner 里提前处理"),
         PluginAction::Sync { action } => {
             use base64::Engine as _;
             let seal = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
