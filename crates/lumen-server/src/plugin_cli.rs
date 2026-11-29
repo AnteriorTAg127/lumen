@@ -51,6 +51,14 @@ pub enum PluginAction {
     Enable { id: String },
     /// 停用插件
     Disable { id: String },
+    /// 体检一个插件目录：清单、wasm、页面、配置说明（只读，不安装、不建库）
+    Validate {
+        /// 插件目录（含 plugin.toml）
+        dir: PathBuf,
+        /// 输出 JSON（机器可读，字段与 `POST /api/plugins/validate` 一致）
+        #[arg(long)]
+        json: bool,
+    },
     /// 只校验不安装：清单、wasm、权限、工具
     Verify { path: PathBuf },
     /// 插件自带的页面：列出声明、把 html 导出到文件
@@ -187,6 +195,11 @@ fn run_inner(action: PluginAction, data_dir: Option<PathBuf>) -> std::result::Re
         return Ok(());
     }
 
+    // `validate` 也只读插件目录：连数据目录都不用建，先处理。
+    if let PluginAction::Validate { dir, json } = action {
+        return run_validate(&dir, json);
+    }
+
     let config = AppConfig::resolve(data_dir, None).map_err(|e| e.to_string())?;
     config.ensure_dirs().map_err(|e| e.to_string())?;
     match action {
@@ -259,6 +272,46 @@ fn run_page(config: &AppConfig, action: PageAction) -> std::result::Result<(), S
             Ok(())
         }
     }
+}
+
+/// `lumen plugin validate <dir>`：只读目录做清单体检，不启动服务、不建库。
+///
+/// 只有 Warning 时退出码 0（体检不阻断发布），出现 Error 级问题才返回 `Err`，
+/// 由 [`run`] 转成退出码 1。
+fn run_validate(dir: &Path, json: bool) -> std::result::Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("目录不存在：{}", dir.display()));
+    }
+    let report = lumen_plugins::lint::lint_dir(dir).map_err(clean_error)?;
+    if json {
+        let text = serde_json::to_string_pretty(&report.to_json())
+            .map_err(|e| format!("序列化体检结果失败：{e}"))?;
+        println!("{text}");
+    } else {
+        println!(
+            "{} {} {} · {}",
+            if report.ok() { "✓" } else { "✗" },
+            report.id,
+            report.version,
+            report.summary()
+        );
+        for issue in &report.issues {
+            println!("{} {}", issue.level.mark(), issue.message);
+        }
+        if report.issues.is_empty() {
+            println!("✓ 清单没问题");
+        } else if report.ok() {
+            println!("✓ 体检通过（{} 项警告）", report.warning_count());
+        }
+    }
+    if report.ok() {
+        return Ok(());
+    }
+    Err(format!(
+        "清单体检未通过：{} 个错误 / {} 项警告",
+        report.error_count(),
+        report.warning_count()
+    ))
 }
 
 /// 页面不存在时的文案：顺手列出可用页面，用户不用再敲一次 `page list`。
@@ -710,6 +763,7 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             Ok(())
         }
         PluginAction::Page { .. } => unreachable!("page 已在 run_inner 里提前处理"),
+        PluginAction::Validate { .. } => unreachable!("validate 已在 run_inner 里提前处理"),
         PluginAction::Sync { action } => {
             use base64::Engine as _;
             let seal = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);

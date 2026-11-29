@@ -1096,8 +1096,10 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `POST /api/plugins/market/install` | 按索引安装 | `{repo, id, allowHashMismatch?, upgrade?}`；`upgrade` 默认 `false`，为 `true` 才允许用更高版本覆盖 | `PluginInfo` + `upgradedFrom`（非升级为 `null`）；摘要不符/版本过低 → 400，已装版本高于仓库 → 400 `bad_request`（不降级） |
 | `GET /api/plugins/export?secrets=` | 导出 `lumen-plugins/1` bundle | 默认抹掉 secret | `{format, exportedAt, lumen, plugins:[{id,version,enabled,minLumen,config,redacted}]}` |
 | `POST /api/plugins/import` | 导入 bundle | `{bundle, dryRun?}` | `{dryRun, applied:[{id,enabled,configKeys}], skipped:[{id,reason}]}` |
+| `POST /api/plugins/validate` | 插件清单体检（只读目录，不安装、不写库） | `{dir}`；绝对路径，或相对 `data_dir` 的路径 | `{ok,id,version,toolCount,pageCount,configCount,issues:[{level,field,message}]}`；`level` 为 `error`/`warning`，有 `error` 仍返回 200 且 `ok:false`，目录不存在 → 400 `bad_request` |
 
 CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <name> --out <file>`。
+体检等价：`lumen plugin validate <dir> [--json]`——与 `POST /api/plugins/validate` 同一套规则，有 `error` 级问题时退出码 1。
 
 远程仓库的 `repo` 写法与本地目录等价（`https://example.com/plugins` 会读 `<repo>/index.json`）；
 索引、`plugin.toml`、wasm 与页面逐一下载，wasm 落盘前用索引里的 `sha256` 校验，临时目录装完即删。

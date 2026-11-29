@@ -22,6 +22,7 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/plugins", get(list_plugins))
         .route("/plugins/scan", post(scan_plugins))
+        .route("/plugins/validate", post(validate_plugin_dir))
         .route("/plugins/export", get(export_plugins))
         .route("/plugins/import", post(import_plugins))
         .route("/plugins/install", post(install_plugin))
@@ -177,6 +178,32 @@ fn plugin_manifest(state: &AppState, id: &str) -> ApiResult<lumen_plugins::Plugi
 async fn scan_plugins(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<PluginInfo>>> {
     let plugins = plugins_bridge::scan(&state.plugins).await.api()?;
     Ok(Json(plugins))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidateBody {
+    #[serde(default)]
+    pub dir: Option<String>,
+}
+
+/// 插件清单体检：只读目录，不安装、不写库，与界面上的「体检」按钮同一个实现。
+///
+/// 有 Error 级问题也返回 200（`ok: false`），这样前端能一次把问题列全；
+/// 只有「目录根本不存在」才是请求错误 400。
+async fn validate_plugin_dir(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ValidateBody>,
+) -> ApiResult<Json<Value>> {
+    let raw = util::required(body.dir.as_deref(), "dir")?;
+    let path = PathBuf::from(&raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        state.config.data_dir.join(path)
+    };
+    let report = lumen_plugins::lint::lint_dir(&path).api()?;
+    Ok(Json(report.to_json()))
 }
 
 async fn install_plugin(

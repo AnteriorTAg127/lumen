@@ -944,6 +944,42 @@ lumen plugin sync import state.b64
 [`docs/features/plugin-management.md`](docs/features/plugin-management.md)；用户需求逐条核对见
 [`docs/audit-user-requests.md`](docs/audit-user-requests.md)。
 
+### 插件清单体检
+
+装之前先看一眼：`lumen plugin validate <dir>` 只读目录，不安装、不写库、不碰数据库。
+它把「清单写得对不对」（`from_dir` 那层：语法、必填、命名冲突、路径越界）和
+「装了到底能不能跑」分开——后者只有看目录才知道：
+
+```text
+✓ hello 0.1.0 · 2 工具 / 1 页面 / 3 配置项
+⚠ 页面 `docs` 的 entry `docs.html` 不存在
+⚠ 配置项 `api_key` 是密钥但没有 description（用户不知道该去哪里取）
+⚠ 工具 `shout` 没有 description（模型靠它决定用不用）
+```
+
+三条最常撞上的规则（完整清单见 [`docs/features/plugin-management.md`](docs/features/plugin-management.md)）：
+
+| 规则 | 级别 | 为什么 |
+| --- | --- | --- |
+| wasm 缺失或 0 字节 | 警告 | 多半是打包漏了，装上只会 `加载失败` |
+| `[[pages]]` 的 entry 不存在 | 警告 | 界面里会多一个点开就 404 的入口 |
+| `min_lumen` 高于当前宿主 | 警告 | 装了也不会加载 |
+
+有 Error 级问题时退出码 1（目前只来自「wasm 超过 32 MiB」「页面 html 超过 512 KiB」这种
+宿主会直接拒绝的文件），只有警告则退出码 0——体检不阻断发布。`--json` 打印机器可读的
+`{ok,id,version,toolCount,pageCount,configCount,issues:[{level,field,message}]}`，
+设置页「插件」卡片里的「体检」按钮与接口同一套规则：
+
+```bash
+lumen plugin validate plugins/hello
+lumen plugin validate plugins/hello --json
+curl -sS -X POST http://127.0.0.1:7787/api/plugins/validate \
+  -H 'content-type: application/json' -d '{"dir":"plugins/hello"}'
+```
+
+`dir` 支持绝对路径；相对路径以数据目录为基准。目录不存在返回 400，有 Error 时仍返回 200
+但 `ok:false`——前端要的是一次把问题列全，而不是一个 4xx。
+
 ## 技能（Skills）
 
 工具告诉模型「能做什么」，技能告诉它「该怎么做」：一段可被 `git diff`、能被用户直接编辑的
@@ -1135,7 +1171,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
 | `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **239 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
-| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 14 页（`/skills`、`/models`、`/traces`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / Prompt 模板 / 关于）做 **90 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
+| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 14 页（`/skills`、`/models`、`/traces`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / Prompt 模板 / 关于）做 **98 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
 

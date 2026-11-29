@@ -154,6 +154,7 @@ TOML
 # 所以只能内联样式与脚本、不能引外部资源；数据一律 postMessage 向宿主索取，再写成可断言的 DOM：
 #   · #e2e-sessions li[data-id] —— 会话标题与条数（sessions 键）
 #   · #e2e-stats[data-requests][data-cache-hit] —— 「请求 N 次 · 命中率 P%」（stats 键）
+#   · #e2e-probe[data-probe-*] —— 安全边界探针：白名单外的 key 被拒、config 只回结构、self 对照成功
 #   · #e2e-error —— 只在请求失败时出现，e2e 断言它必须不存在
 cat > "$PLUGIN_DIR/page.html" <<'HTML'
 <!doctype html>
@@ -171,6 +172,7 @@ cat > "$PLUGIN_DIR/page.html" <<'HTML'
   li { color: #b9c4d4; }
   li b { color: #e6edf3; font-weight: 500; }
   #e2e-stats { margin: 0; font-variant-numeric: tabular-nums; }
+  #e2e-probe { margin: 0; color: #7d8899; font-size: 11px; word-break: break-all; }
   #e2e-error { margin: 10px 0 0; color: #ff7b72; }
 </style>
 </head>
@@ -184,9 +186,15 @@ cat > "$PLUGIN_DIR/page.html" <<'HTML'
   <h4>累计用量</h4>
   <p id="e2e-stats">等待宿主…</p>
 
+  <h4>安全边界探针</h4>
+  <p id="e2e-probe">等待探针…</p>
+
 <script>
   let seq = 0;
   const pending = new Map();
+  // 探针要拿到**整个回包**（ok / error / data），而 ask() 只把成功后的 data 交给调用方；
+  // 所以探针走独立等待表，超时也由自己记成 'timeout' 而不是抛异常。
+  const probeWaiters = new Map();
 
   // 失败痕迹单独建节点：成功路径下 DOM 里不存在 #e2e-error，断言才能靠「不存在」判通。
   const ensureError = message => {
@@ -209,6 +217,16 @@ cat > "$PLUGIN_DIR/page.html" <<'HTML'
     }, 5000);
   });
 
+  // 探针专用：拿到完整回包（不 ok 也解析），5 秒没有回应就记 timeout。
+  const request = key => new Promise(resolve => {
+    const requestId = 'probe-' + (++seq).toString(36);
+    const timer = setTimeout(() => {
+      if (probeWaiters.delete(requestId)) resolve({ timeout: true });
+    }, 5000);
+    probeWaiters.set(requestId, envelope => { clearTimeout(timer); resolve(envelope); });
+    parent.postMessage({ type: 'lumen:request', requestId, key }, '*');
+  });
+
   addEventListener('message', event => {
     const data = event.data;
     if (!data) return;
@@ -218,6 +236,8 @@ cat > "$PLUGIN_DIR/page.html" <<'HTML'
       return;
     }
     if (data.type !== 'lumen:data') return;
+    const waiter = probeWaiters.get(data.requestId);
+    if (waiter) { probeWaiters.delete(data.requestId); waiter(data); return; }
     const slot = pending.get(data.requestId);
     if (!slot) return;
     pending.delete(data.requestId);
@@ -266,14 +286,84 @@ cat > "$PLUGIN_DIR/page.html" <<'HTML'
     } catch (cause) { ensureError(cause.message); }
   };
 
+  // —— 安全边界探针：宿主对白名单外 key 必须明着拒（ok:false），对 config 只回结构、绝不明文。
+  //    结果写成 data-probe-* 属性 + 一行 JSON，e2e 在子帧隔离世界里读。
+  const PLANTED_SECRET = 'sk-e2e-secret';
+  const runProbe = async () => {
+    const node = document.getElementById('e2e-probe');
+    const result = {
+      unsupportedOk: '',
+      unsupportedError: '',
+      configOk: '',
+      configHasSecret: '',
+      configHasValueFlag: '',
+      selfOk: '',
+    };
+
+    // ① 白名单外的 key：必须拿到 ok:false 与「不支持的 key」文案；没有回应也如实记 timeout。
+    const unsupported = await request('secrets');
+    if (unsupported.timeout) result.unsupportedOk = 'timeout';
+    else {
+      result.unsupportedOk = String(unsupported.ok === true);
+      result.unsupportedError = String(unsupported.error ?? unsupported.data ?? '');
+    }
+
+    // ② 合法 config：只回 { key, kind, label, hasValue }；页面自己扫整个回包有没有密钥字面量。
+    const config = await request('config');
+    if (config.timeout) result.configOk = 'timeout';
+    else {
+      result.configOk = String(config.ok === true);
+      const fields = Array.isArray(config.data) ? config.data : [];
+      const item = fields.find(field => field && field.key === 'api_key');
+      result.configHasValueFlag = String(!!item && typeof item.hasValue === 'boolean');
+      const carriesSecret = value => value === PLANTED_SECRET
+        || (Array.isArray(value) && value.some(carriesSecret))
+        || (value && typeof value === 'object' && Object.values(value).some(carriesSecret));
+      result.configHasSecret =
+        String(carriesSecret(config.data) || JSON.stringify(config).includes(PLANTED_SECRET));
+    }
+
+    // ③ 合法对照：self 必须成功，证明桥本身是活的、上面的拒绝不是「整体失灵」。
+    const self = await request('self');
+    result.selfOk = self.timeout ? 'timeout' : String(self.ok === true);
+
+    node.dataset.probeUnsupportedOk = result.unsupportedOk;
+    node.dataset.probeUnsupportedError = result.unsupportedError;
+    node.dataset.probeConfigOk = result.configOk;
+    node.dataset.probeConfigHasSecret = result.configHasSecret;
+    node.dataset.probeConfigHasValueFlag = result.configHasValueFlag;
+    node.dataset.probeSelfOk = result.selfOk;
+    node.dataset.probeDone = 'true';
+    node.textContent = JSON.stringify({
+      'probe-unsupported-ok': result.unsupportedOk,
+      'probe-unsupported-error': result.unsupportedError,
+      'probe-config-ok': result.configOk,
+      'probe-config-has-secret': result.configHasSecret,
+      'probe-config-has-value-flag': result.configHasValueFlag,
+      'probe-self-ok': result.selfOk,
+    });
+  };
+
   loadSelf();
   loadSessions();
   loadStats();
+  runProbe();
 </script>
 </body>
 </html>
 HTML
 curl -fsS -X POST "$BASE/plugins/scan" | grep -q '"id":"e2edemo"' && ok "扫描到插件 e2edemo" || die "插件播种失败"
+
+# 密钥字段写成固定字面量：插件页桥的探针要断言「宿主只回 hasValue、绝不明文」，
+# 所以这个值必须可预期（页面脚本里也硬编码同一串）。把入口的 mode 一起写，顺带证明多字段保存。
+curl -fsS -X PUT "$BASE/plugins/e2edemo/config" -H 'content-type: application/json' \
+  --data-binary '{"values":{"mode":"thorough","api_key":"sk-e2e-secret"}}' >"$DATA_DIR/plugin-config.json"
+PLUGIN_CONFIG=$(curl -fsS "$BASE/plugins/e2edemo/config")
+printf '%s' "$PLUGIN_CONFIG" | json 'next(f for f in d["fields"] if f["key"] == "api_key")["hasValue"] is True' | grep -q True \
+  && ok "插件 api_key 已设为固定测试密钥（GET 只回 hasValue=true）" || die "插件配置播种失败：$(cat "$DATA_DIR/plugin-config.json")"
+# 反向断言：GET 配置（宿主表单与页面桥的数据源）里不能出现密钥字面量。
+if printf '%s' "$PLUGIN_CONFIG" | grep -q 'sk-e2e-secret'; then die "GET /plugins/e2edemo/config 回显了密钥明文"; fi
+ok "GET /plugins/e2edemo/config 不回显密钥明文"
 
 # 插件市场仓库：设置页「插件市场」面板读 <repo>/index.json。
 #   hello  —— plugins/hello 原样拷来（plugin.toml 里 id 本来就是 hello），用来走真实安装；

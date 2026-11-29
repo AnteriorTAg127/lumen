@@ -1,0 +1,223 @@
+//! 插件清单体检：全绿 / 缺文件 / 漏声明 / 版本过高 / 打包遗留。
+//!
+//! 每个用例自己建临时目录手写 `plugin.toml`，不依赖仓库里的示例插件：
+//! 体检的输入永远是「一个目录」，那就用真的目录测。
+
+use std::path::{Path, PathBuf};
+
+use lumen_plugins::lint::{lint_dir, LintLevel};
+use lumen_plugins::manifest::PluginManifest;
+
+const CLEAN: &str = r#"
+id = "hello"
+name = "Hello"
+version = "0.1.0"
+description = "体检用的示例插件"
+author = "Lumen"
+license = "MIT"
+min_lumen = "0.20.0"
+wasm = "hello.wasm"
+
+[[tools]]
+name = "greet"
+description = "打个招呼"
+
+[[tools]]
+name = "shout"
+description = "大声打招呼"
+
+[[config]]
+key = "api_key"
+kind = "string"
+label = "API Key"
+description = "在控制台「API Keys」里创建"
+secret = true
+
+[[config]]
+key = "mode"
+kind = "select"
+default = "fast"
+options = ["fast", "thorough"]
+
+[[pages]]
+name = "docs"
+title = "文档"
+entry = "docs.html"
+"#;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lumen-plugin-lint-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// 写清单 + 两个文件（wasm / 页面），得到一个「全绿」插件目录。
+fn clean_plugin(tag: &str) -> PathBuf {
+    let dir = temp_dir(tag);
+    std::fs::write(dir.join("plugin.toml"), CLEAN.trim_start()).unwrap();
+    std::fs::write(dir.join("hello.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    std::fs::write(dir.join("docs.html"), "<!doctype html><title>docs</title>").unwrap();
+    dir
+}
+
+fn fields(report: &lumen_plugins::lint::LintReport) -> Vec<(&str, LintLevel)> {
+    report
+        .issues
+        .iter()
+        .map(|issue| (issue.field.as_str(), issue.level))
+        .collect()
+}
+
+#[test]
+fn clean_plugin_has_no_issues() {
+    let dir = clean_plugin("clean");
+    let report = lint_dir(&dir).unwrap();
+    assert!(report.ok(), "全绿插件不该有 Error：{:?}", report.issues);
+    assert!(
+        report.issues.is_empty(),
+        "全绿插件不该有问题：{:?}",
+        report.issues
+    );
+    assert_eq!(report.id, "hello");
+    assert_eq!(report.version, "0.1.0");
+    assert_eq!(report.tool_count, 2);
+    assert_eq!(report.page_count, 1);
+    assert_eq!(report.config_count, 2);
+    assert_eq!(report.summary(), "2 工具 / 1 页面 / 2 配置项");
+
+    let json = report.to_json();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["toolCount"], 2);
+    assert_eq!(json["issues"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn missing_wasm_is_warning() {
+    let dir = clean_plugin("no-wasm");
+    std::fs::remove_file(dir.join("hello.wasm")).unwrap();
+    let report = lint_dir(&dir).unwrap();
+    assert!(report.ok(), "警告不阻断");
+    assert_eq!(fields(&report), vec![("wasm", LintLevel::Warning)]);
+    assert!(report.issues[0].message.contains("hello.wasm"));
+    assert!(report.issues[0].message.contains("不存在"));
+    assert_eq!(report.warning_count(), 1);
+    assert_eq!(report.to_json()["issues"][0]["level"], "warning");
+}
+
+#[test]
+fn empty_wasm_is_warning() {
+    let dir = clean_plugin("empty-wasm");
+    std::fs::write(dir.join("hello.wasm"), b"").unwrap();
+    let report = lint_dir(&dir).unwrap();
+    assert_eq!(fields(&report), vec![("wasm", LintLevel::Warning)]);
+    assert!(report.issues[0].message.contains("0 字节"));
+}
+
+#[test]
+fn oversize_wasm_is_error() {
+    let dir = clean_plugin("huge-wasm");
+    // 稀疏文件：大小超过 32 MiB 上限，但不真占磁盘。
+    let file = std::fs::File::create(dir.join("hello.wasm")).unwrap();
+    file.set_len(32 * 1024 * 1024 + 1).unwrap();
+    let report = lint_dir(&dir).unwrap();
+    assert!(!report.ok());
+    assert_eq!(fields(&report), vec![("wasm", LintLevel::Error)]);
+    assert!(report.issues[0].message.contains("超过宿主上限"));
+    assert_eq!(report.error_count(), 1);
+    assert_eq!(report.to_json()["ok"], false);
+}
+
+#[test]
+fn missing_page_entry_is_warning() {
+    let dir = clean_plugin("no-page");
+    std::fs::remove_file(dir.join("docs.html")).unwrap();
+    let report = lint_dir(&dir).unwrap();
+    assert!(report.ok());
+    assert_eq!(
+        fields(&report),
+        vec![("pages.docs.entry", LintLevel::Warning)]
+    );
+    assert!(report.issues[0].message.contains("页面 `docs` 的 entry"));
+    assert!(report.issues[0].message.contains("docs.html"));
+}
+
+#[test]
+fn min_lumen_ahead_of_host_is_warning() {
+    let dir = clean_plugin("min-lumen");
+    let manifest = CLEAN.replace("min_lumen = \"0.20.0\"", "min_lumen = \"99.0.0\"");
+    std::fs::write(dir.join("plugin.toml"), manifest.trim_start()).unwrap();
+    let report = lint_dir(&dir).unwrap();
+    assert!(report.ok());
+    assert_eq!(fields(&report), vec![("min_lumen", LintLevel::Warning)]);
+    assert!(report.issues[0].message.contains("装了也不会加载"));
+    assert!(report.issues[0].message.contains("99.0.0"));
+}
+
+#[test]
+fn secret_without_description_is_warning() {
+    let dir = clean_plugin("secret-doc");
+    let manifest = CLEAN.replace("description = \"在控制台「API Keys」里创建\"\n", "");
+    std::fs::write(dir.join("plugin.toml"), manifest.trim_start()).unwrap();
+    let report = lint_dir(&dir).unwrap();
+    assert_eq!(
+        fields(&report),
+        vec![("config.api_key", LintLevel::Warning)]
+    );
+    assert!(report.issues[0].message.contains("没有 description"));
+}
+
+#[test]
+fn tool_without_description_is_warning() {
+    let dir = clean_plugin("tool-doc");
+    let manifest = CLEAN.replace("description = \"大声打招呼\"\n", "");
+    std::fs::write(dir.join("plugin.toml"), manifest.trim_start()).unwrap();
+    let report = lint_dir(&dir).unwrap();
+    assert_eq!(fields(&report), vec![("tools.shout", LintLevel::Warning)]);
+    assert!(report.issues[0].message.contains("没有 description"));
+}
+
+#[test]
+fn stray_wasm_and_html_are_warned() {
+    let dir = clean_plugin("stray");
+    std::fs::write(dir.join("old.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    std::fs::write(dir.join("stray.html"), "<p>忘了声明</p>").unwrap();
+    let report = lint_dir(&dir).unwrap();
+    assert_eq!(
+        fields(&report),
+        vec![("files", LintLevel::Warning), ("files", LintLevel::Warning)]
+    );
+    assert!(report.issues[0].message.contains("old.wasm"));
+    assert!(report.issues[1].message.contains("stray.html"));
+}
+
+#[test]
+fn broken_manifest_is_an_error() {
+    let dir = temp_dir("broken");
+    // 工具名重复：清单层面就该拒绝，体检不必把它改写成 issue。
+    let manifest = CLEAN.replace("name = \"shout\"", "name = \"greet\"");
+    std::fs::write(dir.join("plugin.toml"), manifest.trim_start()).unwrap();
+    std::fs::write(dir.join("hello.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    std::fs::write(dir.join("docs.html"), "<p>docs</p>").unwrap();
+    let err = lint_dir(&dir).unwrap_err();
+    assert!(err.to_string().contains("工具名"), "实际：{err}");
+}
+
+#[test]
+fn missing_directory_is_an_error() {
+    let dir = std::env::temp_dir().join(format!("lumen-plugin-lint-absent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = lint_dir(&dir).unwrap_err();
+    assert!(err.to_string().contains("目录不存在"), "实际：{err}");
+    assert!(err.to_string().contains("lumen-plugin-lint-absent"));
+}
+
+#[test]
+fn manifest_and_report_line_up() {
+    let dir = clean_plugin("manifest");
+    let manifest = PluginManifest::from_dir(Path::new(&dir)).unwrap();
+    let report = lumen_plugins::lint::lint_manifest(&dir, &manifest);
+    assert!(report.ok());
+    assert_eq!(report.id, manifest.id);
+    assert_eq!(report.tool_count, manifest.tools.len());
+}

@@ -199,6 +199,26 @@ export interface PluginPagesView {
   pages: PluginPageInfo[];
 }
 
+/** 体检问题级别：error 阻断（退出码 1 / `ok:false`），warning 只提示。 */
+export type PluginLintLevel = 'error' | 'warning';
+
+export interface PluginLintIssue {
+  level: PluginLintLevel;
+  field: string;
+  message: string;
+}
+
+/** `POST /api/plugins/validate` 的结果：只读目录，不安装。 */
+export interface PluginLintReport {
+  ok: boolean;
+  id: string;
+  version: string;
+  toolCount: number;
+  pageCount: number;
+  configCount: number;
+  issues: PluginLintIssue[];
+}
+
 export interface MarketEntry {
   id: string;
   name: string;

@@ -8,6 +8,7 @@
 //! | 模块 | 职责 |
 //! | --- | --- |
 //! | [`manifest`] | 解析 / 校验 `plugin.toml`，产出 [`PluginInfo`] 与 [`ToolSpec`] |
+//! | [`lint`] | 插件清单体检：只读目录，产出 [`LintReport`]（错文件 / 漏声明 / 版本过高） |
 //! | [`abi`] | ABI 常量、权限模型、`host_call` 分发（log / kv / http / time / random_hex） |
 //! | [`runtime`] | wasmi 引擎、实例化、`lumen_invoke` 调用、guest 内存读写 |
 //! | [`host`] | [`PluginHost`]：扫描、安装、启停、卸载、工具注册、同步调用 |
@@ -75,6 +76,7 @@
 pub mod abi;
 pub mod bundle;
 pub mod host;
+pub mod lint;
 pub mod manifest;
 pub mod runtime;
 pub mod tool;
@@ -83,6 +85,7 @@ pub mod registry;
 
 pub use abi::{HOST_ERR, HOST_NEED_CAPACITY, MAX_RESULT_BYTES};
 pub use host::{is_plugin_tool, PluginHost};
+pub use lint::{lint_dir, LintIssue, LintLevel, LintReport};
 pub use manifest::{PluginConfigField, PluginManifest, PluginToolDecl, CONFIG_KINDS};
 pub use registry::{RegistryEntry, RegistryIndex};
 pub use runtime::{build_engine, LoadedPlugin, DEFAULT_CALL_TIMEOUT, FUEL_PER_CALL};

@@ -169,6 +169,14 @@ check "$("$BIN" plugin config-set cfgdemo bogus=1 --data-dir "$DATA_DIR" 2>&1 | 
 check "$("$BIN" plugin config-set cfgdemo mode=slow --data-dir "$DATA_DIR" 2>&1 | grep -c '需要 select')" "1" "CLI 按类型校验枚举"
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/nope/config" | grep -q '404' && ok "未知插件配置 404" || bad "未知插件配置未 404"
 
+# 插件清单体检：只读目录，不安装、不建库；接口与 CLI 共用同一套规则
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/validate" -H 'content-type: application/json' \
+  -d '{"dir":"plugins/cfgdemo"}' | json 'd["ok"] is True and all(i["level"] == "warning" for i in d["issues"])')" \
+  "True" "插件清单体检：cfgdemo 只有警告"
+check "$(curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$BASE/plugins/validate" \
+  -H 'content-type: application/json' -d '{"dir":"plugins/absent-plugin"}')" "400" "体检不存在的目录 400"
+check "$("$BIN" plugin validate "$CFG_DIR" 2>/dev/null | grep -c '工具')" "1" "CLI 插件清单体检"
+
 # 插件市场：仓库索引 → 摘要/最低版本校验 → 安装
 MKT_REPO="$DATA_DIR/market-repo"
 mkdir -p "$MKT_REPO/hello" "$MKT_REPO/future"

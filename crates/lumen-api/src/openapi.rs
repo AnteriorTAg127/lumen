@@ -537,6 +537,13 @@ pub fn routes() -> Vec<Route> {
             "扫描插件目录",
             false,
         ),
+        (
+            "POST",
+            "/api/plugins/validate",
+            "plugins",
+            "插件清单体检",
+            false,
+        ),
         ("POST", "/api/plugins/install", "plugins", "安装插件", false),
         (
             "POST",

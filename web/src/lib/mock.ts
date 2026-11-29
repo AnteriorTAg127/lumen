@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, BlockDetails, PluginBundle, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, BlockDetails, PluginBundle, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -279,5 +279,21 @@ export const mock = {
     find(db.plugins, id, '插件');
     db.pluginConfig = { ...(db.pluginConfig ?? {}), [id]: values };
     return clone({ id, values });
+  },
+  validatePlugin: (dir: string) => {
+    const name = dir.trim().split(/[\\/]+/).filter(Boolean).at(-1);
+    if (!name) throw new Error('请填写插件目录');
+    const plugin = db.plugins.find(item => item.id === name);
+    const report: PluginLintReport = {
+      ok: true,
+      id: name,
+      version: plugin?.version ?? '0.1.0',
+      toolCount: plugin?.tools.length ?? 1,
+      pageCount: 1,
+      configCount: 2,
+      // 演示一条最常见的警告：清单声明了 wasm，目录里却没有那个文件。
+      issues: [{ level: 'warning', field: 'wasm', message: `wasm 文件 \`${name}.wasm\` 不存在（打包时漏了？）` }],
+    };
+    return clone(report);
   },
 };

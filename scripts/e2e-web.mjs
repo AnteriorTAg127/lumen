@@ -501,6 +501,10 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('宿主桥已收到过 lumen:request（data-bridge=ready）',
         !!bridge && bridge.getAttribute('data-bridge') === 'ready',
         bridge ? bridge.textContent : '没有桥状态');
+      // 反向断言：密钥只应存在宿主后端，宿主 UI（含插件配置表单）不能把它渲染进正文。
+      const leaked = (document.body.innerText || '').includes('sk-e2e-secret');
+      add('宿主页面正文不含密钥明文 sk-e2e-secret', !leaked,
+        leaked ? 'innerText 里出现了密钥字面量' : '');
       return { checks };
     })()`,
     after: async ({ cdp }) => {
@@ -531,6 +535,25 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           add('#e2e-stats 的 data-cache-hit 是数字', /^\\d+(\\.\\d+)?$/.test(hit), hit || '缺失');
           add('统计文本是「请求 N 次 · 命中率 P%」', /请求 \\d+ 次 · 命中率 \\d+(\\.\\d+)?%/.test(text(stats)),
             text(stats) || '缺失');
+          // —— 安全边界探针（#e2e-probe 由页面脚本一次写完，属性名见 e2e-web.sh 的 data-probe-*）
+          const probe = document.querySelector('#e2e-probe');
+          const attr = name => (probe ? (probe.getAttribute(name) ?? '') : '');
+          const show = name => name + '=' + (attr('data-probe-' + name) || '缺失');
+          add('#e2e-probe 三个探针都写完', attr('data-probe-done') === 'true',
+            probe ? text(probe) : '没有 #e2e-probe');
+          add('白名单外 key「secrets」被拒：probe-unsupported-ok=false',
+            attr('data-probe-unsupported-ok') === 'false', show('unsupported-ok'));
+          add('拒绝文案含「不支持的 key」',
+            attr('data-probe-unsupported-error').includes('不支持的 key'),
+            show('unsupported-error'));
+          add('config 合法请求回 ok:true（probe-config-ok=true）',
+            attr('data-probe-config-ok') === 'true', show('config-ok'));
+          add('config 回包里没有密钥明文（probe-config-has-secret=false）',
+            attr('data-probe-config-has-secret') === 'false', show('config-has-secret'));
+          add('api_key 项带 hasValue 标志（probe-config-has-value-flag=true）',
+            attr('data-probe-config-has-value-flag') === 'true', show('config-has-value-flag'));
+          add('self 合法对照回 ok:true（probe-self-ok=true）',
+            attr('data-probe-self-ok') === 'true', show('self-ok'));
           return { checks };
         })()`, 15000, contextId);
         checks.push(...(snapshot.checks ?? []));

@@ -104,6 +104,50 @@ parent → iframe: {type:'lumen:data', requestId, ok, data}
 所以密钥类配置永远不会进到插件页面里。入口校验也收紧：entry 必须 `.html` 结尾、相对路径、不含 `..`，
 页面最多 8 个、单文件 ≤ 512 KB。
 
+## 四之四、清单体检：装之前就问一次，但只回答不修
+
+AstrBot 那边踩过的坑很固定：插件作者把 `_conf_schema.json` 写漏一个 `description`、把图标/页面文件忘了打进包，
+用户装上去只看到「不可用」。它的应对是**发布前的清单校验**与一套打包约定。Lumen 借这一半，不借另一半：
+**只做体检，不自动修复**。理由很直接——体检的结论要可复现、可解释（哪条规则、哪个字段、哪句话），
+一旦自动改文件，「为什么变成这样」就没人说得清了；真要修，作者改 `plugin.toml` 比宿主猜意图可靠。
+
+分层也是 AstrBot 式的：**清单合法性**归 `PluginManifest::from_dir`（语法 / 必填 / 命名冲突 / `..` 越界，
+直接 `Err`，连 `id` 都拿不到就不谈报告），**能不能跑**归体检——后者只有对照真实目录才看得见。
+
+| 规则 | 级别 | 触发 | 为什么值得说 |
+| --- | --- | --- | --- |
+| wasm 缺失 | 警告 | `wasm` 指的文件不在目录里 | 打包漏了，装上必然 `加载失败` |
+| wasm 0 字节 | 警告 | 文件存在但为空 | 常见于 `touch` 出来的占位文件 |
+| wasm 超过 32 MiB | 错误 | `> MAX_WASM_BYTES` | 宿主会拒绝实例化，装不上 |
+| 页面 entry 不存在 | 警告 | `[[pages]]` 的 `entry` 没文件 | 界面里多一个点开就 404 的入口 |
+| 页面 html 超过 512 KiB | 错误 | `> MAX_PAGE_BYTES` | `GET /pages/{name}` 会直接 400 |
+| 密钥配置没有 `description` | 警告 | `secret = true` 且描述为空 | 用户不知道该去哪里取，密钥又不敢乱试 |
+| `min_lumen` 高于当前宿主 | 警告 | `meets_min_lumen(VERSION, min_lumen)` 为假 | 装了也不会加载（市场安装只是提前拦一次） |
+| 工具没有 `description` | 警告 | `[[tools]]` 为空描述 | 模型挑工具全靠它，等于把工具藏起来 |
+| 目录里有未声明的 `.wasm`/`.html` | 警告 | 顶层文件不在清单里 | 打包容易漏写，也提醒有残留 |
+
+| 层 | 文件 | 内容 |
+| --- | --- | --- |
+| 规则 | `crates/lumen-plugins/src/lint.rs` | `LintLevel` / `LintIssue{level,field,message}` / `LintReport{id,version,issues,tool_count,page_count,config_count}` + `ok()` / `summary()` / `to_json()`；`lint_dir` 先判目录、再 `from_dir`、最后逐条规则；**只读**，不建库、不改文件 |
+| CLI | `crates/lumen-server/src/plugin_cli.rs` | `lumen plugin validate <dir> [--json]`；在 `run_inner` 里提前处理，连数据目录都不碰；有 `error` 退出码 1，只有 `warning` 退出码 0 |
+| 接口 | `crates/lumen-api/src/routes/plugins.rs` | `POST /api/plugins/validate`，`{dir}` 支持绝对路径或相对 `data_dir`；目录不存在 400，有 `error` 仍 200 + `ok:false`（一次把问题列全比 4xx 有用） |
+| 测试 | `crates/lumen-plugins/tests/lint.rs` | 12 例：全绿、缺 wasm / 0 字节 / 超限、页面缺失、密钥无描述、`min_lumen` 过高、工具无描述、未声明文件、坏清单冒错、目录不存在 |
+| 宿主界面 | `web/src/components/settings/PluginsSettings.tsx` | 卡片「插件详情」里的「体检」按钮；`error` 红、`warning` 黄，无问题显示「清单没问题」 |
+
+实测（`lumen plugin validate`，fixture 插件 `hello`）：
+
+```text
+✓ hello 0.1.0 · 2 工具 / 1 页面 / 2 配置项
+⚠ 页面 `docs` 的 entry `docs.html` 不存在
+⚠ 配置项 `api_key` 是密钥但没有 description（用户不知道该去哪里取）
+⚠ 工具 `shout` 没有 description（模型靠它决定用不用）
+✓ 体检通过（3 项警告）
+```
+
+把 wasm 换成 40 MB 的稀疏文件后同一命令退出码 1，`✗ wasm 文件 `hello.wasm` 有 40000000 字节，超过宿主上限 32 MiB，装不上`。
+`POST /api/plugins/validate` 对 `plugins/cfgdemo` 返回 `ok:true` 且只有 warning，对不存在的目录返回 400「目录不存在：…」；
+冒烟里这三条是固定项。
+
 ## 四之二、市场：装了才校验已经太晚
 
 仓库 = 一个含 `index.json` 的目录，条目里带 `sha256`、`min_lumen`、权限与工具清单。

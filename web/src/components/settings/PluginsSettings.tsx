@@ -1,7 +1,7 @@
 import { Download, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { MarketEntry, MarketIndex, PluginConfigField, PluginConfigView, PluginInfo, PluginPageInfo } from '../../lib/types';
+import type { MarketEntry, MarketIndex, PluginConfigField, PluginConfigView, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
 import PluginConflictsPanel from './PluginConflictsPanel';
 import { PluginPage } from './PluginPage';
 import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, errorMessage, useSettingsAction, useSettingsResource } from './common';
@@ -81,6 +81,8 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
   const [loading, setLoading] = useState(false);
   const [pages, setPages] = useState<PluginPageInfo[]>([]);
   const [openPage, setOpenPage] = useState<PluginPageInfo>();
+  const [lint, setLint] = useState<PluginLintReport>();
+  const [lintError, setLintError] = useState('');
   // 页面入口不必等「插件详情」展开：一进来就把声明的页面取回来
   useEffect(() => {
     let alive = true;
@@ -97,6 +99,12 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
     catch { setPages([]); }
   };
   const item = details && details.updatedAt === plugin.updatedAt && details.enabled === plugin.enabled && details.status === plugin.status ? details : plugin;
+  // 体检只读服务端目录：不改变插件状态，结果留在卡片里给用户逐个看。
+  const runLint = async () => {
+    setLintError('');
+    try { setLint(await api.validatePlugin(item.path)); }
+    catch (error) { setLintError(errorMessage(error)); }
+  };
   return <article className="plugin-row settings-plugin">
     <div><strong>{item.name}</strong> <code>{item.version}</code><span>{item.path}</span>
       <small>{statusName(item.status)} · {item.kind.toUpperCase()} · {item.tools.length} 个工具</small></div>
@@ -113,6 +121,18 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
           <dt>安装时间</dt><dd><time dateTime={item.installedAt}>{formatTime(item.installedAt)}</time></dd>
           <dt>更新时间</dt><dd><time dateTime={item.updatedAt}>{formatTime(item.updatedAt)}</time></dd>
         </dl>
+        <h3>清单体检</h3>
+        <div className="settings-toolbar">
+          <button type="button" className="button secondary" onClick={() => void runLint()}>体检</button>
+          {lint && <small className="settings-help">{lint.ok ? (lint.issues.length ? `通过 · ${lint.issues.length} 项警告` : '通过') : `未通过 · ${lint.issues.filter(issue => issue.level === 'error').length} 个错误`}</small>}
+        </div>
+        {lintError && <p className="error-label" role="alert">{lintError}</p>}
+        {lint && (lint.issues.length === 0
+          ? <p className="settings-help">清单没问题</p>
+          : <ul className="settings-plugin-tools">{lint.issues.map(issue => <li key={`${issue.field}:${issue.message}`}>
+            <code>{issue.field}</code>
+            <p style={{ color: issue.level === 'error' ? 'var(--danger)' : 'var(--warn, #d9a03c)' }}>{issue.level === 'error' ? '✗' : '⚠'} {issue.message}</p>
+          </li>)}</ul>)}
         <h3>提供的工具</h3>{item.tools.length ? <ul className="settings-plugin-tools">{item.tools.map(tool => <li key={tool.name}><code>{tool.name}</code>{tool.description && <p>{tool.description}</p>}<small>{tool.readOnly ? '只读' : '可写'}{tool.dangerous ? ' · 敏感操作' : ''}</small></li>)}</ul> : <p className="settings-help">该插件没有提供工具。</p>}
         {item.permissions !== null && <details className="settings-disclosure"><summary>权限</summary><pre className="settings-json">{JSON.stringify(item.permissions, null, 2)}</pre></details>}
         {item.manifest !== null && <details className="settings-disclosure"><summary>清单</summary><pre className="settings-json">{JSON.stringify(item.manifest, null, 2)}</pre></details>}
