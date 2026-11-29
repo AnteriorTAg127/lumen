@@ -21,6 +21,7 @@ import { DeleteConfirmation, errorMessage, useSettingsAction, useSettingsResourc
 import { api } from '../../lib/api';
 import type { MarketIndex, PluginGrants, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
 import { CapabilityGrants } from './CapabilityGrants';
+import { HookPayloadPanel, PAYLOAD_SOURCE_LABEL, useHookPayload } from './HookPayload';
 import { DependencyGraph } from './DependencyGraph';
 import { PermissionAudit } from './PermissionAudit';
 import './plugins.css';
@@ -73,10 +74,15 @@ export function PluginsPage(): JSX.Element {
   const [graphToken, setGraphToken] = useState(0);
   const filePicker = useRef<HTMLInputElement>(null);
 
-  // 选中项跟着数据走：被卸载/扫描换了 id 之后自动落到第一个，别留空详情。
+  // 选中项跟着数据走：优先 URL 的 ?plugin=（审计页的跳转靠它），
+  // 被卸载/扫描换了 id 之后自动落到第一个，别留空详情。
   useEffect(() => {
     if (!data?.length) { setSelectedId(''); return; }
-    setSelectedId(current => data.some(plugin => plugin.id === current) ? current : data[0].id);
+    const requested = new URLSearchParams(location.search).get('plugin')?.trim() ?? '';
+    setSelectedId(current => {
+      if (requested && data.some(plugin => plugin.id === requested)) return requested;
+      return data.some(plugin => plugin.id === current) ? current : data[0].id;
+    });
   }, [data]);
 
   // 授权视图跟着插件清单走：扫描 / 启停 / 授权之后都会重取（读不到就当没有闸门信息）。
@@ -276,6 +282,8 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
   const [trialPoint, setTrialPoint] = useState('');
   const [trial, setTrial] = useState<PluginHookTryResult>();
   const [trialError, setTrialError] = useState('');
+  // 试跑载荷：默认 / 手填 JSON / 当前会话里的真实调用（三选一，面板自己管状态）。
+  const payload = useHookPayload();
 
   // 页面入口不必等用户展开任何东西：一进来就把声明的页面取回来，标题按钮直接可点。
   // 但 blocked / error 的插件宿主根本不会服务页面（回 409），这时不去请求——
@@ -301,9 +309,9 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
   };
 
   const tryHook = async (point: string) => {
-    if (trialPoint) return;
+    if (trialPoint || payload.invalid) return;
     setTrialPoint(point); setTrialError('');
-    try { setTrial(await api.tryPluginHook(plugin.id, point)); }
+    try { setTrial(await api.tryPluginHook(plugin.id, point, payload.sample(point))); }
     catch (cause) { setTrial(undefined); setTrialError(errorMessage(cause)); }
     finally { setTrialPoint(''); }
   };
@@ -350,11 +358,12 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
     <section className="plugins-block">
       <h3>钩子 <span className="plugins-count">{hookRows.length}</span></h3>
       {hookRows.length === 0 ? <p className="plugins-hint">没有声明钩子：插件只能通过自己的工具被调用。</p> : <>
+        <HookPayloadPanel ctrl={payload} hooks={hookRows.map(hook => hook.name)} last={trial}/>
         <div className="plugins-hooks">{hookRows.map(hook => <span key={hook.name} className="plugins-hook">
           <span className={`plugins-hook-badge${hook.kind === 'gate' ? ' is-gate' : ' is-notify'}`}
             title={`${hook.name} · ${hookKindName(hook.kind)}：${hook.kind === 'gate' ? '它返回 deny 时这次工具调用就被拒绝' : '它的返回值被忽略，只做通知'}`}>{hookLine(hook)}</span>
-          <button type="button" className="plugins-button is-tiny" disabled={Boolean(trialPoint)}
-            title={`用默认 payload 试跑 ${hook.name}`} aria-label={`试跑钩子 ${hook.name}`}
+          <button type="button" className="plugins-button is-tiny" disabled={Boolean(trialPoint) || payload.invalid}
+            title={payload.invalid ? '载荷还没填对：先把手填 JSON 改对' : `试跑 ${hook.name}（载荷取「载荷」区里选的那一种）`} aria-label={`试跑钩子 ${hook.name}`}
             onClick={() => void tryHook(hook.name)}>{trialPoint === hook.name ? '试跑中…' : '试跑'}</button>
         </span>)}</div>
         <div className="plugins-hook-decls">{hookRows.map(hook => <div key={hook.name} className="plugins-hook-decl">
@@ -368,11 +377,16 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
         </div>)}</div>
         <p className="plugins-hint">
           「拦截 / 通知」按钩子点推导（只有 <code>tool.before</code> 能拒绝调用），插件自己写的 <code>kind</code> 只用来对账。
-          试跑只证明它能跑通，不能证明它没有副作用。
+          试跑只执行插件的钩子：不执行真实工具，也不写审计；载荷可以手填，也可以取自当前会话里的一次真实调用。
         </p>
         {trial && <div className="plugins-trial" role="status" aria-live="polite">
           <span className={`plugins-badge${trial.allowed ? '' : ' is-warn'}`}>{trial.allowed ? 'allow' : 'deny'}</span>
           <span>{hookLabel(trial.point)} · {trial.latencyMs} ms{trial.reason ? ` · ${trial.reason}` : ''}</span>
+          <span className="plugins-trial-source">载荷来源：{PAYLOAD_SOURCE_LABEL[trial.source] ?? trial.source}{trial.payloadNote ? `（${trial.payloadNote}）` : ''}</span>
+          {trial.payloadPreview && <details className="plugins-payload-inline">
+            <summary>载荷预览（已脱敏）</summary>
+            <pre className="plugins-payload-preview">{trial.payloadPreview}</pre>
+          </details>}
           {trial.error && <p className="error-label">{trial.error}</p>}
         </div>}
         {trialError && <p className="error-label" role="alert">{trialError}</p>}

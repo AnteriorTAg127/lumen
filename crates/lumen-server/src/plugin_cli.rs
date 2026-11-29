@@ -250,14 +250,27 @@ pub enum PageAction {
 pub enum HooksAction {
     /// 列出插件声明的钩子（名字 + 中文说明）
     List { id: String },
-    /// 用默认 payload（或 --payload 指定的 JSON）调一次钩子，打印结果与耗时
+    /// 用真实调用（或默认 payload）当样本调一次钩子，打印结果、耗时与载荷
+    ///
+    /// 载荷来源三选一（互斥）：`--payload` 手填 JSON 优先；`--from-audit`
+    /// 从一条 `kind=tool` 的审批记录重建；`--from-session` 从会话消息里取
+    /// 最近一次工具调用。都不给就用写死的默认载荷。
     Try {
         id: String,
         /// 钩子点，例如 tool.before / turn.after
         point: String,
-        /// 覆盖默认 payload 的 JSON（通常要带 query 要用的字段）
+        /// 手填 payload 的 JSON（最高优先级）
         #[arg(long, value_name = "JSON")]
         payload: Option<String>,
+        /// 从审计记录取样：`lumen audit list` 里的 id（只读该记录）
+        #[arg(long, value_name = "ID")]
+        from_audit: Option<i64>,
+        /// 从会话取样：取该会话里最近一次工具调用
+        #[arg(long, value_name = "SESSION_ID")]
+        from_session: Option<String>,
+        /// 只和 --from-session 一起用：挑哪个工具（缺省取最近一次任意工具调用）
+        #[arg(long, value_name = "NAME")]
+        tool: Option<String>,
     },
 }
 
@@ -633,7 +646,24 @@ fn run_page(config: &AppConfig, action: PageAction) -> std::result::Result<(), S
 fn run_hooks(config: &AppConfig, action: HooksAction) -> std::result::Result<(), String> {
     match action {
         HooksAction::List { id } => run_hooks_list(config, &id),
-        HooksAction::Try { id, point, payload } => run_hooks_try(config, &id, &point, payload),
+        HooksAction::Try {
+            id,
+            point,
+            payload,
+            from_audit,
+            from_session,
+            tool,
+        } => run_hooks_try(
+            config,
+            &id,
+            &point,
+            SampleArgs {
+                payload,
+                from_audit,
+                from_session,
+                tool,
+            },
+        ),
     }
 }
 
@@ -792,7 +822,7 @@ fn run_hooks_try(
     config: &AppConfig,
     id: &str,
     point: &str,
-    payload: Option<String>,
+    sample_args: SampleArgs,
 ) -> std::result::Result<(), String> {
     let (manifest, _dir) = load_plugin(config, id)?;
     let hook = HookPoint::parse(point)
@@ -800,12 +830,13 @@ fn run_hooks_try(
     if !manifest.hook_subscribed(hook.as_str()) {
         return Err(missing_hook_message(&manifest, hook.as_str()));
     }
-    let args = match payload {
-        Some(raw) => {
-            serde_json::from_str(&raw).map_err(|e| format!("--payload 不是合法 JSON：{e}"))?
-        }
-        None => default_hook_payload(hook),
-    };
+    let request = sample_args.into_request()?;
+    if request.needs_store() && !config.db_path().exists() {
+        return Err(format!(
+            "取样要读本机的 Lumen 数据库，但 {} 不存在；先启动一次 Lumen，或改用 --payload",
+            config.db_path().display()
+        ));
+    }
 
     let temp = std::env::temp_dir().join(format!("lumen-hooks-try-{}", std::process::id()));
     if temp.exists() {
@@ -825,9 +856,31 @@ fn run_hooks_try(
         .enable_all()
         .build()
         .map_err(|e| format!("创建运行时失败：{e}"))?;
+
+    // 取样只读用户库：只在真要取样时打开（默认载荷不需要碰用户数据目录），
+    // 读完立刻关掉——试跑的 wasm 依旧跑在一次性临时库里。
+    let user_store = match request.needs_store() {
+        true => Some(
+            lumen_store::Store::open(config.db_path())
+                .map_err(|e| format!("打开数据库失败（{e}）；取样要读会话与审计记录"))?,
+        ),
+        false => None,
+    };
+    let sampled = runtime
+        .block_on(lumen_agent::hooks::sample(
+            user_store.as_ref(),
+            hook,
+            request,
+        ))
+        .map_err(|e| format!("取样失败：{e}"))?;
+    drop(user_store);
+
     runtime.block_on(host.scan()).map_err(|e| e.to_string())?;
 
     println!("{} · {}", manifest.id, hook.as_str());
+    println!("  载荷来源：{}（{}）", sampled.source.label(), sampled.note);
+    println!("  payload: {}", sampled.preview);
+    let args = sampled.payload;
     let started = std::time::Instant::now();
     let outcome = host.call_hook(&manifest.id, hook.as_str(), args);
     let elapsed = started.elapsed().as_millis();
@@ -872,18 +925,31 @@ fn hook_label(name: &str) -> &str {
     }
 }
 
-/// 试跑的默认 payload：按点名前缀构造，与宿主真实调用时的字段同形。
-fn default_hook_payload(point: HookPoint) -> serde_json::Value {
-    let name = point.as_str();
-    if name.starts_with("turn.") {
-        serde_json::json!({ "hook": name, "sessionId": "cli", "userText": "hello" })
-    } else {
-        serde_json::json!({
-            "hook": name,
-            "tool": "time_now",
-            "arguments": {},
-            "sessionId": "cli"
-        })
+/// `plugin hooks try` 的三种取样参数（互斥，由 [`SampleArgs::into_request`] 把关）。
+struct SampleArgs {
+    payload: Option<String>,
+    from_audit: Option<i64>,
+    from_session: Option<String>,
+    tool: Option<String>,
+}
+
+impl SampleArgs {
+    /// 收成一个取样请求；两种来源同时给时直接报错「只能选一种取样方式」。
+    fn into_request(self) -> std::result::Result<lumen_agent::hooks::SampleRequest, String> {
+        let payload = match self.payload {
+            Some(raw) => Some(
+                serde_json::from_str(&raw).map_err(|e| format!("--payload 不是合法 JSON：{e}"))?,
+            ),
+            None => None,
+        };
+        let request = lumen_agent::hooks::SampleRequest {
+            payload,
+            from_audit: self.from_audit,
+            from_session: self.from_session,
+            tool: self.tool,
+        };
+        request.validate()?;
+        Ok(request)
     }
 }
 

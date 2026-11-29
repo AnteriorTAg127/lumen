@@ -27,6 +27,8 @@ pub fn router() -> Router<Arc<AppState>> {
         // 斜杠指令：`/hello` 这类不进模型的快捷方式（AstrBot「Star 注册命令」）
         .route("/commands", get(list_commands))
         .route("/plugins/scan", post(scan_plugins))
+        // 试跑取样用：会话里最近几次真实工具调用（只读消息表）
+        .route("/plugins/hook-calls", get(list_hook_calls))
         .route("/plugins/validate", post(validate_plugin_dir))
         .route("/plugins/export", get(export_plugins))
         .route("/plugins/import", post(import_plugins))
@@ -279,10 +281,32 @@ async fn ensure_pages_available(state: &AppState, id: &str) -> ApiResult<()> {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HookTryBody {
-    /// 覆盖默认 payload；缺省时按钩子点构造（见 `default_hook_payload`）。
+    /// 手填 JSON：最高优先级，原样发送（和 `--payload` 一致）。
     #[serde(default)]
     pub payload: Option<Value>,
+    /// 从审计记录取样：`approval_events.id`（和 `--from-audit` 一致）。
+    #[serde(default)]
+    pub from_audit_id: Option<i64>,
+    /// 从会话取样：会话 id（和 `--from-session` 一致）。
+    #[serde(default)]
+    pub from_session_id: Option<String>,
+    /// 只和 `fromSessionId` 一起用：挑哪个工具（缺省取最近一次任意工具调用）。
+    #[serde(default)]
+    pub tool_name: Option<String>,
+}
+
+impl HookTryBody {
+    /// 三种来源在此收成一个请求结构；互斥校验在 `lumen_agent::hooks` 里。
+    fn sample_request(self) -> lumen_agent::hooks::SampleRequest {
+        lumen_agent::hooks::SampleRequest {
+            payload: self.payload,
+            from_audit: self.from_audit_id,
+            from_session: self.from_session_id,
+            tool: self.tool_name,
+        }
+    }
 }
 
 /// 列出插件声明的钩子：`{id, hooks: [{name, label, title, kind, description, reads, writes}]}`。
@@ -338,9 +362,15 @@ async fn try_plugin_hook(
             parsed.as_str(),
         )));
     }
-    let args = body
-        .and_then(|Json(body)| body.payload)
-        .unwrap_or_else(|| default_hook_payload(parsed));
+    // 取样：手填 JSON > 审计记录 > 会话历史 > 默认载荷（三者互斥，见 SampleRequest::validate）。
+    // 取样只读库，不写审计、不执行工具——试跑依旧只回答「这段代码拿到这份载荷会怎么判」。
+    let request = body
+        .map(|Json(body)| body.sample_request())
+        .unwrap_or_default();
+    let sampled = lumen_agent::hooks::sample(Some(&state.store), parsed, request)
+        .await
+        .map_err(ApiError::bad_request)?;
+    let args = sampled.payload;
 
     let started = std::time::Instant::now();
     let host = state.plugins.clone();
@@ -388,7 +418,53 @@ async fn try_plugin_hook(
         "latencyMs": latency,
         "raw": raw,
         "error": error,
+        // 这次试跑用的是哪种载荷、长什么样（脱敏后）：前端与 CLI 都靠它说清「重放的是哪条」。
+        "source": sampled.source.as_str(),
+        "payloadPreview": sampled.preview,
+        "payloadNote": sampled.note,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookCallsQuery {
+    /// 会话 id（页面只用「当前会话」，不接受任意输入框）。
+    pub session_id: String,
+    /// 最多几条，默认 5，夹到 1..=20。
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// 会话里最近几次工具调用，按工具名去重、保留最新一次。
+///
+/// 给「试跑」的取样选择用：契约只带 `toolName`，所以按工具去重后「点哪条 = 重放哪条」。
+/// 只读消息表；参数预览和试跑同一套脱敏规则，截到 300 字符。
+async fn list_hook_calls(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HookCallsQuery>,
+) -> ApiResult<Json<Value>> {
+    if query.session_id.trim().is_empty() {
+        return Err(ApiError::bad_request("sessionId 不能为空"));
+    }
+    let limit = query.limit.unwrap_or(5).clamp(1, 20);
+    let calls = lumen_agent::hooks::recent_tool_calls(&state.store, &query.session_id, limit)
+        .await
+        .map_err(ApiError::bad_request)?;
+    let items: Vec<Value> = calls
+        .iter()
+        .map(|hit| {
+            json!({
+                "tool": hit.tool,
+                "callId": hit.call_id,
+                "messageSeq": hit.message_seq,
+                "at": hit.at,
+                "preview": hit.preview(),
+            })
+        })
+        .collect();
+    Ok(Json(
+        json!({ "sessionId": query.session_id, "calls": items }),
+    ))
 }
 
 /// 插件没有声明该钩子时的 400 文案（与 `call_hook` 的说法一致）。
@@ -403,21 +479,6 @@ fn missing_hook_message(manifest: &lumen_plugins::PluginManifest, hook: &str) ->
         "插件 `{}` 没有声明钩子 `{hook}`；已声明：{declared}",
         manifest.id
     )
-}
-
-/// 试跑的默认 payload：与宿主真实调用同形，作者不用先编一份 JSON。
-fn default_hook_payload(point: HookPoint) -> Value {
-    let name = point.as_str();
-    if name.starts_with("turn.") {
-        json!({ "hook": name, "sessionId": "cli", "userText": "hello" })
-    } else {
-        json!({
-            "hook": name,
-            "tool": "time_now",
-            "arguments": {},
-            "sessionId": "cli"
-        })
-    }
 }
 
 /// 按字符截断，超了补省略号。

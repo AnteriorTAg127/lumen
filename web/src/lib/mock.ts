@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -274,6 +274,31 @@ const allAuditEvents = (): ApprovalAuditEvent[] => {
 const bucketTotal = (bucket: ApprovalAuditBucket): number =>
   bucket.allow + bucket.deny + bucket.always + bucket.grant + bucket.revoke + bucket.auto;
 
+/** 会话里最近的工具调用：与后端 `recent_tool_calls` 同规则（倒序、按工具名去重）。 */
+function mockHookCalls(sessionId: string, limit: number): PluginHookCall[] {
+  const calls: PluginHookCall[] = [];
+  for (const message of [...(db.messages[sessionId] ?? [])].reverse()) {
+    for (const call of [...message.toolCalls].reverse()) {
+      if (calls.some(item => item.tool === call.name) || calls.length >= limit) continue;
+      calls.push({
+        tool: call.name,
+        callId: call.id,
+        messageSeq: message.seq,
+        at: message.createdAt,
+        preview: redactMock(call.arguments || '{}').slice(0, 300),
+      });
+    }
+  }
+  return calls;
+}
+
+/** mock 里的脱敏只需要「别把演示用的密钥原样打出来」：与后端同名的三条规则各来一份。 */
+function redactMock(text: string): string {
+  return text
+    .replace(/sk-[A-Za-z0-9_-]{4,}/g, 'sk-••••')
+    .replace(/((?:api[_-]?key|access[_-]?token|key|token)=)[^&\s"'<>,}\]]+/gi, '$1••••');
+}
+
 export const mock = {
   meta: (): Meta => ({ name: 'lumen', version: '0.1.0 (Mock)', features: { wasmPlugins: true, contextManagement: true },
     counts: { sessions: db.sessions.length, memories: db.memory.length, plugins: db.plugins.length, providers: db.providers.length }, toolCount: tools().length }),
@@ -365,17 +390,38 @@ export const mock = {
   },
   toolLogs: mockLogs, stats, sessionStats, cancel: mockCancel, approvals: mockApprovals, decideApproval: mockResolve,
   /** 统一审批日志：插件授权来自演示状态，工具审批给两条固定样例。 */
-  audit: (options: { kind?: 'tool' | 'plugin'; sessionId?: string; subject?: string; limit?: number } = {}): ApprovalAuditEvent[] => allAuditEvents()
+  audit: (options: { kind?: 'tool' | 'plugin'; sessionId?: string; subject?: string; since?: string; limit?: number } = {}): ApprovalAuditEvent[] => allAuditEvents()
     .filter(event => !options.kind || event.kind === options.kind)
     .filter(event => !options.sessionId || event.sessionId === options.sessionId)
     .filter(event => !options.subject || event.subject === options.subject)
+    .filter(event => !options.since || event.at >= options.since)
     .slice(0, options.limit ?? 100),
+  /** 导出离线副本：和线上一样带 BOM、CRLF、5000 条上限与截断标记。 */
+  auditExport: (options: { kind?: 'tool' | 'plugin'; action?: string; sessionId?: string; subject?: string; since?: string } = {}, format: 'json' | 'csv' = 'json'): { blob: Blob; truncated: boolean } => {
+    const all = allAuditEvents()
+      .filter(event => !options.kind || event.kind === options.kind)
+      .filter(event => !options.action || event.action === options.action)
+      .filter(event => !options.sessionId || event.sessionId === options.sessionId)
+      .filter(event => !options.subject || event.subject === options.subject)
+      .filter(event => !options.since || event.at >= options.since);
+    const items = all.slice(0, 5000);
+    const truncated = all.length > 5000;
+    if (format === 'json') {
+      const filter = { kind: options.kind ?? null, action: options.action ?? null, subject: options.subject ?? null, sessionId: options.sessionId ?? null, since: options.since ?? null };
+      return { blob: new Blob([JSON.stringify({ generatedAt: date(), filter, items }, null, 2)], { type: 'application/json' }), truncated };
+    }
+    const escaping = (value: string) => /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+    const lines = ['\uFEFFat,kind,subject,action,actor,sessionId,note'];
+    for (const item of items) lines.push([item.at, item.kind, item.subject, item.action, item.actor, item.sessionId ?? '', item.note ?? ''].map(escaping).join(','));
+    return { blob: new Blob([`${lines.join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8' }), truncated };
+  },
   /** 聚合视图的离线版：和 `lumen-store::audit_rollup` 同样的形状与排序。 */
-  auditSummary: (options: { kind?: 'tool' | 'plugin'; subject?: string; sessionId?: string; days?: number } = {}): ApprovalAuditRollup => {
+  auditSummary: (options: { kind?: 'tool' | 'plugin'; subject?: string; sessionId?: string; since?: string; days?: number } = {}): ApprovalAuditRollup => {
     const events = allAuditEvents()
       .filter(event => !options.kind || event.kind === options.kind)
       .filter(event => !options.sessionId || event.sessionId === options.sessionId)
-      .filter(event => !options.subject || event.subject === options.subject);
+      .filter(event => !options.subject || event.subject === options.subject)
+      .filter(event => !options.since || event.at >= options.since);
     const buckets = new Map<string, ApprovalAuditBucket>();
     for (const event of events) {
       const bucket = buckets.get(event.subject) ?? {
@@ -389,8 +435,12 @@ export const mock = {
     const bySubject = [...buckets.values()]
       .sort((left, right) => bucketTotal(right) - bucketTotal(left) || left.subject.localeCompare(right.subject))
       .slice(0, 100);
-    const days = Math.min(90, Math.max(1, options.days ?? 14));
     const today = new Date();
+    const start = options.since ? new Date(`${options.since.slice(0, 10)}T00:00:00Z`) : null;
+    const span = start && !Number.isNaN(start.getTime())
+      ? Math.min(90, Math.floor((Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()) - start.getTime()) / 86_400_000) + 1)
+      : Math.min(90, Math.max(1, options.days ?? 14));
+    const days = Math.max(1, span);
     const byDay = Array.from({ length: days }, (_, index) => {
       const point = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - (days - 1 - index)));
       const day = point.toISOString().slice(0, 10);
@@ -653,11 +703,25 @@ export const mock = {
     return clone(report);
   },
   /** 离线演示：不执行 wasm，按钩子点给一个稳定的 allow / deny 结果。 */
-  tryPluginHook: (id: string, point: string, payload?: Record<string, unknown>): PluginHookTryResult => {
+  tryPluginHook: (id: string, point: string, input: PluginHookTryInput = {}): PluginHookTryResult => {
     const hooks = normalizePlugin(clone(find(db.plugins, id, '插件'))).hooks ?? [];
     if (!hooks.includes(point)) throw new Error(`插件 \`${id}\` 没有声明钩子 \`${point}\``);
+    const source: PluginHookTryResult['source'] = input.payload !== undefined ? 'payload' : input.fromSessionId ? 'session' : 'default';
+    const sessionCall = input.fromSessionId ? mockHookCalls(input.fromSessionId, 5).find(call => !input.toolName || call.tool === input.toolName) : undefined;
+    if (input.fromSessionId && !sessionCall) throw new Error('没有找到最近的工具调用：先在对话里真跑一次再来取样');
+    const payload = input.payload ?? (point.startsWith('turn.')
+      ? { hook: point, sessionId: input.fromSessionId ?? 'cli', userText: 'hello' }
+      : {
+          hook: point,
+          tool: sessionCall?.tool ?? 'time_now',
+          arguments: sessionCall ? JSON.parse(sessionCall.preview) as Json : {},
+          sessionId: input.fromSessionId ?? 'cli',
+        });
     const allowed = point !== 'tool.before';
-    const reason = allowed ? null : `mock：${payload ? '自定义 payload' : '默认 payload'} 命中 before 钩子`;
+    const reason = allowed ? null : `mock：${source === 'payload' ? '手填 JSON' : source === 'session' ? '会话里的真实调用' : '默认载荷'} 命中 before 钩子`;
+    const note = source === 'session'
+      ? `会话 ${(input.fromSessionId ?? '').slice(0, 8)} · 工具 ${sessionCall?.tool ?? ''} · 消息 m${String(sessionCall?.messageSeq ?? 0).padStart(5, '0')}`
+      : source === 'payload' ? '手填 JSON（mock 不回显原文，只给结构）' : '默认载荷：写死的 time_now / 空参数';
     return clone({
       plugin: id,
       point,
@@ -667,6 +731,14 @@ export const mock = {
       latencyMs: 3,
       raw: JSON.stringify(allowed ? { action: 'allow' } : { action: 'deny', reason }),
       error: null,
+      source,
+      payloadPreview: redactMock(JSON.stringify(payload)).slice(0, 2000),
+      payloadNote: note,
     });
+  },
+  /** 离线演示：从本地会话消息里挑工具调用，按工具名去重后取最近几次。 */
+  pluginHookCalls: (sessionId: string, limit = 5): PluginHookCallsView => {
+    requireSession(sessionId);
+    return clone({ sessionId, calls: mockHookCalls(sessionId, limit) });
   },
 };

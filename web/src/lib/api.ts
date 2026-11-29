@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketIndex, MarketInstallResult, Persona, PersonaInput, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView,
+  InstallOrderResult, MarketIndex, MarketInstallResult, Persona, PersonaInput, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView,
   Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -286,21 +286,40 @@ export const api = {
   pluginConfigVersion: (id: string, file: string) => via(() => get<PluginConfigVersionView>(`/plugins/${segment(id)}/config/history/${segment(file)}`), () => mock.pluginConfigVersion(id, file)),
   rollbackPluginConfig: (id: string, file: string) => via(() => post<PluginConfigRollback>(`/plugins/${segment(id)}/config/rollback`, { file }), () => mock.rollbackPluginConfig(id, file)),
   validatePlugin: (dir: string) => via(() => post<PluginLintReport>('/plugins/validate', { dir }), () => mock.validatePlugin(dir)),
-  /** 试跑一次钩子：payload 缺省时由后端按钩子点构造，不用先编 JSON。 */
-  tryPluginHook: (id: string, point: string, payload?: Record<string, unknown>) => via(
-    () => post<PluginHookTryResult>(`/plugins/${segment(id)}/hooks/${segment(point)}/try`, payload ? { payload } : {}),
-    () => mock.tryPluginHook(id, point, payload),
+  /** 试跑一次钩子：三种取样方式互斥；都不给就用后端按钩子点构造的默认载荷。 */
+  tryPluginHook: (id: string, point: string, input: PluginHookTryInput = {}) => {
+    const body: Record<string, unknown> = {};
+    if (input.payload !== undefined) body.payload = input.payload;
+    if (input.fromSessionId) body.fromSessionId = input.fromSessionId;
+    if (input.toolName) body.toolName = input.toolName;
+    return via(
+      () => post<PluginHookTryResult>(`/plugins/${segment(id)}/hooks/${segment(point)}/try`, body),
+      () => mock.tryPluginHook(id, point, input),
+    );
+  },
+  /** 会话里最近几次真实工具调用：试跑取样选择用（只读消息表）。 */
+  pluginHookCalls: (sessionId: string, limit = 5) => via(
+    () => get<PluginHookCallsView>(`/plugins/hook-calls?sessionId=${encodeURIComponent(sessionId)}&limit=${limit}`),
+    () => mock.pluginHookCalls(sessionId, limit),
   ),
   approvals: () => via(() => get<ApprovalRequest[]>('/approvals'), mock.approvals),
   /** 统一审批日志（工具审批 + 插件授权），倒序、只读；kind 省略表示全部。 */
-  audit: (options: { kind?: 'tool' | 'plugin'; sessionId?: string; subject?: string; limit?: number } = {}) => via(
-    () => get<ApprovalAuditEvent[]>(`/audit${query({ kind: options.kind, sessionId: options.sessionId, subject: options.subject, limit: options.limit })}`),
+  audit: (options: { kind?: 'tool' | 'plugin'; sessionId?: string; subject?: string; since?: string; limit?: number } = {}) => via(
+    () => get<ApprovalAuditEvent[]>(`/audit${query({ kind: options.kind, sessionId: options.sessionId, subject: options.subject, since: options.since, limit: options.limit })}`),
     () => mock.audit(options),
   ),
-  /** 聚合视图：按对象 / 按天 / 合计；`days` 只影响按天窗口。 */
-  auditSummary: (options: { kind?: 'tool' | 'plugin'; subject?: string; sessionId?: string; days?: number } = {}) => via(
-    () => get<ApprovalAuditRollup>(`/audit/summary${query({ kind: options.kind, subject: options.subject, sessionId: options.sessionId, days: options.days })}`),
+  /** 聚合视图：按对象 / 按天 / 合计；`since` 优先于 `days`，只影响按天窗口。 */
+  auditSummary: (options: { kind?: 'tool' | 'plugin'; subject?: string; sessionId?: string; since?: string; days?: number } = {}) => via(
+    () => get<ApprovalAuditRollup>(`/audit/summary${query({ kind: options.kind, subject: options.subject, sessionId: options.sessionId, since: options.since, days: options.days })}`),
     () => mock.auditSummary(options),
+  ),
+  /** 导出当前过滤条件下的审计记录；CSV 带 BOM，后端最多给 5000 条。 */
+  auditExport: (options: { kind?: 'tool' | 'plugin'; action?: string; sessionId?: string; subject?: string; since?: string } = {}, format: 'json' | 'csv' = 'json') => via(
+    async () => {
+      const response = await request('GET', `/audit/export${query({ format, kind: options.kind, action: options.action, sessionId: options.sessionId, subject: options.subject, since: options.since })}`);
+      return { blob: await response.blob(), truncated: response.headers.get('x-lumen-truncated') === '1' };
+    },
+    () => mock.auditExport(options, format),
   ),
   decideApproval: (id: string, decision: ApprovalInputDecision) => via(() => post<ApprovalResult>(`/approvals/${segment(id)}`, { decision }), () => mock.decideApproval(id, decision)),
   // 技能是磁盘上的 SKILL.md，没有离线副本可回放：这里全部直连后端，不进 mock 分支。

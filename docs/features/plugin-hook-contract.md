@@ -134,12 +134,86 @@ lint 报一条 `⚠ 钩子的 kind·reads·writes 与实际能力不符`，加�
 
 ## 五、和「试跑」的关系
 
-插件页的「试跑」会用一份默认 payload 调一次钩子，告诉你它能不能跑通、返回了什么、花了多少毫秒。
-它能证明的只有**能跑通**：插件没崩、返回的是合法 JSON、当前权限够用。
+试跑（插件页的「试跑」按钮 / `lumen plugin hooks try <id> <point>` / `POST /api/plugins/{id}/hooks/{point}/try`）
+真的执行一次插件自己的钩子，告诉你它能不能跑通、返回了什么、花了多少毫秒。
+它能证明的只有**这一个载荷能跑通**：插件没崩、返回的是合法 JSON、当前权限够用。
 
-**它不能证明这个钩子没有副作用。** 试跑只发一次固定 payload（工具名 `time_now`、空参数、
-会话 `cli`），插件完全可以在别的参数、别的会话、第 N 次调用时才动手；
+**它不能证明这个钩子没有副作用。** 插件完全可以在别的参数、别的会话、第 N 次调用时才动手；
 `turn.before` 的 `note` 也只会在真实回合里进入上下文。把「试跑通过」当成「安全」会误判。
+
+## 试跑的真实载荷
+
+0.35.0 之前试跑只会发一份写死的 payload（工具名 `time_now`、空参数、会话 `cli`），
+所以它只能证明「能跑通」。现在三种取样方式都拿**真实存在过的数据**当样本，
+用来复现「这一次调用被拒了 / 这个钩子崩了」。
+
+### 三种取样来源
+
+| 来源 | CLI | HTTP body | 页面 | 样本从哪来 |
+| --- | --- | --- | --- | --- |
+| `payload` 手填 JSON | `--payload '<json>'` | `payload`（任意 JSON 对象） | 「载荷」区 → 手填 JSON | 你自己写的整份载荷，**原样发送、不补字段** |
+| `audit` 审计记录 | `--from-audit <id>` | `fromAuditId` | 暂未开放入口（CLI / API 可用） | `approval_events` 里一条 `kind=tool` 的记录：`subject` 是工具名，`meta.arguments` 是参数 |
+| `session` 会话历史 | `--from-session <session_id> [--tool <name>]` | `fromSessionId` + 可选 `toolName` | 「载荷」区 → 当前会话里的真实调用 | 该会话**最近一次**该工具调用的 `Message.tool_calls[].arguments` 原文；不给 `--tool` 就取最近一次任意工具调用 |
+| `default` 默认载荷 | 都不给 | body 省略或 `{}` | 「载荷」区 → 默认载荷 | 保持老行为：`tool.*` 是 `time_now` + `{}` + `cli`，`turn.*` 是 `hello` |
+
+优先级：`payload` > `audit` > `session` > `default`。三种来源**互斥**，
+同时给两种会直接报错，不会悄悄挑一个：
+
+```
+只能选一种取样方式，收到 2 种：payload（手填 JSON） / fromAuditId（审计记录） / fromSessionId（会话历史）
+```
+
+工具名只能配会话取样（`--tool` 必须跟 `--from-session`），单独给会被拒；
+`--from-session ''`（空会话 id）也会被拒。
+
+### 各种取样的真实形状
+
+- **会话取样**按钩子点分别取：`tool.before` / `tool.after` 取工具调用的参数原文；
+  `turn.before` 取该会话最近一条用户消息的文本（截 2000 字符）；`turn.after` 取最近一条助手消息的预览（截 200 字符）。
+  `tool.after` 还会去找 `tool_call_id` 对得上的那条结果消息，把 `result.isError` / `result.preview` 填实；
+  找不到就留空并在 `payloadNote` 里说明。
+  > 0.35.0 的工具调用存在 `Message.tool_calls`（`ToolCall { id, name, arguments }`，`arguments` 是 JSON 文本），
+  > 不是 `ContentPart::ToolCall`；取样读的就是这份原文，所以 `arguments` 与历史逐字段一致。
+- **审计取样**用记录里的工具名 + 参数重建同样的 `{"hook","tool","arguments","sessionId"}`。
+  两条限制写死在这里，不伪造：
+  - 只有 0.35.0 起写的审批记录带 `arguments`（≤ 4000 字节；超了只留 `argumentsBytes` + `argumentsTruncated`），
+    老记录只有工具名，取不到就明确报错让你换 `--from-session` 或手填；
+  - 审计记录是**工具审批**，没有回合文本，所以 `turn.*` 不接受 `--from-audit`；
+    而且审计里没有工具结果，`tool.after` 从审计取样时 `result.preview` 只能是空。
+- **页面**不提供任意 session id 输入框：只认 URL 的 `?session=`（其次 `localStorage` 里的当前会话），
+  列表取该会话最近 5 次工具调用（按工具名去重、保留最新一次），选哪条就重放哪条。
+
+### 脱敏规则
+
+`payloadPreview`（HTTP 响应 / CLI 的 `payload:` 行 / 页面的「载荷预览」）最多 **2000 字符**，
+超出按字符截断并补 `…`，并且先过一遍脱敏：
+
+| 命中 | 处理 |
+| --- | --- |
+| `sk-` 开头的令牌 | 整段换成 `sk-••••` |
+| `key=` / `token=`（含 `api_key=`、`access_token=`，大小写不敏感） | `=` 后面的值换成 `••••`，到 `&`、空白、引号、`}`、`]` 为止 |
+| JSON 字段名是 `key` / `*_key` / `apikey`，或含 `token` / `secret` / `password` / `authorization` | 整个值换成 `••••`（对象、数组也一样） |
+
+脱敏只作用于**展示**：真正发给插件钩子的载荷保持原文，否则「重放」就不是重放了。
+会话列表接口 `GET /api/plugins/hook-calls?sessionId=…&limit=5` 的参数预览用同一套规则，截到 300 字符。
+
+### 试跑不做什么
+
+- **不执行真实工具**，只把载荷喂给插件的钩子（`op = "hook"`）；`allow` 就是 allow，没有副作用；
+- **不写审计**、不改消息表、不动会话：取样只发 `SELECT`（`approval_events` / `messages`），
+  不插入任何行；CLI 里的 wasm 宿主仍跑在临时数据目录里，本机数据库只用来看样本
+  （以读写连接打开、顺带跑幂等迁移，但没有写入业务数据）；
+- `turn.before` 返回的 `note` 不会进入任何上下文，`turn.after` 也不会真的结束回合。
+
+CLI 的样子：
+
+```console
+$ lumen plugin hooks try hello tool.before --from-session 3f1c9a2e-…
+hello · tool.before
+  载荷来源：会话历史（会话 3f1c9a2e · 工具 time_now · 消息 m00002）
+  payload: {"hook":"tool.before","tool":"time_now","arguments":{"timezone":"Asia/Shanghai"},"sessionId":"3f1c9a2e-…"}
+  allow（1 ms）
+```
 
 ## 六、透明度不是安全边界
 
@@ -166,8 +240,9 @@ lint 报一条 `⚠ 钩子的 kind·reads·writes 与实际能力不符`，加�
 - `lumen-server` 的 `plugin hooks list`（`crates/lumen-server/src/plugin_cli.rs`）只打印
   `name` 与 `label`，读不到 `description` / `reads` / `writes`；它有自己的本地 `hook_label`，
   不走 HTTP。要补齐得改 CLI 与它的测试。
-- 「试跑」的 payload 是写死的：没有让用户填参数，也没有「用真实会话重放」的入口，
-  所以它天然只能证明「能跑通」。
+- 「试跑」现在能重放真实载荷，但仍然**不执行工具、也不写审计**：它验证的是钩子对这份载荷的反应，
+  验证不了「这次工具调用会不会真的出问题」。审计取样也只对 0.35.0 起写的审批记录有效（更早的记录没存参数），
+  插件页也还没做「按审计记录试跑」的入口（只有 CLI / HTTP 有）。
 - `turn.before` 的 `deny` 语义（本插件本轮不参与）在名词上容易和 `tool.before` 的否决混淆，
   文档只能解释，改语义会破坏既有插件。
 - `reads` 白名单（8 个字段）里没有 `assistantPreview`：`turn.after` 拿得到回复预览，

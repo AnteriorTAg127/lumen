@@ -1241,13 +1241,27 @@ async fn record_tool_approval(
         ApprovalDecision::AlwaysAllow => ("always", "总是允许（本会话后续不再询问）"),
         ApprovalDecision::Deny => ("deny", "拒绝（含审批超时或主动停止）"),
     };
-    let meta = serde_json::json!({
-        "tool": tool,
-        "callId": call.id,
-        "approvalId": approval_id,
-        "mode": "ask",
-    })
-    .to_string();
+    // 参数也记一份：`plugin hooks try --from-audit` 靠它把审批还原成一次调用。
+    // 太大就只记字节数 + 截断标记，取样时明确拒绝（半份参数重放只会骗自己）。
+    let (arguments, arguments_bytes, arguments_truncated) =
+        crate::hooks::audit_arguments(&call.args());
+    let mut meta = serde_json::Map::new();
+    meta.insert("tool".to_string(), serde_json::json!(tool));
+    meta.insert("callId".to_string(), serde_json::json!(call.id));
+    meta.insert("approvalId".to_string(), serde_json::json!(approval_id));
+    meta.insert("mode".to_string(), serde_json::json!("ask"));
+    meta.insert(
+        "argumentsBytes".to_string(),
+        serde_json::json!(arguments_bytes),
+    );
+    meta.insert(
+        "argumentsTruncated".to_string(),
+        serde_json::json!(arguments_truncated),
+    );
+    if let Some(arguments) = arguments {
+        meta.insert("arguments".to_string(), arguments);
+    }
+    let meta = serde_json::Value::Object(meta).to_string();
     let event = NewAuditEvent::new("tool", tool, action)
         .session(session_id)
         .note(note)

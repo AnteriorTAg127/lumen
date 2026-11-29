@@ -157,6 +157,10 @@
 .plugins-hook-chip.is-none { font-family: inherit; color: var(--dim); }
 .plugins-trial { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; color: var(--body); font-size: 12px; }
 .plugins-trial p { margin: 0; flex-basis: 100%; }
+.plugins-trial-source { flex-basis: 100%; color: var(--muted); font-size: 11.5px; }
+.plugins-payload-inline { flex-basis: 100%; }
+.plugins-payload-inline > summary { cursor: pointer; color: var(--muted); font-size: 11.5px; }
+.plugins-payload-inline > .plugins-payload-preview { margin-top: 5px; }
 
 .plugins-pages { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .plugins-pages li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; background: color-mix(in srgb, var(--field), transparent 45%); }
@@ -353,4 +357,43 @@
   .grants-name { grid-area: name; } .grants-badge { grid-area: badge; justify-self: end; }
   .grants-hint { grid-area: hint; }
   .grants-row .plugins-button { grid-area: action; justify-self: start; }
+}
+
+/* 钩子试跑的载荷面板：折叠时给来源，展开后选手填 / 会话取样 */
+.plugins-payload {
+  margin: 8px 0 2px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px;
+  background: color-mix(in srgb, var(--field), transparent 55%);
+}
+.plugins-payload > summary {
+  cursor: pointer; color: var(--body); font-size: 12px; line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.plugins-payload[open] > summary { color: var(--text); margin-bottom: 7px; }
+.plugins-payload-body { display: grid; gap: 7px; }
+.plugins-payload-modes { display: flex; flex-wrap: wrap; gap: 10px; }
+.plugins-payload-modes label,
+.plugins-payload-calls label {
+  display: flex; align-items: center; gap: 5px; color: var(--body); font-size: 11.5px; cursor: pointer;
+}
+.plugins-payload-modes input,
+.plugins-payload-calls input { accent-color: var(--violet); }
+.plugins-payload-modes label:has(input:disabled) { color: var(--dim); cursor: not-allowed; }
+.plugins-payload-text {
+  width: 100%; box-sizing: border-box; padding: 8px; resize: vertical;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
+  color: var(--text); font: 11.5px/1.55 var(--mono);
+}
+.plugins-payload-text:focus-visible { outline: 1px solid color-mix(in srgb, var(--violet) 60%, var(--line)); }
+.plugins-payload-session { display: grid; gap: 6px; }
+.plugins-payload-calls { display: grid; gap: 4px; }
+.plugins-payload-calls small {
+  min-width: 0; color: var(--muted); font-family: var(--mono); font-size: 10.5px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.plugins-payload-calls code { font-size: 11px; color: var(--text); }
+.plugins-payload-last { display: grid; gap: 4px; }
+.plugins-payload-preview {
+  overflow: auto; margin: 0; padding: 8px; max-height: 200px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
+  color: var(--muted); font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
 }

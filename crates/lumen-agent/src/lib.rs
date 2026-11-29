@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 pub mod approvals;
 pub mod context;
 pub mod governance;
+pub mod hooks;
 pub mod knowledge;
 pub mod memory;
 pub mod prompt;

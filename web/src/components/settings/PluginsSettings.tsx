@@ -2,6 +2,7 @@ import { Download, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
 import type { InstallOrderResult, Json, MarketEntry, MarketIndex, MarketSignature, PluginConfigField, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import { HookPayloadPanel, PAYLOAD_SOURCE_LABEL, useHookPayload } from '../../pages/plugins/HookPayload';
 import PluginConflictsPanel from './PluginConflictsPanel';
 import { Modal } from '../Modal';
 import { PluginPage } from './PluginPage';
@@ -159,6 +160,8 @@ function PluginItem({ plugin, versions, busy, onToggle, onDelete }: { plugin: Pl
   const [trialPoint, setTrialPoint] = useState('');
   const [trial, setTrial] = useState<PluginHookTryResult>();
   const [trialError, setTrialError] = useState('');
+  // 试跑载荷：默认 / 手填 JSON / 当前会话里的真实调用；校验不过就禁用「试跑」。
+  const payload = useHookPayload();
   // 页面入口不必等「插件详情」展开：一进来就把声明的页面取回来。
   // blocked / error 的插件宿主不服务页面（回 409），不去请求以免控制台多一条失败记录。
   useEffect(() => {
@@ -198,9 +201,9 @@ function PluginItem({ plugin, versions, busy, onToggle, onDelete }: { plugin: Pl
     catch (error) { setLintError(errorMessage(error)); }
   };
   const tryHook = async (point: string) => {
-    if (trialPoint) return;
+    if (trialPoint || payload.invalid) return;
     setTrialPoint(point); setTrialError('');
-    try { setTrial(await api.tryPluginHook(item.id, point)); }
+    try { setTrial(await api.tryPluginHook(item.id, point, payload.sample(point))); }
     catch (error) { setTrial(undefined); setTrialError(errorMessage(error)); }
     finally { setTrialPoint(''); }
   };
@@ -245,11 +248,12 @@ function PluginItem({ plugin, versions, busy, onToggle, onDelete }: { plugin: Pl
         <h3>提供的工具</h3>{item.tools.length ? <ul className="settings-plugin-tools">{item.tools.map(tool => <li key={tool.name}><code>{tool.name}</code>{tool.description && <p>{tool.description}</p>}<small>{tool.readOnly ? '只读' : '可写'}{tool.dangerous ? ' · 敏感操作' : ''}</small></li>)}</ul> : <p className="settings-help">该插件没有提供工具。</p>}
         {hookRows.length > 0 && <>
           <h3>钩子</h3>
+          <HookPayloadPanel ctrl={payload} hooks={hookRows.map(hook => hook.name)} last={trial}/>
           <div className="plugin-hooks">{hookRows.map(hook => <span key={hook.name}>
             <span className={`plugin-hooks-badge settings-tag${hook.kind === 'gate' ? ' is-gate' : ' is-notify'}`}
               title={`${hook.name} · ${hookDetailLine(hook)}${hook.description ? ` · ${hook.description}` : ''}`}>{hookLine(hook)}</span>
-            <button type="button" className="button secondary" disabled={Boolean(trialPoint)}
-              title={`用默认 payload 试跑 ${hook.name}`} aria-label={`试跑 ${hook.name}`}
+            <button type="button" className="button secondary" disabled={Boolean(trialPoint) || payload.invalid}
+              title={payload.invalid ? '载荷还没填对：先把手填 JSON 改对' : `试跑 ${hook.name}（载荷取上面「载荷」区里选的那一种）`} aria-label={`试跑 ${hook.name}`}
               onClick={() => void tryHook(hook.name)}>{trialPoint === hook.name ? '试跑中…' : '试跑'}</button>
           </span>)}</div>
           {hookRows.some(hook => hook.description) && <p className="settings-help">
@@ -257,12 +261,14 @@ function PluginItem({ plugin, versions, busy, onToggle, onDelete }: { plugin: Pl
           </p>}
           <p className="plugin-hooks-note settings-help">
             「拦截 / 通知」按钩子点推导（只有 <code>tool.before</code> 能拒绝调用）；
-            试跑只证明它能跑通，不能证明它没有副作用。
+            试跑只执行插件的钩子：不执行真实工具，也不写审计；载荷可以手填，也可以取自当前会话里的一次真实调用。
           </p>
           {trial && <div className="plugin-hook-try" role="status" aria-live="polite">
             <span className={`settings-tag${trial.allowed ? '' : ' warn'}`}>{trial.allowed ? 'allow' : 'deny'}</span>{' '}
             <span>{hookLabel(trial.point)} · {trial.latencyMs} ms{trial.reason ? ` · ${trial.reason}` : ''}</span>
+            <span className="settings-help">载荷来源：{PAYLOAD_SOURCE_LABEL[trial.source] ?? trial.source}{trial.payloadNote ? `（${trial.payloadNote}）` : ''}</span>
             {trial.error && <p className="error-label">{trial.error}</p>}
+            {trial.payloadPreview && <details className="settings-disclosure"><summary>载荷预览（已脱敏）</summary><pre className="settings-json">{trial.payloadPreview}</pre></details>}
             {trial.raw && <details className="settings-disclosure"><summary>原始返回</summary><pre className="settings-json">{trial.raw}</pre></details>}
           </div>}
           {trialError && <p className="error-label" role="alert">{trialError}</p>}

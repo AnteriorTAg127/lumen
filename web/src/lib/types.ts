@@ -238,6 +238,12 @@ export interface ApprovalAuditTotals {
   lastAt: IsoUtc | null;
 }
 
+/** 导出接口的前端结果：blob 直接喂给下载链接，truncated 对应响应头。 */
+export interface ApprovalAuditExport {
+  blob: Blob;
+  truncated: boolean;
+}
+
 export interface ApprovalAuditRollup {
   bySubject: ApprovalAuditBucket[];
   byDay: ApprovalAuditDay[];
@@ -360,6 +366,17 @@ export interface PluginHookInfo extends PluginHookDetail {
   label: string;
 }
 
+/** 试跑的载荷来源：手填 JSON（最高优先级）/ 审计记录 / 会话历史 / 默认载荷。 */
+export type PluginHookPayloadSource = 'payload' | 'audit' | 'session' | 'default';
+
+/** 试跑取样：三种来源互斥，`payload` 优先。 */
+export interface PluginHookTryInput {
+  payload?: Json;
+  fromSessionId?: string;
+  /** 只和 `fromSessionId` 一起用；缺省取最近一次任意工具调用。 */
+  toolName?: string;
+}
+
 /** `POST /api/plugins/{id}/hooks/{point}/try`：真的执行一次钩子，把结果摊给作者。 */
 export interface PluginHookTryResult {
   plugin: string;
@@ -372,6 +389,27 @@ export interface PluginHookTryResult {
   /** 插件返回的 JSON 文本，服务端截断到 2000 字符。 */
   raw: string | null;
   error: string | null;
+  /** 这次用的是哪种载荷。 */
+  source: PluginHookPayloadSource;
+  /** 实际发给钩子的载荷（脱敏后，服务端截断到 2000 字符）。 */
+  payloadPreview: string;
+  /** 取样出处：会话 abc12345 · 工具 time_now · 消息 m00002 / 审计记录 12（脱敏后为空串时也有说明）。 */
+  payloadNote: string;
+}
+
+/** `GET /api/plugins/hook-calls`：会话里最近几次真实工具调用（按工具名去重，保留最新一次）。 */
+export interface PluginHookCall {
+  tool: string;
+  callId: string;
+  messageSeq: number;
+  at: IsoUtc;
+  /** 参数预览：与试跑同一套脱敏规则，截到 300 字符。 */
+  preview: string;
+}
+
+export interface PluginHookCallsView {
+  sessionId: string;
+  calls: PluginHookCall[];
 }
 
 export interface PluginBundlePlugin {
