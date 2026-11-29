@@ -19,9 +19,9 @@
 | --- | --- | --- |
 | `cargo fmt --check` | 允许失败 | **必须通过** |
 | `cargo clippy --all-targets -D warnings` | 允许失败 | **必须通过** |
-| `cargo test --workspace` | 必须通过 | 必须通过（基线 456 用例） |
+| `cargo test --workspace` | 必须通过 | 必须通过（基线 463 用例） |
 | `tsc --noEmit` | 只在本机跑 | CI 独立 job，**必须通过** |
-| `scripts/smoke.sh` | 只在本机跑 | CI 独立 job（274 项断言），**必须通过** |
+| `scripts/smoke.sh` | 只在本机跑 | CI 独立 job（278 项断言），**必须通过** |
 | `scripts/e2e-web.sh` | 只在本机跑（需 chromium） | 真实浏览器（CDP + headless Chromium）断言 19 页（独立插件页 `/plugins`、聊天页 `/`、`/skills`、`/models`、`/traces`、`/stats`、`/knowledge` 与设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于）共 158 项并截图，不进 CI |
 | wasm 插件构建 | 允许失败 | **必须通过** |
 | 覆盖率 | 无 | 生成 `lcov`，报告进 PR summary（阈值暂不强制） |
@@ -92,7 +92,7 @@
 - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
 - `cargo test --workspace` 全绿，含事件快照；
 - `pnpm exec tsc --noEmit` 与 `pnpm build` 通过；
-- `scripts/smoke.sh` 通过（≥ 274 项）；
+- `scripts/smoke.sh` 通过（≥ 278 项）；
 - `scripts/bench.sh` 能产出表格，`docs/bench.md` 入库；
 - CI 六个 job 全绿（其中 `bench` 与 `coverage` 允许慢，但不允许红）。
 

@@ -881,9 +881,10 @@ text-kit = "*"
 
 - **算顺序**：`lumen plugin deps <id>` 打依赖树（遇到环标 `↻` 并停止展开）；`POST /api/plugins/install-order` 预览「按什么顺序装」，同层按 id 字典序排，保证同样的仓库每次给出同一份顺序；
 - **拦缺失**：依赖没装或版本不够，插件照旧出现在列表里，但 `status` 是 `error`、`lastError` 写明「缺少依赖 `base-tools >=0.2.0`（当前未安装）」——不静默降级，也不阻塞其它插件；
+- **找环**：`GET /api/plugins/graph` 与 `lumen plugin graph` 给出同一张图——节点、边、拓扑序、**所有环**（`cycles` 里是一条条闭环路径，如 `a → b → a`，自依赖是 `a → a`）与缺失清单；环上的插件不加载（`status` 是 `error`，`lastError` 为「检测到依赖环：a → b → a」），`lumen plugin graph` 此时退出码 1；
 - **拒半装**：`lumen plugin install` 若装完发现依赖不满足，会把刚落的目录回滚删掉再报错，不留一个永远加载不起来的插件。
 
-设置页的插件详情会逐条显示依赖是 `✓` 还是 `✗ 未安装`；市场里依赖没满足的条目给「缺依赖」标并禁用安装按钮。
+设置页的插件详情会逐条显示依赖是 `✓` 还是 `✗ 未安装`；市场里依赖没满足的条目给「缺依赖」标并禁用安装按钮。插件页的「依赖关系」卡片把整张图画出来：按拓扑序分层的方块 + 箭头，环上的节点与边用危险色标红并列出闭环路径，缺依赖列在卡片底部。
 
 ---
 
@@ -1027,6 +1028,12 @@ lumen plugin page export hello overview --out -     # `-` 表示打到标准输�
 
 插件市场就是一个含 `index.json` 的目录（`lumen plugin index <dir>` 生成）。索引里记着每个插件的
 wasm SHA-256、权限、工具与 `min_lumen`，安装前逐项核对：
+
+条目把 `permissions`（能力）、`pages`（界面名）、`hooks`（钩子）、`tools`（工具数）与 `dependencies`
+一起摊开，面板用徽标标出**可访问网络**（红）/ 可写本地键值 / 写日志 / 读时间。
+申请了 `http` 的条目还多一行警示：「安装后它可以请求任意 http(s) 地址，包括 127.0.0.1 和内网。」
+点「安装 / 升级」时先弹一层「该插件会访问网络」确认（列出能力与页面数，按钮「仍要安装」/「取消」）；
+没申请网络的插件照旧一步装完。
 
 ```
 插件 → 市场：填仓库目录 → 读取索引 → 点「安装」
@@ -1336,7 +1343,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **274 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **278 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 19 页（独立插件页 `/plugins`、聊天页 `/`、`/skills`、`/models`、`/traces`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于）做 **158 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
@@ -1347,7 +1354,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（274 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（278 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |
