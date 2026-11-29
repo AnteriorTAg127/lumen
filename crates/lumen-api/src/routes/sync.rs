@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use lumen_agent::sync::{ImportOptions, ImportResult, SyncExport, SYNC_SCHEMA};
+use lumen_agent::sync::{ImportOptions, ImportResult, PluginStateImport, SyncExport, SYNC_SCHEMA};
 use lumen_core::models::devices::{SyncBundle, SyncConflict};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -29,6 +29,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/sync/conflicts", get(list_conflicts))
         .route("/sync/conflicts/{id}/resolve", post(resolve_conflict))
         .route("/sync/push", post(push))
+        .route("/sync/plugin-state/export", post(plugin_export))
+        .route("/sync/plugin-state/import", post(plugin_import))
+        .route("/sync/plugin-state/push", post(plugin_push))
         .route("/sync/info", get(info))
         .layer(DefaultBodyLimit::max(MAX_IMPORT_BODY))
 }
@@ -196,4 +199,86 @@ async fn resolve_conflict(
         .resolve_sync_conflict(&id, &body.resolution)
         .await?;
     Ok(Json(conflict))
+}
+
+// ---------------------------------------------------------------------------
+// 插件状态：同一条加密通道，`kind = "plugin-state"`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginExportBody {
+    /// 给定时用该已配对设备的共享密钥封装（对端才能解）。
+    #[serde(default)]
+    peer_id: Option<String>,
+    /// 默认 false：密钥类配置挖掉，只在 `redacted` 里留键名。
+    #[serde(default)]
+    include_secrets: bool,
+}
+
+async fn plugin_export(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PluginExportBody>,
+) -> ApiResult<Json<Value>> {
+    let result = state
+        .sync
+        .export_plugin_state(
+            &state.plugins,
+            body.peer_id.as_deref(),
+            body.include_secrets,
+        )
+        .await?;
+    Ok(Json(json!({
+        "sealedBase64": base64::engine::general_purpose::STANDARD.encode(&result.sealed),
+        "plugins": result.plugins,
+        "redacted": result.redacted,
+        "peer": result.peer,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginImportBody {
+    sealed_base64: String,
+    /// 只报告会发生什么，不落盘。默认 false。
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn plugin_import(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PluginImportBody>,
+) -> ApiResult<Json<PluginStateImport>> {
+    let raw = body.sealed_base64.trim();
+    let raw = raw
+        .split_once("base64,")
+        .map(|(_, tail)| tail)
+        .unwrap_or(raw);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw.as_bytes())
+        .map_err(|err| ApiError::bad_request(format!("同步包不是合法的 base64：{err}")))?;
+    let result = state
+        .sync
+        .import_plugin_state(&state.plugins, &bytes, body.dry_run)
+        .await?;
+    Ok(Json(result))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginPushBody {
+    device_id: String,
+    #[serde(default)]
+    include_secrets: bool,
+}
+
+async fn plugin_push(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PluginPushBody>,
+) -> ApiResult<Json<Value>> {
+    let result = state
+        .sync
+        .push_plugin_state(&state.plugins, &body.device_id, body.include_secrets)
+        .await?;
+    Ok(Json(result))
 }

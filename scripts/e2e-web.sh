@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走五个页面做 DOM 断言。
+# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走十一个页面做 DOM 断言。
 #
 # 用法：
 #   bash scripts/e2e-web.sh
@@ -51,7 +51,7 @@ done
 curl -fsS "$BASE/health" >/dev/null || { echo "服务没起来，日志：" >&2; tail -40 "$DATA_DIR/server.log" >&2; exit 1; }
 
 # ---------- 播种 ----------
-say "播种：提供商 / 技能 / 一轮会话"
+say "播种：提供商 / 技能 / 会话 / 人设 / Prompt 模板"
 PROVIDERS=$(curl -fsS "$BASE/providers")
 printf '%s' "$PROVIDERS" | grep -q '"id":"prov_mock"' && ok "内置 mock 提供商存在" || die "没有 prov_mock，无法离线播种"
 
@@ -78,6 +78,37 @@ curl -fsS "$BASE/traces?limit=5" | json 'len(d["items"]) >= 1' | grep -q True \
   && ok "GET /traces 有记录" || die "trace 没有落库"
 curl -fsS "$BASE/stats?days=7" | json '"lifetime" in d' | grep -q True \
   && ok "GET /stats 有 lifetime" || die "stats 缺少 lifetime"
+
+# 设置页的人设 / Prompt 模板面板：各播种一条，断言列表与详情不是空态。
+PERSONA_BODY=$(python3 - <<'PY'
+import json
+print(json.dumps({
+    "name": "E2E 人设",
+    "description": "端到端播种的人设",
+    "systemPrompt": "你是 E2E 助手：先给结论，再补细节。",
+    "temperature": 0.5,
+}, ensure_ascii=False))
+PY
+)
+curl -fsS -X POST "$BASE/personas" -H 'content-type: application/json' --data-binary "$PERSONA_BODY" >"$DATA_DIR/persona.json"
+grep -q '"name":"E2E 人设"' "$DATA_DIR/persona.json" \
+  && ok "写入人设 E2E 人设" || die "写入人设失败：$(cat "$DATA_DIR/persona.json")"
+curl -fsS "$BASE/personas" | json '"E2E 人设" in [p["name"] for p in d]' | grep -q True \
+  && ok "GET /personas 可见 E2E 人设" || die "人设没有落库"
+
+TEMPLATE_BODY=$(python3 - <<'PY'
+import json
+print(json.dumps({
+    "name": "e2e-prompt",
+    "content": "你是 E2E 助手，回答保持简短，先给结论再补细节。",
+}, ensure_ascii=False))
+PY
+)
+curl -fsS -X POST "$BASE/prompt-templates" -H 'content-type: application/json' --data-binary "$TEMPLATE_BODY" >"$DATA_DIR/template.json"
+grep -q '"name":"e2e-prompt"' "$DATA_DIR/template.json" \
+  && ok "写入 Prompt 模板 e2e-prompt（v1）" || die "写入模板失败：$(cat "$DATA_DIR/template.json")"
+curl -fsS "$BASE/prompt-templates" | json '"e2e-prompt" in [v["name"] for v in d["versions"]]' | grep -q True \
+  && ok "GET /prompt-templates 可见 e2e-prompt" || die "模板没有落库"
 
 # 带配置与页面的插件：设置页的「插件配置」表单与「示例页面」iframe 都靠它
 PLUGIN_DIR="$DATA_DIR/plugins/e2edemo"
@@ -143,7 +174,7 @@ curl -fsS -X POST "$BASE/plugins/scan" | grep -q '"id":"e2edemo"' && ok "扫描�
 printf '\n\033[1m播种：通过 %d 项，失败 %d 项\033[0m\n' "$PASS" "$FAIL"
 
 # ---------- 浏览器 ----------
-say "真实浏览器：七个页面"
+say "真实浏览器：十一个页面"
 CHROME_ARGS=(--base "$BASE_URL" --out "$OUT")
 [[ -n "${CHROME_BIN:-}" ]] && CHROME_ARGS+=(--chrome "$CHROME_BIN")
 set +e

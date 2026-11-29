@@ -207,7 +207,7 @@ async function pollChecks(cdp, expression, timeout = 15000) {
   }
 }
 
-// ---------- 五个页面的断言 ----------
+// ---------- 十一个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
 const pageChecks = (providerName) => [
   {
@@ -335,6 +335,87 @@ const pageChecks = (providerName) => [
       add('.network-grid 渲染', !!grid);
       const probe = [...document.querySelectorAll('button')].find(node => (node.textContent || '').includes('测一次'));
       add('有「测一次」按钮', !!probe);
+      return { checks };
+    })()`,
+  },
+  {
+    key: 'settings-providers',
+    path: '/settings',
+    title: '设置页 · 提供商',
+    expression: `(() => {
+      const text = () => document.body.innerText.replace(/\\s+/g, ' ');
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '提供商');
+      add('设置页有「提供商」选项卡', !!tab);
+      if (tab && !tab.classList.contains('selected')) tab.click();
+      const cards = [...document.querySelectorAll('.provider-list button')].filter(node => node.querySelector('strong'));
+      const names = cards.map(node => (node.textContent || '').trim());
+      add('提供商列表 ≥ 1 张卡片', cards.length >= 1, names.join(' / ') || '没有卡片');
+      add('正文含 Mock 提供商', text().includes('Mock'), text().includes('Mock') ? 'Lumen Mock' : '没有 Mock 字样');
+      add('编辑区渲染「协议类型」与保存按钮', text().includes('协议类型')
+        && [...document.querySelectorAll('button')].some(node => (node.textContent || '').includes('保存')), '');
+      return { checks };
+    })()`,
+  },
+  {
+    key: 'settings-personas',
+    path: '/settings',
+    title: '设置页 · 人设',
+    expression: `(() => {
+      const text = () => document.body.innerText.replace(/\\s+/g, ' ');
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '人设');
+      add('设置页有「人设」选项卡', !!tab);
+      if (tab && !tab.classList.contains('selected')) tab.click();
+      add('正文含「人设列表」', text().includes('人设列表'));
+      const cards = [...document.querySelectorAll('.provider-list button')].filter(node => node.querySelector('strong'));
+      const names = cards.map(node => (node.textContent || '').trim());
+      add('列表含内置 Lumen 与播种的 E2E 人设',
+        names.some(name => name.includes('Lumen')) && names.some(name => name.includes('E2E 人设')),
+        names.join(' / ') || '列表为空');
+      const create = [...document.querySelectorAll('.provider-list button')].find(node => /新建|添加/.test(node.textContent || ''));
+      add('出现「新建 / 添加人设」按钮', !!create, create ? (create.textContent || '').trim() : '没有按钮');
+      return { checks };
+    })()`,
+  },
+  {
+    key: 'settings-prompts',
+    path: '/settings',
+    title: '设置页 · Prompt 模板',
+    expression: `(() => {
+      const text = () => document.body.innerText.replace(/\\s+/g, ' ');
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === 'Prompt 模板');
+      add('设置页有「Prompt 模板」选项卡', !!tab);
+      if (tab && !tab.classList.contains('selected')) tab.click();
+      add('.prompt-settings 渲染', !!document.querySelector('.prompt-settings'));
+      add('正文含「Prompt 模板」', text().includes('Prompt 模板'));
+      const names = [...document.querySelectorAll('.prompt-settings nav button')].map(node => (node.textContent || '').trim());
+      add('模板列表含播种模板 e2e-prompt', names.includes('e2e-prompt'), names.join(' / ') || '模板列表为空');
+      const selects = document.querySelectorAll('.prompt-detail select');
+      add('详情区渲染版本 / 发布下拉', selects.length >= 1, \`\${selects.length} 个 select\`);
+      return { checks };
+    })()`,
+  },
+  {
+    key: 'settings-about',
+    path: '/settings',
+    title: '设置页 · 关于',
+    expression: `(() => {
+      const text = () => document.body.innerText.replace(/\\s+/g, ' ');
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '关于');
+      add('设置页有「关于」选项卡', !!tab);
+      if (tab && !tab.classList.contains('selected')) tab.click();
+      add('正文含「Lumen」', text().includes('Lumen'));
+      const version = (text().match(/\\d+\\.\\d+\\.\\d+/) || [''])[0];
+      add('正文含版本号 x.y.z', /\\d+\\.\\d+\\.\\d+/.test(text()), version || '没找到版本号');
+      add('渲染服务端信息', text().includes('服务端') && text().includes('提供商'),
+        version ? \`服务端 \${version}\` : '服务端信息未渲染');
       return { checks };
     })()`,
   },

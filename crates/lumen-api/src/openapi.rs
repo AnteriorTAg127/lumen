@@ -582,6 +582,27 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         (
+            "POST",
+            "/api/sync/plugin-state/export",
+            "sync",
+            "导出插件状态（启用情况 + 配置，密钥默认挖掉）",
+            false,
+        ),
+        (
+            "POST",
+            "/api/sync/plugin-state/import",
+            "sync",
+            "导入插件状态（只对齐已安装插件，支持预演）",
+            false,
+        ),
+        (
+            "POST",
+            "/api/sync/plugin-state/push",
+            "sync",
+            "按设备直推插件状态（现导现推，不落盘）",
+            false,
+        ),
+        (
             "GET",
             "/api/tools",
             "tools",

@@ -5,7 +5,7 @@
 //! 「重载插件」或重启才会生效。
 
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use lumen_core::config::AppConfig;
@@ -53,6 +53,12 @@ pub enum PluginAction {
     Disable { id: String },
     /// 只校验不安装：清单、wasm、权限、工具
     Verify { path: PathBuf },
+    /// 插件自带的页面：列出声明、把 html 导出到文件
+    #[command(name = "page")]
+    Page {
+        #[command(subcommand)]
+        action: PageAction,
+    },
     /// 读取插件的配置项声明与当前值
     #[command(name = "config-get", visible_alias = "config")]
     ConfigGet { id: String },
@@ -79,6 +85,12 @@ pub enum PluginAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// 插件状态的设备同步包：导出 / 导入（与协作页的同步同一套封装）
+    #[command(name = "sync")]
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
+    },
     /// 扫描目录生成仓库索引 index.json
     Index {
         /// 仓库目录（每个含 plugin.toml 的子目录算一个插件）
@@ -89,6 +101,44 @@ pub enum PluginAction {
         /// 仓库名，默认取目录名
         #[arg(long)]
         name: Option<String>,
+    },
+}
+
+/// `lumen plugin sync ...` 的动作。
+#[derive(Debug, Subcommand)]
+pub enum SyncAction {
+    /// 导出插件状态同步包（base64，含设备 id 与包类型）
+    Export {
+        /// 输出文件；`-` 表示标准输出
+        #[arg(long, value_name = "FILE", default_value = "-")]
+        out: String,
+        /// 连密钥一起导出（默认抹掉 secret 字段）
+        #[arg(long)]
+        secrets: bool,
+    },
+    /// 导入插件状态同步包
+    Import {
+        /// 包文件（base64 文本）；`-` 表示标准输入
+        path: String,
+        /// 只看会做什么，不落盘
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+/// `lumen plugin page ...` 的动作。
+#[derive(Debug, Subcommand)]
+pub enum PageAction {
+    /// 列出插件声明页面的名字、标题、入口与文件大小
+    List { id: String },
+    /// 把页面 html 写到文件；`--out -` 打印到标准输出
+    Export {
+        id: String,
+        /// 清单里 `[[pages]]` 的 name
+        name: String,
+        /// 输出文件；`-` 表示标准输出
+        #[arg(long, value_name = "FILE")]
+        out: String,
     },
 }
 
@@ -128,11 +178,120 @@ fn run_inner(action: PluginAction, data_dir: Option<PathBuf>) -> std::result::Re
 
     let config = AppConfig::resolve(data_dir, None).map_err(|e| e.to_string())?;
     config.ensure_dirs().map_err(|e| e.to_string())?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("创建运行时失败：{e}"))?;
-    runtime.block_on(async move { dispatch(action, &config).await })
+    match action {
+        // 页面读取只碰插件目录，也不建库：服务在跑时照样能导。
+        PluginAction::Page { action } => run_page(&config, action),
+        other => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("创建运行时失败：{e}"))?;
+            runtime.block_on(async move { dispatch(other, &config).await })
+        }
+    }
+}
+
+/// `lumen plugin page ...`：只读插件目录里的 html，不建库；服务在跑时也能用。
+fn run_page(config: &AppConfig, action: PageAction) -> std::result::Result<(), String> {
+    match action {
+        PageAction::List { id } => {
+            let (manifest, dir) = load_plugin(config, &id)?;
+            if manifest.pages.is_empty() {
+                println!("· {} 没有声明页面", manifest.name);
+                return Ok(());
+            }
+            println!("{} 的页面（{}）", manifest.name, dir.display());
+            println!("{:<20} {:<20} {:<24} 大小", "名字", "标题", "入口");
+            for page in &manifest.pages {
+                let size = match resolve_page_path(&dir, &page.entry) {
+                    Ok(path) => std::fs::metadata(&path)
+                        .map(|meta| format!("{} 字节", meta.len()))
+                        .unwrap_or_else(|e| format!("不可用（{e}）")),
+                    Err(err) => format!("不可用（{err}）"),
+                };
+                println!(
+                    "{:<20} {:<20} {:<24} {size}",
+                    page.name, page.title, page.entry
+                );
+            }
+            println!("共 {} 个页面", manifest.pages.len());
+            Ok(())
+        }
+        PageAction::Export { id, name, out } => {
+            let (manifest, dir) = load_plugin(config, &id)?;
+            // 页面名只是标识；带路径分隔符或 `..` 的一律按越界拒，别让它伪装成「没有这个页面」。
+            if name.contains('/') || name.contains('\\') || name.contains("..") {
+                return Err(format!("页面路径越界：`{name}`"));
+            }
+            let page = manifest
+                .pages
+                .iter()
+                .find(|page| page.name == name)
+                .ok_or_else(|| missing_page(&manifest, &name))?;
+            let path = resolve_page_path(&dir, &page.entry)?;
+            let html = std::fs::read(&path).map_err(|e| format!("读取页面失败：{e}"))?;
+            if out == "-" {
+                let mut stdout = std::io::stdout();
+                stdout
+                    .write_all(&html)
+                    .and_then(|()| stdout.flush())
+                    .map_err(|e| format!("写标准输出失败：{e}"))?;
+            } else {
+                std::fs::write(&out, &html).map_err(|e| format!("写 {out} 失败：{e}"))?;
+                println!(
+                    "✓ 已导出 {} 的页面 {}（{} 字节）→ {out}",
+                    manifest.id,
+                    page.name,
+                    html.len()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 页面不存在时的文案：顺手列出可用页面，用户不用再敲一次 `page list`。
+fn missing_page(manifest: &PluginManifest, name: &str) -> String {
+    let available: Vec<&str> = manifest
+        .pages
+        .iter()
+        .map(|page| page.name.as_str())
+        .collect();
+    format!(
+        "插件 `{}` 没有页面 `{name}`；可用：{}",
+        manifest.id,
+        if available.is_empty() {
+            "（无）".to_string()
+        } else {
+            available.join(", ")
+        }
+    )
+}
+
+/// 解析页面文件，并做与 HTTP 接口同款的安全检查：必须以 `.html` 结尾、非绝对路径、
+/// 不含 `..`，canonicalize 之后仍在插件目录内，且不超过 `MAX_PAGE_BYTES`。
+fn resolve_page_path(dir: &Path, entry: &str) -> std::result::Result<PathBuf, String> {
+    let relative = Path::new(entry);
+    let escapes = relative
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir));
+    if !entry.ends_with(".html") || relative.is_absolute() || entry.contains("..") || escapes {
+        return Err(format!("页面路径越界：`{entry}`"));
+    }
+    let root = std::fs::canonicalize(dir).map_err(|e| format!("插件目录不可用：{e}"))?;
+    let canonical =
+        std::fs::canonicalize(root.join(relative)).map_err(|e| format!("页面文件不可用：{e}"))?;
+    if !canonical.starts_with(&root) {
+        return Err(format!("页面路径越界：`{entry}`"));
+    }
+    let meta = std::fs::metadata(&canonical).map_err(|e| format!("页面文件不可用：{e}"))?;
+    if meta.len() > lumen_plugins::manifest::MAX_PAGE_BYTES {
+        return Err(format!(
+            "页面超过 {} KB 上限",
+            lumen_plugins::manifest::MAX_PAGE_BYTES / 1024
+        ));
+    }
+    Ok(canonical)
 }
 
 fn load_plugin(
@@ -188,6 +347,10 @@ fn coerce_value(kind: &str, raw: &str) -> std::result::Result<serde_json::Value,
 
 async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Result<(), String> {
     let store = lumen_store::Store::open(config.db_path()).map_err(|e| e.to_string())?;
+    let sync = lumen_agent::sync::SyncService::new(
+        std::sync::Arc::new(store.clone()),
+        std::sync::Arc::new(config.clone()),
+    );
     let host = PluginHost::new(store, config.clone()).map_err(|e| e.to_string())?;
     // 先扫描一次，让「已装但库里没有」的目录也能被 list/info 看到。
     let _ = host.scan().await;
@@ -533,6 +696,79 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
                 println!("（--dry-run：没有写入任何东西）");
             }
             Ok(())
+        }
+        PluginAction::Page { .. } => unreachable!("page 已在 run_inner 里提前处理"),
+        PluginAction::Sync { action } => {
+            use base64::Engine as _;
+            let seal = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+            let unseal = |text: &str| -> std::result::Result<Vec<u8>, String> {
+                let raw = text.trim();
+                let raw = raw
+                    .split_once("base64,")
+                    .map(|(_, tail)| tail)
+                    .unwrap_or(raw);
+                base64::engine::general_purpose::STANDARD
+                    .decode(raw.as_bytes())
+                    .map_err(|err| format!("同步包不是合法的 base64：{err}"))
+            };
+            match action {
+                SyncAction::Export { out, secrets } => {
+                    let exported = sync
+                        .export_plugin_state(&host, None, secrets)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let text = seal(&exported.sealed);
+                    if out == "-" {
+                        println!("{text}");
+                    } else {
+                        std::fs::write(&out, format!("{text}\n")).map_err(|e| e.to_string())?;
+                        println!(
+                            "✓ 已导出 {} 个插件的状态同步包到 {out}（{} 字节，抹掉 {} 个密钥字段）",
+                            exported.plugins,
+                            exported.sealed.len(),
+                            exported.redacted.len()
+                        );
+                    }
+                    Ok(())
+                }
+                SyncAction::Import { path, dry_run } => {
+                    let text = if path == "-" {
+                        let mut buffer = String::new();
+                        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer)
+                            .map_err(|e| e.to_string())?;
+                        buffer
+                    } else {
+                        std::fs::read_to_string(&path).map_err(|e| e.to_string())?
+                    };
+                    let sealed = unseal(&text)?;
+                    let report = sync
+                        .import_plugin_state(&host, &sealed, dry_run)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if report.applied.is_empty() && report.skipped.is_empty() {
+                        println!("（同步包里没有可对齐的插件）");
+                    }
+                    for item in &report.applied {
+                        let mut parts = Vec::new();
+                        if let Some(enabled) = item.enabled {
+                            parts.push(if enabled { "启用" } else { "停用" }.to_string());
+                        }
+                        if !item.config_keys.is_empty() {
+                            parts.push(format!("配置 {}", item.config_keys.join(", ")));
+                        }
+                        println!(
+                            "{}  {:<24} {}",
+                            if dry_run { "·" } else { "✓" },
+                            item.id,
+                            parts.join(" · ")
+                        );
+                    }
+                    for item in &report.skipped {
+                        println!("!  {:<24} {}", item.id, item.reason);
+                    }
+                    Ok(())
+                }
+            }
         }
         PluginAction::Index { .. } => unreachable!("index 已在 run_inner 里提前处理"),
     }

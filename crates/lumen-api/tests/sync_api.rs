@@ -221,7 +221,7 @@ async fn sync_export_and_import_roundtrip() {
     .await;
 
     let info = fx.send("GET", "/api/sync/info", None, StatusCode::OK).await;
-    assert_eq!(info["schema"], 1);
+    assert_eq!(info["schema"], 2);
     assert_eq!(info["secretFingerprint"].as_str().unwrap().len(), 12);
 
     let export = fx

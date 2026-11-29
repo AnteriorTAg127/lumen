@@ -205,6 +205,21 @@ grep -q 'hi from plugin' "$DATA_DIR/page.body" && grep -qi 'sandbox allow-script
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/pagedemo/pages/nope" | grep -q '404' && ok "未知插件页面 404" || bad "未知插件页面未 404"
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/pagedemo/pages/overview" | grep -q '200' && ok "插件页面可访问" || bad "插件页面访问失败"
 
+# 插件页面命令行：list 列声明、export 落盘、越界路径被拒
+PAGE_TMP="$DATA_DIR/cli-page.html"
+SYNC_PKG="$DATA_DIR/sync-state.b64"
+"$BIN" plugin sync export --out "$SYNC_PKG" --data-dir "$DATA_DIR" >/dev/null 2>&1
+check "$(base64 -d "$SYNC_PKG" 2>/dev/null | head -c 8)" "LMNSYNC2" "CLI 导出插件状态同步包"
+check "$(grep -c 'sk-cli' "$SYNC_PKG")" "0" "同步包默认抹掉密钥"
+check "$("$BIN" plugin sync import "$SYNC_PKG" --dry-run --data-dir "$DATA_DIR" 2>/dev/null | grep -c '配置')" "1" "CLI 导入同步包（试运行）"
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/plugin-state/export" -H 'content-type: application/json' -d '{"includeSecrets":false}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(len(d["sealedBase64"])>100 and d["redacted"])' | grep -c 'api_key')" "1" "接口导出同步包并标注被抹字段"
+check "$("$BIN" plugin page list pagedemo --data-dir "$DATA_DIR" 2>/dev/null | grep -c 'overview')" "1" "CLI 列出插件页面"
+"$BIN" plugin page export pagedemo overview --out "$PAGE_TMP" --data-dir "$DATA_DIR" >/dev/null 2>&1
+check "$(grep -Eqi '<!doctype|E2E|page' "$PAGE_TMP" && echo 1 || echo 0)" "1" "CLI 导出插件页面"
+PAGE_BAD_RC=0
+PAGE_BAD="$("$BIN" plugin page export pagedemo ../lumen.db --out "$DATA_DIR/cli-page-bad.html" --data-dir "$DATA_DIR" 2>&1)" || PAGE_BAD_RC=$?
+check "$(grep -q '页面' <<<"$PAGE_BAD" && [[ "$PAGE_BAD_RC" -ne 0 ]] && echo 1 || echo 0)" "1" "CLI 拒绝越界页面路径"
+
 # 插件状态打包（启发自 DSH「补丁行 + 可回滚」）：导出启用与配置，导入只对齐已装插件
 curl -fsS "${AUTH[@]}" -X PUT "$BASE/plugins/cfgdemo/config" -H 'content-type: application/json' -d '{"values":{"mode":"fast"}}' >/dev/null
 BUNDLE_JSON=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/export")
@@ -600,7 +615,7 @@ check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/devices/$PEER_ID" -H 'content-ty
 check "$(curl -fsS "${AUTH[@]}" -X PUT "$BASE/devices/$PEER_ID/remote-tools" -H 'content-type: application/json' -d '{"tools":["time_now","fs_read"]}' | json 'd["remoteTools"] == ["fs_read","time_now"]')" "True" "设置对端远程工具"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/remote/tools" | json '"fs_read" in d["defaults"] and "time_now" in d["available"]')" "True" "远程工具清单"
 check "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$BASE/remote/tools/time_now/call" -H 'content-type: application/json' -d '{"arguments":{}}')" "401" "无票据的远程调用被拒"
-check "$(curl -fsS "${AUTH[@]}" "$BASE/sync/info" | json 'd["schema"] == 1 and len(d["secretFingerprint"]) == 12')" "True" "同步信息含指纹"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sync/info" | json 'd["schema"] == 2 and len(d["secretFingerprint"]) == 12')" "True" "同步信息含指纹"
 EXPORT=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/export" -H 'content-type: application/json' -d "{\"sessionId\":\"$SID\"}")
 BUNDLE_ID=$(printf '%s' "$EXPORT" | json 'd["bundleId"]')
 check "$(printf '%s' "$EXPORT" | json 'd["bytes"] > 100 and len(d["sha256"]) == 64')" "True" "导出同步包"

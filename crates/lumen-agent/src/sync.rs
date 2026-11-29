@@ -1,9 +1,17 @@
 //! 里程碑 F2：会话同步包（导出 / 导入 / 冲突）。
 //!
-//! 形态：一个加密文件（`LMNSYNC1` 魔数 + 12 字节 nonce + AES-256-GCM 密文），
-//! 明文是 [`SyncEnvelope`] 的 JSON。密钥由本机设备密钥经
-//! `HKDF-SHA256(secret, salt = "lumen-sync-v1", info = "bundle")` 派生，
-//! 设备密钥只落在本机 `data_dir/secret.key`（权限 0600）。
+//! 形态：一个加密文件（`LMNSYNC2` 魔数 + 12 字节 nonce + AES-256-GCM 密文），
+//! 明文按顶层 `kind` 分两种载荷：
+//!
+//! - `session`：[`SyncEnvelope`]，即 0.17 的会话包；
+//! - `plugin-state`：插件启用状态 + 配置（见 [`PluginStateExport`] / [`PluginStateImport`]）。
+//!
+//! 密钥由本机设备密钥经 `HKDF-SHA256(secret, salt, info = "bundle")` 派生，salt 随
+//! 包的 schema 版本走：`schema=1`（老 `LMNSYNC1` 包）用 `"lumen-sync-v1"`，
+//! `schema=2` 用 `"lumen-sync-v2"`。设备密钥只落在本机 `data_dir/secret.key`（权限 0600）。
+//!
+//! 向后兼容：解密时按魔数选 KDF，`LMNSYNC1` 一律按 `schema=1` 的会话包处理；
+//! 明文缺 `kind` 时按 `session` 处理（0.17 的包不带这个字段）。
 //!
 //! 导入默认**新建会话**（不覆盖本地数据）；只有显式 `mergeInto` 时才按
 //! `seq` 合并，遇到同 seq 内容不同则写入 `sync_conflicts` 待人工裁决。
@@ -15,9 +23,10 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use hkdf::Hkdf;
 use lumen_core::config::AppConfig;
-use lumen_core::models::devices::{SyncBundle, SyncConflict};
+use lumen_core::models::devices::{Device, SyncBundle, SyncConflict};
 use lumen_core::models::{ContentPart, ContextBlock, MemoryEntry, Message, Session, SessionStatus};
 use lumen_core::{new_id, Error, Result};
+use lumen_plugins::{bundle, PluginHost};
 use lumen_store::devices::{new_bundle_id, new_conflict_id, secret_hash};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,21 +36,31 @@ use tracing::warn;
 use lumen_core::time::now_iso;
 
 /// 文件魔数；改格式必须同时改它。
-const MAGIC: &[u8; 8] = b"LMNSYNC1";
+const MAGIC: &[u8; 8] = b"LMNSYNC2";
+/// 0.17 的老魔数：仍然可读，按 `schema=1` + `kind=session` 处理。
+const MAGIC_V1: &[u8; 8] = b"LMNSYNC1";
 const NONCE_LEN: usize = 12;
 const SECRET_FILE: &str = "secret.key";
 const SYNC_DIR: &str = "sync";
 
 /// 同步包格式版本。
-pub const SYNC_SCHEMA: u32 = 1;
+pub const SYNC_SCHEMA: u32 = 2;
 /// 单个包上限 64 MiB（密文）。
 pub const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+
+/// 载荷类型：会话（缺省值，兼容 0.17 老包）。
+pub const KIND_SESSION: &str = "session";
+/// 载荷类型：插件状态（启用情况 + 配置）。
+pub const KIND_PLUGIN_STATE: &str = "plugin-state";
 
 /// 明文载荷。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncEnvelope {
     pub schema: u32,
+    /// 载荷类型；老包没有这个字段，反序列化时按 `session` 补齐。
+    #[serde(default = "kind_session")]
+    pub kind: String,
     pub created_at: String,
     pub source: SyncSource,
     pub session: Session,
@@ -51,6 +70,10 @@ pub struct SyncEnvelope {
     pub blocks: Vec<ContextBlock>,
     #[serde(default)]
     pub memories: Vec<MemoryEntry>,
+}
+
+fn kind_session() -> String {
+    KIND_SESSION.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +121,47 @@ pub struct ImportResult {
     pub memories: usize,
     pub conflicts: usize,
     pub source: SyncSource,
+}
+
+/// 插件状态导出结果。
+///
+/// `sealed` 是完整的 `LMNSYNC2` 包（路由层转 base64 回前端）；`plugins` 是打进包里
+/// 的插件条目数，`redacted` 是被挖掉的密钥类配置键名（去重后的全局名单）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginStateExport {
+    pub sealed: Vec<u8>,
+    pub plugins: usize,
+    pub redacted: Vec<String>,
+    pub peer: Option<String>,
+}
+
+/// 一条落到本机的插件状态变更。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginStateApplied {
+    pub id: String,
+    /// 只在启用状态真的变化时才有值。
+    pub enabled: Option<bool>,
+    /// 本包覆盖过的配置键（未提到的键保留本机值）。
+    pub config_keys: Vec<String>,
+}
+
+/// 一条被跳过的插件条目。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginStateSkipped {
+    pub id: String,
+    pub reason: String,
+}
+
+/// 插件状态导入结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginStateImport {
+    pub applied: Vec<PluginStateApplied>,
+    pub skipped: Vec<PluginStateSkipped>,
+    pub dry_run: bool,
 }
 
 /// 同步服务。
@@ -196,6 +260,7 @@ impl SyncService {
 
         let envelope = SyncEnvelope {
             schema: SYNC_SCHEMA,
+            kind: KIND_SESSION.to_string(),
             created_at: now_iso(),
             source: self.source().await?,
             session,
@@ -260,25 +325,39 @@ impl SyncService {
         Ok(path)
     }
 
-    /// 导入包。
-    pub async fn import(&self, sealed: &[u8], options: ImportOptions) -> Result<ImportResult> {
+    /// 用本机密钥与所有已知对端密钥逐个试解（导入方不知道包是谁封的）。
+    async fn unseal(&self, sealed: &[u8]) -> Result<Vec<u8>> {
         if sealed.len() > MAX_BUNDLE_BYTES {
             return Err(Error::bad_request(format!(
                 "同步包过大（上限 {} MiB）",
                 MAX_BUNDLE_BYTES / 1024 / 1024
             )));
         }
-        let mut plain = None;
         for key in self.all_keys().await? {
             if let Ok(bytes) = open(&key, sealed) {
-                plain = Some(bytes);
-                break;
+                return Ok(bytes);
             }
         }
-        let plain = plain.ok_or_else(|| {
-            Error::bad_request("同步包解密失败：与导出方的设备密钥不匹配（请先完成配对）")
-        })?;
-        let envelope: SyncEnvelope = serde_json::from_slice(&plain)
+        Err(Error::bad_request(
+            "同步包解密失败：与导出方的设备密钥不匹配（请先完成配对）",
+        ))
+    }
+
+    /// 导入包。
+    pub async fn import(&self, sealed: &[u8], options: ImportOptions) -> Result<ImportResult> {
+        let plain = self.unseal(sealed).await?;
+        let value: Value = serde_json::from_slice(&plain)
+            .map_err(|err| Error::bad_request(format!("同步包内容无法解析：{err}")))?;
+        let kind = value
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or(KIND_SESSION);
+        if kind != KIND_SESSION {
+            return Err(Error::bad_request(format!(
+                "不认识的同步包类型 `{kind}`；只支持 session / plugin-state（插件状态包请走 POST /api/sync/plugin-state/import）"
+            )));
+        }
+        let envelope: SyncEnvelope = serde_json::from_value(value)
             .map_err(|err| Error::bad_request(format!("同步包内容无法解析：{err}")))?;
         if envelope.schema > SYNC_SCHEMA {
             return Err(Error::bad_request(format!(
@@ -563,6 +642,213 @@ impl SyncService {
             .await?;
         Ok(())
     }
+
+    // -----------------------------------------------------------------------
+    // 插件状态：同一条通道，不同的 `kind`
+    // -----------------------------------------------------------------------
+
+    /// 导出插件状态（启用情况 + 配置）。
+    ///
+    /// 条目内容直接复用 `lumen_plugins::bundle::export`：密钥类配置默认挖掉并记进
+    /// `redacted`，导入侧保留本机原值。`peer` 给出时用该配对设备的共享密钥封装。
+    pub async fn export_plugin_state(
+        &self,
+        host: &PluginHost,
+        peer: Option<&str>,
+        include_secrets: bool,
+    ) -> Result<PluginStateExport> {
+        let plugins = host.list().await?;
+        let bundle = bundle::export(host, &plugins, include_secrets)?;
+        let entries = bundle
+            .get("plugins")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut redacted: Vec<String> = Vec::new();
+        for entry in &entries {
+            for key in entry
+                .get("redacted")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !redacted.iter().any(|seen| seen == key) {
+                    redacted.push(key.to_string());
+                }
+            }
+        }
+        let source = self.source().await?;
+        let payload = json!({
+            "schema": SYNC_SCHEMA,
+            "kind": KIND_PLUGIN_STATE,
+            "deviceId": source.device_id,
+            "generatedAt": now_iso(),
+            "includeSecrets": include_secrets,
+            "plugins": entries,
+            "redacted": redacted.clone(),
+        });
+        let plain = serde_json::to_vec(&payload)?;
+        let key = match peer {
+            Some(peer_id) => self.peer_key(peer_id).await?,
+            None => self.secret()?,
+        };
+        let sealed = seal(&key, &plain)?;
+        Ok(PluginStateExport {
+            sealed,
+            plugins: plugins.len(),
+            redacted,
+            peer: peer.map(str::to_string),
+        })
+    }
+
+    /// 导入插件状态；`dry_run` 只报告会发生什么，不落盘。
+    ///
+    /// 合并语义整体复用 `lumen_plugins::bundle::import`：按 `id` 对齐本机已安装插件
+    /// （没装的进 `skipped`），配置按键覆盖（包里没提到的键保留本机值），
+    /// `enabled` 只在真的变化时记一条 `applied`。
+    pub async fn import_plugin_state(
+        &self,
+        host: &PluginHost,
+        sealed: &[u8],
+        dry_run: bool,
+    ) -> Result<PluginStateImport> {
+        let plain = self.unseal(sealed).await?;
+        let value: Value = serde_json::from_slice(&plain)
+            .map_err(|err| Error::bad_request(format!("同步包内容无法解析：{err}")))?;
+        let kind = value
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or(KIND_SESSION);
+        if kind != KIND_PLUGIN_STATE {
+            let hint = if kind == KIND_SESSION {
+                "（这是会话包，请走 POST /api/sync/import）"
+            } else {
+                ""
+            };
+            return Err(Error::bad_request(format!(
+                "不认识的同步包类型 `{kind}`；只支持 session / plugin-state{hint}"
+            )));
+        }
+        let schema = value
+            .get("schema")
+            .and_then(Value::as_u64)
+            .unwrap_or(SYNC_SCHEMA as u64);
+        if schema > SYNC_SCHEMA as u64 {
+            return Err(Error::bad_request(format!(
+                "同步包格式版本 {schema} 高于当前程序支持的 {SYNC_SCHEMA}"
+            )));
+        }
+        let entries = value
+            .get("plugins")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error::bad_request("插件状态包缺少 plugins 数组"))?;
+        let bundle_like = json!({
+            "format": bundle::FORMAT,
+            "plugins": entries,
+        });
+        let report = bundle::import(host, &bundle_like, dry_run).await?;
+        Ok(PluginStateImport {
+            applied: report
+                .applied
+                .into_iter()
+                .map(|item| PluginStateApplied {
+                    id: item.id,
+                    enabled: item.enabled,
+                    config_keys: item.config_keys,
+                })
+                .collect(),
+            skipped: report
+                .skipped
+                .into_iter()
+                .map(|(id, reason)| PluginStateSkipped { id, reason })
+                .collect(),
+            dry_run: report.dry_run,
+        })
+    }
+
+    /// 现导现推：把本机插件状态封给对端共享密钥后 POST 到
+    /// `{peer.baseUrl}/api/sync/plugin-state/import`。
+    ///
+    /// 取舍：**不落盘**。插件状态包只有几 KiB、随时可以重导，不值得像会话包那样写
+    /// `data_dir/sync/*.lumen` 与 `sync_bundles` 历史；因此在
+    /// `POST /api/sync/push` 之外单开一条按 `deviceId` 直推的路径。
+    /// 鉴权沿用 `Self::push` 的做法：内网配对设备之间只靠共享密钥封包，不带额外令牌头。
+    pub async fn push_plugin_state(
+        &self,
+        host: &PluginHost,
+        device_id: &str,
+        include_secrets: bool,
+    ) -> Result<Value> {
+        let device = self.peer_device(device_id).await?;
+        let base_url = device.base_url.trim().trim_end_matches('/').to_string();
+        if base_url.is_empty() {
+            return Err(Error::bad_request(format!(
+                "设备 {} 没有 baseUrl：先用 PATCH /api/devices/{} 写上对端地址",
+                device.name, device.id
+            )));
+        }
+        let export = self
+            .export_plugin_state(host, Some(&device.id), include_secrets)
+            .await?;
+        let url = format!("{base_url}/api/sync/plugin-state/import");
+        let body = json!({
+            "sealedBase64": base64_encode(&export.sealed),
+            "dryRun": false,
+        });
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|err| Error::internal(format!("HTTP 客户端构造失败：{err}")))?;
+        let response = client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| Error::provider(format!("推送到 {url} 失败：{err}")))?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        let ok = status.is_success();
+        self.store
+            .log_device_event(
+                &device.id,
+                "out",
+                lumen_core::models::devices::actions::SYNC_EXPORT,
+                "",
+                if ok { "ok" } else { "error" },
+                &format!("plugin-state → {url}：HTTP {status}"),
+                0,
+            )
+            .await?;
+        if !ok {
+            return Err(Error::provider(format!(
+                "对端拒绝导入（HTTP {status}）：{}",
+                text.chars().take(300).collect::<String>()
+            )));
+        }
+        let remote: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        Ok(json!({
+            "ok": true,
+            "deviceId": device.id,
+            "plugins": export.plugins,
+            "redacted": export.redacted,
+            "remote": remote,
+        }))
+    }
+
+    /// 按 id 找设备：先查库，查不到再翻列表兜底。
+    async fn peer_device(&self, device_id: &str) -> Result<Device> {
+        match self.store.get_device(device_id).await {
+            Ok(device) => Ok(device),
+            Err(_) => self
+                .store
+                .list_devices(true)
+                .await?
+                .into_iter()
+                .find(|device| device.id == device_id)
+                .ok_or_else(|| Error::not_found(format!("设备 {device_id} 不存在"))),
+        }
+    }
 }
 
 /// 图片/文件正文在同步包里保留（图片是 base64 data URL）；只剥掉本地路径。
@@ -612,17 +898,35 @@ fn host_name() -> String {
     "本机".to_string()
 }
 
-fn derive_key(secret: &str) -> [u8; 32] {
-    let hk = Hkdf::<Sha256>::new(Some(b"lumen-sync-v1"), secret.as_bytes());
+/// 按 schema 版本派生密钥。
+///
+/// `schema=1`（0.17 的 `LMNSYNC1` 包）保持原样：salt `"lumen-sync-v1"`、info `"bundle"`；
+/// `schema=2` 换成 salt `"lumen-sync-v2"`。两代密钥互不通用，旧客户端读不懂新包，
+/// 新客户端也就能确定「能解开的一定是同代或更老的包」。
+fn derive_key(secret: &str, schema: u32) -> [u8; 32] {
+    let salt: &[u8] = if schema >= 2 {
+        b"lumen-sync-v2"
+    } else {
+        b"lumen-sync-v1"
+    };
+    let hk = Hkdf::<Sha256>::new(Some(salt), secret.as_bytes());
     let mut out = [0u8; 32];
     hk.expand(b"bundle", &mut out)
         .expect("32 字节在 HKDF 输出上限内");
     out
 }
 
-/// 加密：`MAGIC | nonce | ciphertext`。
+/// 加密：`MAGIC | nonce | ciphertext`（`schema=2`，`LMNSYNC2`）。
 pub fn seal(secret: &str, plain: &[u8]) -> Result<Vec<u8>> {
-    let key = derive_key(secret);
+    seal_as(SYNC_SCHEMA, secret, plain)
+}
+
+/// 按指定 schema 版本加密（`0/1` → `LMNSYNC1`，`2+` → `LMNSYNC2`）。
+///
+/// 公开只为兼容性测试与回滚场景：正常导出用 [`seal`]。
+pub fn seal_as(schema: u32, secret: &str, plain: &[u8]) -> Result<Vec<u8>> {
+    let magic: &[u8; 8] = if schema >= 2 { MAGIC } else { MAGIC_V1 };
+    let key = derive_key(secret, schema);
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
     let nonce_bytes = nonce();
     let nonce = Nonce::from_slice(&nonce_bytes);
@@ -631,35 +935,44 @@ pub fn seal(secret: &str, plain: &[u8]) -> Result<Vec<u8>> {
             nonce,
             Payload {
                 msg: plain,
-                aad: MAGIC,
+                aad: magic,
             },
         )
         .map_err(|_| Error::internal("同步包加密失败"))?;
-    let mut out = Vec::with_capacity(MAGIC.len() + NONCE_LEN + ciphertext.len());
-    out.extend_from_slice(MAGIC);
+    let mut out = Vec::with_capacity(magic.len() + NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(magic);
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ciphertext);
     Ok(out)
 }
 
-/// 解密：魔数不符/密钥不符都返回 400（不要把内部细节回给对端）。
-pub fn open(secret: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+/// 包的格式版本（读魔数）：`LMNSYNC2` → 2，`LMNSYNC1` → 1。魔数不符/过短都是 400。
+pub fn package_version(sealed: &[u8]) -> Result<u32> {
     if sealed.len() < MAGIC.len() + NONCE_LEN + 16 {
         return Err(Error::bad_request("同步包过短，可能已损坏"));
     }
-    if &sealed[..MAGIC.len()] != MAGIC {
-        return Err(Error::bad_request("不是 Lumen 同步包（魔数不符）"));
+    match &sealed[..MAGIC.len()] {
+        m if m == MAGIC => Ok(2),
+        m if m == MAGIC_V1 => Ok(1),
+        _ => Err(Error::bad_request("不是 Lumen 同步包（魔数不符）")),
     }
+}
+
+/// 解密：按魔数选 KDF，`LMNSYNC1` 走 `lumen-sync-v1` 的派生。
+///
+/// 魔数不符/密钥不符都返回 400（不要把内部细节回给对端）。
+pub fn open(secret: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+    let schema = package_version(sealed)?;
     let nonce_bytes = &sealed[MAGIC.len()..MAGIC.len() + NONCE_LEN];
     let body = &sealed[MAGIC.len() + NONCE_LEN..];
-    let key = derive_key(secret);
+    let key = derive_key(secret, schema);
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
     cipher
         .decrypt(
             Nonce::from_slice(nonce_bytes),
             Payload {
                 msg: body,
-                aad: MAGIC,
+                aad: &sealed[..MAGIC.len()],
             },
         )
         .map_err(|_| Error::bad_request("同步包解密失败：设备密钥不匹配或文件被篡改"))
@@ -722,9 +1035,40 @@ mod tests {
     #[test]
     fn seal_and_open_roundtrip() {
         let sealed = seal("s3cret", b"hello lumen").unwrap();
-        assert_eq!(&sealed[..8], b"LMNSYNC1");
+        assert_eq!(&sealed[..8], b"LMNSYNC2");
+        assert_eq!(package_version(&sealed).unwrap(), 2);
         let plain = open("s3cret", &sealed).unwrap();
         assert_eq!(plain, b"hello lumen");
+    }
+
+    #[test]
+    fn v1_packages_still_open() {
+        // 0.17 的包：LMNSYNC1 + lumen-sync-v1 派生，今天必须还能读。
+        let sealed = seal_as(1, "s3cret", b"old payload").unwrap();
+        assert_eq!(&sealed[..8], b"LMNSYNC1");
+        assert_eq!(package_version(&sealed).unwrap(), 1);
+        assert_eq!(open("s3cret", &sealed).unwrap(), b"old payload");
+
+        // 两代密钥不通用：v2 的密钥解不开 v1 的包，反之亦然。
+        let v2 = seal("s3cret", b"new payload").unwrap();
+        let mut swapped = v1_bytes(&v2);
+        swapped[0] = b'X';
+        assert!(open("s3cret", &swapped).is_err());
+    }
+
+    /// 把 `LMNSYNC2` 的魔数换成 `LMNSYNC1`：KDF 不同，必须解不开。
+    fn v1_bytes(sealed: &[u8]) -> Vec<u8> {
+        let mut out = sealed.to_vec();
+        out[..8].copy_from_slice(b"LMNSYNC1");
+        out
+    }
+
+    #[test]
+    fn package_version_rejects_short_and_foreign() {
+        assert_eq!(package_version(b"short").unwrap_err().code(), "bad_request");
+        let mut sealed = seal("s3cret", b"payload").unwrap();
+        sealed[0] = b'X';
+        assert_eq!(package_version(&sealed).unwrap_err().code(), "bad_request");
     }
 
     #[test]

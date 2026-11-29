@@ -1097,6 +1097,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `GET /api/plugins/export?secrets=` | 导出 `lumen-plugins/1` bundle | 默认抹掉 secret | `{format, exportedAt, lumen, plugins:[{id,version,enabled,minLumen,config,redacted}]}` |
 | `POST /api/plugins/import` | 导入 bundle | `{bundle, dryRun?}` | `{dryRun, applied:[{id,enabled,configKeys}], skipped:[{id,reason}]}` |
 
+CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <name> --out <file>`。
+
 远程仓库的 `repo` 写法与本地目录等价（`https://example.com/plugins` 会读 `<repo>/index.json`）；
 索引、`plugin.toml`、wasm 与页面逐一下载，wasm 落盘前用索引里的 `sha256` 校验，临时目录装完即删。
 出网走同一套客户端，所以「设置 → 网络与代理」里的代理对它生效。CLI 等价：`lumen plugin install <id> --repo <dir|https://…>`。
@@ -2653,7 +2655,7 @@ interface AttemptRecord extends Timestamped {
 | GET | `/api/sync/conflicts?sessionId=&pendingOnly=` | 冲突列表 |
 | POST | `/api/sync/conflicts/{id}/resolve` | `{resolution: "local"\|"remote"\|"merged"\|"dismissed"}`；`dismissed` 只把记录移出待处理，不改动任何一边 |
 
-包格式：`b"LMNSYNC1"` + 12 字节 nonce + AES-256-GCM 密文，密钥 `HKDF-SHA256(共享密钥, "lumen-sync-v1")`，AAD 为魔数；单包上限 64 MiB，请求体上限 96 MiB。
+包格式：默认 `b"LMNSYNC2"` + 12 字节 nonce + AES-256-GCM 密文，密钥 `HKDF-SHA256(共享密钥, "lumen-sync-v2")`，AAD 为魔数；`LMNSYNC1`（`"lumen-sync-v1"`）仍可读，按 `schema=1` 的会话包处理。单包上限 64 MiB，请求体上限 96 MiB。
 
 导入语义：
 
@@ -2666,6 +2668,52 @@ interface AttemptRecord extends Timestamped {
 ```json
 { "sessionId": "s_9f0c…", "created": true, "messages": 4, "skipped": 0,
   "blocks": 0, "memories": 1, "conflicts": 0, "source": "bundle" }
+```
+
+### 插件状态同步（plugin-state）
+
+插件状态（启用情况 + 配置）走**同一条加密通道**，用明文里的 `kind` 区分载荷类型，所以不需要第二套密钥/配对流程。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| POST | `/api/sync/plugin-state/export` | `{peerId?, includeSecrets?}` → `{sealedBase64, plugins, redacted, peer}` |
+| POST | `/api/sync/plugin-state/import` | `{sealedBase64, dryRun?}` → `{applied, skipped, dryRun}` |
+| POST | `/api/sync/plugin-state/push` | `{deviceId, includeSecrets?}`：**现导现推**到对端 `/api/sync/plugin-state/import` |
+
+包格式（`schema=2`）：
+
+```
+LMNSYNC2 | 12 字节 nonce | AES-256-GCM({schema:2, kind:"plugin-state", deviceId, generatedAt,
+                                          includeSecrets, plugins:[…], redacted:[…]})
+```
+
+- 密钥 `HKDF-SHA256(共享密钥, salt="lumen-sync-v2", info="bundle")`，AAD 为魔数；不传 `peerId` 时用本机 `data_dir/secret.key`，传了就用该配对设备的 `meta.syncKey`（对端才解得开）。
+- 兼容：`LMNSYNC1` 老包按 `schema=1` + `kind="session"` + `HKDF(…, "lumen-sync-v1")` 处理，仍可导入；明文缺 `kind` 时当会话包。`kind` 不是 `session`/`plugin-state` → 400，文案带实际值：`不认识的同步包类型 \`bogus\`；只支持 session / plugin-state`。
+- **密钥默认不传**：清单里 `secret = true` 的配置键在导出侧挖掉，只有键名进 `redacted`；导入时该键保留本机原值。要连密钥一起同步必须显式 `includeSecrets: true`。
+- **只对齐已安装插件**：包里出现、本机没装的插件进 `skipped`（`reason: "本机没有安装这个插件"`），不自动安装（插件安装仍要过市场校验）。
+- 配置按键覆盖：包里出现的键覆盖本机，未出现的键保留；覆盖后按清单校验类型，失败整条请求 400。
+- `dryRun: true` 只报告会发生什么，不写入 `plugin-config/`、不改启用状态。
+- `push` 不落盘：不写 `data_dir/sync/*.lumen`、不写 `syncBundles` 历史（包只有几 KiB，随时可重导）；对端地址取设备行的 `baseUrl`，鉴权同会话包推送（共享密钥封包，不带额外令牌头）。审计写一条 `deviceEvents`（`action="sync_export"`，`detail` 带 HTTP 状态）。
+
+导出（密钥已抹）：
+
+```json
+{"sealedBase64":"TE1OU1lOQzJfFLIIJ7k1S53c…","plugins":1,"redacted":["api_key"],"peer":null}
+```
+
+明文（用本机 `secret.key` 解开后）：`{"schema":2,"kind":"plugin-state","plugins":[{"id":"probe","version":"0.1.0","enabled":true,"config":{"endpoint":"http://seed.local"},"redacted":["api_key"]}],"redacted":["api_key"]}` —— `api_key` 只剩键名。
+
+导入：
+
+```json
+{"applied":[{"id":"probe","enabled":null,"configKeys":["endpoint"]}],"skipped":[],"dryRun":false}
+```
+
+`enabled` 为 `null` 表示本机状态与包里一致、没有改动；`configKeys` 只列包里实际出现的键。推送：
+
+```json
+{"ok":true,"deviceId":"dev_c7f4…","plugins":1,"redacted":["api_key"],
+ "remote":{"applied":[{"id":"probe","enabled":null,"configKeys":["endpoint"]}],"skipped":[],"dryRun":false}}
 ```
 
 ### 远程工具
