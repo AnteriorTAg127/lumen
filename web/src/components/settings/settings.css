@@ -198,3 +198,12 @@
 @media (max-width: 720px) {
   .plugin-conflict-sides { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* 插件 tab 顶部的「去独立页面」提示：一行说明 + 常驻链接，不抢插件列表的视觉重心。 */
+.settings-plugin-page-hint {
+  display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; margin: 2px 0 4px;
+  padding: 8px 11px; border: 1px solid var(--line); border-radius: 10px;
+  background: color-mix(in srgb, var(--field), transparent 45%); color: var(--muted); font-size: 11.5px; line-height: 1.6;
+}
+.settings-plugin-page-hint a { color: var(--accent); font-weight: 560; text-decoration: none; white-space: nowrap; }
+.settings-plugin-page-hint a:hover { text-decoration: underline; }

@@ -1,0 +1,366 @@
+/**
+ * 插件页：把设置页里的「插件」标签升级成独立页面。
+ *
+ * 分两栏：左边是插件清单（搜索 / 状态点 / 工具数 / 市场与依赖徽标），
+ * 右边是选中插件的详情：工具、钩子、页面预览、配置与历史版本、权限审计、依赖。
+ * 配置表单、冲突裁决、插件页面 iframe、市场面板都复用 `components/settings/` 的实现，这里只排版。
+ */
+import { Download, Eye, FolderSearch, Puzzle, RefreshCw, Search, ShieldAlert, Trash2, Upload, Wrench } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+// 配置表单、插件页面浮层、市场面板的样式都在 settings.css 里：这里直接引入，避免复制。
+import '../../components/settings/settings.css';
+import { PluginPage } from '../../components/settings/PluginPage';
+import PluginConflictsPanel from '../../components/settings/PluginConflictsPanel';
+import {
+  MarketPanel, PluginConfigPanel, TrustedKeysPanel,
+  formatTime, hookLabel, hookSemantics, manifestDependencies, satisfiesVersion, statusName,
+} from '../../components/settings/PluginsSettings';
+import { DeleteConfirmation, errorMessage, useSettingsAction, useSettingsResource } from '../../components/settings/common';
+import { api } from '../../lib/api';
+import type { MarketIndex, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import { PermissionAudit } from './PermissionAudit';
+import './plugins.css';
+
+/** 市场索引只在用户读过仓库时才有：本地存过地址就拿一份，用不上就安静地不显示徽标。 */
+const MARKET_REPO_KEY = 'lumen.market.repo';
+
+const readMarketRepo = () => {
+  try { return localStorage.getItem(MARKET_REPO_KEY)?.trim() ?? ''; } catch { return ''; }
+};
+
+/** 清单 `[dependencies]` 里没被满足的项：列表徽标与详情共用一份判断。 */
+function missingDependencies(plugin: PluginInfo, versions: Record<string, string>): string[] {
+  return manifestDependencies(plugin.manifest)
+    .filter(([key, constraint]) => !satisfiesVersion(versions[key], constraint))
+    .map(([key, constraint]) => `${key} ${constraint}`);
+}
+
+type Badge = { text: string; warn?: boolean; title?: string };
+
+/** 市场侧的状态：有没有更新、仓库版本要求、仓库缺依赖、签名可不可信。 */
+function marketBadges(plugin: PluginInfo, index?: MarketIndex): Badge[] {
+  const entry = index?.plugins.find(row => row.id === plugin.id);
+  if (!entry) return [];
+  const badges: Badge[] = [];
+  if (entry.hasUpdate) badges.push({ text: `可升级 v${entry.version}`, title: `本机 v${entry.installedVersion ?? plugin.version}，仓库 v${entry.version}` });
+  if (!entry.compatible) badges.push({ text: `需 Lumen ≥ ${entry.minLumen ?? '?'}`, warn: true, title: '宿主机版本低于仓库要求，装不上' });
+  if ((entry.missingDependencies ?? []).length) badges.push({ text: '仓库里缺依赖', warn: true, title: (entry.missingDependencies ?? []).join('；') });
+  if (entry.signed === false) badges.push({ text: '未签名', warn: true, title: '仓库里的这份没有 ed25519 签名' });
+  else if (index?.signature?.enforced && !index.signature.verified) badges.push({ text: '签名不可信', warn: true, title: index.signature.detail ?? '签名没通过信任列表' });
+  return badges;
+}
+
+export function PluginsPage(): JSX.Element {
+  const { data, setData, error, retry } = useSettingsResource(api.plugins);
+  const action = useSettingsAction();
+  const removal = useSettingsAction();
+  const [query, setQuery] = useState('');
+  const [selectedId, setSelectedId] = useState('');
+  const [removing, setRemoving] = useState<PluginInfo>();
+  const [market, setMarket] = useState<MarketIndex>();
+  const filePicker = useRef<HTMLInputElement>(null);
+
+  // 选中项跟着数据走：被卸载/扫描换了 id 之后自动落到第一个，别留空详情。
+  useEffect(() => {
+    if (!data?.length) { setSelectedId(''); return; }
+    setSelectedId(current => data.some(plugin => plugin.id === current) ? current : data[0].id);
+  }, [data]);
+
+  // 市场徽标是锦上添花：读不到索引就当作没有仓库，不弹错、不挡页面。
+  useEffect(() => {
+    const repo = readMarketRepo();
+    if (!repo) return;
+    let alive = true;
+    api.marketIndex(repo).then(value => { if (alive) setMarket(value); }).catch(() => { if (alive) setMarket(undefined); });
+    return () => { alive = false; };
+  }, []);
+
+  const plugins = data ?? [];
+  const versions: Record<string, string> = Object.fromEntries(plugins.map(plugin => [plugin.id, plugin.version]));
+  const needle = query.trim().toLowerCase();
+  const visible = needle
+    ? plugins.filter(plugin => `${plugin.name} ${plugin.id} ${plugin.description ?? ''}`.toLowerCase().includes(needle))
+    : plugins;
+  const loaded = plugins.filter(plugin => plugin.status === 'loaded').length;
+  const toolCount = plugins.reduce((sum, plugin) => sum + plugin.tools.length, 0);
+  const selected = plugins.find(plugin => plugin.id === selectedId) ?? plugins[0];
+
+  /** 列表里的 hooks 是列表端点补的字段；启停/扫描的返回没有，合并时保住原来那份。 */
+  const mergeHooks = (next: PluginInfo, items: PluginInfo[] | undefined) => ({ ...next, hooks: next.hooks ?? items?.find(row => row.id === next.id)?.hooks ?? [] });
+
+  const refresh = (kind: 'scan' | 'reload') => void action.run(async () => {
+    const rows = await (kind === 'scan' ? api.scanPlugins() : api.reloadPlugins());
+    setData(items => rows.map(row => mergeHooks(row, items)));
+    return kind === 'scan' ? `扫描完成 · ${rows.length} 个插件` : `重载完成 · ${rows.length} 个插件`;
+  });
+
+  const exportAll = async () => {
+    const bundle = await api.exportPlugins();
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `lumen-plugins-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    return `已导出 ${bundle.plugins.length} 个插件的启用状态与配置（密钥默认不导出）`;
+  };
+
+  const importAll = async (file: File) => {
+    const bundle = JSON.parse(await file.text()) as Parameters<typeof api.importPlugins>[0];
+    const report = await api.importPlugins(bundle, false);
+    retry();
+    return report.applied.length || report.skipped.length
+      ? `导入完成 · 应用 ${report.applied.length} 项，跳过 ${report.skipped.length} 项`
+      : 'bundle 里没有可对齐的插件';
+  };
+
+  const toggle = (plugin: PluginInfo, enabled: boolean) => void action.run(async () => {
+    const saved = await api.enablePlugin(plugin.id, enabled);
+    setData(items => (items ?? []).map(row => row.id === saved.id ? mergeHooks(saved, items) : row));
+    return enabled ? `已启用「${plugin.name}」` : `已停用「${plugin.name}」`;
+  });
+
+  return <div className="section-page plugins-page"><div className="page-inner plugins-shell">
+    <header className="page-intro">
+      <div>
+        <span className="hero-kicker"><Puzzle size={13}/> 插件</span>
+        <h1>插件</h1>
+        <p>{plugins.length} 个插件 · {loaded} 已加载 · {toolCount} 个工具。能力靠清单声明、宿主按白名单放行，这一页把它们摊开看。</p>
+      </div>
+      <div className="plugins-intro-actions">
+        <button type="button" className="plugins-button" disabled={action.busy} onClick={() => refresh('scan')}><FolderSearch size={15}/> 扫描目录</button>
+        <button type="button" className="plugins-button" disabled={action.busy} onClick={() => refresh('reload')}><RefreshCw size={15}/> 重载</button>
+        <button type="button" className="plugins-button" disabled={action.busy} onClick={() => void action.run(exportAll)}><Download size={15}/> 导出状态</button>
+        <button type="button" className="plugins-button" disabled={action.busy} onClick={() => filePicker.current?.click()}><Upload size={15}/> 导入状态</button>
+        <input ref={filePicker} type="file" accept="application/json,.json" hidden onChange={event => {
+          const file = event.target.files?.[0];
+          event.target.value = '';
+          if (file) void action.run(() => importAll(file));
+        }}/>
+      </div>
+    </header>
+
+    {action.notice && <div className={`plugins-banner${action.notice.error ? ' is-error' : ' is-ok'}`} role={action.notice.error ? 'alert' : 'status'}>
+      {action.notice.error && <ShieldAlert size={15}/>}<span>{action.notice.text}</span>
+    </div>}
+    {error && <div className="plugins-banner is-error" role="alert"><ShieldAlert size={15}/><span>{error}</span>
+      <button type="button" className="plugins-button" onClick={retry}>重试</button></div>}
+
+    <PluginConflictsPanel onChanged={retry}/>
+
+    <div className="plugins-layout">
+      <aside className="plugins-rail" aria-label="插件清单">
+        <label className="plugins-search">
+          <Search size={15} aria-hidden="true"/>
+          <input type="search" value={query} placeholder="搜索插件名 / id / 描述" aria-label="搜索插件"
+            onChange={event => setQuery(event.target.value)}/>
+        </label>
+        <ul className="plugins-list">
+          {visible.map(plugin => {
+            const deps = missingDependencies(plugin, versions);
+            const badges = [...(deps.length ? [{ text: '缺依赖', warn: true, title: deps.join('；') }] : []), ...marketBadges(plugin, market)];
+            return <li key={plugin.id}>
+              <button type="button" className={`plugins-item${plugin.id === selected?.id ? ' is-active' : ''}`}
+                aria-current={plugin.id === selected?.id ? 'true' : undefined} onClick={() => setSelectedId(plugin.id)}>
+                <span className="plugins-item-head">
+                  <i className="plugins-dot" data-status={plugin.status} aria-hidden="true"/>
+                  <b>{plugin.name}</b>
+                  <code>{plugin.version}</code>
+                </span>
+                <span className="plugins-item-foot">
+                  <span>{statusName(plugin.status)}</span>
+                  <span>{plugin.tools.length} 个工具</span>
+                  {(plugin.hooks?.length ?? 0) > 0 && <span>{plugin.hooks?.length} 个钩子</span>}
+                </span>
+                {badges.length > 0 && <span className="plugins-item-badges">
+                  {badges.map(badge => <span key={badge.text} className={`plugins-badge${badge.warn ? ' is-warn' : ''}`} title={badge.title}>{badge.text}</span>)}
+                </span>}
+              </button>
+            </li>;
+          })}
+        </ul>
+        {plugins.length === 0 && !error && <p className="plugins-empty-line">还没有插件。把含 <code>plugin.toml</code> 的目录放进插件目录后点「扫描目录」，或在下面的市场里装一个。</p>}
+        {plugins.length > 0 && visible.length === 0 && <p className="plugins-empty-line">没有匹配「{query.trim()}」的插件。</p>}
+      </aside>
+
+      <div className="plugins-main">
+        {!data && !error && <div className="plugins-card plugins-skeleton" aria-busy="true" aria-label="正在加载插件"><span/><span/><span/></div>}
+        {selected && <>
+          <PluginDetail key={selected.id} plugin={selected} versions={versions} busy={action.busy}
+            onToggle={enabled => toggle(selected, enabled)} onRemove={() => { removal.clear(); setRemoving(selected); }}/>
+          <PermissionAudit plugins={plugins} selectedId={selected.id}/>
+        </>}
+      </div>
+    </div>
+
+    <section className="plugins-card plugins-market" aria-labelledby="plugins-market-title">
+      <header className="plugins-card-head">
+        <div>
+          <h2 id="plugins-market-title">插件市场</h2>
+          <p>从仓库的 <code>index.json</code> 装插件：先看签名是否可信、依赖能不能排上序，再决定装不装。</p>
+        </div>
+      </header>
+      <MarketPanel onInstalled={retry}/>
+      <TrustedKeysPanel/>
+    </section>
+
+    {removing && <DeleteConfirmation title="卸载插件"
+      description={`卸载「${removing.name}」？该插件提供的工具与页面会立刻从工作台消失。`} action={removal}
+      onClose={() => setRemoving(undefined)}
+      onConfirm={async () => {
+        await api.deletePlugin(removing.id);
+        setData(items => items?.filter(row => row.id !== removing.id));
+        return `已卸载「${removing.name}」`;
+      }}/>}
+  </div></div>;
+}
+
+/** 右侧详情：概览 + 工具 + 钩子 + 页面 + 配置（含历史版本）+ 依赖。 */
+function PluginDetail({ plugin, versions, busy, onToggle, onRemove }: {
+  plugin: PluginInfo;
+  versions: Record<string, string>;
+  busy: boolean;
+  onToggle: (enabled: boolean) => void;
+  onRemove: () => void;
+}) {
+  const [pages, setPages] = useState<PluginPageInfo[]>([]);
+  const [openPage, setOpenPage] = useState<PluginPageInfo>();
+  const [lint, setLint] = useState<PluginLintReport>();
+  const [lintError, setLintError] = useState('');
+  const [trialPoint, setTrialPoint] = useState('');
+  const [trial, setTrial] = useState<PluginHookTryResult>();
+  const [trialError, setTrialError] = useState('');
+
+  // 页面入口不必等用户展开任何东西：一进来就把声明的页面取回来，标题按钮直接可点。
+  useEffect(() => {
+    let alive = true;
+    api.pluginPages(plugin.id).then(view => { if (alive) setPages(view.pages); }).catch(() => { if (alive) setPages([]); });
+    return () => { alive = false; };
+  }, [plugin.id]);
+
+  const hooks = plugin.hooks ?? [];
+  const deps = manifestDependencies(plugin.manifest);
+
+  // 体检只读服务端目录：不改插件状态，结果留在详情里逐个看。
+  const runLint = async () => {
+    setLintError('');
+    try { setLint(await api.validatePlugin(plugin.path)); }
+    catch (cause) { setLintError(errorMessage(cause)); }
+  };
+
+  const tryHook = async (point: string) => {
+    if (trialPoint) return;
+    setTrialPoint(point); setTrialError('');
+    try { setTrial(await api.tryPluginHook(plugin.id, point)); }
+    catch (cause) { setTrial(undefined); setTrialError(errorMessage(cause)); }
+    finally { setTrialPoint(''); }
+  };
+
+  return <article className="plugins-card plugins-detail" aria-label={`${plugin.name} 详情`}>
+    <header className="plugins-detail-head">
+      <div className="plugins-detail-title">
+        <h2>{plugin.name} <code>{plugin.version}</code></h2>
+        <p>{plugin.description ?? '这个插件没有写描述。'}</p>
+      </div>
+      <div className="plugins-detail-actions">
+        <label className="plugins-switch">
+          <input type="checkbox" checked={plugin.enabled} disabled={busy} onChange={event => onToggle(event.target.checked)} aria-label={`启用 ${plugin.name}`}/>
+          {plugin.enabled ? '已启用' : '已停用'}
+        </label>
+        <button type="button" className="plugins-icon-button is-danger" disabled={busy} aria-label={`卸载 ${plugin.name}`} title="卸载插件" onClick={onRemove}><Trash2 size={15}/></button>
+      </div>
+    </header>
+    {plugin.lastError && <p className="error-label" role="alert">{plugin.lastError}</p>}
+
+    <dl className="plugins-meta">
+      <dt>ID</dt><dd><code>{plugin.id}</code></dd>
+      <dt>状态</dt><dd><span className="plugins-status"><i className="plugins-dot" data-status={plugin.status}/>{statusName(plugin.status)}</span></dd>
+      <dt>类型</dt><dd>{plugin.kind.toUpperCase()}</dd>
+      <dt>作者</dt><dd>{plugin.author ?? '—'}</dd>
+      <dt>路径</dt><dd><code>{plugin.path}</code></dd>
+      <dt>安装时间</dt><dd><time dateTime={plugin.installedAt}>{formatTime(plugin.installedAt)}</time></dd>
+      <dt>更新时间</dt><dd><time dateTime={plugin.updatedAt}>{formatTime(plugin.updatedAt)}</time></dd>
+    </dl>
+
+    <section className="plugins-block">
+      <h3><Wrench size={14}/> 工具 <span className="plugins-count">{plugin.tools.length}</span></h3>
+      {plugin.tools.length === 0
+        ? <p className="plugins-hint">这个插件没有提供工具。</p>
+        : <ul className="plugins-tools">{plugin.tools.map(tool => <li key={tool.name}>
+            <code>{tool.name}</code>
+            {tool.description && <p>{tool.description}</p>}
+            <small>{tool.readOnly ? '只读' : '可写'}{tool.dangerous ? ' · 敏感操作' : ''}</small>
+          </li>)}</ul>}
+    </section>
+
+    <section className="plugins-block">
+      <h3>钩子 <span className="plugins-count">{hooks.length}</span></h3>
+      {hooks.length === 0 ? <p className="plugins-hint">没有声明钩子：插件只能通过自己的工具被调用。</p> : <>
+        <div className="plugins-hooks">{hooks.map(name => <span key={name} className="plugins-hook">
+          <span className={`plugins-hook-badge${name === 'tool.before' ? ' is-gate' : ''}${hookSemantics[name] ? '' : ' is-unknown'}`}
+            title={hookSemantics[name] ? `${name} · ${hookSemantics[name]}` : name}>{hookLabel(name)}</span>
+          <button type="button" className="plugins-button is-tiny" disabled={Boolean(trialPoint)}
+            title={`用默认 payload 试跑 ${name}`} aria-label={`试跑钩子 ${name}`}
+            onClick={() => void tryHook(name)}>{trialPoint === name ? '试跑中…' : '试跑'}</button>
+        </span>)}</div>
+        {hooks.some(name => hookSemantics[name]) && <p className="plugins-hint">
+          {hooks.filter(name => hookSemantics[name]).map(name => `${hookLabel(name)}：${hookSemantics[name]}`).join('；')}。
+        </p>}
+        {trial && <div className="plugins-trial" role="status" aria-live="polite">
+          <span className={`plugins-badge${trial.allowed ? '' : ' is-warn'}`}>{trial.allowed ? 'allow' : 'deny'}</span>
+          <span>{hookLabel(trial.point)} · {trial.latencyMs} ms{trial.reason ? ` · ${trial.reason}` : ''}</span>
+          {trial.error && <p className="error-label">{trial.error}</p>}
+        </div>}
+        {trialError && <p className="error-label" role="alert">{trialError}</p>}
+      </>}
+    </section>
+
+    <section className="plugins-block">
+      <h3><Eye size={14}/> 插件页面 <span className="plugins-count">{pages.length}</span></h3>
+      {pages.length === 0 ? <p className="plugins-hint">没有声明页面。清单里加 <code>[[pages]]</code> 就能给插件一块自己的界面。</p> : <>
+        <ul className="plugins-pages">{pages.map(page => <li key={page.name}>
+          <div><b>{page.title}</b><small><code>{page.name}</code> · {page.entry} · sandbox iframe</small></div>
+          <button type="button" className="plugins-button" aria-label={`预览插件页面 ${page.name}`} onClick={() => setOpenPage(page)}><Eye size={14}/> 预览</button>
+        </li>)}</ul>
+        <p className="plugins-hint">页面跑在 <code>sandbox="allow-scripts"</code> 的 iframe 里：没有宿主 DOM / Cookie / 接口，要数据只能走只读的 postMessage 桥。</p>
+      </>}
+    </section>
+
+    <section className="plugins-block">
+      <h3>配置与历史版本</h3>
+      <p className="plugins-hint">表单由清单里的 <code>[[config]]</code> 生成；每次保存都会留一版快照，可以逐版对比与恢复。</p>
+      <PluginConfigPanel pluginId={plugin.id} name={plugin.name}/>
+    </section>
+
+    <section className="plugins-block">
+      <h3>依赖 <span className="plugins-count">{deps.length}</span></h3>
+      {deps.length === 0 ? <p className="plugins-hint">没有声明依赖。</p> : <ul className="plugins-deps">{deps.map(([key, constraint]) => {
+        const have = versions[key];
+        const ok = satisfiesVersion(have, constraint);
+        return <li key={key} className={ok ? undefined : 'is-missing'}>
+          <code>{key} {constraint}</code>
+          <span>{ok ? `✓ 已装 ${have}` : have ? `✗ 当前 ${have}，不满足约束` : '✗ 未安装'}</span>
+        </li>;
+      })}</ul>}
+    </section>
+
+    <section className="plugins-block">
+      <h3>清单体检</h3>
+      <div className="plugins-inline">
+        <button type="button" className="plugins-button" onClick={() => void runLint()}>体检</button>
+        {lint && <small className="plugins-hint">{lint.ok
+          ? lint.issues.length ? `通过 · ${lint.issues.length} 项警告` : '通过'
+          : `未通过 · ${lint.issues.filter(issue => issue.level === 'error').length} 个错误`}</small>}
+      </div>
+      {lintError && <p className="error-label" role="alert">{lintError}</p>}
+      {lint && (lint.issues.length === 0
+        ? <p className="plugins-hint">清单没问题。</p>
+        : <ul className="plugins-lint">{lint.issues.map(issue => <li key={`${issue.field}:${issue.message}`} data-level={issue.level}>
+            <code>{issue.field}</code>{issue.level === 'error' ? '✗' : '⚠'} {issue.message}
+          </li>)}</ul>)}
+    </section>
+
+    {openPage && <PluginPage plugin={plugin} page={openPage.name} title={openPage.title} onClose={() => setOpenPage(undefined)}/>}
+  </article>;
+}

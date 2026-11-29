@@ -86,8 +86,14 @@ function saveMemory(input: MemoryInput, id = input.id ?? makeId('mem_'), isUpdat
 const tools = () => [...clone(builtinTools), ...db.plugins.filter(plugin => plugin.enabled).flatMap(plugin => clone(plugin.tools))];
 /** 离线演示：hello 插件声明了 tool.before，设置页能直接看到「工具调用前」徽标。 */
 const demoPluginHooks: Record<string, string[]> = { hello: ['tool.before'] };
-/** 老数据没有 hooks 字段：这里补齐成 `[]`，与线上契约（永不为 null）一致。 */
-const withHooks = <T extends PluginInfo>(plugin: T): T => ({ ...plugin, hooks: plugin.hooks ?? demoPluginHooks[plugin.id] ?? [] });
+/** 离线演示：清单里的 permissions 是能力白名单数组（见 crates/lumen-store/src/plugins.rs），mock 种子数据里是 {}，这里归一。 */
+const demoPluginPermissions: Record<string, string[]> = { hello: ['kv', 'log'] };
+/** 老数据没有 hooks / permissions 字段：这里补齐成线上契约的形状（hooks 永不为 null，permissions 是字符串数组）。 */
+const normalizePlugin = <T extends PluginInfo>(plugin: T): T => ({
+  ...plugin,
+  hooks: plugin.hooks ?? demoPluginHooks[plugin.id] ?? [],
+  permissions: Array.isArray(plugin.permissions) ? plugin.permissions : demoPluginPermissions[plugin.id] ?? [],
+});
 /** 演示用的指令清单：只从启用中的插件里取，按名字排序（与后端一致）。 */
 const demoPluginCommands: Record<string, Omit<PluginCommandInfo, 'plugin'>[]> = {
   hello: [{ name: 'hello', description: '打个招呼', tool: 'hello_greet' }],
@@ -246,18 +252,18 @@ export const mock = {
       .sort((left, right) => left.name.localeCompare(right.name)),
     pluginAvailable: true,
   }),
-  plugins: () => clone(db.plugins).map(withHooks),
-  plugin: (id: string) => withHooks(clone(find(db.plugins, id, '插件'))),
+  plugins: () => clone(db.plugins).map(normalizePlugin),
+  plugin: (id: string) => normalizePlugin(clone(find(db.plugins, id, '插件'))),
   installPlugin: (path: string) => {
     const id = path.trim().split(/[\\/]+/).filter(Boolean).at(-1)?.replace(/\.wasm$/i, '');
     if (!id) throw new Error('请填写插件安装路径');
     const item = makePlugin(id, path, true);
-    db.plugins = [...db.plugins.filter(entry => entry.id !== id), item]; persist('plugins', db.plugins); return withHooks(clone(item));
+    db.plugins = [...db.plugins.filter(entry => entry.id !== id), item]; persist('plugins', db.plugins); return normalizePlugin(clone(item));
   },
   enablePlugin: (id: string, enabled: boolean) => {
     const item = find(db.plugins, id, '插件');
     Object.assign(item, { enabled, status: enabled ? 'loaded' : 'disabled', updatedAt: date() });
-    persist('plugins', db.plugins); return withHooks(clone(item));
+    persist('plugins', db.plugins); return normalizePlugin(clone(item));
   },
   deletePlugin: (id: string) => { db.plugins = db.plugins.filter(item => item.id !== id); persist('plugins', db.plugins); return deleted(id); },
   marketIndex: (repo: string) => {
@@ -299,7 +305,7 @@ export const mock = {
     const version = upgrade ? '0.2.0' : entry.version;
     Object.assign(entry, { version, path: `${repo}/${id}`, updatedAt: date() });
     persist('plugins', db.plugins);
-    return withHooks(clone({ ...entry, upgradedFrom }));
+    return normalizePlugin(clone({ ...entry, upgradedFrom }));
   },
   exportPlugins: async (secrets = false) => ({
     format: 'lumen-plugins/1',
@@ -378,7 +384,7 @@ export const mock = {
   },
   /** 离线演示：不执行 wasm，按钩子点给一个稳定的 allow / deny 结果。 */
   tryPluginHook: (id: string, point: string, payload?: Record<string, unknown>): PluginHookTryResult => {
-    const hooks = withHooks(clone(find(db.plugins, id, '插件'))).hooks ?? [];
+    const hooks = normalizePlugin(clone(find(db.plugins, id, '插件'))).hooks ?? [];
     if (!hooks.includes(point)) throw new Error(`插件 \`${id}\` 没有声明钩子 \`${point}\``);
     const allowed = point !== 'tool.before';
     const reason = allowed ? null : `mock：${payload ? '自定义 payload' : '默认 payload'} 命中 before 钩子`;

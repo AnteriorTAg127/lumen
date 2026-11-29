@@ -8,18 +8,24 @@ import { PluginPage } from './PluginPage';
 import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, errorMessage, useSettingsAction, useSettingsResource } from './common';
 
 const statuses: Record<string, string> = { loaded: '已加载', disabled: '已停用', error: '加载失败', installed: '已安装', unloaded: '未加载' };
-const statusName = (status: string) => statuses[status] ?? status;
+export const statusName = (status: string) => statuses[status] ?? status;
 
 /** 已知钩子点的中文名；未知名字原样展示（后端 `GET /hooks` 也会带 label）。 */
 const hookLabels: Record<string, string> = { 'tool.before': '工具调用前', 'tool.after': '工具调用后', 'turn.before': '回合开始前', 'turn.after': '回合结束后' };
 /** 语义差异是用户最需要知道的一句：before 能否决调用，after 只做通知。 */
-const hookSemantics: Record<string, string> = {
+export const hookSemantics: Record<string, string> = {
   'tool.before': '有权拒绝这次工具调用',
   'tool.after': '只做通知，不影响结果',
 };
-const hookLabel = (name: string) => hookLabels[name] ?? name;
+export const hookLabel = (name: string) => hookLabels[name] ?? name;
 /** 列表端点带 hooks；详情 / 启停 / 扫描暂时不带。合并时保留列表里已有的那份，别让徽标闪没。 */
 const keepHooks = (plugin: PluginInfo, previous?: PluginInfo): PluginInfo => ({ ...plugin, hooks: plugin.hooks ?? previous?.hooks ?? [] });
+
+/** 跳到独立的插件页：路由归 App 管，这里只改地址再触发一次 popstate。 */
+const openPluginsPage = () => {
+  history.pushState({}, '', '/plugins');
+  dispatchEvent(new PopStateEvent('popstate'));
+};
 
 export function PluginsSettings({ onChange }: { onChange?: () => void }) {
   const { data, setData, error, retry } = useSettingsResource(api.plugins);
@@ -74,6 +80,8 @@ export function PluginsSettings({ onChange }: { onChange?: () => void }) {
         if (file) void action.run(() => importAll(file));
       }}/>
     </div></header>
+    <p className="settings-plugin-page-hint">完整管理在侧栏「插件」页：列表、详情、配置历史、权限审计和插件页面预览都在那边。
+      <a href="/plugins" onClick={event => { event.preventDefault(); openPluginsPage(); }}>打开插件页 →</a></p>
     <MarketPanel onInstalled={() => retry()}/>
     <TrustedKeysPanel/>
     <PluginConflictsPanel onChanged={retry}/>
@@ -208,7 +216,7 @@ function PluginItem({ plugin, versions, busy, onToggle, onDelete }: { plugin: Pl
 
 
 /** 清单里的 `[dependencies]`：`{ "base-tools": ">=0.2.0" }`；老清单没有这一段。 */
-function manifestDependencies(manifest: Json | null): Array<[string, string]> {
+export function manifestDependencies(manifest: Json | null): Array<[string, string]> {
   const raw = (manifest as { dependencies?: unknown } | null)?.dependencies;
   if (!raw || typeof raw !== 'object') return [];
   return Object.entries(raw as Record<string, unknown>)
@@ -217,7 +225,7 @@ function manifestDependencies(manifest: Json | null): Array<[string, string]> {
 }
 
 /** 与后端 `satisfies` 对齐的三种形状；判不出来一律当不满足（宁可不给绿灯）。 */
-function satisfiesVersion(version: string | undefined, constraint: string): boolean {
+export function satisfiesVersion(version: string | undefined, constraint: string): boolean {
   if (version === undefined) return false;
   const want = constraint.trim();
   if (want === '*') return true;
@@ -235,7 +243,7 @@ function compareVersions(left: string, right: string): number {
   return 0;
 }
 
-function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
+export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const storageKey = 'lumen.market.repo';
   const [repo, setRepo] = useState(() => localStorage.getItem(storageKey) ?? '');
   const [index, setIndex] = useState<MarketIndex>();
@@ -355,7 +363,7 @@ function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   </section>;
 }
 
-function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: string }) {
+export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: string }) {
   const [view, setView] = useState<PluginConfigView>();
   const [draft, setDraft] = useState<Record<string, unknown>>({});
   const [touched, setTouched] = useState<Record<string, boolean>>({});
@@ -506,7 +514,7 @@ function signatureLabel(signature?: MarketSignature): string {
 }
 
 /** 信任的仓库公钥：空 = 不强制签名；填了之后未签名或 keyId 不匹配的仓库一律拒装。 */
-function TrustedKeysPanel() {
+export function TrustedKeysPanel() {
   const [text, setText] = useState('');
   const [saved, setSaved] = useState<string[]>([]);
   const [error, setError] = useState('');
@@ -570,7 +578,7 @@ function historyValue(value: unknown): string {
 }
 
 /** 历史快照的时间：与列表里的其它时间同一种格式。 */
-function formatTime(value: string) {
+export function formatTime(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString('zh-CN', { hour12: false });
 }
