@@ -855,6 +855,107 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     },
   },
   {
+    // 依赖关系图（/plugins 页底部的 section.plugins-card.plugins-graph）。播种里放了：
+    //   · graphweb → graphbase（无环链）：布局把「被依赖的」放左边（layer = 依赖深度），
+    //     所以 graphbase 的 x 一定小于 graphweb 的 x；
+    //   · cycle_a ↔ cycle_b：环成员统一塞最右一列，节点文字、边、右侧文案全用危险色；
+    //   · graphmissing → nosuch >=1.0.0：卡片底部出现「缺依赖」行。
+    // 节点是 <g class="plugins-graph-node[ is-cycle][ is-active]" data-node="…" role="button">，
+    // 点它等于选中左栏那个插件（onSelect → setSelectedId），所以 .plugins-item 会带上 is-active。
+    key: 'plugins-graph',
+    path: '/plugins',
+    title: '插件页 · 依赖关系图',
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const memory = (window.__e2eGraphPage = window.__e2eGraphPage || {});
+      // 危险色探针：把 --danger 落到真实元素上读计算值。
+      // 直接读自定义属性拿到的是 light-dark(#a33c4b, #f19ca3) 原文，没法跟元素的计算色比对。
+      const dangerColor = (() => {
+        const probe = document.createElement('span');
+        probe.style.cssText = 'position:absolute;left:-9999px;top:0;color:var(--danger)';
+        document.body.appendChild(probe);
+        const value = getComputedStyle(probe).color;
+        probe.remove();
+        return value;
+      })();
+
+      // —— ① 卡片本体。
+      const card = document.querySelector('section.plugins-card.plugins-graph');
+      const heading = card ? card.querySelector('h2') : null;
+      add('插件页出现「依赖关系」卡片（.plugins-card.plugins-graph）',
+        !!card && clean(heading).includes('依赖关系'),
+        card ? 'h2：' + clean(heading) : '没有 .plugins-graph');
+
+      // —— ② SVG 节点：播种的四个插件都要在图里。
+      const svg = card ? card.querySelector('svg[aria-label="插件依赖图"]') : null;
+      const nodes = svg ? [...svg.querySelectorAll('g.plugins-graph-node')] : [];
+      const ids = nodes.map(node => node.getAttribute('data-node') || '');
+      const nodeOf = id => nodes.find(node => node.getAttribute('data-node') === id);
+      add('依赖图 SVG 有 ≥3 个节点，且含 graphbase / graphweb / cycle_a / cycle_b',
+        !!svg && nodes.length >= 3 && ['graphbase', 'graphweb', 'cycle_a', 'cycle_b'].every(id => ids.includes(id)),
+        svg ? nodes.length + ' 个节点：' + ids.join(' / ') : '没有 svg[aria-label="插件依赖图"]');
+
+      // —— ③ 环的视觉：节点带 is-cycle、文字用 --danger、边也标 is-cycle 并挂危险箭头。
+      const cycleNodes = nodes.filter(node => node.classList.contains('is-cycle'));
+      const cycleEdges = svg ? [...svg.querySelectorAll('path.plugins-graph-edge.is-cycle')] : [];
+      const fillOf = id => {
+        const node = nodeOf(id);
+        const text = node ? node.querySelector('text') : null;
+        return text ? getComputedStyle(text).fill : '';
+      };
+      add('环上节点标危险色（cycle_a / cycle_b 带 .plugins-graph-node.is-cycle，文字 fill 等于 --danger）',
+        ['cycle_a', 'cycle_b'].every(id => !!nodeOf(id) && nodeOf(id).classList.contains('is-cycle')
+          && fillOf(id) === dangerColor) && cycleEdges.length >= 2,
+        '环节点：' + cycleNodes.map(node => node.getAttribute('data-node') || '?').join(' / ')
+          + ' · 环边 ' + cycleEdges.length + ' 条 · fill=' + (fillOf('cycle_a') || '空')
+          + ' · --danger=' + dangerColor
+          + (cycleEdges[0] ? ' · marker-end=' + cycleEdges[0].getAttribute('marker-end') : ''));
+
+      // —— ④ 无环链的方向：被依赖的 graphbase 在 graphweb 左侧。
+      const baseBox = nodeOf('graphbase') ? nodeOf('graphbase').getBoundingClientRect() : null;
+      const webBox = nodeOf('graphweb') ? nodeOf('graphweb').getBoundingClientRect() : null;
+      add('无环链按依赖方向排列：graphbase 在 graphweb 左侧（getBoundingClientRect().x）',
+        !!baseBox && !!webBox && baseBox.x < webBox.x,
+        baseBox && webBox
+          ? 'graphbase.x=' + Math.round(baseBox.x) + ' · graphweb.x=' + Math.round(webBox.x)
+            + '（相差 ' + Math.round(webBox.x - baseBox.x) + 'px）'
+          : '缺少 graphbase / graphweb 节点');
+
+      // —— ⑤ 右侧说明栏里的环文案。
+      const cycles = card ? [...card.querySelectorAll('.plugins-graph-cycles li')].map(clean) : [];
+      add('右侧文案含「检测到依赖环：cycle_a → cycle_b → cycle_a」',
+        cycles.some(text => text.includes('检测到依赖环') && text.includes('cycle_a → cycle_b → cycle_a')),
+        cycles.join(' | ') || '没有 .plugins-graph-cycles li');
+
+      // —— ⑥ 缺依赖行：graphmissing 依赖本机没有的 nosuch。
+      const missing = card ? card.querySelector('.plugins-graph-missing') : null;
+      const eyebrow = missing ? missing.querySelector('.plugins-graph-eyebrow') : null;
+      const missingItems = missing ? [...missing.querySelectorAll('li')].map(clean) : [];
+      add('卡片底部「缺依赖」行列出 graphmissing → nosuch >=1.0.0',
+        !!missing && clean(eyebrow).includes('缺依赖')
+          && missingItems.some(text => text.includes('graphmissing') && text.includes('nosuch >=1.0.0')),
+        missing ? '「' + clean(eyebrow) + '」：' + missingItems.join(' | ') : '没有 .plugins-graph-missing');
+
+      // —— ⑦ 点环上节点 → 左栏选中同一个插件。
+      // SVG 元素没有 .click()，派发冒泡的 MouseEvent 走 React 的事件委托。
+      const pick = nodeOf('cycle_a');
+      if (pick && !memory.clicked) {
+        memory.clicked = true;
+        pick.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+      }
+      const active = document.querySelector('.plugins-rail button.plugins-item.is-active');
+      const activeName = active ? clean(active.querySelector('b')) : '';
+      if (activeName.includes('Cycle A')) memory.activeSeen = activeName;
+      add('点环上节点 cycle_a 后左栏对应插件被选中（.plugins-item.is-active）',
+        !!memory.activeSeen || activeName.includes('Cycle A'),
+        '选中的是：' + (memory.activeSeen || activeName || '没有 .plugins-item.is-active'));
+      return { checks };
+    })()`,
+  },
+  {
     key: 'settings-plugins',
     path: '/settings',
     title: '设置页 · 插件',
@@ -866,23 +967,30 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('设置页有「插件」选项卡', !!tab);
       if (tab && !tab.classList.contains('selected')) tab.click();
       add('插件列表含 E2E Demo', text().includes('E2E Demo'), '');
+      // 设置页每张插件卡都有自己的「插件详情 / 插件配置」<details>（播种后列表里有十来个插件），
+      // 全局取第一个 details 会撞上别的插件的空配置块，所以所有断言都收敛到 E2E Demo 这张卡里。
+      const demoCard = [...document.querySelectorAll('article.plugin-row.settings-plugin')]
+        .find(node => (((node.querySelector('strong') || {}).textContent) || '').includes('E2E Demo'));
+      const root = demoCard || document;
+      add('插件列表里有 E2E Demo 卡片（article.plugin-row.settings-plugin）', !!demoCard,
+        demoCard ? '已找到卡片' : '没有 E2E Demo 卡片，退回全页查找');
       // 钩子区块在「插件详情」里：清单里声明了 [[hooks]] name = "tool.before"，
       // 列表端点把它压平成 hooks: ["tool.before"]，前端翻成「工具调用前」。
-      const details = [...document.querySelectorAll('details')].find(node => (node.textContent || '').includes('插件详情'));
+      const details = [...root.querySelectorAll('details')].find(node => (node.textContent || '').includes('插件详情'));
       if (details && !details.open) details.querySelector('summary')?.click();
-      const hooks = document.querySelector('.plugin-hooks');
+      const hooks = root.querySelector('.plugin-hooks');
       add('插件详情出现「工具调用前」钩子徽标', !!hooks && (hooks.textContent || '').includes('工具调用前'),
         hooks ? hooks.textContent.trim() : '没有 .plugin-hooks 容器');
       add('插件详情有 .plugin-hooks 容器', !!hooks);
-      const config = [...document.querySelectorAll('details')].find(node => (node.textContent || '').includes('插件配置'));
+      const config = [...root.querySelectorAll('details')].find(node => (node.textContent || '').includes('插件配置'));
       // 原生 <details> 只有点 summary 才会展开，点容器本身什么都不发生。
       if (config && !config.open) config.querySelector('summary')?.click();
-      const fields = document.querySelectorAll('.plugin-config-field');
+      const fields = root.querySelectorAll('.plugin-config-field');
       add('插件配置表单渲染 ≥ 3 项', fields.length >= 3, \`\${fields.length} 项\`);
-      const secret = [...document.querySelectorAll('.plugin-config-field input[type=password]')];
+      const secret = [...root.querySelectorAll('.plugin-config-field input[type=password]')];
       add('密钥字段用 password 且不回显', secret.length === 1 && secret[0].value === '',
         \`\${secret.length} 个 password\`);
-      const pageButton = [...document.querySelectorAll('button')].find(node => (node.textContent || '').includes('示例页面'));
+      const pageButton = [...root.querySelectorAll('button')].find(node => (node.textContent || '').includes('示例页面'));
       add('插件工具栏出现「示例页面」', !!pageButton);
       if (pageButton && !document.querySelector('.plugin-page-frame')) pageButton.click();
       const frame = document.querySelector('.plugin-page-frame');
@@ -1085,8 +1193,8 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       // 受控输入的 state 要等上一轮输入事件落地，所以「填地址」与「点读取索引」拆成两次轮询。
       if (flags.filled && !items.length && loadButton && !loadButton.disabled) loadButton.click();
       const names = items.map(node => (node.querySelector('strong')?.textContent || '').trim());
-      // 播种阶段往仓库里放了 6 个插件：hello / future / depdemo / kit / depbad / nope。
-      add('「读取索引」后列出六条市场条目', items.length === 6, names.join(' / ') || '没有条目');
+      // 播种阶段往仓库里放了 7 个插件：hello / future / depdemo / kit / depbad / nope / webtool。
+      add('「读取索引」后列出七条市场条目', items.length === 7, names.join(' / ') || '没有条目');
       const buttonOf = node => node && [...node.querySelectorAll('button')][0];
       const hello = items.find(node => /Hello/.test(node.querySelector('strong')?.textContent || ''));
       const future = items.find(node => /需要 Lumen ≥/.test(node.textContent || ''));
@@ -1260,6 +1368,137 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     })()`,
   },
   {
+    // 市场条目的「安装前能力徽标 + http 确认层」（MarketPanel 同时复用在设置页与 /plugins）。
+    // 播种的 webtool 申请 http + kv 并带一个页面（netlab），所以：
+    //   · 能力行里要出现红色「可访问网络」徽标（.plugin-market-cap.is-network，颜色取 --danger）；
+    //   · 点「安装」不直接装，先弹 Modal（[role=dialog] 的 h2「该插件会访问网络」）；
+    //   · 点「取消」→ 弹窗关掉，插件列表里没有 Web Tool 插件；
+    //   · 再点「安装」→「仍要安装」→ 插件列表出现 Web Tool 插件（状态可能是 error，出现即算）。
+    // 每个动作只用 flags 触发一次，观测写进 window.__e2eMarketCaps，pollChecks 重跑不会重复点。
+    key: 'market-capabilities',
+    path: '/settings',
+    url: `/settings?marketRepo=${encodeURIComponent(marketRepo)}`,
+    title: '设置页 · 市场能力徽标与网络确认层',
+    timeout: 45000,
+    expression: `(() => {
+      const repo = (new URLSearchParams(location.search).get('marketRepo') || '').trim();
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
+      const memory = (window.__e2eMarketCaps = window.__e2eMarketCaps || { flags: {} });
+      const flags = memory.flags;
+      const dangerColor = (() => {
+        const probe = document.createElement('span');
+        probe.style.cssText = 'position:absolute;left:-9999px;top:0;color:var(--danger)';
+        document.body.appendChild(probe);
+        const value = getComputedStyle(probe).color;
+        probe.remove();
+        return value;
+      })();
+
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => clean(node) === '插件');
+      add('设置页有「插件」选项卡', !!tab);
+      if (tab && !tab.classList.contains('selected')) tab.click();
+
+      const panel = document.querySelector('.plugin-market');
+      add('插件市场面板渲染', !!panel, panel ? '' : '没有 .plugin-market');
+      if (!panel) return { checks };
+
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      const input = panel.querySelector('input[aria-label="插件仓库地址"]');
+      if (input && repo && !flags.filled) {
+        setValue.call(input, repo);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        flags.filled = true;
+      }
+      const items = () => [...panel.querySelectorAll('.plugin-market-list li')];
+      const loadButton = [...panel.querySelectorAll('button')].find(node => clean(node).includes('读取索引'));
+      // 受控输入要等 state 落地：填地址与点「读取索引」分两轮，列表空且按钮可点才点。
+      if (flags.filled && !items().length && loadButton && !loadButton.disabled) loadButton.click();
+
+      // —— ⑦ 安装前的能力面。
+      const rowOf = needle => items().find(node => clean(node.querySelector('strong')).includes(needle));
+      const webtool = rowOf('Web Tool 插件');
+      const caps = webtool ? webtool.querySelector('p.plugin-market-caps') : null;
+      const capOf = label => caps
+        ? [...caps.querySelectorAll('span.plugin-market-cap')].find(node => clean(node).includes(label))
+        : undefined;
+      const netCap = capOf('可访问网络');
+      add('webtool 条目的能力行出现「可访问网络」徽标', !!netCap,
+        caps ? clean(caps) : (webtool ? 'webtool 条目没有 .plugin-market-caps' : '市场列表里还没有 webtool'));
+      const netColor = netCap ? getComputedStyle(netCap).color : '';
+      add('「可访问网络」徽标带 is-network 且计算色等于 --danger（红色）',
+        !!netCap && netCap.classList.contains('is-network') && netColor === dangerColor,
+        'class=' + (netCap ? netCap.className : '无') + ' · color=' + (netColor || '无') + ' · --danger=' + dangerColor);
+      add('webtool 能力行同时标出「可写本地键值」（kv）', !!capOf('可写本地键值'),
+        caps ? clean(caps) : '没有 .plugin-market-caps');
+      const warn = webtool ? webtool.querySelector('p.plugin-market-http-warning') : null;
+      const surface = webtool ? webtool.querySelector('small.plugin-market-surface') : null;
+      add('webtool 条目带 http 风险提示（role=note）与「界面：netlab」',
+        !!warn && clean(warn).includes('包括 127.0.0.1 和内网')
+          && !!surface && clean(surface).includes('界面：netlab'),
+        (warn ? clean(warn) : '没有 .plugin-market-http-warning') + ' · '
+          + (surface ? clean(surface) : '没有 .plugin-market-surface'));
+
+      const buttonOf = (row, label) => row
+        ? [...row.querySelectorAll('button')].find(node => clean(node) === label)
+        : undefined;
+      const riskDialog = () => [...document.querySelectorAll('[role=dialog]')]
+        .find(node => clean(node.querySelector('h2')).includes('该插件会访问网络'));
+
+      // —— ⑧ 前段：第一次点「安装」必须停在确认层，不许直接装。
+      if (webtool && !memory.riskSeen && !flags.firstClick) {
+        const install = buttonOf(webtool, '安装');
+        if (install && !install.disabled) { flags.firstClick = true; install.click(); }
+      }
+      const dialog = riskDialog();
+      if (dialog && !memory.riskSeen) {
+        memory.riskSeen = clean(dialog.querySelector('h2'));
+        memory.riskCopy = clean(dialog.querySelector('.settings-modal-copy'));
+        memory.riskItems = [...dialog.querySelectorAll('.plugin-market-risk-list li')].map(clean);
+        memory.riskExtra = clean(dialog.querySelector('p.settings-help'));
+      }
+      add('点「安装」先弹确认层，标题「该插件会访问网络」', !!memory.riskSeen,
+        memory.riskSeen || '没弹出 [role=dialog]');
+      add('确认层说明可请求任意 http(s)（含 127.0.0.1 和内网）并列出 http 能力与页面数',
+        !!memory.riskCopy && memory.riskCopy.includes('127.0.0.1') && memory.riskCopy.includes('内网')
+          && (memory.riskItems || []).some(text => text.includes('http'))
+          && (memory.riskExtra || '').includes('个页面'),
+        (memory.riskCopy || '没有 .settings-modal-copy') + ' · ' + (memory.riskItems || []).join(' | ')
+          + ' · ' + (memory.riskExtra || '没有「还会带来…」行'));
+
+      // —— ⑧ 后段：点「取消」→ 弹窗关掉 + 插件列表里没有 webtool。
+      const cancel = dialog ? [...dialog.querySelectorAll('button')].find(node => clean(node) === '取消') : undefined;
+      if (dialog && cancel && !flags.cancelClicked) { flags.cancelClicked = true; cancel.click(); }
+      if (flags.cancelClicked && !riskDialog()) memory.cancelled = true;
+      const pluginCards = [...document.querySelectorAll('article.plugin-row.settings-plugin')];
+      const cardNames = pluginCards.map(node => clean(node.querySelector('strong')));
+      const hasWebTool = () => cardNames.some(name => name.includes('Web Tool 插件'));
+      if (memory.cancelled && cardNames.length && !hasWebTool()) {
+        memory.afterCancel = cardNames.slice(0, 8);
+        memory.afterCancelDetail = '取消后列表：' + cardNames.join(' / ');
+      }
+      add('「取消」后确认层关闭，且插件列表里没有 Web Tool 插件',
+        !!memory.cancelled && !!memory.afterCancel,
+        (memory.cancelled ? '确认层已关闭' : '确认层还开着') + ' · '
+          + (memory.afterCancelDetail || ('取消后列表：' + (cardNames.join(' / ') || '（空）'))));
+
+      // —— ⑨ 再点「安装」→「仍要安装」：确认后真的装，插件列表出现 Web Tool 插件。
+      if (memory.afterCancel && !flags.secondClick && !hasWebTool()) {
+        const install = buttonOf(rowOf('Web Tool 插件'), '安装');
+        if (install && !install.disabled) { flags.secondClick = true; install.click(); }
+      }
+      const dialog2 = riskDialog();
+      const keep = dialog2 ? [...dialog2.querySelectorAll('button')].find(node => clean(node).includes('仍要安装')) : undefined;
+      if (flags.secondClick && keep && !flags.keepClicked) { flags.keepClicked = true; keep.click(); }
+      const webCard = pluginCards.find(node => clean(node.querySelector('strong')).includes('Web Tool 插件'));
+      if (flags.keepClicked && webCard && !memory.installed) memory.installed = clean(webCard).slice(0, 160);
+      add('再点安装 →「仍要安装」后插件列表出现 Web Tool 插件', !!memory.installed,
+        memory.installed || (flags.keepClicked ? '插件列表里还没有 Web Tool 插件' : '还没点「仍要安装」'));
+      return { checks };
+    })()`,
+  },
+  {
     // 仓库签名在 UI 上只有一条胶囊，三态全由后端 SignatureVerdict 决定：
     //   · 信任列表为空（enforced=false）→「已签名 · keyId …（未强制校验）」，安装放行（空列表永远兼容）；
     //   · 信任列表里有本仓库公钥 →「已签名 · keyId …（可信）」；
@@ -1306,7 +1545,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const alertText = () => [...panel.querySelectorAll('[role=alert]')]
         .map(node => (node.textContent || '').replace(/\\s+/g, ' ').trim()).filter(Boolean).join(' | ');
       const loadButton = [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('读取索引'));
-      const loaded = () => help().includes('6 个插件');
+      const loaded = () => help().includes('7 个插件');
       // 换完设置要真的重读一次索引（面板才拿新的 signature 判定），但重跑求值时不能猛点：900ms 节流。
       const reload = () => {
         if (!loadButton || loadButton.disabled) return false;
@@ -1449,7 +1688,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         input.dispatchEvent(new Event('input', { bubbles: true }));
       }
       const help = () => (panel.querySelector('.settings-help')?.textContent || '');
-      const loaded = () => help().includes('6 个插件');
+      const loaded = () => help().includes('7 个插件');
       const loadButton = [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('读取索引'));
       if (!loaded() && loadButton && !loadButton.disabled
         && Date.now() - (flags.reload || 0) > 900) {

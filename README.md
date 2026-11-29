@@ -1153,6 +1153,62 @@ curl -sS -X POST http://127.0.0.1:7787/api/plugins/validate \
 `dir` 支持绝对路径；相对路径以数据目录为基准。目录不存在返回 400，有 Error 时仍返回 200
 但 `ok:false`——前端要的是一次把问题列全，而不是一个 4xx。
 
+### 插件能力授权
+
+清单里的 `permissions` 现在不只是「声明」，还要过宿主的一道闸门：能力分两级，
+**风险能力默认不授予**，装进来也不会生效；常规能力默认授予，老插件升级后照样能用。
+
+| 能力 | 级别 | 默认 | 没了它 | 什么时候需要你点一下 |
+| --- | --- | --- | --- | --- |
+| `http` | 风险 | **不授予** | `status = blocked`，工具与页面都不生效 | 每次新装 / 每次新声明：这是唯一能出网的能力 |
+| `kv` | 常规 | 授予（首次加载记一条 `auto`） | 同上，只在被显式撤销后 | 你主动撤销过，又想放回来时 |
+| `log` | 常规 | 授予 | 同上 | 同上 |
+| `time` | 常规 | 授予 | 同上 | 同上 |
+
+判定发生在**加载/启用期**，不是安装期——所以本地目录安装、`lumen plugin install`、
+装完直接改磁盘上的 `plugin.toml` 再重载，都要过同一道闸门。声明了 `http` 但没授权时，
+插件仍然扫得出来、仍然在列表里，只是长这样：
+
+```text
+netdemo 0.1.0（blocked）
+  ✗ http   待授权              对外发起 HTTP 请求（受宿主超时与体积限制）
+  ✓ kv     已授权（默认授予）    读写本插件自己的键值空间（plugin_kv）
+  待授权 http：授权后才会加载（`lumen plugin grant netdemo http`）
+```
+
+页面上的 `last_error` 写的是同一件事：
+
+```text
+需要授权：http（到「插件」页授权后重载，或用 `lumen plugin grant netdemo http` 授权）
+```
+
+三种授权方式，效果一样：**授权 = 立即重载该插件**，不用重启 `lumen`；撤销同理（正在跑的
+那一次工具调用不打断，下一次调用就会被 `check_permission` 拦住）。
+
+```bash
+# CLI
+lumen plugin grants netdemo              # 看声明 / 已授权 / 待授权
+lumen plugin grant netdemo http --json   # 授予（写库 + 重载该插件）
+lumen plugin revoke netdemo http         # 撤销
+```
+
+```bash
+# 接口：全部插件的能力视图（pending 非空 = blocked）
+curl -sS http://127.0.0.1:7787/api/plugins/grants
+# 授权一项能力，返回最新 PluginInfo + 该插件的授权视图
+curl -sS -X POST http://127.0.0.1:7787/api/plugins/netdemo/grants \
+  -H 'content-type: application/json' -d '{"capability":"http","grant":true}'
+# 谁在什么时候授权/撤销了什么（最近 50 条，含首次加载的 auto）
+curl -sS http://127.0.0.1:7787/api/plugins/netdemo/grants/events
+```
+
+只给「清单里声明过的能力」授权：给没声明的能力（`log` 没写在清单里）或不认识的能力
+（`fs`）授权都是 400——授权表不能凭空造出插件没申请的权力。插件页详情的「能力授权」
+卡片就是这几个接口的界面版；页面里 `blocked` 用危险色状态点 + 「待授权」，
+`GET /api/plugins/{id}/pages` 返回 409（插件在，只是没授权）。
+
+设计取舍、失败模式与「为什么不放在安装期」：[`docs/features/plugin-capability-grants.md`](docs/features/plugin-capability-grants.md)。
+
 ## 技能（Skills）
 
 工具告诉模型「能做什么」，技能告诉它「该怎么做」：一段可被 `git diff`、能被用户直接编辑的
@@ -1343,8 +1399,8 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **278 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
-| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 19 页（独立插件页 `/plugins`、聊天页 `/`、`/skills`、`/models`、`/traces`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于）做 **158 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **282 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 21 页（独立插件页 `/plugins` 与其依赖关系图、聊天页 `/`、`/skills`、`/models`、`/traces`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于）做 **178 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
 
@@ -1354,7 +1410,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（278 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（282 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |

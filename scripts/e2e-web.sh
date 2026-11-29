@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走十九个页面做 DOM 断言。
+# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走二十一个页面做 DOM 断言。
 #
 # 用法：
 #   bash scripts/e2e-web.sh
@@ -392,9 +392,87 @@ description = "E2E 播种的插件：只申请 http + time 权限，给权限审
 wasm = "hello.wasm"
 permissions = ["http", "time"]
 TOML
-curl -fsS -X POST "$BASE/plugins/scan" | grep -q '"id":"e2edemo"' && ok "扫描到插件 e2edemo" || die "插件播种失败"
-curl -fsS "$BASE/plugins" | grep -q '"id":"hello"' && ok "插件页夹具就绪：hello（kv+log）" || die "hello 插件播种失败"
-curl -fsS "$BASE/plugins" | grep -q '"id":"netprobe"' && ok "插件页夹具就绪：netprobe（http+time）" || die "netprobe 插件播种失败"
+# 依赖关系图的夹具（都拷 hello.wasm：这组插件只用来「画图」，wasm 导出与清单声明对不上不影响 UI 断言）：
+#   · graphbase / graphweb —— 无环链 graphweb → graphbase：布局把被依赖的排左边，
+#     浏览器组断言 graphbase 的 x 小于 graphweb 的 x；
+#   · cycle_a ↔ cycle_b    —— 互相依赖：两个节点标危险色，右侧写「检测到依赖环：cycle_a → cycle_b → cycle_a」；
+#   · graphmissing         —— [dependencies] nosuch = ">=1.0.0"（本机没有）：卡片底部出现「缺依赖」行。
+# 这几个都必须落在插件目录里才有图可画，所以和 hello/netprobe 一起扫进本机。
+GRAPH_DIR="$DATA_DIR/plugins"
+for dir in graphbase graphweb cycle_a cycle_b graphmissing; do
+  mkdir -p "$GRAPH_DIR/$dir"
+  cp "$ROOT/plugins/hello/hello.wasm" "$GRAPH_DIR/$dir/hello.wasm"
+done
+cat > "$GRAPH_DIR/graphbase/plugin.toml" <<'TOML'
+id = "graphbase"
+name = "Graph Base 插件"
+version = "0.1.0"
+description = "E2E 播种的插件：依赖图最左边的底座，被 graphweb 依赖（无环）"
+wasm = "hello.wasm"
+TOML
+cat > "$GRAPH_DIR/graphweb/plugin.toml" <<'TOML'
+id = "graphweb"
+name = "Graph Web 插件"
+version = "0.1.0"
+description = "E2E 播种的插件：依赖 graphbase，依赖图里应当排在它右边"
+wasm = "hello.wasm"
+
+[dependencies]
+graphbase = "*"
+TOML
+cat > "$GRAPH_DIR/cycle_a/plugin.toml" <<'TOML'
+id = "cycle_a"
+name = "Cycle A 插件"
+version = "0.1.0"
+description = "E2E 播种的插件：和 cycle_b 互相依赖，依赖图里是环的一端"
+wasm = "hello.wasm"
+
+[dependencies]
+cycle_b = "*"
+TOML
+cat > "$GRAPH_DIR/cycle_b/plugin.toml" <<'TOML'
+id = "cycle_b"
+name = "Cycle B 插件"
+version = "0.1.0"
+description = "E2E 播种的插件：和 cycle_a 互相依赖，依赖图里是环的另一端"
+wasm = "hello.wasm"
+
+[dependencies]
+cycle_a = "*"
+TOML
+cat > "$GRAPH_DIR/graphmissing/plugin.toml" <<'TOML'
+id = "graphmissing"
+name = "Graph Missing 插件"
+version = "0.1.0"
+description = "E2E 播种的插件：依赖本机没有的 nosuch，依赖图底部要出现「缺依赖」行"
+wasm = "hello.wasm"
+
+[dependencies]
+nosuch = ">=1.0.0"
+TOML
+PROBE_SCAN=$(curl -fsS -X POST "$BASE/plugins/scan")
+printf '%s' "$PROBE_SCAN" | grep -q '"id":"e2edemo"' && ok "扫描到插件 e2edemo" || die "插件播种失败"
+printf '%s' "$PROBE_SCAN" | grep -q '"id":"hello"' && ok "插件页夹具就绪：hello（kv+log）" || die "hello 插件播种失败"
+printf '%s' "$PROBE_SCAN" | grep -q '"id":"netprobe"' && ok "插件页夹具就绪：netprobe（http+time）" || die "netprobe 插件播种失败"
+printf '%s' "$PROBE_SCAN" | json 'next(p for p in d if p["id"] == "graphweb")["status"] == "loaded"' | grep -q True \
+  && ok "依赖图夹具：graphweb 依赖 graphbase 且加载成功（无环链）" \
+  || die "graphweb 没加载：$(printf '%s' "$PROBE_SCAN" | json 'next((p for p in d if p["id"] == "graphweb"), {})')"
+printf '%s' "$PROBE_SCAN" | json '"检测到依赖环" in (next(p for p in d if p["id"] == "cycle_a")["lastError"] or "") and "cycle_a → cycle_b → cycle_a" in (next(p for p in d if p["id"] == "cycle_a")["lastError"] or "")' | grep -q True \
+  && ok "依赖图夹具：cycle_a ↔ cycle_b 互相依赖被判成环（status=error + 闭环文案）" \
+  || die "cycle_a 的 lastError 不对：$(printf '%s' "$PROBE_SCAN" | json 'next((p for p in d if p["id"] == "cycle_a"), {})')"
+printf '%s' "$PROBE_SCAN" | json '"缺少依赖" in (next(p for p in d if p["id"] == "graphmissing")["lastError"] or "") and "nosuch >=1.0.0" in (next(p for p in d if p["id"] == "graphmissing")["lastError"] or "")' | grep -q True \
+  && ok "依赖图夹具：graphmissing 缺 nosuch >=1.0.0（status=error）" \
+  || die "graphmissing 的 lastError 不对：$(printf '%s' "$PROBE_SCAN" | json 'next((p for p in d if p["id"] == "graphmissing"), {})')"
+PROBE_GRAPH=$(curl -fsS "$BASE/plugins/graph")
+printf '%s' "$PROBE_GRAPH" | json 'set(["graphbase", "graphweb", "cycle_a", "cycle_b", "graphmissing"]) <= set(d["nodes"])' | grep -q True \
+  && ok "GET /plugins/graph 的 nodes 含 graphbase / graphweb / cycle_a / cycle_b / graphmissing" \
+  || die "依赖图节点不对：$(printf '%s' "$PROBE_GRAPH" | json 'd["nodes"]')"
+printf '%s' "$PROBE_GRAPH" | json '["cycle_a", "cycle_b", "cycle_a"] in d["cycles"] and ["graphweb", "graphbase"] in d["edges"]' | grep -q True \
+  && ok "GET /plugins/graph 给出闭环 cycle_a → cycle_b → cycle_a 与边 graphweb → graphbase" \
+  || die "依赖图的环/边不对：$(printf '%s' "$PROBE_GRAPH" | json '{k: d[k] for k in ("edges", "cycles")}')"
+printf '%s' "$PROBE_GRAPH" | json '["graphmissing", "nosuch >=1.0.0"] in d["missing"]' | grep -q True \
+  && ok "GET /plugins/graph 的 missing 含 graphmissing → nosuch >=1.0.0" \
+  || die "依赖图的 missing 不对：$(printf '%s' "$PROBE_GRAPH" | json 'd["missing"]')"
 
 # 密钥字段写成固定字面量：插件页桥的探针要断言「宿主只回 hasValue、绝不明文」，
 # 所以这个值必须可预期（页面脚本里也硬编码同一串）。把入口的 mode 一起写，顺带证明多字段保存。
@@ -415,6 +493,8 @@ ok "GET /plugins/e2edemo/config 不回显密钥明文"
 #   depbad  —— [dependencies] nope = ">=9.0.0"：本机没装 nope，市场里因此出现「缺依赖」条目并禁装；
 #   nope    —— 只放在仓库里（9.0.0）当 depbad 的依赖目标：这样「预览安装顺序」能排出真实先后
 #              （仓库里补不上依赖时 install-order 会整体报错、order 为空，就没顺序可断言了）。
+#   webtool —— permissions = ["http", "kv"]、带一个 [[pages]]：市场条目要出现红色「可访问网络」徽标，
+#              点「安装」先弹「该插件会访问网络」确认层（取消 / 仍要安装两条路都要走）。
 # 索引用 `plugin keygen` 生成的钥匙签名：信任列表为空 → 胶囊是「已签名 · …（未强制校验）」，
 # 把公钥写进 plugins.trustedKeys → 「（可信）」；换成一把外来公钥 → 「签名不可信」且禁装。
 # 仓库地址与两把公钥经 --market-repo / --trusted-key / --foreign-key 交给 e2e-web.mjs。
@@ -422,9 +502,24 @@ MARKET_REPO="$DATA_DIR/market-repo"
 KEYS_DIR="$DATA_DIR/market-keys"
 FOREIGN_KEYS="$DATA_DIR/market-keys-foreign"
 mkdir -p "$MARKET_REPO/hello" "$MARKET_REPO/future" "$MARKET_REPO/depdemo" \
-  "$MARKET_REPO/kit" "$MARKET_REPO/depbad" "$MARKET_REPO/nope"
+  "$MARKET_REPO/kit" "$MARKET_REPO/depbad" "$MARKET_REPO/nope" "$MARKET_REPO/webtool"
 cp "$ROOT/plugins/hello/plugin.toml" "$ROOT/plugins/hello/hello.wasm" "$ROOT/plugins/hello/page.html" "$MARKET_REPO/hello/"
-for dir in future depdemo kit depbad nope; do cp "$ROOT/plugins/hello/hello.wasm" "$MARKET_REPO/$dir/hello.wasm"; done
+for dir in future depdemo kit depbad nope webtool; do cp "$ROOT/plugins/hello/hello.wasm" "$MARKET_REPO/$dir/hello.wasm"; done
+# webtool 的页面入口也要真实存在：装完它会被真的加载，页面文件缺了安装就会失败。
+cp "$ROOT/plugins/hello/page.html" "$MARKET_REPO/webtool/page.html"
+cat > "$MARKET_REPO/webtool/plugin.toml" <<'TOML'
+id = "webtool"
+name = "Web Tool 插件"
+version = "1.0.0"
+description = "E2E 市场仓库：申请 http + kv，装之前必须过一层网络确认"
+wasm = "hello.wasm"
+permissions = ["http", "kv"]
+
+[[pages]]
+name = "netlab"
+title = "网络测试页"
+entry = "page.html"
+TOML
 cat > "$MARKET_REPO/future/plugin.toml" <<'TOML'
 id = "future"
 name = "Future 插件"
@@ -486,9 +581,9 @@ FOREIGN_PUB=$(tr -d '[:space:]' < "$FOREIGN_KEYS/signing.pub")
 
 "$BIN" plugin index "$MARKET_REPO" --name e2e-market --sign "$KEYS_DIR/signing.key" >"$DATA_DIR/market-index.log" 2>&1 \
   || { cat "$DATA_DIR/market-index.log" >&2; die "生成市场索引失败"; }
-grep -q '6 个插件' "$DATA_DIR/market-index.log" \
-  && ok "生成市场索引 e2e-market（6 个插件：hello / future / depdemo / kit / depbad / nope）" \
-  || { cat "$DATA_DIR/market-index.log" >&2; die "市场索引里不是 6 个插件"; }
+grep -q '7 个插件' "$DATA_DIR/market-index.log" \
+  && ok "生成市场索引 e2e-market（7 个插件：hello / future / depdemo / kit / depbad / nope / webtool）" \
+  || { cat "$DATA_DIR/market-index.log" >&2; die "市场索引里不是 7 个插件"; }
 grep -q "已签名 keyId ${MARKET_PUB:0:16}" "$DATA_DIR/market-index.log" \
   && ok "市场索引已用 ed25519 签名（keyId ${MARKET_PUB:0:16}）" \
   || { cat "$DATA_DIR/market-index.log" >&2; die "索引没有签名成功"; }
@@ -497,8 +592,8 @@ MARKET_JSON=$(curl -fsS -G "$BASE/plugins/market" --data-urlencode "repo=$MARKET
 printf '%s' "$MARKET_JSON" | json 'd["name"] == "e2e-market"' | grep -q True \
   && ok "GET /plugins/market?repo=… 返回索引 e2e-market" \
   || die "市场索引名不对：$(printf '%s' "$MARKET_JSON" | head -c 300)"
-printf '%s' "$MARKET_JSON" | json 'sorted(p["id"] for p in d["plugins"]) == ["depbad", "depdemo", "future", "hello", "kit", "nope"]' | grep -q True \
-  && ok "索引含 6 条：hello / future / depdemo / kit / depbad / nope" \
+printf '%s' "$MARKET_JSON" | json 'sorted(p["id"] for p in d["plugins"]) == ["depbad", "depdemo", "future", "hello", "kit", "nope", "webtool"]' | grep -q True \
+  && ok "索引含 7 条：hello / future / depdemo / kit / depbad / nope / webtool" \
   || die "市场条目不对：$(printf '%s' "$MARKET_JSON" | head -c 300)"
 printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "hello")["compatible"] is True' | grep -q True \
   && ok "hello 标记为可安装（compatible）" || die "hello 被标成不兼容"
@@ -521,6 +616,14 @@ printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "d
 printf '%s' "$MARKET_JSON" | json 'any("nope >=9.0.0" in m for m in next(p for p in d["plugins"] if p["id"] == "depbad")["missingDependencies"])' | grep -q True \
   && ok "depbad 的市场条目带 missingDependencies（nope >=9.0.0（当前未安装））" \
   || die "depbad 没有被判缺依赖：$(printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "depbad")')"
+
+# 能力面（安装前）：webtool 申请 http + kv 并带一个页面，浏览器组据此断言红色「可访问网络」徽标与确认层。
+printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "webtool")["permissions"] == ["http", "kv"]' | grep -q True \
+  && ok "webtool 在市场条目里申请 http + kv（安装前能力徽标的数据源）" \
+  || die "webtool 的 permissions 不对：$(printf '%s' "$MARKET_JSON" | json 'next((p for p in d["plugins"] if p["id"] == "webtool"), {})')"
+printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "webtool")["pages"] == ["netlab"]' | grep -q True \
+  && ok "webtool 的市场条目声明一个页面 netlab（界面行会写「界面：netlab」）" \
+  || die "webtool 的 pages 不对：$(printf '%s' "$MARKET_JSON" | json 'next((p for p in d["plugins"] if p["id"] == "webtool"), {})')"
 
 # depdemo 的依赖目标真装进本机：装完 kit，depdemo 的 missingDependencies 才会空。
 INSTALL_KIT=$(curl -fsS -X POST "$BASE/plugins/install" -H 'content-type: application/json' \
@@ -601,7 +704,7 @@ CMD_SID=$(curl -fsS -X POST "$BASE/sessions" -H 'content-type: application/json'
 printf '\n\033[1m播种：通过 %d 项，失败 %d 项\033[0m\n' "$PASS" "$FAIL"
 
 # ---------- 浏览器 ----------
-say "真实浏览器：十九个页面"
+say "真实浏览器：二十一个页面"
 CHROME_ARGS=(--base "$BASE_URL" --out "$OUT" --market-repo "$MARKET_REPO"
   --trusted-key "$MARKET_PUB" --foreign-key "$FOREIGN_PUB" --cmd-session "$CMD_SID")
 [[ -n "${CHROME_BIN:-}" ]] && CHROME_ARGS+=(--chrome "$CHROME_BIN")
