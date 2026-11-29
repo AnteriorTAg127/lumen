@@ -95,3 +95,16 @@
 - `scripts/smoke.sh` 通过（≥ 260 项）；
 - `scripts/bench.sh` 能产出表格，`docs/bench.md` 入库；
 - CI 六个 job 全绿（其中 `bench` 与 `coverage` 允许慢，但不允许红）。
+
+## 5. 构建目录预算
+
+`target/` 常驻不超过 **32 GiB**（本机 `cargo-target-gc` 与人工检查都按这条线）：
+
+```bash
+du -sh target                       # 先看总量
+cargo target-gc scan                # 看哪些能回收（默认只报 reclaimable）
+rm -rf target/debug/incremental     # 首选：只丢增量缓存，约 -8 GiB，代价是下次编译稍慢
+cargo target-gc clean --profile-cache --confirm   # 再不够时丢 profile 缓存（会明显变慢）
+```
+
+顺序固定：先 incremental，再 profile cache，最后才 `cargo clean -p <crate>`。任何时候都不在 `pnpm build` 进行中跑 Rust 测试——`rust-embed` 会在编译期抓到空 `web/dist`，`tests::index_is_embedded` 会红。
