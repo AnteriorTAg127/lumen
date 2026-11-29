@@ -514,23 +514,47 @@ const configAreaMonoStyle: CSSProperties = { ...configAreaStyle, whiteSpace: 'pr
 const configAreaBadStyle: CSSProperties = { ...configAreaMonoStyle, borderColor: 'var(--danger)' };
 
 const isNumericKind = (kind: PluginConfigKind) => kind === 'number' || kind === 'int' || kind === 'float';
+/** `json` 家族：`json` 本体 + AstrBot 写法的两个受限别名（`dict` 只收对象、`list` 只收数组）。 */
+const isJsonKind = (kind: PluginConfigKind) => kind === 'json' || kind === 'dict' || kind === 'list';
 
-/** 草稿里的文本形态：`json` 的草稿一直是原文（能保留用户写坏的中间态），其余按字符串。 */
+/** 草稿里的文本形态：`json` / `dict` / `list` 的草稿一直是原文（能保留用户写坏的中间态），其余按字符串。 */
 function draftText(field: PluginConfigField, value: unknown): string {
   if (value === undefined || value === null) return '';
-  if (field.kind === 'json' && typeof value !== 'string') return JSON.stringify(value, null, 2);
+  if (isJsonKind(field.kind) && typeof value !== 'string') return JSON.stringify(value, null, 2);
   return String(value);
 }
 
-/** 实时 JSON 校验：空文本不算错（清空 = 回到 `{}`），其余必须解析成对象或数组。 */
-function jsonProblem(text: string): string {
+/** 一个 JSON 值的顶层形态名，和后端「收到数组 / 收到字符串」的文案对齐。 */
+function jsonTopKind(value: unknown): string {
+  if (Array.isArray(value)) return '数组';
+  if (value === null) return '空值';
+  switch (typeof value) {
+    case 'object': return '对象';
+    case 'string': return '字符串';
+    case 'number': return Number.isInteger(value) ? '整数' : '浮点数';
+    case 'boolean': return '布尔值';
+    default: return '空值';
+  }
+}
+
+/**
+ * 实时 JSON 校验：空文本不算错（清空 = 回到该 kind 的空值），顶层形态按 kind 判——
+ * `dict` 只收对象、`list` 只收数组、`json` 两种都收，文案与后端 `check_json` 一致。
+ */
+function jsonProblem(text: string, kind: PluginConfigKind): string {
   const raw = text.trim();
   if (!raw) return '';
   let parsed: unknown;
   try { parsed = JSON.parse(raw); } catch { return '不是合法 JSON'; }
-  if (typeof parsed !== 'object' || parsed === null) return '顶层只能是对象或数组';
+  const isObject = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed);
+  if (kind === 'dict' && !isObject) return `需要 dict（JSON 对象），收到${jsonTopKind(parsed)}`;
+  if (kind === 'list' && !Array.isArray(parsed)) return `需要 list（JSON 数组），收到${jsonTopKind(parsed)}`;
+  if (kind === 'json' && !isObject && !Array.isArray(parsed)) return '顶层只能是对象或数组';
   return '';
 }
+
+/** `dict` / `list` 的空值：清空输入框时按各自的形态落盘。 */
+const emptyJsonValue = (kind: PluginConfigKind) => (kind === 'list' ? [] : {});
 
 /** 默认值怎么写给人看：`float` 的 0 写成 `0.0`，否则看不出它和 `int` 的区别。 */
 function defaultText(field: PluginConfigField): string {
@@ -582,11 +606,11 @@ export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: 
     finally { setLoading(false); }
   };
 
-  /** `json` 草稿的实时校验：有错就红框、禁用保存，别等 PUT 回来才发现。 */
+  /** `json` / `dict` / `list` 草稿的实时校验：有错就红框、禁用保存，别等 PUT 回来才发现。 */
   const jsonErrors: Record<string, string> = {};
   for (const field of view?.fields ?? []) {
-    if (field.kind !== 'json') continue;
-    const problem = jsonProblem(draftText(field, draft[field.key]));
+    if (!isJsonKind(field.kind)) continue;
+    const problem = jsonProblem(draftText(field, draft[field.key]), field.kind);
     if (problem) jsonErrors[field.key] = problem;
   }
   const blocked = Object.keys(jsonErrors).length > 0;
@@ -596,10 +620,10 @@ export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: 
     const values: Record<string, unknown> = { ...view.values };
     for (const field of view.fields) {
       if (field.secret && !touched[field.key]) continue;
-      if (field.kind === 'json') {
-        // 草稿里是原始文本：落盘前换成真结构，后端再校一次顶层类型与字节数。
+      if (isJsonKind(field.kind)) {
+        // 草稿里是原始文本：落盘前换成真结构，后端再校一次顶层形态与字节数。
         const raw = draftText(field, draft[field.key]).trim();
-        values[field.key] = raw ? JSON.parse(raw) : {};
+        values[field.key] = raw ? JSON.parse(raw) : emptyJsonValue(field.kind);
         continue;
       }
       // 数字框清空 = 不填，交给清单里声明的默认值。
@@ -667,9 +691,11 @@ export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: 
                   : field.kind === 'text'
                     ? <textarea id={id} rows={6} style={configAreaStyle} value={value} maxLength={field.maxChars ?? undefined}
                         placeholder={field.description ?? '支持多行'} onChange={event => setValue(field, event.target.value)}/>
-                    : field.kind === 'json'
+                    : isJsonKind(field.kind)
                       ? <textarea id={id} rows={8} spellCheck={false} style={problem ? configAreaBadStyle : configAreaMonoStyle} value={value}
-                          aria-invalid={Boolean(problem)} placeholder={'{\n  "a": 1\n}'} onChange={event => setValue(field, event.target.value)}/>
+                          aria-invalid={Boolean(problem)}
+                          placeholder={field.kind === 'dict' ? '{"key":"value"}' : field.kind === 'list' ? '["a","b"]' : '{\n  "a": 1\n}'}
+                          onChange={event => setValue(field, event.target.value)}/>
                       : field.kind === 'file'
                         ? <>
                             <input id={id} type="text" value={value} list={files.length > 0 ? `${id}-files` : undefined}
@@ -689,7 +715,9 @@ export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: 
               <small className="plugin-config-hint">
                 {field.description ?? `默认值：${defaultText(field)}`}
                 {field.kind === 'text' ? ` · ${value.length} / ${field.maxChars ?? 8000} 字符` : ''}
-                {field.kind === 'json' ? ` · 上限 ${Math.round((field.maxBytes ?? 16384) / 1024)} KiB` : ''}
+                {isJsonKind(field.kind) ? ` · 上限 ${Math.round((field.maxBytes ?? 16384) / 1024)} KiB` : ''}
+                {field.kind === 'dict' ? ' · dict：AstrBot 兼容写法，只收 JSON 对象' : ''}
+                {field.kind === 'list' ? ' · list：AstrBot 兼容写法，只收 JSON 数组' : ''}
                 {field.kind === 'file' ? ' · 相对插件目录，文件必须真实存在' : ''}
                 {field.secret && field.hasValue ? ' · 已保存' : ''}
               </small>
@@ -698,7 +726,7 @@ export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: 
           })}
         </div>}
         {view && view.fields.length > 0 && <div className="settings-toolbar">
-          <button type="button" className="button" disabled={busy || blocked} title={blocked ? '有 json 字段还不是合法写法' : undefined} onClick={() => void save()}>{busy ? '保存中…' : '保存配置'}</button>
+          <button type="button" className="button" disabled={busy || blocked} title={blocked ? '有 json/dict/list 字段还不是合法写法' : undefined} onClick={() => void save()}>{busy ? '保存中…' : '保存配置'}</button>
           <button type="button" className="button secondary" disabled={busy} onClick={() => { setDraft({ ...view.values }); setTouched({}); setNotice(''); setError(''); }}>还原</button>
         </div>}
         {versions.length >= 2 && <details className="settings-disclosure plugin-config-history">

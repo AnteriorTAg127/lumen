@@ -284,8 +284,12 @@ export type PluginPageStats = Pick<StatsBase, 'requests' | 'promptTokens' | 'cac
 /**
  * 配置项类型，对齐 AstrBot 的 `_conf_schema.json`：
  * 文本/多行文本、数字/整数/浮点、布尔、下拉、结构化 JSON、插件目录内的文件。
+ *
+ * `dict` / `list` 是 AstrBot 的叫法，Lumen 收下它们当 `json` 的（更严的）别名：
+ * `dict` 只收 JSON 对象、`list` 只收 JSON 数组。接口原样回声明名，所以界面能标出
+ * 「dict / list（AstrBot 兼容写法）」，而不是把它当成 `json` 显示。
  */
-export type PluginConfigKind = 'string' | 'text' | 'number' | 'int' | 'float' | 'boolean' | 'select' | 'json' | 'file';
+export type PluginConfigKind = 'string' | 'text' | 'number' | 'int' | 'float' | 'boolean' | 'select' | 'json' | 'dict' | 'list' | 'file';
 
 export interface PluginConfigField {
   key: string;
@@ -300,7 +304,7 @@ export interface PluginConfigField {
   max: number | null;
   /** `text` 的字符上限（后端已把缺省 8000 / 硬顶 20000 算好）。 */
   maxChars: number | null;
-  /** `json` 的字节上限（缺省 16 KiB / 硬顶 64 KiB）。 */
+  /** `json` / `dict` / `list` 的字节上限（缺省 16 KiB / 硬顶 64 KiB）。 */
   maxBytes: number | null;
   secret: boolean;
   hasValue: boolean;

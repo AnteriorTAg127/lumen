@@ -561,7 +561,9 @@ async fn get_plugin_config(
         } else {
             Value::Null
         };
-        let max_bytes = if field.kind == "json" {
+        // `json` 和它的两个受限别名 `dict` / `list` 共用 `max_bytes`；
+        // `kind` 原样回声明名，前端才能标出「dict / list（AstrBot 兼容写法）」。
+        let max_bytes = if field.is_json_family() {
             json!(field.json_limit())
         } else {
             Value::Null

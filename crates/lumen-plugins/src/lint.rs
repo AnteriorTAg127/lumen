@@ -283,9 +283,10 @@ fn check_secret_docs(manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
 
 /// ③b 配置项的取值形态：声明与界面能不能对上。
 ///
-/// 清单校验只管「这四种声明自洽吗」；这一段管「装到界面上好不好用」：
+/// 清单校验只管「这些声明自洽吗」；这一段管「装到界面上好不好用」：
 /// `text` 没给字符上限、`file` 的默认值在目录里找不到、`json` 的默认值不是
-/// 对象/数组、以及给当前 kind 用不上的参数。
+/// 对象/数组、`dict` / `list` 这两个 AstrBot 写法该换成 `json`、以及给当前 kind
+/// 用不上的参数。
 fn check_config_kinds(dir: &Path, manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
     for field in &manifest.config {
         let name = format!("config.{}", field.key);
@@ -315,6 +316,22 @@ fn check_config_kinds(dir: &Path, manifest: &PluginManifest, issues: &mut Vec<Li
                     ));
                 }
             }
+            // AstrBot 的 `_conf_schema.json` 用 `dict` / `list`，Lumen 收下它们当
+            // `json` 的受限别名（只多一条顶层形态约束）。能用，但就别在新清单里写了。
+            "dict" | "list" => {
+                let (shape, sample) = if field.kind == "dict" {
+                    ("JSON 对象", "{}")
+                } else {
+                    ("JSON 数组", "[]")
+                };
+                issues.push(LintIssue::warning(
+                    name.clone(),
+                    format!(
+                        "配置项 `{}` 用的是 `{}`：这是 AstrBot 兼容写法，等价于 `json` 加顶层形态约束（只收 {shape}，默认值 {sample}）；新清单建议直接写 `json`",
+                        field.key, field.kind
+                    ),
+                ));
+            }
             "file" => {
                 let raw = field.default.as_str().unwrap_or("").trim().to_string();
                 if let Some(problem) = file_default_problem(dir, &raw) {
@@ -330,7 +347,9 @@ fn check_config_kinds(dir: &Path, manifest: &PluginManifest, issues: &mut Vec<Li
         let unused = match field.kind.as_str() {
             "int" | "float" => field.max_chars.is_some() || field.max_bytes.is_some(),
             "text" => field.min.is_some() || field.max.is_some() || field.max_bytes.is_some(),
-            "json" => field.min.is_some() || field.max.is_some() || field.max_chars.is_some(),
+            "json" | "dict" | "list" => {
+                field.min.is_some() || field.max.is_some() || field.max_chars.is_some()
+            }
             _ => {
                 field.min.is_some()
                     || field.max.is_some()

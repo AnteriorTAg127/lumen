@@ -332,3 +332,50 @@ min = 1
     assert!(report.issues[3].message.contains("会被忽略"));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn astrbot_dict_and_list_get_a_compat_warning() {
+    let dir = temp_dir("astrbot");
+    std::fs::write(
+        dir.join("plugin.toml"),
+        r#"
+id = "astrbot"
+name = "AstrBot"
+version = "0.1.0"
+description = "从 AstrBot 抄过来的清单"
+author = "Lumen"
+wasm = "astrbot.wasm"
+
+[[config]]
+key = "limits"
+kind = "dict"
+
+[[config]]
+key = "tags"
+kind = "list"
+max_bytes = 1024
+"#
+        .trim_start(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("astrbot.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    let report = lint_dir(&dir).expect("dict / list 是合法 kind，加载不该失败");
+    assert!(report.ok(), "只是警告，不阻断加载：{:?}", report.issues);
+    assert_eq!(
+        fields(&report),
+        vec![
+            ("config.limits", LintLevel::Warning),
+            ("config.tags", LintLevel::Warning),
+        ],
+        "{:?}",
+        report.issues
+    );
+    // 文案要说清三件事：这是兼容写法、等价于 json 加形态约束、新清单写 json。
+    let dict = &report.issues[0].message;
+    assert!(dict.contains("AstrBot 兼容写法"), "{dict}");
+    assert!(dict.contains("只收 JSON 对象"), "{dict}");
+    assert!(dict.contains("建议直接写 `json`"), "{dict}");
+    let list = &report.issues[1].message;
+    assert!(list.contains("只收 JSON 数组"), "{list}");
+    std::fs::remove_dir_all(&dir).ok();
+}

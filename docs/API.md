@@ -1089,8 +1089,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 |
 | --- | --- | --- | --- |
-| `GET /api/plugins/{id}/config` | 读取配置项声明与当前值 | — | `{id, fields, values}`；`fields[]` 每项是 `{key, kind, label, description, options, secret, default, hasValue, min, max, maxChars, maxBytes}`：`kind` 取 9 种之一，`min`/`max` 只对 `int`/`float` 有意义，`maxChars`（已按缺省 8000 / 硬顶 20000 算好）只对 `text` 给值、`maxBytes`（16 KiB / 硬顶 64 KiB）只对 `json` 给值，不适用的给 `null`；`secret` 字段不进 `values`，只给 `hasValue` |
-| `PUT /api/plugins/{id}/config` | 保存配置 | `{values}` | `{id, values}`；未知键 → 400 `插件 \`id\` 没有配置项 \`x\``；类型/范围不符 → 400 `配置项 \`hosts\` 需要 json（对象或数组），收到字符串`（文案指到字段）；`file` 按插件目录校验存在性与越界，`../x` 直接 400 |
+| `GET /api/plugins/{id}/config` | 读取配置项声明与当前值 | — | `{id, fields, values}`；`fields[]` 每项是 `{key, kind, label, description, options, secret, default, hasValue, min, max, maxChars, maxBytes}`：`kind` 取 9 种之一（`string`/`text`/`number`/`int`/`float`/`boolean`/`select`/`json`/`file`），也可以是 AstrBot 写法的 `dict`/`list`——它们是 `json` 的受限别名（`dict` 只收 JSON 对象、`list` 只收 JSON 数组），`kind` 原样回传不折叠成 `json`，前端据此标注「AstrBot 兼容写法」；`min`/`max` 只对 `int`/`float` 有意义，`maxChars`（已按缺省 8000 / 硬顶 20000 算好）只对 `text` 给值、`maxBytes`（16 KiB / 硬顶 64 KiB）对 `json`/`dict`/`list` 给值，不适用的给 `null`；`secret` 字段不进 `values`，只给 `hasValue` |
+| `PUT /api/plugins/{id}/config` | 保存配置 | `{values}` | `{id, values}`；未知键 → 400 `插件 \`id\` 没有配置项 \`x\``；类型/范围不符 → 400 `配置项 \`hosts\` 需要 json（对象或数组），收到字符串`（文案指到字段），别名同理：`配置项 \`limits\` 需要 dict（JSON 对象），收到数组` / `配置项 \`tags\` 需要 list（JSON 数组），收到对象`；`file` 按插件目录校验存在性与越界，`../x` 直接 400 |
 | `GET /api/plugins/{id}/config/history` | 配置的历史版本（新 → 旧） | — | `{id, versions:[{savedAt, file, keys, changed}]}`；`changed` 是相对上一版变化的键（首版为全部键），最多 20 版 |
 | `GET /api/plugins/{id}/config/history/{file}` | 读某一版配置 | `file` 取自列表 | `{id, file, savedAt, values}`；`secret` 字段掩码成 `••••`；文件名非法（含 `../`）或不在列表里 → 400 `bad_request` |
 | `POST /api/plugins/{id}/config/rollback` | 回滚到某一版：按当前清单校验后写回，并把自己记成一条新快照 | `{file}` | `{id, values, savedAt}`；`values` 里 `secret` 掩码成 `••••`；旧值过不了当前清单 → 400 `bad_request` |

@@ -1,9 +1,11 @@
-//! 配置面板的 HTTP 契约（9 种 kind）：
+//! 配置面板的 HTTP 契约（9 种 kind，外加 AstrBot 的 `dict` / `list` 别名）：
 //!
 //! - `GET /plugins/{id}/config` 除了 `kind` 还要给出各 kind 的上限元数据
 //!   （`min` / `max` / `maxChars` / `maxBytes` / `options`），前端才能渲染出带边界的控件；
 //! - `PUT` 与清单里的 `check` 共用一套规则，400 的文案直接指到字段名；
-//! - `file` 的校验需要插件目录，路由必须把真实目录传进去，否则 `../lumen.db` 就漏了。
+//! - `file` 的校验需要插件目录，路由必须把真实目录传进去，否则 `../lumen.db` 就漏了；
+//! - `dict` / `list` 是 `json` 的受限别名：`kind` 原样回传（不改写成 `json`），
+//!   但顶层形态各只收一种，`maxBytes` 与 `json` 共用。
 
 use std::{
     path::{Path, PathBuf},
@@ -104,6 +106,31 @@ kind = "file"
     dir
 }
 
+/// AstrBot `_conf_schema.json` 原样抄过来的清单：`dict` 带 `max_bytes`、`list` 用缺省上限。
+fn write_alias_plugin(plugins_dir: &Path, id: &str) -> PathBuf {
+    let dir = plugins_dir.join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = format!(
+        r#"id = "{id}"
+name = "AstrBot"
+version = "0.1.0"
+wasm = "plugin.wasm"
+
+[[config]]
+key = "limits"
+kind = "dict"
+max_bytes = 96
+
+[[config]]
+key = "tags"
+kind = "list"
+"#
+    );
+    std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    std::fs::write(dir.join("plugin.wasm"), quiet_wat()).unwrap();
+    dir
+}
+
 async fn fixture() -> (TempDir, Router) {
     let dir =
         TempDir(std::env::temp_dir().join(format!("lumen-plugin-config-api-{}", ids::new_id())));
@@ -114,6 +141,7 @@ async fn fixture() -> (TempDir, Router) {
     let agent = AgentService::new(store.clone(), config.clone(), ToolRegistry::with_builtins());
     let plugins = lumen_api::plugins_bridge::new(&store, &config).unwrap();
     write_plugin(&config.plugins_dir, "kinds");
+    write_alias_plugin(&config.plugins_dir, "astrbot");
     plugins.scan().await.unwrap();
     let (events, _) = tokio::sync::broadcast::channel(8);
     let mcp = McpManager::new(Arc::new(store.clone()), config.mcp_config_path(), events);
@@ -221,4 +249,91 @@ async fn config_view_exposes_limits_and_put_stays_behind_them() {
     assert_eq!(view["values"]["prompt"], json!("第一行\n第二行"));
     assert_eq!(view["values"]["retries"], json!(3));
     assert_eq!(view["fields"][3]["hasValue"], json!(true), "{view}");
+}
+
+#[tokio::test]
+async fn astrbot_dict_and_list_keep_their_kind_over_http() {
+    let (_dir, app) = fixture().await;
+
+    let (status, view) = send(&app, "GET", "/api/plugins/astrbot/config", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["fields"].as_array().unwrap().len(), 2, "{view}");
+    // `kind` 原样回 `dict` / `list`：前端据此写「dict（AstrBot 兼容写法）」而不是显示成 `json`。
+    assert_eq!(field(&view, "limits")["kind"], json!("dict"));
+    assert_eq!(field(&view, "tags")["kind"], json!("list"));
+    // `max_bytes` 与 `json` 共用：显式声明用声明的，没声明给缺省 16 KiB。
+    assert_eq!(field(&view, "limits")["maxBytes"], json!(96));
+    assert_eq!(
+        field(&view, "tags")["maxBytes"],
+        json!(16 * 1024),
+        "缺省上限与 json 一致"
+    );
+    assert!(field(&view, "limits")["maxChars"].is_null(), "{view}");
+    // 默认值：dict → `{}`、list → `[]`。
+    assert_eq!(view["values"]["limits"], json!({}));
+    assert_eq!(view["values"]["tags"], json!([]));
+
+    // dict 收到数组：400，文案与清单校验、前端实时校验同一句。
+    let (status, body) = send(
+        &app,
+        "PUT",
+        "/api/plugins/astrbot/config",
+        json!({"values": {"limits": [1, 2]}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        json!("配置项 `limits` 需要 dict（JSON 对象），收到数组")
+    );
+
+    // list 收到对象：同样 400。
+    let (status, body) = send(
+        &app,
+        "PUT",
+        "/api/plugins/astrbot/config",
+        json!({"values": {"tags": {"a": 1}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        json!("配置项 `tags` 需要 list（JSON 数组），收到对象")
+    );
+
+    // max_bytes 对别名同样生效（96 字节，塞不下）。
+    let (status, body) = send(
+        &app,
+        "PUT",
+        "/api/plugins/astrbot/config",
+        json!({"values": {"limits": {"k": "x".repeat(120)}}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("超过上限 96"),
+        "{body}"
+    );
+
+    // 合法保存后回读：对象进对象、数组进数组。
+    let (status, body) = send(
+        &app,
+        "PUT",
+        "/api/plugins/astrbot/config",
+        json!({"values": {"limits": {"min": 1, "max": 5}, "tags": ["a", "b"]}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["values"]["limits"], json!({"min": 1, "max": 5}));
+    assert_eq!(body["values"]["tags"], json!(["a", "b"]));
+
+    let (status, view) = send(&app, "GET", "/api/plugins/astrbot/config", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["values"]["limits"], json!({"min": 1, "max": 5}));
+    assert_eq!(view["values"]["tags"], json!(["a", "b"]));
+    assert_eq!(
+        field(&view, "limits")["kind"],
+        json!("dict"),
+        "回读时 kind 不变"
+    );
 }

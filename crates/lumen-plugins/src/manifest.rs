@@ -465,9 +465,19 @@ pub struct PluginConfigField {
 /// | `boolean` | 布尔 | — |
 /// | `select` | `options` 之一 | `options` |
 /// | `json` | 对象或数组 | `max_bytes` |
+/// | `dict` | 只有对象（`json` 的受限别名，AstrBot 写法） | `max_bytes` |
+/// | `list` | 只有数组（`json` 的受限别名，AstrBot 写法） | `max_bytes` |
 /// | `file` | 插件目录内的相对路径 | — |
-pub const CONFIG_KINDS: [&str; 9] = [
-    "string", "text", "number", "int", "float", "boolean", "select", "json", "file",
+///
+/// `dict` / `list` 不是独立的存储类型：落盘、注入 ABI、字节上限都走 `json` 那一套，
+/// 只多一条「顶层形态」的约束（`dict` 只收对象、`list` 只收数组）。名字是 AstrBot
+/// `_conf_schema.json` 的叫法，从那边抄清单的人会直接写它们。
+///
+/// 解析后 [`PluginConfigField::kind`] **保留声明名**（`"dict"` / `"list"` 不会被改写成
+/// `"json"`）：界面和 `GET .../config` 才能说清「dict / list（AstrBot 兼容写法）」，
+/// 而不是把它显示成 `json`。
+pub const CONFIG_KINDS: [&str; 11] = [
+    "string", "text", "number", "int", "float", "boolean", "select", "json", "dict", "list", "file",
 ];
 /// 单个插件允许声明的配置项上限。
 pub const MAX_CONFIG_FIELDS: usize = 32;
@@ -515,6 +525,9 @@ impl PluginConfigField {
             "boolean" => "布尔值 true/false".to_string(),
             "select" => format!("select 的候选值之一（{}）", self.options.join(" / ")),
             "json" => "json（对象或数组）".to_string(),
+            // `dict` / `list` 保留声明名：错误文案说的是清单里真正写的那个词。
+            "dict" => "dict（JSON 对象）".to_string(),
+            "list" => "list（JSON 数组）".to_string(),
             "file" => "插件目录内的相对路径".to_string(),
             other => format!("`{other}`"),
         };
@@ -531,22 +544,30 @@ impl PluginConfigField {
             .min(MAX_TEXT_MAX_CHARS)
     }
 
-    /// `json` 生效的字节上限：声明的 `max_bytes`，缺省 16 KiB，最多 64 KiB。
+    /// `json` / `dict` / `list` 生效的字节上限：声明的 `max_bytes`，缺省 16 KiB，最多 64 KiB。
     pub fn json_limit(&self) -> usize {
         self.max_bytes
             .unwrap_or(DEFAULT_JSON_MAX_BYTES)
             .min(MAX_JSON_MAX_BYTES)
     }
 
+    /// 是不是 `json` 家族（`json` 本体或它的两个受限别名 `dict` / `list`）。
+    ///
+    /// 三者共用同一套存储、字节上限与控件；区别只在顶层形态（见 [`Self::check`]）。
+    pub fn is_json_family(&self) -> bool {
+        matches!(self.kind.as_str(), "json" | "dict" | "list")
+    }
+
     /// 该字段的默认值（没有就按类型给空值）。
     ///
-    /// `int` / `float` 是 0（落在声明的 `min`/`max` 里），`json` 是 `{}`，
-    /// `text` / `file` 是空串（= 没填 / 没选文件）。
+    /// `int` / `float` 是 0（落在声明的 `min`/`max` 里），`json` / `dict` 是 `{}`、
+    /// `list` 是 `[]`，`text` / `file` 是空串（= 没填 / 没选文件）。
     pub fn default_value(&self) -> Value {
         if !self.default.is_null() {
             // 声明的默认值优先。`json` 写坏了（不是对象/数组）降级成 `{}`，
-            // 让清单还能加载、`lumen plugin lint` 去给 Warning；其余类型的默认值
-            // 不自洽会在清单校验阶段直接被拦下。
+            // 让清单还能加载、`lumen plugin lint` 去给 Warning；`dict` / `list` 是
+            // 受限别名，"声明什么形态就只收什么形态"正是它们的用处，所以默认值
+            // 写错在清单校验阶段（`declaration_error`）就是硬错误，不降级。
             if self.kind == "json" && self.check(&self.default).is_err() {
                 return json!({});
             }
@@ -556,7 +577,8 @@ impl PluginConfigField {
             "number" => json!(0),
             "int" => json!(self.clamped_int()),
             "float" => json!(self.clamped_float()),
-            "json" => json!({}),
+            "json" | "dict" => json!({}),
+            "list" => json!([]),
             "boolean" => json!(false),
             "select" => self
                 .options
@@ -582,12 +604,30 @@ impl PluginConfigField {
                     ));
                 }
             }
-            "json" => {
-                let max = self.max_bytes?;
-                if max == 0 || max > MAX_JSON_MAX_BYTES {
-                    return Some(format!(
-                        "配置项 `{key}` 的 `max_bytes` 是 {max}，必须在 1..={MAX_JSON_MAX_BYTES} 之间"
-                    ));
+            "json" | "dict" | "list" => {
+                if let Some(max) = self.max_bytes {
+                    if max == 0 || max > MAX_JSON_MAX_BYTES {
+                        return Some(format!(
+                            "配置项 `{key}` 的 `max_bytes` 是 {max}，必须在 1..={MAX_JSON_MAX_BYTES} 之间"
+                        ));
+                    }
+                }
+                // `dict` / `list` 的默认值必须符合各自的顶层形态。`json` 写坏了会降级
+                // 成 `{}` 并只给 lint Warning，这两个别名不降级——它们的全部意义就是
+                // 「声明什么形态就只收什么形态」，默认值不合形在声明期就得拦下。
+                if self.kind != "json" && !self.default.is_null() {
+                    let shape_ok = if self.kind == "dict" {
+                        self.default.is_object()
+                    } else {
+                        self.default.is_array()
+                    };
+                    if !shape_ok {
+                        return Some(format!(
+                            "配置项 `{key}` 的默认值需要{}，收到{}",
+                            self.kind_label(),
+                            value_kind(&self.default)
+                        ));
+                    }
                 }
             }
             "int" | "float" => {
@@ -725,17 +765,10 @@ impl PluginConfigField {
                     return Err(self.type_error(value));
                 }
             }
-            "json" => {
-                if !value.is_object() && !value.is_array() {
-                    return Err(self.type_error(value));
-                }
-                let bytes = serde_json::to_vec(value).map(|raw| raw.len()).unwrap_or(0);
-                let limit = self.json_limit();
-                if bytes > limit {
-                    return Err(Error::bad_request(format!(
-                        "配置项 `{key}` 序列化后 {bytes} 字节，超过上限 {limit}（`max_bytes` 最大 {MAX_JSON_MAX_BYTES}）"
-                    )));
-                }
+            "json" | "dict" | "list" => {
+                // 三者共用存储和字节上限，只有顶层形态不同：`dict` 只收对象、
+                // `list` 只收数组（这正是它们相对 `json` 的用处），`json` 两种都收。
+                self.check_json(value)?;
             }
             "file" => {
                 let Some(raw) = value.as_str() else {
@@ -751,6 +784,30 @@ impl PluginConfigField {
                     "配置项 `{key}` 的 kind `{other}` 不受支持"
                 )))
             }
+        }
+        Ok(())
+    }
+
+    /// `json` / `dict` / `list` 的取值校验：先看顶层形态，再量序列化后的字节数。
+    ///
+    /// `dict` 只收对象、`list` 只收数组，`json` 两种都收——这三条共用 `max_bytes`
+    /// （缺省 16 KiB、硬顶 64 KiB），所以「等价于 json 加顶层形态约束」。
+    fn check_json(&self, value: &Value) -> Result<()> {
+        let key = &self.key;
+        let shape_ok = match self.kind.as_str() {
+            "dict" => value.is_object(),
+            "list" => value.is_array(),
+            _ => value.is_object() || value.is_array(),
+        };
+        if !shape_ok {
+            return Err(self.type_error(value));
+        }
+        let bytes = serde_json::to_vec(value).map(|raw| raw.len()).unwrap_or(0);
+        let limit = self.json_limit();
+        if bytes > limit {
+            return Err(Error::bad_request(format!(
+                "配置项 `{key}` 序列化后 {bytes} 字节，超过上限 {limit}（`max_bytes` 最大 {MAX_JSON_MAX_BYTES}）"
+            )));
         }
         Ok(())
     }

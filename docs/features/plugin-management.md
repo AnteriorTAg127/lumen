@@ -42,7 +42,7 @@ Lumen 的插件是 wasm（`wasmi` 解释执行、能力白名单），形态更�
 ```toml
 [[config]]
 key = "api_key"
-kind = "string"        # 9 种 kind，见下表
+kind = "string"        # 11 种 kind（含 AstrBot 的 dict/list 别名），见下表
 label = "API Key"
 description = "去服务商控制台创建"
 secret = true          # 读接口不回显，只回 hasValue
@@ -80,7 +80,9 @@ key = "template"
 kind = "file"          # 插件目录内的相对路径
 ```
 
-九种 kind 一律「声明—校验—默认值」三件事齐全，缺一样就是清单错误或 lint 警告：
+九种 kind 一律「声明—校验—默认值」三件事齐全，缺一样就是清单错误或 lint 警告。
+另外还认 AstrBot `_conf_schema.json` 的 `dict` / `list` 两个写法——它们是 `json` 的**受限别名**，
+多一条顶层形态约束，不是第十、十一种存储类型：
 
 | kind | 值 | 校验 | 默认值 | 界面控件 | 上限 |
 | --- | --- | --- | --- | --- | --- |
@@ -92,7 +94,14 @@ kind = "file"          # 插件目录内的相对路径
 | `boolean` | 布尔 | 是布尔 | `false` | checkbox | — |
 | `select` | 字符串 | 必须在 `options` 里 | `options[0]` | 下拉 | — |
 | `json` | 对象或数组 | 顶层只能是 object/array，且 `serde_json` 序列化后 ≤ `max_bytes` | `{}`（声明的 `default` 不合格也退回 `{}`） | 等宽 textarea + 实时校验，不合法时红框并禁用保存 | 缺省 16 KiB，硬顶 64 KiB |
+| `dict` | **AstrBot 兼容别名** | 同 `json`，但顶层**只能是 object** | `{}`；声明的 `default` 不合格在**声明期**就报错 | 同 `json` 的等宽 textarea，占位符 `{"key":"value"}` | 同 `json`（缺省 16 KiB，硬顶 64 KiB） |
+| `list` | **AstrBot 兼容别名** | 同 `json`，但顶层**只能是 array** | `[]`；声明的 `default` 不合格在**声明期**就报错 | 同 `json` 的等宽 textarea，占位符 `["a","b"]` | 同 `json`（缺省 16 KiB，硬顶 64 KiB） |
 | `file` | 字符串（相对插件目录的路径） | 存在、是文件、`canonicalize` 后仍在插件目录内、≤ 2 MiB | `""`（表示没选） | 文本输入 + 页面文件候选（`datalist`） | 2 MiB |
+
+`dict` / `list` 与 `json` 的差别只有三条：顶层形态更严（各只收一种）、默认值不合格是硬错误而不是退回 `{}`、
+lint 会多一条「新清单建议直接写 `json`」的警告。其余全等：`max_bytes` 同样生效、`kind` 原样保留
+（接口回 `"kind":"dict"` 而不是改写成 `"json"`，界面才说得出「dict（AstrBot 兼容写法）」）、
+插件侧 `config_get` 拿到的仍是普通 JSON。
 
 `file` 为什么只做「相对路径」而不是文件选择器：宿主只有 `GET /api/plugins/{id}/pages` 这一个枚举口子，
 它列出的是插件声明的页面（`[[pages]].entry`）。为配置项新开一个「列任意目录」的接口，等于把
@@ -101,11 +110,11 @@ kind = "file"          # 插件目录内的相对路径
 
 | 层 | 文件 | 内容 |
 | --- | --- | --- |
-| 声明与校验 | `crates/lumen-plugins/src/manifest.rs` | `PluginConfigField`（含 `min`/`max`/`max_chars`/`max_bytes`）、`CONFIG_KINDS`（9 种）、`MAX_CONFIG_FIELDS = 32`；查重、kind 白名单、select 必须有 options、`declaration_error()` 拒绝自相矛盾的声明（`max_chars` 超硬顶、`min > max`、给非数字 kind 写 `min`）、默认值自检 |
+| 声明与校验 | `crates/lumen-plugins/src/manifest.rs` | `PluginConfigField`（含 `min`/`max`/`max_chars`/`max_bytes`）、`CONFIG_KINDS`（11 个名字 = 9 种本体 + `json` 的两个别名 `dict`/`list`）、`MAX_CONFIG_FIELDS = 32`；查重、kind 白名单、select 必须有 options、`declaration_error()` 拒绝自相矛盾的声明（`max_chars` 超硬顶、`min > max`、给非数字 kind 写 `min`、给 `dict`/`list` 写不合形态的 `default`）、默认值自检 |
 | 取值 | 同上 | `config_dir(data_dir)`、`load_values`、`save_values`（只做形状校验，3 参，签名未变）、`save_values_in`（多一个插件目录，`file` 才有存在性与越界检查）；都补默认值、拒绝未知键、`tmp + rename` 原子写 |
 | 接口 | `crates/lumen-api/src/routes/plugins.rs` | `GET /api/plugins/{id}/config`（fields 带 `kind`/`min`/`max`/`maxChars`/`maxBytes`/`options` + values；secret 只给 `hasValue`）、`PUT` 走同一套 `check`、`file` 用 `save_values_in` 传真实插件目录；未知插件 404、非法 id 400 |
-| 测试 | `crates/lumen-plugins/tests/config_schema.rs`（14 例）、`crates/lumen-api/tests/plugin_config_api.rs`（1 例）、`crates/lumen-plugins/tests/lint.rs`（15 例） | 默认值与 secret；text 超长、int 拒 `1.5`、float 收整数、json 非对象/数组与超字节、file 越界与不存在；老四种 kind 行为逐字未变；API 的元数据字段与 400 文案；lint 的三条新警告 |
-| 宿主表单 | `web/src/components/settings/PluginsSettings.tsx` | 每个插件一段「插件配置」抽屉：按 `kind` 渲染 textarea / number（带 min/max/step）/ password / select / checkbox / 等宽 json 编辑框（实时校验，不合法禁用保存）/ file 路径框；secret 用「已保存，留空表示不修改」占位，保存只提交改动过的密钥 |
+| 测试 | `crates/lumen-plugins/tests/config_schema.rs`（15 例）、`crates/lumen-api/tests/plugin_config_api.rs`（2 例）、`crates/lumen-plugins/tests/lint.rs`（16 例） | 默认值与 secret；text 超长、int 拒 `1.5`、float 收整数、json 非对象/数组与超字节、file 越界与不存在；老四种 kind 行为逐字未变；`dict` 收对象拒数组、`list` 收数组拒对象、两者的默认值形态错了在声明期就炸、`max_bytes` 对别名同样生效、`json` 仍两种都收；API 的元数据字段与 400 文案（含 `"kind":"dict"` 原样回传）；lint 的警告 |
+| 宿主表单 | `web/src/components/settings/PluginsSettings.tsx` | 每个插件一段「插件配置」抽屉：按 `kind` 渲染 textarea / number（带 min/max/step）/ password / select / checkbox / 等宽 json 编辑框（`json`/`dict`/`list` 共用，实时按顶层形态校验，不合法禁用保存；`dict` 占位 `{"key":"value"}`、`list` 占位 `["a","b"]`）/ file 路径框；secret 用「已保存，留空表示不修改」占位，保存只提交改动过的密钥 |
 | 注入插件 | `crates/lumen-plugins/src/{abi,runtime,host}.rs` | ABI op `config_get`（不需要能力）：`HostState.config` 在 `LoadedPlugin::open` 时由 `load_values` 合并默认值后注入；插件 `host_call("config_get", {})` 即得自己那份 JSON |
 
 实测（临时实例端口 7820，fixture 插件 `demo`）：
@@ -126,6 +135,21 @@ kind = "file"          # 插件目录内的相对路径
 - `PUT {"values":{"template":"templates/nope.tpl"}}` → **400** `{"error":"配置项 `template` 指向的文件 `templates/nope.tpl` 不存在（相对插件目录 `…/plugins/kitchen`）","code":"bad_request","detail":null}`——路径是宿主自己拼的，不信任请求里的任何前缀
 - 合法保存（`prompt` 两行、`retries:3`、`ratio:1`、`hosts:{"a":["b"]}`、`template:"templates/prompt.tpl"`）→ 200；回读 `values` 里 `ratio` 已按 `f64` 存成 `1.0`、`prompt` 的换行原样保留、`template` 与 `api_key` 的 `hasValue` 都为 `true`
 - 前端（截图 `/tmp/config-kinds.png`）：`prompt` 是 6 行 textarea 并显示「49 / 2000 字符」，`timeout`/`retries`/`ratio` 是 `input[type=number]`（后两者带 min/max），`hosts` 写坏的 JSON 当场红框 +「不是合法 JSON：改好之前不能保存」，「保存配置」按钮同时置灰
+
+`dict` / `list` 别名的实测（临时实例 7907，fixture 插件 `astrbot-demo`，清单里用的是 AstrBot 的
+`type = "dict"` / `type = "list"`；`limits` 一个 `max_bytes = 4096`，`tags` 用缺省上限）：
+
+- `GET /api/plugins/astrbot-demo/config` 的 `fields`（逐字）：
+  `{"default":{},"description":"对象，键是 min / max","hasValue":true,"key":"limits","kind":"dict","label":"限额","max":null,"maxBytes":4096,"maxChars":null,"min":null,"options":[],"secret":false}`
+  与 `{"default":[],"description":"字符串数组","hasValue":true,"key":"tags","kind":"list","label":"标签","max":null,"maxBytes":16384,"maxChars":null,"min":null,"options":[],"secret":false}`——
+  `kind` 原样是 `dict` / `list`（没被折叠成 `json`），`maxBytes` 按 `json_limit()` 算好（4096 / 缺省 16384），
+  `maxChars` 仍是 `null`
+- `PUT {"values":{"limits":[1,2]}}` → **400** `{"error":"配置项 `limits` 需要 dict（JSON 对象），收到数组","code":"bad_request","detail":null}`
+- `PUT {"values":{"tags":{"a":1}}}` → **400** `{"error":"配置项 `tags` 需要 list（JSON 数组），收到对象","code":"bad_request","detail":null}`
+- `PUT {"values":{"limits":{"min":"m"…×2200,"max":"M"…×2200}}}` → **400** `{"error":"配置项 `limits` 序列化后 4419 字节，超过上限 4096（`max_bytes` 最大 65536）","code":"bad_request","detail":null}`——`max_bytes` 对别名一样生效
+- 合法保存 `{"values":{"limits":{"min":1,"max":5},"tags":["a","b"]}}` → 200 `{"id":"astrbot-demo","values":{"limits":{"max":5,"min":1},"tags":["a","b"]}}`；回读 `values` 一致、`kinds` 仍是 `['dict','list']`
+- `lumen plugin validate` 对这份清单只给警告不拦装：`⚠ 配置项 `limits` 用的是 `dict`：这是 AstrBot 兼容写法，等价于 `json` 加顶层形态约束（只收 JSON 对象，默认值 {}）；新清单建议直接写 `json``，结尾 `✓ 体检通过（2 项警告）`
+- 声明期硬错误（同一份清单把 `dict` 的 `default` 写成 `[]`）：`✗ 插件 `bad` 的配置项 `limits` 的默认值需要 dict（JSON 对象），收到数组`——`json` 遇到坏 `default` 会退回 `{}` 只给 lint 警告，别名不降级
 
 ## 四之三、插件页面：给界面，不给权限
 

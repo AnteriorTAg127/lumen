@@ -456,12 +456,118 @@ fn legacy_kinds_behave_exactly_as_before() {
     let err = save_values(&dir, &manifest, &json!({"timeout": "soon"})).unwrap_err();
     assert!(err.to_string().contains("配置项 `timeout` 需要"), "{err}");
 
-    // AstrBot 的 `dict` / `list` 这种名字我们不认，得用 `json`。
-    let dict = MANIFEST.replace("kind = \"number\"", "kind = \"dict\"");
-    let err = PluginManifest::parse(&dict).unwrap_err();
+    // AstrBot 的 `dict` / `list` 现在是 `json` 的受限别名（见下一个用例），
+    // 不再是未知 kind：白名单里仍然给得出完整可选清单。
+    let unknown = MANIFEST.replace("kind = \"number\"", "kind = \"slider\"");
+    let err = PluginManifest::parse(&unknown).unwrap_err();
     assert!(
-        err.to_string().contains("json"),
+        err.to_string().contains("json / dict / list / file"),
         "提示里要给出可选 kind: {err}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// AstrBot `_conf_schema.json` 的 `dict` / `list`：`json` 的受限别名
+// ---------------------------------------------------------------------------
+
+const ALIAS_MANIFEST: &str = r#"
+id = "astrbot"
+name = "AstrBot 兼容"
+version = "0.1.0"
+wasm = "astrbot.wasm"
+
+[[config]]
+key = "limits"
+kind = "dict"
+max_bytes = 64
+
+[[config]]
+key = "tags"
+kind = "list"
+
+[[config]]
+key = "whatever"
+kind = "json"
+"#;
+
+#[test]
+fn dict_and_list_are_restricted_aliases_of_json() {
+    let dir = temp_dir("alias");
+    let manifest = PluginManifest::parse(ALIAS_MANIFEST).expect("dict / list 是合法 kind");
+    let field = |key: &str| manifest.config.iter().find(|f| f.key == key).unwrap();
+
+    // 解析后保留声明名：接口和界面才能说「dict / list（AstrBot 兼容写法）」。
+    assert_eq!(field("limits").kind, "dict");
+    assert_eq!(field("tags").kind, "list");
+    assert_eq!(
+        field("limits").default_value(),
+        json!({}),
+        "dict 默认空对象"
+    );
+    assert_eq!(field("tags").default_value(), json!([]), "list 默认空数组");
+    assert_eq!(field("limits").json_limit(), 64, "max_bytes 对别名同样生效");
+    assert_eq!(
+        field("tags").json_limit(),
+        16 * 1024,
+        "list 共用 json 的缺省上限"
+    );
+
+    // dict 收对象、拒数组：文案直说「需要 dict（JSON 对象）」。
+    let saved = save_values(&dir, &manifest, &json!({"limits": {"min": 1, "max": 5}})).unwrap();
+    assert_eq!(saved["limits"], json!({"min": 1, "max": 5}));
+    let err = save_values(&dir, &manifest, &json!({"limits": [1, 2]})).unwrap_err();
+    assert_eq!(err.code(), "bad_request");
+    assert!(
+        err.to_string()
+            .contains("配置项 `limits` 需要 dict（JSON 对象），收到数组"),
+        "{err}"
+    );
+
+    // list 收数组、拒对象。
+    let saved = save_values(&dir, &manifest, &json!({"tags": ["a", "b"]})).unwrap();
+    assert_eq!(saved["tags"], json!(["a", "b"]));
+    let err = save_values(&dir, &manifest, &json!({"tags": {"a": 1}})).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("配置项 `tags` 需要 list（JSON 数组），收到对象"),
+        "{err}"
+    );
+
+    // json 仍然两种都收——别名比它严，不是把 json 改严。
+    for value in [json!({"a": 1}), json!(["a"])] {
+        let saved = save_values(&dir, &manifest, &json!({ "whatever": value.clone() })).unwrap();
+        assert_eq!(saved["whatever"], value, "json 依旧收对象和数组：{value}");
+    }
+
+    // max_bytes 对别名同样生效：超了就是 400，不是静默截断。
+    let big = json!({"k": "x".repeat(80)});
+    let err = save_values(&dir, &manifest, &json!({ "limits": big })).unwrap_err();
+    assert!(err.to_string().contains("超过上限 64"), "{err}");
+
+    // 声明期：`dict` / `list` 的默认值必须符合各自的顶层形态。
+    // （`json` 写坏了会降级成 `{}` 只给 lint Warning，别名不降级——这才是它们严的地方。）
+    let bad_dict = ALIAS_MANIFEST.replace("kind = \"dict\"", "kind = \"dict\"\ndefault = []");
+    let err = PluginManifest::parse(&bad_dict).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("默认值需要 dict（JSON 对象），收到数组"),
+        "{err}"
+    );
+    let bad_list = ALIAS_MANIFEST.replace("kind = \"list\"", "kind = \"list\"\ndefault = {}");
+    let err = PluginManifest::parse(&bad_list).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("默认值需要 list（JSON 数组），收到对象"),
+        "{err}"
+    );
+
+    // AstrBot 原样抄过来的清单用 `type` 而不是 `kind`：一样认，声明名一样保留。
+    let from_astrbot = ALIAS_MANIFEST
+        .replace("kind = \"dict\"", "type = \"dict\"")
+        .replace("kind = \"list\"", "type = \"list\"");
+    let manifest = PluginManifest::parse(&from_astrbot).expect("type = \"dict\" / \"list\" 也要认");
+    assert_eq!(manifest.config[0].kind, "dict");
+    assert_eq!(manifest.config[1].kind, "list");
     let _ = std::fs::remove_dir_all(&dir);
 }
