@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走十八个页面做 DOM 断言。
+# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走十九个页面做 DOM 断言。
 #
 # 用法：
 #   bash scripts/e2e-web.sh
@@ -372,7 +372,29 @@ cat > "$PLUGIN_DIR/page.html" <<'HTML'
 </body>
 </html>
 HTML
+
+# /plugins 独立插件页的夹具：本机多装两个插件，浏览器组跑完（after）就把 hello 卸载，
+# 免得设置页「首张卡」「示例页面」的全局查找与市场组的安装态被它抢走。
+#   · hello —— 原样播种官方示例插件：permissions kv+log、工具 hello_greet、页面 overview。
+#     插件页的左栏选中、工具小节、权限审计（写日志 / 可写本地键值 / 无网络徽标）都断言它。
+HELLO_DIR="$DATA_DIR/plugins/hello"
+mkdir -p "$HELLO_DIR"
+cp "$ROOT/plugins/hello/plugin.toml" "$ROOT/plugins/hello/hello.wasm" "$ROOT/plugins/hello/page.html" "$HELLO_DIR/"
+#   · netprobe —— 只申请 http + time、不声明工具/页面：权限审计里必须出现「可访问网络」危险色。
+NETPROBE_DIR="$DATA_DIR/plugins/netprobe"
+mkdir -p "$NETPROBE_DIR"
+cp "$ROOT/plugins/hello/hello.wasm" "$NETPROBE_DIR/hello.wasm"
+cat > "$NETPROBE_DIR/plugin.toml" <<'TOML'
+id = "netprobe"
+name = "Net Probe 插件"
+version = "0.1.0"
+description = "E2E 播种的插件：只申请 http + time 权限，给权限审计的危险色当靶子"
+wasm = "hello.wasm"
+permissions = ["http", "time"]
+TOML
 curl -fsS -X POST "$BASE/plugins/scan" | grep -q '"id":"e2edemo"' && ok "扫描到插件 e2edemo" || die "插件播种失败"
+curl -fsS "$BASE/plugins" | grep -q '"id":"hello"' && ok "插件页夹具就绪：hello（kv+log）" || die "hello 插件播种失败"
+curl -fsS "$BASE/plugins" | grep -q '"id":"netprobe"' && ok "插件页夹具就绪：netprobe（http+time）" || die "netprobe 插件播种失败"
 
 # 密钥字段写成固定字面量：插件页桥的探针要断言「宿主只回 hasValue、绝不明文」，
 # 所以这个值必须可预期（页面脚本里也硬编码同一串）。把入口的 mode 一起写，顺带证明多字段保存。
@@ -579,7 +601,7 @@ CMD_SID=$(curl -fsS -X POST "$BASE/sessions" -H 'content-type: application/json'
 printf '\n\033[1m播种：通过 %d 项，失败 %d 项\033[0m\n' "$PASS" "$FAIL"
 
 # ---------- 浏览器 ----------
-say "真实浏览器：十八个页面"
+say "真实浏览器：十九个页面"
 CHROME_ARGS=(--base "$BASE_URL" --out "$OUT" --market-repo "$MARKET_REPO"
   --trusted-key "$MARKET_PUB" --foreign-key "$FOREIGN_PUB" --cmd-session "$CMD_SID")
 [[ -n "${CHROME_BIN:-}" ]] && CHROME_ARGS+=(--chrome "$CHROME_BIN")

@@ -305,7 +305,7 @@ async function attachBrowserEvents(endpoint) {
   return { downloads, behaviorError, close: () => cdp.close() };
 }
 
-// ---------- 十八个页面的断言 ----------
+// ---------- 十九个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
 // 需要 CDP 事件（下载、文件选择器）或真实交互的页面另带 after({ cdp, downloads })，返回额外断言。
 
@@ -641,6 +641,218 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('正文含缓存命中率百分比', text.includes('%'), (text.match(/\\d+(\\.\\d+)?%/g) || []).slice(0, 3).join(' '));
       return { checks };
     })()`,
+  },
+  {
+    // 独立插件页（/plugins）：清单 → 详情 → 配置 → 权限审计 → 预览浮层。
+    // 交互全部用幂等 flags（window.__e2ePluginsPage）：pollChecks 每 250ms 重跑一次表达式，
+    // 只在「前置状态成立」时点下一步，原生 <details> 只在关闭时点 summary，避免把面板点回去。
+    key: 'plugins-page',
+    path: '/plugins',
+    title: '插件页 · 清单与权限审计',
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const blockByTitle = (root, needle) => [...root.querySelectorAll('.plugins-block')]
+        .find(block => clean(block.querySelector('h3')).includes(needle));
+      const memory = (window.__e2ePluginsPage = window.__e2ePluginsPage || {});
+
+      // ① 骨架 / 标题 / hero 统计行。真实实现里页头是 .page-intro + .hero-kicker（没有 .plugins-hero 类）。
+      const shell = document.querySelector('.plugins-page .page-inner');
+      const intro = document.querySelector('.plugins-page .page-intro');
+      const kicker = intro ? intro.querySelector('.hero-kicker') : null;
+      const heading = intro ? intro.querySelector('h1') : null;
+      const stats = intro ? [...intro.querySelectorAll('p')].find(node => clean(node).includes('个插件')) : null;
+      add('插件页骨架存在（.plugins-page .page-inner + .page-intro 页头）', !!shell && !!intro,
+        (shell ? '有 .page-inner' : '没有 .page-inner') + ' · ' + (intro ? '有 .page-intro' : '没有 .page-intro'));
+      add('页头 hero 区带「插件」标签（.hero-kicker）', !!kicker && clean(kicker).includes('插件'), clean(kicker));
+      add('标题含「插件」', !!heading && clean(heading).includes('插件'), clean(heading));
+      add('hero 统计行含「个插件」', !!stats, clean(stats));
+
+      // ② 左栏清单。
+      const rail = document.querySelector('.plugins-rail');
+      const items = rail ? [...rail.querySelectorAll('button.plugins-item')] : [];
+      const names = items.map(clean);
+      add('左栏 .plugins-rail 列出插件且条数 ≥ 2', !!rail && items.length >= 2, items.length + ' 条：' + names.join(' / '));
+      add('左栏含播种插件 hello 与 e2edemo',
+        names.some(name => name.includes('Hello 插件')) && names.some(name => name.includes('E2E Demo')),
+        names.join(' / '));
+
+      // ③ 点 hello 条目 → 右栏详情的工具小节。
+      const itemByName = needle => items.find(node => clean(node.querySelector('b')).includes(needle));
+      const helloItem = itemByName('Hello 插件');
+      if (helloItem && memory.helloClick === undefined) { helloItem.click(); memory.helloClick = true; }
+      const helloDetail = [...document.querySelectorAll('.plugins-detail')]
+        .find(node => (node.getAttribute('aria-label') || '').includes('Hello 插件'));
+      const helloToolBlock = helloDetail ? blockByTitle(helloDetail, '工具') : null;
+      const helloTools = helloToolBlock ? [...helloToolBlock.querySelectorAll('ul.plugins-tools li code')].map(clean) : [];
+      // 下一步会切到 e2edemo，hello 的详情 DOM 随即消失；证据必须记进幂等记忆再断言，
+      // 否则最后一个失败快照会把这段历史断言判红（pollChecks 超时返回的是最后一轮）。
+      if (helloToolBlock && helloTools.length > 0) {
+        memory.helloHead = clean(helloToolBlock.querySelector('h3'));
+        memory.helloTools = helloTools;
+      }
+      add('选中 hello 后右栏出现「工具」小节标题', !!memory.helloHead,
+        memory.helloHead || '没有工具 .plugins-block');
+      add('hello 详情列出工具 hello_greet', (memory.helloTools || []).includes('hello_greet'),
+        (memory.helloTools || []).join(' / ') || '没有 ul.plugins-tools li code');
+      if (memory.helloTools) memory.helloSeen = true;
+
+      // ④ 切到 e2edemo（3 个配置字段）→ 配置小节展开后 ≥3 个字段。
+      const demoItem = itemByName('E2E Demo');
+      if (memory.helloSeen && demoItem && !memory.demoClick) { demoItem.click(); memory.demoClick = true; }
+      const demoDetail = [...document.querySelectorAll('.plugins-detail')]
+        .find(node => (node.getAttribute('aria-label') || '').includes('E2E Demo'));
+      const configBlock = demoDetail ? blockByTitle(demoDetail, '配置与历史版本') : null;
+      add('配置小节「配置与历史版本」存在', !!configBlock,
+        configBlock ? clean(configBlock.querySelector('h3')) : '没有配置 .plugins-block');
+      const disclosure = configBlock ? configBlock.querySelector('details.settings-plugin-config') : null;
+      // 原生 <details> 只有点 summary 才会展开；已展开就不再点，避免来回切换。
+      if (disclosure && !disclosure.open) (disclosure.querySelector('summary') || disclosure).click();
+      const fields = configBlock ? [...configBlock.querySelectorAll('.plugin-config-field')] : [];
+      add('点开 summary 后配置表单字段 ≥ 3', fields.length >= 3, fields.length + ' 个 .plugin-config-field');
+
+      // ⑤ 权限审计：hello（kv+log）不该出现网络徽标；netprobe（http+time）必须出现且带危险色。
+      const audit = document.querySelector('section.permission-audit');
+      const rows = audit
+        ? [...audit.querySelectorAll('.permission-row')].filter(row => row.querySelector('.permission-plugin'))
+        : [];
+      const rowOf = id => rows.find(row => clean(row.querySelector('.permission-plugin code')) === id);
+      const helloRow = rowOf('hello');
+      const helloCells = helloRow ? [...helloRow.querySelectorAll('.permission-cell')] : [];
+      const helloCell = label => helloCells.find(cell => clean(cell).includes(label));
+      add('权限审计 hello 行出现「写日志」', !!helloRow && !!helloCell('写日志'),
+        helloRow ? helloCells.map(clean).join(' | ') : '没有 hello 行');
+      add('权限审计 hello 行出现「可写本地键值」且带 is-write',
+        !!helloCell('可写本地键值') && helloCell('可写本地键值').classList.contains('is-write'),
+        helloCell('可写本地键值') ? helloCell('可写本地键值').className : '没有该格');
+      add('权限审计 hello 行不出现「可访问网络」红色徽标',
+        !!helloRow && !helloCell('可访问网络') && !helloRow.querySelector('.permission-cell.is-network'),
+        helloRow ? '网络格：' + (helloCell('可访问网络') ? '有' : '无') : '没有 hello 行');
+      const pills = audit ? [...audit.querySelectorAll('.permission-pill')].map(clean) : [];
+      add('权限汇总 pill 文本合理（申请网络权限 / 可写本地键值）',
+        pills.length >= 3 && pills.some(text => text.includes('申请网络权限')) && pills.some(text => text.includes('可写本地键值')),
+        pills.join(' | '));
+      const netRow = rowOf('netprobe');
+      const netCells = netRow ? [...netRow.querySelectorAll('.permission-cell')] : [];
+      const netCell = netCells.find(cell => clean(cell).includes('可访问网络'));
+      add('权限审计 netprobe 行出现「可访问网络」', !!netCell,
+        netRow ? netCells.map(clean).join(' | ') : '没有 netprobe 行');
+      add('netprobe 网络徽标带危险色（.permission-cell.is-network）',
+        !!netCell && netCell.classList.contains('is-network'), netCell ? netCell.className : '没有该格');
+
+      // ⑥ 预览：浮层 iframe 的 sandbox / src / 桥状态。
+      const previewButton = demoDetail
+        ? [...demoDetail.querySelectorAll('.plugins-pages button')]
+          .find(node => (node.getAttribute('aria-label') || '').includes('overview'))
+        : null;
+      // 只点一次：浮层出现后就不再点（按钮本身不是开关，但重复点会重建 iframe）。
+      if (previewButton && !document.querySelector('.plugin-page-backdrop')) previewButton.click();
+      const backdrop = document.querySelector('.plugin-page-backdrop');
+      const frame = document.querySelector('.plugin-page-frame');
+      const bridge = document.querySelector('.plugin-page-bridge');
+      add('点「预览」后出现 .plugin-page-backdrop 浮层', !!backdrop,
+        backdrop ? 'role=' + (backdrop.getAttribute('role') || '') : '没有浮层');
+      add('浮层 iframe 带 sandbox === "allow-scripts"',
+        !!frame && frame.getAttribute('sandbox') === 'allow-scripts', frame ? frame.getAttribute('sandbox') : '没有 iframe');
+      add('浮层 iframe 指向 e2edemo/overview',
+        !!frame && (frame.getAttribute('src') || '').includes('/api/plugins/e2edemo/pages/overview'),
+        frame ? frame.getAttribute('src') : '没有 iframe');
+      add('浮层头部 [data-bridge=ready]（页面真的 postMessage 取到了数据）',
+        !!bridge && bridge.getAttribute('data-bridge') === 'ready',
+        bridge ? 'data-bridge=' + bridge.getAttribute('data-bridge') : '没有 .plugin-page-bridge');
+
+      // ⑧ 前半：首屏侧栏高亮。
+      const current = [...document.querySelectorAll('a[aria-current="page"]')].map(clean).filter(text => text.includes('插件'));
+      add('侧栏「插件」入口 aria-current=page', current.length === 1 && current[0] === '插件',
+        current.join(' / ') || '没有 aria-current 的插件入口');
+      return { checks };
+    })()`,
+    // ⑧ 后半 + 夹具收尾：
+    //   · hello 是这一组临时播种的（安装时间晚于 e2edemo，设置页首张卡仍是 E2E Demo），
+    //     跑完必须卸载，否则设置页「示例页面」按钮的全局查找会可能点到 hello，市场组也会看到「重新安装」；
+    //   · 然后整页跳到 /settings，点「插件」tab 的「打开插件页 →」指路链接，断言 pushState 后 pathname === '/plugins'。
+    // 没有任何固定 sleep：每一步都轮询 DOM 状态，最多 25 秒。
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+
+      let removed = false;
+      let removeDetail = '';
+      for (let attempt = 0; attempt < 24 && !removed; attempt += 1) {
+        try {
+          const result = await evaluate(cdp, `(async () => {
+            const response = await fetch('/api/plugins/hello', { method: 'DELETE' });
+            return { ok: response.ok || response.status === 404, status: response.status };
+          })()`);
+          removed = !!result?.ok;
+          removeDetail = result ? 'HTTP ' + result.status : '没有返回';
+        } catch (error) { removeDetail = error.message; }
+        if (!removed) await sleep(250);
+      }
+      add('夹具收尾：临时 hello 插件已从本机卸载', removed, removeDetail);
+
+      let sawSettings = false;
+      let back = false;
+      let state = { path: '', tab: false, link: false };
+      const deadline = Date.now() + 25000;
+      while (Date.now() < deadline && !back) {
+        try {
+          state = await evaluate(cdp, `(() => {
+            const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+            if (location.pathname !== '/settings') {
+              location.assign('/settings');
+              return { path: location.pathname, tab: false, link: false };
+            }
+            const tab = [...document.querySelectorAll('[role=tab]')].find(node => clean(node) === '插件');
+            if (tab && !tab.classList.contains('selected')) tab.click();
+            const link = [...document.querySelectorAll('a[href="/plugins"]')]
+              .find(node => clean(node).includes('打开插件页'));
+            if (link) link.click();
+            return { path: location.pathname, tab: !!tab, link: !!link };
+          })()`);
+        } catch (error) {
+          // 整页导航途中旧执行上下文会被销毁：记下原因继续轮询，不当作断言失败。
+          state = { path: state.path, tab: state.tab, link: false };
+          await sleep(250);
+          continue;
+        }
+        if (state.path === '/settings') sawSettings = true;
+        if (sawSettings && state.path === '/plugins') {
+          try { back = (await evaluate(cdp, `!!document.querySelector('.plugins-page .plugins-rail')`)) === true; }
+          catch { back = false; }
+        }
+        if (!back) await sleep(250);
+      }
+      add('设置页「插件」tab 的指路链接把路径切到 /plugins',
+        sawSettings && state.path === '/plugins',
+        '看到设置页：' + (sawSettings ? '是' : '否') + ' · 当前路径：' + (state.path || '未知')
+        + ' · tab：' + (state.tab ? '有' : '无') + ' · 链接：' + (state.link ? '有' : '无'));
+
+      const sidebar = await evaluate(cdp, `(() => {
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const current = [...document.querySelectorAll('a[aria-current="page"]')].map(clean).filter(text => text.includes('插件'));
+        return { count: current.length, text: current.join(' / ') };
+      })()`).catch(error => ({ count: 0, text: error.message }));
+      add('回跳后侧栏 aria-current=page 仍指向「插件」',
+        sidebar.count === 1 && sidebar.text === '插件', sidebar.text || '没有 aria-current 的插件入口');
+
+      let railNames = [];
+      const railDeadline = Date.now() + 10000;
+      while (Date.now() < railDeadline) {
+        try {
+          railNames = await evaluate(cdp, `(() => [...document.querySelectorAll('.plugins-rail button.plugins-item')]
+            .map(node => ((node.textContent || '').replace(/\\s+/g, ' ').trim())))()`);
+        } catch { railNames = []; }
+        if (railNames.length >= 2) break;
+        await sleep(250);
+      }
+      add('卸载 hello 后重进 /plugins，左栏不再列出 Hello 插件',
+        railNames.length >= 2 && !railNames.some(name => name.includes('Hello 插件')),
+        railNames.join(' / ') || '左栏为空');
+      return checks;
+    },
   },
   {
     key: 'settings-plugins',
