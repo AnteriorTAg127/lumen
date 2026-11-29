@@ -807,6 +807,13 @@ lumen device revoke dev_ca51d12f80ee4c62bef8935416b10645 --yes
 
 ---
 
+### 插件配置
+
+插件在 `plugin.toml` 里用 `[[config]]` 声明配置项（`kind` 支持 string/number/boolean/select，`secret = true` 不回显），
+宿主按声明校验并落盘，接口是 `GET/PUT /api/plugins/{id}/config`。设计与 AstrBot/DSH 的对照见
+[`docs/features/plugin-management.md`](docs/features/plugin-management.md)；用户需求逐条核对见
+[`docs/audit-user-requests.md`](docs/audit-user-requests.md)。
+
 ## 技能（Skills）
 
 工具告诉模型「能做什么」，技能告诉它「该怎么做」：一段可被 `git diff`、能被用户直接编辑的

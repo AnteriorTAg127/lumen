@@ -82,7 +82,7 @@ pub mod registry;
 
 pub use abi::{HOST_ERR, HOST_NEED_CAPACITY, MAX_RESULT_BYTES};
 pub use host::{is_plugin_tool, PluginHost};
-pub use manifest::{PluginManifest, PluginToolDecl};
+pub use manifest::{PluginConfigField, PluginManifest, PluginToolDecl, CONFIG_KINDS};
 pub use registry::{RegistryEntry, RegistryIndex};
 pub use runtime::{build_engine, LoadedPlugin, DEFAULT_CALL_TIMEOUT, FUEL_PER_CALL};
 pub use tool::PluginTool;

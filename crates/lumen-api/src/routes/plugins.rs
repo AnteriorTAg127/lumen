@@ -23,6 +23,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/plugins/reload", post(reload_plugins))
         .route("/plugins/{id}", get(get_plugin).delete(remove_plugin))
         .route("/plugins/{id}/enabled", post(set_enabled))
+        .route(
+            "/plugins/{id}/config",
+            get(get_plugin_config).put(put_plugin_config),
+        )
         // DELETE 与 GET 同路径，分别注册一次以保持代码可读
         .route("/plugins/{id}/delete", delete(remove_plugin_alias))
 }
@@ -52,6 +56,74 @@ async fn get_plugin(
 ) -> ApiResult<Json<PluginInfo>> {
     let plugin = plugins_bridge::get(&state.plugins, &id).await.api()?;
     Ok(Json(plugin))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigBody {
+    #[serde(default)]
+    pub values: Value,
+}
+
+/// 读取插件声明的配置项与当前取值（密钥类字段只回 `hasValue`）。
+async fn get_plugin_config(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let manifest = plugin_manifest(&state, &id)?;
+    let stored = lumen_plugins::manifest::load_values(&state.config.data_dir, &id).api()?;
+    let mut values = serde_json::Map::new();
+    let mut fields = Vec::new();
+    for field in &manifest.config {
+        let current = stored.get(&field.key).cloned().unwrap_or_else(|| field.default_value());
+        fields.push(json!({
+            "key": field.key,
+            "kind": field.kind,
+            "label": field.display(),
+            "description": field.description,
+            "options": field.options,
+            "secret": field.secret,
+            "default": field.default_value(),
+            "hasValue": !matches!(&current, Value::Null)
+                && !(current.as_str() == Some("") ),
+        }));
+        if field.secret {
+            // 密钥不回显：只告诉前端「已经填过」
+            continue;
+        }
+        values.insert(field.key.clone(), current);
+    }
+    Ok(Json(json!({ "id": id, "fields": fields, "values": values })))
+}
+
+/// 保存插件配置：按清单校验类型与枚举，合并默认值后原子落盘。
+async fn put_plugin_config(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<ConfigBody>,
+) -> ApiResult<Json<Value>> {
+    let manifest = plugin_manifest(&state, &id)?;
+    let merged = lumen_plugins::manifest::save_values(&state.config.data_dir, &manifest, &body.values)
+        .api()?;
+    Ok(Json(json!({ "id": id, "values": merged })))
+}
+
+/// 从插件目录读出清单；插件不存在时给出与其它接口一致的 404。
+fn plugin_manifest(
+    state: &AppState,
+    id: &str,
+) -> ApiResult<lumen_plugins::PluginManifest> {
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ApiError::bad_request(format!("插件 id `{id}` 不合法")));
+    }
+    let dir = state.config.plugins_dir.join(id);
+    if !dir.join("plugin.toml").is_file() {
+        return Err(ApiError::not_found(format!("插件 `{id}` 不存在")));
+    }
+    lumen_plugins::PluginManifest::from_dir(&dir).api()
 }
 
 async fn scan_plugins(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<PluginInfo>>> {

@@ -20,7 +20,24 @@
 //! | `homepage` | 否 | 主页 |
 //! | `wasm` | 是 | 相对 `plugin.toml` 的 wasm 文件，必须以 `.wasm` 结尾，禁止绝对路径 / `..` |
 //! | `permissions` | 否 | 允许的宿主能力：`kv` / `time` / `http` / `log` |
-//! | `[[tools]]` | 否 | 工具声明，见 [`PluginToolDecl`](crate::manifest::PluginToolDecl) |
+//! | `[[tools]]` | 否 | 工具声明，见 [`PluginToolDecl`] |
+//! | `[[config]]` | 否 | 用户可配置项，见 [`PluginConfigField`]。宿主按它生成表单、校验取值 |
+//!
+//! `[[config]]` 借鉴 AstrBot 的 `_conf_schema.json`：插件声明、宿主渲染并校验，用户不碰代码。
+//!
+//! ```toml
+//! [[config]]
+//! key = "api_key"
+//! kind = "string"
+//! label = "API Key"
+//! secret = true
+//!
+//! [[config]]
+//! key = "mode"
+//! kind = "select"
+//! default = "fast"
+//! options = ["fast", "thorough"]
+//! ```
 
 use std::path::{Component, Path, PathBuf};
 
@@ -100,6 +117,87 @@ pub struct PluginManifest {
     pub permissions: Vec<String>,
     #[serde(default)]
     pub tools: Vec<PluginToolDecl>,
+    /// 用户可配置项。宿主据此渲染表单并在保存时校验。
+    #[serde(default)]
+    pub config: Vec<PluginConfigField>,
+}
+
+/// 插件配置项声明（AstrBot `_conf_schema.json` 的最小对等物）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginConfigField {
+    /// 配置键，`[A-Za-z0-9_.-]`，插件内唯一。
+    pub key: String,
+    /// 控件类型：`string` / `number` / `boolean` / `select`。
+    pub kind: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 默认值；缺省按类型取空值。
+    #[serde(default)]
+    pub default: Value,
+    /// `select` 的候选值。
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// 密钥类字段：读接口不回显，只回 `hasValue`。
+    #[serde(default)]
+    pub secret: bool,
+}
+
+/// 允许的控件类型。
+pub const CONFIG_KINDS: [&str; 4] = ["string", "number", "boolean", "select"];
+/// 单个插件允许声明的配置项上限。
+pub const MAX_CONFIG_FIELDS: usize = 32;
+
+impl PluginConfigField {
+    /// 展示名：优先 `label`，否则用 key。
+    pub fn display(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.key)
+    }
+
+    /// 该字段的默认值（没有就按类型给空值）。
+    pub fn default_value(&self) -> Value {
+        if !self.default.is_null() {
+            return self.default.clone();
+        }
+        match self.kind.as_str() {
+            "number" => json!(0),
+            "boolean" => json!(false),
+            "select" => self
+                .options
+                .first()
+                .map(|v| json!(v))
+                .unwrap_or_else(|| json!("")),
+            _ => json!(""),
+        }
+    }
+
+    /// 校验一个用户取值。
+    pub fn check(&self, value: &Value) -> Result<()> {
+        let key = &self.key;
+        let ok = match self.kind.as_str() {
+            "string" => value.is_string(),
+            "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
+            "select" => value
+                .as_str()
+                .map(|v| self.options.iter().any(|o| o == v))
+                .unwrap_or(false),
+            other => {
+                return Err(Error::bad_request(format!(
+                    "配置项 `{key}` 的 kind `{other}` 不受支持"
+                )))
+            }
+        };
+        if !ok {
+            return Err(Error::bad_request(format!(
+                "配置项 `{key}` 需要 {}，收到 {}",
+                self.kind,
+                value
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl PluginManifest {
@@ -165,6 +263,37 @@ impl PluginManifest {
                     self.id, tool.name
                 )));
             }
+        }
+
+        if self.config.len() > MAX_CONFIG_FIELDS {
+            return Err(Error::bad_request(format!(
+                "插件 `{}` 声明了 {} 个配置项，超过上限 {MAX_CONFIG_FIELDS}",
+                self.id,
+                self.config.len()
+            )));
+        }
+        let mut keys = std::collections::BTreeSet::new();
+        for field in &self.config {
+            validate_ident("配置项 key", &field.key)?;
+            if !keys.insert(field.key.as_str()) {
+                return Err(Error::bad_request(format!(
+                    "插件 `{}` 的配置项 `{}` 重复",
+                    self.id, field.key
+                )));
+            }
+            if !CONFIG_KINDS.contains(&field.kind.as_str()) {
+                return Err(Error::bad_request(format!(
+                    "插件 `{}` 的配置项 `{}` 的 kind `{}` 无效（可选 string/number/boolean/select）",
+                    self.id, field.key, field.kind
+                )));
+            }
+            if field.kind == "select" && field.options.is_empty() {
+                return Err(Error::bad_request(format!(
+                    "插件 `{}` 的配置项 `{}` 是 select，但没有 options",
+                    self.id, field.key
+                )));
+            }
+            field.check(&field.default_value())?;
         }
 
         for cap in &self.permissions {
@@ -340,4 +469,66 @@ parameters = { type = "object", properties = { name = { type = "string", descrip
         let bad_id = SAMPLE.replace("id = \"hello\"", "id = \"../hello\"");
         assert!(PluginManifest::parse(&bad_id).is_err());
     }
+}
+
+// ---------------------------------------------------------------------------
+// 用户取值：存放与校验
+// ---------------------------------------------------------------------------
+
+/// 插件配置目录：`<data_dir>/plugin-config`。
+pub fn config_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("plugin-config")
+}
+
+/// 读取某个插件已保存的取值（文件不存在视为空）。
+pub fn load_values(data_dir: &Path, plugin_id: &str) -> Result<Value> {
+    let path = config_dir(data_dir).join(format!("{plugin_id}.json"));
+    if !path.is_file() {
+        return Ok(json!({}));
+    }
+    let text = std::fs::read_to_string(&path)?;
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| Error::bad_request(format!("读取插件配置 {} 失败: {e}", path.display())))?;
+    Ok(value)
+}
+
+/// 按清单校验并落盘，返回合并了默认值的完整取值。
+pub fn save_values(data_dir: &Path, manifest: &PluginManifest, values: &Value) -> Result<Value> {
+    let input = values
+        .as_object()
+        .ok_or_else(|| Error::bad_request("`values` 必须是对象"))?;
+    let mut merged = serde_json::Map::new();
+    for field in &manifest.config {
+        match input.get(&field.key) {
+            Some(value) => {
+                field.check(value)?;
+                merged.insert(field.key.clone(), value.clone());
+            }
+            None => {
+                merged.insert(field.key.clone(), field.default_value());
+            }
+        }
+    }
+    if let Some(unknown) = input.keys().find(|key| {
+        !manifest
+            .config
+            .iter()
+            .any(|field| &field.key == *key)
+    }) {
+        return Err(Error::bad_request(format!(
+            "插件 `{}` 没有配置项 `{unknown}`",
+            manifest.id
+        )));
+    }
+
+    let dir = config_dir(data_dir);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{}.json", manifest.id));
+    let tmp = dir.join(format!("{}.json.tmp", manifest.id));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&Value::Object(merged.clone()))?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(Value::Object(merged))
 }

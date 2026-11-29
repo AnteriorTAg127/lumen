@@ -1,0 +1,92 @@
+# 用户输入逐条核对（2026-11-29 复查）
+
+这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
+**已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
+
+版本基线：`v0.12.0-u`（`3c26e2b`），`cargo test --workspace` 317 passed、smoke 183 项、e2e 21 项，
+Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
+
+## 一、初始目标（m00001）
+
+| 需求 | 状态 | 证据 |
+| --- | --- | --- |
+| Rust + TypeScript 的对话/工作服务，先做 Web 版 | 已交付 | `crates/lumen-*` 11 个 crate + `web/`（React+Vite），`/` 即对话页 |
+| 前端交给 GPT 子代理写，简洁美观大气 | 已交付 | 早期由 `a6/gpt-6.2-sol` 完成骨架；后按 m02623 全面切换到 `a6/deepseek-v4.1-flash-1017` |
+| 提供商更换 | 已交付 | `/api/providers` 增删改查 + 设置页「提供商」+ 模型级绑定；`providers.rs` |
+| 工具调用 | 已交付 | 28 个内置工具 + MCP 动态工具 + 插件工具；`/api/tools` |
+| 记忆 | 已交付 | 自动抽取（每 4 轮/空闲 5 分钟/折叠时）+ `content_key` 精确合并 + Dice≥0.85 近邻合并 + `memory_*` 工具 |
+| 时间感知 | 已交付 | `build_turn_state` 注入 `<runtime_state>`，含本地时间/时区/工作区 |
+| Token 速度、消费、缓存 Token 查看 | 已交付 | `usage` 事件含 `ttftMs/durationMs/tokensPerSec/costUsd/cachedTokens/cacheWriteTokens`；统计页与回合轨迹页 |
+| 缓存命中率 | 已交付 | `/api/sessions/{id}/stats` 的 `cacheHitRate`；`/api/stats` 增 `lifetime` 总平均；实测三轮 38.0%→95.9%→95.5% |
+| 人设 | 已交付 | `personas` 表 + `/api/personas` + 设置页；人设进 system 稳定段 |
+| billion-context 式上下文管理 | 已交付 | 折叠块（b1…）/`context_status`/`context_compress`/`context_search`/`context_expand`，账本页见 `/traces` |
+| 会话管理 | 已交付 | 会话 CRUD、归档、搜索、重命名、导出；`sessions.rs` |
+| 一切皆插件的 wasm 插件 | 已交付 | `crates/lumen-plugins`（wasmi + 能力白名单 kv/time/http/log）+ 插件 CLI + `/api/plugins` |
+| 一套代码跨平台 Linux/Windows | 已交付 | `scripts/cross-windows.sh`（mingw）产出 `PE32+ x86-64` 44.3 MB |
+| 不能减需求，只能加 | 遵守 | 里程碑 M1–M12 逐层叠加，未回退任何已交付能力 |
+
+## 二、里程碑反馈（按提出顺序）
+
+| 你的输入 | 状态 | 落地 |
+| --- | --- | --- |
+| 桌面壳 + MCP（m01000 左右） | 已交付 | `desktop/`（Tauri）+ `lumen-mcp`，工具名 `mcp__{server}__{tool}` |
+| 两阶段写文件（先暂存再提交） | 已交付 | `staging.rs` FNV 基线 + 30 分钟 TTL + 审批 diff |
+| 编排 B / 知识库 C | 已交付 | 多智能体编排页 + 知识库（分片/向量/检索） |
+| 成本与可靠性 E | 已交付 | 重试 1+2、熔断 3 次/30s、预算日/月/会话、prompt 灰度桶、trace span |
+| 工程化 G（CI/bench/诊断） | 已交付 | `.github/workflows/ci.yml` 6 job、`docs/bench.md`、`lumen doctor` |
+| 交互深化 H | 已交付 | 键盘快捷键、命令面板、消息操作、滚动粘底状态机 |
+| 插件生态 D | 已交付 | 插件清单/工具/能力/CLI/安装卸载 |
+| 协作与远程 F | 已交付 | 配对码、AES-GCM 同步包、冲突四裁决（含 dismissed）、HMAC 远程调用 |
+| 「先出文档再实现、多小步提交」 | 遵守 | 每个里程碑先 `docs/features/*.md`，提交按路径拆分 |
+| 「别用 GPT（太贵）」 | 遵守 | 之后所有子代理一律 flash 模型 |
+| 「你这活干的，你的 sub agent 到哪去了」 | 遵守 | 后续 skills-store/media-tools/skills-tools/skills-ui/e2e-web 均派子代理，我只接线与门禁 |
+
+## 三、0.9.0 六件事（m03466）
+
+| 你指出的问题 | 状态 | 证据 |
+| --- | --- | --- |
+| ① 拉取并添加模型列表有前端 bug | 已交付 | `POST /api/providers/{id}/discover-models`；a6 实测 176 个模型；提供商表单/模型页均可勾选导入 |
+| ② 提示词构建导致缓存命中率低 | 已交付 | system 只留稳定四段 + 状态注入本轮消息 + Anthropic 三断点；实测 38.0→95.9% |
+| ③ 记忆创建太频繁、无关紧要也记 | 已交付 | `memory_extract_every=4`、`memory_min_importance=0.45`、importance<0.4 不输出、最多 4 条 |
+| ④ 助手手动建记忆会重复 | 已交付 | `upsert_memory_by_content`：content_key 精确命中 + 近邻合并，手动与自动同路径 |
+| ⑤ 长输出反向滚动抢手 | 已交付 | `pinned`/`programmatic` 状态机 + 「回到底部 · N 条」；63 次采样不被拽回 |
+| ⑥ 加一个总平均缓存命中率 | 已交付 | `/api/stats` 的 `lifetime` + 统计页「总平均缓存命中率」大卡（实测 87.1%） |
+
+## 四、前端与知识库（m03913 / m04012 / m04013 / m04015）
+
+| 你的输入 | 状态 | 落地 |
+| --- | --- | --- |
+| 「轨迹页面太小了，根本不好看」 | 已交付 | 独立全宽 `/traces`：轨迹列表 + 8 KPI + 可折叠瀑布 + span 属性 + 尝试账本 + 导出 |
+| 「这个位置前端页面不太对吧」 | 已交付 | 知识库补 `section-page`/`page-inner` 容器，页面居中、顶栏不再被卷走 |
+| 「一次请选择一个文件」 | 已交付 | 批量上传：多选/拖入、2 并发、队列状态、失败重试、去重与格式过滤 |
+| 「知识库的向量模型不知道从哪写入」 | 已交付 | 「向量模型与索引」面板（远程嵌入开关/提供商/模型/维度/分片/重叠/保留天数/记忆关联） |
+| 「加入 Skills 及自我管理工具」 | 已交付 | `SkillStore`（SKILL.md + frontmatter + 原子写）+ `skill_list/read/write/delete` + `/skills` 页 + 清单注入 |
+
+## 五、模型与生成能力（m04102 / m04459 / m04836 / m04949）
+
+| 你的输入 | 状态 | 落地 |
+| --- | --- | --- |
+| 仿 AstrBot 的模型选择界面 | 已交付 | `/models`：提供商栏 + 模态 chips（带计数）+ 搜索 + 卡片/紧凑视图 + 拉取弹窗 + 设为默认 |
+| One-shot 决策模型（Jev） | 已交付 | `ProviderKind::Jev` + `decision.rs`（四题型/96KB/40 问/90s）+ `decision_ask` 工具 + 能力槽位 |
+| 音乐 / 视频 / 图像生成模型 | 已交付 | `music_generate`/`video_generate`/`image_generate` + 两套协议（OpenAI 兼容 / MiniMax 原生） |
+| 「兼容 OpenAI API 的兼容生成模型呢」 | 已交付 | `GenProtocol::OpenAi`：`/images/generations`、`/audio/speech`、`/music/generations`、`/videos/generations` |
+| 「minima music、h3 这种接口怎么接入」 | 已交付 | MiniMax：`/v1/music_generation`（hex 解码）、`/v2/video_generation` + `/v2/query/...`、`/v1/images/generations`、`/v1/t2a_v2`；`discover_minimax` 内置 H3 家族 |
+| 「正常技能加载不需要走审批」 | 已交付 | 技能四工具全部 `dangerous=false`（删除仍要 `confirm: true`）；审批只对危险工具弹 |
+| 「网络访问需要处理代理服务！！」 | 已交付 | `net.rs` 统一客户端（http/https/socks5、noProxy、超时、直连互斥）+ `/api/network` + `/api/network/test` + 设置页面板；实测经本地代理 CONNECT 跑通真实回合 |
+
+## 六、m05260（本轮）与剩余缺口
+
+| 你的输入 | 状态 | 落地 |
+| --- | --- | --- |
+| 参考 AstrBot 的管理模式 + DSH 插件逻辑 | 部分→本轮推进 | 研究见 `docs/features/plugin-management.md`；已实现「插件声明式配置」（`[[config]]` + `GET/PUT /api/plugins/{id}/config`） |
+| 回看每一个输入、核对是否做完 | 已交付 | 本文档 |
+| 多监控磁盘，别写满 | 遵守 | 本轮清掉 `/tmp` 4.1 GB 残留（2.4G/1.1G/560M/443M），根分区 162 GB 可用、`/tmp` 回到 1.1 GB；`target/` 14 GB 未再膨胀 |
+| 明早 9 点验收 | 本次交付 | 见回复中的验收清单 |
+
+**仍然没做的（明确列出，不糊弄）**
+
+1. **插件配置的 UI**：后端（声明/校验/落盘/接口）已通，设置页还没有渲染表单——下一轮补。
+2. **插件市场**：AstrBot 有市场与版本规范，Lumen 目前只能本地目录安装（`/api/plugins/install` 传路径）。
+3. **插件页面扩展点**：AstrBot 允许插件注册 WebUI 页面，Lumen 还没有等价物。
+4. **Suno / Veo / 可灵官方协议**：仍只有 OpenAI 兼容与 MiniMax 两套形状，其它厂商要各自映射。
+5. **e2e 覆盖**：`scripts/e2e-web.sh` 覆盖 skills/models/traces/stats/knowledge，未覆盖设置页网络面板与插件页。
