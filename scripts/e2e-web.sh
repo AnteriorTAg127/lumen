@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走二十一个页面做 DOM 断言。
+# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走二十三个页面做 DOM 断言。
 #
 # 用法：
 #   bash scripts/e2e-web.sh
@@ -47,6 +47,10 @@ cleanup() {
   fi
   kill "$PID" 2>/dev/null || true
   wait "$PID" 2>/dev/null || true
+  if [[ -n "${MARKET_HTTP_PID:-}" ]]; then
+    kill "$MARKET_HTTP_PID" 2>/dev/null || true
+    wait "$MARKET_HTTP_PID" 2>/dev/null || true
+  fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -606,6 +610,33 @@ grep -q "已签名 keyId ${MARKET_PUB:0:16}" "$DATA_DIR/market-index.log" \
   && ok "市场索引已用 ed25519 签名（keyId ${MARKET_PUB:0:16}）" \
   || { cat "$DATA_DIR/market-index.log" >&2; die "索引没有签名成功"; }
 
+# 远程市场：同一个仓库用 http 暴露出来，验证 repo 传 http(s) 地址这条路
+# （索引与插件文件都从网上取，走的是 lumen_llm::net 的同一个客户端，所以代理设置同样生效）。
+# 端口从 7893 往上找一个没人占的；python 的 http.server 只做静态文件，够用。
+MARKET_PORT=7893
+while python3 - "$MARKET_PORT" <<'PROBE'
+import socket, sys
+sock = socket.socket()
+sock.settimeout(0.2)
+sys.exit(0 if sock.connect_ex(("127.0.0.1", int(sys.argv[1]))) == 0 else 1)
+PROBE
+do MARKET_PORT=$((MARKET_PORT + 1)); done
+python3 -m http.server "$MARKET_PORT" --bind 127.0.0.1 --directory "$MARKET_REPO" \
+  >"$DATA_DIR/market-http.log" 2>&1 &
+MARKET_HTTP_PID=$!
+MARKET_URL="http://127.0.0.1:$MARKET_PORT"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  curl -fsS -o /dev/null "$MARKET_URL/index.json" && break
+  sleep 0.2
+done
+REMOTE_JSON=$(curl -fsS -G "$BASE/plugins/market" --data-urlencode "repo=$MARKET_URL")
+printf '%s' "$REMOTE_JSON" | json 'd["name"] == "e2e-market" and len(d["plugins"]) == 7' | grep -q True \
+  && ok "GET /plugins/market?repo=<http 地址> 从 $MARKET_URL 读到同一份索引" \
+  || die "远程市场索引读不到：$(printf '%s' "$REMOTE_JSON" | head -c 300)"
+printf '%s' "$REMOTE_JSON" | json 'any(p["id"] == "hello" and p["compatible"] for p in d["plugins"])' | grep -q True \
+  && ok "远程条目 hello 标记为可安装（compatible）" \
+  || die "远程条目 hello 不可安装：$(printf '%s' "$REMOTE_JSON" | head -c 300)"
+
 MARKET_JSON=$(curl -fsS -G "$BASE/plugins/market" --data-urlencode "repo=$MARKET_REPO")
 printf '%s' "$MARKET_JSON" | json 'd["name"] == "e2e-market"' | grep -q True \
   && ok "GET /plugins/market?repo=… 返回索引 e2e-market" \
@@ -722,8 +753,8 @@ CMD_SID=$(curl -fsS -X POST "$BASE/sessions" -H 'content-type: application/json'
 printf '\n\033[1m播种：通过 %d 项，失败 %d 项\033[0m\n' "$PASS" "$FAIL"
 
 # ---------- 浏览器 ----------
-say "真实浏览器：二十一个页面"
-CHROME_ARGS=(--base "$BASE_URL" --out "$OUT" --market-repo "$MARKET_REPO"
+say "真实浏览器：二十三个页面"
+CHROME_ARGS=(--base "$BASE_URL" --out "$OUT" --market-repo "$MARKET_REPO" --market-url "$MARKET_URL"
   --trusted-key "$MARKET_PUB" --foreign-key "$FOREIGN_PUB" --cmd-session "$CMD_SID")
 [[ -n "${CHROME_BIN:-}" ]] && CHROME_ARGS+=(--chrome "$CHROME_BIN")
 set +e

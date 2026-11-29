@@ -1129,10 +1129,26 @@ lumen plugin sync import state.b64
 
 ### 插件配置
 
-插件在 `plugin.toml` 里用 `[[config]]` 声明配置项（`kind` 支持 string/number/boolean/select，`secret = true` 不回显），
-宿主按声明校验并落盘，接口是 `GET/PUT /api/plugins/{id}/config`；设置页「插件」里每个插件下面就有这张表单
-（密钥只显示「已保存」，不回显）。插件在 wasm 里调 `host_call("config_get", {})` 能读到自己那份配置
-（缺省值已补齐）——声明、渲染、校验、注入四步闭环。设计与 AstrBot/DSH 的对照见
+插件在 `plugin.toml` 里用 `[[config]]` 声明配置项（`kind` 支持 string/text/number/int/float/boolean/select/json/file，
+`secret = true` 不回显），宿主按声明校验并落盘，接口是 `GET/PUT /api/plugins/{id}/config`；设置页「插件」里
+每个插件下面就有这张表单（密钥只显示「已保存」，不回显）。九种 kind 的校验/默认值/控件/上限：
+
+| kind | 值 | 校验 | 默认值 | 控件 | 上限 |
+| --- | --- | --- | --- | --- | --- |
+| `string` | 字符串 | 是字符串 | `""` | 单行输入 | — |
+| `text` | 多行字符串 | 字符数 ≤ `max_chars` | `""` | 6 行 textarea + 字数 | 8000 / 硬顶 20000 |
+| `number` | JSON number | 是数字 | `0` | number | — |
+| `int` | `i64`（`1.0` 不算） | 整数 + `min`/`max` | `0`（或 `min`） | number，step 1 | — |
+| `float` | `f64` | 数字 + `min`/`max` | `0`（或 `min`） | number，step any | — |
+| `boolean` | 布尔 | 是布尔 | `false` | checkbox | — |
+| `select` | 字符串 | 必须在 `options` 里 | `options[0]` | 下拉 | — |
+| `json` | 对象或数组 | 顶层 object/array + 序列化 ≤ `max_bytes` | `{}` | 等宽 textarea + 实时校验 | 16 KiB / 硬顶 64 KiB |
+| `file` | 相对插件目录的路径 | 存在、是文件、不越出插件目录、≤ 2 MiB | `""`（未选） | 文本输入 + 候选 | 2 MiB |
+
+`text` 的换行会原样保留（不再是单行 `string`），`json` 在界面上写坏了会红框并禁用保存，`file` 的
+存在性在 `PUT` 时按插件目录检查（`save_values_in`），不是只存一个字符串。
+
+插件在 wasm 里调 `host_call("config_get", {})` 能读到自己那份配置（缺省值已补齐）——声明、渲染、校验、注入四步闭环。设计与 AstrBot/DSH 的对照见
 [`docs/features/plugin-management.md`](docs/features/plugin-management.md)；用户需求逐条核对见
 [`docs/audit-user-requests.md`](docs/audit-user-requests.md)。
 
@@ -1171,6 +1187,10 @@ lumen plugin sync import state.b64
 | wasm 缺失或 0 字节 | 警告 | 多半是打包漏了，装上只会 `加载失败` |
 | `[[pages]]` 的 entry 不存在 | 警告 | 界面里会多一个点开就 404 的入口 |
 | `min_lumen` 高于当前宿主 | 警告 | 装了也不会加载 |
+| `text` 没声明 `max_chars` | 警告 | 默认 8000，长提示词可能在界面上被截断 |
+| `file` 的默认值指向不存在的文件 | 警告 | 装完第一次打开表单就是坏路径 |
+| `json` 的默认值不是对象/数组 | 警告 | 会被当成 `{}`，声明的默认值其实没生效 |
+| 声明了用不上的 `min`/`max`/`max_chars`/`max_bytes` | 警告 | 只在 `int`/`float`/`text`/`json` 上生效，其余 kind 一律忽略 |
 
 有 Error 级问题时退出码 1（目前只来自「wasm 超过 32 MiB」「页面 html 超过 512 KiB」这种
 宿主会直接拒绝的文件），只有警告则退出码 0——体检不阻断发布。`--json` 打印机器可读的
@@ -1279,6 +1299,8 @@ curl -sS "http://127.0.0.1:7787/api/audit/summary?kind=plugin&days=7"
 时间范围有「最近 1 小时 / 24 小时 / 7 天 / 全部」四个预设，写进 `?since=`，可直接分享
 `/audit?since=…`；「导出」菜单给 JSON / CSV（CSV 带 BOM，文件名 `lumen-audit-日期.csv`）；
 插件对象链到 `/plugins?plugin=<pluginId>`，工具有会话时链到 `/?session=<sessionId>` 继续对话。
+列表走真游标分页（`GET /api/audit/page`，显示「已加载 N / 共 M 条」），会话列显示标题，
+展开一行会读成「工具 `shell` · 参数 `{…}`」并保留原始 `meta` 供核对。
 账本只保留最近 **5000** 条，写入后按 id 裁旧；没有删除或修改接口——审计不可改。
 
 字段与写入点：[`docs/features/approval-ledger.md`](docs/features/approval-ledger.md)。
@@ -1475,8 +1497,8 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **285 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
-| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 22 页（独立插件页 `/plugins` 与其依赖关系图、聊天页 `/`、`/skills`、`/models`、`/traces`、`/audit`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于）做 **191 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **295 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步、配置字段类型与审计游标），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 23 页（独立插件页 `/plugins` 与其依赖关系图、聊天页 `/`、`/skills`、`/models`、`/traces`、`/audit`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / **远程插件市场（http 地址）** / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于）做 **198 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/target-budget.sh` | 构建目录守卫：报告 `target` 总量与 debug/release/incremental/build 分项，`--enforce` 时按「测试二进制副本 → incremental → `cargo clean --profile dev`」回收；`target/release` 永不删。退出码 0 在预算内 / 1 超预算只报告 / 2 回收后仍超 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
@@ -1487,7 +1509,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（285 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（295 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |

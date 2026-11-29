@@ -1117,5 +1117,74 @@ check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: appl
 check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/network/test" -H 'content-type: application/json' -d "{\"url\":\"$BASE/health\"}" | json 'd["ok"] is True and d["status"] == 200 and d["latencyMs"] >= 0')" "True" "探测本机回环成功"
 check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' -d '{"network":{"proxy":null,"noProxy":null,"connectTimeoutSecs":20}}' | json 'd["network"]["proxy"] is None')" "True" "代理可恢复跟随环境变量"
 
+# ---- 配置字段类型与审计游标分页 ------------------------------------------------
+# 0.37.0：配置项从四种扩到九种（text / int / float / json / file 是新的），校验在清单纯函数里，
+# 所以这里既验「声明能被读成带边界的元数据」，也验「每个新类型的非法值都被挡在落盘之前」。
+KIND_DIR="$DATA_DIR/plugins/kinddemo"
+mkdir -p "$KIND_DIR"
+if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then cp "$PLUGIN_SRC/hello.wasm" "$KIND_DIR/kinddemo.wasm"; else printf '\0asm\1\0\0\0' > "$KIND_DIR/kinddemo.wasm"; fi
+mkdir -p "$KIND_DIR/templates"
+printf '你好\n' > "$KIND_DIR/templates/prompt.tpl"
+cat > "$KIND_DIR/plugin.toml" <<'TOML'
+id = "kinddemo"
+name = "配置类型示例"
+version = "0.1.0"
+description = "冒烟：九种配置项类型"
+wasm = "kinddemo.wasm"
+
+[[config]]
+key = "prompt"
+type = "text"
+description = "提示词"
+max_chars = 2000
+
+[[config]]
+key = "retries"
+type = "int"
+description = "重试次数"
+min = 1
+max = 5
+default = 3
+
+[[config]]
+key = "ratio"
+type = "float"
+description = "采样比例"
+min = 0.0
+max = 1.0
+default = 0.5
+
+[[config]]
+key = "hosts"
+type = "json"
+description = "允许的主机"
+max_bytes = 4096
+
+[[config]]
+key = "template"
+type = "file"
+description = "模板文件"
+TOML
+KIND_JSON=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/kinddemo/config")
+check "$(printf '%s' "$KIND_JSON" | json 'any(f["kind"] == "int" and f["min"] == 1 and f["max"] == 5 for f in d["fields"])')" "True" "整数配置项暴露 min/max"
+check "$(printf '%s' "$KIND_JSON" | json 'any(f["kind"] == "text" and f["maxChars"] == 2000 for f in d["fields"])')" "True" "多行文本配置项暴露 maxChars"
+check "$(printf '%s' "$KIND_JSON" | json 'any(f["kind"] == "json" and f["maxBytes"] == 4096 for f in d["fields"])')" "True" "结构化配置项暴露 maxBytes"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X PUT "$BASE/plugins/kinddemo/config" -H 'content-type: application/json' -d '{"values":{"retries":1.5}}')" "400" "整数配置项拒绝浮点"
+check "$(curl -sS "${AUTH[@]}" -X PUT "$BASE/plugins/kinddemo/config" -H 'content-type: application/json' -d '{"values":{"template":"../lumen.db"}}' | json 'd["code"] == "bad_request" and ".." in d["error"]')" "True" "文件配置项拒绝目录外路径"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X PUT "$BASE/plugins/kinddemo/config" -H 'content-type: application/json' -d '{"values":{"hosts":"not-json"}}')" "400" "结构化配置项拒绝非对象"
+check "$(curl -fsS "${AUTH[@]}" -X PUT "$BASE/plugins/kinddemo/config" -H 'content-type: application/json' -d '{"values":{"prompt":"第一行\n第二行","retries":3,"ratio":1,"hosts":{"a":["b"]},"template":"templates/prompt.tpl"}}' | json 'd["values"]["prompt"].count("\n") == 1 and d["values"]["ratio"] == 1.0 and d["values"]["hosts"] == {"a": ["b"]}')" "True" "九种类型的合法值都能落盘（换行保留、float 归一）"
+
+AUDIT_PAGE=$(curl -fsS "${AUTH[@]}" "$BASE/audit/page?limit=1")
+check "$(printf '%s' "$AUDIT_PAGE" | json 'isinstance(d["items"], list) and "nextCursor" in d and isinstance(d["total"], int)')" "True" "审计分页返回 items/nextCursor/total"
+AUDIT_CURSOR=$(printf '%s' "$AUDIT_PAGE" | json 'd["nextCursor"]')
+AUDIT_FIRST=$(printf '%s' "$AUDIT_PAGE" | json 'd["items"][0]["id"] if d["items"] else -1')
+if [[ "$AUDIT_CURSOR" != "None" && "$AUDIT_CURSOR" != "null" ]]; then
+  check "$(curl -fsS "${AUTH[@]}" "$BASE/audit/page?limit=1&cursor=$AUDIT_CURSOR" | json "d['items'][0]['id'] < $AUDIT_FIRST if d['items'] else True")" "True" "游标翻页严格往前（nextCursor 不重不漏）"
+else
+  ok "审计库为空，游标翻页跳过（只验形状）"
+fi
+check "$(curl -fsS "${AUTH[@]}" "$BASE/audit" | json 'isinstance(d, list)')" "True" "老接口 /audit 仍返回数组（兼容）"
+
+
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
 [[ "$FAIL" -eq 0 ]]

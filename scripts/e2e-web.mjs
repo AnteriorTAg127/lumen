@@ -22,7 +22,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // ---------- 参数 ----------
 function parseArgs(argv) {
-  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '', marketRepo: '', trustedKey: '', foreignKey: '', cmdSession: '' };
+  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '', marketRepo: '', marketUrl: '', trustedKey: '', foreignKey: '', cmdSession: '' };
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index];
     const value = argv[index + 1];
@@ -30,11 +30,12 @@ function parseArgs(argv) {
     else if (key === '--out' && value) { args.out = value; index += 1; }
     else if (key === '--chrome' && value) { args.chrome = value; index += 1; }
     else if (key === '--market-repo' && value) { args.marketRepo = value; index += 1; }
+    else if (key === '--market-url' && value) { args.marketUrl = value; index += 1; }
     else if (key === '--trusted-key' && value) { args.trustedKey = value; index += 1; }
     else if (key === '--foreign-key' && value) { args.foreignKey = value; index += 1; }
     else if (key === '--cmd-session' && value) { args.cmdSession = value; index += 1; }
     else if (key === '--help' || key === '-h') {
-      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR] [--trusted-key HEX] [--foreign-key HEX] [--cmd-session ID]');
+      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR] [--market-url URL] [--trusted-key HEX] [--foreign-key HEX] [--cmd-session ID]');
       process.exit(0);
     }
   }
@@ -313,7 +314,7 @@ async function attachBrowserEvents(endpoint) {
 const chatPathFor = id => (id ? `/?session=${encodeURIComponent(id)}` : '/');
 
 const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version: '' },
-  keys = { trusted: '', foreign: '', base: '', cmdSession: '' }) => [
+  keys = { trusted: '', foreign: '', base: '', cmdSession: '', marketUrl: '' }) => [
   {
     // 插件斜杠指令（聊天页）：输入 `/` → GET /api/commands → `.composer-commands` 面板。
     // 这一组没法用纯 DOM 表达式断言：输入框是受控组件（直接写 value 再派发 input 会被 React 丢掉）、
@@ -2078,6 +2079,66 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       return checks;
     },
   },
+  {
+    // 远程市场：`marketUrl` 是把同一个仓库用 `python3 -m http.server` 暴露出来的地址。
+    // 页面里把 http 地址填进「插件仓库地址」，后端就走 `market_remote`：
+    // 先取 `{base}/index.json`，装的时候再逐文件取 plugin.toml / wasm / 页面 html，
+    // 装完把临时目录删掉。这条路和本地目录是两套代码，本地那组测不到。
+    key: 'settings-market-remote',
+    path: '/settings',
+    url: `/settings?marketRepo=${encodeURIComponent(keys.marketUrl)}`,
+    title: '设置页 · 远程插件市场（http 地址）',
+    timeout: 30000,
+    expression: `(() => {
+      const repo = (new URLSearchParams(location.search).get('marketRepo') || '').trim();
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const memory = window.__e2eMarketRemote || (window.__e2eMarketRemote = { installSeen: '', flags: {} });
+      const flags = memory.flags;
+      const text = () => document.body.innerText.replace(/\\s+/g, ' ').trim();
+      add('执行器传进来的是 http(s) 地址',
+        repo.startsWith('http://') || repo.startsWith('https://'), repo || '（空）');
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '插件');
+      if (tab && !tab.classList.contains('selected')) tab.click();
+      const panel = document.querySelector('.plugin-market');
+      add('插件市场面板渲染', !!panel && text().includes('插件市场'));
+      const input = panel && panel.querySelector('input[aria-label="插件仓库地址"]');
+      if (input && repo && !flags.filled) {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setValue.call(input, repo);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        flags.filled = true;
+      }
+      add('仓库地址框写着 http 地址而不是本地目录', !!input && input.value === repo, input ? input.value : '没有输入框');
+      const items = [...document.querySelectorAll('.plugin-market-list li')];
+      const loadButton = panel && [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('读取索引'));
+      if (flags.filled && !items.length && loadButton && !loadButton.disabled) loadButton.click();
+      const names = items.map(node => (node.querySelector('strong')?.textContent || '').trim());
+      add('远程「读取索引」后列出七条条目', items.length === 7, names.join(' / ') || '没有条目');
+      const hello = items.find(node => /Hello/.test(node.querySelector('strong')?.textContent || ''));
+      const install = hello && [...hello.querySelectorAll('button')][0];
+      add('远程条目 hello 可安装', !!install && install.disabled === false,
+        install ? (install.textContent || '').trim() : '没有 hello 条目');
+      const notice = panel && panel.querySelector('[role=status]');
+      const label = install ? (install.textContent || '').trim() : '';
+      if ((notice && (notice.textContent || '').includes('已安装')) || label === '重新安装') {
+        memory.installSeen = notice && (notice.textContent || '').includes('已安装')
+          ? (notice.textContent || '').trim() : '市场按钮已变「重新安装」';
+      }
+      if (!memory.installSeen && flags.clicked && panel && panel.querySelector('[role=alert]')
+        && Date.now() - (flags.tried || 0) > 3000) {
+        flags.clicked = false;
+      }
+      if (!memory.installSeen && !flags.clicked && install && install.disabled === false && label === '安装') {
+        flags.clicked = true;
+        flags.tried = Date.now();
+        install.click();
+      }
+      add('远程安装 hello 成功（下载并校验后变成已安装）', !!memory.installSeen,
+        memory.installSeen || (notice ? (notice.textContent || '').trim() : (label || '没有反馈')));
+      return { checks };
+    })()`,
+  },
 ];
 
 // ---------- 主流程 ----------
@@ -2121,7 +2182,7 @@ async function main() {
 
   try {
     for (const page of pageChecks(providerName, args.marketRepo, upgradeFixture,
-      { trusted: args.trustedKey, foreign: args.foreignKey, base: args.base, cmdSession: args.cmdSession })) {
+      { trusted: args.trustedKey, foreign: args.foreignKey, base: args.base, cmdSession: args.cmdSession, marketUrl: args.marketUrl })) {
       const target = page.url ?? page.path;
       say(`${target} · ${page.title}`);
       const errors = [];
