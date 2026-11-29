@@ -1,7 +1,8 @@
 //! 统一审批日志（`approval_events`，迁移 v9）的存储层测试。
 //!
-//! 覆盖：写入与倒序读回、按 kind 过滤、按 session 过滤、保留策略的裁剪语义。
-//! 裁剪用 3 条记录验证「留最近 N 条」，不真写 5000 行。
+//! 覆盖：写入与倒序读回、按 kind 过滤、按 session 过滤、保留策略的裁剪语义、
+//! 聚合视图（按对象 / 按天补 0 / action 过滤同时作用于按天）。裁剪用 3 条记录
+//! 验证「留最近 N 条」，不真写 5000 行。
 
 use std::path::PathBuf;
 
@@ -184,4 +185,129 @@ async fn trim_keeps_most_recent() {
 
     assert_eq!(store.trim_audit(0).await.unwrap(), 0, "retain <= 0 不删");
     assert_eq!(all(&store).await.len(), 2);
+}
+
+#[tokio::test]
+async fn rollup_groups_by_subject_and_sorts_by_volume() {
+    let (_dir, store) = store().await;
+    for event in [
+        NewAuditEvent::new("tool", "shell", "allow"),
+        NewAuditEvent::new("tool", "shell", "deny"),
+        NewAuditEvent::new("tool", "shell", "always"),
+        NewAuditEvent::new("plugin", "demo:http", "grant"),
+        NewAuditEvent::new("plugin", "demo:http", "auto").actor("system"),
+        NewAuditEvent::new("tool", "alpha", "allow"),
+        NewAuditEvent::new("tool", "zeta", "deny"),
+    ] {
+        store.record_audit(event).await.unwrap();
+    }
+
+    let rollup = store.audit_rollup(AuditFilter::new(100)).await.unwrap();
+    let subjects: Vec<&str> = rollup
+        .by_subject
+        .iter()
+        .map(|bucket| bucket.subject.as_str())
+        .collect();
+    assert_eq!(
+        subjects,
+        ["shell", "demo:http", "alpha", "zeta"],
+        "先按总动作数倒序，同数按 subject 升序"
+    );
+
+    let shell = &rollup.by_subject[0];
+    assert_eq!(shell.kind, "tool");
+    assert_eq!(
+        (shell.allow, shell.deny, shell.always),
+        (1, 1, 1),
+        "六类动作各自计数"
+    );
+    assert_eq!(
+        (shell.grant, shell.revoke, shell.auto),
+        (0, 0, 0),
+        "没有的动作是 0"
+    );
+    let expected_last = all(&store)
+        .await
+        .into_iter()
+        .filter(|row| row.subject == "shell")
+        .map(|row| row.at)
+        .max()
+        .unwrap();
+    assert_eq!(shell.last_at, expected_last, "last_at 是对象的最后一条时间");
+
+    let http = &rollup.by_subject[1];
+    assert_eq!(http.kind, "plugin");
+    assert_eq!((http.grant, http.auto), (1, 1));
+    assert_eq!(rollup.totals.total, 7);
+    assert_eq!(
+        (
+            rollup.totals.allow,
+            rollup.totals.deny,
+            rollup.totals.always,
+            rollup.totals.grant,
+            rollup.totals.revoke,
+            rollup.totals.auto
+        ),
+        (2, 2, 1, 1, 0, 1)
+    );
+    assert!(rollup.totals.first_at.is_some() && rollup.totals.last_at.is_some());
+}
+
+#[tokio::test]
+async fn rollup_fills_days_without_events() {
+    let (_dir, store) = store().await;
+    for subject in ["shell", "fs_write", "http"] {
+        store
+            .record_audit(NewAuditEvent::new("tool", subject, "allow"))
+            .await
+            .unwrap();
+    }
+
+    let mut filter = AuditFilter::new(100);
+    filter.days = 7;
+    let rollup = store.audit_rollup(filter).await.unwrap();
+    assert_eq!(rollup.by_day.len(), 7, "窗口内每天一根柱，缺的补 0");
+    assert_eq!(rollup.by_day.iter().map(|day| day.count).sum::<i64>(), 3);
+    assert_eq!(
+        rollup.by_day.iter().filter(|day| day.count == 0).count(),
+        6,
+        "今天之外没有事件，六天都是 0"
+    );
+    assert!(
+        rollup.by_day.iter().all(|day| day.day.len() == 10),
+        "day 是 YYYY-MM-DD"
+    );
+}
+
+#[tokio::test]
+async fn rollup_action_filter_also_filters_by_day() {
+    let (_dir, store) = store().await;
+    store
+        .record_audit(NewAuditEvent::new("tool", "shell", "allow"))
+        .await
+        .unwrap();
+    store
+        .record_audit(NewAuditEvent::new("tool", "fs_write", "allow"))
+        .await
+        .unwrap();
+    store
+        .record_audit(NewAuditEvent::new("tool", "shell", "deny"))
+        .await
+        .unwrap();
+
+    let mut filter = AuditFilter::new(100);
+    filter.action = Some("deny".into());
+    filter.days = 7;
+    let rollup = store.audit_rollup(filter).await.unwrap();
+    assert_eq!(rollup.totals.total, 1);
+    assert_eq!(rollup.totals.deny, 1);
+    assert_eq!(rollup.by_subject.len(), 1, "过滤后只剩 shell");
+    assert_eq!(rollup.by_subject[0].subject, "shell");
+    assert_eq!(rollup.by_subject[0].deny, 1);
+    assert_eq!(
+        rollup.by_day.iter().map(|day| day.count).sum::<i64>(),
+        1,
+        "by_day 也按 action 过滤后的集合算"
+    );
+    assert_eq!(rollup.by_day.last().unwrap().deny, 1);
 }

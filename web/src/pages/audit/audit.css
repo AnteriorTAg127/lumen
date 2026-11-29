@@ -1,4 +1,4 @@
-/* 审批日志页：一张只读账本，筛选在顶部，行内六列。 */
+/* 审批日志页：顶部概览（KPI + 按天 + 按对象），下面一张只读账本。 */
 .audit-page .page-inner { max-width: 1320px; }
 .audit-shell { display: grid; gap: 14px; min-width: 0; }
 
@@ -7,11 +7,61 @@
 .audit-hero h1 { margin: 8px 0; font-size: clamp(23px, 2.8vw, 32px); letter-spacing: -.035em; }
 .audit-hero p { margin: 0; max-width: 62ch; color: var(--muted); }
 
+/* 概览：五张 KPI 卡 + 趋势 / 对象两块面板。 */
+.audit-overview { display: grid; gap: 12px; min-width: 0; }
+.audit-kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+.audit-kpi { display: grid; gap: 2px; padding: 11px 14px 10px; background: var(--surface); border: 1px solid var(--line); border-top: 2px solid var(--kpi, var(--accent)); border-radius: 12px; box-shadow: var(--shadow); min-width: 0; }
+.audit-kpi[data-tone='accent'] { --kpi: var(--accent); }
+.audit-kpi[data-tone='green'] { --kpi: var(--green); }
+.audit-kpi[data-tone='danger'] { --kpi: var(--danger); }
+.audit-kpi[data-tone='third'] { --kpi: var(--accent-third); }
+.audit-kpi[data-tone='muted'] { --kpi: var(--muted); }
+.audit-kpi-label { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11.5px; font-weight: 600; }
+.audit-kpi-label svg { color: var(--kpi); }
+.audit-kpi b { color: var(--body); font-size: 23px; line-height: 1.15; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.audit-kpi small { overflow: hidden; color: var(--dim); font-size: 10.5px; white-space: nowrap; text-overflow: ellipsis; }
+
+.audit-panels { display: grid; grid-template-columns: minmax(0, .95fr) minmax(0, 1.25fr); gap: 12px; min-width: 0; }
+.audit-panel { min-width: 0; padding: 11px 13px 9px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.audit-panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
+.audit-panel-head h2 { margin: 0; font-size: 13.5px; letter-spacing: -.01em; }
+.audit-panel-head small { color: var(--dim); font-size: 10.5px; }
+.audit-panel-count { padding-top: 2px; color: var(--dim); font-size: 11px; white-space: nowrap; }
+.audit-panel-empty { margin: 20px 0 14px; color: var(--dim); font-size: 12px; text-align: center; }
+
+.audit-legend { display: flex; align-items: center; gap: 5px; padding-top: 2px; color: var(--dim); font-size: 10.5px; white-space: nowrap; }
+.audit-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: color-mix(in oklab, var(--accent) 55%, transparent); }
+.audit-legend i[data-deny='true'] { margin-left: 7px; background: var(--danger); }
+
+.audit-chart { display: block; width: 100%; height: auto; }
+.audit-chart-grid { stroke: var(--soft-line); stroke-width: 1; }
+.audit-chart-tick, .audit-chart-day { fill: var(--dim); font-size: 10px; font-variant-numeric: tabular-nums; }
+.audit-chart-bar { fill: color-mix(in oklab, var(--accent) 68%, transparent); }
+.audit-chart-deny { fill: var(--danger); }
+
+.audit-table-wrap { max-height: 214px; overflow: auto; }
+.audit-table { width: 100%; border-collapse: collapse; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.audit-table th { position: sticky; top: 0; z-index: 1; padding: 5px 6px; color: var(--dim); background: var(--surface); border-bottom: 1px solid var(--soft-line); font-size: 10.5px; font-weight: 600; text-align: right; white-space: nowrap; }
+.audit-table th:first-child, .audit-table th:nth-child(2) { text-align: left; }
+.audit-table td { padding: 6px; color: var(--body); border-bottom: 1px solid var(--soft-line); text-align: right; white-space: nowrap; }
+.audit-table td:first-child, .audit-table td:nth-child(2) { text-align: left; }
+.audit-table tr:last-child td { border-bottom: 0; }
+.audit-table tbody tr { cursor: pointer; }
+.audit-table tbody tr:hover, .audit-table tbody tr[data-active='true'] { background: var(--surface-hover); }
+.audit-table tbody tr[data-active='true'] { box-shadow: inset 2px 0 var(--accent); }
+.audit-table tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.audit-table-subject { display: block; max-width: 152px; overflow: hidden; color: var(--body); font-family: var(--mono); font-size: 10.8px; text-overflow: ellipsis; }
+.audit-table-kind { padding: 1px 6px; color: var(--muted); background: var(--field); border: 1px solid var(--line); border-radius: 999px; font-size: 10.5px; }
+.audit-table-kind[data-kind='plugin'] { color: var(--accent-third); }
+.audit-table td[data-danger='true'] { color: var(--danger); font-weight: 650; }
+.audit-table time { color: var(--dim); font-size: 10.5px; }
+
 .audit-filters { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 10px; padding: 12px; background: var(--aside); border: 1px solid var(--line); border-radius: 12px; }
 .audit-chips { display: inline-flex; gap: 4px; padding: 3px; background: var(--field); border: 1px solid var(--soft-line); border-radius: 10px; }
 .audit-chip { padding: 5px 12px; color: var(--muted); background: transparent; border: 0; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
 .audit-chip:hover { color: var(--body); background: var(--surface-hover); }
 .audit-chip[data-active='true'] { color: var(--accent); background: var(--surface); box-shadow: var(--shadow); }
+.audit-chip-subject { max-width: 300px; overflow: hidden; color: var(--accent); background: var(--surface); border: 1px solid color-mix(in oklab, var(--accent) 38%, var(--line)); font-family: var(--mono); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
 .audit-session { flex: 1; min-width: 220px; max-width: 420px; }
 .audit-session input { font-family: var(--mono); font-size: 12px; }
 
@@ -41,7 +91,13 @@
 
 .audit-more { margin: 12px auto; }
 
+@media (max-width: 1100px) {
+  .audit-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .audit-panels { grid-template-columns: minmax(0, 1fr); }
+}
+
 @media (max-width: 860px) {
+  .audit-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .audit-row { grid-template-columns: 120px 72px 84px minmax(0, 1fr); }
   .audit-session, .audit-note { display: none; }
 }

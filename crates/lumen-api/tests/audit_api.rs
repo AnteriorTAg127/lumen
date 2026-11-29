@@ -1,4 +1,4 @@
-//! `GET /api/audit` 的过滤与只读语义。
+//! `GET /api/audit` 的过滤与只读语义，以及 `GET /api/audit/summary` 的聚合字段。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -147,4 +147,117 @@ async fn audit_endpoint_filters_and_is_read_only() {
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn audit_summary_exposes_rollup_fields() {
+    let (_dir, app, store) = fixture().await;
+    store
+        .record_audit(
+            NewAuditEvent::new("tool", "fs_write", "allow")
+                .session("sess-a")
+                .note("允许一次"),
+        )
+        .await
+        .unwrap();
+    store
+        .record_audit(
+            NewAuditEvent::new("tool", "shell", "deny")
+                .session("sess-a")
+                .note("拒绝"),
+        )
+        .await
+        .unwrap();
+    store
+        .record_audit(NewAuditEvent::new("plugin", "demo:http", "grant").note("页面授权"))
+        .await
+        .unwrap();
+
+    let (status, summary) = get(&app, "/api/audit/summary?days=7").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(summary["bySubject"].is_array());
+    assert!(summary["byDay"].is_array());
+    assert!(summary["totals"].is_object());
+
+    let buckets = summary["bySubject"].as_array().unwrap();
+    assert_eq!(buckets.len(), 3);
+    let subjects: Vec<&str> = buckets
+        .iter()
+        .map(|bucket| bucket["subject"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        subjects,
+        ["demo:http", "fs_write", "shell"],
+        "同数按 subject 升序"
+    );
+    for bucket in buckets {
+        for field in [
+            "subject", "kind", "allow", "deny", "always", "grant", "revoke", "auto", "lastAt",
+        ] {
+            assert!(
+                bucket.get(field).is_some(),
+                "bySubject 缺少字段 {field}：{bucket}"
+            );
+        }
+        assert!(bucket["lastAt"].as_str().unwrap().ends_with('Z'));
+    }
+    assert_eq!(buckets[0]["kind"], "plugin");
+    assert_eq!(buckets[0]["grant"], 1);
+    assert_eq!(buckets[2]["deny"], 1);
+
+    let days = summary["byDay"].as_array().unwrap();
+    assert_eq!(days.len(), 7, "窗口内每天一条，缺的补 0");
+    let mut count = 0;
+    let mut deny = 0;
+    for day in days {
+        for field in ["day", "count", "deny"] {
+            assert!(day.get(field).is_some(), "byDay 缺少字段 {field}：{day}");
+        }
+        assert_eq!(day["day"].as_str().unwrap().len(), 10);
+        count += day["count"].as_i64().unwrap();
+        deny += day["deny"].as_i64().unwrap();
+    }
+    assert_eq!(count, 3);
+    assert_eq!(deny, 1);
+
+    let totals = &summary["totals"];
+    assert_eq!(totals["total"], 3);
+    assert_eq!(totals["allow"], 1);
+    assert_eq!(totals["deny"], 1);
+    assert_eq!(totals["always"], 0);
+    assert_eq!(totals["grant"], 1);
+    assert_eq!(totals["revoke"], 0);
+    assert_eq!(totals["auto"], 0);
+    assert!(totals["firstAt"].as_str().unwrap().ends_with('Z'));
+    assert!(totals["lastAt"].as_str().unwrap().ends_with('Z'));
+
+    // 过滤条件沿用 /api/audit 的语义：kind、subject、sessionId 都是 AND。
+    let (status, plugins) = get(&app, "/api/audit/summary?kind=plugin").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(plugins["bySubject"].as_array().unwrap().len(), 1);
+    assert_eq!(plugins["bySubject"][0]["subject"], "demo:http");
+    assert_eq!(plugins["totals"]["total"], 1);
+    assert_eq!(
+        plugins["byDay"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|day| day["count"].as_i64().unwrap())
+            .sum::<i64>(),
+        1,
+        "action/kind 过滤后 by_day 也只剩过滤后的集合"
+    );
+
+    let (status, shell) = get(&app, "/api/audit/summary?subject=shell&sessionId=sess-a").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shell["totals"]["total"], 1);
+    assert_eq!(shell["bySubject"][0]["subject"], "shell");
+
+    // days 夹到 1–90：999 天按 90 天返回。
+    let (status, capped) = get(&app, "/api/audit/summary?days=999").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(capped["byDay"].as_array().unwrap().len(), 90);
+
+    let (status, _) = get(&app, "/api/audit/summary?kind=user").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "kind 只接受 tool/plugin");
 }

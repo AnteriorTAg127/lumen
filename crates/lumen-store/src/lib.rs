@@ -43,7 +43,10 @@ mod traces;
 mod usage;
 
 pub use attempts::{AttemptContext, AttemptFilter};
-pub use audit::{AuditFilter, NewAuditEvent, AUDIT_RETAIN};
+pub use audit::{
+    AuditBucket, AuditDay, AuditFilter, AuditRollup, AuditTotals, NewAuditEvent, AUDIT_RETAIN,
+    AUDIT_ROLLUP_DAYS, AUDIT_ROLLUP_DAYS_MAX, AUDIT_ROLLUP_SUBJECTS,
+};
 pub use budgets::{
     budget_window_keys, Admission, AdmissionRequest, DEFAULT_BUDGET_ACTION,
     DEFAULT_DAY_LIMIT_MICROUSD, DEFAULT_DAY_LIMIT_TOKENS, DEFAULT_MONTH_LIMIT_MICROUSD,

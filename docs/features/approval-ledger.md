@@ -116,22 +116,83 @@ WHERE id NOT IN (SELECT id FROM approval_events ORDER BY id DESC LIMIT 5000);
 返回 `ApprovalEvent` 数组，字段与库一致（camelCase）。
 `openapi.rs` 已登记，`crates/lumen-api/tests/openapi.rs` 的 op / path 计数同步 +1。
 
+## 聚合视图
+
+列表只能一条条看，回答不了「哪个插件申请过最多授权」「哪个工具最常被拒绝」
+「最近 7 天批了多少次」。聚合接口把这三个问题一次算完：
+
+`GET /api/audit/summary?kind=&subject=&sessionId=&days=`
+
+- 过滤条件与 `GET /api/audit` 同一套（`kind` / `subject` / `sessionId` 都是可选 AND）；
+- `days` 只缩**按天**窗口，默认 14、范围 1–90，不影响按对象与合计；
+- 返回 `{ bySubject, byDay, totals }`，字段 camelCase，与 CLI 的 `--summary --json` 同形。
+
+三条 SQL 共用同一个 `WHERE` 片段（`audit_where` 生成，参数顺序固定）：
+
+```sql
+-- 按对象：六类动作各一列，总动作数倒序、同数按 subject 升序
+SELECT subject, MAX(kind),
+       SUM(CASE WHEN action = 'allow'  THEN 1 ELSE 0 END) AS allow,
+       SUM(CASE WHEN action = 'deny'   THEN 1 ELSE 0 END) AS deny,
+       SUM(CASE WHEN action = 'always' THEN 1 ELSE 0 END) AS always,
+       SUM(CASE WHEN action = 'grant'  THEN 1 ELSE 0 END) AS grant,
+       SUM(CASE WHEN action = 'revoke' THEN 1 ELSE 0 END) AS revoke,
+       SUM(CASE WHEN action = 'auto'   THEN 1 ELSE 0 END) AS auto,
+       MAX(at) AS last_at
+FROM approval_events
+WHERE 1 = 1 /* AND kind = ? AND action = ? AND subject = ? AND session_id = ? */
+GROUP BY subject
+ORDER BY COUNT(*) DESC, subject ASC
+LIMIT 100;
+
+-- 按天：先套同一组过滤，再按 UTC 日期分组
+SELECT substr(at, 1, 10) AS day, COUNT(*),
+       SUM(CASE WHEN action = 'deny' THEN 1 ELSE 0 END) AS deny
+FROM approval_events
+WHERE 1 = 1 /* 同一组 AND 条件 */
+  AND substr(at, 1, 10) >= ?          -- 窗口第一天
+GROUP BY day
+ORDER BY day ASC;
+
+-- 合计：空集合也返回一行 0
+SELECT COUNT(*),
+       SUM(CASE WHEN action = 'allow' THEN 1 ELSE 0 END),
+       /* deny / always / grant / revoke / auto 同理 */
+       MIN(at), MAX(at)
+FROM approval_events
+WHERE 1 = 1 /* 同一组 AND 条件 */;
+```
+
+`by_day` 的补 0 在 Rust 侧只做「按日期取数」：先用和 `usage::date_range` 一样的
+`(0..days).rev()` 生成日期序列，再逐日 `BTreeMap::remove`，缺的填
+`AuditDay { count: 0, deny: 0 }`。因此窗口内没人动作的日期也一定有一根 0 柱。
+
+为什么在库里聚，而不是前端拉全量自己算：5000 条上限内前端确实能算，但列表接口
+一次最多 500 条，算全量要翻 10 页；而「按天补 0」和「按对象排序」在 SQL/Rust
+里一次成型更省事，也保证 API、CLI、页面三个入口看到的是同一套口径。
+
 ## CLI
 
 ```bash
 lumen audit                     # 最近 50 条
 lumen audit --kind tool         # 只看工具审批
 lumen audit --limit 200 --json  # 脚本消费
+lumen audit --summary           # 聚合：三行合计 + 前 10 个对象
+lumen audit --summary --days 7 --json
 ```
 
 人读格式一行一条：`时间 · 类型 · 对象 · 动作 · 备注`。
+`--summary` 改打三行合计（条数 / 时间范围 / 最近 N 天），再按对象打印
+`subject ×N  允许 a / 拒绝 d …`，最多 10 条；`--json` 输出完整 `AuditRollup`。
 时间按库里的 ISO-8601 UTC 原样打印，脚本按字符串前缀筛日期即可。
 
 ## 前端
 
 `/audit` 页（`web/src/pages/audit/AuditPage.tsx`）：
 
-- 顶部 kind chip（全部 / 工具 / 插件）+ 会话输入框；
+- 顶部概览：总数 / 允许 / 拒绝 / 授权 / 撤销五张 KPI 卡，14 天柱状图（拒绝用红色叠一层），
+  以及按对象表格；点表格行会把下面的列表过滤到该 `subject`，再点一次取消；
+- kind chip（全部 / 工具 / 插件）+ 会话输入框；
 - 列表六列：时间、类型、动作徽标、对象、会话、备注；
 - 动作颜色：`allow` 绿、`deny` 红、`always` 蓝，`grant` / `revoke` / `auto` 灰；
 - 空态：「还没有记录：工具审批与插件授权会出现在这里」；
@@ -144,7 +205,8 @@ lumen audit --limit 200 --json  # 脚本消费
 - `crates/lumen-store/tests/audit.rs`：写入与倒序、按 kind 过滤、按会话过滤、
   裁剪逻辑（用 3 条验证，不真写 5000 条）；
 - `crates/lumen-agent/tests/`：拒绝一次工具调用后能查到 `kind=tool, action=deny`；
-- `crates/lumen-api/tests/`：`GET /api/audit` 的 kind / sessionId 过滤；
+- `crates/lumen-store/tests/audit.rs` 续：按对象聚合与排序、by_day 补 0、action 过滤同时影响 by_day；
+- `crates/lumen-api/tests/`：`GET /api/audit` 的 kind / sessionId 过滤；`GET /api/audit/summary` 字段齐全；
 - `scripts/smoke.sh`：初始为空、插件授权后能查到 `grant`、`?kind=plugin` 生效。
 
 ## 回滚

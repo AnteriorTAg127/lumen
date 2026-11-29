@@ -106,6 +106,12 @@ enum Command {
         /// 输出 JSON（字段与 GET /api/audit 一致）
         #[arg(long)]
         json: bool,
+        /// 聚合视图：按对象 / 按天 / 合计（对应 GET /api/audit/summary）
+        #[arg(long)]
+        summary: bool,
+        /// 聚合视图的按天窗口（默认 14，上限 90）
+        #[arg(long, default_value_t = 14)]
+        days: i64,
     },
 }
 
@@ -132,6 +138,8 @@ fn main() -> ExitCode {
             action,
             limit,
             json,
+            summary,
+            days,
         }) => {
             let data_dir = cli.data_dir.clone();
             let args = audit_cli::AuditArgs {
@@ -139,6 +147,8 @@ fn main() -> ExitCode {
                 action,
                 limit,
                 json,
+                summary,
+                days,
             };
             return ExitCode::from(audit_cli::run(args, data_dir) as u8);
         }

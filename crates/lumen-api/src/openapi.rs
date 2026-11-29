@@ -846,6 +846,13 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         (
+            "GET",
+            "/api/audit/summary",
+            "approvals",
+            "审批日志聚合视图（按对象 / 按天 / 合计）",
+            false,
+        ),
+        (
             "POST",
             "/api/approvals/{id}",
             "approvals",
