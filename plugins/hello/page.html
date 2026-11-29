@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>示例插件页面</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0; padding: 22px 24px;
+    font: 14px/1.7 ui-sans-serif, system-ui, "Noto Sans SC", sans-serif;
+    color: #dfe6f2; background: #11151b;
+  }
+  h1 { margin: 0 0 4px; font-size: 16px; letter-spacing: .01em; }
+  .hint { color: #7d8899; font-size: 12px; margin-bottom: 18px; }
+  .card {
+    border: 1px solid #232a35; border-radius: 10px;
+    background: #161b23; padding: 14px 16px; margin-bottom: 12px;
+  }
+  .card h2 { margin: 0 0 8px; font-size: 12px; color: #8b97a8; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; }
+  dl { display: grid; grid-template-columns: 88px 1fr; gap: 6px 12px; margin: 0; }
+  dt { color: #78838f; font-size: 12px; }
+  dd { margin: 0; font-variant-numeric: tabular-nums; }
+  ul { margin: 0; padding-left: 18px; }
+  code { background: #1d2430; border-radius: 4px; padding: 1px 5px; font-size: 12.5px; }
+  .waiting { color: #6b7686; }
+</style>
+</head>
+<body>
+  <h1>Hello 插件 · 自带页面</h1>
+  <p class="hint">这个页面跑在 <code>sandbox="allow-scripts"</code> 的 iframe 里，没有宿主 DOM、Cookie 和接口。</p>
+
+  <section class="card">
+    <h2>插件信息</h2>
+    <dl id="self"><dt>状态</dt><dd class="waiting">向宿主索取…</dd></dl>
+  </section>
+
+  <section class="card">
+    <h2>工具</h2>
+    <ul id="tools"><li class="waiting">向宿主索取…</li></ul>
+  </section>
+
+<script>
+  let seq = 0;
+  const pending = new Map();
+  const ask = (key) => new Promise((resolve, reject) => {
+    const requestId = (++seq).toString(36);
+    pending.set(requestId, { resolve, reject });
+    parent.postMessage({ type: 'lumen:request', requestId, key }, '*');
+    setTimeout(() => {
+      if (!pending.delete(requestId)) return;
+      reject(new Error('宿主没有响应'));
+    }, 3000);
+  });
+
+  addEventListener('message', (event) => {
+    const data = event.data;
+    if (!data || data.type !== 'lumen:data') return;
+    const slot = pending.get(data.requestId);
+    if (!slot) return;
+    pending.delete(data.requestId);
+    data.ok ? slot.resolve(data.data) : slot.reject(new Error(String(data.data)));
+  });
+
+  const show = async () => {
+    try {
+      const self = await ask('self');
+      document.getElementById('self').innerHTML =
+        [['id', self.id], ['名称', self.name], ['版本', self.version], ['状态', self.status]]
+          .map(([k, v]) => `<dt>${k}</dt><dd>${String(v ?? '—')}</dd>`).join('');
+      const tools = await ask('tools');
+      document.getElementById('tools').innerHTML = tools.length
+        ? tools.map((tool) => `<li><code>${tool.name}</code> — ${tool.description || '无说明'}</li>`).join('')
+        : '<li class="waiting">这个插件没有工具</li>';
+    } catch (cause) {
+      document.getElementById('tools').innerHTML = `<li class="waiting">${cause.message}</li>`;
+    }
+  };
+  show();
+</script>
+</body>
+</html>

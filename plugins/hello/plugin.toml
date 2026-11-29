@@ -21,3 +21,8 @@ description = "把插件私有 KV 里的计数器加一并返回次数"
 read_only = false
 dangerous = false
 parameters = { type = "object", properties = {}, required = [] }
+
+[[pages]]
+name = "overview"
+title = "示例页面"
+entry = "page.html"

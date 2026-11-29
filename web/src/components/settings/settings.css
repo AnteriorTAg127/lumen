@@ -123,3 +123,11 @@
 .plugin-market-list li.is-installed { opacity: .78; }
 .plugin-market-list small { display: block; color: var(--text-muted); font-size: 11.5px; }
 .settings-tag.warn { border-color: color-mix(in srgb, var(--warn, #d08a3a) 50%, var(--line)); color: var(--warn, #d08a3a); }
+
+/* 插件页面：sandbox iframe + postMessage 只读桥 */
+.plugin-page-backdrop { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 24px; background: rgb(0 0 0 / .55); backdrop-filter: blur(2px); }
+.plugin-page-shell { width: min(980px, 100%); height: min(760px, 100%); display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 14px; border: 1px solid var(--line); background: var(--surface); box-shadow: 0 24px 60px rgb(0 0 0 / .45); }
+.plugin-page-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.plugin-page-head small { display: block; color: var(--text-muted); font-size: 11.5px; margin-top: 2px; }
+.plugin-page-frame { flex: 1 1 auto; width: 100%; min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: #11151b; }
+.plugin-page-links { display: flex; flex-wrap: wrap; gap: 6px; }

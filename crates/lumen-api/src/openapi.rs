@@ -534,6 +534,20 @@ pub fn routes() -> Vec<Route> {
         ),
         (
             "GET",
+            "/api/plugins/{id}/pages",
+            "plugins",
+            "列出插件页面",
+            false,
+        ),
+        (
+            "GET",
+            "/api/plugins/{id}/pages/{name}",
+            "plugins",
+            "读取插件页面（CSP sandbox，页面拿不到宿主 DOM / Cookie / 接口）",
+            false,
+        ),
+        (
+            "GET",
             "/api/plugins/market",
             "plugins",
             "列出插件仓库索引（含已安装与兼容标记）",

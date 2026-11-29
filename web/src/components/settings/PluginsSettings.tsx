@@ -1,7 +1,8 @@
 import { FolderSearch, RefreshCw, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api } from '../../lib/api';
-import type { MarketIndex, PluginConfigField, PluginConfigView, PluginInfo } from '../../lib/types';
+import type { MarketIndex, PluginConfigField, PluginConfigView, PluginInfo, PluginPageInfo } from '../../lib/types';
+import { PluginPage } from './PluginPage';
 import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, errorMessage, useSettingsAction, useSettingsResource } from './common';
 
 const statuses: Record<string, string> = { loaded: '已加载', disabled: '已停用', error: '加载失败', installed: '已安装', unloaded: '未加载' };
@@ -47,18 +48,29 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
   const [details, setDetails] = useState<PluginInfo>();
   const [detailError, setDetailError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [pages, setPages] = useState<PluginPageInfo[]>([]);
+  const [openPage, setOpenPage] = useState<PluginPageInfo>();
+  // 页面入口不必等「插件详情」展开：一进来就把声明的页面取回来
+  useEffect(() => {
+    let alive = true;
+    api.pluginPages(plugin.id).then(view => { if (alive) setPages(view.pages); }).catch(() => {});
+    return () => { alive = false; };
+  }, [plugin.id]);
   const show = async () => {
     if (loading) return;
     setLoading(true); setDetailError('');
     try { setDetails(await api.plugin(plugin.id)); }
     catch (error) { setDetailError(errorMessage(error)); }
     finally { setLoading(false); }
+    try { setPages((await api.pluginPages(plugin.id)).pages); }
+    catch { setPages([]); }
   };
   const item = details && details.updatedAt === plugin.updatedAt && details.enabled === plugin.enabled && details.status === plugin.status ? details : plugin;
   return <article className="plugin-row settings-plugin">
     <div><strong>{item.name}</strong> <code>{item.version}</code><span>{item.path}</span>
       <small>{statusName(item.status)} · {item.kind.toUpperCase()} · {item.tools.length} 个工具</small></div>
     <div className="settings-toolbar"><label className="toggle-field"><input type="checkbox" checked={item.enabled} disabled={busy} onChange={event => onToggle(event.target.checked)} aria-label={`启用 ${item.name}`}/> 启用</label>
+      {pages.map(page => <button key={page.name} type="button" className="button secondary" onClick={() => setOpenPage(page)} title={`打开插件页面 ${page.name}`}>{page.title}</button>)}
       <button type="button" className="icon-button settings-danger" disabled={busy} aria-label={`卸载 ${item.name}`} title="卸载插件" onClick={onDelete}><Trash2 size={15}/></button></div>
     {item.lastError && <p className="error-label" role="alert">{item.lastError}</p>}
     <details className="settings-disclosure settings-plugin-details" onToggle={event => { if (event.currentTarget.open) void show(); }}><summary>插件详情</summary>
@@ -76,6 +88,7 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
       </div>
     </details>
     <PluginConfigPanel pluginId={plugin.id} name={item.name}/>
+    {openPage && <PluginPage plugin={item} page={openPage.name} title={openPage.title} onClose={() => setOpenPage(undefined)}/>}
   </article>;
 }
 

@@ -25,6 +25,7 @@
 //! | `permissions` | 否 | 允许的宿主能力：`kv` / `time` / `http` / `log` |
 //! | `[[tools]]` | 否 | 工具声明，见 [`PluginToolDecl`] |
 //! | `[[config]]` | 否 | 用户可配置项，见 [`PluginConfigField`]。宿主按它生成表单、校验取值 |
+//! | `[[pages]]` | 否 | 插件自带页面，见 [`PluginPageDecl`]。宿主用 sandbox iframe 打开 |
 //!
 //! `[[config]]` 借鉴 AstrBot 的 `_conf_schema.json`：插件声明、宿主渲染并校验，用户不碰代码。
 //!
@@ -55,6 +56,12 @@ pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// 插件 ID / 工具名最大长度。
 pub const MAX_NAME_LEN: usize = 64;
+
+/// 单个插件允许声明的页面数量上限。
+pub const MAX_PAGES: usize = 8;
+
+/// 单个插件页面 html 的最大字节数。
+pub const MAX_PAGE_BYTES: u64 = 512 * 1024;
 
 /// 单个插件允许声明的工具数量上限。
 pub const MAX_TOOLS: usize = 64;
@@ -132,6 +139,23 @@ pub struct PluginManifest {
     /// 用户可配置项。宿主据此渲染表单并在保存时校验。
     #[serde(default)]
     pub config: Vec<PluginConfigField>,
+    /// 插件自带的页面（AstrBot 的 plugin pages）：宿主用 sandbox iframe 打开。
+    #[serde(default)]
+    pub pages: Vec<PluginPageDecl>,
+}
+
+/// 插件页面声明。
+///
+/// 页面是插件目录里的一个 html 文件，由宿主以 `sandbox="allow-scripts"` 的 iframe 打开：
+/// 它能画自己的界面、通过 `postMessage` 向宿主索取只读数据，但拿不到宿主 DOM、Cookie 或 API。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginPageDecl {
+    /// 页面标识，`[A-Za-z0-9_-]`，插件内唯一；也是 URL 的最后一段。
+    pub name: String,
+    /// 展示标题。
+    pub title: String,
+    /// 相对 `plugin.toml` 的 html 文件，必须以 `.html` 结尾，禁止绝对路径 / `..`。
+    pub entry: String,
 }
 
 /// 插件配置项声明（AstrBot `_conf_schema.json` 的最小对等物）。
@@ -251,7 +275,12 @@ impl PluginManifest {
             ))
         })?;
         validate_wasm_file(&self.wasm)?;
-        if let Some(min) = self.min_lumen.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        if let Some(min) = self
+            .min_lumen
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
             semver::Version::parse(min).map_err(|e| {
                 Error::bad_request(format!(
                     "插件 `{}` 的 min_lumen `{min}` 不是合法 semver: {e}",
@@ -259,7 +288,34 @@ impl PluginManifest {
                 ))
             })?;
         }
-        for (label, value) in [("repository", &self.repository), ("homepage", &self.homepage)] {
+        if self.pages.len() > MAX_PAGES {
+            return Err(Error::bad_request(format!(
+                "插件 `{}` 声明了 {} 个页面，超过上限 {MAX_PAGES}",
+                self.id,
+                self.pages.len()
+            )));
+        }
+        let mut page_names = std::collections::BTreeSet::new();
+        for page in &self.pages {
+            validate_ident("页面名", &page.name)?;
+            if page.title.trim().is_empty() {
+                return Err(Error::bad_request(format!(
+                    "插件 `{}` 的页面 `{}` 缺少 title",
+                    self.id, page.name
+                )));
+            }
+            if !page_names.insert(page.name.as_str()) {
+                return Err(Error::bad_request(format!(
+                    "插件 `{}` 的页面名 `{}` 重复",
+                    self.id, page.name
+                )));
+            }
+            validate_page_entry(&page.entry)?;
+        }
+        for (label, value) in [
+            ("repository", &self.repository),
+            ("homepage", &self.homepage),
+        ] {
             if let Some(url) = value.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
                 if !(url.starts_with("https://") || url.starts_with("http://")) {
                     return Err(Error::bad_request(format!(
@@ -363,6 +419,36 @@ impl PluginManifest {
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
+}
+
+/// 页面入口必须是插件目录内的 `.html` 相对路径。
+fn validate_page_entry(entry: &str) -> Result<()> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return Err(Error::bad_request("页面 entry 不能为空"));
+    }
+    if !entry.ends_with(".html") {
+        return Err(Error::bad_request(format!(
+            "页面 entry `{entry}` 必须以 .html 结尾"
+        )));
+    }
+    let path = Path::new(entry);
+    if path.is_absolute() {
+        return Err(Error::bad_request(format!(
+            "页面 entry `{entry}` 不能是绝对路径"
+        )));
+    }
+    for part in path.components() {
+        match part {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => {
+                return Err(Error::bad_request(format!(
+                    "页面 entry `{entry}` 不能包含 `..` 或根路径"
+                )))
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_ident(what: &str, id: &str) -> Result<()> {

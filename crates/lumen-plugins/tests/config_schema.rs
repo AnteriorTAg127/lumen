@@ -100,3 +100,57 @@ fn saves_and_loads_values_with_type_check() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const PAGES_MANIFEST: &str = r#"
+id = "reporter"
+name = "报表"
+version = "0.1.0"
+wasm = "reporter.wasm"
+
+[[pages]]
+name = "overview"
+title = "总览"
+entry = "pages/overview.html"
+"#;
+
+#[test]
+fn parses_page_declarations() {
+    let dir = temp_dir("pages-ok");
+    std::fs::write(dir.join("plugin.toml"), PAGES_MANIFEST).unwrap();
+    let manifest = PluginManifest::from_dir(&dir).expect("解析页面声明");
+    assert_eq!(manifest.pages.len(), 1);
+    let page = &manifest.pages[0];
+    assert_eq!(page.name, "overview");
+    assert_eq!(page.title, "总览");
+    assert_eq!(page.entry, "pages/overview.html");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn rejects_page_entries_outside_the_plugin_dir() {
+    for (tag, entry) in [
+        ("absolute", "/etc/passwd.html"),
+        ("parent", "../secret.html"),
+        ("nested", "pages/../../secret.html"),
+        ("not-html", "pages/overview.js"),
+    ] {
+        let dir = temp_dir(tag);
+        let text = PAGES_MANIFEST.replace("pages/overview.html", entry);
+        std::fs::write(dir.join("plugin.toml"), text).unwrap();
+        let err = PluginManifest::from_dir(&dir).expect_err("应当拒绝越界页面路径");
+        assert_eq!(err.code(), "bad_request", "{tag}: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[test]
+fn rejects_duplicate_page_names() {
+    let dir = temp_dir("pages-dup");
+    let text = format!(
+        "{PAGES_MANIFEST}\n[[pages]]\nname = \"overview\"\ntitle = \"另一个\"\nentry = \"other.html\"\n"
+    );
+    std::fs::write(dir.join("plugin.toml"), text).unwrap();
+    let err = PluginManifest::from_dir(&dir).expect_err("重复页面名应当被拒绝");
+    assert!(err.to_string().contains("重复"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+}

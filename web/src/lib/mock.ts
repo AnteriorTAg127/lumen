@@ -238,6 +238,10 @@ export const mock = {
     const entry = find(db.plugins, id, '插件');
     return clone({ ...entry, path: `${repo}/${id}` });
   },
+  pluginPages: (id: string) => {
+    find(db.plugins, id, '插件');
+    return clone({ id, pages: [{ name: 'overview', title: '概览', entry: 'page.html' }] });
+  },
   pluginConfig: (id: string) => {
     find(db.plugins, id, '插件');
     return clone({

@@ -156,7 +156,6 @@ const PROBE_WAT: &str = r#"
 )
 "#;
 
-
 /// 读配置的探针：`lumen_invoke` 调 `host_call("config_get")`，把 out 缓冲区原样回给宿主。
 const CONFIG_WAT: &str = r#"
 (module
@@ -485,7 +484,6 @@ async fn scan_reports_broken_plugin_without_crashing() {
     assert_eq!(env.host.tools().len(), 1, "只有好插件的工具可用");
 }
 
-
 /// 插件能读到用户在面板里保存的配置（`[[config]]` → `config_get`）。
 #[tokio::test]
 async fn plugin_reads_saved_config() {
@@ -534,7 +532,11 @@ default = 3
         .host
         .call_tool("cfg", "echo_config", json!({}))
         .expect("调用插件工具");
-    assert_eq!(value["greeting"], json!("你好，世界"), "插件应读到自己保存的配置");
+    assert_eq!(
+        value["greeting"],
+        json!("你好，世界"),
+        "插件应读到自己保存的配置"
+    );
     assert_eq!(value["retries"], json!(3), "未填的项要补默认值");
 }
 
@@ -700,7 +702,10 @@ async fn plugin_below_min_lumen_is_not_loaded() {
     .unwrap();
 
     let items = env.host.scan().await.unwrap();
-    let info = items.iter().find(|item| item.id == "future").expect("应被扫描到");
+    let info = items
+        .iter()
+        .find(|item| item.id == "future")
+        .expect("应被扫描到");
     assert_eq!(info.status, "error");
     let message = info.last_error.clone().unwrap_or_default();
     assert!(message.contains("需要 Lumen ≥ 99.0.0"), "实际：{message}");

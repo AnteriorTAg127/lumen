@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use lumen_core::models::PluginInfo;
@@ -27,6 +29,8 @@ pub fn router() -> Router<Arc<AppState>> {
             "/plugins/{id}/config",
             get(get_plugin_config).put(put_plugin_config),
         )
+        .route("/plugins/{id}/pages", get(list_plugin_pages))
+        .route("/plugins/{id}/pages/{name}", get(serve_plugin_page))
         .route("/plugins/market", get(market_index))
         .route("/plugins/market/install", post(market_install))
         // DELETE 与 GET 同路径，分别注册一次以保持代码可读
@@ -155,6 +159,68 @@ async fn install_plugin(
     }
     let plugin = plugins_bridge::install(&state.plugins, &path).await.api()?;
     Ok(Json(plugin))
+}
+
+/// 插件安装目录（规范化后），用于读取清单与页面文件。
+async fn plugin_dir(state: &AppState, id: &str) -> Result<PathBuf, ApiError> {
+    let info = state.plugins.get(id).await.api()?;
+    std::fs::canonicalize(&info.path)
+        .map_err(|e| ApiError::not_found(format!("插件目录不可用：{e}")))
+}
+
+/// 列出插件声明的页面（标题 + 名字），前端据此渲染入口。
+async fn list_plugin_pages(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let manifest = plugin_manifest(&state, &id)?;
+    let pages: Vec<Value> = manifest
+        .pages
+        .iter()
+        .map(|page| json!({ "name": page.name, "title": page.title, "entry": page.entry }))
+        .collect();
+    Ok(Json(json!({ "id": id, "pages": pages })))
+}
+
+/// 返回插件页面的 html。宿主给它加 `sandbox` CSP：页面跑在自己的不透明源里，
+/// 拿不到宿主的 DOM / Cookie / 接口；要用数据只能走 iframe 的 postMessage 桥。
+async fn serve_plugin_page(
+    State(state): State<Arc<AppState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> ApiResult<axum::response::Response> {
+    let manifest = plugin_manifest(&state, &id)?;
+    let dir = plugin_dir(&state, &id).await?;
+    let page = manifest
+        .pages
+        .iter()
+        .find(|page| page.name == name)
+        .ok_or_else(|| ApiError::not_found(format!("插件 `{id}` 没有页面 `{name}`")))?;
+    let path = dir.join(&page.entry);
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| ApiError::not_found(format!("页面文件不可用：{e}")))?;
+    if !canonical.starts_with(&dir) {
+        return Err(ApiError::bad_request("页面路径越出了插件目录"));
+    }
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|e| ApiError::not_found(format!("页面文件不可用：{e}")))?;
+    if meta.len() > lumen_plugins::manifest::MAX_PAGE_BYTES {
+        return Err(ApiError::bad_request(format!(
+            "页面超过 {} KB 上限",
+            lumen_plugins::manifest::MAX_PAGE_BYTES / 1024
+        )));
+    }
+    let html =
+        std::fs::read(&canonical).map_err(|e| ApiError::internal(format!("读取页面失败：{e}")))?;
+    let headers = [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:",
+        ),
+    ];
+    Ok((headers, html).into_response())
 }
 
 async fn set_enabled(

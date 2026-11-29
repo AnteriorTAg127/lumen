@@ -72,6 +72,30 @@ options = ["fast", "thorough"]
 - 前端实测（临时实例 7831，fixture 插件 `demo`）：设置页「插件」展开「插件配置」→ 4 个字段渲染为 password / select / number / checkbox；把 `mode` 改成 `thorough`、`api_key` 填 `sk-ui-1234` 后保存 → 页面提示「配置已保存，下次插件调用即生效」，`GET` 回读 `mode:"thorough"`、`api_key.hasValue:true` 且值不回显
 - 插件侧实测（`crates/lumen-plugins/tests/host.rs::plugin_reads_saved_config`）：`save_values` 写入 `{"greeting":"你好，世界"}`，WAT 插件调 `config_get` 读到该值，未设置的 `retries` 自动补默认 `3`
 
+## 四之三、插件页面：给界面，不给权限
+
+插件页面最容易走歪的一步是「让插件注入宿主 UI」——那样插件就有了宿主的全部权限。这里的做法是反的：
+
+```toml
+[[pages]]
+name = "overview"
+title = "总览"
+entry = "page.html"
+```
+
+宿主把 html 当**外部文档**对待：`sandbox="allow-scripts"`（没有 `allow-same-origin`）+ 响应头
+`Content-Security-Policy: sandbox allow-scripts; default-src 'none'`。页面因此是不透明源，
+读不到宿主 Cookie / localStorage / DOM，也发不出跨源请求。想显示数据，只能：
+
+```
+iframe → parent: {type:'lumen:request', requestId, key:'self'|'tools'|'config'}
+parent → iframe: {type:'lumen:data', requestId, ok, data}
+```
+
+宿主只认 `event.source === iframe.contentWindow`，`config` 只回结构（含 `hasValue`，不含取值），
+所以密钥类配置永远不会进到插件页面里。入口校验也收紧：entry 必须 `.html` 结尾、相对路径、不含 `..`，
+页面最多 8 个、单文件 ≤ 512 KB。
+
 ## 四之二、市场：装了才校验已经太晚
 
 仓库 = 一个含 `index.json` 的目录，条目里带 `sha256`、`min_lumen`、权限与工具清单。

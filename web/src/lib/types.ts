@@ -162,6 +162,17 @@ export interface PluginConfigView {
   values: Record<string, unknown>;
 }
 
+export interface PluginPageInfo {
+  name: string;
+  title: string;
+  entry: string;
+}
+
+export interface PluginPagesView {
+  id: string;
+  pages: PluginPageInfo[];
+}
+
 export interface MarketEntry {
   id: string;
   name: string;

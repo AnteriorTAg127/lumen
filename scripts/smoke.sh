@@ -168,6 +168,7 @@ curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/nope/config"
 MKT_REPO="$DATA_DIR/market-repo"
 mkdir -p "$MKT_REPO/hello" "$MKT_REPO/future"
 cp "$PLUGIN_SRC/plugin.toml" "$PLUGIN_SRC/hello.wasm" "$MKT_REPO/hello/" 2>/dev/null || true
+cp "$PLUGIN_SRC/page.html" "$MKT_REPO/hello/" 2>/dev/null || true
 printf 'id = "future"\nname = "未来插件"\nversion = "9.0.0"\nmin_lumen = "99.0.0"\nwasm = "future.wasm"\n' > "$MKT_REPO/future/plugin.toml"
 printf '\0asm\1\0\0\0' > "$MKT_REPO/future/future.wasm"
 "$BIN" plugin index "$MKT_REPO" --name smoke-market --data-dir "$DATA_DIR" >/dev/null 2>&1
@@ -175,6 +176,29 @@ curl -fsS "${AUTH[@]}" "$BASE/plugins/market?repo=$MKT_REPO" | grep -q '"compati
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_REPO\",\"id\":\"future\"}" | grep -q '400' && ok "低版本插件被拒装" || bad "低版本插件没有被拒"
 curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_REPO\",\"id\":\"hello\"}" | grep -q '"id":"hello"' && ok "市场安装插件成功" || bad "市场安装失败"
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/market?repo=/nonexistent" | grep -q '400' && ok "不存在的仓库 400" || bad "不存在的仓库未 400"
+
+# 插件页面（借鉴 AstrBot plugin pages）：[[pages]] 声明 → 宿主用 sandbox iframe 提供
+PAGE_PLUGIN="$DATA_DIR/plugins/pagedemo"
+mkdir -p "$PAGE_PLUGIN"
+if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then cp "$PLUGIN_SRC/hello.wasm" "$PAGE_PLUGIN/pagedemo.wasm"; else printf '\0asm\1\0\0\0' > "$PAGE_PLUGIN/pagedemo.wasm"; fi
+cat > "$PAGE_PLUGIN/plugin.toml" <<'TOML'
+id = "pagedemo"
+name = "页面演示"
+version = "0.1.0"
+wasm = "pagedemo.wasm"
+
+[[pages]]
+name = "overview"
+title = "示例页面"
+entry = "page.html"
+TOML
+printf '<!doctype html><meta charset="utf-8"><p id="demo">hi from plugin</p>' > "$PAGE_PLUGIN/page.html"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null
+curl -fsS "${AUTH[@]}" "$BASE/plugins/pagedemo/pages" | grep -q '"entry":"page.html"' && ok "插件页面清单可读" || bad "插件页面清单异常"
+curl -fsS "${AUTH[@]}" -D "$DATA_DIR/page.hdr" -o "$DATA_DIR/page.body" "$BASE/plugins/pagedemo/pages/overview"
+grep -q 'hi from plugin' "$DATA_DIR/page.body" && grep -qi 'sandbox allow-scripts' "$DATA_DIR/page.hdr" && ok "插件页面带 CSP sandbox" || bad "插件页面缺少 CSP"
+curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/pagedemo/pages/nope" | grep -q '404' && ok "未知插件页面 404" || bad "未知插件页面未 404"
+curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/pagedemo/pages/overview" | grep -q '200' && ok "插件页面可访问" || bad "插件页面访问失败"
 
 # ---------- 审批 ----------
 say "工具审批（Ask / ReadOnly）"

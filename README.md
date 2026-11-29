@@ -807,6 +807,33 @@ lumen device revoke dev_ca51d12f80ee4c62bef8935416b10645 --yes
 
 ---
 
+### 插件页面
+
+插件可以在清单里声明自带页面（AstrBot 的 plugin pages 等价物）：
+
+```toml
+[[pages]]
+name = "overview"        # 页面标识，也是 URL 最后一段
+title = "总览"
+entry = "page.html"      # 相对 plugin.toml，必须以 .html 结尾，不许 ../ 或绝对路径
+```
+
+宿主用 **`sandbox="allow-scripts"` 的 iframe** 打开它，并给这份 html 加上
+`Content-Security-Policy: sandbox allow-scripts; default-src 'none'` 响应头：页面跑在不透明源里，
+**拿不到宿主的 DOM、Cookie、localStorage 和接口**。它要数据只能 `postMessage` 求宿主代取，
+宿主只回答三个键：
+
+| key | 返回 |
+| --- | --- |
+| `self` | `{id, name, version, kind, status}` |
+| `tools` | 该插件的工具清单（`name` / `description` / `readOnly` / `dangerous`） |
+| `config` | 配置项的**结构**（`key` / `kind` / `label` / `hasValue`），不含任何取值 |
+
+协议是 `{type:'lumen:request', requestId, key}` → `{type:'lumen:data', requestId, ok, data}`，
+宿主只在 `event.source === iframe.contentWindow` 时回复。接口：
+`GET /api/plugins/{id}/pages`（清单）与 `GET /api/plugins/{id}/pages/{name}`（html，带 CSP）。
+`plugins/hello/page.html` 是可跑的示例：它把 `self` 与 `tools` 渲染成两卡片。
+
 ### 插件市场
 
 插件市场就是一个含 `index.json` 的目录（`lumen plugin index <dir>` 生成）。索引里记着每个插件的
@@ -1023,7 +1050,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **194 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **198 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 `/skills`、`/models`、`/traces`、`/stats`、`/knowledge` 五页做 DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
@@ -1034,7 +1061,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（194 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（198 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |

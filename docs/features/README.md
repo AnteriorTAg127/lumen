@@ -134,3 +134,4 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 | M13 | 插件管理模式 | `v0.12.1-v` | 声明式插件配置（`[[config]]` + `/api/plugins/{id}/config`）、AstrBot/DSH 借鉴清单 |
 | M14 | 插件配置闭环 | `v0.12.2-w` | 设置页按声明渲染表单、`config_get` ABI（插件读自己的配置）、smoke 190 项 |
 | M15 | 插件市场 | `v0.13.0-x` | 仓库索引（摘要 + `min_lumen` 校验）→ 市场面板 → 按 id 安装；清单新增 `repository`/`license`/`min_lumen` |
+| M16 | 插件页面 | `v0.14.0-y` | `[[pages]]` 声明 + CSP sandbox iframe + postMessage 只读桥（`self`/`tools`/`config`） |
