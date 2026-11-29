@@ -182,6 +182,30 @@ curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$BASE/plugins/mark
 curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_REPO\",\"id\":\"hello\"}" | grep -q '"id":"hello"' && ok "市场安装插件成功" || bad "市场安装失败"
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/market?repo=/nonexistent" | grep -q '400' && ok "不存在的仓库 400" || bad "不存在的仓库未 400"
 
+# 升级语义：条目带已装版本与 hasUpdate；upgrade=true 才覆盖更高版本，降级一律 400
+MKT_LOW="$DATA_DIR/market-low"
+MKT_HIGH="$DATA_DIR/market-high"
+for dir in "$MKT_LOW" "$MKT_HIGH"; do
+  mkdir -p "$dir/updemo"
+  cp "$PLUGIN_SRC/plugin.toml" "$PLUGIN_SRC/hello.wasm" "$PLUGIN_SRC/page.html" "$dir/updemo/" 2>/dev/null || true
+  sed -i 's/^id = "hello"/id = "updemo"/' "$dir/updemo/plugin.toml"
+done
+# 同一份清单只改版本号：低版本 0.1.0 → 高版本 0.2.0
+python3 - "$MKT_LOW/updemo/plugin.toml" 0.1.0 "$MKT_HIGH/updemo/plugin.toml" 0.2.0 <<'PY'
+import pathlib, sys
+for path, version in ((sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])):
+    file = pathlib.Path(path)
+    lines = [f'version = "{version}"' if line.startswith('version = ') else line for line in file.read_text().splitlines()]
+    file.write_text('\n'.join(lines) + '\n')
+PY
+"$BIN" plugin index "$MKT_LOW" --name smoke-market-low --data-dir "$DATA_DIR" >/dev/null 2>&1
+"$BIN" plugin index "$MKT_HIGH" --name smoke-market-high --data-dir "$DATA_DIR" >/dev/null 2>&1
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_LOW\",\"id\":\"updemo\"}" >/dev/null 2>&1
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/market?repo=$MKT_HIGH" | json '[(p["installedVersion"], p["hasUpdate"]) for p in d["plugins"] if p["id"] == "updemo"][0]')" "('0.1.0', True)" "市场条目带已装版本与 hasUpdate"
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_HIGH\",\"id\":\"updemo\",\"upgrade\":true}" | json '(d["version"], d["upgradedFrom"])')" "('0.2.0', '0.1.0')" "upgrade=true 覆盖升级到 0.2.0"
+check "$(curl -sS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_LOW\",\"id\":\"updemo\"}" | json '(d["code"], "不降级" in d["error"])')" "('bad_request', True)" "已装高版本再装低版本 400 不降级"
+curl -sS "${AUTH[@]}" -o /dev/null -X DELETE "$BASE/plugins/updemo" || true
+
 # 插件页面（借鉴 AstrBot plugin pages）：[[pages]] 声明 → 宿主用 sandbox iframe 提供
 PAGE_PLUGIN="$DATA_DIR/plugins/pagedemo"
 mkdir -p "$PAGE_PLUGIN"
@@ -663,6 +687,13 @@ PYCONFLICT
 )
 check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/conflicts/$CONFLICT_ID/resolve" -H 'content-type: application/json' -d '{"resolution":"dismissed"}' | json 'd["resolution"] == "dismissed"')" "True" "冲突可标记为忽略"
 check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/sync/conflicts/$CONFLICT_ID/resolve" -H 'content-type: application/json' -d '{"resolution":"bogus"}')" "400" "非法裁决被拒"
+# 冲突历史清理（0.21.0）：计数、prune 只清 1 小时前、CLI 计数
+STATS_BEFORE=$(curl -fsS "${AUTH[@]}" "$BASE/sync/conflicts/stats")
+check "$(printf '%s' "$STATS_BEFORE" | json 'isinstance(d["pending"], int) and isinstance(d["resolved"], int)')" "True" "冲突计数含 pending/resolved"
+PENDING_BEFORE=$(printf '%s' "$STATS_BEFORE" | json 'd["pending"]')
+PRUNED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/conflicts/prune" -H 'content-type: application/json' -d '{"olderThanDays":0}')
+check "$(printf '%s' "$PRUNED" | PENDING_BEFORE="$PENDING_BEFORE" python3 -c 'import json,os,sys;d=json.load(sys.stdin);print(d["removed"] >= 0 and d["pending"] == int(os.environ["PENDING_BEFORE"]) and d["olderThanDays"] == 0 and d["dryRun"] is False)')" "True" "清理已裁决（removed ≥ 0，pending 不变）"
+check "$("$BIN" plugin sync stats --data-dir "$DATA_DIR" 2>/dev/null | grep -c '待裁决')" "1" "CLI 冲突计数含「待裁决」"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/device-events?limit=10" | json 'isinstance(d, list) and len(d) >= 2')" "True" "设备审计事件"
 check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/devices/$PEER_ID/revoke" | json 'd["device"]["revokedAt"] is not None')" "True" "撤销对端设备"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/devices" | json 'len(d["devices"]) == 1')" "True" "撤销后对端从列表消失"

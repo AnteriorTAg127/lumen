@@ -230,13 +230,17 @@ export const mock = {
     generatedAt: date(),
     currentVersion: '0.13.0',
     plugins: [
-      { id: 'hello', name: '问候插件', version: '0.1.0', description: '演示插件', author: 'lumen', permissions: ['log'], tools: ['hello_greet'], minLumen: null, sha256: '', path: 'hello', installed: db.plugins.some(item => item.id === 'hello'), compatible: true },
-      { id: 'future', name: '未来插件', version: '9.0.0', description: '需要更新的宿主机', author: 'lumen', permissions: [], tools: [], minLumen: '99.0.0', sha256: '', path: 'future', installed: false, compatible: false },
+      { id: 'hello', name: '问候插件', version: '0.1.0', description: '演示插件', author: 'lumen', permissions: ['log'], tools: ['hello_greet'], minLumen: null, sha256: '', path: 'hello', installed: db.plugins.some(item => item.id === 'hello'), installedVersion: db.plugins.find(item => item.id === 'hello')?.version ?? null, hasUpdate: false, compatible: true },
+      { id: 'future', name: '未来插件', version: '9.0.0', description: '需要更新的宿主机', author: 'lumen', permissions: [], tools: [], minLumen: '99.0.0', sha256: '', path: 'future', installed: false, installedVersion: null, hasUpdate: false, compatible: false },
     ],
   }),
-  marketInstall: (repo: string, id: string) => {
+  marketInstall: (repo: string, id: string, upgrade = false) => {
     const entry = find(db.plugins, id, '插件');
-    return clone({ ...entry, path: `${repo}/${id}` });
+    const upgradedFrom = upgrade ? entry.version : null;
+    const version = upgrade ? '0.2.0' : entry.version;
+    Object.assign(entry, { version, path: `${repo}/${id}`, updatedAt: date() });
+    persist('plugins', db.plugins);
+    return clone({ ...entry, upgradedFrom });
   },
   exportPlugins: async (secrets = false) => ({
     format: 'lumen-plugins/1',

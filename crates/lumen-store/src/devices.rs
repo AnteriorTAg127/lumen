@@ -4,6 +4,7 @@
 //! `entity = 'plugin'`、`session_id` 允许为空），设计见 `docs/features/collaboration.md`。
 //! 所有时间戳都是 ISO-8601 UTC 字符串，与仓库其它表一致。
 
+use chrono::{Duration, SecondsFormat, Utc};
 use lumen_core::models::devices::{
     Device, DeviceEvent, DeviceRole, DeviceScope, PairingCode, SyncBundle, SyncConflict,
 };
@@ -16,6 +17,20 @@ use crate::Store;
 /// 把 rusqlite 错误并进统一错误类型，省掉每处 `map_err(db_err)`。
 fn q<T>(r: rusqlite::Result<T>) -> Result<T> {
     r.map_err(db_err)
+}
+
+/// `prune_sync_conflicts` 的时间阈值（UTC RFC3339 毫秒 + `Z`）。
+///
+/// `older_than_days <= 0` 统一按「最近 1 小时」处理，避免 `0` 被当成清空；
+/// 正数超过 [`Duration`] 可表示范围时退到 1000 年前，只保守地清掉全部已裁决行。
+fn prune_cutoff(older_than_days: i64) -> String {
+    let now = Utc::now();
+    let cutoff = if older_than_days <= 0 {
+        now - Duration::hours(1)
+    } else {
+        now - Duration::try_days(older_than_days).unwrap_or_else(|| Duration::days(365_000))
+    };
+    cutoff.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 const DEVICE_COLUMNS: &str = "id, name, platform, role, secret_hash, scopes_json, base_url, \
@@ -705,6 +720,73 @@ impl Store {
                 params![session_id],
                 |row| row.get(0),
             ))
+        })
+        .await
+    }
+
+    /// 冲突计数：`(待裁决, 已裁决)`，一次查询扫完。
+    ///
+    /// 已裁决含 `local` / `remote` / `merged` / `dismissed` 四种终态；
+    /// 不做时间过滤，历史清理效果直接看 `prune_sync_conflicts` 的返回值。
+    pub async fn sync_conflict_stats(&self) -> Result<(i64, i64)> {
+        self.call(|conn| {
+            let counts: (i64, i64) = q(conn.query_row(
+                "SELECT
+                     COALESCE(SUM(CASE WHEN resolution = 'pending' THEN 1 ELSE 0 END), 0),
+                     COALESCE(SUM(CASE WHEN resolution != 'pending' THEN 1 ELSE 0 END), 0)
+                 FROM sync_conflicts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ))?;
+            Ok(counts)
+        })
+        .await
+    }
+
+    /// 清理历史冲突：删掉 `created_at` 早于阈值的**已裁决**行，返回删除行数。
+    ///
+    /// 语义与边界：
+    /// - `pending` **永远保留**。删除条件固定为 `resolution != 'pending'`，
+    ///   `keep_pending` 只是把这条契约显式写进调用点：目前传 `true` 或 `false`
+    ///   都不会让 pending 进入删除集合。将来真要强制清 pending，应当新开方法，
+    ///   而不是把这里的开关解释成「可以删 pending」。
+    /// - `older_than_days > 0`：删除 `now - older_than_days` 之前创建的已裁决行。
+    /// - `older_than_days <= 0`：按「只保留最近 1 小时」处理，避免 `0` 被理解成
+    ///   「全部清空」而误删刚裁决的记录。
+    /// - 时间比较走 SQLite 的 `julianday()`，兼容带毫秒/不带毫秒以及带时区偏移的
+    ///   历史时间串；阈值按 UTC 计算。
+    pub async fn prune_sync_conflicts(
+        &self,
+        older_than_days: i64,
+        keep_pending: bool,
+    ) -> Result<usize> {
+        // 见方法文档：pending 不在删除条件里，这个开关当前不改变 SQL。
+        let _ = keep_pending;
+        let cutoff = prune_cutoff(older_than_days);
+        self.call(move |conn| {
+            let removed = q(conn.execute(
+                "DELETE FROM sync_conflicts
+                 WHERE resolution != 'pending' AND julianday(created_at) < julianday(?1)",
+                params![cutoff],
+            ))?;
+            Ok(removed)
+        })
+        .await
+    }
+
+    /// 预演 [`Store::prune_sync_conflicts`]：只数会删多少行，不动数据。
+    ///
+    /// 阈值语义与 prune 完全一致（同样跳过 pending、`<= 0` 按 1 小时算）。
+    pub async fn count_prunable_sync_conflicts(&self, older_than_days: i64) -> Result<usize> {
+        let cutoff = prune_cutoff(older_than_days);
+        self.call(move |conn| {
+            let count: i64 = q(conn.query_row(
+                "SELECT count(*) FROM sync_conflicts
+                 WHERE resolution != 'pending' AND julianday(created_at) < julianday(?1)",
+                params![cutoff],
+                |row| row.get(0),
+            ))?;
+            Ok(count as usize)
         })
         .await
     }

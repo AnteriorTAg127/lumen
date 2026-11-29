@@ -188,6 +188,22 @@ export interface SyncConflict {
   resolvedAt: string | null;
 }
 
+/** `GET /api/sync/conflicts/stats`：全局冲突计数。 */
+export interface SyncConflictStats {
+  pending: number;
+  resolved: number;
+}
+
+/** `POST /api/sync/conflicts/prune`：清理历史已裁决冲突的结果。 */
+export interface ConflictPruneResult {
+  /** 本次删除（或 `dryRun` 时会删除）的行数。 */
+  removed: number;
+  pending: number;
+  resolved: number;
+  olderThanDays: number;
+  dryRun: boolean;
+}
+
 export interface RemoteToolsInfo {
   defaults: string[];
   available: string[];

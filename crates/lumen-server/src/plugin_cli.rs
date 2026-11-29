@@ -124,6 +124,17 @@ pub enum SyncAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// 查看冲突计数（待裁决 / 已裁决）
+    Stats,
+    /// 清理历史已裁决冲突（待裁决永不删）
+    Prune {
+        /// 保留最近多少天；0 表示只清最近 1 小时之前的
+        #[arg(long, default_value_t = 30, value_name = "DAYS")]
+        days: i64,
+        /// 只报告会删多少，不改数据库
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// `lumen plugin page ...` 的动作。
@@ -351,6 +362,7 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
         std::sync::Arc::new(store.clone()),
         std::sync::Arc::new(config.clone()),
     );
+    let conflict_store = store.clone();
     let host = PluginHost::new(store, config.clone()).map_err(|e| e.to_string())?;
     // 先扫描一次，让「已装但库里没有」的目录也能被 list/info 看到。
     let _ = host.scan().await;
@@ -765,6 +777,39 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
                     }
                     for item in &report.skipped {
                         println!("!  {:<24} {}", item.id, item.reason);
+                    }
+                    Ok(())
+                }
+                SyncAction::Stats => {
+                    let (pending, resolved) = conflict_store
+                        .sync_conflict_stats()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    println!("{pending} 条待裁决 / {resolved} 条已裁决");
+                    Ok(())
+                }
+                SyncAction::Prune { days, dry_run } => {
+                    let removed = if dry_run {
+                        conflict_store
+                            .count_prunable_sync_conflicts(days)
+                            .await
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        conflict_store
+                            .prune_sync_conflicts(days, true)
+                            .await
+                            .map_err(|e| e.to_string())?
+                    };
+                    let (pending, resolved) = conflict_store
+                        .sync_conflict_stats()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if dry_run {
+                        println!(
+                            "（--dry-run）会清理 {removed} 条，剩 {pending} 条待裁决 / {resolved} 条已裁决"
+                        );
+                    } else {
+                        println!("清理 {removed} 条，剩 {pending} 条待裁决 / {resolved} 条已裁决");
                     }
                     Ok(())
                 }

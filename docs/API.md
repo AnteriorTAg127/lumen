@@ -1092,8 +1092,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `PUT /api/plugins/{id}/config` | 保存配置 | `{values}` | `{id, values}`；未知键/类型不符 → 400 |
 | `GET /api/plugins/{id}/pages` | 插件自带的页面清单 | — | `{id, pages:[{name,title,entry}]}` |
 | `GET /api/plugins/{id}/pages/{name}` | 取页面 HTML | — | `text/html`，带 `Content-Security-Policy: sandbox allow-scripts; …`；越界 → 404 |
-| `GET /api/plugins/market?repo=` | 读仓库索引 | `repo` 为本地目录或 `http(s)` 地址 | `{repo,name,generatedAt,currentVersion,plugins:[…installed,compatible]}` |
-| `POST /api/plugins/market/install` | 按索引安装 | `{repo, id, allowHashMismatch?}` | `PluginInfo`；摘要不符/版本过低 → 400 |
+| `GET /api/plugins/market?repo=` | 读仓库索引 | `repo` 为本地目录或 `http(s)` 地址 | `{repo,name,generatedAt,currentVersion,plugins:[…installed,compatible,installedVersion,hasUpdate]}`；`installedVersion` 是本机已装版本（没装为 `null`），`hasUpdate` 表示已装版本低于仓库版本 |
+| `POST /api/plugins/market/install` | 按索引安装 | `{repo, id, allowHashMismatch?, upgrade?}`；`upgrade` 默认 `false`，为 `true` 才允许用更高版本覆盖 | `PluginInfo` + `upgradedFrom`（非升级为 `null`）；摘要不符/版本过低 → 400，已装版本高于仓库 → 400 `bad_request`（不降级） |
 | `GET /api/plugins/export?secrets=` | 导出 `lumen-plugins/1` bundle | 默认抹掉 secret | `{format, exportedAt, lumen, plugins:[{id,version,enabled,minLumen,config,redacted}]}` |
 | `POST /api/plugins/import` | 导入 bundle | `{bundle, dryRun?}` | `{dryRun, applied:[{id,enabled,configKeys}], skipped:[{id,reason}]}` |
 
@@ -1106,6 +1106,7 @@ CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <nam
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
 | `path` | string | 是 | — | `InstallBody`；服务端绝对路径或相对插件目录的路径，必须存在 |
+| `upgrade` | boolean | 否 | `false` | `MarketInstallBody`；为 `true` 才允许用仓库里的更高版本覆盖本机已装版本，更高→更低一律 400 |
 | `enabled` | boolean | 是 | — | `EnabledBody`；false 是有效值 |
 
 示例按端点表顺序，安装例展示插件工具的嵌套 `source`。
@@ -2670,11 +2671,13 @@ interface AttemptRecord extends Timestamped {
 
 ### 冲突裁决（conflicts）
 
-冲突由导入产生，没有「直接建一条冲突」的接口（`POST /api/sync/conflicts` 不存在，别照猜）。消息冲突（`entity="message"`、`entityId="seq:N"`）和插件状态冲突（`entity="plugin"`、`entityId=<插件 id>`）进的是同一个池子，只有下面三条端点：
+冲突由导入产生，没有「直接建一条冲突」的接口（`POST /api/sync/conflicts` 不存在，别照猜）。消息冲突（`entity="message"`、`entityId="seq:N"`）和插件状态冲突（`entity="plugin"`、`entityId=<插件 id>`）进的是同一个池子，只有下面五条端点：
 
 | 方法 | 路径 | 请求体 | 作用 | 会不会动数据 |
 |---|---|---|---|---|
 | GET | `/api/sync/conflicts?sessionId=&pendingOnly=` | — | 冲突列表；`pendingOnly` 默认 `true`，传 `false` 连已裁决的一起返回 | 不改 |
+| GET | `/api/sync/conflicts/stats` | — | 计数：`{pending, resolved}` | 不改 |
+| POST | `/api/sync/conflicts/prune` | `{olderThanDays, dryRun?}` | 删除阈值之前**已裁决**的历史冲突；`dryRun` 只报会删多少 | 删 `sync_conflicts` 行 |
 | POST | `/api/sync/conflicts/{id}/resolve` | `{resolution: "local"\|"remote"\|"merged"\|"dismissed"}` | **只改裁决状态**，任何实体都能用 | 不改，`remote` 也不会写回 |
 | POST | `/api/sync/conflicts/{id}/apply` | 同上 | 只服务 `entity="plugin"` 的冲突：`remote` 会把包里那份**写回本机**，`local` 只记状态 | `remote` 时写回该插件的 `enabled` + `config` |
 
@@ -2684,6 +2687,12 @@ interface AttemptRecord extends Timestamped {
 - **`/apply` 是 0.20.0 新加的、会落地的那条**：只接受 `entity="plugin"`，别的实体喂进来直接 400 并指回 `/resolve`；`remote` 时按插件清单逐键校验后写回（`"••••"` 掩码一律跳过、保留本机当前值），返回 `{id, resolution, applied}`，`applied` 表示本机状态是否真被改动；`local`/`merged`/`dismissed` 只记状态。
 - 两条裁决端点都在 `resolution` 已是终态时返回 **409**（`冲突 xxx 已处理`），重复点不会二次落地。
 - 插件状态导入覆盖本机配置时会自动留一条 pending 冲突，所以协作页会看到它。
+
+**保留策略**：
+
+- `pending` 冲突**永远保留**，`prune` 的删除条件固定为 `resolution != 'pending'`（存储层的 `keep_pending` 只是把这条契约显式化，传 `false` 也不会删 pending）。没人裁决的冲突不会被时间清理掉。
+- 已裁决冲突由调用方决定保留多久：协作页「清理已裁决」按钮与 CLI `plugin sync prune` 默认 30 天，API 可以传任意 `olderThanDays`；返回 `{removed, pending, resolved, olderThanDays, dryRun}`，`removed` 是本次删除（或 `dryRun` 时预计删除）的行数。
+- `olderThanDays=0`（含负数）按「只清 **1 小时前**」处理，避免 `0` 被理解成「全部清空」而误删刚裁决的记录。时间比较走 SQLite `julianday(created_at)`，兼容不同精度/时区的历史时间串。
 
 ### 插件状态同步（plugin-state）
 

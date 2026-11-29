@@ -110,7 +110,10 @@ parent → iframe: {type:'lumen:data', requestId, ok, data}
 安装前 `registry::verify_entry` 逐项核对（id/version 与清单一致、摘要一致、`min_lumen` ≤ 当前版本），
 任何一项不合就 400 并说明原因；装进来之后宿主加载时还会再比一次 `min_lumen`，不满足就标 `error`
 而不是静默跑起来。前端「插件市场」面板展示 `installed` 与 `compatible` 两个标记，
-不兼容的条目按钮直接禁用。
+不兼容的条目按钮直接禁用。条目还带 `installedVersion` 与 `hasUpdate`（semver 比较，与 `min_lumen` 同一套解析），
+所以按钮分三态：`安装` / `升级到 x.y.z`（`upgrade=true` 才覆盖更高版本，响应带 `upgradedFrom`）/ `重新安装`（同版本）；
+本机版本高于仓库一律 400 不降级。安装、升级、卸载成功后都自动重读一次索引，卸载入口就在市场条目上，
+面板不再需要手点「读取索引」。
 
 ## 四之一、四步闭环
 

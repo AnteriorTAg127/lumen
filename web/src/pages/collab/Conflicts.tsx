@@ -1,10 +1,10 @@
-import { CheckCircle2, RefreshCw } from 'lucide-react';
+import { CheckCircle2, RefreshCw, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { applySyncConflict } from '../../lib/api';
 import { collabApi } from '../../lib/collabApi';
 import type { Json } from '../../lib/types';
 import type { SyncConflict } from '../../lib/types.collab';
-import { Badge, Empty, ErrorLine, Loading, relativeTime, requestError, useNow, useResource } from './shared';
+import { Badge, ConfirmRow, Empty, ErrorLine, Loading, relativeTime, requestError, useNow, useResource } from './shared';
 
 const entityLabels: Record<string, string> = { message: '消息', block: '上下文块', document: '知识文档', session: '会话', plugin: '插件' };
 
@@ -68,7 +68,9 @@ function PluginSide({ label, tone, value }: { label: string; tone: 'local' | 're
 export function Conflicts({ onNotice, onResolved }: { onNotice: (text: string) => void; onResolved: () => void }) {
   const [pendingOnly, setPendingOnly] = useState(true);
   const conflicts = useResource(`collab:conflicts:${pendingOnly}`, signal => collabApi.conflicts(undefined, pendingOnly, signal));
+  const stats = useResource('collab:conflict-stats', signal => collabApi.conflictStats(signal));
   const [busy, setBusy] = useState('');
+  const [pruneConfirm, setPruneConfirm] = useState(false);
   const [error, setError] = useState('');
   const [handled, setHandled] = useState<string[]>([]);
   const now = useNow(10_000);
@@ -92,6 +94,26 @@ export function Conflicts({ onNotice, onResolved }: { onNotice: (text: string) =
       setHandled(previous => [...previous, conflict.id]);
       onResolved();
       conflicts.reload();
+      stats.reload();
+    } catch (cause) {
+      setError(requestError(cause));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const prune = async () => {
+    if (busy) return;
+    setBusy('prune'); setError('');
+    try {
+      const result = await collabApi.pruneConflicts(30);
+      setPruneConfirm(false);
+      onNotice(result.removed > 0
+        ? `已清理 ${result.removed} 条已裁决冲突`
+        : '没有可清理的已裁决冲突（30 天内的裁决会保留）');
+      onResolved();
+      conflicts.reload();
+      stats.reload();
     } catch (cause) {
       setError(requestError(cause));
     } finally {
@@ -102,17 +124,30 @@ export function Conflicts({ onNotice, onResolved }: { onNotice: (text: string) =
   return <div className="collab-stack">
     <div className="collab-toolbar">
       <div className="collab-toolbar-text">
-        <strong>冲突 {items.length} 条</strong>
+        <strong>{stats.data
+          ? `${stats.data.pending} 条待处理 · ${stats.data.resolved} 条已裁决`
+          : `冲突 ${items.length} 条`}</strong>
         <span className="muted">同一条消息在两边被改写、或插件状态导入覆盖了本机配置时产生；逐条选一边为准。</span>
       </div>
       <label className="collab-switch">
         <input type="checkbox" checked={pendingOnly} onChange={event => setPendingOnly(event.target.checked)}/>
         只看待处理
       </label>
+      <button type="button" className="button secondary" onClick={() => setPruneConfirm(true)} disabled={!!busy || !stats.data || stats.data.resolved === 0} title="删除 30 天前已裁决的冲突；待处理的冲突永远保留">
+        <Trash2 size={14}/>清理已裁决
+      </button>
       <button type="button" className="button secondary" onClick={conflicts.reload} disabled={conflicts.loading}><RefreshCw size={14}/>刷新</button>
     </div>
 
-    <ErrorLine message={error || conflicts.error} onRetry={conflicts.reload}/>
+    {pruneConfirm && <ConfirmRow
+      message={<>清理 <strong>30 天前</strong>已裁决的冲突？待处理的冲突永远不会被删除。</>}
+      confirmLabel="确认清理"
+      busy={busy === 'prune'}
+      onConfirm={() => void prune()}
+      onCancel={() => setPruneConfirm(false)}
+    />}
+
+    <ErrorLine message={error || conflicts.error || stats.error} onRetry={conflicts.reload}/>
     {conflicts.loading && <Loading label="正在读取冲突…"/>}
     {!conflicts.loading && items.length === 0 && <div className="collab-card">
       <Empty title="没有待处理的冲突" hint="两边都没改过同一条内容。导入同步包后若有冲突，会出现在这里。"/>

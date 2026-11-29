@@ -27,6 +27,9 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/sync/bundles", get(list_bundles))
         .route("/sync/bundles/{id}/download", get(download))
         .route("/sync/conflicts", get(list_conflicts))
+        // 静态路径必须排在 `{id}` 之前，否则会被当成冲突 id。
+        .route("/sync/conflicts/stats", get(conflict_stats))
+        .route("/sync/conflicts/prune", post(prune_conflicts))
         .route("/sync/conflicts/{id}/resolve", post(resolve_conflict))
         .route("/sync/conflicts/{id}/apply", post(apply_conflict))
         .route("/sync/push", post(push))
@@ -181,6 +184,46 @@ async fn list_conflicts(
         )
         .await?;
     Ok(Json(items))
+}
+
+async fn conflict_stats(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let (pending, resolved) = state.store.sync_conflict_stats().await?;
+    Ok(Json(json!({ "pending": pending, "resolved": resolved })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PruneBody {
+    /// 删除多少天之前的已裁决冲突；`0` 表示只清最近 1 小时之前的。
+    older_than_days: i64,
+    /// 只报告会删多少，不动数据。
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn prune_conflicts(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PruneBody>,
+) -> ApiResult<Json<Value>> {
+    let removed = if body.dry_run {
+        state
+            .store
+            .count_prunable_sync_conflicts(body.older_than_days)
+            .await?
+    } else {
+        state
+            .store
+            .prune_sync_conflicts(body.older_than_days, true)
+            .await?
+    };
+    let (pending, resolved) = state.store.sync_conflict_stats().await?;
+    Ok(Json(json!({
+        "removed": removed,
+        "pending": pending,
+        "resolved": resolved,
+        "olderThanDays": body.older_than_days,
+        "dryRun": body.dry_run,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

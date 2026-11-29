@@ -666,6 +666,20 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         (
+            "GET",
+            "/api/sync/conflicts/stats",
+            "sync",
+            "冲突计数（pending / resolved）",
+            false,
+        ),
+        (
+            "POST",
+            "/api/sync/conflicts/prune",
+            "sync",
+            "清理历史已裁决冲突（支持 dryRun 预演，pending 永不删）",
+            false,
+        ),
+        (
             "POST",
             "/api/sync/conflicts/{id}/resolve",
             "sync",

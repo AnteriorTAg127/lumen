@@ -166,14 +166,26 @@ impl RegistryEntry {
     }
 }
 
+/// 比较两个版本号（与 `meets_min_lumen` 同一套 semver 解析）。
+///
+/// 返回 `None` 表示至少一边不是合法 semver——调用方按「无法比较」处理，
+/// 既不当升级、也不当降级，交回原有的覆盖安装行为。
+pub fn compare_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    match (
+        semver::Version::parse(left.trim()),
+        semver::Version::parse(right.trim()),
+    ) {
+        (Ok(left), Ok(right)) => Some(left.cmp(&right)),
+        _ => None,
+    }
+}
+
 /// 当前版本是否满足插件要求的最低版本（解析失败时放行，交给清单校验去报错）。
 pub fn meets_min_lumen(current: &str, min: &str) -> bool {
-    match (
-        semver::Version::parse(current.trim()),
-        semver::Version::parse(min.trim()),
-    ) {
-        (Ok(current), Ok(min)) => current >= min,
-        _ => true,
+    match compare_versions(current, min) {
+        Some(std::cmp::Ordering::Less) => false,
+        Some(_) => true,
+        None => true,
     }
 }
 
@@ -319,6 +331,24 @@ mod tests {
 
         assert!(verify_entry(&root, &index.plugins[0], "0.5.0", true).is_ok());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn compare_versions_orders_like_semver() {
+        use std::cmp::Ordering;
+        assert_eq!(compare_versions("0.1.0", "0.2.0"), Some(Ordering::Less));
+        // semver 不认 `v` 前缀（和 meets_min_lumen 一致：解析失败就放行，不当升级也不当降级）
+        assert_eq!(compare_versions("v0.2.0", "0.2.0"), None);
+        assert_eq!(compare_versions("0.10.0", "0.9.9"), Some(Ordering::Greater));
+        assert_eq!(
+            compare_versions("1.0.0-rc.1", "1.0.0"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(compare_versions("not-a-version", "0.2.0"), None);
+        // 解析失败时放行，交给清单校验报错——和 0.13.0 以来的行为一致
+        assert!(meets_min_lumen("0.21.0", "not-a-version"));
+        assert!(meets_min_lumen("0.21.0", "0.21.0"));
+        assert!(!meets_min_lumen("0.20.0", "0.21.0"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import { Download, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { MarketIndex, PluginConfigField, PluginConfigView, PluginInfo, PluginPageInfo } from '../../lib/types';
+import type { MarketEntry, MarketIndex, PluginConfigField, PluginConfigView, PluginInfo, PluginPageInfo } from '../../lib/types';
 import { PluginPage } from './PluginPage';
 import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, errorMessage, useSettingsAction, useSettingsResource } from './common';
 
@@ -122,6 +122,14 @@ function PluginItem({ plugin, busy, onToggle, onDelete }: { plugin: PluginInfo; 
 }
 
 
+/** 组件侧的版本比较：只用来决定文案与禁用，真正的裁决在后端（semver）。 */
+function compareVersions(left: string, right: string): number {
+  const parts = (value: string) => value.trim().replace(/^v/i, '').split('-')[0].split('.').map(part => Number.parseInt(part, 10) || 0);
+  const [a, b] = [parts(left), parts(right)];
+  for (let i = 0; i < 3; i += 1) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) - (b[i] ?? 0);
+  return 0;
+}
+
 function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const storageKey = 'lumen.market.repo';
   const [repo, setRepo] = useState(() => localStorage.getItem(storageKey) ?? '');
@@ -130,11 +138,14 @@ function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const [loading, setLoading] = useState(false);
   const [installing, setInstalling] = useState('');
   const [notice, setNotice] = useState('');
+  const [confirm, setConfirm] = useState<MarketEntry>();
+  const remove = useSettingsAction();
 
-  const load = async () => {
+  /** quiet = 安装/升级/卸载后的自动重读：不刷新提示行，也不因空仓库弹错。 */
+  const load = async (quiet = false) => {
     const target = repo.trim();
-    if (!target) { setError('先填仓库地址（本地目录或 http(s) 索引地址）'); return; }
-    setLoading(true); setError(''); setNotice('');
+    if (!target) { if (!quiet) setError('先填仓库地址（本地目录或 http(s) 索引地址）'); return; }
+    setLoading(true); if (!quiet) { setError(''); setNotice(''); }
     try {
       localStorage.setItem(storageKey, target);
       setIndex(await api.marketIndex(target));
@@ -142,15 +153,25 @@ function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
     finally { setLoading(false); }
   };
 
-  const install = async (id: string) => {
-    setInstalling(id); setError(''); setNotice('');
+  const install = async (entry: MarketEntry) => {
+    setInstalling(entry.id); setError(''); setNotice('');
     try {
-      const plugin = await api.marketInstall(repo.trim(), id);
+      // 有更新才带 upgrade=true；同版本重装沿用原有覆盖行为
+      const plugin = await api.marketInstall(repo.trim(), entry.id, entry.hasUpdate);
       onInstalled();
-      await load();
-      setNotice(`已安装 ${plugin.name} ${plugin.version}`);
+      await load(true);
+      setNotice(plugin.upgradedFrom ? `已升级 ${plugin.upgradedFrom} → ${plugin.version}` : `已安装 ${plugin.name} ${plugin.version}`);
     } catch (cause) { setError(errorMessage(cause)); }
     finally { setInstalling(''); }
+  };
+
+  const uninstall = async (entry: MarketEntry) => {
+    await api.deletePlugin(entry.id);
+    onInstalled();
+    await load(true);
+    const text = `已卸载 ${entry.name}，条目回到「安装」态`;
+    setNotice(text);
+    return text;
   };
 
   return <section className="plugin-market" aria-busy={loading}>
@@ -170,19 +191,32 @@ function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
       <p className="settings-help">{index.name} · 生成于 {formatTime(index.generatedAt)} · {index.plugins.length} 个插件 · 当前 Lumen {index.currentVersion}</p>
       {index.plugins.length === 0 && <p className="settings-help">这个仓库还没有插件。</p>}
       <ul className="plugin-market-list">
-        {index.plugins.map(entry => <li key={entry.id} className={entry.installed ? 'is-installed' : ''}>
-          <div>
-            <strong>{entry.name}</strong> <code>{entry.version}</code>
-            {entry.installed && <span className="settings-tag">已安装</span>}
-            {!entry.compatible && <span className="settings-tag warn">需要 Lumen ≥ {entry.minLumen}</span>}
-            <small>{entry.description ?? '—'}{entry.author ? ` · ${entry.author}` : ''}{entry.tools.length ? ` · ${entry.tools.length} 个工具` : ''}</small>
-          </div>
-          <button type="button" className="button secondary" disabled={!entry.compatible || installing === entry.id} onClick={() => void install(entry.id)}>
-            {installing === entry.id ? '安装中…' : entry.installed ? '重新安装' : '安装'}
-          </button>
-        </li>)}
+        {index.plugins.map(entry => {
+          const installedVersion = entry.installedVersion ?? (entry.installed ? entry.version : null);
+          const newer = installedVersion !== null && compareVersions(installedVersion, entry.version) > 0;
+          return <li key={entry.id} className={entry.installed ? 'is-installed' : ''}>
+            <div>
+              <strong>{entry.name}</strong>{' '}
+              <code>{installedVersion === null ? `v${entry.version}` : entry.hasUpdate ? `v${installedVersion} → v${entry.version}` : `v${installedVersion}`}</code>
+              {entry.installed && <span className="settings-tag">已安装</span>}
+              {entry.hasUpdate && <span className="settings-tag">可升级</span>}
+              {newer && <span className="settings-tag warn">已装 v{installedVersion} 高于仓库</span>}
+              {!entry.compatible && <span className="settings-tag warn">需要 Lumen ≥ {entry.minLumen}</span>}
+              <small>{entry.description ?? '—'}{entry.author ? ` · ${entry.author}` : ''}{entry.tools.length ? ` · ${entry.tools.length} 个工具` : ''}</small>
+            </div>
+            <div className="settings-toolbar">
+              <button type="button" className="button secondary" disabled={!entry.compatible || newer || installing === entry.id} onClick={() => void install(entry)}>
+                {installing === entry.id ? '处理中…' : entry.hasUpdate ? `升级到 ${entry.version}` : entry.installed ? '重新安装' : '安装'}
+              </button>
+              {entry.installed && <button type="button" className="button secondary" disabled={installing === entry.id} onClick={() => { remove.clear(); setConfirm(entry); }}>卸载</button>}
+            </div>
+          </li>;
+        })}
       </ul>
     </div>}
+    {confirm && <DeleteConfirmation title="卸载插件"
+      description={`从本机卸载「${confirm.name}」${confirm.installedVersion ? ` v${confirm.installedVersion}` : ''}？卸载后市场条目会立刻回到「安装」态。`}
+      action={remove} onClose={() => setConfirm(undefined)} onConfirm={() => uninstall(confirm)}/>}
   </section>;
 }
 

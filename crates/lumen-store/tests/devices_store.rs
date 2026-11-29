@@ -380,3 +380,98 @@ async fn resolve_sync_conflict_accepts_all_four_verdicts() {
         .unwrap_err();
     assert_eq!(err.code(), "bad_request");
 }
+
+fn conflict_created_at(session_id: &str, entity_id: &str, created_at: &str) -> SyncConflict {
+    let mut item = conflict(session_id, entity_id);
+    item.created_at = created_at.to_string();
+    item
+}
+
+/// 相对现在的 RFC3339 毫秒时间戳（UTC），用于构造「旧」与「新」的冲突行。
+fn iso_ago(duration: chrono::Duration) -> String {
+    (chrono::Utc::now() - duration).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+#[tokio::test]
+async fn prune_sync_conflicts_removes_only_old_resolved_rows() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.db()).unwrap();
+    let session = store
+        .create_session(lumen_core::models::Session::new("冲突清理"))
+        .await
+        .unwrap();
+
+    let old_resolved =
+        conflict_created_at(&session.id, "old", &iso_ago(chrono::Duration::days(10)));
+    let fresh_resolved =
+        conflict_created_at(&session.id, "fresh", &iso_ago(chrono::Duration::hours(2)));
+    let old_pending =
+        conflict_created_at(&session.id, "pending", &iso_ago(chrono::Duration::days(30)));
+    for item in [&old_resolved, &fresh_resolved, &old_pending] {
+        store.insert_sync_conflict(item).await.unwrap();
+    }
+    store
+        .resolve_sync_conflict(&old_resolved.id, "dismissed")
+        .await
+        .unwrap();
+    store
+        .resolve_sync_conflict(&fresh_resolved.id, "local")
+        .await
+        .unwrap();
+    assert_eq!(store.sync_conflict_stats().await.unwrap(), (1, 2));
+
+    // 3 天前的阈值：只应删掉 10 天前那条已裁决。
+    let removed = store.prune_sync_conflicts(3, true).await.unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(store.sync_conflict_stats().await.unwrap(), (1, 1));
+
+    let rows = store.list_sync_conflicts(None, false).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row.id == old_pending.id));
+    assert!(rows.iter().any(|row| row.id == fresh_resolved.id));
+    assert!(!rows.iter().any(|row| row.id == old_resolved.id));
+
+    // keep_pending=false 也不会放开 pending：契约是「pending 永远保留」。
+    assert_eq!(store.prune_sync_conflicts(3, false).await.unwrap(), 0);
+    assert_eq!(store.sync_conflict_stats().await.unwrap(), (1, 1));
+}
+
+#[tokio::test]
+async fn prune_sync_conflicts_zero_days_only_clears_older_than_one_hour() {
+    let dir = TempDir::new();
+    let store = Store::open(dir.db()).unwrap();
+    let session = store
+        .create_session(lumen_core::models::Session::new("冲突清理 0 天"))
+        .await
+        .unwrap();
+
+    let ancient = conflict_created_at(&session.id, "ancient", &iso_ago(chrono::Duration::days(2)));
+    let recent = conflict_created_at(
+        &session.id,
+        "recent",
+        &iso_ago(chrono::Duration::minutes(30)),
+    );
+    let pending = conflict_created_at(&session.id, "pending", &iso_ago(chrono::Duration::days(2)));
+    for item in [&ancient, &recent, &pending] {
+        store.insert_sync_conflict(item).await.unwrap();
+    }
+    store
+        .resolve_sync_conflict(&ancient.id, "remote")
+        .await
+        .unwrap();
+    store
+        .resolve_sync_conflict(&recent.id, "merged")
+        .await
+        .unwrap();
+    assert_eq!(store.sync_conflict_stats().await.unwrap(), (1, 2));
+
+    // `0` 不是「清空」：只清 1 小时前的已裁决，半小时前的裁决和 pending 都留着。
+    let removed = store.prune_sync_conflicts(0, true).await.unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(store.sync_conflict_stats().await.unwrap(), (1, 1));
+    let rows = store.list_sync_conflicts(None, false).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row.id == recent.id));
+    assert!(rows.iter().any(|row| row.id == pending.id));
+    assert_eq!(store.prune_sync_conflicts(0, true).await.unwrap(), 0);
+}

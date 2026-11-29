@@ -10,7 +10,7 @@
  * 退出码非 0 表示有断言失败；失败时 console / exception 记在 <out>/runtime.log。
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -36,6 +36,35 @@ function parseArgs(argv) {
     }
   }
   return args;
+}
+
+// ---------- 升级用市场仓库 ----------
+/**
+ * 复制一份市场仓库、把 hello 的版本抬一个 minor，专门用来验「有更新 → 升级到 x.y.z」。
+ * 只改 plugin.toml 与 index.json 里的版本号，wasm 原样带走，所以摘要不变、验签照旧通过。
+ * 仓库不存在时返回空值，升级页的断言会如实报「没有升级仓库」，不会静默放过。
+ */
+function buildUpgradeRepo(repo) {
+  const empty = { repo: '', version: '' };
+  if (!repo || !existsSync(join(repo, 'index.json'))) return empty;
+  const target = `${repo}-upgrade`;
+  rmSync(target, { recursive: true, force: true });
+  cpSync(repo, target, { recursive: true });
+  const indexFile = join(target, 'index.json');
+  const index = JSON.parse(readFileSync(indexFile, 'utf8'));
+  const entry = (index.plugins ?? []).find(item => item.id === 'hello');
+  if (!entry) return empty;
+  const parts = String(entry.version ?? '0.1.0').split('.');
+  const version = `${Number(parts[0]) || 0}.${(Number(parts[1]) || 0) + 1}.0`;
+  entry.version = version;
+  index.name = 'e2e-market-upgrade';
+  writeFileSync(indexFile, `${JSON.stringify(index, null, 2)}\n`);
+  const manifestFile = join(target, entry.path ?? 'hello', 'plugin.toml');
+  if (existsSync(manifestFile)) {
+    const manifest = readFileSync(manifestFile, 'utf8').replace(/^version\s*=\s*".*"$/m, `version = "${version}"`);
+    writeFileSync(manifestFile, manifest);
+  }
+  return { repo: target, version };
 }
 
 // ---------- Chromium 探测 ----------
@@ -240,7 +269,7 @@ async function attachBrowserEvents(endpoint) {
 // ---------- 十二个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
 // 需要 CDP 事件（下载、文件选择器）的页面另带 after({ cdp, downloads })，返回额外断言。
-const pageChecks = (providerName, marketRepo = '') => [
+const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version: '' }) => [
   {
     key: 'skills',
     path: '/skills',
@@ -412,7 +441,7 @@ const pageChecks = (providerName, marketRepo = '') => [
     // 等价于人手敲进去，之后「读取索引」才会用上这个值。
     url: `/settings?marketRepo=${encodeURIComponent(marketRepo)}`,
     title: '设置页 · 插件市场',
-    // 这一页要连走「填地址 → 读索引 → 装 hello → 卸 hello → 再读索引」的完整回路。
+    // 这一页要连走「填地址 → 读索引 → 装 hello → 卸 hello（市场条目的卸载按钮）→ 自动回安装态」的完整回路。
     // 「安装成功」这类瞬时状态会被下一步动作清掉（重新读索引会把 role=status 清空、按钮变回「安装」），
     // 所以把观测到的事实记在 window 上、断言只增不减；每个动作也用 flags 保证只发生一次，
     // 重复求值（pollChecks 每 250ms 跑一遍）不会重复点。
@@ -477,13 +506,13 @@ const pageChecks = (providerName, marketRepo = '') => [
       add('安装 hello 后出现成功提示或按钮变「重新安装」', !!memory.installSeen,
         memory.installSeen || (notice ? (notice.textContent || '').trim() : (installLabel || '没有反馈')));
 
-      // —— 卸载：市场面板没有卸载入口，走插件卡片上的「卸载」图标按钮（aria-label=「卸载 <名字>」），
-      // 二次确认弹窗里那个带 Trash2 的动作按钮文案是「确认」。确认后列表在前端就地过滤掉该卡片。
+      // —— 卸载：市场条目已装时带「卸载」次按钮（插件卡片与市场共用同一个卸载 API），
+      // 二次确认弹窗标题「卸载插件」，动作按钮文案是「确认」。确认后列表在前端就地过滤掉卡片。
       const row = [...document.querySelectorAll('article.plugin-row.settings-plugin')]
         .find(node => (node.querySelector('strong')?.textContent || '').includes('Hello 插件'));
-      if (memory.installSeen && row && !flags.uninstallClicked) {
-        const remove = row.querySelector('button[aria-label^="卸载"]');
-        if (remove) { flags.uninstallClicked = true; remove.click(); }
+      const removeButton = hello && [...hello.querySelectorAll('button')].find(node => (node.textContent || '').trim() === '卸载');
+      if (memory.installSeen && removeButton && !flags.uninstallClicked) {
+        flags.uninstallClicked = true; removeButton.click();
       }
       const dialog = [...document.querySelectorAll('[role=dialog]')]
         .find(node => (node.querySelector('h2')?.textContent || '').includes('卸载插件'));
@@ -500,20 +529,120 @@ const pageChecks = (providerName, marketRepo = '') => [
             : flags.confirmClicked ? '卡片还在列表里'
               : flags.uninstallClicked ? '还没看到「确认」按钮' : '尚未发起卸载');
 
-      // —— 卸载后市场条目还停在「重新安装」：那只是上一次索引的快照，重读一次索引才代表真实状态。
-      const label = buttonOf(hello) ? (buttonOf(hello).textContent || '').trim() : '';
-      if (flags.gone && label === '重新安装' && loadButton && !loadButton.disabled
-        && Date.now() - (flags.lastReload || 0) > 1200) {
-        flags.lastReload = Date.now();
-        loadButton.click();
-      }
-      const reset = !!hello && label === '安装' && !hello.classList.contains('is-installed')
+      // —— 卸载成功后前端自己重读一次索引：条目应当自己回到「安装」态，不需要再点「读取索引」。
+      const labelNow = buttonOf(hello) ? (buttonOf(hello).textContent || '').trim() : '';
+      const reset = !!hello && labelNow === '安装' && !hello.classList.contains('is-installed')
         && !(hello.textContent || '').includes('已安装');
-      if (flags.gone && reset) flags.resetSeen = true;
-      add('重读索引后市场 hello 条目回到「安装」态', !!flags.resetSeen,
+      if (flags.confirmClicked && reset) flags.resetSeen = true;
+      add('卸载后市场 hello 条目自动回到「安装」态（不用再点读取索引）', !!flags.resetSeen,
         flags.resetSeen ? '已回到「安装」且没有「已安装」标记'
-          : hello ? '当前按钮「' + (label || '空') + '」' + (hello.classList.contains('is-installed') ? ' · 仍带 is-installed' : '')
+          : hello ? '当前按钮「' + (labelNow || '空') + '」' + (hello.classList.contains('is-installed') ? ' · 仍带 is-installed' : '')
             : '没有 hello 条目');
+      return { checks };
+    })()`,
+  },
+  {
+    // 「有更新」这条只靠市场面板本身验：基础仓库（0.1.0）先装好，再切到版本抬了一档的复制仓库，
+    // 按钮文案应当变成「升级到 x.y.z」，点完状态行写「已升级 0.1.0 → x.y.z」，最后从条目卸载回安装态。
+    // 一连串瞬时状态同样记在 window 上、断言只增不减；每个动作只用 flags 触发一次。
+    key: 'settings-market-upgrade',
+    path: '/settings',
+    url: `/settings?marketRepo=${encodeURIComponent(marketRepo)}&upgradeRepo=${encodeURIComponent(upgrade.repo)}&upgradeVersion=${encodeURIComponent(upgrade.version)}`,
+    title: '设置页 · 插件市场升级',
+    timeout: 30000,
+    expression: `(() => {
+      const query = new URLSearchParams(location.search);
+      const repo = (query.get('marketRepo') || '').trim();
+      const upgradeRepo = (query.get('upgradeRepo') || '').trim();
+      const upgradeVersion = (query.get('upgradeVersion') || '').trim();
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const memory = window.__e2eUpgrade
+        || (window.__e2eUpgrade = { installed: '', label: '', upgraded: '', removed: '', flags: {} });
+      const flags = memory.flags;
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '插件');
+      if (tab && !tab.classList.contains('selected')) tab.click();
+      const panel = document.querySelector('.plugin-market');
+      add('升级页的插件市场面板渲染', !!panel);
+      if (!panel) return { checks };
+      const input = panel.querySelector('input[aria-label="插件仓库地址"]');
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      const help = () => (panel.querySelector('.settings-help')?.textContent || '');
+      const notice = () => (panel.querySelector('[role=status]')?.textContent || '').trim();
+      const alertText = () => (panel.querySelector('[role=alert]')?.textContent || '').trim();
+      const items = () => [...panel.querySelectorAll('.plugin-market-list li')];
+      const hello = () => items().find(node => /Hello/.test(node.querySelector('strong')?.textContent || ''));
+      const mainButton = () => { const item = hello(); return item && [...item.querySelectorAll('button')][0]; };
+      const label = () => (mainButton() ? (mainButton().textContent || '').trim() : '');
+      const loadButton = [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('读取索引'));
+      const refill = (value) => {
+        setValue.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      // 受控输入要等输入事件落地，所以读索引按 1.2 秒节流重试，直到面板头部的仓库名换过来。
+      const reload = (slot, fresh) => {
+        if (fresh || !loadButton || loadButton.disabled) return;
+        if (Date.now() - (flags[slot] || 0) <= 1200) return;
+        flags[slot] = Date.now();
+        loadButton.click();
+      };
+
+      // —— ① 基础仓库：装 0.1.0 作为升级起点（面板地址从上一页的 localStorage 继承）
+      const baseLoaded = help().includes('e2e-market') && !help().includes('upgrade');
+      if (input && repo && !flags.filled && !baseLoaded) {
+        refill(repo);
+        flags.filled = true;
+      }
+      reload('baseReload', baseLoaded);
+      if (baseLoaded && !memory.installed && label() === '安装') mainButton().click();
+      if (!memory.installed && (notice().includes('已安装') || label() === '重新安装')) {
+        memory.installed = notice().includes('已安装') ? notice() : '市场按钮已变「重新安装」';
+      }
+      add('装好低版本 hello（0.1.0）作为升级起点', !!memory.installed,
+        memory.installed || (alertText() || (label() ? '当前按钮「' + label() + '」' : '还没有市场条目')));
+
+      // —— ② 切到升级仓库（hello 版本抬了一档）
+      if (memory.installed && upgradeRepo && !flags.swapped) {
+        refill(upgradeRepo);
+        flags.swapped = true;
+      }
+      const upgradedLoaded = help().includes('e2e-market-upgrade');
+      if (flags.swapped) reload('upgradeReload', upgradedLoaded);
+
+      // —— ③ 有更新时主按钮文案「升级到 x.y.z」
+      const expected = '升级到 ' + upgradeVersion;
+      if (upgradedLoaded && !memory.label && label() === expected) memory.label = label();
+      add('有更新时主按钮文案是「升级到 ' + (upgradeVersion || '?') + '」', !!memory.label,
+        memory.label
+          || '当前按钮「' + (label() || '空') + '」· 面板「' + (help().slice(0, 48) || '还没读索引') + '」');
+
+      // —— ④ 点升级：状态行写「已升级 0.1.0 → x.y.z」
+      if (memory.label && !flags.upgradeClicked) {
+        flags.upgradeClicked = true;
+        mainButton().click();
+      }
+      if (flags.upgradeClicked && !memory.upgraded && notice().includes('已升级')) memory.upgraded = notice();
+      add('升级成功状态行写「已升级 0.1.0 → ' + (upgradeVersion || '?') + '」', !!memory.upgraded,
+        memory.upgraded || (alertText() || notice() || '还没有状态行'));
+
+      // —— ⑤ 升完从条目卸载（市场条目的「卸载」次按钮 → 弹窗「确认」），顺带验自动重读回安装态
+      const removeButton = hello() && [...hello().querySelectorAll('button')].find(node => (node.textContent || '').trim() === '卸载');
+      if (memory.upgraded && removeButton && !flags.removeClicked) {
+        flags.removeClicked = true;
+        removeButton.click();
+      }
+      const dialog = [...document.querySelectorAll('[role=dialog]')]
+        .find(node => (node.querySelector('h2')?.textContent || '').includes('卸载插件'));
+      const confirmButton = dialog && [...dialog.querySelectorAll('button')].find(node => (node.textContent || '').includes('确认'));
+      if (flags.removeClicked && confirmButton && !flags.confirmed) {
+        flags.confirmed = true;
+        confirmButton.click();
+      }
+      if (flags.confirmed && label() === '安装' && !(hello()?.textContent || '').includes('已安装')) {
+        memory.removed = '已回到「安装」';
+      }
+      add('升级后从市场条目卸载，自动回到「安装」态', !!memory.removed,
+        memory.removed || (dialog ? '二次确认弹窗还开着' : label() ? '当前按钮「' + label() + '」' : '没有 hello 条目'));
       return { checks };
     })()`,
   },
@@ -636,6 +765,9 @@ const pageChecks = (providerName, marketRepo = '') => [
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   mkdirSync(args.out, { recursive: true });
+  // 升级页的夹具：市场仓库复制一份、hello 版本抬一个 minor（e2e-market-upgrade）。
+  const upgradeFixture = buildUpgradeRepo(args.marketRepo);
+  if (upgradeFixture.repo) say(`升级用市场仓库：${upgradeFixture.repo}（hello → ${upgradeFixture.version}）`);
 
   const chrome = findChrome(args.chrome);
   if (!chrome) {
@@ -669,7 +801,7 @@ async function main() {
   process.on('SIGTERM', () => { stop().finally(() => process.exit(143)); });
 
   try {
-    for (const page of pageChecks(providerName, args.marketRepo)) {
+    for (const page of pageChecks(providerName, args.marketRepo, upgradeFixture)) {
       const target = page.url ?? page.path;
       say(`${target} · ${page.title}`);
       const errors = [];

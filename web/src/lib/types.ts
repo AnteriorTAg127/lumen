@@ -212,6 +212,15 @@ export interface MarketEntry {
   path: string;
   installed: boolean;
   compatible: boolean;
+  /** 本机已装版本；没装过是 null。 */
+  installedVersion: string | null;
+  /** 已装版本低于仓库版本（两者都是合法 semver 才可能为真）。 */
+  hasUpdate: boolean;
+}
+
+/** 市场安装结果：`PluginInfo` + 升级来源（非升级时为 null）。 */
+export interface MarketInstallResult extends PluginInfo {
+  upgradedFrom: string | null;
 }
 
 export interface MarketIndex {

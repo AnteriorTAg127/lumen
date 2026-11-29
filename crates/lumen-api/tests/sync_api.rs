@@ -7,6 +7,7 @@ use axum::{
     http::{Request, StatusCode},
     Router,
 };
+use chrono::{Duration, SecondsFormat, Utc};
 use lumen_agent::AgentService;
 use lumen_api::AppState;
 use lumen_core::{config::AppConfig, ids};
@@ -600,4 +601,89 @@ async fn plugin_conflict_apply_writes_back_remote_values() {
         json!("http://b.local"),
         "/resolve 只改状态，不写插件配置"
     );
+}
+
+fn conflict_created_at(
+    entity_id: &str,
+    created_at: String,
+) -> lumen_core::models::devices::SyncConflict {
+    lumen_core::models::devices::SyncConflict {
+        id: lumen_store::devices::new_conflict_id(),
+        session_id: String::new(),
+        entity: "message".into(),
+        entity_id: entity_id.into(),
+        local: json!({ "text": "本地" }),
+        remote: json!({ "text": "远端" }),
+        resolution: "pending".into(),
+        created_at,
+        resolved_at: None,
+    }
+}
+
+fn iso_hours_ago(hours: i64) -> String {
+    (Utc::now() - Duration::hours(hours)).to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+#[tokio::test]
+async fn conflict_stats_and_prune_routes_stay_off_the_id_path() {
+    let fx = Fixture::new();
+
+    // 静态路径 `/conflicts/stats` 必须命中统计处理器，而不是被当成 `{id}`。
+    let empty = fx
+        .send("GET", "/api/sync/conflicts/stats", None, StatusCode::OK)
+        .await;
+    assert_eq!(empty["pending"], json!(0));
+    assert_eq!(empty["resolved"], json!(0));
+
+    let old_resolved = conflict_created_at("old", iso_hours_ago(48));
+    let old_pending = conflict_created_at("pending", iso_hours_ago(48));
+    fx.store.insert_sync_conflict(&old_resolved).await.unwrap();
+    fx.store.insert_sync_conflict(&old_pending).await.unwrap();
+    fx.store
+        .resolve_sync_conflict(&old_resolved.id, "remote")
+        .await
+        .unwrap();
+
+    let stats = fx
+        .send("GET", "/api/sync/conflicts/stats", None, StatusCode::OK)
+        .await;
+    assert_eq!(stats["pending"], json!(1));
+    assert_eq!(stats["resolved"], json!(1));
+
+    // dryRun 只报数，不改数据。
+    let dry = fx
+        .send(
+            "POST",
+            "/api/sync/conflicts/prune",
+            Some(json!({ "olderThanDays": 1, "dryRun": true })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(dry["removed"], json!(1));
+    assert_eq!(dry["dryRun"], json!(true));
+    assert_eq!(dry["olderThanDays"], json!(1));
+    assert_eq!(dry["pending"], json!(1), "dryRun 不该动 pending");
+    assert_eq!(dry["resolved"], json!(1), "dryRun 不该动已裁决行");
+
+    let pruned = fx
+        .send(
+            "POST",
+            "/api/sync/conflicts/prune",
+            Some(json!({ "olderThanDays": 1 })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(pruned["removed"], json!(1));
+    assert_eq!(pruned["dryRun"], json!(false));
+    assert_eq!(pruned["pending"], json!(1));
+    assert_eq!(pruned["resolved"], json!(0));
+
+    let after = fx
+        .send("GET", "/api/sync/conflicts/stats", None, StatusCode::OK)
+        .await;
+    assert_eq!(after["pending"], json!(1));
+    assert_eq!(after["resolved"], json!(0));
+    let rows = fx.store.list_sync_conflicts(None, false).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, old_pending.id);
 }

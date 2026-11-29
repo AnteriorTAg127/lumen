@@ -3,8 +3,9 @@
 import { ApiError, costRequest, del, get, patch, post } from './api';
 import type {
   DeviceEvent, DeviceInput, DeviceList, DeviceScope, DeviceSelf, DeviceUpdate, PairingClaim,
-  PairingGrant, PairingTicket, PushResult, RemoteToolsInfo, RemoteToolsUpdate, SyncBundle,
-  SyncConflict, SyncExportResult, SyncImportInput, SyncImportResult, SyncInfo,
+  ConflictPruneResult, PairingGrant, PairingTicket, PushResult, RemoteToolsInfo, RemoteToolsUpdate,
+  SyncBundle, SyncConflict, SyncConflictStats, SyncExportResult, SyncImportInput, SyncImportResult,
+  SyncInfo,
 } from './types.collab';
 
 const segment = encodeURIComponent;
@@ -172,6 +173,12 @@ export const collabApi = {
   },
   conflicts(sessionId?: string, pendingOnly = true, signal?: AbortSignal) {
     return get<SyncConflict[]>(`/sync/conflicts${qs({ sessionId, pendingOnly })}`, signal);
+  },
+  conflictStats(signal?: AbortSignal) {
+    return get<SyncConflictStats>('/sync/conflicts/stats', signal);
+  },
+  pruneConflicts(olderThanDays = 30, dryRun = false) {
+    return post<ConflictPruneResult>('/sync/conflicts/prune', { olderThanDays, dryRun });
   },
   async resolveConflict(id: string, resolution: 'local' | 'remote' | 'dismissed') {
     try {

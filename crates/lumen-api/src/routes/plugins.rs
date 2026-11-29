@@ -1,5 +1,6 @@
 //! 插件管理：列表、详情、扫描、安装、启停、卸载、重载。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -312,6 +313,9 @@ struct MarketInstallBody {
     id: Option<String>,
     #[serde(default)]
     allow_hash_mismatch: Option<bool>,
+    /// 允许用仓库里的更高版本覆盖本机已装版本（默认只允许同版本重装）。
+    #[serde(default)]
+    upgrade: bool,
 }
 
 fn market_repo(state: &AppState, raw: Option<&str>) -> Result<PathBuf, ApiError> {
@@ -331,6 +335,71 @@ fn market_repo(state: &AppState, raw: Option<&str>) -> Result<PathBuf, ApiError>
     Ok(path)
 }
 
+/// 本机已装插件的版本表（id → 版本）。
+async fn installed_versions(state: &AppState) -> HashMap<String, String> {
+    state
+        .plugins
+        .list()
+        .await
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|item| (item.id, item.version))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 条目相对本机已装版本的升级状态：`(installedVersion, hasUpdate)`。
+///
+/// `hasUpdate` 只在两端都是合法 semver 且已装版本更低时为真；同版本与
+/// 「装了更高版本」都不算有更新（后者安装时会 400，UI 据此禁用按钮）。
+fn upgrade_state(installed: Option<&str>, target: &str) -> (Option<String>, bool) {
+    match installed {
+        Some(current) => (
+            Some(current.to_string()),
+            lumen_plugins::registry::compare_versions(current, target)
+                == Some(std::cmp::Ordering::Less),
+        ),
+        None => (None, false),
+    }
+}
+
+/// 安装裁决：`Ok(Some(旧版本))` 表示这是一次覆盖升级。
+///
+/// - 已装更高版本：无论 `upgrade` 都是 400（不降级）；
+/// - 已装更低版本：只有 `upgrade=true` 才允许覆盖，否则 400 并说明要怎么升；
+/// - 同版本（或任一端不是合法 semver）：保持原来的覆盖安装行为。
+fn plan_install(
+    id: &str,
+    installed: Option<&str>,
+    target: &str,
+    upgrade: bool,
+) -> Result<Option<String>, ApiError> {
+    let Some(current) = installed else {
+        return Ok(None);
+    };
+    match lumen_plugins::registry::compare_versions(current, target) {
+        Some(std::cmp::Ordering::Greater) => Err(ApiError::bad_request(format!(
+            "插件 `{id}` 已装版本 {current} 高于仓库 {target}，不降级"
+        ))),
+        Some(std::cmp::Ordering::Less) if upgrade => Ok(Some(current.to_string())),
+        Some(std::cmp::Ordering::Less) => Err(ApiError::bad_request(format!(
+            "插件 `{id}` 已装版本 {current} 低于仓库 {target}，覆盖升级请带 upgrade=true"
+        ))),
+        _ => Ok(None),
+    }
+}
+
+/// 安装结果：`PluginInfo` 原样 + `upgradedFrom`（非升级时为 `null`）。
+fn install_payload(plugin: PluginInfo, upgraded_from: Option<String>) -> Value {
+    let mut value = serde_json::to_value(&plugin).unwrap_or_else(|_| json!({}));
+    if let Some(object) = value.as_object_mut() {
+        object.insert("upgradedFrom".to_string(), json!(upgraded_from));
+    }
+    value
+}
+
 /// 列出仓库索引里的插件，并标出哪些已经装过。
 async fn market_index(
     State(state): State<Arc<AppState>>,
@@ -342,12 +411,7 @@ async fn market_index(
     }
     let repo = market_repo(&state, query.repo.as_deref())?;
     let index = lumen_plugins::registry::RegistryIndex::load(&repo).api()?;
-    let installed: Vec<String> = state
-        .plugins
-        .list()
-        .await
-        .map(|items| items.into_iter().map(|item| item.id).collect())
-        .unwrap_or_default();
+    let installed = installed_versions(&state).await;
     let current = crate::VERSION;
     let entries: Vec<Value> = index
         .plugins
@@ -358,6 +422,8 @@ async fn market_index(
                 .as_deref()
                 .map(|min| lumen_plugins::registry::meets_min_lumen(current, min))
                 .unwrap_or(true);
+            let installed_version = installed.get(&entry.id).map(String::as_str);
+            let (installed_version, has_update) = upgrade_state(installed_version, &entry.version);
             json!({
                 "id": entry.id,
                 "name": entry.name,
@@ -369,8 +435,10 @@ async fn market_index(
                 "minLumen": entry.min_lumen,
                 "sha256": entry.sha256,
                 "path": entry.path,
-                "installed": installed.contains(&entry.id),
+                "installed": installed_version.is_some(),
                 "compatible": compatible,
+                "installedVersion": installed_version,
+                "hasUpdate": has_update,
             })
         })
         .collect();
@@ -386,21 +454,24 @@ async fn market_index(
 /// 远程仓库索引：直接取 `index.json`，条目形状与本地一致。
 async fn remote_market_index(state: &Arc<AppState>, repo: &str) -> ApiResult<Json<Value>> {
     let (base, index) = crate::market_remote::fetch_index(repo).await?;
-    let installed: Vec<String> = state
-        .plugins
-        .list()
-        .await
-        .map(|items| items.into_iter().map(|item| item.id).collect())
-        .unwrap_or_default();
+    let installed = installed_versions(state).await;
     let entries: Vec<Value> = index
         .plugins
         .iter()
         .map(|entry| {
-            crate::market_remote::entry_json(
+            let installed_version = installed.get(&entry.id).map(String::as_str);
+            let mut value = crate::market_remote::entry_json(
                 entry,
-                installed.contains(&entry.id),
+                installed_version.is_some(),
                 crate::market_remote::compatible(entry),
-            )
+            );
+            let (installed_version, has_update) = upgrade_state(installed_version, &entry.version);
+            if let Some(object) = value.as_object_mut() {
+                // 远程条目的形状由 market_remote 决定，这里补两个与本机已装版本相关的字段
+                object.insert("installedVersion".to_string(), json!(installed_version));
+                object.insert("hasUpdate".to_string(), json!(has_update));
+            }
+            value
         })
         .collect();
     Ok(Json(json!({
@@ -413,10 +484,13 @@ async fn remote_market_index(state: &Arc<AppState>, repo: &str) -> ApiResult<Jso
 }
 
 /// 从仓库安装：先按索引校验摘要与最低版本，再交给宿主安装。
+///
+/// `upgrade=true` 才允许用仓库里的更高版本覆盖本机已装版本；已装版本更高时
+/// 一律 400（不降级）。升级成功时响应里带 `upgradedFrom`。
 async fn market_install(
     State(state): State<Arc<AppState>>,
     Json(body): Json<MarketInstallBody>,
-) -> ApiResult<Json<PluginInfo>> {
+) -> ApiResult<Json<Value>> {
     let raw_repo = body.repo.as_deref().unwrap_or_default().trim().to_string();
     let id = util::required(body.id.as_deref(), "id")?;
     if crate::market_remote::is_remote(&raw_repo) {
@@ -434,6 +508,13 @@ async fn market_install(
                 crate::VERSION
             )));
         }
+        let installed = installed_versions(&state).await;
+        let upgraded_from = plan_install(
+            &id,
+            installed.get(&id).map(String::as_str),
+            &entry.version,
+            body.upgrade,
+        )?;
         let dir = crate::market_remote::materialize(
             &base,
             entry,
@@ -442,11 +523,18 @@ async fn market_install(
         .await?;
         let result = plugins_bridge::install(&state.plugins, &dir).await;
         crate::market_remote::cleanup(&dir);
-        return Ok(Json(result.api()?));
+        return Ok(Json(install_payload(result.api()?, upgraded_from)));
     }
     let repo = market_repo(&state, body.repo.as_deref())?;
     let index = lumen_plugins::registry::RegistryIndex::load(&repo).api()?;
     let entry = index.entry(&id).api()?;
+    let installed = installed_versions(&state).await;
+    let upgraded_from = plan_install(
+        &id,
+        installed.get(&id).map(String::as_str),
+        &entry.version,
+        body.upgrade,
+    )?;
     let (_, dir) = lumen_plugins::registry::verify_entry(
         &repo,
         entry,
@@ -455,5 +543,5 @@ async fn market_install(
     )
     .api()?;
     let plugin = plugins_bridge::install(&state.plugins, &dir).await.api()?;
-    Ok(Json(plugin))
+    Ok(Json(install_payload(plugin, upgraded_from)))
 }
