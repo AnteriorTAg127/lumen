@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use lumen_core::models::ApprovalEvent;
 use lumen_core::{time, Result};
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::db::{db_err, Store};
@@ -139,8 +139,13 @@ pub struct AuditFilter {
     pub action: Option<String>,
     pub subject: Option<String>,
     pub session_id: Option<String>,
+    /// 起始时间下界，SQL 里是 `at >= ?`。值应当先经过 [`normalize_since`]：
+    /// 只给日期时保留 `YYYY-MM-DD`（按字符串前缀比较即当天零点起），
+    /// 给 RFC3339 时统一成 UTC 毫秒精度，和 `approval_events.at` 的写法一致。
+    pub since: Option<String>,
     pub limit: i64,
     /// 聚合视图的按天窗口；[`Store::list_audit`] 忽略它。
+    /// `since` 非空时按 `since` 的日期起算，本字段被忽略。
     pub days: i64,
 }
 
@@ -151,10 +156,34 @@ impl AuditFilter {
             action: None,
             subject: None,
             session_id: None,
+            since: None,
             limit,
             days: AUDIT_ROLLUP_DAYS,
         }
     }
+}
+
+/// 把用户给的 `since` 收敛成可以和 `approval_events.at` 直接比较的字符串。
+///
+/// 接受两种写法：
+/// - `YYYY-MM-DD`：保留原样，`at >= 'YYYY-MM-DD'` 等价于「当天 00:00 UTC 起」；
+/// - RFC3339（带 `Z` 或 `+08:00` 时区）：转成 UTC、毫秒精度、`Z` 结尾，
+///   和 [`lumen_core::time::now_iso`] 的落库格式一致。
+///
+/// 其它输入返回 `None`，由 API 层转成 400，而不是静默忽略一个拼错的时间。
+pub fn normalize_since(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.len() == 10
+        && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .map(|date| date.format("%Y-%m-%d").to_string())
+            .is_ok()
+    {
+        return Some(value.to_string());
+    }
+    time::parse_iso(value).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 
 impl Store {
@@ -210,20 +239,17 @@ impl Store {
         Ok(ApprovalEvent { id, ..saved })
     }
 
-    /// 倒序查审计事件。
-    pub async fn list_audit(&self, filter: AuditFilter) -> Result<Vec<ApprovalEvent>> {
+    /// 按 id 查一条审计事件；没有就是 `None`（只读，给「钩子试跑」取样用）。
+    ///
+    /// 0.35.0 起 `kind=tool` 的记录在 `meta.arguments` 里带参数原文，
+    /// 所以一条审批记录能还原成一次真实调用；更早的记录只有工具名。
+    pub async fn audit_event(&self, id: i64) -> Result<Option<ApprovalEvent>> {
         self.call(move |conn| {
-            let (where_sql, mut values) = audit_where(&filter);
-            let mut sql = format!(
+            conn.query_row(
                 "SELECT id, kind, subject, action, actor, at, session_id, note, meta
-                 FROM approval_events{where_sql}"
-            );
-            sql.push_str(" ORDER BY id DESC LIMIT ?");
-            values.push(Value::Integer(filter.limit.clamp(1, AUDIT_RETAIN)));
-
-            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
-            let rows = stmt
-                .query_map(params_from_iter(values), |row| {
+                 FROM approval_events WHERE id = ?1",
+                params![id],
+                |row| {
                     Ok(ApprovalEvent {
                         id: row.get(0)?,
                         kind: row.get(1)?,
@@ -235,13 +261,33 @@ impl Store {
                         note: row.get(7)?,
                         meta: row.get(8)?,
                     })
-                })
-                .map_err(db_err)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(db_err)?);
-            }
-            Ok(out)
+                },
+            )
+            .optional()
+            .map_err(db_err)
+        })
+        .await
+    }
+
+    /// 倒序查审计事件。
+    pub async fn list_audit(&self, filter: AuditFilter) -> Result<Vec<ApprovalEvent>> {
+        self.call(move |conn| {
+            let limit = filter.limit.clamp(1, AUDIT_RETAIN);
+            query_audit(conn, &filter, limit)
+        })
+        .await
+    }
+
+    /// 导出用的查询：最多取 [`AUDIT_RETAIN`] 条，并告诉调用方是否还有更多。
+    ///
+    /// 多查一条（`AUDIT_RETAIN + 1`）来判断截断；只返回前 5000 条，
+    /// 响应头 `x-lumen-truncated: 1` 就是由这里的 bool 决定的。
+    pub async fn export_audit(&self, filter: AuditFilter) -> Result<(Vec<ApprovalEvent>, bool)> {
+        self.call(move |conn| {
+            let mut rows = query_audit(conn, &filter, AUDIT_RETAIN + 1)?;
+            let truncated = rows.len() as i64 > AUDIT_RETAIN;
+            rows.truncate(AUDIT_RETAIN as usize);
+            Ok((rows, truncated))
         })
         .await
     }
@@ -253,13 +299,23 @@ impl Store {
     /// `by_day` 的 `count` 也是过滤后的条数。`filter.days` 只影响按天窗口，
     /// 会被夹到 1..=[`AUDIT_ROLLUP_DAYS_MAX`]。
     pub async fn audit_rollup(&self, filter: AuditFilter) -> Result<AuditRollup> {
-        let days = filter.days.clamp(1, AUDIT_ROLLUP_DAYS_MAX);
-        let dates = date_range(days);
-        let since = dates.first().cloned().unwrap_or_default();
+        let (dates, since_day) = match filter.since.as_deref() {
+            Some(since) => {
+                let dates = since_dates(since);
+                let first = dates.first().cloned().unwrap_or_default();
+                (dates, first)
+            }
+            None => {
+                let days = filter.days.clamp(1, AUDIT_ROLLUP_DAYS_MAX);
+                let dates = date_range(days);
+                let first = dates.first().cloned().unwrap_or_default();
+                (dates, first)
+            }
+        };
         self.call(move |conn| {
             let (where_sql, values) = audit_where(&filter);
             let by_subject = subject_buckets(conn, &where_sql, &values)?;
-            let by_day = daily_counts(conn, &where_sql, &values, &dates, &since)?;
+            let by_day = daily_counts(conn, &where_sql, &values, &dates, &since_day)?;
             let totals = totals(conn, &where_sql, &values)?;
             Ok(AuditRollup {
                 by_subject,
@@ -298,7 +354,44 @@ fn audit_where(filter: &AuditFilter) -> (String, Vec<Value>) {
             values.push(Value::Text(value.clone()));
         }
     }
+    if let Some(since) = &filter.since {
+        sql.push_str(" AND at >= ?");
+        values.push(Value::Text(since.clone()));
+    }
     (sql, values)
+}
+
+/// 按过滤条件倒序取最多 `limit` 条。列表与导出共用同一段 WHERE 和列顺序。
+fn query_audit(conn: &Connection, filter: &AuditFilter, limit: i64) -> Result<Vec<ApprovalEvent>> {
+    let (where_sql, mut values) = audit_where(filter);
+    let mut sql = format!(
+        "SELECT id, kind, subject, action, actor, at, session_id, note, meta
+         FROM approval_events{where_sql}"
+    );
+    sql.push_str(" ORDER BY id DESC LIMIT ?");
+    values.push(Value::Integer(limit));
+
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let rows = stmt
+        .query_map(params_from_iter(values), |row| {
+            Ok(ApprovalEvent {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                subject: row.get(2)?,
+                action: row.get(3)?,
+                actor: row.get(4)?,
+                at: row.get(5)?,
+                session_id: row.get(6)?,
+                note: row.get(7)?,
+                meta: row.get(8)?,
+            })
+        })
+        .map_err(db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(db_err)?);
+    }
+    Ok(out)
 }
 
 /// `by_subject`：一个对象一行，按总动作数倒序，同数按 subject 升序。
@@ -436,6 +529,20 @@ fn date_range(days: i64) -> Vec<String> {
         .collect()
 }
 
+/// `since` 命中的按天窗口：从 `since` 当天到今天（UTC，两端都含）。
+///
+/// 最长仍按 [`AUDIT_ROLLUP_DAYS_MAX`] 截断：一个 2020 年的 `since` 不该让
+/// 柱状图画出两千根柱子；截断只影响按天窗口，按对象与合计仍覆盖完整 `since`。
+fn since_dates(since: &str) -> Vec<String> {
+    let today = chrono::Utc::now().date_naive();
+    let day = since.get(..10).unwrap_or(since);
+    let start = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap_or(today);
+    let earliest = today - chrono::Duration::days(AUDIT_ROLLUP_DAYS_MAX - 1);
+    let start = start.clamp(earliest, today);
+    let days = (today - start).num_days() + 1;
+    date_range(days)
+}
+
 fn trim(conn: &Connection, retain: i64) -> rusqlite::Result<usize> {
     if retain <= 0 {
         return Ok(0);
@@ -445,4 +552,79 @@ fn trim(conn: &Connection, retain: i64) -> rusqlite::Result<usize> {
          WHERE id NOT IN (SELECT id FROM approval_events ORDER BY id DESC LIMIT ?1)",
         params![retain],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    #[test]
+    fn normalizes_date_and_rfc3339_bounds() {
+        assert_eq!(
+            normalize_since(" 2026-11-30 ").as_deref(),
+            Some("2026-11-30")
+        );
+        assert_eq!(
+            normalize_since("2026-11-30T05:06:07+08:00").as_deref(),
+            Some("2026-11-29T21:06:07.000Z")
+        );
+        assert_eq!(
+            normalize_since("2026-11-30T05:06:07.123Z").as_deref(),
+            Some("2026-11-30T05:06:07.123Z")
+        );
+        assert_eq!(normalize_since("2026-02-30"), None);
+        assert_eq!(normalize_since("昨天"), None);
+        assert_eq!(normalize_since(""), None);
+    }
+
+    #[tokio::test]
+    async fn export_is_capped_and_since_filters() {
+        let dir = std::env::temp_dir().join(format!("lumen-audit-export-{}", lumen_core::new_id()));
+        let store = Store::open(dir.join("lumen.db")).unwrap();
+        let total = AUDIT_RETAIN + 1;
+        store
+            .call(move |conn| {
+                conn.execute_batch("BEGIN").map_err(db_err)?;
+                for index in 0..total {
+                    conn.execute(
+                        "INSERT INTO approval_events(kind, subject, action, actor, at)
+                         VALUES ('tool', ?1, 'allow', 'user', '2026-11-30T00:00:00.000Z')",
+                        params![format!("tool-{index}")],
+                    )
+                    .map_err(db_err)?;
+                }
+                conn.execute_batch("COMMIT").map_err(db_err)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (rows, truncated) = store.export_audit(AuditFilter::new(10)).await.unwrap();
+        assert_eq!(
+            rows.len() as i64,
+            AUDIT_RETAIN,
+            "导出上限按 AUDIT_RETAIN 截断"
+        );
+        assert!(truncated, "多出的一条只用来置截断标记，不进结果");
+
+        let mut filter = AuditFilter::new(10);
+        filter.since = normalize_since("2999-01-01");
+        let (rows, truncated) = store.export_audit(filter).await.unwrap();
+        assert!(rows.is_empty());
+        assert!(!truncated);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn since_day_window_is_capped() {
+        let dates = since_dates("2000-01-01T00:00:00.000Z");
+        assert_eq!(dates.len() as i64, AUDIT_ROLLUP_DAYS_MAX);
+        let today = chrono::Utc::now()
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string();
+        assert_eq!(dates.last(), Some(&today));
+        // 未来时间只画今天一根柱子，不出现空窗口。
+        assert_eq!(since_dates("2999-01-01T00:00:00Z").len(), 1);
+    }
 }

@@ -647,7 +647,14 @@ pub fn routes() -> Vec<Route> {
             "POST",
             "/api/plugins/{id}/hooks/{point}/try",
             "plugins",
-            "试跑一次插件钩子（可带 payload，返回 allow/deny、耗时与原始 JSON）",
+            "试跑一次插件钩子（载荷可手填，或取自审计记录 / 会话里的真实调用；返回 allow/deny、来源、脱敏后的载荷预览）",
+            false,
+        ),
+        (
+            "GET",
+            "/api/plugins/hook-calls",
+            "plugins",
+            "某个会话里最近的工具调用清单（供试跑取样，按工具名去重）",
             false,
         ),
         (
@@ -850,6 +857,13 @@ pub fn routes() -> Vec<Route> {
             "/api/audit/summary",
             "approvals",
             "审批日志聚合视图（按对象 / 按天 / 合计）",
+            false,
+        ),
+        (
+            "GET",
+            "/api/audit/export",
+            "approvals",
+            "导出审批日志（json / csv，沿用列表过滤条件，上限 5000 条）",
             false,
         ),
         (

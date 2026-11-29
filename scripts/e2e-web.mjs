@@ -305,7 +305,7 @@ async function attachBrowserEvents(endpoint) {
   return { downloads, behaviorError, close: () => cdp.close() };
 }
 
-// ---------- 十九个页面的断言 ----------
+// ---------- 二十二个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
 // 需要 CDP 事件（下载、文件选择器）或真实交互的页面另带 after({ cdp, downloads })，返回额外断言。
 
@@ -1929,6 +1929,154 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('正文含「知识库」', text.includes('知识库'));
       return { checks };
     })()`,
+  },
+  {
+    // 审批日志（/audit）：0.35.0 的概览 + 新增的时间预设 / 导出 / 跨页跳转。
+    key: 'audit-page',
+    path: '/audit',
+    title: '审批日志 · 时间范围、导出与跳转',
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const shell = document.querySelector('.audit-page .page-inner');
+      const heading = document.querySelector('.audit-hero h1');
+      add('审批日志页骨架与标题', !!shell && clean(heading).includes('谁在什么时候批准了什么'),
+        clean(heading));
+      const kpis = [...document.querySelectorAll('.audit-kpi')];
+      const total = kpis.length ? Number(clean(kpis[0].querySelector('b'))) : NaN;
+      add('KPI 卡显示总记录数字', kpis.length === 5 && total > 0,
+        kpis.length + ' 张 · 总记录 ' + (Number.isFinite(total) ? total : '—'));
+      const chart = document.querySelector('.audit-chart');
+      const trend = document.querySelector('.audit-trend-panel h2');
+      add('14 天趋势柱状图存在', !!chart && !!trend && clean(trend).includes('14 天')
+        && document.querySelectorAll('.audit-chart-bar').length >= 1,
+        clean(trend) + ' · ' + document.querySelectorAll('.audit-chart-bar').length + ' 根柱');
+      const rows = document.querySelectorAll('.audit-table tbody tr');
+      add('按对象聚合表格有行', rows.length >= 1, rows.length + ' 行');
+      const presets = [...document.querySelectorAll('.audit-range .audit-chip')];
+      const labels = presets.map(clean);
+      add('时间预设四个选项齐全', ['最近 1 小时', '最近 24 小时', '最近 7 天', '全部'].every(label => labels.includes(label)),
+        labels.join(' / '));
+      return { checks };
+    })()`,
+    after: async ({ cdp, downloads, behaviorError }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+      // ① 点聚合表第一行：列表要被筛到该对象，chip 与 URL 都要跟上。
+      const before = await evaluate(cdp, "document.querySelectorAll('.audit-list .audit-row').length");
+      const clickedSubject = await evaluate(cdp, `(() => {
+        const row = document.querySelector('.audit-table tbody tr');
+        if (!row) return '';
+        const subject = ((row.querySelector('.audit-table-subject') || {}).textContent || '').trim();
+        const cell = row.querySelectorAll('td')[2];
+        if (cell) cell.click();
+        return subject;
+      })()`);
+      await sleep(1200);
+      const filtered = await evaluate(cdp, `(() => {
+        const chip = document.querySelector('.audit-chip-subject');
+        return {
+          count: document.querySelectorAll('.audit-list .audit-row').length,
+          text: (document.querySelector('.audit-list') || {}).innerText || '',
+          chip: chip ? chip.textContent.trim() : '',
+        };
+      })()`);
+      add('点聚合表行后列表被筛到该对象',
+        !!clickedSubject && (filtered.count !== before || filtered.text.includes(clickedSubject))
+        && filtered.chip.includes(clickedSubject),
+        clickedSubject + ' · ' + before + ' → ' + filtered.count + ' 条');
+
+      // ② 插件记录的 subject 与聚合表都要链到 /plugins?plugin=<冒号前缀>。
+      const links = await evaluate(cdp,
+        "[...document.querySelectorAll('.audit-list a.audit-link, .audit-table a.audit-link')].map(a => a.getAttribute('href') || '')");
+      add('插件记录链接到 /plugins?plugin=netprobe',
+        links.some(href => href.indexOf('/plugins?plugin=netprobe') === 0),
+        links.filter(href => href.startsWith('/plugins')).slice(0, 3).join(' / '));
+
+      // ③ 导出：先开菜单（React 渲染异步，轮询等菜单），再点 CSV，等 Browser.downloadWillBegin。
+      const mark = downloads.length;
+      let menuOpen = false;
+      let csvClicked = false;
+      const trigger = await clickButtonContaining(cdp, '导出');
+      for (let i = 0; i < 20 && !menuOpen; i += 1) {
+        menuOpen = await evaluate(cdp, "!!document.querySelector('.audit-export-menu [role=menuitem]')") === true;
+        if (!menuOpen) await sleep(100);
+      }
+      for (let i = 0; i < 20 && !csvClicked; i += 1) {
+        csvClicked = await clickButtonContaining(cdp, 'CSV') === true;
+        if (!csvClicked) await sleep(100);
+      }
+      let download;
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        download = downloads.slice(mark)
+          .find(item => /^lumen-audit-\d{4}-\d{2}-\d{2}\.(json|csv)$/.test(item.suggestedFilename || ''));
+        if (download) break;
+        await sleep(120);
+      }
+      add('导出按钮触发下载且文件名匹配 lumen-audit-日期.(json|csv)', !!download,
+        download ? download.suggestedFilename
+          : (behaviorError || (trigger ? (csvClicked ? '8 秒内没有 Browser.downloadWillBegin' : '没点到 CSV 菜单项') : '没点到「导出」按钮')));
+
+      // ④ 点「最近 1 小时」：URL 要同步 ?since=，chip 变成当前项。
+      const presetClicked = await clickButtonContaining(cdp, '最近 1 小时');
+      await sleep(900);
+      const preset = await evaluate(cdp, `(() => {
+        const active = [...document.querySelectorAll('.audit-range .audit-chip')]
+          .find(button => button.getAttribute('data-active') === 'true');
+        return { active: active ? active.textContent.trim() : '', search: location.search };
+      })()`);
+      add('点「最近 1 小时」后 URL 同步 ?since= 且预设高亮',
+        !!presetClicked && preset.search.includes('since=') && preset.active === '最近 1 小时',
+        preset.active + ' · ' + preset.search);
+
+      // ⑤ 直接打开 /audit?since=<一小时前>：预设要认出来，而不是落到「全部」。
+      const since = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+      await cdp.send('Page.navigate', { url: keys.base + '/audit?since=' + encodeURIComponent(since) });
+      await sleep(700);
+      await waitForDom(cdp);
+      await sleep(800);
+      const direct = await evaluate(cdp, `(() => {
+        const active = [...document.querySelectorAll('.audit-range .audit-chip')]
+          .find(button => button.getAttribute('data-active') === 'true');
+        return { active: active ? active.textContent.trim() : '', search: location.search };
+      })()`);
+      add('直接打开 /audit?since=… 时「最近 1 小时」预设生效',
+        direct.search.includes('since=') && direct.active === '最近 1 小时', direct.active + ' · ' + direct.search);
+
+      // ⑥ 插件链接的目标页要真的按 ?plugin= 选中对应插件（不只是 href 长得对）。
+      await cdp.send('Page.navigate', { url: keys.base + '/plugins?plugin=netprobe' });
+      await sleep(700);
+      await waitForDom(cdp);
+      let activePlugin = '';
+      for (let i = 0; i < 20; i += 1) {
+        activePlugin = await evaluate(cdp,
+          "((document.querySelector('.plugins-item.is-active') || {}).textContent || '').replace(/\\s+/g, ' ').trim()");
+        if (activePlugin.includes('Net Probe')) break;
+        await sleep(150);
+      }
+      add('审计页插件链接目标 /plugins?plugin=netprobe 真的选中 netprobe',
+        activePlugin.includes('Net Probe'), activePlugin || '没有选中的插件');
+
+      // ⑦ 回到全部并重新展开菜单：主流程在 after 之后截图，截到的是「预设 + 菜单 + 表格」。
+      await cdp.send('Page.navigate', { url: keys.base + '/audit' });
+      await sleep(700);
+      await waitForDom(cdp);
+      await sleep(700);
+      await clickButtonContaining(cdp, '导出');
+      let finalMenu = false;
+      for (let i = 0; i < 20 && !finalMenu; i += 1) {
+        finalMenu = await evaluate(cdp,
+          "!!document.querySelector('.audit-export-menu') && document.querySelectorAll('.audit-export-menu [role=menuitem]').length === 2") === true;
+        if (!finalMenu) await sleep(100);
+      }
+      add('导出菜单含 JSON / CSV 两项并保持展开供截图', finalMenu);
+      return checks;
+    },
   },
 ];
 

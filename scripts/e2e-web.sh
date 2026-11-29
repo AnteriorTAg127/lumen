@@ -474,6 +474,24 @@ printf '%s' "$PROBE_GRAPH" | json '["graphmissing", "nosuch >=1.0.0"] in d["miss
   && ok "GET /plugins/graph 的 missing 含 graphmissing → nosuch >=1.0.0" \
   || die "依赖图的 missing 不对：$(printf '%s' "$PROBE_GRAPH" | json 'd["missing"]')"
 
+# 审批日志播种：netprobe 声明 http + time，http 是高风险能力、首次加载默认 pending。
+# 走真实的授权接口 grant → revoke → grant，状态每次都真的变，因此恰好落三条
+# netprobe:http 事件（set_grant 只在状态变化时写审计，重复授权不会多写）。
+curl -fsS -X POST "$BASE/plugins/netprobe/grants" -H 'content-type: application/json' \
+  --data-binary '{"capability":"http","grant":true}' >"$DATA_DIR/grant-1.json"
+curl -fsS -X POST "$BASE/plugins/netprobe/grants" -H 'content-type: application/json' \
+  --data-binary '{"capability":"http","grant":false}' >"$DATA_DIR/grant-2.json"
+curl -fsS -X POST "$BASE/plugins/netprobe/grants" -H 'content-type: application/json' \
+  --data-binary '{"capability":"http","grant":true}' >"$DATA_DIR/grant-3.json"
+AUDIT_HTTP=$(curl -fsS "$BASE/audit?kind=plugin&subject=netprobe%3Ahttp&limit=10")
+printf '%s' "$AUDIT_HTTP" | json 'len(d) == 3 and [r["action"] for r in d] == ["grant", "revoke", "grant"]' | grep -q True \
+  && ok "审计播种：netprobe:http 有 grant → revoke → grant 三条真实事件" \
+  || die "审计播种失败：$(printf '%s' "$AUDIT_HTTP" | json '[(r["action"], r["note"]) for r in d]')"
+AUDIT_SUM=$(curl -fsS "$BASE/audit/summary?kind=plugin&subject=netprobe%3Ahttp&days=1")
+printf '%s' "$AUDIT_SUM" | json 'd["totals"]["total"] == 3 and d["totals"]["grant"] == 2 and d["totals"]["revoke"] == 1' | grep -q True \
+  && ok "审计播种：summary 合计 3（grant 2 / revoke 1）" \
+  || die "审计 summary 不对：$(printf '%s' "$AUDIT_SUM" | json 'd["totals"]')"
+
 # 密钥字段写成固定字面量：插件页桥的探针要断言「宿主只回 hasValue、绝不明文」，
 # 所以这个值必须可预期（页面脚本里也硬编码同一串）。把入口的 mode 一起写，顺带证明多字段保存。
 curl -fsS -X PUT "$BASE/plugins/e2edemo/config" -H 'content-type: application/json' \

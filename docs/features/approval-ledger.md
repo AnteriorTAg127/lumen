@@ -106,11 +106,12 @@ WHERE id NOT IN (SELECT id FROM approval_events ORDER BY id DESC LIMIT 5000);
 
 ## 只读接口
 
-`GET /api/audit?kind=&subject=&sessionId=&limit=`
+`GET /api/audit?kind=&subject=&sessionId=&since=&limit=`
 
 - `kind`：`tool` / `plugin`，其它值 400；
 - `subject`：精确匹配工具名或 `<pluginId>:<capability>`；
 - `sessionId`：工具审批的会话过滤；
+- `since`：时间下界，RFC3339 或 `YYYY-MM-DD`；SQL 里是 `at >= ?`；
 - `limit`：默认 100，上限 500，按 `id DESC` 倒序。
 
 返回 `ApprovalEvent` 数组，字段与库一致（camelCase）。
@@ -121,10 +122,11 @@ WHERE id NOT IN (SELECT id FROM approval_events ORDER BY id DESC LIMIT 5000);
 列表只能一条条看，回答不了「哪个插件申请过最多授权」「哪个工具最常被拒绝」
 「最近 7 天批了多少次」。聚合接口把这三个问题一次算完：
 
-`GET /api/audit/summary?kind=&subject=&sessionId=&days=`
+`GET /api/audit/summary?kind=&subject=&sessionId=&since=&days=`
 
-- 过滤条件与 `GET /api/audit` 同一套（`kind` / `subject` / `sessionId` 都是可选 AND）；
+- 过滤条件与 `GET /api/audit` 同一套（`kind` / `subject` / `sessionId` / `since` 都是可选 AND）；
 - `days` 只缩**按天**窗口，默认 14、范围 1–90，不影响按对象与合计；
+- `since` 也缩按天窗口，从 `since` 当天补到今天（最多 90 天）；**同时给 `since` 与 `days` 时以 `since` 为准**，`days` 被忽略；
 - 返回 `{ bySubject, byDay, totals }`，字段 camelCase，与 CLI 的 `--summary --json` 同形。
 
 三条 SQL 共用同一个 `WHERE` 片段（`audit_where` 生成，参数顺序固定）：
@@ -140,7 +142,7 @@ SELECT subject, MAX(kind),
        SUM(CASE WHEN action = 'auto'   THEN 1 ELSE 0 END) AS auto,
        MAX(at) AS last_at
 FROM approval_events
-WHERE 1 = 1 /* AND kind = ? AND action = ? AND subject = ? AND session_id = ? */
+WHERE 1 = 1 /* AND kind = ? AND action = ? AND subject = ? AND session_id = ? AND at >= ? */
 GROUP BY subject
 ORDER BY COUNT(*) DESC, subject ASC
 LIMIT 100;
@@ -193,12 +195,67 @@ lumen audit --summary --days 7 --json
 - 顶部概览：总数 / 允许 / 拒绝 / 授权 / 撤销五张 KPI 卡，14 天柱状图（拒绝用红色叠一层），
   以及按对象表格；点表格行会把下面的列表过滤到该 `subject`，再点一次取消；
 - kind chip（全部 / 工具 / 插件）+ 会话输入框；
-- 列表六列：时间、类型、动作徽标、对象、会话、备注；
+- 时间预设：最近 1 小时 / 24 小时 / 7 天 / 全部，写进 `?since=`，可直接分享 `/audit?since=…`；
+- 导出：JSON / CSV 两个菜单项，沿用当前类型、对象、会话与时间过滤；
+- 列表六列：时间、类型、动作徽标、对象、会话、备注；插件对象链到 `/plugins?plugin=<pluginId>`，
+  工具有会话时链到 `/?session=<sessionId>`；
 - 动作颜色：`allow` 绿、`deny` 红、`always` 蓝，`grant` / `revoke` / `auto` 灰；
 - 空态：「还没有记录：工具审批与插件授权会出现在这里」；
 - 「加载更多」每次 +100，上限 500。
 
 侧栏入口在「回合轨迹」之后，图标 `ScrollText`。
+
+## 时间范围、导出与跳转
+
+### 时间范围
+
+`since` 同时接受两种写法：`YYYY-MM-DD`（按 UTC 当天零点）与 RFC3339
+（`2026-11-30T03:00:00Z`，带 `+08:00` 偏移也可以）。RFC3339 会归一成
+UTC 毫秒精度再拼进 `at >= ?`；日期保留 `YYYY-MM-DD`，靠 `at` 的 ISO 前缀
+等价于当天零点。非法值返回 400，不会静默忽略。
+
+`since` 与 `days` 同时出现时**以 `since` 为准**：列表接口本来就不用 `days`；
+聚合接口改为从 `since` 的日期补到今天（最多 90 天），`days` 不再参与。
+这样直接分享 `/audit?since=2026-11-30T03:00:00Z` 时，KPI、按对象表格与按天柱状
+用的是同一个时间下界，不会出现「总数按 `days`、柱子按 `since`」的错位。按天柱状
+最多 90 天；`since` 比 90 天更早时，合计与按对象仍覆盖 `since` 之后的全部记录，
+柱子只画最近 90 天。
+
+前端四个预设只是 `since` 的快捷方式：`最近 1 小时` / `24 小时` / `7 天` 用
+`new Date(Date.now() - ms).toISOString()`，`全部` 删除参数。页面加载时从 URL
+读 `?since=`，并用 10 分钟容差反推当前预设；从 URL 直接打开
+`/audit?since=2026-11-30T03:00:00Z` 会落在对应预设；超出 10 分钟容差时显示「自定义」。
+切换预设用 `history.replaceState` 同步 URL，不新增历史记录。
+
+### 导出
+
+`GET /api/audit/export?format=json|csv` 沿用列表的全部过滤条件
+（`kind` / `action` / `subject` / `sessionId` / `since`），上限是 `AUDIT_RETAIN`
+（5000 条）：
+
+- `format=json`：`{ generatedAt, filter, items }`，`filter` 回显实际使用的过滤条件，
+  便于把导出文件与页面状态对上；
+- `format=csv`：列为 `at,kind,subject,action,actor,sessionId,note`，行尾 CRLF、
+  字段按 RFC 4180 转义；**正文以 UTF-8 BOM（`EF BB BF`）开头**，否则 Excel
+  会按系统代码页打开，中文备注变乱码；
+- 超过 5000 条时截断到最新 5000 条，并带响应头 `x-lumen-truncated: 1`；
+  未截断时该头不出现（不是 `0`），避免调用方把「恰好 5000 条」误判成有更多；
+- 其他 `format` 返回 400。
+
+前端「导出」菜单先取 Blob，再用临时 `<a download>` 触发下载，文件名
+`lumen-audit-YYYY-MM-DD.json|csv`（日期取 UTC，与响应头里的文件名一致）。截断时
+页面提示「已导出 CSV：超过 5000 条，只含最近 5000 条」。
+
+### 跳转
+
+- `kind=plugin` 的 `subject` 形如 `netdemo:http`，取冒号前的插件 id，链到
+  `/plugins?plugin=netdemo`；`/plugins` 在插件清单加载完成后按 URL 精确选中，
+  插件已被卸载则退回第一个。聚合表格里的对象同样可点。
+- `kind=tool` 且 `sessionId` 非空时，链到 `/?session=<id>`。聊天页的
+  `useSessions` 初始化时就读 `?session=`，打开即可继续该会话；没有走
+  `/traces`，因为审批发生在聊天流程里，跳到轨迹页只能看记录、不能继续对话，
+  而且没有对应 trace 的会话会落到空态。页面的对象筛选仍保留
+  `/audit?subject=<subject>`，点非插件对象时可回到本页过滤。
 
 ## 测试
 
@@ -206,7 +263,11 @@ lumen audit --summary --days 7 --json
   裁剪逻辑（用 3 条验证，不真写 5000 条）；
 - `crates/lumen-agent/tests/`：拒绝一次工具调用后能查到 `kind=tool, action=deny`；
 - `crates/lumen-store/tests/audit.rs` 续：按对象聚合与排序、by_day 补 0、action 过滤同时影响 by_day；
-- `crates/lumen-api/tests/`：`GET /api/audit` 的 kind / sessionId 过滤；`GET /api/audit/summary` 字段齐全；
+- `crates/lumen-api/tests/`：`GET /api/audit` 的 kind / sessionId / since 过滤；
+  `GET /api/audit/summary` 字段齐全且 since 覆盖 days；`/api/audit/export` 的 BOM、
+  CRLF、JSON 形状、过滤条件回显与 400；
+- `scripts/e2e-web.sh`：真实授权 grant → revoke → grant 播种三条事件，并核对列表与聚合；
+  `scripts/e2e-web.mjs` 的 `audit-page` 组验证预设、URL、表格筛选、跳转与下载；
 - `scripts/smoke.sh`：初始为空、插件授权后能查到 `grant`、`?kind=plugin` 生效。
 
 ## 回滚

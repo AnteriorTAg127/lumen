@@ -101,3 +101,21 @@
   .audit-row { grid-template-columns: 120px 72px 84px minmax(0, 1fr); }
   .audit-session, .audit-note { display: none; }
 }
+/* 时间预设 + 导出菜单：菜单挂在按钮下方，不推开页头高度。 */
+.audit-hero-actions { display: flex; align-items: center; gap: 8px; }
+.audit-export { position: relative; }
+.audit-export-trigger { gap: 6px; }
+.audit-export-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 6; display: grid; min-width: 214px; padding: 5px; background: var(--surface); border: 1px solid var(--line); border-radius: 11px; box-shadow: var(--shadow-lg, var(--shadow)); }
+.audit-export-menu button { display: grid; gap: 1px; padding: 8px 10px; color: var(--body); background: transparent; border: 0; border-radius: 8px; font: inherit; font-size: 12.5px; font-weight: 650; text-align: left; cursor: pointer; }
+.audit-export-menu button:hover { background: var(--surface-hover); }
+.audit-export-menu small { color: var(--dim); font-size: 10.5px; font-weight: 400; }
+.audit-notice { margin: 0; padding: 8px 12px; color: var(--muted); background: var(--field); border: 1px solid var(--line); border-radius: 10px; font-size: 12.5px; }
+
+.audit-range { display: inline-flex; align-items: center; gap: 2px; padding: 3px; background: var(--field); border: 1px solid var(--soft-line); border-radius: 10px; }
+.audit-range-label { padding: 0 7px; color: var(--dim); font-size: 10.5px; font-weight: 600; white-space: nowrap; }
+.audit-chip-custom { max-width: 240px; overflow: hidden; font-family: var(--mono); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+
+.audit-link { color: inherit; text-decoration: none; border-bottom: 1px dotted color-mix(in oklab, currentColor 45%, transparent); }
+.audit-table-subject .audit-link,
+.audit-subject .audit-link { text-decoration: underline dotted color-mix(in oklab, var(--accent) 65%, transparent); text-underline-offset: 3px; border-bottom: 0; }
+.audit-link:hover { color: var(--accent); border-bottom-color: var(--accent); }

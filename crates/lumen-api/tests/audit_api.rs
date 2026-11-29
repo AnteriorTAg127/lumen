@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::Router;
 use serde_json::Value;
 use tower::ServiceExt;
@@ -70,6 +70,20 @@ async fn get(app: &Router, uri: &str) -> (StatusCode, Value) {
     let status = response.status();
     let raw = to_bytes(response.into_body(), 1_000_000).await.unwrap();
     (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+}
+
+async fn get_raw(app: &Router, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let raw = to_bytes(response.into_body(), 8_000_000).await.unwrap();
+    (status, headers, raw.to_vec())
 }
 
 fn rows(value: &Value) -> &Vec<Value> {
@@ -260,4 +274,137 @@ async fn audit_summary_exposes_rollup_fields() {
 
     let (status, _) = get(&app, "/api/audit/summary?kind=user").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "kind 只接受 tool/plugin");
+}
+
+#[tokio::test]
+async fn audit_since_bounds_list_and_summary() {
+    let (_dir, app, store) = fixture().await;
+    for (kind, subject, action) in [
+        ("tool", "fs_write", "allow"),
+        ("tool", "shell", "deny"),
+        ("plugin", "demo:http", "grant"),
+    ] {
+        store
+            .record_audit(NewAuditEvent::new(kind, subject, action))
+            .await
+            .unwrap();
+    }
+
+    // 未来时间：没有记录；日期与 RFC3339 都认。
+    let (status, empty) = get(&app, "/api/audit?since=2999-01-01T00:00:00Z").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(rows(&empty).is_empty());
+
+    let (status, all) = get(&app, "/api/audit?since=2000-01-01").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rows(&all).len(), 3);
+
+    let (status, all) = get(&app, "/api/audit?since=2000-01-01T00:00:00%2B08:00").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rows(&all).len(), 3, "带时区的 RFC3339 归一成 UTC 后比较");
+
+    let (status, _) = get(&app, "/api/audit?since=2026-02-30").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "不存在的日期不静默忽略");
+    let (status, _) = get(&app, "/api/audit?since=昨天").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // since 与 days 同时给：按天窗口从 since 起算，并从 1–90 天夹紧。
+    let (status, rollup) = get(&app, "/api/audit/summary?since=2000-01-01&days=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rollup["totals"]["total"], 3);
+    assert_eq!(
+        rollup["byDay"].as_array().unwrap().len(),
+        90,
+        "since 优先于 days，2000 年起的窗口被夹到 90 天"
+    );
+
+    let (status, future) = get(&app, "/api/audit/summary?since=2999-01-01T00:00:00Z").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(future["totals"]["total"], 0);
+    assert_eq!(
+        future["byDay"].as_array().unwrap().len(),
+        1,
+        "未来只画今天一根 0 柱"
+    );
+}
+
+#[tokio::test]
+async fn audit_export_json_and_csv_keep_filter_and_bom() {
+    let (_dir, app, store) = fixture().await;
+    let mut event = NewAuditEvent::new("plugin", "demo:http", "grant").note("页面授权,\"含逗号\"");
+    event = event.meta(r#"{"pluginId":"demo","capability":"http","source":"api"}"#);
+    store.record_audit(event).await.unwrap();
+    store
+        .record_audit(
+            NewAuditEvent::new("tool", "shell", "deny")
+                .session("sess-a")
+                .note("拒绝"),
+        )
+        .await
+        .unwrap();
+
+    let (status, headers, raw) = get_raw(&app, "/api/audit/export?format=json").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("application/json"));
+    assert!(
+        headers.get("x-lumen-truncated").is_none(),
+        "未超 5000 条不带截断头"
+    );
+    let payload: Value = serde_json::from_slice(&raw).unwrap();
+    assert!(payload["generatedAt"].as_str().unwrap().ends_with('Z'));
+    assert!(payload["filter"]["since"].is_null());
+    assert_eq!(payload["items"].as_array().unwrap().len(), 2);
+    assert_eq!(payload["items"][0]["subject"], "shell", "导出沿用倒序");
+
+    let uri = "/api/audit/export?format=json&since=2999-01-01&kind=plugin";
+    let (status, _headers, raw) = get_raw(&app, uri).await;
+    assert_eq!(status, StatusCode::OK);
+    let payload: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(payload["filter"]["since"], "2999-01-01");
+    assert_eq!(payload["filter"]["kind"], "plugin");
+    assert!(payload["items"].as_array().unwrap().is_empty());
+
+    let uri = "/api/audit/export?format=csv&kind=plugin&subject=demo%3Ahttp";
+    let (status, headers, raw) = get_raw(&app, uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/csv"));
+    assert!(headers.get("x-lumen-truncated").is_none());
+    assert!(
+        raw.starts_with(b"\xEF\xBB\xBFat,kind,subject,action,actor,sessionId,note\r\n"),
+        "CSV 首行必须是 BOM + 表头"
+    );
+    let body = String::from_utf8(raw).unwrap();
+    let mut lines = body.split("\r\n");
+    assert_eq!(
+        lines.next().unwrap(),
+        "\u{feff}at,kind,subject,action,actor,sessionId,note"
+    );
+    let row = lines.next().unwrap();
+    assert!(
+        row.starts_with("2026-") || row.starts_with("20"),
+        "第一列是 at：{row}"
+    );
+    assert!(row.contains("plugin,demo:http,grant,user,,\"页面授权,\"\"含逗号\"\"\""));
+    assert_eq!(lines.next(), Some(""), "正文以 CRLF 收尾");
+
+    let (status, headers, raw) =
+        get_raw(&app, "/api/audit/export?format=csv&since=2999-01-01").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get("x-lumen-truncated").is_none());
+    assert_eq!(
+        String::from_utf8(raw).unwrap(),
+        "\u{feff}at,kind,subject,action,actor,sessionId,note\r\n",
+        "没有记录时仍给表头，Excel 打开不是空文件"
+    );
+
+    let (status, _headers, _raw) = get_raw(&app, "/api/audit/export?format=xml").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _headers, _raw) = get_raw(&app, "/api/audit/export?format=csv&kind=user").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "导出和列表共用 kind 校验");
 }
