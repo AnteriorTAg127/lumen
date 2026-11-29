@@ -28,6 +28,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/sync/bundles/{id}/download", get(download))
         .route("/sync/conflicts", get(list_conflicts))
         .route("/sync/conflicts/{id}/resolve", post(resolve_conflict))
+        .route("/sync/conflicts/{id}/apply", post(apply_conflict))
         .route("/sync/push", post(push))
         .route("/sync/plugin-state/export", post(plugin_export))
         .route("/sync/plugin-state/import", post(plugin_import))
@@ -199,6 +200,22 @@ async fn resolve_conflict(
         .resolve_sync_conflict(&id, &body.resolution)
         .await?;
     Ok(Json(conflict))
+}
+
+/// 插件状态冲突的裁决：改冲突状态，`remote` 时同时把配置写回本机。
+///
+/// 与 `/resolve` 的区别：`/resolve` 只标记状态（任何实体都能用），这条只服务
+/// `entity = "plugin"` 的冲突，会真的落盘，因此单独开一条而不是改旧语义。
+async fn apply_conflict(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<ResolveBody>,
+) -> ApiResult<Json<Value>> {
+    let result = state
+        .sync
+        .resolve_plugin_conflict(&state.plugins, &id, &body.resolution)
+        .await?;
+    Ok(Json(result))
 }
 
 // ---------------------------------------------------------------------------

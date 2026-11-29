@@ -5,7 +5,9 @@
 //! 2. 密钥：`includeSecrets=false` 时密文与明文里都没有密钥，`redacted` 记下键名；
 //! 3. 未知 `kind`：报「不认识的同步包类型」；
 //! 4. 兼容：`LMNSYNC1` + `lumen-sync-v1` 的老会话包仍能 `import()`，且不会被误判成 plugin-state；
-//! 5. 未安装插件进 `skipped`，`dryRun` 不落盘。
+//! 5. 未安装插件进 `skipped`，`dryRun` 不落盘；
+//! 6. 覆盖即冲突：导入真的改了本机值就写一条 `entity: "plugin"` 的冲突（密钥占位），
+//!    裁决 `local` 不动值、`remote` 按包里的值写回，`••••` 永不写回。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,6 +20,7 @@ use lumen_agent::sync::{
     SyncService,
 };
 use lumen_core::config::AppConfig;
+use lumen_core::models::devices::SyncConflict;
 use lumen_core::models::Session;
 use lumen_plugins::manifest::{load_values, save_values, PluginManifest};
 use lumen_plugins::PluginHost;
@@ -30,6 +33,7 @@ use lumen_store::Store;
 /// 一个测试一个临时目录，Drop 时清理。
 struct TestEnv {
     dir: PathBuf,
+    store: Store,
     host: Arc<PluginHost>,
     sync: Arc<SyncService>,
     data_dir: PathBuf,
@@ -50,9 +54,10 @@ impl TestEnv {
         let config = AppConfig::resolve(Some(dir.join("data")), None).expect("构造配置");
         let data_dir = config.data_dir.clone();
         let host = PluginHost::new(store.clone(), config.clone()).expect("构造 PluginHost");
-        let sync = SyncService::new(Arc::new(store), Arc::new(config));
+        let sync = SyncService::new(Arc::new(store.clone()), Arc::new(config));
         Self {
             dir,
+            store,
             host,
             sync,
             data_dir,
@@ -444,6 +449,256 @@ async fn missing_plugins_are_skipped_and_dry_run_changes_nothing() {
         "正式导入才写入"
     );
     assert_eq!(env.config("cfg")["retries"], json!(7));
+}
+
+// ---------------------------------------------------------------------------
+// 6. 覆盖即冲突
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn overwrite_writes_plugin_conflict_with_masked_secrets() {
+    let env = TestEnv::new("conflict");
+    env.seed_plugin("cfg").await;
+    env.seed_config(
+        "cfg",
+        json!({ "endpoint": "http://a.local", "token": "tk-local", "retries": 5 }),
+    );
+
+    let sealed = seal_payload(
+        &env.sync,
+        &json!({
+            "schema": 2,
+            "kind": "plugin-state",
+            "plugins": [{
+                "id": "cfg",
+                "version": "0.1.0",
+                "enabled": false,
+                "config": { "endpoint": "http://b.local" },
+                "redacted": ["token"],
+            }],
+        }),
+    );
+
+    let report = env
+        .sync
+        .import_plugin_state(&env.host, &sealed, false)
+        .await
+        .expect("导入插件状态");
+    assert_eq!(report.conflicts, 1, "覆盖了本机配置就该留一条冲突");
+
+    let pending = env
+        .store
+        .list_sync_conflicts(None, true)
+        .await
+        .expect("列冲突");
+    assert_eq!(pending.len(), 1);
+    let row = &pending[0];
+    assert_eq!(row.entity, "plugin");
+    assert_eq!(row.entity_id, "cfg");
+    assert_eq!(row.session_id, "", "插件冲突不属于任何会话");
+    assert_eq!(row.resolution, "pending");
+    assert!(row.resolved_at.is_none());
+
+    let local = &row.local;
+    assert_eq!(local["enabled"], json!(true), "local 是导入前的启用状态");
+    assert_eq!(local["config"]["endpoint"], json!("http://a.local"));
+    assert_eq!(local["config"]["retries"], json!(5));
+    assert_eq!(
+        local["config"]["token"],
+        json!("••••"),
+        "冲突行进协作页给人看，密钥必须占位"
+    );
+    let remote = &row.remote;
+    assert_eq!(remote["enabled"], json!(false), "remote 是包里要求的停用");
+    assert_eq!(remote["config"]["endpoint"], json!("http://b.local"));
+    assert!(
+        remote["config"].get("token").is_none(),
+        "导出侧挖掉的密钥不会随包回来：{:?}",
+        remote["config"]
+    );
+
+    // 再导一次同样的包：值已经一致，不该再产生冲突。
+    let again = env
+        .sync
+        .import_plugin_state(&env.host, &sealed, false)
+        .await
+        .expect("重复导入");
+    assert_eq!(again.conflicts, 0, "值没变就不记冲突");
+    assert_eq!(
+        env.store
+            .list_sync_conflicts(None, true)
+            .await
+            .expect("列冲突")
+            .len(),
+        1,
+        "冲突行不该重复"
+    );
+}
+
+#[tokio::test]
+async fn resolve_plugin_conflict_rolls_back_only_on_remote() {
+    let env = TestEnv::new("resolve-conflict");
+    env.seed_plugin("cfg").await;
+    env.seed_config(
+        "cfg",
+        json!({ "endpoint": "http://a.local", "token": "tk-local", "retries": 5 }),
+    );
+
+    let sealed = seal_payload(
+        &env.sync,
+        &json!({
+            "schema": 2,
+            "kind": "plugin-state",
+            "plugins": [{
+                "id": "cfg",
+                "version": "0.1.0",
+                "enabled": false,
+                "config": { "endpoint": "http://b.local", "retries": 9 },
+                "redacted": [],
+            }],
+        }),
+    );
+    let report = env
+        .sync
+        .import_plugin_state(&env.host, &sealed, false)
+        .await
+        .expect("导入插件状态");
+    assert_eq!(report.conflicts, 1);
+    let conflict = env
+        .store
+        .list_sync_conflicts(None, true)
+        .await
+        .expect("列冲突")
+        .remove(0);
+
+    // local：只标状态，本机一个字节都不动。
+    let out = env
+        .sync
+        .resolve_plugin_conflict(&env.host, &conflict.id, "local")
+        .await
+        .expect("裁决 local");
+    assert_eq!(out["id"], json!(conflict.id.clone()));
+    assert_eq!(out["resolution"], json!("local"));
+    assert_eq!(out["applied"], json!(false), "local 不落盘");
+    assert_eq!(
+        env.config("cfg")["endpoint"],
+        json!("http://b.local"),
+        "local 保留导入后的值"
+    );
+    assert!(
+        !env.host.get("cfg").await.expect("读插件").enabled,
+        "启用状态也不动"
+    );
+    assert!(
+        env.store
+            .list_sync_conflicts(None, true)
+            .await
+            .expect("列冲突")
+            .is_empty(),
+        "裁决后不再是 pending"
+    );
+
+    // 人在这期间又改了本机配置：再导一次会留下第二条冲突。
+    env.seed_config(
+        "cfg",
+        json!({ "endpoint": "http://drifted.local", "token": "tk-local", "retries": 1 }),
+    );
+    env.host.set_enabled("cfg", true).await.expect("重新启用");
+    let again = env
+        .sync
+        .import_plugin_state(&env.host, &sealed, false)
+        .await
+        .expect("再导入");
+    assert_eq!(again.conflicts, 1);
+    let conflict = env
+        .store
+        .list_sync_conflicts(None, true)
+        .await
+        .expect("列冲突")
+        .remove(0);
+    assert_eq!(
+        conflict.local["config"]["endpoint"],
+        json!("http://drifted.local")
+    );
+    assert_eq!(
+        env.config("cfg")["endpoint"],
+        json!("http://b.local"),
+        "这次导入又把值写成包里的那份"
+    );
+
+    // 冲突还挂着，人又在本地改了值：此时选「对方」要把包里的值再盖一次。
+    env.seed_config(
+        "cfg",
+        json!({ "endpoint": "http://drifted.again", "token": "tk-local", "retries": 2 }),
+    );
+    env.host.set_enabled("cfg", true).await.expect("重新启用");
+
+    // remote：按包里的值写回。
+    let out = env
+        .sync
+        .resolve_plugin_conflict(&env.host, &conflict.id, "remote")
+        .await
+        .expect("裁决 remote");
+    assert_eq!(out["resolution"], json!("remote"));
+    assert_eq!(out["applied"], json!(true), "remote 要真的写回本机");
+    let values = env.config("cfg");
+    assert_eq!(values["endpoint"], json!("http://b.local"));
+    assert_eq!(values["retries"], json!(9));
+    assert_eq!(values["token"], json!("tk-local"), "包里没提的键保留本机值");
+    assert!(
+        !env.host.get("cfg").await.expect("读插件").enabled,
+        "启用状态按包里回滚"
+    );
+
+    // 占位值绝不写回：remote 里带 `••••` 的键保留本机当前值。
+    let manual = SyncConflict {
+        id: lumen_store::devices::new_conflict_id(),
+        session_id: String::new(),
+        entity: "plugin".into(),
+        entity_id: "cfg".into(),
+        local: json!({ "enabled": false, "config": {} }),
+        remote: json!({ "enabled": false, "config": { "token": "••••", "retries": 4 } }),
+        resolution: "pending".into(),
+        created_at: lumen_core::time::now_iso(),
+        resolved_at: None,
+    };
+    env.store
+        .insert_sync_conflict(&manual)
+        .await
+        .expect("塞冲突");
+    let out = env
+        .sync
+        .resolve_plugin_conflict(&env.host, &manual.id, "remote")
+        .await
+        .expect("裁决带占位值的冲突");
+    assert_eq!(out["applied"], json!(true), "retries 变了要写回");
+    let values = env.config("cfg");
+    assert_eq!(values["token"], json!("tk-local"), "•••• 绝不能写进配置");
+    assert_eq!(values["retries"], json!(4));
+
+    // 非插件冲突不许走这条路：文案要指回 /resolve。
+    let message = SyncConflict {
+        id: lumen_store::devices::new_conflict_id(),
+        session_id: String::new(),
+        entity: "message".into(),
+        entity_id: "seq:1".into(),
+        local: json!({}),
+        remote: json!({}),
+        resolution: "pending".into(),
+        created_at: lumen_core::time::now_iso(),
+        resolved_at: None,
+    };
+    env.store
+        .insert_sync_conflict(&message)
+        .await
+        .expect("塞冲突");
+    let err = env
+        .sync
+        .resolve_plugin_conflict(&env.host, &message.id, "remote")
+        .await
+        .expect_err("会话冲突不该走插件裁决");
+    assert_eq!(err.code(), "bad_request");
+    assert!(err.to_string().contains("/resolve"), "{err}");
 }
 
 /// 编译期检查：导出结构体的字段名走 camelCase（前端按这些键读）。

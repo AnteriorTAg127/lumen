@@ -14,6 +14,7 @@ import type { PluginBundle, PluginImportReport,
   StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
 } from './types';
+import type { ConflictApplyResult, ConflictResolution } from './types.collab';
 
 const base = '/api';
 const explicitMock = import.meta.env.VITE_MOCK === '1' || demoRequested;
@@ -83,6 +84,15 @@ export const post = <T,>(route: string, body?: unknown) => json<T>('POST', route
 export const patch = <T,>(route: string, body: unknown) => json<T>('PATCH', route, body);
 export const del = <T,>(route: string) => json<T>('DELETE', route);
 export const put = <T,>(route: string, body: unknown) => json<T>('PUT', route, body);
+
+/**
+ * 裁决一条插件状态冲突（协作页的「保留本机 / 用对方」）。
+ *
+ * 与 `POST /sync/conflicts/{id}/resolve` 的区别：`remote` 会把包里那份配置与启用状态
+ * 真的写回本机（密钥占位 `••••` 不会写），`local` 只把冲突标成已处理、本机值不动。
+ */
+export const applySyncConflict = (id: string, resolution: ConflictResolution) =>
+  post<ConflictApplyResult>(`/sync/conflicts/${segment(id)}/apply`, { resolution });
 
 function getMode(): Promise<Mode> {
   if (explicitMock) return Promise.resolve('mock');

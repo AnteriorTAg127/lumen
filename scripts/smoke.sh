@@ -213,6 +213,18 @@ check "$(base64 -d "$SYNC_PKG" 2>/dev/null | head -c 8)" "LMNSYNC2" "CLI 导出�
 check "$(grep -c 'sk-cli' "$SYNC_PKG")" "0" "同步包默认抹掉密钥"
 check "$("$BIN" plugin sync import "$SYNC_PKG" --dry-run --data-dir "$DATA_DIR" 2>/dev/null | grep -c '配置')" "1" "CLI 导入同步包（试运行）"
 check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/plugin-state/export" -H 'content-type: application/json' -d '{"includeSecrets":false}' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(len(d["sealedBase64"])>100 and d["redacted"])' | grep -c 'api_key')" "1" "接口导出同步包并标注被抹字段"
+# 插件状态覆盖 → 冲突 → 裁决（0.20.0）：覆盖本机配置时留一条 entity=plugin 的待裁决
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/plugins/cfgdemo/config" -H 'content-type: application/json' -d '{"values":{"mode":"fast"}}' >/dev/null
+CONFLICT_PKG=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/plugin-state/export" -H 'content-type: application/json' -d '{"includeSecrets":false}' | json 'd["sealedBase64"]')
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/plugins/cfgdemo/config" -H 'content-type: application/json' -d '{"values":{"mode":"thorough"}}' >/dev/null
+CONFLICTS_N=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/plugin-state/import" -H 'content-type: application/json' -d "{\"sealedBase64\":\"$CONFLICT_PKG\"}" | json 'd["conflicts"]')
+check "$CONFLICTS_N" "1" "插件状态覆盖记下一条冲突"
+CONFLICT_ID=$(curl -fsS "${AUTH[@]}" "$BASE/sync/conflicts?pendingOnly=true" | json 'next((c["id"] for c in d if c["entity"] == "plugin" and c["entityId"] == "cfgdemo"), "")')
+check "$([[ -n "$CONFLICT_ID" ]] && echo 1 || echo 0)" "1" "冲突行带 entity=plugin"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sync/conflicts?pendingOnly=true" | json 'next((c["remote"]["config"]["mode"] for c in d if c["entity"] == "plugin" and c["entityId"] == "cfgdemo"), "")')" "fast" "冲突里对方值是包里那份"
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sync/conflicts/$CONFLICT_ID/apply" -H 'content-type: application/json' -d '{"resolution":"remote"}' | json 'd["resolution"]')" "remote" "裁决 remote 被记录"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | json 'd["values"]["mode"]')" "fast" "裁决后配置回到包里那份"
+check "$(curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$BASE/sync/conflicts/$CONFLICT_ID/apply" -H 'content-type: application/json' -d '{"resolution":"local"}')" "409" "已裁决的冲突再处理返回 409"
 check "$("$BIN" plugin page list pagedemo --data-dir "$DATA_DIR" 2>/dev/null | grep -c 'overview')" "1" "CLI 列出插件页面"
 "$BIN" plugin page export pagedemo overview --out "$PAGE_TMP" --data-dir "$DATA_DIR" >/dev/null 2>&1
 check "$(grep -Eqi '<!doctype|E2E|page' "$PAGE_TMP" && echo 1 || echo 0)" "1" "CLI 导出插件页面"

@@ -26,10 +26,11 @@ use lumen_core::config::AppConfig;
 use lumen_core::models::devices::{Device, SyncBundle, SyncConflict};
 use lumen_core::models::{ContentPart, ContextBlock, MemoryEntry, Message, Session, SessionStatus};
 use lumen_core::{new_id, Error, Result};
+use lumen_plugins::manifest::{load_values, save_values, PluginManifest};
 use lumen_plugins::{bundle, PluginHost};
 use lumen_store::devices::{new_bundle_id, new_conflict_id, secret_hash};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
@@ -162,6 +163,31 @@ pub struct PluginStateImport {
     pub applied: Vec<PluginStateApplied>,
     pub skipped: Vec<PluginStateSkipped>,
     pub dry_run: bool,
+    /// 这次导入写出的插件状态冲突条数（没覆盖本机配置时为 0）。
+    ///
+    /// 每条对应一行 `sync_conflicts`，用
+    /// [`SyncService::resolve_plugin_conflict`] 裁决。
+    pub conflicts: usize,
+}
+
+/// 插件状态冲突的实体名：`sync_conflicts.entity`。
+pub const ENTITY_PLUGIN: &str = "plugin";
+
+/// 密钥类配置的占位值。
+///
+/// 冲突行会进协作页给人看，密钥一律按这个占位；写回配置时遇到它也直接跳过。
+pub const SECRET_MASK: &str = "••••";
+
+/// 一次导入前的本机插件快照（只留冲突要用的部分）。
+struct PluginBaseline {
+    /// 覆盖前的启用状态。
+    enabled: bool,
+    /// 覆盖前补齐清单默认值后的取值：判断「真的变了」用。
+    effective: Map<String, Value>,
+    /// 覆盖前的本机配置（密钥已抹）：直接进冲突行的 `local`。
+    redacted: Value,
+    /// 覆盖前的清单：掩码规则与键白名单都来自它。
+    manifest: PluginManifest,
 }
 
 /// 同步服务。
@@ -707,6 +733,11 @@ impl SyncService {
     /// 合并语义整体复用 `lumen_plugins::bundle::import`：按 `id` 对齐本机已安装插件
     /// （没装的进 `skipped`），配置按键覆盖（包里没提到的键保留本机值），
     /// `enabled` 只在真的变化时记一条 `applied`。
+    ///
+    /// 覆盖即冲突：非 `dry_run` 时，凡是**真的改动了本机已有配置或启用状态**的插件，
+    /// 逐条写一行 `sync_conflicts`（`entity = "plugin"`、`session_id` 为空），
+    /// 供人在协作页裁决 [`Self::resolve_plugin_conflict`]。冲突写失败只记 `warn`，
+    /// 不影响导入本身；写成功几条就报在 [`PluginStateImport::conflicts`]。
     pub async fn import_plugin_state(
         &self,
         host: &PluginHost,
@@ -747,7 +778,18 @@ impl SyncService {
             "format": bundle::FORMAT,
             "plugins": entries,
         });
+        // 覆盖之前先给本机拍一份快照：冲突里的 `local` 必须是导入前的值。
+        let baseline = if dry_run {
+            Vec::new()
+        } else {
+            self.plugin_baseline(host, entries).await
+        };
         let report = bundle::import(host, &bundle_like, dry_run).await?;
+        let conflicts = if dry_run {
+            0
+        } else {
+            self.record_plugin_conflicts(host, entries, &baseline).await
+        };
         Ok(PluginStateImport {
             applied: report
                 .applied
@@ -764,7 +806,234 @@ impl SyncService {
                 .map(|(id, reason)| PluginStateSkipped { id, reason })
                 .collect(),
             dry_run: report.dry_run,
+            conflicts,
         })
+    }
+
+    /// 裁决一条插件状态冲突（协作页「本机 / 对方」两个按钮都走这里）。
+    ///
+    /// | `resolution` | 落盘动作 |
+    /// | --- | --- |
+    /// | `local` | 什么都不写，只把冲突标成 `local`：保留本机值 |
+    /// | `remote` | 按冲突里 `remote` 那一份写回启用状态与配置，再过清单校验 |
+    /// | `merged` / `dismissed` | 只标状态，不动本机 |
+    ///
+    /// 返回 `{id, resolution, applied}`：`applied` 表示这次真的改了本机状态
+    /// （`local` 恒为 `false`；`remote` 在本机值本来就与包一致时也是 `false`）。
+    ///
+    /// 写回只认清单里声明过的键、并逐项 `check` 类型；`••••` 这类占位值
+    /// 一律跳过，保留本机当前值，绝不会把掩码写进插件配置。
+    pub async fn resolve_plugin_conflict(
+        &self,
+        host: &PluginHost,
+        conflict_id: &str,
+        resolution: &str,
+    ) -> Result<Value> {
+        if !matches!(resolution, "local" | "remote" | "merged" | "dismissed") {
+            return Err(Error::bad_request(format!(
+                "未知的冲突处理方式 `{resolution}`；可选 local / remote / merged / dismissed"
+            )));
+        }
+        let conflict = self.store.get_sync_conflict(conflict_id).await?;
+        if conflict.entity != ENTITY_PLUGIN {
+            return Err(Error::bad_request(format!(
+                "冲突 {conflict_id} 的实体是 `{}`，不是插件状态；请走 POST /api/sync/conflicts/{conflict_id}/resolve",
+                conflict.entity
+            )));
+        }
+        if conflict.resolution != "pending" {
+            return Err(Error::conflict(format!(
+                "冲突 {conflict_id} 已处理（{}）",
+                conflict.resolution
+            )));
+        }
+        let applied = if resolution == "remote" {
+            self.apply_plugin_state(host, &conflict.entity_id, &conflict.remote)
+                .await?
+        } else {
+            false
+        };
+        let updated = self
+            .store
+            .resolve_sync_conflict(conflict_id, resolution)
+            .await?;
+        Ok(json!({
+            "id": updated.id,
+            "resolution": updated.resolution,
+            "applied": applied,
+        }))
+    }
+
+    /// 把冲突里 `remote` 那一份写回本机：先启用状态，再按键写配置。
+    ///
+    /// 返回是否真的改动了本机状态。未安装的插件直接报 `not_found`：冲突的
+    /// `entity_id` 由导入侧按已装插件生成，走到这里说明插件在这期间被卸了。
+    async fn apply_plugin_state(
+        &self,
+        host: &PluginHost,
+        plugin_id: &str,
+        target: &Value,
+    ) -> Result<bool> {
+        let plugin = host.get(plugin_id).await?;
+        let manifest = PluginManifest::from_dir(Path::new(&plugin.path))?;
+        let data_dir = host.config().data_dir.clone();
+        let mut applied = false;
+        if let Some(enabled) = target.get("enabled").and_then(Value::as_bool) {
+            if enabled != plugin.enabled {
+                host.set_enabled(plugin_id, enabled).await?;
+                applied = true;
+            }
+        }
+        let Some(incoming) = target.get("config").and_then(Value::as_object) else {
+            return Ok(applied);
+        };
+        let current = load_values(&data_dir, plugin_id).unwrap_or_else(|_| json!({}));
+        let mut merged = current.as_object().cloned().unwrap_or_default();
+        let mut wrote = false;
+        for (key, value) in incoming {
+            let Some(field) = manifest.config.iter().find(|field| &field.key == key) else {
+                warn!(plugin = %plugin_id, key = %key, "冲突里的配置键不在清单中，保留本机值");
+                continue;
+            };
+            if is_secret_mask(value) {
+                // 导出侧挖掉的密钥不会随包回来：保留本机当前值。
+                continue;
+            }
+            if let Err(err) = field.check(value) {
+                warn!(plugin = %plugin_id, key = %key, error = %err, "冲突里的取值没通过清单校验，保留本机值");
+                continue;
+            }
+            if merged.get(key) != Some(value) {
+                merged.insert(key.clone(), value.clone());
+                wrote = true;
+            }
+        }
+        if wrote {
+            save_values(&data_dir, &manifest, &Value::Object(merged))?;
+            applied = true;
+        }
+        Ok(applied)
+    }
+
+    /// 给这次导入涉及的本机插件拍快照（启用状态 + 生效配置 + 抹密钥后的配置）。
+    ///
+    /// 读不到插件列表时只记 warn、返回空快照：冲突是附带产物，不该挡住导入。
+    async fn plugin_baseline(
+        &self,
+        host: &PluginHost,
+        entries: &[Value],
+    ) -> Vec<(String, PluginBaseline)> {
+        let data_dir = host.config().data_dir.clone();
+        let installed = match host.list().await {
+            Ok(items) => items,
+            Err(err) => {
+                warn!(error = %err, "读不到插件列表：这次导入不记冲突");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for plugin in installed {
+            if !entries
+                .iter()
+                .any(|entry| entry.get("id").and_then(Value::as_str) == Some(plugin.id.as_str()))
+            {
+                continue;
+            }
+            let Ok(manifest) = PluginManifest::from_dir(Path::new(&plugin.path)) else {
+                continue;
+            };
+            let values = load_values(&data_dir, &plugin.id).unwrap_or_else(|_| json!({}));
+            out.push((
+                plugin.id.clone(),
+                PluginBaseline {
+                    enabled: plugin.enabled,
+                    effective: effective_values(&manifest, &values),
+                    redacted: mask_config(&manifest, &values, &[]),
+                    manifest,
+                },
+            ));
+        }
+        out
+    }
+
+    /// 对比「导入前快照」与「导入后的本机状态」，给真被改动的插件写冲突行。
+    ///
+    /// 「改动」按生效值算（清单默认值补齐后比较）：包里写了一个与默认值相同的
+    /// 数字、而本机本来没存这个键时不算改动，不产生冲突噪音。
+    async fn record_plugin_conflicts(
+        &self,
+        host: &PluginHost,
+        entries: &[Value],
+        baseline: &[(String, PluginBaseline)],
+    ) -> usize {
+        if baseline.is_empty() {
+            return 0;
+        }
+        let data_dir = host.config().data_dir.clone();
+        let installed = match host.list().await {
+            Ok(items) => items,
+            Err(err) => {
+                warn!(error = %err, "读不到插件列表：这次导入不记冲突");
+                return 0;
+            }
+        };
+        let mut written = 0usize;
+        for (id, before) in baseline {
+            let Some(entry) = entries
+                .iter()
+                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            else {
+                continue;
+            };
+            let Some(plugin) = installed.iter().find(|plugin| &plugin.id == id) else {
+                continue;
+            };
+            let incoming = entry
+                .get("config")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let current = load_values(&data_dir, id).unwrap_or_else(|_| json!({}));
+            let after = effective_values(&before.manifest, &current);
+            let changed = incoming
+                .keys()
+                .any(|key| before.effective.get(key) != after.get(key));
+            let remote_enabled = entry
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(plugin.enabled);
+            if !changed && remote_enabled == before.enabled {
+                continue;
+            }
+            // 导出侧挖掉的密钥键名记在 `redacted` 里，同样按掩码展示。
+            let extra: Vec<&str> = entry
+                .get("redacted")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let conflict = SyncConflict {
+                id: new_conflict_id(),
+                // 插件状态是整台设备的事实，不属于任何会话。
+                session_id: String::new(),
+                entity: ENTITY_PLUGIN.to_string(),
+                entity_id: id.clone(),
+                local: json!({ "enabled": before.enabled, "config": before.redacted }),
+                remote: json!({
+                    "enabled": remote_enabled,
+                    "config": mask_config(&before.manifest, &Value::Object(incoming), &extra),
+                }),
+                resolution: "pending".to_string(),
+                created_at: now_iso(),
+                resolved_at: None,
+            };
+            match self.store.insert_sync_conflict(&conflict).await {
+                Ok(()) => written += 1,
+                Err(err) => warn!(plugin = %id, error = %err, "插件状态冲突写入失败，导入继续"),
+            }
+        }
+        written
     }
 
     /// 现导现推：把本机插件状态封给对端共享密钥后 POST 到
@@ -852,6 +1121,48 @@ impl SyncService {
 }
 
 /// 图片/文件正文在同步包里保留（图片是 base64 data URL）；只剥掉本地路径。
+/// 清单取值补默认值：写盘的配置只含改过的键，比较「有没有真的变」要按生效值算。
+fn effective_values(manifest: &PluginManifest, values: &Value) -> Map<String, Value> {
+    let mut map = values.as_object().cloned().unwrap_or_default();
+    for field in &manifest.config {
+        map.entry(field.key.clone())
+            .or_insert_with(|| field.default_value());
+    }
+    map
+}
+
+/// 抹掉密钥类配置：清单里 `secret = true` 的键，以及导出侧记账的 `redacted` 键。
+fn mask_config(manifest: &PluginManifest, values: &Value, extra: &[&str]) -> Value {
+    let Some(object) = values.as_object() else {
+        return values.clone();
+    };
+    let mut masked = Map::new();
+    for (key, value) in object {
+        let secret = extra.contains(&key.as_str())
+            || manifest
+                .config
+                .iter()
+                .any(|field| field.secret && &field.key == key);
+        masked.insert(
+            key.clone(),
+            if secret {
+                json!(SECRET_MASK)
+            } else {
+                value.clone()
+            },
+        );
+    }
+    Value::Object(masked)
+}
+
+/// 是不是导出侧的密钥占位值。
+fn is_secret_mask(value: &Value) -> bool {
+    value
+        .as_str()
+        .map(|text| text.contains(SECRET_MASK))
+        .unwrap_or(false)
+}
+
 fn strip_volatile(parts: &[ContentPart]) -> Vec<ContentPart> {
     parts
         .iter()

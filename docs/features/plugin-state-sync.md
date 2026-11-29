@@ -51,20 +51,21 @@ json = { "schema": 2, "kind": "plugin-state", "deviceId": "...", "generatedAt": 
    导入侧保留本机原值。要连密钥一起同步必须显式 `includeSecrets: true`。
 4. **`enabled` 按「导入方优先」**：与标称值不同才调 `set_enabled`，并在 `applied[].enabled`
    里回 `Some(true/false)`；相同则回 `null`（表示「本机本来就是对的，没动」）。
-   *与草案的差异*：草案里「写一条 `sync_conflicts`（`kind=plugin`）供人裁决」这次**没做**——
-   复用 `bundle::import` 后没有冲突行，`import` 响应里也没有 `conflicts` 字段。
-   理由：插件配置没有 `seq` 三方合并的语义，导出侧已经把「会覆盖哪些键」写进 `configKeys`，
-   需要复核的用户可以先 `dryRun`；真要审计，加列属于 `sync_conflicts` 表迁移，留给后续。
+5. **覆盖即冲突**（0.19 补上，见「八、覆盖即冲突」）：配置或启用状态真的被改动时写一条
+   `entity="plugin"` 的 `sync_conflicts`，`import` 响应里用 `conflicts` 报条数，协作页可裁决。
+   原先那句「草案里的冲突行这次没做」已经过期：表迁移 v7 放开了 `entity` 白名单与
+   `session_id` 可空，插件冲突和消息冲突共用一个池子。
 
 ## 四、接口（实现）
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `POST` | `/api/sync/plugin-state/export` | body `{peerId?, includeSecrets?}`，返回 `{sealedBase64, plugins, redacted, peer}` |
-| `POST` | `/api/sync/plugin-state/import` | body `{sealedBase64, dryRun?}`，返回 `{applied, skipped, dryRun}` |
+| `POST` | `/api/sync/plugin-state/import` | body `{sealedBase64, dryRun?}`，返回 `{applied, skipped, dryRun, conflicts}` |
 | `POST` | `/api/sync/plugin-state/push` | body `{deviceId, includeSecrets?}`，现导现推对端 `/api/sync/plugin-state/import` |
+| `POST` | `/api/sync/conflicts/{id}/apply` | body `{resolution}`，返回 `{id, resolution, applied}`；插件冲突的裁决入口 |
 
-- 三条都登记进 `openapi.rs`（tag `sync`）。
+- 四条都登记进 `openapi.rs`（tag `sync`）。
 - `push` 的取舍：**不落盘**。会话包那条路（`export` → `sync_bundles` → `push(bundleId, deviceId)`）
   需要先导出再按 id 推送；插件状态包只有几 KiB、随时可以重导，所以这里省掉 `data_dir/sync/*.lumen`
   与历史表，直接 `export_plugin_state(peer)` → POST。对端地址取设备行的 `baseUrl`，
@@ -74,6 +75,7 @@ json = { "schema": 2, "kind": "plugin-state", "deviceId": "...", "generatedAt": 
   - `export_plugin_state(&self, host: &PluginHost, peer: Option<&str>, include_secrets: bool) -> Result<PluginStateExport>`
   - `import_plugin_state(&self, host: &PluginHost, sealed: &[u8], dry_run: bool) -> Result<PluginStateImport>`
   - `push_plugin_state(&self, host: &PluginHost, device_id: &str, include_secrets: bool) -> Result<Value>`
+  - `resolve_plugin_conflict(&self, host: &PluginHost, conflict_id: &str, resolution: &str) -> Result<Value>`
   - `host` 由 API 层传入（`&state.plugins`）：`lumen-agent` 只依赖 `lumen-plugins`（已核实无环），
     `SyncService` 仍不持有 `PluginHost`，测试里可以塞临时目录的 host。
 
@@ -167,3 +169,43 @@ B 的 `plugin-config/probe.json` 从 `{"api_key":"sk-b-local","endpoint":"http:/
 
 - `bundle::import` 里 `save_values` 校验失败会整次 400（不是单条 `skipped`）；本次不改 `lumen-plugins`。
 - CLI（`lumen plugin sync export|import --dry-run`）、smoke 四条、README 一句话，交给发布接线。
+
+## 八、覆盖即冲突
+
+导入（非 `dryRun`）**真的改动了本机已有配置或启用状态**时，逐条写一条同步冲突，和消息冲突
+共用 `sync_conflicts` 表与裁决入口，协作页「冲突」栏里与消息冲突并排显示。
+
+**冲突行形状**（`sessionId` 为空串，库里落 `NULL`——插件状态是设备级事实，不属于会话）：
+
+```json
+{"id":"cf_2a91…","sessionId":"","entity":"plugin","entityId":"probe",
+ "local":{"enabled":true,"config":{"endpoint":"http://local.local","api_key":"••••","retries":5}},
+ "remote":{"enabled":false,"config":{"endpoint":"http://seed.local"}},
+ "resolution":"pending","createdAt":"2026-11-29T06:10:00.000Z","resolvedAt":null}
+```
+
+- `local` 是**导入前**的本机值，`remote` 是包里那份；两边都按清单把 `secret = true` 的键
+  （以及 `redacted` 里记的键名）换成 `••••`，所以冲突列表不会漏密钥。
+- 「真的改动」按**生效值**算：清单默认值补齐后与导入前比较，只差一个「本来就等于默认值」的键
+  不算改动，避免噪音。
+- 值没变不写冲突；`dryRun` 一条都不写；单条写失败只 `warn!(plugin, error)`，导入照旧成功，
+  条数报在 `PluginStateImport.conflicts`（camelCase 同名字段）。
+
+**裁决语义**（`POST /api/sync/conflicts/{id}/apply`，签名 `resolve_plugin_conflict`）：
+
+| `resolution` | 本机落盘 | 返回 `applied` |
+| --- | --- | --- |
+| `local` | 什么都不写，只把冲突标成 `local`（保留本机当前值） | `false` |
+| `remote` | 把 `remote` 里的 `enabled` 与 `config` 写回本机 | 真的写了才 `true` |
+| `merged` | 只标状态（插件配置没有三方合并语义） | `false` |
+| `dismissed` | 只标状态，本机保持导入后的值 | `false` |
+
+写回的约束：
+
+- 逐键过 `PluginManifest::from_dir` 的清单校验（`PluginConfigField::check`），不在清单里的键
+  与类型不符的值只 `warn` 跳过，不会让整条裁决失败。
+- `••••` 一律跳过、保留本机当前值：导出侧挖掉的密钥不会随包回来，也绝不会被写进
+  `plugin-config/<id>.json`。
+- 插件在裁决前被卸掉 → `host.get` 报 404（`entityId` 由导入侧按已装插件生成）。
+- 非 `plugin` 冲突走 `/apply` 会 400，文案指回 `/resolve`；`/resolve` 的旧语义不变（任何实体
+  都只改状态，不写插件配置）。

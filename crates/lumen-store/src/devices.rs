@@ -1,6 +1,7 @@
 //! 协作与远程的存储层：设备、配对码、同步包、冲突与审计。
 //!
-//! 对应迁移 v5（`crate::migrate_v5`），设计见 `docs/features/collaboration.md`。
+//! 对应迁移 v5（`crate::migrate_v5`）与 v7（`crate::migrate_v7`：冲突表放开
+//! `entity = 'plugin'`、`session_id` 允许为空），设计见 `docs/features/collaboration.md`。
 //! 所有时间戳都是 ISO-8601 UTC 字符串，与仓库其它表一致。
 
 use lumen_core::models::devices::{
@@ -72,7 +73,10 @@ fn row_to_conflict(row: &Row<'_>) -> rusqlite::Result<SyncConflict> {
     let remote_raw: String = row.get("remote_json")?;
     Ok(SyncConflict {
         id: row.get("id")?,
-        session_id: row.get("session_id")?,
+        // v7 起插件冲突不属于会话，库里是 NULL；对外仍用空串表示「无会话」。
+        session_id: row
+            .get::<_, Option<String>>("session_id")?
+            .unwrap_or_default(),
         entity: row.get("entity")?,
         entity_id: row.get("entity_id")?,
         local: serde_json::from_str(&local_raw).unwrap_or(serde_json::Value::Null),
@@ -595,6 +599,12 @@ impl Store {
 
     pub async fn insert_sync_conflict(&self, conflict: &SyncConflict) -> Result<()> {
         let conflict = conflict.clone();
+        // 插件状态冲突不属于某个会话：空串落库为 NULL（v7 起 `session_id` 可空）。
+        let session_id = if conflict.session_id.is_empty() {
+            None
+        } else {
+            Some(conflict.session_id.clone())
+        };
         self.call(move |conn| {
             q(conn.execute(
                 "INSERT INTO sync_conflicts (id, session_id, entity, entity_id, local_json,
@@ -602,7 +612,7 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     conflict.id,
-                    conflict.session_id,
+                    session_id,
                     conflict.entity,
                     conflict.entity_id,
                     json(&conflict.local),

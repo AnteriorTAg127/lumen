@@ -2679,6 +2679,7 @@ interface AttemptRecord extends Timestamped {
 | POST | `/api/sync/plugin-state/export` | `{peerId?, includeSecrets?}` → `{sealedBase64, plugins, redacted, peer}` |
 | POST | `/api/sync/plugin-state/import` | `{sealedBase64, dryRun?}` → `{applied, skipped, dryRun}` |
 | POST | `/api/sync/plugin-state/push` | `{deviceId, includeSecrets?}`：**现导现推**到对端 `/api/sync/plugin-state/import` |
+| POST | `/api/sync/conflicts/{id}/apply` | `{resolution}` → `{id, resolution, applied}`：裁决**插件状态冲突**，`remote` 会真的写回本机 |
 
 包格式（`schema=2`）：
 
@@ -2692,6 +2693,12 @@ LMNSYNC2 | 12 字节 nonce | AES-256-GCM({schema:2, kind:"plugin-state", deviceI
 - **密钥默认不传**：清单里 `secret = true` 的配置键在导出侧挖掉，只有键名进 `redacted`；导入时该键保留本机原值。要连密钥一起同步必须显式 `includeSecrets: true`。
 - **只对齐已安装插件**：包里出现、本机没装的插件进 `skipped`（`reason: "本机没有安装这个插件"`），不自动安装（插件安装仍要过市场校验）。
 - 配置按键覆盖：包里出现的键覆盖本机，未出现的键保留；覆盖后按清单校验类型，失败整条请求 400。
+- **覆盖即冲突**：导入（非 `dryRun`）真的改动了本机已有配置或启用状态时，逐条写一条同步冲突，与消息冲突同一个池子、同一套裁决接口：
+  - `entity: "plugin"`、`entityId: <插件 id>`、`sessionId: ""`（插件状态是设备级事实，不属于会话；库里 `session_id` 存 `NULL`）。
+  - `local: {enabled, config}` 是**导入前**的本机值，`remote: {enabled, config}` 是包里的值；两边的密钥类配置都换成 `"••••"`（`redacted` 里的键名同样占位），所以冲突列表里不会漏出密钥。
+  - 值没变（按清单补默认值后比较）不产生冲突；`dryRun` 一条都不写；冲突写入失败只记 `warn`，导入本身照旧成功。响应里的 `conflicts` 是这次写出的条数。
+  - 裁决走 `POST /api/sync/conflicts/{id}/apply`：`local` 只标记、本机值不动；`remote` 把 `remote` 那份配置与启用状态写回本机（逐键过清单校验，`"••••"` 一律跳过、保留本机当前值）；`merged`/`dismissed` 只标记。`applied` 表示是否真的改了本机状态。
+  - 旧的 `POST /api/sync/conflicts/{id}/resolve` 语义不变（任何实体都只改状态）；把非 `plugin` 冲突喂给 `/apply` 会 400 并指回 `/resolve`。
 - `dryRun: true` 只报告会发生什么，不写入 `plugin-config/`、不改启用状态。
 - `push` 不落盘：不写 `data_dir/sync/*.lumen`、不写 `syncBundles` 历史（包只有几 KiB，随时可重导）；对端地址取设备行的 `baseUrl`，鉴权同会话包推送（共享密钥封包，不带额外令牌头）。审计写一条 `deviceEvents`（`action="sync_export"`，`detail` 带 HTTP 状态）。
 
@@ -2706,14 +2713,22 @@ LMNSYNC2 | 12 字节 nonce | AES-256-GCM({schema:2, kind:"plugin-state", deviceI
 导入：
 
 ```json
-{"applied":[{"id":"probe","enabled":null,"configKeys":["endpoint"]}],"skipped":[],"dryRun":false}
+{"applied":[{"id":"probe","enabled":null,"configKeys":["endpoint"]}],"skipped":[],"dryRun":false,"conflicts":1}
 ```
 
-`enabled` 为 `null` 表示本机状态与包里一致、没有改动；`configKeys` 只列包里实际出现的键。推送：
+`enabled` 为 `null` 表示本机状态与包里一致、没有改动；`configKeys` 只列包里实际出现的键；`conflicts` 是这次写出的插件状态冲突条数（示例里 1 条：`endpoint` 被覆盖了）。
+
+裁决：
+
+```json
+{"id":"cf_2a91…","resolution":"remote","applied":true}
+```
+
+推送：
 
 ```json
 {"ok":true,"deviceId":"dev_c7f4…","plugins":1,"redacted":["api_key"],
- "remote":{"applied":[{"id":"probe","enabled":null,"configKeys":["endpoint"]}],"skipped":[],"dryRun":false}}
+ "remote":{"applied":[{"id":"probe","enabled":null,"configKeys":["endpoint"]}],"skipped":[],"dryRun":false,"conflicts":0}}
 ```
 
 ### 远程工具

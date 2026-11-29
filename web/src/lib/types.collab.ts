@@ -159,7 +159,22 @@ export interface SyncBundle {
 }
 
 export type ConflictResolution = 'pending' | 'local' | 'remote' | 'merged' | 'dismissed';
-export type ConflictEntity = 'message' | 'block' | 'document' | 'session';
+/** `plugin` 是插件状态冲突：不属于任何会话，`sessionId` 为空串。 */
+export type ConflictEntity = 'message' | 'block' | 'document' | 'session' | 'plugin';
+
+/** 插件冲突某一侧的取值；`config` 里的密钥已由后端换成 `••••`。 */
+export interface PluginConflictState {
+  enabled: boolean;
+  config: Record<string, Json>;
+}
+
+/** `POST /api/sync/conflicts/{id}/apply` 的返回。 */
+export interface ConflictApplyResult {
+  id: string;
+  resolution: ConflictResolution;
+  /** 是否真的改写了本机插件状态（`local` 恒为 false）。 */
+  applied: boolean;
+}
 
 export interface SyncConflict {
   id: string;

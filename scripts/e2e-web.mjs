@@ -22,15 +22,16 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // ---------- 参数 ----------
 function parseArgs(argv) {
-  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '' };
+  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '', marketRepo: '' };
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index];
     const value = argv[index + 1];
     if (key === '--base' && value) { args.base = value.replace(/\/$/, ''); index += 1; }
     else if (key === '--out' && value) { args.out = value; index += 1; }
     else if (key === '--chrome' && value) { args.chrome = value; index += 1; }
+    else if (key === '--market-repo' && value) { args.marketRepo = value; index += 1; }
     else if (key === '--help' || key === '-h') {
-      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH]');
+      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR]');
       process.exit(0);
     }
   }
@@ -207,9 +208,9 @@ async function pollChecks(cdp, expression, timeout = 15000) {
   }
 }
 
-// ---------- 十一个页面的断言 ----------
+// ---------- 十二个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
-const pageChecks = (providerName) => [
+const pageChecks = (providerName, marketRepo = '') => [
   {
     key: 'skills',
     path: '/skills',
@@ -316,6 +317,64 @@ const pageChecks = (providerName) => [
       const bridge = document.querySelector('.plugin-page-bridge');
       add('宿主侧能看到桥已连通', !!bridge && bridge.getAttribute('data-bridge') === 'ready',
         bridge ? bridge.textContent : '没有桥状态');
+      return { checks };
+    })()`,
+  },
+  {
+    key: 'settings-market',
+    path: '/settings',
+    // 仓库路径走 URL query 传给页面（settings?marketRepo=…），表达式里从 location.search 取；
+    // 面板本身把地址存 localStorage，所以这里用原生 setter + input 事件写进受控输入框，
+    // 等价于人手敲进去，之后「读取索引」才会用上这个值。
+    url: `/settings?marketRepo=${encodeURIComponent(marketRepo)}`,
+    title: '设置页 · 插件市场',
+    expression: `(() => {
+      const repo = (new URLSearchParams(location.search).get('marketRepo') || '').trim();
+      const text = () => document.body.innerText.replace(/\\s+/g, ' ');
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '插件');
+      add('设置页有「插件」选项卡', !!tab);
+      if (tab && !tab.classList.contains('selected')) tab.click();
+      const panel = document.querySelector('.plugin-market');
+      add('插件市场面板渲染（含「插件市场」字样）', !!panel && text().includes('插件市场'),
+        panel ? '' : '没有 .plugin-market');
+      const input = panel && panel.querySelector('input[aria-label="插件仓库地址"]');
+      if (input && repo && !window.__e2eMarketFilled) {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setValue.call(input, repo);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        window.__e2eMarketFilled = true;
+      }
+      add('仓库地址输入框写入了执行器传入的路径', !!input && input.value === repo,
+        input ? (input.value || '（空）') : '没有找到输入框');
+      const items = [...document.querySelectorAll('.plugin-market-list li')];
+      const loadButton = panel && [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('读取索引'));
+      // 受控输入的 state 要等上一轮输入事件落地，所以「填地址」与「点读取索引」拆成两次轮询。
+      if (window.__e2eMarketFilled && !items.length && loadButton && !loadButton.disabled) loadButton.click();
+      const names = items.map(node => (node.querySelector('strong')?.textContent || '').trim());
+      add('「读取索引」后列出两条市场条目', items.length === 2, names.join(' / ') || '没有条目');
+      const buttonOf = node => node && [...node.querySelectorAll('button')][0];
+      const hello = items.find(node => /Hello/.test(node.querySelector('strong')?.textContent || ''));
+      const future = items.find(node => /需要 Lumen ≥/.test(node.textContent || ''));
+      add('hello 条目有可用按钮（安装 / 重新安装）', !!buttonOf(hello) && buttonOf(hello).disabled === false,
+        buttonOf(hello) ? (buttonOf(hello).textContent || '').trim() : '没有 hello 条目');
+      add('future 条目带「需要 Lumen ≥ 99.0.0」标记',
+        !!future && (future.textContent || '').includes('需要 Lumen ≥ 99.0.0'),
+        future ? (future.textContent || '').replace(/\\s+/g, ' ').trim() : '没有 future 条目');
+      add('future 的安装按钮 disabled', !!buttonOf(future) && buttonOf(future).disabled === true,
+        buttonOf(future) ? 'disabled=' + buttonOf(future).disabled : '没有 future 条目');
+      if (buttonOf(hello) && buttonOf(hello).disabled === false
+        && (buttonOf(hello).textContent || '').trim() === '安装' && !window.__e2eMarketInstallClicked) {
+        window.__e2eMarketInstallClicked = true;
+        buttonOf(hello).click();
+      }
+      const notice = panel && panel.querySelector('[role=status]');
+      const installed = (!!notice && (notice.textContent || '').includes('已安装'))
+        || (!!buttonOf(hello) && (buttonOf(hello).textContent || '').includes('重新安装'));
+      add('安装 hello 后出现成功提示或按钮变「重新安装」', installed,
+        notice ? (notice.textContent || '').trim()
+          : (buttonOf(hello) ? (buttonOf(hello).textContent || '').trim() : '没有反馈'));
       return { checks };
     })()`,
   },
@@ -469,12 +528,13 @@ async function main() {
   process.on('SIGTERM', () => { stop().finally(() => process.exit(143)); });
 
   try {
-    for (const page of pageChecks(providerName)) {
-      say(`${page.path} · ${page.title}`);
+    for (const page of pageChecks(providerName, args.marketRepo)) {
+      const target = page.url ?? page.path;
+      say(`${target} · ${page.title}`);
       const errors = [];
       const seen = new Set();
       const record = line => { if (!seen.has(line)) { seen.add(line); errors.push(line); } };
-      const { cdp, targetId } = await openPage(browser.port, `${args.base}${page.path}`);
+      const { cdp, targetId } = await openPage(browser.port, `${args.base}${target}`);
       try {
         cdp.on('Runtime.exceptionThrown', params => {
           const details = params.exceptionDetails ?? {};
@@ -494,7 +554,7 @@ async function main() {
         await cdp.send('Emulation.setDeviceMetricsOverride', {
           width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false,
         });
-        await cdp.send('Page.navigate', { url: `${args.base}${page.path}` });
+        await cdp.send('Page.navigate', { url: `${args.base}${target}` });
 
         const ready = await waitForDom(cdp);
         if (!ready) record('页面 15 秒内没有进入可断言状态（readyState / 主容器）');

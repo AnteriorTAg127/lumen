@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走十一个页面做 DOM 断言。
+# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走十二个页面做 DOM 断言。
 #
 # 用法：
 #   bash scripts/e2e-web.sh
@@ -171,11 +171,46 @@ window.parent.postMessage({ type: 'lumen:request', requestId: 'r1', key: 'self' 
 HTML
 curl -fsS -X POST "$BASE/plugins/scan" | grep -q '"id":"e2edemo"' && ok "扫描到插件 e2edemo" || die "插件播种失败"
 
+# 插件市场仓库：设置页「插件市场」面板读 <repo>/index.json。
+#   hello  —— plugins/hello 原样拷来（plugin.toml 里 id 本来就是 hello），用来走真实安装；
+#   future —— min_lumen = "99.0.0"，用来断言「需要 Lumen ≥」标记与禁用的安装按钮。
+# 仓库地址经 --market-repo 交给 e2e-web.mjs，再作为 URL query（settings?marketRepo=…）传给页面。
+MARKET_REPO="$DATA_DIR/market-repo"
+mkdir -p "$MARKET_REPO/hello" "$MARKET_REPO/future"
+cp "$ROOT/plugins/hello/plugin.toml" "$ROOT/plugins/hello/hello.wasm" "$ROOT/plugins/hello/page.html" "$MARKET_REPO/hello/"
+cp "$ROOT/plugins/hello/hello.wasm" "$MARKET_REPO/future/hello.wasm"
+cat > "$MARKET_REPO/future/plugin.toml" <<'TOML'
+id = "future"
+name = "Future 插件"
+version = "1.0.0"
+description = "E2E 市场仓库：要求更高的 Lumen 版本"
+wasm = "hello.wasm"
+permissions = ["log"]
+min_lumen = "99.0.0"
+TOML
+"$BIN" plugin index "$MARKET_REPO" --name e2e-market >"$DATA_DIR/market-index.log" 2>&1 \
+  || { cat "$DATA_DIR/market-index.log" >&2; die "生成市场索引失败"; }
+grep -q '2 个插件' "$DATA_DIR/market-index.log" \
+  && ok "生成市场索引 e2e-market（2 个插件：hello / future）" \
+  || { cat "$DATA_DIR/market-index.log" >&2; die "市场索引里不是 2 个插件"; }
+
+MARKET_JSON=$(curl -fsS -G "$BASE/plugins/market" --data-urlencode "repo=$MARKET_REPO")
+printf '%s' "$MARKET_JSON" | json 'd["name"] == "e2e-market"' | grep -q True \
+  && ok "GET /plugins/market?repo=… 返回索引 e2e-market" \
+  || die "市场索引名不对：$(printf '%s' "$MARKET_JSON" | head -c 300)"
+printf '%s' "$MARKET_JSON" | json 'sorted(p["id"] for p in d["plugins"]) == ["future", "hello"]' | grep -q True \
+  && ok "索引含 hello 与 future 两条" \
+  || die "市场条目不对：$(printf '%s' "$MARKET_JSON" | head -c 300)"
+printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "hello")["compatible"] is True' | grep -q True \
+  && ok "hello 标记为可安装（compatible）" || die "hello 被标成不兼容"
+printf '%s' "$MARKET_JSON" | json 'next(p for p in d["plugins"] if p["id"] == "future")["compatible"] is False' | grep -q True \
+  && ok "future 标记为不兼容（min_lumen 99.0.0）" || die "future 没有被标成不兼容"
+
 printf '\n\033[1m播种：通过 %d 项，失败 %d 项\033[0m\n' "$PASS" "$FAIL"
 
 # ---------- 浏览器 ----------
-say "真实浏览器：十一个页面"
-CHROME_ARGS=(--base "$BASE_URL" --out "$OUT")
+say "真实浏览器：十二个页面"
+CHROME_ARGS=(--base "$BASE_URL" --out "$OUT" --market-repo "$MARKET_REPO")
 [[ -n "${CHROME_BIN:-}" ]] && CHROME_ARGS+=(--chrome "$CHROME_BIN")
 set +e
 node "$ROOT/scripts/e2e-web.mjs" "${CHROME_ARGS[@]}"

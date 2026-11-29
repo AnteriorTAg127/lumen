@@ -1,11 +1,15 @@
 import { CheckCircle2, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
+import { applySyncConflict } from '../../lib/api';
 import { collabApi } from '../../lib/collabApi';
 import type { Json } from '../../lib/types';
 import type { SyncConflict } from '../../lib/types.collab';
 import { Badge, Empty, ErrorLine, Loading, relativeTime, requestError, useNow, useResource } from './shared';
 
-const entityLabels: Record<string, string> = { message: '消息', block: '上下文块', document: '知识文档', session: '会话' };
+const entityLabels: Record<string, string> = { message: '消息', block: '上下文块', document: '知识文档', session: '会话', plugin: '插件' };
+
+/** 后端把密钥类配置换成这个占位；展示原样、永不写回。 */
+const SECRET_MASK = '••••';
 
 function jsonText(value: Json | undefined): string {
   if (value === undefined) return '—';
@@ -18,6 +22,47 @@ function jsonText(value: Json | undefined): string {
     return value;
   }
   try { return JSON.stringify(value, null, 2); } catch { return String(value); }
+}
+
+function isRecord(value: Json | undefined): value is Record<string, Json> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 插件冲突的一侧：`{ enabled, config }`，`config` 里的密钥已被后端抹成占位。 */
+function pluginSide(value: Json | undefined): { enabled: boolean | null; entries: [string, Json][] } {
+  if (!isRecord(value)) return { enabled: null, entries: [] };
+  const entries = isRecord(value.config)
+    ? Object.entries(value.config).sort(([left], [right]) => left.localeCompare(right))
+    : [];
+  return { enabled: typeof value.enabled === 'boolean' ? value.enabled : null, entries };
+}
+
+function masked(value: Json): boolean {
+  return typeof value === 'string' && value.includes(SECRET_MASK);
+}
+
+function scalarText(value: Json): string {
+  if (value === null) return '—';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'number') return String(value);
+  try { return JSON.stringify(value); } catch { return String(value); }
+}
+
+/** 一栏插件状态：启用与否 + 配置键值（掩码值只显示，不给任何交互）。 */
+function PluginSide({ label, tone, value }: { label: string; tone: 'local' | 'remote'; value: Json }) {
+  const { enabled, entries } = pluginSide(value);
+  return <section className={`collab-diff-side ${tone}`}>
+    <h4><span className={`collab-swatch ${tone}`}/>{label}</h4>
+    <dl className="collab-meta">
+      <div><dt>启用</dt><dd>{enabled === null ? '—' : enabled ? '是' : '否'}</dd></div>
+      {entries.map(([key, item]) => <div key={key}>
+        <dt>{key}{masked(item) && <span className="muted"> · 密钥</span>}</dt>
+        <dd>{masked(item) ? <span className="muted">{SECRET_MASK}</span> : scalarText(item)}</dd>
+      </div>)}
+      {entries.length === 0 && <div><dt>配置</dt><dd className="muted">（包里没有这一侧的值）</dd></div>}
+    </dl>
+  </section>;
 }
 
 export function Conflicts({ onNotice, onResolved }: { onNotice: (text: string) => void; onResolved: () => void }) {
@@ -33,9 +78,18 @@ export function Conflicts({ onNotice, onResolved }: { onNotice: (text: string) =
     if (busy) return;
     setBusy(`${conflict.id}:${resolution}`); setError('');
     try {
-      await collabApi.resolveConflict(conflict.id, resolution);
+      if (conflict.entity === 'plugin') {
+        const result = await applySyncConflict(conflict.id, resolution);
+        onNotice(resolution === 'local'
+          ? '插件状态：已保留本机值'
+          : resolution === 'remote'
+            ? (result.applied ? '插件状态：已按包里的值覆盖本机' : '插件状态：本机已与包里一致，无需改动')
+            : '插件冲突已忽略，本机保持导入后的状态');
+      } else {
+        await collabApi.resolveConflict(conflict.id, resolution);
+        onNotice(resolution === 'local' ? '冲突已按本地内容裁决' : resolution === 'remote' ? '冲突已按远端内容裁决' : '冲突已忽略，两边内容都保留');
+      }
       setHandled(previous => [...previous, conflict.id]);
-      onNotice(resolution === 'local' ? '冲突已按本地内容裁决' : resolution === 'remote' ? '冲突已按远端内容裁决' : '冲突已忽略，两边内容都保留');
       onResolved();
       conflicts.reload();
     } catch (cause) {
@@ -49,7 +103,7 @@ export function Conflicts({ onNotice, onResolved }: { onNotice: (text: string) =
     <div className="collab-toolbar">
       <div className="collab-toolbar-text">
         <strong>冲突 {items.length} 条</strong>
-        <span className="muted">同一条消息在两边被改写时产生；逐条选一边为准。</span>
+        <span className="muted">同一条消息在两边被改写、或插件状态导入覆盖了本机配置时产生；逐条选一边为准。</span>
       </div>
       <label className="collab-switch">
         <input type="checkbox" checked={pendingOnly} onChange={event => setPendingOnly(event.target.checked)}/>
@@ -65,37 +119,54 @@ export function Conflicts({ onNotice, onResolved }: { onNotice: (text: string) =
     </div>}
 
     <div className="collab-conflicts">
-      {items.map(conflict => <article className="collab-card collab-conflict" key={conflict.id}>
-        <header className="collab-card-head">
-          <div>
-            <h3>{entityLabels[conflict.entity] ?? conflict.entity} <code className="collab-id">{conflict.entityId}</code></h3>
-            <p className="muted">会话 {conflict.sessionId} · 产生于 {relativeTime(conflict.createdAt, now)}
-              {conflict.resolution !== 'pending' && <> · <Badge tone="neutral">{conflict.resolution}</Badge></>}</p>
+      {items.map(conflict => {
+        const plugin = conflict.entity === 'plugin';
+        return <article className="collab-card collab-conflict" key={conflict.id}>
+          <header className="collab-card-head">
+            <div>
+              <h3>
+                {entityLabels[conflict.entity] ?? conflict.entity}
+                {plugin && <> <Badge tone="accent">插件</Badge></>}
+                {' '}<code className="collab-id">{conflict.entityId}</code>
+              </h3>
+              <p className="muted">
+                {plugin ? '设备级（不属于任何会话）' : <>会话 {conflict.sessionId}</>} · 产生于 {relativeTime(conflict.createdAt, now)}
+                {conflict.resolution !== 'pending' && <> · <Badge tone="neutral">{conflict.resolution}</Badge></>}
+              </p>
+            </div>
+          </header>
+          {plugin && <p className="muted">插件状态：选「本机」保留本地值，选「对方」按包里的值覆盖</p>}
+          <div className="collab-diff">
+            {plugin
+              ? <>
+                  <PluginSide label="本机" tone="local" value={conflict.local}/>
+                  <PluginSide label="对方" tone="remote" value={conflict.remote}/>
+                </>
+              : <>
+                  <section className="collab-diff-side local">
+                    <h4><span className="collab-swatch local"/>本地</h4>
+                    <pre tabIndex={0}>{jsonText(conflict.local)}</pre>
+                  </section>
+                  <section className="collab-diff-side remote">
+                    <h4><span className="collab-swatch remote"/>远端</h4>
+                    <pre tabIndex={0}>{jsonText(conflict.remote)}</pre>
+                  </section>
+                </>}
           </div>
-        </header>
-        <div className="collab-diff">
-          <section className="collab-diff-side local">
-            <h4><span className="collab-swatch local"/>本地</h4>
-            <pre tabIndex={0}>{jsonText(conflict.local)}</pre>
-          </section>
-          <section className="collab-diff-side remote">
-            <h4><span className="collab-swatch remote"/>远端</h4>
-            <pre tabIndex={0}>{jsonText(conflict.remote)}</pre>
-          </section>
-        </div>
-        <div className="collab-actions">
-          <button type="button" className="button primary" disabled={!!busy} onClick={() => void resolve(conflict, 'local')}>
-            {busy === `${conflict.id}:local` ? '处理中…' : '用本地'}
-          </button>
-          <button type="button" className="button secondary" disabled={!!busy} onClick={() => void resolve(conflict, 'remote')}>
-            {busy === `${conflict.id}:remote` ? '处理中…' : '用远端'}
-          </button>
-          <button type="button" className="button secondary" disabled={!!busy} onClick={() => void resolve(conflict, 'dismissed')} title="标记为忽略：不改动任何一边的消息，仅从待处理列表移除">
-            {busy === `${conflict.id}:dismissed` ? '处理中…' : '忽略'}
-          </button>
-          {handled.length > 0 && handled.includes(conflict.id) && <span className="collab-ok"><CheckCircle2 size={14}/>已处理</span>}
-        </div>
-      </article>)}
+          <div className="collab-actions">
+            <button type="button" className="button primary" disabled={!!busy} onClick={() => void resolve(conflict, 'local')}>
+              {busy === `${conflict.id}:local` ? '处理中…' : plugin ? '保留本机' : '用本地'}
+            </button>
+            <button type="button" className="button secondary" disabled={!!busy} onClick={() => void resolve(conflict, 'remote')}>
+              {busy === `${conflict.id}:remote` ? '处理中…' : plugin ? '用对方' : '用远端'}
+            </button>
+            <button type="button" className="button secondary" disabled={!!busy} onClick={() => void resolve(conflict, 'dismissed')} title={plugin ? '标记为忽略：本机配置保持导入后的状态，仅从待处理列表移除' : '标记为忽略：不改动任何一边的消息，仅从待处理列表移除'}>
+              {busy === `${conflict.id}:dismissed` ? '处理中…' : '忽略'}
+            </button>
+            {handled.length > 0 && handled.includes(conflict.id) && <span className="collab-ok"><CheckCircle2 size={14}/>已处理</span>}
+          </div>
+        </article>;
+      })}
     </div>
   </div>;
 }

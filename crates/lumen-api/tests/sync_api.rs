@@ -11,6 +11,7 @@ use lumen_agent::AgentService;
 use lumen_api::AppState;
 use lumen_core::{config::AppConfig, ids};
 use lumen_mcp::McpManager;
+use lumen_plugins::manifest::{load_values, save_values, PluginManifest};
 use lumen_plugins::PluginHost;
 use lumen_store::Store;
 use lumen_tools::ToolRegistry;
@@ -29,6 +30,9 @@ impl Drop for TempDir {
 struct Fixture {
     app: Router,
     store: Store,
+    /// 插件冲突的 `remote` 裁决要真的读写插件目录，这里留着句柄与数据目录。
+    plugins: Arc<PluginHost>,
+    data_dir: PathBuf,
     _dir: TempDir,
 }
 
@@ -42,18 +46,39 @@ impl Fixture {
         let plugins = PluginHost::new(store.clone(), config.clone()).unwrap();
         let (events, _) = tokio::sync::broadcast::channel(8);
         let mcp = McpManager::new(Arc::new(store.clone()), config.mcp_config_path(), events);
+        let data_dir = config.data_dir.clone();
         let app = lumen_api::router(Arc::new(AppState::new(
             store.clone(),
             config,
             agent,
-            plugins,
+            plugins.clone(),
             mcp,
         )));
         Self {
             app,
             store,
+            plugins,
+            data_dir,
             _dir: dir,
         }
+    }
+
+    /// 装一个带 `[[config]]` 的插件并扫描进 host（只为插件冲突测试用）。
+    async fn seed_plugin(&self, id: &str) {
+        let dir = self.plugins.plugins_dir().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plugin.wasm"), MIN_WAT).unwrap();
+        std::fs::write(dir.join("plugin.toml"), manifest_text(id)).unwrap();
+        self.plugins.reload().await.unwrap();
+    }
+
+    fn seed_config(&self, id: &str, values: Value) {
+        let manifest = PluginManifest::from_dir(&self.plugins.plugins_dir().join(id)).unwrap();
+        save_values(&self.data_dir, &manifest, &values).unwrap();
+    }
+
+    fn config(&self, id: &str) -> Value {
+        load_values(&self.data_dir, id).unwrap()
     }
 
     async fn send(
@@ -435,4 +460,144 @@ async fn remote_call_requires_valid_ticket() {
         .unwrap()
         .iter()
         .any(|item| item.as_str() == Some("time_now")));
+}
+
+// ---------------------------------------------------------------------------
+// 插件状态冲突：`POST /api/sync/conflicts/{id}/apply`
+// ---------------------------------------------------------------------------
+
+/// 最小可用插件：`lumen_invoke` 直接返回 `{"ok":true}`（11 字节，放在 2048）。
+const MIN_WAT: &str = r#"
+(module
+  (memory (export "memory") 2)
+  (global $bump (mut i32) (i32.const 4096))
+  (data (i32.const 2048) "{\22ok\22:true}")
+  (func (export "lumen_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (local.get $len)))
+    (local.get $ptr))
+  (func (export "lumen_invoke")
+    (param i32) (param i32) (param i32) (param i32)
+    (result i64)
+    (i64.or
+      (i64.shl (i64.const 2048) (i64.const 32))
+      (i64.const 11)))
+)
+"#;
+
+fn manifest_text(id: &str) -> String {
+    format!(
+        r#"id = "{id}"
+name = "{id} 配置探针"
+version = "0.1.0"
+wasm = "plugin.wasm"
+permissions = []
+
+[[config]]
+key = "endpoint"
+kind = "string"
+label = "服务地址"
+
+[[config]]
+key = "retries"
+kind = "number"
+default = 3
+"#
+    )
+}
+
+#[tokio::test]
+async fn plugin_conflict_apply_writes_back_remote_values() {
+    let fx = Fixture::new();
+    fx.seed_plugin("cfg").await;
+    fx.seed_config("cfg", json!({ "endpoint": "http://a.local", "retries": 5 }));
+
+    // 导入覆盖后留下的那种冲突：local 是导入前的值，remote 是包里的值。
+    let conflict = lumen_core::models::devices::SyncConflict {
+        id: lumen_store::devices::new_conflict_id(),
+        session_id: String::new(),
+        entity: "plugin".into(),
+        entity_id: "cfg".into(),
+        local: json!({
+            "enabled": true,
+            "config": { "endpoint": "http://a.local", "retries": 5 },
+        }),
+        remote: json!({
+            "enabled": true,
+            "config": { "endpoint": "http://b.local", "retries": 7 },
+        }),
+        resolution: "pending".into(),
+        created_at: lumen_core::time::now_iso(),
+        resolved_at: None,
+    };
+    fx.store.insert_sync_conflict(&conflict).await.unwrap();
+
+    let applied = fx
+        .send(
+            "POST",
+            &format!("/api/sync/conflicts/{}/apply", conflict.id),
+            Some(json!({ "resolution": "remote" })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(applied["id"], json!(conflict.id.clone()));
+    assert_eq!(applied["resolution"], json!("remote"));
+    assert_eq!(applied["applied"], json!(true), "remote 要真的写回本机");
+
+    let values = fx.config("cfg");
+    assert_eq!(
+        values["endpoint"],
+        json!("http://b.local"),
+        "配置按包里的值写回"
+    );
+    assert_eq!(values["retries"], json!(7));
+
+    let row = fx.store.get_sync_conflict(&conflict.id).await.unwrap();
+    assert_eq!(row.resolution, "remote");
+    assert!(row.resolved_at.is_some(), "裁决时间要落库");
+
+    // 已裁决的冲突不能再 apply（409）；非法 resolution 是 400。
+    fx.send(
+        "POST",
+        &format!("/api/sync/conflicts/{}/apply", conflict.id),
+        Some(json!({ "resolution": "local" })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    fx.send(
+        "POST",
+        &format!("/api/sync/conflicts/{}/apply", conflict.id),
+        Some(json!({ "resolution": "瞎写" })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    // 旧的 /resolve 语义不变：只标状态，不动本机配置。
+    let again = lumen_core::models::devices::SyncConflict {
+        id: lumen_store::devices::new_conflict_id(),
+        session_id: String::new(),
+        entity: "plugin".into(),
+        entity_id: "cfg".into(),
+        local: json!({ "enabled": true, "config": {} }),
+        remote: json!({ "enabled": false, "config": { "endpoint": "http://c.local" } }),
+        resolution: "pending".into(),
+        created_at: lumen_core::time::now_iso(),
+        resolved_at: None,
+    };
+    fx.store.insert_sync_conflict(&again).await.unwrap();
+    let resolved = fx
+        .send(
+            "POST",
+            &format!("/api/sync/conflicts/{}/resolve", again.id),
+            Some(json!({ "resolution": "remote" })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(resolved["resolution"], "remote");
+    assert_eq!(
+        fx.config("cfg")["endpoint"],
+        json!("http://b.local"),
+        "/resolve 只改状态，不写插件配置"
+    );
 }

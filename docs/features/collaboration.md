@@ -170,10 +170,14 @@ memory.json              # 与会话相关（session scope）的记忆
 | Block | `id` | 同 id 摘要不同 | 同上，记冲突 |
 | Document | `contentHash` | 同哈希不同 id | 视为同一文档，复用本地 id（不重复入库） |
 | Memory | `contentHash` | 同内容 | 合并 importance 取大，scope 取更宽 |
+| Plugin | `id` | 导入真的改了本机配置/启用状态 | 留下 `entity='plugin'` 冲突（`sessionId` 空，设备级），协作页逐条选「本机 / 对方」 |
 
 - 导入后为会话打 `meta.syncedFrom = {deviceId, at}`，界面显示来源徽标；
 - 冲突不阻塞导入：先全部落库，再在「协作」页列出待处理冲突，逐条选 本地/远端/合并；
-- 冲突解决调 `POST /api/sync/conflicts/{id}/resolve {resolution}`，`merged` 需带 `content`。
+- 冲突解决调 `POST /api/sync/conflicts/{id}/resolve {resolution}`，`merged` 需带 `content`；
+- 插件冲突单独走 `POST /api/sync/conflicts/{id}/apply {resolution}`：`local` 只标记（保留本机当前值），
+  `remote` 把包里那份配置与启用状态真的写回本机（逐键过清单校验，`••••` 占位不写回），
+  `merged`/`dismissed` 只标记；`/resolve` 语义不变（任何实体都只改状态）。
 
 ### 5.3 端点
 
@@ -183,7 +187,8 @@ memory.json              # 与会话相关（session scope）的记忆
 | POST | `/api/sync/import` | multipart 上传 `.lumensync` → `{sessionId, applied:{messages,blocks,documents,memories}, conflicts:[…]}` |
 | GET | `/api/sync/bundles` | 导出/导入历史 |
 | GET | `/api/sync/conflicts` | 待处理冲突（`?sessionId=`） |
-| POST | `/api/sync/conflicts/{id}/resolve` | 解决冲突 |
+| POST | `/api/sync/conflicts/{id}/resolve` | 解决冲突（只改状态） |
+| POST | `/api/sync/conflicts/{id}/apply` | 裁决插件状态冲突（`remote` 会真的写回本机插件配置） |
 | POST | `/api/sync/push` | `{deviceId, sessionIds[]}` 直接推到已配对设备（服务端内部完成 export→POST→import） |
 | POST | `/api/sync/pull` | `{deviceId, sessionIds[]}` 从对端拉取 |
 
@@ -232,7 +237,7 @@ memory.json              # 与会话相关（session scope）的记忆
 
 - 侧栏新增「协作」入口（`Page='collab'`）；
 - **设备** Tab：本机身份卡（名称/平台/设备 id/最后在线）、配对码生成（大字 6 位 + 倒计时 + 复制）、已配对设备卡（在线点、scopes 徽标、最后在线、撤销）、配对引导（两端命令各一段可复制）；
-- **同步** Tab：会话多选 → 导出下载 / 推送到设备 / 从设备拉取；历史列表（方向、字节、状态、时间）；冲突列表（左侧本地、右侧远端、逐条选本地/远端/合并）；
+- **同步** Tab：会话多选 → 导出下载 / 推送到设备 / 从设备拉取；历史列表（方向、字节、状态、时间）；冲突列表（左侧本地、右侧远端、逐条选本地/远端/合并）；插件状态冲突同一列表里带「插件」徽标，两栏展示 `enabled` 与配置键值（密钥显示 `••••`），按钮文案为「保留本机 / 用对方」，走 `/apply`；
 - **审计** Tab：`device_events` 流水（方向、动作、目标、状态、耗时），支持按设备筛选；
 - 远程执行结果在对话里显示为带设备徽标的工具卡片（`remote · 台式机`），等待对端批准时显示脉冲状态。
 

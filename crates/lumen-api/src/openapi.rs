@@ -583,6 +583,13 @@ pub fn routes() -> Vec<Route> {
         ),
         (
             "POST",
+            "/api/sync/conflicts/{id}/apply",
+            "sync",
+            "裁决插件状态冲突（remote 把包里的值写回本机，local 保留本地值）",
+            false,
+        ),
+        (
+            "POST",
             "/api/sync/plugin-state/export",
             "sync",
             "导出插件状态（启用情况 + 配置，密钥默认挖掉）",

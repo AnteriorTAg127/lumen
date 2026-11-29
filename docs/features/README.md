@@ -41,7 +41,7 @@ Web 版已经把「对话 + 工具 + 上下文 + 记忆 + 会话 + wasm 插件�
 
 | M10 模型与能力（Q） | ✅ 已完成（`v0.10.0-q`） | 模型模态（`ModelSpec.modality` 8 种 + 关键词猜测）、`/models` 模型管理页（按模态筛选/搜索/拉取/设为默认）、`AppSettings.capabilities` 六槽位能力绑定与设置页「能力模型」、`ProviderKind::jev` 决策适配器（`POST {base}/decisions`）、`decision_ask` 工具（noul/choice/score/text 四题型）；smoke 168 项 |
 
-`SCHEMA_VERSION` 当前为 6（v1 + B + C + E + F + `memory_entries.content_key`）；新里程碑继续按顺序占号，不重排已发布条目。
+`SCHEMA_VERSION` 当前为 7（v1 + B + C + E + F + `memory_entries.content_key` + v7 放宽 `sync_conflicts` 的 `session_id` 与 `entity` 白名单，容纳 `plugin` 冲突）；新里程碑继续按顺序占号，不重排已发布条目。
 
 ## 里程碑
 
@@ -140,3 +140,4 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 | M19 | 插件命令行与设置页 e2e | `v0.17.0-b2` | `plugin config-get/config-set`（同一条校验路径，`type` 别名兼容 AstrBot）；e2e 覆盖设置页插件表单、插件页 iframe 桥与网络面板（35 项断言 / 7 页） |
 | M20 | 插件页面 CLI 与状态同步 | `v0.18.0-c3` | `plugin page list/export`（越界路径、512 KB 上限）；`plugin sync export/import` + `/api/sync/plugin-state/{export,import,push}`，包格式升级 `LMNSYNC2`（`kind: session \| plugin-state`，兼容读 `LMNSYNC1`）；e2e 扩到 11 页 56 项 |
 | M21 | 生成协议五形状与插件页桥扩展 | `v0.19.0-d4` | 音乐/视频按厂商分派 Suno / Veo / Kling / MiniMax / OpenAI 五种形状（判定表 + 20 例回放）；插件页桥新增 `sessions` / `stats` 只读键（只回元数据） |
+| M22 | 插件冲突可裁决 | `v0.20.0-e5` | 插件状态导入覆盖本机配置时写 `entity=plugin` 的待裁决冲突（密钥掩码），`POST /api/sync/conflicts/{id}/apply` 支持 local / remote 回滚；迁移 v7 放宽 `session_id` 与 `entity` 白名单；e2e 覆盖插件市场（12 页 65 项） |
