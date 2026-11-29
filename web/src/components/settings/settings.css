@@ -142,6 +142,15 @@
 .plugin-market-list li { display: flex; gap: 10px; justify-content: space-between; align-items: center; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; }
 .plugin-market-list li.is-installed { opacity: .78; }
 .plugin-market-list small { display: block; color: var(--text-muted); font-size: 11.5px; }
+/* 安装前的能力面：网络是唯一能离开本机的，单独用告警色 */
+.plugin-market-caps { display: flex; flex-wrap: wrap; gap: 5px; margin: 6px 0 0; }
+.plugin-market-cap { padding: 1px 7px; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+.plugin-market-cap.is-network { border-color: color-mix(in srgb, var(--danger, #e4798b) 55%, var(--line)); color: var(--danger, #e4798b); background: color-mix(in srgb, var(--danger, #e4798b) 12%, transparent); font-weight: 600; }
+.plugin-market-cap.is-unknown { border-style: dashed; }
+.plugin-market-surface { margin-top: 3px; }
+.plugin-market-http-warning { margin: 5px 0 0; font-size: 11.5px; line-height: 1.45; color: var(--danger, #e4798b); }
+.plugin-market-risk-list { margin: 8px 0; padding-left: 18px; display: grid; gap: 4px; font-size: 12.5px; color: var(--text-muted); }
+.plugin-market-risk-list code { color: var(--text); }
 .settings-tag.warn { border-color: color-mix(in srgb, var(--warn, #d08a3a) 50%, var(--line)); color: var(--warn, #d08a3a); }
 
 /* 插件页面：sandbox iframe + postMessage 只读桥 */

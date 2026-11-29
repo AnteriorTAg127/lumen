@@ -36,6 +36,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use lumen_core::models::PluginInfo;
 use lumen_core::{Error, Result};
 
 use crate::manifest::PluginManifest;
@@ -85,6 +86,10 @@ pub struct RegistryIndex {
 }
 
 /// 索引里的单个插件条目。
+///
+/// `pages` / `hooks` 是 0.31 追加的字段：空值不写进 JSON，老索引（以及用它算出的
+/// 规范字节）因此逐字节不变，已签名的老索引仍然验得过；声明了页面/钩子的新条目
+/// 会把它们一起纳入签名。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistryEntry {
@@ -95,10 +100,18 @@ pub struct RegistryEntry {
     pub description: Option<String>,
     #[serde(default)]
     pub author: Option<String>,
+    /// 申请的能力（宿主 ABI 白名单：`log` / `kv` / `http` / `time`）。
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// 对外提供的工具名。
     #[serde(default)]
     pub tools: Vec<String>,
+    /// 自带的页面名（`[[pages]] name`）：安装前就能看到它会往设置里加哪些界面。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<String>,
+    /// 订阅的钩子名（`[[hooks]] name`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<String>,
     /// 需要的最低 Lumen 版本（semver，含预发布时按原文比较）。
     #[serde(default)]
     pub min_lumen: Option<String>,
@@ -203,6 +216,8 @@ impl RegistryIndex {
                 author: manifest.author.clone(),
                 permissions: manifest.permissions.clone(),
                 tools: manifest.tools.iter().map(|t| t.name.clone()).collect(),
+                pages: manifest.pages.iter().map(|p| p.name.clone()).collect(),
+                hooks: manifest.hooks.iter().map(|h| h.name.clone()).collect(),
                 min_lumen: manifest.min_lumen.clone(),
                 dependencies: manifest.dependencies.clone(),
                 sha256,
@@ -575,10 +590,73 @@ pub fn resolve_order(
     resolve_order_nodes(&nodes)
 }
 
-/// [`resolve_order`] 的「只有 id / 版本 / 依赖」版本，市场预览走这里。
-pub fn resolve_order_nodes(
-    nodes: &[DependencyNode],
-) -> std::result::Result<Vec<String>, Vec<String>> {
+/// 依赖图：节点、边、可加载的拓扑序、**所有**环、缺失的依赖。
+///
+/// `GET /api/plugins/graph` 与 `lumen plugin graph` 直接序列化它；[`resolve_order_nodes`]
+/// 也在同一份分析上排序，所以「画出来的图」与「排出来的顺序」不会各说各话。
+///
+/// 字段都是单层的（JSON 里同名字段，无嵌套）：
+///
+/// - `nodes`：去重后的插件 id，字典序；
+/// - `edges`：有向边 `(依赖方, 被依赖方)`，字典序；自依赖 `a → a` 也留着（要画得出来）；
+/// - `order`：可加载部分的分层拓扑序（被依赖的在前，同层按 id 字典序），
+///   成环的节点排不出来、不在里面；
+/// - `cycles`：每个带环的强连通分量给**一条闭环路径**（首尾同 id，如 `a → b → a`），
+///   自依赖是 `a → a`；
+/// - `missing`：`(依赖方, 缺的依赖或版本不符的依赖)`，标签形如 `base >=0.2.0`。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Graph {
+    pub nodes: Vec<String>,
+    pub edges: Vec<(String, String)>,
+    pub order: Vec<String>,
+    pub cycles: Vec<Vec<String>>,
+    pub missing: Vec<(String, String)>,
+}
+
+/// 从落库的插件记录算依赖图（路由层 `GET /api/plugins/graph` 只有 `PluginInfo`）。
+///
+/// `PluginInfo.manifest` 是清单的 JSON（[`PluginManifest::to_json`]），依赖在里面是
+/// `dependencies: { "base": ">=0.2.0" }`；解不出来的记录当「没声明依赖」。
+pub fn dependency_graph(plugins: &[PluginInfo]) -> Graph {
+    let nodes: Vec<DependencyNode> = plugins
+        .iter()
+        .map(|plugin| {
+            let dependencies: BTreeMap<String, String> = plugin
+                .manifest
+                .get("dependencies")
+                .and_then(serde_json::Value::as_object)
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(key, value)| {
+                            value.as_str().map(|raw| (key.clone(), raw.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            (plugin.id.clone(), plugin.version.clone(), dependencies)
+        })
+        .collect();
+    dependency_graph_nodes(&nodes)
+}
+
+/// [`dependency_graph`] 的「只有 id / 版本 / 依赖」版本：远程索引与插件目录走这里。
+pub fn dependency_graph_nodes(nodes: &[DependencyNode]) -> Graph {
+    analyze(nodes).0
+}
+
+/// 环的可读文案：`检测到依赖环：a → b → a`。
+///
+/// 环在 [`Graph::cycles`] 里已经是一条路径，这里只负责统一措辞，
+/// 免得 HTTP、CLI、宿主三处各写一套。
+pub fn cycle_message(cycle: &[String]) -> String {
+    format!("检测到依赖环：{}", cycle.join(" → "))
+}
+
+/// 算依赖图，同时给出与旧版逐字一致的错误列表（顺序也一样：先逐条依赖，再环）。
+///
+/// 排序与画图共用这一份结果：`errors` 非空时 [`resolve_order_nodes`] 直接失败，
+/// 但 [`Graph::order`] 仍然给出「环外那部分还能怎么排」。
+fn analyze(nodes: &[DependencyNode]) -> (Graph, Vec<String>) {
     let mut versions: BTreeMap<String, String> = BTreeMap::new();
     let mut declared: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (id, version, deps) in nodes {
@@ -590,41 +668,61 @@ pub fn resolve_order_nodes(
     }
 
     let mut errors: Vec<String> = Vec::new();
-    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut edges: Vec<(String, String)> = Vec::new();
+    let mut missing: Vec<(String, String)> = Vec::new();
+    let mut self_loops: BTreeSet<String> = BTreeSet::new();
+    // 「我依赖谁」的**可加载**邻接表：只收两端都在、约束满足的边。
+    let mut adjacency: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
     for (id, deps) in &declared {
         let mut targets: Vec<String> = Vec::new();
         for (key, constraint) in deps {
+            let label = requirement_label(key, constraint);
             if key == id {
+                // 自依赖：文案被测试钉住，单独报；它不进邻接表（否则会顶掉 Kahn 的出队），
+                // 但图上是一个环，所以 `edges` / `cycles` 里照样有它。
                 errors.push(format!(
                     "插件 `{id}` 依赖自己（`{id}` → `{id}`），永远不会装得上"
                 ));
+                edges.push((id.clone(), key.clone()));
+                self_loops.insert(id.clone());
                 continue;
             }
             let Some(version) = versions.get(key) else {
-                errors.push(format!(
-                    "插件 `{id}` 缺少依赖 `{}`",
-                    requirement_label(key, constraint)
-                ));
+                errors.push(format!("插件 `{id}` 缺少依赖 `{label}`"));
+                missing.push((id.clone(), label));
                 continue;
             };
             match check_constraint(version, constraint) {
-                Ok(true) => targets.push(key.clone()),
-                Ok(false) => errors.push(format!(
-                    "插件 `{id}` 需要 `{}`，但这里是 {version}",
-                    requirement_label(key, constraint)
-                )),
-                Err(err) => errors.push(format!("插件 `{id}` 的依赖 {}", err.message(key))),
+                Ok(true) => {
+                    edges.push((id.clone(), key.clone()));
+                    targets.push(key.clone());
+                }
+                Ok(false) => {
+                    errors.push(format!("插件 `{id}` 需要 `{label}`，但这里是 {version}"));
+                    missing.push((id.clone(), label));
+                }
+                Err(err) => {
+                    errors.push(format!("插件 `{id}` 的依赖 {}", err.message(key)));
+                    missing.push((id.clone(), label));
+                }
             }
         }
-        edges.insert(id.clone(), targets);
+        targets.sort();
+        targets.dedup();
+        adjacency.insert(id.clone(), targets);
     }
+    edges.sort();
+    edges.dedup();
+    missing.sort();
+    missing.dedup();
 
-    // Kahn：`edges` 是「我依赖谁」，排序要反过来——先把没人依赖的（叶子依赖）排前面。
+    // Kahn：`adjacency` 是「我依赖谁」，排序要反过来——先把没人依赖的（叶子依赖）排前面。
     // 入度为 0 的节点按 id 字典序出队。
     let mut indegree: BTreeMap<String, usize> =
         declared.keys().map(|id| (id.clone(), 0usize)).collect();
     let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (id, targets) in &edges {
+    for (id, targets) in &adjacency {
         for target in targets {
             if let Some(slot) = indegree.get_mut(id) {
                 *slot += 1;
@@ -656,26 +754,31 @@ pub fn resolve_order_nodes(
         order.push(next);
     }
 
-    let stuck: Vec<String> = indegree
+    // 环：自依赖各算一个 `a → a`，其余按强连通分量给一条闭环路径。
+    let mut cycles: Vec<Vec<String>> = self_loops
         .iter()
-        .filter(|(_, degree)| **degree > 0)
-        .map(|(id, _)| id.clone())
+        .map(|id| vec![id.clone(), id.clone()])
         .collect();
-    if !stuck.is_empty() {
-        let alive: BTreeSet<String> = stuck.iter().cloned().collect();
-        let path = cycle_path(&stuck[0], &edges, &alive);
-        errors.push(format!("依赖成环：`{}`", path.join(" → ")));
+    for component in strongly_connected(&adjacency) {
+        if component.len() < 2 {
+            continue; // 单节点分量不算环（自环已经在上面的 `self_loops` 里）
+        }
+        let members: BTreeSet<String> = component.iter().cloned().collect();
+        let start = component[0].clone(); // 分量已按字典序排好，从最小的出发
+        cycles.push(walk_cycle(&start, &adjacency, &members));
     }
-
-    if !errors.is_empty() {
-        return Err(errors);
+    cycles.sort();
+    cycles.dedup();
+    // 自依赖已经有「依赖自己」那条专门文案了，不再重复报「成环」。
+    for cycle in cycles.iter().filter(|cycle| cycle.len() > 2) {
+        errors.push(format!("依赖成环：`{}`", cycle.join(" → ")));
     }
 
     // 分层：`order` 已是合法拓扑序，顺着它就能算出每个插件在第几层
     // （没有依赖的在第 0 层，其余是「依赖里最深的 +1」）。
     let mut depth: BTreeMap<String, usize> = BTreeMap::new();
     for id in &order {
-        let level = edges
+        let level = adjacency
             .get(id)
             .and_then(|deps| deps.iter().filter_map(|dep| depth.get(dep)).max())
             .map(|deepest| deepest + 1)
@@ -691,53 +794,155 @@ pub fn resolve_order_nodes(
             .cmp(&depth.get(right).copied().unwrap_or(0))
             .then_with(|| left.cmp(right))
     });
-    Ok(layered)
+    // 环上的插件一个都装不上，`order` 里不该留着它们（自依赖也一样：Kahn 会把它当
+    // 入度 0 排出来，但那个插件真装不上）。无环时这一步什么都不摘，顺序与老实现一致。
+    let stuck: BTreeSet<String> = cycles.iter().flatten().cloned().collect();
+    let layered: Vec<String> = layered
+        .into_iter()
+        .filter(|id| !stuck.contains(id))
+        .collect();
+
+    let graph = Graph {
+        nodes: declared.keys().cloned().collect(),
+        edges,
+        order: layered,
+        cycles,
+        missing,
+    };
+    (graph, errors)
 }
 
-/// 从 `start` 沿依赖边走，找到一条回到栈上的闭环路径（含首尾同一个 id）。
-fn cycle_path(
+/// Tarjan 求强连通分量，返回的分量内部按 id 字典序，整体按首元素字典序。
+///
+/// 选 Tarjan 而不是「DFS 回溯枚举所有简单环」：这里要的是**所有的环在哪**（画图要标红
+/// 每一处、预览要把环都列出来），不是一个分量里能凑出多少条简单环——四个节点两两互指
+/// 会有十几条简单环，逐个列只会把 errors 撑爆。Tarjan 是 O(V+E)，一次调用覆盖全部环，
+/// 自环单独处理（它不进邻接表）。
+fn strongly_connected(adjacency: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
+    struct Tarjan<'a> {
+        adjacency: &'a BTreeMap<String, Vec<String>>,
+        next_index: usize,
+        indices: BTreeMap<String, usize>,
+        lowlink: BTreeMap<String, usize>,
+        stack: Vec<String>,
+        on_stack: BTreeSet<String>,
+        out: Vec<Vec<String>>,
+    }
+
+    impl Tarjan<'_> {
+        fn visit(&mut self, node: &str) {
+            self.indices.insert(node.to_string(), self.next_index);
+            self.lowlink.insert(node.to_string(), self.next_index);
+            self.next_index += 1;
+            self.stack.push(node.to_string());
+            self.on_stack.insert(node.to_string());
+            // 先拷一份出边：下面递归要可变借用 self。
+            let targets = self.adjacency.get(node).cloned().unwrap_or_default();
+            for target in &targets {
+                if !self.indices.contains_key(target) {
+                    self.visit(target);
+                    let low = self.lowlink[target];
+                    let current = self.lowlink[node];
+                    self.lowlink.insert(node.to_string(), current.min(low));
+                } else if self.on_stack.contains(target) {
+                    let seen = self.indices[target];
+                    let current = self.lowlink[node];
+                    self.lowlink.insert(node.to_string(), current.min(seen));
+                }
+            }
+            if self.lowlink[node] == self.indices[node] {
+                let mut component: Vec<String> = Vec::new();
+                while let Some(top) = self.stack.pop() {
+                    self.on_stack.remove(&top);
+                    component.push(top.clone());
+                    if top == node {
+                        break;
+                    }
+                }
+                component.sort();
+                self.out.push(component);
+            }
+        }
+    }
+
+    let mut tarjan = Tarjan {
+        adjacency,
+        next_index: 0,
+        indices: BTreeMap::new(),
+        lowlink: BTreeMap::new(),
+        stack: Vec::new(),
+        on_stack: BTreeSet::new(),
+        out: Vec::new(),
+    };
+    for node in adjacency.keys() {
+        if !tarjan.indices.contains_key(node) {
+            tarjan.visit(node);
+        }
+    }
+    let mut out = tarjan.out;
+    out.sort();
+    out
+}
+
+/// 从 `start` 沿分量的边走到回到 `start`，返回闭环路径（首尾同一个 id）。
+///
+/// 强连通分量里每个节点都在某个环上，所以从任何一个起点出发都走得回去；
+/// 真走不回去（图被人为篡改成不自洽）时退回自环 `start → start`，不让调用方拿到空路径。
+fn walk_cycle(
     start: &str,
-    edges: &BTreeMap<String, Vec<String>>,
-    alive: &BTreeSet<String>,
+    adjacency: &BTreeMap<String, Vec<String>>,
+    members: &BTreeSet<String>,
 ) -> Vec<String> {
     fn walk(
         node: &str,
-        edges: &BTreeMap<String, Vec<String>>,
-        alive: &BTreeSet<String>,
-        stack: &mut Vec<String>,
-        on_stack: &mut BTreeSet<String>,
+        start: &str,
+        adjacency: &BTreeMap<String, Vec<String>>,
+        members: &BTreeSet<String>,
+        path: &mut Vec<String>,
+        seen: &mut BTreeSet<String>,
     ) -> bool {
-        stack.push(node.to_string());
-        on_stack.insert(node.to_string());
-        if let Some(targets) = edges.get(node) {
-            for target in targets {
-                if !alive.contains(target) {
-                    continue;
-                }
-                if on_stack.contains(target) {
-                    if let Some(pos) = stack.iter().position(|id| id == target) {
-                        stack.drain(..pos);
-                    }
-                    stack.push(target.clone());
-                    return true;
-                }
-                if walk(target, edges, alive, stack, on_stack) {
-                    return true;
-                }
+        let targets = adjacency.get(node).cloned().unwrap_or_default();
+        for target in &targets {
+            if !members.contains(target) {
+                continue;
             }
+            if target == start {
+                path.push(start.to_string());
+                return true;
+            }
+            if !seen.insert(target.clone()) {
+                continue;
+            }
+            path.push(target.clone());
+            if walk(target, start, adjacency, members, path, seen) {
+                return true;
+            }
+            path.pop();
         }
-        on_stack.remove(node);
-        stack.pop();
         false
     }
 
-    let mut stack: Vec<String> = Vec::new();
-    let mut on_stack: BTreeSet<String> = BTreeSet::new();
-    if walk(start, edges, alive, &mut stack, &mut on_stack) {
-        stack
+    let mut path = vec![start.to_string()];
+    let mut seen: BTreeSet<String> = BTreeSet::from([start.to_string()]);
+    if walk(start, start, adjacency, members, &mut path, &mut seen) {
+        path
     } else {
-        vec![start.to_string()]
+        vec![start.to_string(), start.to_string()]
     }
+}
+
+/// [`resolve_order`] 的「只有 id / 版本 / 依赖」版本，市场预览走这里。
+///
+/// 与 [`dependency_graph_nodes`] 共用同一份分析：有缺依赖 / 版本不满足 / 约束写错 /
+/// 成环任意一种就返回错误列表（文案与旧版逐字一致），否则返回分层拓扑序。
+pub fn resolve_order_nodes(
+    nodes: &[DependencyNode],
+) -> std::result::Result<Vec<String>, Vec<String>> {
+    let (graph, errors) = analyze(nodes);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(graph.order)
 }
 
 /// 文件 SHA-256（小写 hex）。

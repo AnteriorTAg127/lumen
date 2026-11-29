@@ -274,3 +274,79 @@ async fn scan_marks_plugin_with_missing_dependency_as_error() {
     assert!(last_error.contains("缺少依赖"), "{row}");
     assert!(last_error.contains("ghost *"), "{row}");
 }
+
+/// 本地仓库的市场列表：安装前要把能力、页面、钩子、工具数与依赖摊开。
+#[tokio::test]
+async fn market_index_exposes_capabilities_pages_and_hooks() {
+    let (_dir, app, repo) = fixture().await;
+    write_plugin(&repo, "base", "0.3.0", &[]);
+    let netkit = repo.join("netkit");
+    std::fs::create_dir_all(&netkit).unwrap();
+    std::fs::write(
+        netkit.join("plugin.toml"),
+        r#"id = "netkit"
+name = "联网工具箱"
+version = "0.4.0"
+wasm = "plugin.wasm"
+min_lumen = "0.1.0"
+permissions = ["http", "kv", "log"]
+
+[[tools]]
+name = "fetch_url"
+description = "抓一个地址"
+
+[[pages]]
+name = "overview"
+title = "概览"
+entry = "overview.html"
+
+[[pages]]
+name = "stats"
+title = "统计"
+entry = "stats.html"
+
+[[hooks]]
+name = "tool.before"
+
+[[hooks]]
+name = "tool.after"
+
+[dependencies]
+base = ">=0.2.0"
+"#,
+    )
+    .unwrap();
+    std::fs::write(netkit.join("plugin.wasm"), quiet_wat()).unwrap();
+    build_index(&repo);
+
+    let (status, body) = send(
+        &app,
+        "GET",
+        &format!("/api/plugins/market?repo={}", repo.display()),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let netkit = body["plugins"]
+        .as_array()
+        .expect("市场条目是数组")
+        .iter()
+        .find(|plugin| plugin["id"] == "netkit")
+        .expect("仓库里的插件都要列出来");
+
+    assert_eq!(netkit["permissions"], json!(["http", "kv", "log"]));
+    assert_eq!(netkit["pages"], json!(["overview", "stats"]));
+    assert_eq!(netkit["hooks"], json!(["tool.before", "tool.after"]));
+    assert_eq!(netkit["tools"], json!(1), "工具只回数量：{netkit}");
+    assert_eq!(netkit["dependencies"]["base"], ">=0.2.0");
+    assert_eq!(netkit["minLumen"], "0.1.0");
+    assert_eq!(netkit["compatible"], true);
+    assert_eq!(netkit["installed"], false);
+    assert_eq!(netkit["installedVersion"], Value::Null);
+    assert_eq!(netkit["hasUpdate"], false);
+    assert_eq!(
+        netkit["sha256"].as_str().map(str::len),
+        Some(64),
+        "摘要字段不能因为加字段就丢：{netkit}"
+    );
+}

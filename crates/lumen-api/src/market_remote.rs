@@ -151,7 +151,10 @@ pub fn entry_json(entry: &RegistryEntry, installed: bool, compatible: bool, sign
         "description": entry.description,
         "author": entry.author,
         "permissions": entry.permissions,
-        "tools": entry.tools,
+        // 市场只展示工具数量；工具名属于插件详情，不在这里摊开。
+        "tools": entry.tools.len(),
+        "pages": entry.pages,
+        "hooks": entry.hooks,
         "minLumen": entry.min_lumen,
         "sha256": entry.sha256,
         "path": entry.path,

@@ -243,6 +243,38 @@ function compareVersions(left: string, right: string): number {
   return 0;
 }
 
+/**
+ * 市场条目的能力徽标：顺序固定，`http` 排最前——它是唯一能离开本机的能力。
+ * 未知能力照原样展示（宿主不会授予，但作者写了就要让用户看见）。
+ */
+const marketCapabilities: { cap: string; badge: string; detail: string; network?: boolean }[] = [
+  { cap: 'http', badge: '可访问网络', detail: '请求任意 http(s) 地址（包括 127.0.0.1 和内网）', network: true },
+  { cap: 'kv', badge: '可写本地键值', detail: '读写本插件自己的键值空间' },
+  { cap: 'log', badge: '写日志', detail: '向宿主日志写入' },
+  { cap: 'time', badge: '读时间', detail: '读取宿主当前时间' },
+];
+const marketCapability = (cap: string) => marketCapabilities.find(item => item.cap === cap);
+const usesNetwork = (entry: MarketEntry) => entry.permissions.includes('http');
+
+/** 安装前的能力面：能力徽标、页面/钩子，以及 http 的单独一行警示。 */
+function MarketCapabilities({ entry }: { entry: MarketEntry }) {
+  const known = marketCapabilities.filter(item => entry.permissions.includes(item.cap));
+  const unknown = entry.permissions.filter(cap => !marketCapability(cap));
+  const pages = entry.pages ?? [];
+  const hooks = entry.hooks ?? [];
+  return <>
+    {(known.length > 0 || unknown.length > 0) && <p className="plugin-market-caps" aria-label="申请的能力">
+      {known.map(item => <span key={item.cap} title={item.detail}
+        className={`plugin-market-cap${item.network ? ' is-network' : ''}`}>{item.badge}</span>)}
+      {unknown.map(cap => <span key={cap} className="plugin-market-cap is-unknown" title="宿主不会授予未知能力">{cap}</span>)}
+    </p>}
+    {(pages.length > 0 || hooks.length > 0) && <small className="plugin-market-surface">
+      界面：{pages.length > 0 ? pages.join(' / ') : '无页面'}{hooks.length > 0 ? ` · 钩子：${hooks.map(hookLabel).join(' / ')}` : ''}
+    </small>}
+    {usesNetwork(entry) && <p className="plugin-market-http-warning" role="note">安装后它可以请求任意 http(s) 地址，包括 127.0.0.1 和内网。</p>}
+  </>;
+}
+
 export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const storageKey = 'lumen.market.repo';
   const [repo, setRepo] = useState(() => localStorage.getItem(storageKey) ?? '');
@@ -252,6 +284,8 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const [installing, setInstalling] = useState('');
   const [notice, setNotice] = useState('');
   const [confirm, setConfirm] = useState<MarketEntry>();
+  /** 申请了 http 的条目：装之前先过一层「它会访问网络」的确认。 */
+  const [networkRisk, setNetworkRisk] = useState<MarketEntry>();
   const [plan, setPlan] = useState<InstallOrderResult>();
   const remove = useSettingsAction();
   // 仓库级签名状态：enforced 表示设置里填了信任公钥，此时未通过就不能装
@@ -288,6 +322,12 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
       setNotice(plugin.upgradedFrom ? `已升级 ${plugin.upgradedFrom} → ${plugin.version}` : `已安装 ${plugin.name} ${plugin.version}`);
     } catch (cause) { setError(errorMessage(cause)); }
     finally { setInstalling(''); }
+  };
+
+  /** 装之前先看它要不要联网：要的走确认层，不要的照旧一步装完。 */
+  const requestInstall = (entry: MarketEntry) => {
+    if (usesNetwork(entry)) { setNetworkRisk(entry); return; }
+    void install(entry);
   };
 
   const uninstall = async (entry: MarketEntry) => {
@@ -342,13 +382,14 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
               {newer && <span className="settings-tag warn">已装 v{installedVersion} 高于仓库</span>}
               {!entry.compatible && <span className="settings-tag warn">需要 Lumen ≥ {entry.minLumen}</span>}
               {depsBlocked && <span className="settings-tag warn">缺依赖</span>}
-              <small>{entry.description ?? '—'}{entry.author ? ` · ${entry.author}` : ''}{entry.tools.length ? ` · ${entry.tools.length} 个工具` : ''}</small>
+              <small>{entry.description ?? '—'}{entry.author ? ` · ${entry.author}` : ''}{entry.tools > 0 ? ` · ${entry.tools} 个工具` : ''}</small>
+              <MarketCapabilities entry={entry}/>
               {depsBlocked && <p className="plugin-market-deps" role="note">依赖没满足：{depsMissing.join('；')}。先装好这些依赖，再装这个插件。</p>}
             </div>
             <div className="settings-toolbar">
               <button type="button" className="button secondary" disabled={!entry.compatible || newer || installing === entry.id || untrusted || depsBlocked}
                 title={untrusted ? signature?.detail ?? '仓库签名未通过信任策略' : depsBlocked ? `先装依赖：${depsMissing.join('；')}` : undefined}
-                onClick={() => void install(entry)}>
+                onClick={() => requestInstall(entry)}>
                 {installing === entry.id ? '处理中…' : entry.hasUpdate ? `升级到 ${entry.version}` : entry.installed ? '重新安装' : '安装'}
               </button>
               {entry.installed && <button type="button" className="button secondary" disabled={installing === entry.id} onClick={() => { remove.clear(); setConfirm(entry); }}>卸载</button>}
@@ -360,6 +401,27 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
     {confirm && <DeleteConfirmation title="卸载插件"
       description={`从本机卸载「${confirm.name}」${confirm.installedVersion ? ` v${confirm.installedVersion}` : ''}？卸载后市场条目会立刻回到「安装」态。`}
       action={remove} onClose={() => setConfirm(undefined)} onConfirm={() => uninstall(confirm)}/>}
+    {networkRisk && <Modal title="该插件会访问网络" onClose={() => setNetworkRisk(undefined)}>
+      <p className="settings-modal-copy">
+        安装「{networkRisk.name}」v{networkRisk.version} 后，它可以请求任意 http(s) 地址，
+        包括 127.0.0.1 和内网——插件拿到什么、发到哪儿，宿主不做内容检查。
+      </p>
+      <ul className="plugin-market-risk-list">
+        {networkRisk.permissions.map(cap => {
+          const item = marketCapability(cap);
+          return <li key={cap}><code>{cap}</code>{item ? ` — ${item.detail}` : '（宿主不认识的未知能力）'}</li>;
+        })}
+      </ul>
+      <p className="settings-help">
+        还会带来 {networkRisk.pages?.length ?? 0} 个页面
+        {networkRisk.pages?.length ? `（${networkRisk.pages.join(' / ')}）` : ''}
+        、{networkRisk.hooks?.length ?? 0} 个钩子、{networkRisk.tools} 个工具。
+      </p>
+      <div className="form-actions">
+        <button type="button" className="button secondary" onClick={() => setNetworkRisk(undefined)}>取消</button>
+        <button type="button" className="button primary" onClick={() => { const entry = networkRisk; setNetworkRisk(undefined); void install(entry); }}>仍要安装</button>
+      </div>
+    </Modal>}
   </section>;
 }
 
