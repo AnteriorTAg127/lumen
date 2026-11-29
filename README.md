@@ -1179,7 +1179,7 @@ netdemo 0.1.0（blocked）
 页面上的 `last_error` 写的是同一件事：
 
 ```text
-需要授权：http（到「插件」页授权后重载，或用 `lumen plugin grant netdemo http` 授权）
+需要授权：http（在「插件」页的能力授权里勾选，或用 `lumen plugin grant netdemo http` 授权）
 ```
 
 三种授权方式，效果一样：**授权 = 立即重载该插件**，不用重启 `lumen`；撤销同理（正在跑的

@@ -59,7 +59,7 @@ wasm**；5. `pending` 为空 → 用 `granted`（而不是清单）构造 `Permi
 | 面 | 行为 |
 | --- | --- |
 | `GET /api/plugins` | 插件**照常列出来**，`status = "blocked"` |
-| `lastError` | `需要授权：http（到「插件」页授权后重载，或用 `lumen plugin grant netdemo http` 授权）` |
+| `lastError` | `需要授权：http（在「插件」页的能力授权里勾选，或用 `lumen plugin grant netdemo http` 授权）` |
 | 工具注册 | **不注册**（`register_into` 只遍历 `loaded`，blocked 不在其中），模型看不到、调不到 |
 | 斜杠指令 | 不注册（同上） |
 | 钩子 | 不订阅（`hook_subscribers` 只读 `loaded`） |

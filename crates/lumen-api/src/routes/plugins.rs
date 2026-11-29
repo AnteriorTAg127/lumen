@@ -248,7 +248,7 @@ async fn ensure_pages_available(state: &AppState, id: &str) -> ApiResult<()> {
     Err(ApiError::conflict(format!(
         "插件 `{id}` 需要授权后才能访问页面：{}",
         info.last_error
-            .unwrap_or_else(|| "到「插件」页授权后重载".to_string())
+            .unwrap_or_else(|| "在「插件」页的能力授权里勾选".to_string())
     )))
 }
 

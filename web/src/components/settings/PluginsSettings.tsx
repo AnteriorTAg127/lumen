@@ -276,7 +276,7 @@ function MarketCapabilities({ entry }: { entry: MarketEntry }) {
       {unknown.map(cap => <span key={cap} className="plugin-market-cap is-unknown" title="宿主不会授予未知能力">{cap}</span>)}
     </p>}
     {(pages.length > 0 || hooks.length > 0) && <small className="plugin-market-surface">
-      界面：{pages.length > 0 ? pages.join(' / ') : '无页面'}{hooks.length > 0 ? ` · 钩子：${hooks.map(hookLabel).join(' / ')}` : ''}
+      页面标识：{pages.length > 0 ? pages.join(' / ') : '无页面'}{hooks.length > 0 ? ` · 钩子：${hooks.map(hookLabel).join(' / ')}` : ''}
     </small>}
     {usesNetwork(entry) && <p className="plugin-market-http-warning" role="note">安装后它可以请求任意 http(s) 地址，包括 127.0.0.1 和内网。</p>}
   </>;
@@ -397,7 +397,7 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
               <button type="button" className="button secondary" disabled={!entry.compatible || newer || installing === entry.id || untrusted || depsBlocked}
                 title={untrusted ? signature?.detail ?? '仓库签名未通过信任策略' : depsBlocked ? `先装依赖：${depsMissing.join('；')}` : undefined}
                 onClick={() => requestInstall(entry)}>
-                {installing === entry.id ? '处理中…' : entry.hasUpdate ? `升级到 ${entry.version}` : entry.installed ? '重新安装' : '安装'}
+                {installing === entry.id ? '处理中…' : depsBlocked ? '缺依赖' : entry.hasUpdate ? `升级到 ${entry.version}` : entry.installed ? '重新安装' : '安装'}
               </button>
               {entry.installed && <button type="button" className="button secondary" disabled={installing === entry.id} onClick={() => { remove.clear(); setConfirm(entry); }}>卸载</button>}
             </div>

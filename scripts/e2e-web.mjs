@@ -1434,9 +1434,9 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         caps ? clean(caps) : '没有 .plugin-market-caps');
       const warn = webtool ? webtool.querySelector('p.plugin-market-http-warning') : null;
       const surface = webtool ? webtool.querySelector('small.plugin-market-surface') : null;
-      add('webtool 条目带 http 风险提示（role=note）与「界面：netlab」',
+      add('webtool 条目带 http 风险提示（role=note）与「页面标识：netlab」',
         !!warn && clean(warn).includes('包括 127.0.0.1 和内网')
-          && !!surface && clean(surface).includes('界面：netlab'),
+          && !!surface && clean(surface).includes('页面标识：netlab'),
         (warn ? clean(warn) : '没有 .plugin-market-http-warning') + ' · '
           + (surface ? clean(surface) : '没有 .plugin-market-surface'));
 

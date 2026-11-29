@@ -210,7 +210,7 @@ async fn http_without_grant_blocks_and_registers_no_tools() {
     assert_eq!(
         info.last_error.as_deref(),
         Some(
-            "需要授权：http（到「插件」页授权后重载，或用 `lumen plugin grant netdemo http` 授权）"
+            "需要授权：http（在「插件」页的能力授权里勾选，或用 `lumen plugin grant netdemo http` 授权）"
         )
     );
     // 用户没拒绝，只是缺授权：enabled 保持 true。

@@ -69,12 +69,12 @@ pub fn declared_known(plugin_id: &str, declared: &[String]) -> Vec<String> {
 
 /// 未授权时的 `last_error` 文案（界面与 CLI 都用它）。
 ///
-/// 单能力时精确等于：`需要授权：http（到「插件」页授权后重载，或用 `lumen plugin grant netdemo http` 授权）`
+/// 单能力时精确等于：`需要授权：http（在「插件」页的能力授权里勾选，或用 `lumen plugin grant netdemo http` 授权）`
 pub fn blocked_message(plugin_id: &str, pending: &[String]) -> String {
     let caps = pending.join("、");
     let first = pending.first().map(|s| s.as_str()).unwrap_or_default();
     format!(
-        "需要授权：{caps}（到「插件」页授权后重载，或用 `lumen plugin grant {plugin_id} {first}` 授权）"
+        "需要授权：{caps}（在「插件」页的能力授权里勾选，或用 `lumen plugin grant {plugin_id} {first}` 授权）"
     )
 }
 
@@ -225,11 +225,11 @@ mod tests {
     fn blocked_message_matches_the_documented_text() {
         assert_eq!(
             blocked_message("netdemo", &["http".to_string()]),
-            "需要授权：http（到「插件」页授权后重载，或用 `lumen plugin grant netdemo http` 授权）"
+            "需要授权：http（在「插件」页的能力授权里勾选，或用 `lumen plugin grant netdemo http` 授权）"
         );
         assert_eq!(
             blocked_message("netdemo", &["http".to_string(), "kv".to_string()]),
-            "需要授权：http、kv（到「插件」页授权后重载，或用 `lumen plugin grant netdemo http` 授权）"
+            "需要授权：http、kv（在「插件」页的能力授权里勾选，或用 `lumen plugin grant netdemo http` 授权）"
         );
     }
 

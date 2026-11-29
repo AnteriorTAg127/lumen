@@ -186,7 +186,10 @@ export function DependencyGraph({ selectedId, onSelect, refreshToken }: {
 
   const cycles = graph?.cycles ?? [];
   const missing = graph?.missing ?? [];
-  const dangling = graph ? graph.nodes.filter(id => !graph.edges.some(([from]) => from === id)) : [];
+  // 「不依赖别人」要排除已经有缺依赖记录的那些：它们的边因为目标不存在而没进 edges，
+  // 否则同一个节点会同时出现在「缺依赖」和「不依赖别人」两句话里。
+  const missingFrom = new Set(missing.map(([from]) => from));
+  const dangling = graph ? graph.nodes.filter(id => !missingFrom.has(id) && !graph.edges.some(([from]) => from === id)) : [];
 
   return (
     <section className="plugins-card plugins-graph">

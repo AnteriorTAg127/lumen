@@ -359,7 +359,7 @@ composer 的补全很克制：输入框以 `/` 开头且**还没打空格**时�
 | `kv` / `log` / `time` | 常规 | 首次加载自动授予（留一条 `auto` 审计） | 只在被显式撤销后拦，撤销后不会再被「默认」补回来 |
 
 闸门插在 `HostInner::sync_one` 里、依赖与成环判定之后、`LoadedPlugin::open` 之前：
-`status="blocked"` + `last_error = "需要授权：http（到「插件」页授权后重载，或用 \`lumen plugin grant <id> http\` 授权）"`。
+`status="blocked"` + `last_error = "需要授权：http（在「插件」页的能力授权里勾选，或用 \`lumen plugin grant <id> http\` 授权）"`。
 授权/撤销都走 `POST /api/plugins/{id}/grants`，成功即**就地重载该插件**，不用重启进程；
 正在跑的那一次工具调用不打断，下一次调用由 `check_permission` 拦住。
 
