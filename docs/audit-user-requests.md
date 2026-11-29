@@ -112,6 +112,8 @@ Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
 | 0.23.0 | `v0.23.0-h8` | 插件冲突在设置页就地裁决（不再跳协作页）；e2e 用隔离世界进 sandbox iframe，断言 `sessions`/`stats` 真渲染（14 页 90 项） |
 | 0.24.0 | `v0.24.0-j9` | 清单体检（9 条规则 / CLI / API / 设置页入口）；e2e 加桥安全边界（白名单外 `ok:false`、config 只回 `hasValue`、页面与宿主都不出现密钥明文） |
 | 0.25.0 | `v0.25.0-k1` | 插件钩子：`[[hooks]]` + `tool.before` 可否决、`tool.after` 只通知；失败即放行；设置页钩子徽标；e2e 100 项 |
+| 0.26.0 | `v0.26.0-m2` | 回合钩子 `turn.before`/`turn.after`：note 只进 `<runtime_state>`（800 字符 / 4 条 / 按 id 排序 / deny 即不参与），system 与历史字节不变（三轮严格前缀测试钉住）；`lumen plugin hooks list/try` + `POST /api/plugins/{id}/hooks/{point}/try` + 设置页「试跑」 |
+| 0.27.0 | `v0.27.0-n3` | 插件依赖（`[dependencies]` → 拓扑序 / 缺依赖 `status=error` / 装失败回滚 / `install-order` 预览 / `plugin deps`）与仓库 ed25519 签名（`keygen`/`index --sign`/`verify --pub`，`plugins.trustedKeys` 非空即强制，市场签名胶囊） |
 
 **现在真正还差的（诚实清单）**
 
@@ -120,4 +122,5 @@ Linux release 39.8 MB、Windows `lumen.exe` 44.3 MB。
 3. **同步冲突的 UI 只在协作页**：插件冲突没有在「设置 → 插件」就地展示，要跳页。
 4. ~~**`sync_conflicts` 的历史数据没有压缩策略**~~：**已完成（0.22.0）**——`/conflicts/stats` + `/conflicts/prune`（pending 永不删、已裁决默认 30 天、`0` 只清 1 小时）+ CLI `sync stats/prune` + 协作页「清理已裁决」。
 5. ~~**插件冲突没在设置页就地展示**~~：**已完成（0.23.0）**——设置页插件区块直接列出待处理插件冲突，两栏对照 + 三个裁决按钮 + 409 人话提示，裁决后自动刷新。
-6. **`target/debug` 仍在 70 G 量级**：靠删 `incremental` 与按 crate `cargo clean` 维持，没有自动化的磁盘看门（比如 CI 里不跑 debug 全量）。
+6. ~~**插件之间不能声明依赖**~~：**已完成（0.27.0）**——`[dependencies]` + 拓扑序 + 缺失拦截 + 安装回滚；签名链也已补（0.27.0）。
+7. **`target/debug` 仍在 70 G 量级**：靠删 `incremental` 与按 crate `cargo clean` 维持，没有自动化的磁盘看门（比如 CI 里不跑 debug 全量）。
