@@ -191,6 +191,18 @@ jobs:
           pnpm --dir web build
           cargo build --release -p lumen-server
 
+      # wasm 产物不入库（.gitignore 忽略 plugins/**/*.wasm），CI 必须先构建夹具，
+      # 否则 smoke 里依赖 hello.wasm 的插件与钩子断言全部失败。
+      # plugins/index.json 里记的是上次本地构建的摘要，wasm 跨机器/路径不可复现，
+      # 所以构建后要用同一个二进制重算索引，不然安装插件会报「wasm 摘要不匹配」。
+      - name: 构建插件 wasm 夹具
+        shell: bash
+        run: |
+          rustup target add wasm32-unknown-unknown
+          bash scripts/build-plugins.sh hello
+          ./target/release/lumen plugin index plugins --out plugins/index.json
+          ls -l plugins/hello/*.wasm
+
       - name: 端到端冒烟
         run: BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh
 
