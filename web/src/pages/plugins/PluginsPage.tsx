@@ -28,7 +28,7 @@ import { PluginLogs } from './PluginLogs';
 import { RuntimeLedger } from './RuntimeLedger';
 import { StatsHistory } from './StatsHistory';
 import { HookCallLog } from './HookCallLog';
-import { buildPluginReport, pluginReportFilename, REPORT_LOG_LIMIT } from './report';
+import { allPluginsReportFilename, buildAllPluginsReport, buildPluginReport, pluginReportFilename, REPORT_LOG_LIMIT } from './report';
 import './plugins.css';
 
 /** 市场索引只在用户读过仓库时才有：本地存过地址就拿一份，用不上就安静地不显示徽标。 */
@@ -47,6 +47,17 @@ function missingDependencies(plugin: PluginInfo, versions: Record<string, string
 
 /** `statusName` 只认识 loaded/disabled/error/…：闸门多出来的 `blocked` 在这里补上。 */
 const statusLabel = (status: string) => (status === 'blocked' ? '待授权' : statusName(status));
+
+/** 浏览器下载：单插件报告与全部报告共用，blob URL 用完即收。 */
+function downloadMarkdown(filename: string, markdown: string) {
+  const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}
 
 type Badge = { text: string; warn?: boolean; title?: string };
 
@@ -82,6 +93,10 @@ export function PluginsPage(): JSX.Element {
   const [statsLoading, setStatsLoading] = useState(false);
   /** 报告里的 Lumen 版本：`/meta` 拿不到就省略那一行，不编造。 */
   const [lumenVersion, setLumenVersion] = useState<string>();
+  /** 全部报告按钮与 3 秒反馈：与详情里的单插件报告同一套节奏。 */
+  const [allReportBusy, setAllReportBusy] = useState(false);
+  const [allReportNotice, setAllReportNotice] = useState('');
+  const allReportTimer = useRef<number>();
   /** 按天台账（落库那份）：趋势问题，跟当前进程的累计值不是一回事。 */
   const [historyDays, setHistoryDays] = useState(14);
   const [history, setHistory] = useState<PluginStatsHistory | undefined>();
@@ -117,6 +132,9 @@ export function PluginsPage(): JSX.Element {
       .finally(() => { if (alive) setStatsLoading(false); });
     return () => { alive = false; };
   }, [data]);
+
+  // 提示只活 3 秒：卸载时把计时器收掉，免得留一个悬着的 setState。
+  useEffect(() => () => { if (allReportTimer.current) window.clearTimeout(allReportTimer.current); }, []);
 
   // 版本只用于报告抬头：读不到就静默省略，不挡页面、不弹错。
   useEffect(() => {
@@ -183,6 +201,25 @@ export function PluginsPage(): JSX.Element {
     return `已导出 ${bundle.plugins.length} 个插件的启用状态与配置（密钥默认不导出）`;
   };
 
+  /** 全部插件总览：一次拼完，不需要逐插件请求配置 / 日志。 */
+  const exportAllReports = async () => {
+    if (allReportBusy) return;
+    setAllReportBusy(true);
+    const flash = (text: string) => {
+      setAllReportNotice(text);
+      if (allReportTimer.current) window.clearTimeout(allReportTimer.current);
+      allReportTimer.current = window.setTimeout(() => setAllReportNotice(''), 3000);
+    };
+    try {
+      downloadMarkdown(allPluginsReportFilename(), buildAllPluginsReport(plugins, new Date().toISOString(), lumenVersion));
+      flash('已导出全部报告');
+    } catch (cause) {
+      flash(`导出失败：${errorMessage(cause)}`);
+    } finally {
+      setAllReportBusy(false);
+    }
+  };
+
   const importAll = async (file: File) => {
     const bundle = JSON.parse(await file.text()) as Parameters<typeof api.importPlugins>[0];
     const report = await api.importPlugins(bundle, false);
@@ -227,9 +264,13 @@ export function PluginsPage(): JSX.Element {
         <p>{plugins.length} 个插件 · {loaded} 已加载 · {toolCount} 个工具。能力靠清单声明、宿主按白名单放行，这一页把它们摊开看。</p>
       </div>
       <div className="plugins-intro-actions">
+        {allReportNotice && <span className="plugins-report-notice" role="status" aria-live="polite">{allReportNotice}</span>}
         <button type="button" className="plugins-button" disabled={action.busy} onClick={() => refresh('scan')}><FolderSearch size={15}/> 扫描目录</button>
         <button type="button" className="plugins-button" disabled={action.busy} onClick={() => refresh('reload')}><RefreshCw size={15}/> 重载</button>
         <button type="button" className="plugins-button" disabled={action.busy} onClick={() => void action.run(exportAll)}><Download size={15}/> 导出状态</button>
+        <button type="button" className="plugins-button" disabled={action.busy || allReportBusy}
+          title="导出全部插件的 Markdown 状态总览（配置里的密钥会脱敏）"
+          onClick={() => void exportAllReports()}><Download size={15}/> 导出全部</button>
         <button type="button" className="plugins-button" disabled={action.busy} onClick={() => filePicker.current?.click()}><Upload size={15}/> 导入状态</button>
         <input ref={filePicker} type="file" accept="application/json,.json" hidden onChange={event => {
           const file = event.target.files?.[0];
@@ -411,13 +452,7 @@ function PluginDetail({ plugin, plugins, versions, busy, grants, stats, lumenVer
         pages: pageView?.pages ?? pages,
         grants, stats, lumenVersion,
       });
-      const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = pluginReportFilename(plugin.id);
-      link.click();
-      URL.revokeObjectURL(url);
+      downloadMarkdown(pluginReportFilename(plugin.id), markdown);
       flash('已导出报告');
     } catch (cause) {
       flash(`导出失败：${errorMessage(cause)}`);

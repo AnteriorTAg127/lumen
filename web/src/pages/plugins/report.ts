@@ -5,7 +5,7 @@
  */
 import { hookDetailsOf, manifestDependencies, satisfiesVersion } from '../../components/settings/PluginsSettings';
 import { formatMs } from '../../lib/format';
-import type { PluginConfigView, PluginGrants, PluginInfo, PluginLogList, PluginPageInfo, PluginStats } from '../../lib/types';
+import type { PluginConfigField, PluginConfigKind, PluginConfigView, PluginGrants, PluginInfo, PluginLogList, PluginPageInfo, PluginStats } from '../../lib/types';
 
 /** 密钥字段的占位：后端本来就不会把值放进 `values`，这里再兜一层。 */
 export const SECRET_MASK = '••••';
@@ -108,16 +108,77 @@ function grantStatus(capability: string, grants?: PluginGrants): string {
   return DEFAULT_GRANTED.has(capability) ? '默认授予' : '已授权';
 }
 
+/** 宿主认识的四种能力：`http` 是唯一需要用户手动授予的风险能力。 */
+const KNOWN_CAPABILITIES = new Set<string>([...DEFAULT_GRANTED, 'http']);
+
+/**
+ * 总览只有清单，没有 `GET /plugins/{id}/config`：按 `[[config]]` 声明还原字段，
+ * 保存值一律回退默认值（secret 字段仍只写掩码）。
+ */
+function declaredConfig(plugin: PluginInfo): PluginConfigView | undefined {
+  const raw = objectOf(plugin.manifest).config;
+  if (!Array.isArray(raw)) return undefined;
+  const fields: PluginConfigField[] = [];
+  for (const item of raw) {
+    const row = objectOf(item);
+    const key = typeof row.key === 'string' ? row.key.trim() : '';
+    if (!key) continue;
+    fields.push({
+      key,
+      kind: (typeof row.kind === 'string' ? row.kind : 'string') as PluginConfigKind,
+      label: typeof row.label === 'string' ? row.label : null,
+      description: typeof row.description === 'string' ? row.description : null,
+      default: row.default,
+      options: stringList(row.options),
+      min: typeof row.min === 'number' ? row.min : null,
+      max: typeof row.max === 'number' ? row.max : null,
+      maxChars: typeof row.max_chars === 'number' ? row.max_chars : null,
+      maxBytes: typeof row.max_bytes === 'number' ? row.max_bytes : null,
+      secret: row.secret === true,
+      hasValue: false,
+    });
+  }
+  return fields.length > 0 ? { id: plugin.id, fields, values: {} } : undefined;
+}
+
+/**
+ * 总览没有列表端点里的 `grants`：按状态语义还原一份视图。
+ * `blocked` 的待授权清单由宿主写进 `lastError`（`需要授权：a、b（…）`），优先按它还原；
+ * 解析不到才退回「非默认能力」。`loaded` 说明声明的能力都已放行。
+ * 停用 / 出错的状态看不出授权面，留给正文里的兜底文案。
+ */
+function grantsOf(plugin: PluginInfo): PluginGrants | undefined {
+  if (plugin.status !== 'loaded' && plugin.status !== 'blocked') return undefined;
+  const declared = stringList(plugin.permissions).filter(capability => KNOWN_CAPABILITIES.has(capability));
+  const pending = plugin.status === 'blocked' ? pendingCapabilities(plugin) : [];
+  return { id: plugin.id, declared, granted: declared.filter(capability => !pending.includes(capability)), pending };
+}
+
+/** 从 `blocked` 的 lastError 里取待授权能力；格式变了就退回「非默认能力」。 */
+function pendingCapabilities(plugin: PluginInfo): string[] {
+  const marked = /需要授权：([^（(]+)/.exec(plugin.lastError ?? '');
+  const listed = (marked?.[1] ?? '').split(/[、,，\s]+/).map(item => item.trim()).filter(Boolean);
+  if (listed.length > 0) return listed;
+  return stringList(plugin.permissions).filter(capability => !DEFAULT_GRANTED.has(capability));
+}
+
 /** 下载文件名：`lumen-plugin-<id>-<YYYY-MM-DD>.md`。 */
 export function pluginReportFilename(id: string, date: Date = new Date()): string {
   const safe = id.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'plugin';
   return `lumen-plugin-${safe}-${date.toISOString().slice(0, 10)}.md`;
 }
 
-/** 拼报告。所有小节顺序固定，空集合写「无」，方便贴进 issue 后一眼扫到底。 */
-export function buildPluginReport(input: PluginReportInput): string {
+/** 下载文件名：`lumen-plugins-all-<YYYY-MM-DD>.md`。 */
+export function allPluginsReportFilename(date: Date = new Date()): string {
+  return `lumen-plugins-all-${date.toISOString().slice(0, 10)}.md`;
+}
+
+/** 单插件正文的小节层级：单插件报告用 `##`，总览里的每节降一级用 `###`。 */
+type SectionHeading = '##' | '###';
+
+/** 单插件正文（清单 → 最近日志）：单插件报告与总览共用这一份拼装逻辑。 */
+function pluginReportSections(input: PluginReportInput, heading: SectionHeading): string[] {
   const { plugin, plugins, pages, config, grants, stats, logs } = input;
-  const generatedAt = input.generatedAt ?? new Date();
   const versions: Record<string, string> = Object.fromEntries(plugins.map(item => [item.id, item.version]));
   const manifest = objectOf(plugin.manifest);
   const minLumen = typeof manifest.min_lumen === 'string' ? manifest.min_lumen.trim() : '';
@@ -128,11 +189,7 @@ export function buildPluginReport(input: PluginReportInput): string {
   const deps = manifestDependencies(plugin.manifest);
   const lines: string[] = [];
 
-  lines.push(`# 插件状态报告：${plugin.name} (${plugin.id})`, '');
-  lines.push(`- 生成时间：${generatedAt.toISOString()}`);
-  if (input.lumenVersion) lines.push(`- Lumen 版本：${input.lumenVersion}`);
-
-  lines.push('', '## 清单', '');
+  lines.push('', `${heading} 清单`, '');
   lines.push(`- 版本：${code(plugin.version)}`);
   lines.push(`- minLumen：${minLumen ? code(minLumen) : '未声明'}`);
   lines.push(permissions.length > 0 ? `- 权限：${permissions.map(code).join('、')}` : '- 权限：无');
@@ -196,7 +253,7 @@ export function buildPluginReport(input: PluginReportInput): string {
     }
   }
 
-  lines.push('', '## 配置', '');
+  lines.push('', `${heading} 配置`, '');
   const fields = config?.fields ?? [];
   if (fields.length === 0) {
     lines.push('- 清单没有声明配置字段。');
@@ -214,7 +271,7 @@ export function buildPluginReport(input: PluginReportInput): string {
     }
   }
 
-  lines.push('', '## 能力授权', '');
+  lines.push('', `${heading} 能力授权`, '');
   const capabilities = declaredCapabilities(plugin, grants);
   if (capabilities.length === 0) {
     lines.push('- 清单没有声明任何能力。');
@@ -222,7 +279,7 @@ export function buildPluginReport(input: PluginReportInput): string {
     for (const capability of capabilities) lines.push(`- ${code(capability)}：${grantStatus(capability, grants)}`);
   }
 
-  lines.push('', '## 运行时台账', '');
+  lines.push('', `${heading} 运行时台账`, '');
   if (!stats) {
     lines.push('- 暂无运行时台账（该插件还没被调用，或统计尚未加载）。');
   } else {
@@ -241,7 +298,7 @@ export function buildPluginReport(input: PluginReportInput): string {
     }
   }
 
-  lines.push('', '## 加载警告', '');
+  lines.push('', `${heading} 加载警告`, '');
   const warnings = plugin.warnings ?? [];
   if (warnings.length === 0) {
     lines.push('- 无');
@@ -249,12 +306,59 @@ export function buildPluginReport(input: PluginReportInput): string {
     for (const warning of warnings) lines.push(`- ${oneLine(warning)}`);
   }
 
-  lines.push('', '## 最近日志', '');
+  lines.push('', `${heading} 最近日志`, '');
   const entries = (logs?.entries ?? []).slice(0, REPORT_LOG_LIMIT);
   if (entries.length === 0) {
     lines.push('- 无');
   } else {
     for (const entry of entries) lines.push(`- ${entry.at} ${entry.level} ${oneLine(entry.message)}`);
+  }
+
+  return lines;
+}
+
+/** 拼单插件报告。所有小节顺序固定，空集合写「无」，方便贴进 issue 后一眼扫到底。 */
+export function buildPluginReport(input: PluginReportInput): string {
+  const generatedAt = input.generatedAt ?? new Date();
+  const lines: string[] = [`# 插件状态报告：${input.plugin.name} (${input.plugin.id})`, ''];
+  lines.push(`- 生成时间：${generatedAt.toISOString()}`);
+  if (input.lumenVersion) lines.push(`- Lumen 版本：${input.lumenVersion}`);
+  lines.push(...pluginReportSections(input, '##'));
+  lines.push('', '（本报告由 Lumen 生成，密钥与配置值已脱敏）', '');
+  return lines.join('\n');
+}
+
+/**
+ * 拼全部插件总览：抬头 + 摘要 + 每个插件一节。
+ *
+ * 总览只拿到列表端点的 `PluginInfo`（没有 config/grants/stats/logs），每节正文退到
+ * 「清单声明 + 状态语义」：配置值取清单默认值，能力授权按 status 还原。
+ */
+export function buildAllPluginsReport(plugins: PluginInfo[], generatedAt: string, lumenVersion?: string): string {
+  const lines: string[] = [];
+  lines.push('# 插件状态总览', '');
+  lines.push(`- 生成时间：${generatedAt}`);
+  if (lumenVersion) lines.push(`- Lumen 版本：${lumenVersion}`);
+
+  const loaded = plugins.filter(plugin => plugin.status === 'loaded').length;
+  const disabled = plugins.filter(plugin => !plugin.enabled || plugin.status === 'disabled' || plugin.status === 'error').length;
+  // 闸门只拦风险能力，而风险能力目前只有 http：blocked + 声明过 http 就是「网络没授权」。
+  const pendingNetwork = plugins.filter(plugin => plugin.status === 'blocked' && pendingCapabilities(plugin).includes('http')).length;
+  lines.push('', '## 摘要', '');
+  lines.push(`- 插件总数：${plugins.length}`);
+  lines.push(`- 已加载：${loaded}`);
+  lines.push(`- 被禁用或出错：${disabled}`);
+  lines.push(`- 网络权限未授权：${pendingNetwork}`);
+  lines.push('', '> 总览只读插件清单：配置取清单默认值，能力授权按插件状态还原，运行时台账与日志不逐插件拉取。');
+
+  for (const plugin of plugins) {
+    lines.push('', `## ${plugin.name}（${plugin.id}）`);
+    lines.push(...pluginReportSections({
+      plugin,
+      plugins,
+      config: declaredConfig(plugin),
+      grants: grantsOf(plugin),
+    }, '###'));
   }
 
   lines.push('', '（本报告由 Lumen 生成，密钥与配置值已脱敏）', '');
