@@ -86,6 +86,34 @@ const ECHO_WAT: &str = r#"
 "#;
 
 /// 后台「mock provider」：每接受一个请求就计数 +1，并回一段正常 SSE。
+/// 读到请求头和 `Content-Length` 声明的主体都齐了才返回（最多等 5 秒）。
+async fn read_request(stream: &mut tokio::net::TcpStream) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut want: Option<usize> = None;
+    loop {
+        let read = match timeout(Duration::from_secs(5), stream.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+            Ok(Ok(n)) => n,
+        };
+        buf.extend_from_slice(&chunk[..read]);
+        if want.is_none() {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                want = Some(pos + 4 + len);
+            }
+        }
+        if matches!(want, Some(total) if buf.len() >= total) {
+            return;
+        }
+    }
+}
+
 async fn mock_provider(counter: Arc<AtomicUsize>) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -95,9 +123,10 @@ async fn mock_provider(counter: Arc<AtomicUsize>) -> std::net::SocketAddr {
                 return;
             };
             counter.fetch_add(1, Ordering::SeqCst);
-            // 读掉请求头（不解析内容，够让 reqwest 拿到响应即可）。
-            let mut buf = vec![0u8; 8192];
-            let _ = timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
+            // 必须把请求（头 + Content-Length 声明的主体）读完再回包：Windows 上
+            // 提前 close 会让内核发 RST，客户端还在写 body 就会收到
+            // `connection reset`，测试里表现为「模型提供商连接中断」。
+            read_request(&mut stream).await;
             let body = GOOD;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
@@ -105,6 +134,7 @@ async fn mock_provider(counter: Arc<AtomicUsize>) -> std::net::SocketAddr {
             );
             let _ = stream.write_all(response.as_bytes()).await;
             let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
         }
     });
     addr
