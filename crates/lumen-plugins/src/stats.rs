@@ -7,8 +7,18 @@
 //! 台账是宿主看到的，所以这里不写库，也不和日志混在一起。
 //!
 //! 进程内这份仍然只做「当前值」；要跨重启看趋势，宿主每 60 秒调一次
-//! [`StatsRegistry::take_delta`]，把「上次 flush 以来的增量」交给 `plugin_stats_daily`
+//! [`StatsRegistry::delta_batch`]，把「上次提交以来的增量」交给 `plugin_stats_daily`
 //! 按天累加（见 `lumen-store::plugin_stats`）。增量与清理都在这里：台账自己不碰 SQLite。
+//!
+//! # 两段式：先取增量、再提交
+//!
+//! [`StatsRegistry::delta_batch`] 只把「当前 − 已提交水位」拷出来，**不动水位**；调用方
+//! 写库成功之后再 [`commit_delta`](StatsRegistry::commit_delta) 这个批次的 `generation`。
+//! 于是「写库失败」不再等于「丢掉这一分钟」：水位没动，下一轮 [`delta_batch`]
+//! (StatsRegistry::delta_batch) 里那一份还在。
+//!
+//! 老的单段口子 [`take_delta`](StatsRegistry::take_delta) 保留为
+//! 「取完立刻提交」的兼容包装——语义上等于「我确定不会失败」。
 //!
 //! # 只收两种结局
 //!
@@ -91,8 +101,9 @@ impl PluginStats {
 
 /// 两次 flush 之间攒下来的增量。
 ///
-/// 字段取 [`PluginStats`] 里**可累加**的那部分：宿主每 60 秒调一次
-/// [`StatsRegistry::take_delta`]，把这份增量按天累加进 `plugin_stats_daily`。
+/// 字段取 [`PluginStats`] 里**可累加**的那部分：宿主每 60 秒取一次
+/// [`StatsDeltaBatch`]（见 [`StatsRegistry::delta_batch`]），写库成功之后才提交，
+/// 把这批增量按天累加进 `plugin_stats_daily`。
 ///
 /// `last_error` 是「这段时间里最后一句错误」，不是全天累计的列表：同一行里更早的
 /// 错误原文由落库时的 `COALESCE` 保住，所以这里没新错误就给 `None`。
@@ -121,18 +132,62 @@ impl StatsDelta {
     }
 }
 
-/// 台账的内部状态：当前值 + 已导出游标。
+/// 一次 flush 的候选增量：还没提交，写库成功之后才推进水位。
 ///
-/// `persisted` 是上次 [`StatsRegistry::take_delta`] 时交出去的那份快照，增量就是
-/// 「`current` − `persisted`」。`pending_max` / `pending_error` 单独记，因为
-/// 「这段时间里最慢的一次」「这段时间里最后一句错误」都推不出来：昨天最慢 5s、
-/// 今天最慢 3s 时，当前最大值减去游标是 0，可今天这一行该记 3s。
+/// 由 [`StatsRegistry::delta_batch`] 产出、[`StatsRegistry::commit_delta`] 消费。两者的
+/// 分工就一句话：**取不算数，提交才算数**——写库失败时不提交，这一份下一轮还在。
+///
+/// 同一 `generation` 的批次必须自洽：`entries` 里的每个数字都是「生成这一刻」的差值。
+/// 批次生成之后又有新流量时，下一轮 `delta_batch` 会给出**新** `generation` 的新批次，
+/// 旧批次如果还能提交，推进的也只是它自己那份（不会把新流量一起吞掉）。
+#[derive(Debug, Clone, Default)]
+pub struct StatsDeltaBatch {
+    /// 批次号，单调递增。提交时原样交回 [`StatsRegistry::commit_delta`]。
+    ///
+    /// 起点是 1，`0` 表示「没有批次」（`Default`）。[`StatsRegistry::reset`] 会让它前进一格，
+    /// 于是一份「清零之前取的」批次回来后提交不上——清零后的台账不会被旧数写回去。
+    pub generation: u64,
+    /// 插件 id → 增量，按 id 升序（与 [`StatsRegistry::snapshot`] 同序）。
+    pub entries: Vec<(String, StatsDelta)>,
+    /// 私有：本批交出去的 `pending_max`（插件 id → 微秒）。
+    ///
+    /// 提交时用来判断「这一窗的最慢值有没有被生成批次之后的新流量顶掉」：还被顶着就不清，
+    /// 让下一批再报一遍（`max_micros` 落库是 `MAX()` 语义，重复报同一个数不会把数字算大）。
+    watermark: BTreeMap<String, u64>,
+}
+
+impl StatsDeltaBatch {
+    /// 这一批一个插件都没有（这个周期里没有新流量）。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 这一批里有几个插件。
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// 台账的内部状态：当前值 + 已提交水位 + 最近一批。
+///
+/// `persisted` 是「已经提交进库」的那份计数，增量就是「`current` − `persisted`」。
+/// `pending_max` / `pending_error` 单独记，因为「这段时间里最慢的一次」「这段时间里最后
+/// 一句错误」都推不出来：昨天最慢 5s、今天最慢 3s 时，当前最大值减去游标是 0，可今天
+/// 这一行该记 3s。
 #[derive(Debug, Default)]
 struct Ledger {
     current: BTreeMap<String, PluginStats>,
     persisted: BTreeMap<String, PluginStats>,
     pending_max: BTreeMap<String, u64>,
     pending_error: BTreeMap<String, String>,
+    /// 最近一次发出去的批次；没有新流量时重复 `delta_batch` 直接返回它（`generation` 不变）。
+    latest: Option<StatsDeltaBatch>,
+    /// `latest` 生成时的记账代数：与 `revision` 不等就说明期间有新流量，要重算。
+    latest_revision: u64,
+    /// 每记一笔 +1，只用来判断 `latest` 是不是过时（不是数据，不进库）。
+    revision: u64,
+    /// 已经发出去的最后一个批次号；`reset` 也会 +1，让在飞的旧批次作废。
+    generation: u64,
 }
 
 impl Ledger {
@@ -140,13 +195,103 @@ impl Ledger {
         let max = self.pending_max.entry(plugin.to_string()).or_insert(0);
         *max = (*max).max(micros);
     }
+
+    /// 记了一笔：让缓存的 `latest` 失效。
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// 生成（或复用）当前未提交的批次。**不动水位**。
+    fn build_batch(&mut self) -> StatsDeltaBatch {
+        if let Some(batch) = &self.latest {
+            if self.latest_revision == self.revision {
+                return batch.clone();
+            }
+        }
+        let mut entries = Vec::new();
+        let mut watermark = BTreeMap::new();
+        for (id, current) in &self.current {
+            let prev = self.persisted.get(id);
+            let delta = StatsDelta {
+                calls: current.calls.saturating_sub(prev.map_or(0, |p| p.calls)),
+                failures: current
+                    .failures
+                    .saturating_sub(prev.map_or(0, |p| p.failures)),
+                hook_runs: current
+                    .hook_runs
+                    .saturating_sub(prev.map_or(0, |p| p.hook_runs)),
+                hook_denials: current
+                    .hook_denials
+                    .saturating_sub(prev.map_or(0, |p| p.hook_denials)),
+                timeouts: current
+                    .timeouts
+                    .saturating_sub(prev.map_or(0, |p| p.timeouts)),
+                total_micros: current
+                    .total_micros
+                    .saturating_sub(prev.map_or(0, |p| p.total_micros)),
+                max_micros: self.pending_max.get(id).copied().unwrap_or(0),
+                last_error: self.pending_error.get(id).cloned(),
+            };
+            if delta.is_empty() {
+                continue;
+            }
+            watermark.insert(id.clone(), delta.max_micros);
+            entries.push((id.clone(), delta));
+        }
+        self.generation = self.generation.saturating_add(1);
+        let batch = StatsDeltaBatch {
+            generation: self.generation,
+            entries,
+            watermark,
+        };
+        self.latest = Some(batch.clone());
+        self.latest_revision = self.revision;
+        batch
+    }
+
+    /// 提交最近一批：`generation` 对不上就什么都不做。
+    ///
+    /// 推进水位用的是**批次自己那份差**（`persisted += delta`），不是「把 `persisted` 抄成
+    /// `current`」：批次生成之后新到的流量不在这一批里，抄 current 会把它一起标成已提交，
+    /// 那才是真的丢数。
+    fn commit(&mut self, generation: u64) -> bool {
+        match &self.latest {
+            Some(batch) if batch.generation == generation => {}
+            _ => return false,
+        }
+        let Some(batch) = self.latest.take() else {
+            return false;
+        };
+        for (id, delta) in &batch.entries {
+            let entry = self.persisted.entry(id.clone()).or_default();
+            entry.calls = entry.calls.saturating_add(delta.calls);
+            entry.failures = entry.failures.saturating_add(delta.failures);
+            entry.hook_runs = entry.hook_runs.saturating_add(delta.hook_runs);
+            entry.hook_denials = entry.hook_denials.saturating_add(delta.hook_denials);
+            entry.timeouts = entry.timeouts.saturating_add(delta.timeouts);
+            entry.total_micros = entry.total_micros.saturating_add(delta.total_micros);
+            // 窗口值只在「交出去之后没被新流量顶掉」时才清：否则那一笔更慢的调用
+            // （或更晚的错误）就既不在这一批、也不在下一批。
+            let reported_max = batch.watermark.get(id).copied().unwrap_or(0);
+            if self.pending_max.get(id).copied() == Some(reported_max) {
+                self.pending_max.remove(id);
+            }
+            if self.pending_error.get(id).map(String::as_str) == delta.last_error.as_deref() {
+                self.pending_error.remove(id);
+            }
+        }
+        true
+    }
 }
 
 /// 所有插件的运行时台账。
 ///
 /// 一把 `Mutex` 兜住整张表：写入发生在插件调用线程，读发生在 API handler，
-/// 粒度是「一行」，锁里只做算术，不会碰到 wasm 或 IO。游标也在同一把锁里，
-/// 所以 `take_delta` 与 `record_*` 之间不会出现「取走一半、丢掉一半」。
+/// 粒度是「一行」，锁里只做算术，不会碰到 wasm 或 IO。水位与批次也在同一把锁里，
+/// 所以 `delta_batch` / `commit_delta` 与 `record_*` 之间不会出现「取走一半、丢掉一半」。
+///
+/// 锁里只拷贝、不算 IO：`delta_batch` 返回的是克隆，提交是纯算术，写库在锁外做——
+/// 一次慢的 SQLite 写入不该把插件的调用线程堵住。
 #[derive(Debug, Default)]
 pub struct StatsRegistry {
     inner: Mutex<Ledger>,
@@ -189,6 +334,7 @@ impl StatsRegistry {
         if let Some(message) = new_error {
             ledger.pending_error.insert(plugin.to_string(), message);
         }
+        ledger.bump_revision();
     }
 
     /// 记一次钩子回调（放行 / 拦截 / 出错）。
@@ -221,6 +367,7 @@ impl StatsRegistry {
         if let Some(message) = new_error {
             ledger.pending_error.insert(plugin.to_string(), message);
         }
+        ledger.bump_revision();
     }
 
     /// 记一次钩子超时。
@@ -242,6 +389,7 @@ impl StatsRegistry {
         entry.last_error = Some(message.clone());
         entry.last_error_at = Some(at.to_string());
         ledger.pending_error.insert(plugin.to_string(), message);
+        ledger.bump_revision();
     }
 
     /// 全部插件的快照，按插件 id 升序（`BTreeMap`）。
@@ -254,58 +402,61 @@ impl StatsRegistry {
         self.inner.lock().current.get(plugin).cloned()
     }
 
-    /// 取走「上次调用以来」的增量，并把游标推进到当前快照。
+    /// 取当前未提交的增量（不推进水位），交给调用方去写库。
     ///
-    /// 两次调用拿到的增量互不重叠；没有新流量的插件不出现在结果里。宿主拿它去
-    /// `plugin_stats_daily` 按天累加（见 `lumen-store::plugin_stats`）。
+    /// 没有新流量时结果里没有插件；同一个 `generation` 的批次是「自洽的一份差」，可以
+    /// 安全地重试写库。两次调用之间没有记账时返回**同一批**（`generation` 相同、内容
+    /// 相同）；期间有新流量则返回新批次（`generation` 前进）。
     ///
     /// - 计数（`calls / failures / hook_runs / hook_denials / timeouts / total_micros`）
-    ///   是「当前 − 已持久化」；
-    /// - `max_micros` 是这段时间里**单次最长**，不是最大值之差（见 `Ledger`）；
+    ///   是「当前 − 已提交水位」；
+    /// - `max_micros` 是这段时间里**单次最长**，不是最大值之差（见 [`Ledger`]）；
     /// - `last_error` 只在这段时间里真的出过错时才有值（`Some`），否则 `None`
     ///   ——落库时 `COALESCE` 会保住这一天更早的错误原文。
+    ///
+    /// **取不算数**：写库成功之后要 [`commit_delta`](Self::commit_delta) 这个
+    /// `generation`，水位才算推进。写库失败就不提交，下一轮 `delta_batch` 里那一份还在。
+    pub fn delta_batch(&self) -> StatsDeltaBatch {
+        self.inner.lock().build_batch()
+    }
+
+    /// 提交：只有 `generation` 与最新批一致才生效；返回是否提交成功。
+    ///
+    /// 成功 = 这一批的计数并进水位、这一窗的 `pending_max` / `pending_error` 清掉，
+    /// 于是下一轮 `delta_batch` 不会再报它们。失败（`false`）什么都不改：批次还是那一批，
+    /// 水位原地不动，重试或下一轮都会把它再交一遍。
+    ///
+    /// 提交推进的是**批次自己那份差**，不是「把水位抄成当前值」：批次生成之后新记的调用
+    /// 不在这一批里，那一笔要留给下一批——抄当前值会把它静默标成已提交，等于丢数。
+    pub fn commit_delta(&self, generation: u64) -> bool {
+        self.inner.lock().commit(generation)
+    }
+
+    /// 0.47 的单段口子：取一批增量并**立刻**提交，等价于
+    /// `let generation = delta_batch().generation; commit_delta(generation)`。
+    ///
+    /// 语义上等于「这一轮不会失败」：写库挂了这份差就没了。除非调用方确定不会失败
+    /// （或者像测试那样根本不需要容错），否则用两段式：
+    /// [`delta_batch`](Self::delta_batch) → 写库 → 成功才
+    /// [`commit_delta`](Self::commit_delta)。
     pub fn take_delta(&self) -> BTreeMap<String, StatsDelta> {
         let mut ledger = self.inner.lock();
-        let mut out = BTreeMap::new();
-        for (id, current) in &ledger.current {
-            let prev = ledger.persisted.get(id);
-            let delta = StatsDelta {
-                calls: current.calls.saturating_sub(prev.map_or(0, |p| p.calls)),
-                failures: current
-                    .failures
-                    .saturating_sub(prev.map_or(0, |p| p.failures)),
-                hook_runs: current
-                    .hook_runs
-                    .saturating_sub(prev.map_or(0, |p| p.hook_runs)),
-                hook_denials: current
-                    .hook_denials
-                    .saturating_sub(prev.map_or(0, |p| p.hook_denials)),
-                timeouts: current
-                    .timeouts
-                    .saturating_sub(prev.map_or(0, |p| p.timeouts)),
-                total_micros: current
-                    .total_micros
-                    .saturating_sub(prev.map_or(0, |p| p.total_micros)),
-                max_micros: ledger.pending_max.get(id).copied().unwrap_or(0),
-                last_error: ledger.pending_error.get(id).cloned(),
-            };
-            if !delta.is_empty() {
-                out.insert(id.clone(), delta);
-            }
-        }
-        // 游标推进到「刚交出去的那份快照」：这次提交之后新记的调用，下回才是增量。
-        ledger.persisted = ledger.current.clone();
-        ledger.pending_max.clear();
-        ledger.pending_error.clear();
-        out
+        let batch = ledger.build_batch();
+        let generation = batch.generation;
+        let committed = ledger.commit(generation);
+        debug_assert!(committed, "刚生成的批次一定提交得掉");
+        batch.entries.into_iter().collect()
     }
 
     /// 清空一个插件的台账，返回「原来有没有记录」（`false` = 本来就没有）。
     ///
-    /// 游标一起清零：否则清零后再跑出来的调用会被「当前 − 旧游标」压成 0，
-    /// 那一整天的数字都会少算。
+    /// 水位一起清零：否则清零后再跑出来的调用会被「当前 − 旧水位」压成 0，
+    /// 那一整天的数字都会少算。`generation` 同时 +1 并丢掉缓存的批次：清零之前取走的
+    /// 那份增量回来后提交不上，否则它会把清零前的计数写回水位、再被下一批减掉。
     pub fn reset(&self, plugin: &str) -> bool {
         let mut ledger = self.inner.lock();
+        ledger.generation = ledger.generation.saturating_add(1);
+        ledger.latest = None;
         ledger.persisted.remove(plugin);
         ledger.pending_max.remove(plugin);
         ledger.pending_error.remove(plugin);

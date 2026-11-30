@@ -57,7 +57,9 @@ use crate::hook_log::{
 use crate::hooks::HookPoint;
 use crate::manifest::{path_within, PluginManifest};
 use crate::runtime::{build_engine, LoadedPlugin, DEFAULT_CALL_TIMEOUT};
-use crate::stats::{CallOutcome, HookOutcomeKind, PluginStats, StatsDelta, StatsRegistry};
+use crate::stats::{
+    CallOutcome, HookOutcomeKind, PluginStats, StatsDelta, StatsDeltaBatch, StatsRegistry,
+};
 use crate::tool::PluginTool;
 
 /// 插件宿主。
@@ -477,6 +479,22 @@ impl PluginHost {
     /// 游标一起清零，所以清零之后新跑出来的调用仍然从 1 开始计。
     pub fn take_stats_delta(&self) -> BTreeMap<String, StatsDelta> {
         self.inner.stats.take_delta()
+    }
+
+    /// 取当前未提交的台账增量（**不推进水位**）。
+    ///
+    /// 与 [`take_stats_delta`](Self::take_stats_delta) 的区别：这里取完之后水位不动，
+    /// 写库失败的话下一轮 `delta_batch` 还会把同一批（连同新流量）再交一遍——
+    /// 落库方必须在写成功之后调 [`commit_stats_delta`](Self::commit_stats_delta)。
+    pub fn stats_delta_batch(&self) -> StatsDeltaBatch {
+        self.inner.stats.delta_batch()
+    }
+
+    /// 提交某一批增量（`generation` 由 [`stats_delta_batch`](Self::stats_delta_batch) 给出）。
+    ///
+    /// 返回 `false` 表示这批已经过期（期间有人 `reset_stats`，或已经提交过一次）。
+    pub fn commit_stats_delta(&self, generation: u64) -> bool {
+        self.inner.stats.commit_delta(generation)
     }
 
     /// 最近的钩子调用记录，**倒序**（最新在前）。
