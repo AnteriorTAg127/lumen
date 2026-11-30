@@ -379,7 +379,9 @@ async fn logs_since_param_filters_and_validates() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["counts"]["demo"], 1, "{body}");
-    assert!(body["counts"].get("other").is_none(), "{body}");
+    // `other` 那条没显式写时间戳，`at` 就是插入时刻（测试运行时间），
+    // 必然晚于 08:01:30，所以它仍然在范围内——这里不该断言它消失。
+    assert_eq!(body["counts"]["other"], 1, "{body}");
 
     // counts 与 sessionId 同时给：范围外/无会话的组合直接是空对象，不是 400。
     let (status, body) = send(

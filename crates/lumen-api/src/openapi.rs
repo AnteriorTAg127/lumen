@@ -640,14 +640,14 @@ pub fn routes() -> Vec<Route> {
             "GET",
             "/api/plugins/{id}/pages/{name}",
             "plugins",
-            "读取插件页面（CSP sandbox，页面拿不到宿主 DOM / Cookie / 接口）",
+            "读取插件页面清单与内容（CSP sandbox，页面拿不到宿主 DOM / Cookie / 接口；清单含 actions 与需要确认的 confirm）",
             false,
         ),
         (
             "POST",
             "/api/plugins/{id}/pages/{name}/actions/{tool}",
             "plugins",
-            "执行插件页面动作（仅限该页声明过的只读工具；需要确认的动作返回 202 与待确认号，成功后写一条工具审计）",
+            "执行插件页面动作（只读工具直接执行；会改动机器的工具返回 202 + 待确认号，等宿主界面确认；成功后写一条工具审计）",
             false,
         ),
         (

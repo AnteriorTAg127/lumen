@@ -306,13 +306,22 @@ fn same_workspace(first: &Path, second: &Path) -> bool {
     if first == second {
         return true;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(a), Ok(b)) = (first.metadata(), second.metadata()) {
-            return (a.dev(), a.ino()) == (b.dev(), b.ino());
-        }
+    // Windows 上没有 inode 可比，走路径规范化那条路就够了；分开写是为了让
+    // 两个平台各自的分支都只有一条 return（clippy 1.100 会盯「bool 字面量分支」）。
+    same_file(first, second)
+}
+
+#[cfg(unix)]
+fn same_file(first: &Path, second: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (first.metadata(), second.metadata()) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
     }
+}
+
+#[cfg(not(unix))]
+fn same_file(_first: &Path, _second: &Path) -> bool {
     false
 }
 

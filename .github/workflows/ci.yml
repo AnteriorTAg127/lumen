@@ -15,6 +15,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # GitHub 的 ubuntu runner 只有 7 GB 内存，`cargo test --workspace` 并行链接
+  # 一堆 100 MB 级测试二进制时会 `ld terminated with signal 7 [Bus error]`。
+  # 限 2 路并发并关掉 dev debuginfo，链接峰值内存能降一半以上。
+  CARGO_BUILD_JOBS: 2
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -148,8 +153,9 @@ jobs:
         run: pnpm --dir web build
 
   # ---------------------------------------------------------------------------
-  # 端到端冒烟：release 二进制 + 118 项断言（会话/工具/审批/插件/MCP/折叠/记忆/
-  # 编排/知识库/路由/预算/模板/Trace/维护/诊断）
+  # 端到端冒烟：release 二进制 + API 断言（会话/工具/审批/插件/MCP/折叠/记忆/
+  # 编排/知识库/路由/预算/模板/Trace/维护/诊断）。断言条数随功能增长，
+  # 具体数字以 `bash scripts/smoke.sh` 输出为准，不在这里写死。
   # ---------------------------------------------------------------------------
   smoke:
     name: smoke · e2e
