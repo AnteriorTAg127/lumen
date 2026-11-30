@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 use lumen_core::config::AppConfig;
+use lumen_core::models::PluginSettings;
 use lumen_plugins::registry::{describe_permission, verify_entry, RegistryIndex};
 use lumen_plugins::{HookPoint, PluginHost, PluginManifest};
 
@@ -175,6 +176,9 @@ pub enum PluginAction {
         /// 输出 JSON（字段与 `GET /api/plugins/{id}/logs` 一致）
         #[arg(long)]
         json: bool,
+        /// 只看这一轮会话写的日志（会话 id，按宿主记录原样匹配）
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
     },
     /// 导出插件状态（启用与否 + 配置）到 bundle 文件；`-` 表示打印到标准输出
     Export {
@@ -212,6 +216,12 @@ pub enum PluginAction {
         #[arg(long, value_name = "KEY_FILE")]
         sign: Option<PathBuf>,
     },
+    /// 插件市场仓库收藏：列出 / 添加 / 移除
+    #[command(name = "market")]
+    Market {
+        #[command(subcommand)]
+        action: MarketAction,
+    },
     /// 生成一对 ed25519 密钥：`signing.key`（保密）+ `signing.pub`（交给用户信任）
     Keygen {
         /// 输出目录，默认当前目录
@@ -221,6 +231,17 @@ pub enum PluginAction {
         #[arg(long)]
         force: bool,
     },
+}
+
+/// `lumen plugin market ...` 的动作。
+#[derive(Debug, Subcommand)]
+pub enum MarketAction {
+    /// 列出收藏的仓库与可达性
+    Repos,
+    /// 收藏一个仓库（http(s) 地址或绝对路径）
+    Add { url: String },
+    /// 从收藏里移除一个仓库（只改收藏，不动已装插件）
+    Remove { url: String },
 }
 
 /// `lumen plugin sync ...` 的动作。
@@ -1271,7 +1292,10 @@ async fn run_logs(
     limit: i64,
     clear: bool,
     json: bool,
+    session: Option<&str>,
 ) -> std::result::Result<(), String> {
+    // 空串/空白视为「不筛」，与 HTTP 的 `?sessionId=` 口径一致。
+    let session = session.map(str::trim).filter(|id| !id.is_empty());
     if clear {
         let removed = store
             .clear_plugin_logs(id)
@@ -1292,15 +1316,25 @@ async fn run_logs(
     }
 
     let entries = store
-        .list_plugin_logs(id, limit)
+        .list_plugin_logs_by_session(id, session, limit)
         .await
         .map_err(|e| e.to_string())?;
     let total = store
-        .count_plugin_logs(id)
+        .count_plugin_logs_by_session(id, session)
+        .await
+        .map_err(|e| e.to_string())?;
+    // 会话列：标题优先，没有标题/会话已删就回落到 id 前 12 位。
+    let sessions = store
+        .plugin_log_sessions(id)
         .await
         .map_err(|e| e.to_string())?;
     if json {
-        let value = serde_json::json!({ "id": id, "entries": entries, "total": total });
+        let value = serde_json::json!({
+            "id": id,
+            "entries": entries,
+            "total": total,
+            "sessions": sessions,
+        });
         println!(
             "{}",
             serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
@@ -1327,13 +1361,42 @@ async fn run_logs(
         entries.len(),
         total
     );
+    if let Some(session) = session {
+        let short: String = session.chars().take(12).collect();
+        println!("会话筛选：{short}（完整 id：{session}）");
+    }
+    println!(
+        "{:<26} {:<12} {:<6} 插件：消息",
+        "时间",
+        match session {
+            Some(session) => format!("会话[{}]", session.chars().take(12).collect::<String>()),
+            None => "会话".to_string(),
+        },
+        "等级"
+    );
     for entry in &entries {
         println!(
-            "{}  {:<6} {}：{}",
-            entry.at, entry.level, entry.plugin_id, entry.message
+            "{}  {:<12}  {:<6} {}：{}",
+            entry.at,
+            session_cell(entry.session_id.as_deref(), &sessions),
+            entry.level,
+            entry.plugin_id,
+            entry.message
         );
     }
     Ok(())
+}
+
+/// CLI 会话列：标题优先；找不到标题时用 id 前 12 个字符；没有会话显示 `-`。
+fn session_cell(session_id: Option<&str>, sessions: &[lumen_store::PluginLogSession]) -> String {
+    let Some(id) = session_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return "-".to_string();
+    };
+    sessions
+        .iter()
+        .find(|session| session.id == id)
+        .map(|session| session.title.clone())
+        .unwrap_or_else(|| id.chars().take(12).collect())
 }
 
 fn load_plugin(
@@ -1513,6 +1576,112 @@ async fn run_set_grant(
     Ok(())
 }
 
+/// 市场仓库收藏：列出（含可达性）/ 添加 / 移除。
+///
+/// 写入前统一走 [`PluginSettings::normalized_market_repos`]，因此 CLI 与
+/// `PATCH /api/settings` 的规则完全一致（去空白、去重、最多 12、只收绝对路径或 http(s)）。
+async fn run_market(
+    store: &lumen_store::Store,
+    action: MarketAction,
+) -> std::result::Result<(), String> {
+    let mut settings = store.app_settings().await.map_err(|e| e.to_string())?;
+
+    match action {
+        MarketAction::Repos => {
+            let repos = settings.plugins.normalized_market_repos();
+            if repos.is_empty() {
+                println!("（还没有收藏仓库）用 `lumen plugin market add <url>` 添加");
+                return Ok(());
+            }
+            println!("收藏 {} 个仓库", repos.len());
+            let probes = lumen_api::market_remote::probe_repos(&repos).await;
+            for probe in probes {
+                let kind = if probe.kind == "remote" {
+                    "远程"
+                } else {
+                    "本地"
+                };
+                if probe.reachable {
+                    println!(
+                        "  ✓ {kind}  {}（{} 个插件）  {}",
+                        probe.name, probe.plugins, probe.url
+                    );
+                } else {
+                    println!(
+                        "  ✗ {kind}  {}  不可达：{}  {}",
+                        probe.name,
+                        probe.error.as_deref().unwrap_or("未知原因"),
+                        probe.url
+                    );
+                }
+            }
+            Ok(())
+        }
+        MarketAction::Add { url } => {
+            let repo = normalized_one(&url)?;
+            let mut repos = settings.plugins.normalized_market_repos();
+            if repos.iter().any(|item| item == &repo) {
+                println!("· 已在收藏里：{repo}");
+                return Ok(());
+            }
+            if repos.len() >= 12 {
+                return Err(
+                    "最多收藏 12 个仓库，请先 `lumen plugin market remove <url>` 一个".to_string(),
+                );
+            }
+            repos.push(repo.clone());
+            settings.plugins.market_repos = repos;
+            store
+                .save_app_settings(settings)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("✓ 已收藏仓库：{repo}");
+            // 收藏成功不代表索引可达；顺手探一次，坏地址当场提示。
+            let probe = lumen_api::market_remote::probe_repo(&repo).await;
+            if probe.reachable {
+                println!("  {} 个插件 · {}", probe.plugins, probe.name);
+            } else {
+                println!(
+                    "! 索引暂不可达：{}",
+                    probe.error.as_deref().unwrap_or("未知原因")
+                );
+            }
+            Ok(())
+        }
+        MarketAction::Remove { url } => {
+            let repo = normalized_one(&url)?;
+            let mut repos = settings.plugins.normalized_market_repos();
+            let before = repos.len();
+            repos.retain(|item| item != &repo);
+            if repos.len() == before {
+                return Err(format!("仓库不在收藏里：{repo}"));
+            }
+            settings.plugins.market_repos = repos;
+            store
+                .save_app_settings(settings)
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("✓ 已移除收藏：{repo}（已装插件不受影响）");
+            Ok(())
+        }
+    }
+}
+
+/// 单个地址的规范化：复用 `PluginSettings` 的规则，非法时给出可操作的提示。
+fn normalized_one(url: &str) -> std::result::Result<String, String> {
+    let candidate = PluginSettings {
+        market_repos: vec![url.to_string()],
+        ..Default::default()
+    };
+    candidate
+        .normalized_market_repos()
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            format!("仓库地址不合法：{url}（需要 http(s):// 地址或以 / 开头的绝对路径）")
+        })
+}
+
 async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Result<(), String> {
     let store = lumen_store::Store::open(config.db_path()).map_err(|e| e.to_string())?;
     let sync = lumen_agent::sync::SyncService::new(
@@ -1522,6 +1691,8 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
     let conflict_store = store.clone();
     // 日志查询不经过 host（插件可能已卸载，日志还在），先留一个句柄。
     let log_store = store.clone();
+    // 市场收藏也只需要设置库，不必经过 host。
+    let market_store = store.clone();
     // 能力闸门读 `plugin_grants`：CLI 与服务共用一个实现（lumen_api::plugin_grants）。
     let grants = lumen_api::plugin_grants::StoreGrants::new(store.clone());
     let host = PluginHost::with_grants(store, config.clone(), grants).map_err(|e| e.to_string())?;
@@ -2007,12 +2178,14 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             println!("提示：真正的实例化检查发生在安装/重载时（宿主会用 wasmi 校验导入导出）");
             Ok(())
         }
+        PluginAction::Market { action } => run_market(&market_store, action).await,
         PluginAction::Logs {
             id,
             limit,
             clear,
             json,
-        } => run_logs(&log_store, &id, limit, clear, json).await,
+            session,
+        } => run_logs(&log_store, &id, limit, clear, json, session.as_deref()).await,
         PluginAction::Export { path, secrets } => {
             let plugins = host.list().await.map_err(|e| e.to_string())?;
             let bundle = lumen_plugins::bundle::export(&host, &plugins, secrets)

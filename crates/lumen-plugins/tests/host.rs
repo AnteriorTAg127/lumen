@@ -499,6 +499,80 @@ async fn log_host_call_persists_a_row() {
     assert_eq!(rows[0].message.chars().count(), 2000);
 }
 
+/// 会话上下文只走宿主侧：`call_tool_in(..., Some("s_demo"))` 落的日志带 session_id，
+/// 普通 `call_tool` 仍写 NULL；插件在 `log` 参数里伪造 `session_id` 不被采信。
+#[tokio::test]
+async fn call_tool_in_attributes_logs_to_the_session() {
+    let env = TestEnv::new("wat-log-session");
+    let dir = env.dir.join("src").join("probe");
+    std::fs::create_dir_all(&dir).expect("创建插件目录");
+    std::fs::write(dir.join("plugin.wasm"), LOG_FORWARD_WAT).expect("写 wasm");
+    std::fs::write(
+        dir.join("plugin.toml"),
+        manifest_text("probe", &["log"], &[("probe", "日志探针")]),
+    )
+    .expect("写 plugin.toml");
+    let info = env.host.install(&dir).await.expect("安装日志探针");
+    assert_eq!(info.status, "loaded", "last_error={:?}", info.last_error);
+
+    env.host
+        .call_tool_in(
+            "probe",
+            "probe",
+            json!({
+                "level": "info",
+                "message": "会话里的调用",
+                // 插件自己塞的 session_id 不该生效：以宿主为准。
+                "session_id": "s_forged",
+            }),
+            Some("s_demo"),
+        )
+        .expect("带会话的调用应该成功");
+    let rows = env.store.list_plugin_logs("probe", 10).await.unwrap();
+    let with_session = rows
+        .iter()
+        .find(|row| row.message == "会话里的调用")
+        .expect("会话日志已落库");
+    assert_eq!(
+        with_session.session_id.as_deref(),
+        Some("s_demo"),
+        "session_id 来自宿主，不是插件参数"
+    );
+
+    env.host
+        .call_tool(
+            "probe",
+            "probe",
+            json!({ "level": "info", "message": "没有会话的调用" }),
+        )
+        .expect("普通调用应该成功");
+    let rows = env.store.list_plugin_logs("probe", 10).await.unwrap();
+    let without = rows
+        .iter()
+        .find(|row| row.message == "没有会话的调用")
+        .expect("普通日志已落库");
+    assert!(
+        without.session_id.is_none(),
+        "call_tool 没有会话，必须写 NULL"
+    );
+    assert_eq!(
+        env.store.plugin_log_sessions("probe").await.unwrap().len(),
+        1
+    );
+
+    // 每次调用结束都要清掉会话，避免串到下一次调用。
+    env.host
+        .call_tool(
+            "probe",
+            "probe",
+            json!({ "level": "info", "message": "第三次调用" }),
+        )
+        .expect("第三次调用应该成功");
+    let sessions = env.store.plugin_log_sessions("probe").await.unwrap();
+    assert_eq!(sessions[0].id, "s_demo");
+    assert_eq!(sessions[0].count, 1, "后两次调用不该复用 s_demo");
+}
+
 // ---------------------------------------------------------------------------
 // 5. 启停 / 卸载 / 冲突前缀
 // ---------------------------------------------------------------------------

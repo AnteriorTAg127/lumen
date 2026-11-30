@@ -78,6 +78,18 @@ impl PluginLogEntry {
     }
 }
 
+/// 一个插件日志里出现过的会话（给页面下拉/CLI 表头用）。
+///
+/// `title` 取自 `sessions.title`；会话已被删除或标题为空时回落到 id 前 12 个字符，
+/// 所以前端拿到的永远是可直接显示的非空字符串。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginLogSession {
+    pub id: String,
+    pub title: String,
+    pub count: i64,
+}
+
 /// 把插件给的等级收敛成四个之一：`debug` / `info` / `warn` / `error`。
 ///
 /// 大小写不敏感、去掉首尾空白；**只认这四个词**，别的一律归 `info`（插件写
@@ -139,18 +151,34 @@ impl Store {
         plugin_id: &str,
         limit: i64,
     ) -> Result<Vec<PluginLogEntry>> {
+        self.list_plugin_logs_by_session(plugin_id, None, limit)
+            .await
+    }
+
+    /// 同 [`list_plugin_logs`](Self::list_plugin_logs)，但只取某个会话写的日志。
+    ///
+    /// `session_id` 为 `None` / 空白时等价于不筛（`(?2 IS NULL OR …)` 一个 SQL 覆盖
+    /// 两种情形，不复制查询）。`limit` 同样夹到 `1..=`[`PLUGIN_LOG_PAGE_MAX`]。
+    pub async fn list_plugin_logs_by_session(
+        &self,
+        plugin_id: &str,
+        session_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<PluginLogEntry>> {
         let plugin_id = plugin_id.to_string();
+        let session_id = normalize_session(session_id).map(str::to_string);
         let limit = limit.clamp(1, PLUGIN_LOG_PAGE_MAX);
         self.call(move |conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, plugin_id, level, message, at, session_id
-                     FROM plugin_logs WHERE plugin_id = ?1
-                     ORDER BY at DESC, id DESC LIMIT ?2",
+                     FROM plugin_logs
+                     WHERE plugin_id = ?1 AND (?2 IS NULL OR session_id = ?2)
+                     ORDER BY at DESC, id DESC LIMIT ?3",
                 )
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map(params![plugin_id, limit], row_to_entry)
+                .query_map(params![plugin_id, session_id, limit], row_to_entry)
                 .map_err(db_err)?;
             let mut out = Vec::new();
             for row in rows {
@@ -163,14 +191,67 @@ impl Store {
 
     /// 某插件一共有多少条日志（不受 `limit` 影响，给响应里的 `total` 用）。
     pub async fn count_plugin_logs(&self, plugin_id: &str) -> Result<i64> {
+        self.count_plugin_logs_by_session(plugin_id, None).await
+    }
+
+    /// 同 [`count_plugin_logs`](Self::count_plugin_logs)，但只数某个会话。
+    pub async fn count_plugin_logs_by_session(
+        &self,
+        plugin_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<i64> {
         let plugin_id = plugin_id.to_string();
+        let session_id = normalize_session(session_id).map(str::to_string);
         self.call(move |conn| {
             conn.query_row(
-                "SELECT COUNT(*) FROM plugin_logs WHERE plugin_id = ?1",
-                params![plugin_id],
+                "SELECT COUNT(*) FROM plugin_logs
+                 WHERE plugin_id = ?1 AND (?2 IS NULL OR session_id = ?2)",
+                params![plugin_id, session_id],
                 |row| row.get(0),
             )
             .map_err(db_err)
+        })
+        .await
+    }
+
+    /// 该插件日志里出现过的会话，按最近一条日志排序，最多 20 条。
+    ///
+    /// `LEFT JOIN sessions` 取标题：会话删除后日志还在（没有外键），标题为 `NULL`
+    /// 时回落到 id 前 12 位。`session_id IS NULL` 的加载期日志不算会话。
+    pub async fn plugin_log_sessions(&self, plugin_id: &str) -> Result<Vec<PluginLogSession>> {
+        let plugin_id = plugin_id.to_string();
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT l.session_id, s.title, COUNT(*) AS count
+                     FROM plugin_logs l
+                     LEFT JOIN sessions s ON s.id = l.session_id
+                     WHERE l.plugin_id = ?1
+                       AND l.session_id IS NOT NULL AND l.session_id <> ''
+                     GROUP BY l.session_id
+                     ORDER BY MAX(l.at) DESC, l.session_id ASC
+                     LIMIT 20",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![plugin_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, title, count) = row.map_err(db_err)?;
+                out.push(PluginLogSession {
+                    title: session_title(title.as_deref(), &id),
+                    id,
+                    count,
+                });
+            }
+            Ok(out)
         })
         .await
     }
@@ -237,12 +318,25 @@ impl Store {
     /// 给 `GET /api/plugins/log-counts` 用：页面只要一条汇总查询就能在每个插件卡
     /// 上标出「有 3 条警告」，不必逐个插件请求。
     pub async fn plugin_log_counts(&self) -> Result<BTreeMap<String, usize>> {
+        self.plugin_log_counts_by_session(None).await
+    }
+
+    /// 同 [`plugin_log_counts`](Self::plugin_log_counts)，但只数某个会话写的日志。
+    pub async fn plugin_log_counts_by_session(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<BTreeMap<String, usize>> {
+        let session_id = normalize_session(session_id).map(str::to_string);
         self.call(move |conn| {
             let mut stmt = conn
-                .prepare("SELECT plugin_id, COUNT(*) FROM plugin_logs GROUP BY plugin_id")
+                .prepare(
+                    "SELECT plugin_id, COUNT(*) FROM plugin_logs
+                     WHERE (?1 IS NULL OR session_id = ?1)
+                     GROUP BY plugin_id",
+                )
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map([], |row| {
+                .query_map(params![session_id], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                 })
                 .map_err(db_err)?;
@@ -258,6 +352,20 @@ impl Store {
         })
         .await
     }
+}
+
+/// 会话筛选参数归一：`None` / 空白 → `None`（不筛），其余去掉首尾空白。
+fn normalize_session(session_id: Option<&str>) -> Option<&str> {
+    session_id.map(str::trim).filter(|id| !id.is_empty())
+}
+
+/// 会话显示名：标题优先；标题缺失/为空时用 id 前 12 个字符（按字符，不切坏中文）。
+fn session_title(title: Option<&str>, id: &str) -> String {
+    title
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| id.chars().take(12).collect())
 }
 
 fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<PluginLogEntry> {

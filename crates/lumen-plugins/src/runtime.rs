@@ -181,6 +181,20 @@ impl LoadedPlugin {
 
     /// 同步执行一次工具调用。**不要从 tokio worker 线程直接调用**（`host_call` 会 `block_on`）。
     pub fn invoke(&self, tool: &str, args: &Value) -> Result<Value> {
+        self.invoke_with_session(tool, args, None)
+    }
+
+    /// 同 [`invoke`](Self::invoke)，但把「这次调用属于哪个回合」带进 wasm 宿主。
+    ///
+    /// `session` 只写进 `HostState.session`（guest ABI 不变）：插件调
+    /// `host_call("log", …)` 时，宿主用它填 `plugin_logs.session_id`。实例本身被
+    /// `Mutex` 串行化，所以设置 → 调用 → 清空之间不会被别的调用看见。
+    pub fn invoke_with_session(
+        &self,
+        tool: &str,
+        args: &Value,
+        session: Option<&str>,
+    ) -> Result<Value> {
         let mut guard = self.instance.try_lock_for(LOCK_WAIT).ok_or_else(|| {
             Error::tool(format!(
                 "插件 `{}` 正忙（上一次调用尚未返回，可能已超时）",
@@ -191,6 +205,10 @@ impl LoadedPlugin {
 
         let deadline = Instant::now() + self.timeout;
         instance.store.data_mut().deadline = Some(deadline);
+        instance.store.data_mut().session = session
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
         // 每次调用重置燃料预算，避免一次长任务把后续调用饿死。
         if let Err(e) = instance.store.set_fuel(FUEL_PER_CALL) {
             tracing::warn!(plugin = %self.info.id, error = %e, "重置 wasm 燃料失败");
@@ -198,6 +216,7 @@ impl LoadedPlugin {
 
         let result = self.invoke_inner(instance, tool, args);
         instance.store.data_mut().deadline = None;
+        instance.store.data_mut().session = None;
         result
     }
 

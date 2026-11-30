@@ -524,21 +524,28 @@ tool = "hello_greet"        # 必须是本插件已声明过的工具
 - **等级归一**：只认 `debug` / `info` / `warn` / `error`，`warning`、`fatal`、`trace` 之类一律记成 `info`
   ——各家 SDK 的等级语义不统一，入库前先收成四档，筛选才可靠；
 - **每插件最多 2000 条**：写入与裁剪在同一个事务里，超出就删最旧的；单条消息截到 2000 字符；
+- **会话归属**：工具调用触发的那一轮会话 id（`ToolContext.session_id`）会一路透到 wasm 宿主，
+  落进 `session_id`；加载期、hook、命令这类没有回合的调用仍是 `NULL`。插件自己在 `log` 参数里带的
+  `session_id` 不作数——以宿主为准；
 - **写库失败不影响插件**：落库出错只记一条 `tracing::warn!`，插件的 `log` 调用照样返回成功——
   日志是诊断手段，不该反过来把插件调用弄挂。
 
-三个端点：`GET /api/plugins/{id}/logs?limit=`（新 → 旧，`limit` 默认 200、夹到 1–500，`total` 是全量）、
-`DELETE /api/plugins/{id}/logs`（清空，返回删掉的条数）、`GET /api/plugins/log-counts`（每个插件的条数）。
-CLI 是 `lumen plugin logs <id> [--limit N] [--json]`，加 `--clear` 清空：
+三个端点：`GET /api/plugins/{id}/logs?limit=&sessionId=`（新 → 旧，`limit` 默认 200、夹到 1–500，
+`total` 是当前筛选下的条数，`sessions` 列出该插件出现过的会话）、`DELETE /api/plugins/{id}/logs`
+（清空，返回删掉的条数）、`GET /api/plugins/log-counts?sessionId=`（每个插件的条数，可按会话筛）。
+CLI 是 `lumen plugin logs <id> [--limit N] [--json] [--session ID]`，加 `--clear` 清空：
 
 ```console
-$ lumen plugin logs hello --limit 2
-hello 的日志（显示 2 / 共 12 条，新 → 旧）
-2026-11-30T08:01:02.123Z  warn   hello：kv 写入被拒：value 超过 64 KB 上限
-2026-11-30T08:00:41.008Z  info   hello：插件已加载：1 个工具
+$ lumen plugin logs hello --limit 2 --session s_demo1234567890
+hello 的日志（显示 2 / 共 2 条，新 → 旧）
+会话筛选：s_demo123456（完整 id：s_demo1234567890）
+时间                       会话          等级   插件：消息
+2026-11-30T08:01:02.123Z  探索 Lumen    warn   hello：kv 写入被拒：value 超过 64 KB 上限
+2026-11-30T08:00:41.008Z  探索 Lumen    info   hello：插件已加载：1 个工具
 ```
 
-插件详情页的「日志」卡把这些行按 全部 / 警告 / 错误 筛出来，最多 200 行；「清空」会二次确认。
+插件详情页的「日志」卡把这些行按 全部 / 警告 / 错误 筛出来，顶上还能按会话筛（选项来自接口的
+`sessions`），每行末尾显示会话标题或短 id（悬停看完整 id）；最多 200 行，「清空」会二次确认。
 设计细节见 [`docs/features/plugin-logs.md`](docs/features/plugin-logs.md)。
 
 ---
@@ -1098,12 +1105,17 @@ wasm SHA-256、权限、工具与 `min_lumen`，安装前逐项核对：
 没申请网络的插件照旧一步装完。
 
 ```
-插件 → 市场：填仓库目录 → 读取索引 → 点「安装」
+插件 → 市场：选插件源（或「+ 添加仓库」）→ 自动读取索引 → 点「安装」
 ```
 
 接口是 `GET /api/plugins/market?repo=<dir>`（返回条目 + `installed` + `compatible`）与
 `POST /api/plugins/market/install`（`{repo, id, allowHashMismatch?, upgrade?, withDependencies?}`）。三条拒绝路径都有明确文案：
 索引里没有该 id → 404（并列出可用 id）、摘要不匹配 → 400、`min_lumen` 高于当前版本 → 400。
+
+设置项 `plugins.marketRepos` 可以收藏最多 12 个插件源（本地目录或 http(s) 地址），市场面板顶部下拉直接切换，
+选中即自动读取索引；坏源只标红并给出原因，不影响其它源。收藏与可达性也走接口
+`GET /api/plugins/market/repos`（最多 4 个并发探测，远程单源 20 秒超时），命令行是
+`lumen plugin market repos|add|remove`。
 
 装了依赖的插件不必自己一个个补：条目声明了 `dependencies` 的，点「安装」会先请求
 `GET /api/plugins/market/plan?repo=&id=` 算一次账，弹一层「需要先安装依赖」列出装谁、什么版本、谁已满足；

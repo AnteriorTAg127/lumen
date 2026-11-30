@@ -16,7 +16,7 @@ use axum::{
 };
 use lumen_agent::AgentService;
 use lumen_api::AppState;
-use lumen_core::{config::AppConfig, ids};
+use lumen_core::{config::AppConfig, ids, models::Session};
 use lumen_mcp::McpManager;
 use lumen_store::{PluginLogEntry, Store};
 use lumen_tools::ToolRegistry;
@@ -60,6 +60,12 @@ permissions = ["log"]
 }
 
 async fn fixture() -> (TempDir, Router) {
+    let (dir, _store, app) = fixture_with_store().await;
+    (dir, app)
+}
+
+/// 和 `fixture` 一样，但把 `Store` 句柄也交出来，方便用例补写带会话的日志。
+async fn fixture_with_store() -> (TempDir, Store, Router) {
     let dir =
         TempDir(std::env::temp_dir().join(format!("lumen-plugin-logs-api-{}", ids::new_id())));
     let mut config = AppConfig::resolve(Some(dir.0.clone()), None).unwrap();
@@ -98,8 +104,14 @@ async fn fixture() -> (TempDir, Router) {
 
     let (events, _) = tokio::sync::broadcast::channel(8);
     let mcp = McpManager::new(Arc::new(store.clone()), config.mcp_config_path(), events);
-    let app = lumen_api::router(Arc::new(AppState::new(store, config, agent, plugins, mcp)));
-    (dir, app)
+    let app = lumen_api::router(Arc::new(AppState::new(
+        store.clone(),
+        config,
+        agent,
+        plugins,
+        mcp,
+    )));
+    (dir, store, app)
 }
 
 async fn send(app: &Router, method: &str, uri: &str) -> (StatusCode, Value) {
@@ -163,6 +175,82 @@ async fn logs_list_clear_and_counts_have_stable_shapes() {
     let (status, body) = send(&app, "DELETE", "/api/plugins/demo/logs").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["removed"], 0);
+}
+
+#[tokio::test]
+async fn session_filter_and_summary_are_exposed_over_http() {
+    let (_dir, store, app) = fixture_with_store().await;
+    let mut session = Session::new("冒烟会话");
+    session.id = "s_demo_1234567890".into();
+    store.create_session(session).await.unwrap();
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "info", "这一轮写的")
+                .at("2026-11-30T08:03:00.000Z")
+                .session("s_demo_1234567890"),
+        )
+        .await
+        .unwrap();
+    // 会话行不在 sessions 表里：标题要回落成 id 前 12 位。
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "warn", "孤儿会话")
+                .at("2026-11-30T08:04:00.000Z")
+                .session("s_orphan_abcdefghijk"),
+        )
+        .await
+        .unwrap();
+
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/api/plugins/demo/logs?sessionId=s_demo_1234567890",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 1, "total 跟着会话筛: {body}");
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{body}");
+    assert_eq!(entries[0]["sessionId"], "s_demo_1234567890");
+    assert_eq!(entries[0]["message"], "这一轮写的");
+    // `sessions` 不受 sessionId 筛选影响，列出该插件出现过的全部会话，最近活跃在前。
+    let sessions = body["sessions"].as_array().expect("sessions 是数组");
+    assert_eq!(sessions.len(), 2, "{body}");
+    assert_eq!(sessions[0]["id"], "s_orphan_abcdefghijk");
+    assert_eq!(
+        sessions[0]["title"], "s_orphan_abc",
+        "无标题回落 id 前 12 位"
+    );
+    assert_eq!(sessions[0]["count"], 1);
+    assert_eq!(sessions[1]["id"], "s_demo_1234567890");
+    assert_eq!(sessions[1]["title"], "冒烟会话", "标题来自 sessions 表");
+    assert_eq!(sessions[1]["count"], 1);
+
+    // 空串/空白等于不筛：仍是全部 5 条（fixture 3 条 + 这里 2 条）。
+    for uri in [
+        "/api/plugins/demo/logs?sessionId=",
+        "/api/plugins/demo/logs?sessionId=%20",
+    ] {
+        let (status, body) = send(&app, "GET", uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri} {body}");
+        assert_eq!(body["total"], 5, "{uri} {body}");
+        assert_eq!(body["sessions"].as_array().unwrap().len(), 2, "{body}");
+    }
+
+    // counts 也只数该会话；不存在的会话给空对象而不是 400。
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/api/plugins/log-counts?sessionId=s_demo_1234567890",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["counts"]["demo"], 1, "{body}");
+    assert!(body["counts"].get("other").is_none(), "{body}");
+
+    let (status, body) = send(&app, "GET", "/api/plugins/log-counts?sessionId=nope").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["counts"].as_object().unwrap().len(), 0, "{body}");
 }
 
 #[tokio::test]

@@ -277,6 +277,21 @@ impl PluginHost {
         self.inner.call_tool(plugin_id, tool, args)
     }
 
+    /// 同 [`call_tool`](Self::call_tool)，但告诉插件「这次调用属于哪个回合」。
+    ///
+    /// 会话 id 不进 guest ABI，只写进宿主侧的 `HostState.session`，插件随后调的
+    /// `host_call("log", …)` 会把它落到 `plugin_logs.session_id`。`None` / 空串表示
+    /// 没有回合（例如 `/api/tools/{name}/call` 的临时调用、加载期钩子）。
+    pub fn call_tool_in(
+        &self,
+        plugin_id: &str,
+        tool: &str,
+        args: Value,
+        session: Option<&str>,
+    ) -> Result<Value> {
+        self.inner.call_tool_in(plugin_id, tool, args, session)
+    }
+
     /// 订阅了某个钩子的已加载插件 id，按 id 字典序（`loaded` 是 `BTreeMap`）。
     ///
     /// 只算启用的插件；钩子白名单已在清单校验里挡过，这里按去空白后的名字比较。
@@ -953,6 +968,17 @@ impl HostInner {
     }
 
     pub(crate) fn call_tool(&self, plugin_id: &str, tool: &str, args: Value) -> Result<Value> {
+        self.call_tool_in(plugin_id, tool, args, None)
+    }
+
+    /// 工具调用的统一入口：`session` 只为日志归属服务，不改变 wasm 调用协议。
+    pub(crate) fn call_tool_in(
+        &self,
+        plugin_id: &str,
+        tool: &str,
+        args: Value,
+        session: Option<&str>,
+    ) -> Result<Value> {
         let plugin = self.loaded(plugin_id)?;
         if plugin.manifest.tool(tool).is_none() {
             let names: Vec<&str> = plugin
@@ -973,7 +999,7 @@ impl HostInner {
 
         // 插件调用放到独立线程：host_call 里要 block_on 存储层，不能占用 tokio worker；
         // 同时给外层一个硬超时。
-        self.invoke_on_thread(plugin, tool, &args)
+        self.invoke_on_thread(plugin, tool, &args, session)
     }
 
     /// 钩子回调：`op` 固定 `"hook"`，其余与工具调用同一条路径。
@@ -990,7 +1016,7 @@ impl HostInner {
                 }
             )));
         }
-        self.invoke_on_thread(plugin, crate::hooks::HOOK_OP, &args)
+        self.invoke_on_thread(plugin, crate::hooks::HOOK_OP, &args, None)
     }
 
     /// 取已加载且启用的插件。
@@ -1012,17 +1038,28 @@ impl HostInner {
     /// 把一次 guest 调用丢到独立线程 + 外层硬超时。
     ///
     /// `op` 是 `lumen_invoke` 的第一个参数：工具名，或钩子回调的 `"hook"`。
-    fn invoke_on_thread(&self, plugin: Arc<LoadedPlugin>, op: &str, args: &Value) -> Result<Value> {
+    fn invoke_on_thread(
+        &self,
+        plugin: Arc<LoadedPlugin>,
+        op: &str,
+        args: &Value,
+        session: Option<&str>,
+    ) -> Result<Value> {
         let plugin_id = plugin.info.id.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let task_plugin = plugin.clone();
         let op_name = op.to_string();
         let thread_args = args.clone();
+        let thread_session = session.map(str::to_string);
         let thread_name = format!("lumen-plugin-{plugin_id}");
         std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                let out = task_plugin.invoke(&op_name, &thread_args);
+                let out = task_plugin.invoke_with_session(
+                    &op_name,
+                    &thread_args,
+                    thread_session.as_deref(),
+                );
                 let _ = tx.send(out);
             })
             .map_err(|e| Error::internal(format!("启动插件调用线程失败: {e}")))?;

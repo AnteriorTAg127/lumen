@@ -133,6 +133,25 @@ if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
   curl -fsS "${AUTH[@]}" "$BASE/tools" | grep -q '"hello_greet"' && ok "插件工具已注册" || bad "插件工具没有注册"
   curl -fsS "${AUTH[@]}" -X POST "$BASE/tools/hello_greet/call" -H 'content-type: application/json' \
     -d '{"arguments":{"name":"YG"}}' | grep -q 'YG' && ok "插件工具调用成功" || bad "插件工具调用失败"
+
+  # 会话归属：mock 回合里调 hello_greet（插件内部 host_call("log")），
+  # 这些行必须记到触发它的那一轮会话上，而不是恒为 NULL。
+  LOG_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+    -d '{"title":"插件日志会话"}' | json 'd["id"]')
+  curl -fsS -N "${AUTH[@]}" -X POST "$BASE/sessions/$LOG_SID/messages" \
+    -H 'content-type: application/json' -d '{"text":"向 YG 打个招呼"}' >"$DATA_DIR/turn-plugin-log.sse"
+  grep -q 'hello_greet' "$DATA_DIR/turn-plugin-log.sse" && ok "回合调用了 hello_greet" || bad "回合没调到 hello_greet"
+  LOGS=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/hello/logs?sessionId=$LOG_SID")
+  check "$(echo "$LOGS" | json "d['total'] >= 1 and all(e['sessionId'] == '$LOG_SID' for e in d['entries']) and any(s['id'] == '$LOG_SID' and s['title'] == '插件日志会话' for s in d['sessions'])")" \
+    "True" "插件日志带本轮会话 id，sessions 含标题"
+  LOG_TOTAL=$(echo "$LOGS" | json 'd["total"]')
+  check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/log-counts?sessionId=$LOG_SID" \
+    | json "d['counts'].get('hello', 0) == $LOG_TOTAL")" \
+    "True" "log-counts?sessionId= 只数该会话"
+  check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/log-counts?sessionId=__none__" | json 'len(d["counts"]) == 0')" \
+    "True" "未知会话没有日志计数"
+  check "$("$BIN" plugin logs hello --data-dir "$DATA_DIR" --session "$LOG_SID" --limit 5 2>/dev/null \
+    | grep -q "会话\[${LOG_SID:0:12}\]" && echo yes || echo no)" "yes" "CLI --session 显示会话短 id"
 else
   ok "跳过插件调用（未构建 hello.wasm）"
 fi
@@ -1159,6 +1178,25 @@ check "$("$BIN" plugin list --json --data-dir "$PLUGIN_DATA/data" 2>/dev/null | 
 check "$("$BIN" plugin disable hello --data-dir "$PLUGIN_DATA/data" >/dev/null 2>&1; "$BIN" plugin list --data-dir "$PLUGIN_DATA/data" 2>/dev/null | grep -c '否')" "1" "CLI 停用后列表显示未启用"
 check "$("$BIN" plugin remove hello --yes --data-dir "$PLUGIN_DATA/data" 2>/dev/null | grep -c '已卸载')" "1" "CLI 卸载插件"
 rm -rf "$PLUGIN_DATA"
+
+# ---------------------------------------------------------------------------
+# 插件市场多仓库收藏：PATCH 设置 → 探测 → CLI 列表
+# ---------------------------------------------------------------------------
+say "插件市场：多仓库收藏与可达性"
+MARKET_REPO="$DATA_DIR/smoke-market"
+MARKET_MISSING="$DATA_DIR/smoke-market-missing"
+rm -rf "$MARKET_REPO" "$MARKET_MISSING"
+mkdir -p "$MARKET_REPO"
+"$BIN" plugin index "$MARKET_REPO" --name "冒烟插件源" >/dev/null 2>&1 || bad "生成本地插件源索引失败"
+REPO_BODY=$(python3 -c 'import json,sys; print(json.dumps({"plugins":{"marketRepos":[sys.argv[1],sys.argv[2]]}}))' "$MARKET_REPO" "$MARKET_MISSING")
+curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' -d "$REPO_BODY" >/dev/null
+MARKET_REPOS=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/market/repos")
+check "$(printf '%s' "$MARKET_REPOS" | json 'len(d["repos"]) == 2 and d["repos"][0]["reachable"] and d["repos"][0]["name"] == "冒烟插件源"')" \
+  "True" "PATCH 保存两个仓库后探测返回两条，本地源可达"
+check "$(printf '%s' "$MARKET_REPOS" | json 'd["repos"][1]["reachable"] is False and bool(d["repos"][1]["error"])')" \
+  "True" "不存在的路径 reachable:false 且带 error"
+CLI_REPOS=$("$BIN" plugin market repos --data-dir "$DATA_DIR" 2>/dev/null)
+printf '%s' "$CLI_REPOS" | grep -q "冒烟插件源" && ok "CLI plugin market repos 输出含仓库名" || bad "CLI plugin market repos 未列出收藏仓库"
 
 # ---------------------------------------------------------------------------
 # 运行诊断（里程碑 G）：表规模、悬挂任务、体积与健康判据

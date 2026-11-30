@@ -57,10 +57,12 @@ impl Tool for PluginTool {
         self.spec.clone()
     }
 
-    async fn call(&self, _ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+    async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let plugin_id = self.plugin.info.id.clone();
         let tool_name = self.tool_name.clone();
         let display_name = self.spec.name.clone();
+        // 会话只在宿主侧给日志归属用；空串（临时工具调用）按「没有回合」处理。
+        let session = Some(ctx.session_id.trim().to_string()).filter(|id| !id.is_empty());
 
         // 插件的 host_call 会 block_on 存储层，必须离开 tokio worker 线程。
         let result: Result<Value> = match tokio::runtime::Handle::try_current() {
@@ -68,8 +70,11 @@ impl Tool for PluginTool {
                 let host = self.host.clone();
                 let pid = plugin_id.clone();
                 let tool = tool_name.clone();
+                let call_session = session.clone();
                 match handle
-                    .spawn_blocking(move || host.call_tool(&pid, &tool, args))
+                    .spawn_blocking(move || {
+                        host.call_tool_in(&pid, &tool, args, call_session.as_deref())
+                    })
                     .await
                 {
                     Ok(res) => res,
@@ -79,7 +84,9 @@ impl Tool for PluginTool {
                 }
             }
             // 没有 tokio 上下文（例如纯同步测试）：直接调用。
-            Err(_) => self.host.call_tool(&plugin_id, &tool_name, args),
+            Err(_) => self
+                .host
+                .call_tool_in(&plugin_id, &tool_name, args, session.as_deref()),
         };
 
         match result {

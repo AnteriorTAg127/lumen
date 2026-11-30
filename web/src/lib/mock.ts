@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketPlan, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogSession, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketPlan, MarketRepoList, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -375,7 +375,7 @@ const pluginLogStore = new Map<string, PluginLogEntry[]>([[
   [
     { id: 'log-demo-4', pluginId: 'hello', level: 'error', message: '钩子 tool.before 返回的不是 JSON 对象，已按原参数放行', at: new Date(Date.now() - 42_000).toISOString(), sessionId: 'welcome' },
     { id: 'log-demo-3', pluginId: 'hello', level: 'warn', message: 'kv 写入被拒：value 超过 64 KB 上限', at: new Date(Date.now() - 96_000).toISOString(), sessionId: 'welcome' },
-    { id: 'log-demo-2', pluginId: 'hello', level: 'info', message: '插件已加载：1 个工具、0 个页面', at: new Date(Date.now() - 3_600_000).toISOString(), sessionId: null },
+    { id: 'log-demo-2', pluginId: 'hello', level: 'info', message: '插件已加载：1 个工具、0 个页面', at: new Date(Date.now() - 3_600_000).toISOString(), sessionId: 'architecture' },
     { id: 'log-demo-1', pluginId: 'hello', level: 'debug', message: 'kv 读取 miss：prefs.theme', at: new Date(Date.now() - 3_660_000).toISOString(), sessionId: null },
   ],
 ]]);
@@ -384,6 +384,30 @@ const pluginLogStore = new Map<string, PluginLogEntry[]>([[
 function pluginLogsOf(id: string): PluginLogEntry[] {
   find(db.plugins, id, '插件');
   return pluginLogStore.get(id) ?? [];
+}
+
+/**
+ * 汇总日志里出现过的会话：最近活跃的在前，最多 20 个；标题从演示会话里查，
+ * 查不到（会话已删）就回落到 id 前 12 位——与后端 `plugin_log_sessions` 同口径。
+ */
+function pluginLogSessions(entries: PluginLogEntry[]): PluginLogSession[] {
+  const buckets = new Map<string, { count: number; latest: string }>();
+  for (const entry of entries) {
+    if (!entry.sessionId) continue;
+    const bucket = buckets.get(entry.sessionId);
+    if (bucket) {
+      bucket.count += 1;
+      if (entry.at > bucket.latest) bucket.latest = entry.at;
+    } else buckets.set(entry.sessionId, { count: 1, latest: entry.at });
+  }
+  return [...buckets.entries()]
+    .sort((left, right) => right[1].latest.localeCompare(left[1].latest) || left[0].localeCompare(right[0]))
+    .slice(0, 20)
+    .map(([id, bucket]) => ({
+      id,
+      count: bucket.count,
+      title: db.sessions.find(session => session.id === id)?.title || id.slice(0, 12),
+    }));
 }
 
 export const mock = {
@@ -586,7 +610,16 @@ export const mock = {
     return { ok: true, defaultPersonaId: id };
   },
   settings: () => clone(db.settings),
-  updateSettings: (input: Partial<AppSettings>) => { db.settings = { ...db.settings, ...clone(input) }; persist('settings', db.settings); return clone(db.settings); },
+  updateSettings: (input: Partial<AppSettings>) => {
+    const patch = clone(input);
+    // 与后端一致：plugins 是深合并，只改 marketRepos 时别把信任公钥冲掉。
+    db.settings = {
+      ...db.settings,
+      ...patch,
+      plugins: patch.plugins ? { ...(db.settings.plugins ?? {}), ...patch.plugins } : db.settings.plugins,
+    };
+    persist('settings', db.settings); return clone(db.settings);
+  },
   network: (): NetworkStatus => {
     const net = db.settings.network ?? {};
     const proxy = (net.proxy ?? '').trim();
@@ -669,6 +702,24 @@ export const mock = {
       ],
     });
   },
+  marketRepos: (): MarketRepoList => {
+    const repos = db.settings.plugins?.marketRepos ?? [];
+    return {
+      repos: repos.map((url, index) => {
+        const remote = /^https?:\/\//i.test(url);
+        const reachable = index === 0;
+        const tail = url.replace(/\/+$/, '').split('/').filter(Boolean).pop() ?? url;
+        return {
+          url,
+          kind: (remote ? 'remote' : 'local') as 'remote' | 'local',
+          name: index === 0 ? 'demo-registry' : tail,
+          reachable,
+          plugins: reachable ? 3 : 0,
+          error: reachable ? null : '演示模式：只有第一个仓库可读',
+        };
+      }),
+    };
+  },
   pluginGrants: (): PluginGrantList => ({
     items: db.plugins.map(plugin => ({ ...grantsOf(plugin.id), status: withGrantStatus(normalizePlugin(clone(plugin))).status })),
   }),
@@ -696,10 +747,17 @@ export const mock = {
     find(db.plugins, id, '插件');
     return { id, events: clone(grantState(id).events.slice(0, 50)) };
   },
-  pluginLogs: (id: string, limit = 200): PluginLogList => {
+  pluginLogs: (id: string, limit = 200, sessionId?: string): PluginLogList => {
     const entries = pluginLogsOf(id);
+    const sessions = pluginLogSessions(entries);
+    const filtered = sessionId ? entries.filter(entry => entry.sessionId === sessionId) : entries;
     const cap = Math.max(1, Math.min(500, Math.trunc(limit) || 200));
-    return { id, entries: clone(entries.slice(0, cap)), total: entries.length };
+    return {
+      id,
+      entries: clone(filtered.slice(0, cap)),
+      total: filtered.length,
+      sessions: clone(sessions),
+    };
   },
   clearPluginLogs: (id: string): PluginLogCleared => {
     pluginLogsOf(id);

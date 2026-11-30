@@ -214,6 +214,12 @@ pub struct HostState {
     pub config: Value,
     /// 本次调用的软截止时间，由 `lumen_invoke` 外层设置。
     pub deadline: Option<Instant>,
+    /// 触发本次调用的回合会话 id；加载期钩子/命令等没有回合时是 `None`。
+    ///
+    /// 用普通 `Option<String>` 而不是 `Arc<Mutex<..>>`：wasm 实例本身被
+    /// [`crate::runtime::LoadedPlugin`] 的 `Mutex` 串行化，每次 `invoke` 前设置、
+    /// 返回后清空即可，不存在并发读写。
+    pub session: Option<String>,
     /// wasmi 资源上限。
     pub limits: wasmi::StoreLimits,
 }
@@ -240,8 +246,20 @@ impl HostState {
             runtime,
             config,
             deadline: None,
+            session: None,
             limits,
         }
+    }
+
+    /// 带上本次调用的回合会话 id（builder 形式，构造点仍是一处）。
+    ///
+    /// 空串按「没有会话」处理：`ToolContext.session_id` 在临时工具调用里就是空串，
+    /// 不该因此往 `plugin_logs.session_id` 写一个空值。
+    pub fn with_session(mut self, session: Option<String>) -> Self {
+        self.session = session
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        self
     }
 }
 
@@ -317,7 +335,12 @@ fn record_plugin_log(state: &HostState, level: &str, message: &str) {
         .chars()
         .take(lumen_store::PLUGIN_LOG_MESSAGE_MAX)
         .collect();
-    let entry = lumen_store::PluginLogEntry::new(state.plugin_id.clone(), level, message);
+    // 只信宿主的 `HostState.session`：插件在 `log` 参数里塞 `session_id` 也不采信，
+    // 否则插件可以伪造「这条日志属于别的回合」。
+    let mut entry = lumen_store::PluginLogEntry::new(state.plugin_id.clone(), level, message);
+    if let Some(session) = &state.session {
+        entry = entry.session(session.clone());
+    }
     if let Err(err) = state.runtime.block_on(state.store.insert_plugin_log(entry)) {
         tracing::warn!(
             target: "lumen_plugin",

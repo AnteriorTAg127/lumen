@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use lumen_core::models::Session;
 use lumen_core::{new_id, Error};
 use lumen_store::{PluginLogEntry, Store, PLUGIN_LOG_PAGE_MAX, PLUGIN_LOG_RETAIN};
 
@@ -191,6 +192,150 @@ async fn clear_only_touches_its_own_plugin() {
     assert_eq!(store.list_plugin_logs("other", 10).await.unwrap().len(), 2);
     // 再清一次是 0，不报错。
     assert_eq!(store.clear_plugin_logs("demo").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn filters_logs_and_counts_by_session() {
+    let (_dir, store) = store();
+    for (index, session) in [(0, "s_alpha"), (1, "s_alpha"), (2, "s_beta"), (3, "")] {
+        let mut entry = PluginLogEntry::new("demo", "info", format!("第 {index} 条"))
+            .at(format!("2026-11-30T08:0{index}:00.000Z"));
+        if !session.is_empty() {
+            entry = entry.session(session);
+        }
+        store.insert_plugin_log(entry).await.unwrap();
+    }
+    // 另一个插件同一会话的日志不该混进来。
+    store
+        .insert_plugin_log(PluginLogEntry::new("other", "warn", "别家").session("s_alpha"))
+        .await
+        .unwrap();
+
+    let alpha = store
+        .list_plugin_logs_by_session("demo", Some("s_alpha"), 10)
+        .await
+        .unwrap();
+    assert_eq!(alpha.len(), 2);
+    assert!(alpha
+        .iter()
+        .all(|row| row.session_id.as_deref() == Some("s_alpha")));
+    assert_eq!(
+        alpha
+            .iter()
+            .map(|row| row.message.as_str())
+            .collect::<Vec<_>>(),
+        vec!["第 1 条", "第 0 条"],
+        "新的在前"
+    );
+    assert_eq!(
+        store
+            .count_plugin_logs_by_session("demo", Some("s_alpha"))
+            .await
+            .unwrap(),
+        2
+    );
+    // 空白等同于不筛：两条会话日志 + 一条 NULL 日志都在。
+    assert_eq!(
+        store
+            .list_plugin_logs_by_session("demo", Some("  "), 10)
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        store
+            .count_plugin_logs_by_session("demo", Some(""))
+            .await
+            .unwrap(),
+        4
+    );
+    // 不存在的会话是 0，不是全量。
+    assert_eq!(
+        store
+            .count_plugin_logs_by_session("demo", Some("s_missing"))
+            .await
+            .unwrap(),
+        0
+    );
+
+    let counts = store
+        .plugin_log_counts_by_session(Some("s_alpha"))
+        .await
+        .unwrap();
+    assert_eq!(counts.get("demo").copied(), Some(2));
+    assert_eq!(counts.get("other").copied(), Some(1));
+    assert!(store
+        .plugin_log_counts_by_session(Some("s_missing"))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn summarizes_sessions_with_title_join_and_fallback() {
+    let (_dir, store) = store();
+    let mut titled = Session::new("探索 Lumen");
+    titled.id = "s_titled_1234567890".to_string();
+    store.create_session(titled.clone()).await.unwrap();
+
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "info", "带标题的会话")
+                .at("2026-11-30T08:00:00.000Z")
+                .session(titled.id.clone()),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "warn", "同一个会话第二条")
+                .at("2026-11-30T08:05:00.000Z")
+                .session(titled.id.clone()),
+        )
+        .await
+        .unwrap();
+    // 会话已删除（或从未存在于 sessions 表）：标题回落 id 前 12 位。
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "error", "孤儿会话")
+                .at("2026-11-30T08:09:00.000Z")
+                .session("s_orphan_1234567890"),
+        )
+        .await
+        .unwrap();
+    // 加载期日志没有会话，不进汇总。
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "info", "加载期").at("2026-11-30T08:10:00.000Z"),
+        )
+        .await
+        .unwrap();
+    // 别的插件的会话不出现。
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("other", "info", "别家").session("s_other_1234567890"),
+        )
+        .await
+        .unwrap();
+
+    let sessions = store.plugin_log_sessions("demo").await.unwrap();
+    assert_eq!(
+        sessions.len(),
+        2,
+        "只算该插件、且 session_id 非空: {sessions:?}"
+    );
+    // 最近一条日志（孤儿会话 08:09）排在前面。
+    assert_eq!(sessions[0].id, "s_orphan_1234567890");
+    assert_eq!(
+        sessions[0].title, "s_orphan_123",
+        "无标题会话回落 id 前 12 位"
+    );
+    assert_eq!(sessions[0].count, 1);
+    assert_eq!(sessions[1].id, titled.id);
+    assert_eq!(sessions[1].title, "探索 Lumen", "标题来自 sessions 表");
+    assert_eq!(sessions[1].count, 2);
+    assert!(sessions.iter().all(|session| !session.title.is_empty()));
 }
 
 #[tokio::test]

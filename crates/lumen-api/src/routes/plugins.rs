@@ -71,6 +71,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/plugins/{id}/hooks", get(list_plugin_hooks))
         .route("/plugins/{id}/hooks/{point}/try", post(try_plugin_hook))
         .route("/plugins/market", get(market_index))
+        // 收藏的仓库：逐个探测索引，坏仓库只标红，不影响其它仓库
+        .route("/plugins/market/repos", get(market_repos))
         // 装之前先算账：这次会装谁、谁已经满足、谁挡住（挡路也返回 200，好显示原因）
         .route("/plugins/market/plan", get(market_plan))
         .route("/plugins/market/install", post(market_install))
@@ -293,13 +295,30 @@ const PLUGIN_LOG_LIMIT: i64 = 200;
 #[serde(rename_all = "camelCase")]
 pub struct PluginLogQuery {
     pub limit: Option<i64>,
+    /// 只看某个回合写的日志；空串与省略等价（不筛）。
+    pub session_id: Option<String>,
 }
 
-/// `GET /api/plugins/{id}/logs`：最近的插件日志（新的在前）+ 该插件总条数。
+/// `GET /api/plugins/log-counts` 的查询参数。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginLogCountsQuery {
+    /// 只数某个回合写的日志；空串与省略等价（不筛）。
+    pub session_id: Option<String>,
+}
+
+/// 会话筛选参数归一：空白视为没传，避免 `?sessionId=` 把「全部」筛成 0 条。
+fn log_session(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|id| !id.is_empty())
+}
+
+/// `GET /api/plugins/{id}/logs`：最近的插件日志（新的在前）+ 该插件总条数 + 会话汇总。
 ///
-/// 返回 `{id, entries:[{id, pluginId, level, message, at, sessionId}], total}`。
-/// `total` 不受 `limit` 影响，页面才能显示「已显示 200 / 共 4213 条」。
-/// 插件不存在时 404——空列表会被误读成「它从来没打过日志」。
+/// 返回 `{id, entries:[{id, pluginId, level, message, at, sessionId}], total, sessions}`。
+/// `total` 是**当前筛选下**的条数（不带 `sessionId` 时即全量），不受 `limit` 影响，
+/// 页面才能显示「已显示 200 / 共 4213 条」。`sessions` 始终是该插件日志里出现过的
+/// 全部会话（最多 20 条，新 → 旧），不受当前筛选影响——下拉选项不能因为选中某一项
+/// 就只剩一项。插件不存在时 404——空列表会被误读成「它从来没打过日志」。
 async fn plugin_logs(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -307,11 +326,24 @@ async fn plugin_logs(
 ) -> ApiResult<Json<Value>> {
     let _ = plugins_bridge::get(&state.plugins, &id).await.api()?;
     let limit = query.limit.unwrap_or(PLUGIN_LOG_LIMIT);
-    let entries = state.store.list_plugin_logs(&id, limit).await.api()?;
-    let total = state.store.count_plugin_logs(&id).await.api()?;
-    Ok(Json(
-        json!({ "id": id, "entries": entries, "total": total }),
-    ))
+    let session = log_session(query.session_id.as_deref());
+    let entries = state
+        .store
+        .list_plugin_logs_by_session(&id, session, limit)
+        .await
+        .api()?;
+    let total = state
+        .store
+        .count_plugin_logs_by_session(&id, session)
+        .await
+        .api()?;
+    let sessions = state.store.plugin_log_sessions(&id).await.api()?;
+    Ok(Json(json!({
+        "id": id,
+        "entries": entries,
+        "total": total,
+        "sessions": sessions,
+    })))
 }
 
 /// `DELETE /api/plugins/{id}/logs`：清空该插件的日志，返回 `{id, removed}`。
@@ -329,8 +361,18 @@ async fn clear_plugin_logs(
 /// `GET /api/plugins/log-counts`：`{counts: {pluginId: n}}`，没有日志的插件不出现。
 ///
 /// 列表页用一次请求就能在每个插件卡上标出「有 3 条日志」，不必逐个插件再查。
-async fn plugin_log_counts(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
-    let counts = state.store.plugin_log_counts().await.api()?;
+/// 带 `sessionId` 时只数该回合写的日志（徽标随会话筛选一起变）。
+async fn plugin_log_counts(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<PluginLogCountsQuery>,
+) -> ApiResult<Json<Value>> {
+    let session = log_session(query.session_id.as_deref());
+    let counts = if session.is_some() {
+        state.store.plugin_log_counts_by_session(session).await
+    } else {
+        state.store.plugin_log_counts().await
+    }
+    .api()?;
     Ok(Json(json!({ "counts": counts })))
 }
 
@@ -1280,6 +1322,17 @@ fn signature_json(verdict: &lumen_plugins::registry::SignatureVerdict) -> Value 
         "label": verdict.label(),
         "detail": verdict.detail,
     })
+}
+
+/// 收藏的插件仓库与可达性。
+///
+/// 设置里的顺序即返回顺序；单个仓库失败只带 `reachable:false` 与一句话原因，
+/// 不影响其它仓库（下拉框照常可用）。并发上限由 `probe_repos` 控制为 4。
+async fn market_repos(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let settings = state.store.app_settings().await.api()?;
+    let repos = settings.plugins.normalized_market_repos();
+    let probes = crate::market_remote::probe_repos(&repos).await;
+    Ok(Json(json!({ "repos": probes })))
 }
 
 /// 列出仓库索引里的插件，并标出哪些已经装过。

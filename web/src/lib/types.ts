@@ -199,7 +199,8 @@ export type PluginLogLevel = 'debug' | 'info' | 'warn' | 'error';
  *
  * 来源是插件自己调的 `host_call("log", {level, message})`：宿主除了写 tracing，
  * 还落一份进库（每插件最多留 2000 条），所以进程重启后仍然看得到。
- * `sessionId` 是触发那次调用的回合，宿主拿不到时为 `null`。
+ * `sessionId` 是触发那次调用的回合：加载期（还没进回合）调用时为 `null`。
+ * 插件在 `log` 参数里自己塞的 `sessionId` 不作数，以宿主记录为准。
  */
 export interface PluginLogEntry {
   id: string;
@@ -210,8 +211,19 @@ export interface PluginLogEntry {
   sessionId: string | null;
 }
 
-/** `GET /api/plugins/{id}/logs`：`entries` 受 `limit` 限制，`total` 是全量。 */
-export interface PluginLogList { id: string; entries: PluginLogEntry[]; total: number }
+/** 该插件日志出现过的会话：`title` 已由后端 join 好，无标题时回落 id 前 12 位。 */
+export interface PluginLogSession { id: string; title: string; count: number }
+
+/**
+ * `GET /api/plugins/{id}/logs`：`entries` 受 `limit` 限制，`total` 是当前筛选下的总量；
+ * `sessions` 始终是该插件的全部会话（不受 `sessionId` 筛选影响）。
+ */
+export interface PluginLogList {
+  id: string;
+  entries: PluginLogEntry[];
+  total: number;
+  sessions: PluginLogSession[];
+}
 /** `DELETE /api/plugins/{id}/logs`：删掉的条数。 */
 export interface PluginLogCleared { id: string; removed: number }
 /** `GET /api/plugins/log-counts`：没有日志的插件不出现。 */
@@ -705,6 +717,20 @@ export interface MarketIndex {
   plugins: MarketEntry[];
 }
 
+/** 收藏的插件仓库及其实时探测结果（`GET /api/plugins/market/repos`）。 */
+export interface MarketRepo {
+  url: string;
+  kind: 'remote' | 'local';
+  name: string;
+  reachable: boolean;
+  plugins: number;
+  error: string | null;
+}
+
+export interface MarketRepoList {
+  repos: MarketRepo[];
+}
+
 export interface PluginConfigSaved {
   id: string;
   values: Record<string, unknown>;
@@ -783,9 +809,11 @@ export interface AppSettings {
 /** 插件设置：信任的市场仓库公钥（一行一个 32 字节 hex；空 = 不强制签名）。 */
 export interface PluginSettings {
   /** 当前密钥：新包用，签名必须验过。 */
-  trustedKeys: string[];
+  trustedKeys?: string[];
   /** 已退役密钥：旧包还能装，命中时提示重签。 */
-  retiredKeys: string[];
+  retiredKeys?: string[];
+  /** 收藏的插件源：`http(s)://…` 或绝对路径；顺序即下拉框顺序。 */
+  marketRepos?: string[];
 }
 export interface MessageHit {
   messageId: string; sessionId: string; sessionTitle: string; seq: number; role: string;

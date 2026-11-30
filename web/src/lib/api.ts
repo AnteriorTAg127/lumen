@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketIndex, MarketInstallResult, MarketPlan, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView,
+  InstallOrderResult, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView,
   Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -256,6 +256,8 @@ export const api = {
   enablePlugin: (id: string, enabled: boolean) => via(() => post<PluginInfo>(`/plugins/${segment(id)}/enabled`, { enabled }), () => mock.enablePlugin(id, enabled)),
   deletePlugin: (id: string) => via(() => del<Deleted>(`/plugins/${segment(id)}`), () => mock.deletePlugin(id)),
   marketIndex: (repo: string) => via(() => get<MarketIndex>(`/plugins/market?repo=${encodeURIComponent(repo)}`), () => mock.marketIndex(repo)),
+  /** 收藏的插件源 + 每个源的实时可达性；坏源只带错误，不影响整份列表。 */
+  marketRepos: () => via(() => get<MarketRepoList>('/plugins/market/repos'), mock.marketRepos),
   /** `withDependencies` 为 true 时后端会先算计划，把缺的依赖按顺序一起装。 */
   marketInstall: (repo: string, id: string, upgrade = false, withDependencies = false) => via(
     () => post<MarketInstallResult>('/plugins/market/install', { repo, id, upgrade, withDependencies }),
@@ -283,10 +285,14 @@ export const api = {
   ),
   /** 最近 50 条授予/撤销事件（`auto` 是常规能力首次落库，不是你点的）。 */
   pluginGrantEvents: (id: string) => via(() => get<PluginGrantEvents>(`/plugins/${segment(id)}/grants/events`), () => mock.pluginGrantEvents(id)),
-  /** 插件日志：新的在前，`limit` 只影响 entries（后端夹到 1–500），`total` 是全量。 */
-  pluginLogs: (id: string, limit = 200) => via(
-    () => get<PluginLogList>(`/plugins/${segment(id)}/logs?limit=${Math.trunc(limit)}`),
-    () => mock.pluginLogs(id, limit),
+  /**
+   * 插件日志：新的在前，`limit` 只影响 entries（后端夹到 1–500），`total` 是当前筛选下的总量。
+   * 传 `sessionId` 只看那一轮会话写的行；空串/不传等于不筛。
+   */
+  pluginLogs: (id: string, limit = 200, sessionId?: string) => via(
+    () => get<PluginLogList>(`/plugins/${segment(id)}/logs?limit=${Math.trunc(limit)}${
+      sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ''}`),
+    () => mock.pluginLogs(id, limit, sessionId),
   ),
   /** 清空该插件的日志；删了不补写，所以界面上要二次确认。 */
   clearPluginLogs: (id: string) => via(() => del<PluginLogCleared>(`/plugins/${segment(id)}/logs`), () => mock.clearPluginLogs(id)),
