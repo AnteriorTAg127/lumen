@@ -1644,13 +1644,18 @@ mod market_repo_tests {
     use super::is_market_repo;
 
     #[test]
-    fn accepts_http_and_unix_absolute_paths() {
+    fn accepts_http_urls_and_rejects_relative_paths() {
         assert!(is_market_repo("https://example.com/plugins"));
         assert!(is_market_repo("http://127.0.0.1:7890/repo"));
-        assert!(is_market_repo("/srv/lumen/plugin-repo"));
         assert!(!is_market_repo("relative/dir"));
         assert!(!is_market_repo("https://"));
         assert!(!is_market_repo(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepts_unix_absolute_paths() {
+        assert!(is_market_repo("/srv/lumen/plugin-repo"));
     }
 
     #[cfg(windows)]
