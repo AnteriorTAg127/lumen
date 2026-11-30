@@ -1796,6 +1796,15 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         flags.installClicked = true;
         main.click();
       }
+      // depdemo 声明了依赖，点「安装」会先弹「需要先安装依赖」确认层：确认一次继续装。
+      // 依赖都已在播种阶段装好（kit/base），所以计划里只剩它自己。
+      const planDialog = document.querySelector('[role=dialog]');
+      if (planDialog && !flags.planConfirmed
+        && (planDialog.textContent || '').includes('需要先安装依赖')) {
+        const go = [...planDialog.querySelectorAll('button')]
+          .find(button => /继续安装/.test(button.textContent || '') && !button.disabled);
+        if (go) { flags.planConfirmed = true; go.click(); }
+      }
       const afterButton = buttonOf(depdemo);
       const notice = noticeText();
       if (!memory.installed && (notice.includes('已安装') || short(afterButton) === '重新安装')) {
