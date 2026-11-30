@@ -64,6 +64,21 @@ pub struct PluginHost {
     inner: Arc<HostInner>,
 }
 
+/// 页面动作的静态说明（供 API 层判断是否需要二次确认）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageActionSpec {
+    pub name: String,
+    pub description: String,
+    pub read_only: bool,
+}
+
+impl PageActionSpec {
+    /// 非只读动作必须经宿主界面确认；只读动作永远不需要。
+    pub fn needs_confirmation(&self) -> bool {
+        !self.read_only
+    }
+}
+
 pub(crate) struct HostInner {
     store: Store,
     config: AppConfig,
@@ -292,13 +307,66 @@ impl PluginHost {
         self.inner.call_tool_in(plugin_id, tool, args, session)
     }
 
+    /// 读取页面动作的静态说明：插件已加载、页面存在、动作已在 `actions` 里、工具已声明。
+    ///
+    /// 这是 API 层决定「直接执行还是发确认令牌」的依据；不执行任何工具。
+    pub fn page_action_spec(
+        &self,
+        plugin_id: &str,
+        page_name: &str,
+        tool: &str,
+    ) -> Result<PageActionSpec> {
+        let plugin = self.inner.loaded(plugin_id)?;
+        let page = plugin
+            .manifest
+            .pages
+            .iter()
+            .find(|page| page.name == page_name)
+            .ok_or_else(|| {
+                Error::bad_request(format!("插件 `{plugin_id}` 没有页面 `{page_name}`"))
+            })?;
+        if !page.actions.iter().any(|action| action == tool) {
+            return Err(Error::bad_request(format!(
+                "页面 `{page_name}` 没有声明动作 `{tool}`"
+            )));
+        }
+        let decl = plugin.manifest.tool(tool).ok_or_else(|| {
+            Error::bad_request(format!("插件 `{plugin_id}` 没有工具 `{tool}`"))
+        })?;
+        Ok(PageActionSpec {
+            name: decl.name.clone(),
+            description: decl.description.clone(),
+            read_only: decl.read_only,
+        })
+    }
+
     /// 执行一个「插件页面动作」：只有**该页面声明过**、且工具本身 `read_only = true` 时才放行。
     ///
     /// 页面在 sandbox iframe 里跑，唯一的写入口就是这个方法：它不给页面任何能改动机器的能力，
-    /// 校验失败一律 [`Error::bad_request`]（HTTP 层会翻成 400 并回给页面）。工具本身执行失败
-    /// （wasm trap、超时、权限不足）不当作「越权」：返回 `ToolOutput` 里 `is_error = true` 的文本，
-    /// 让页面把失败原因显示出来。
+    /// 校验失败一律 [`Error::bad_request`]（HTTP 层会翻成 400 并回给页面）。非只读动作不在这里
+    /// 执行——确认在 API 层，宿主层只回「需要确认」，避免页面绕过宿主界面。
     pub fn call_page_action(
+        &self,
+        plugin_id: &str,
+        page_name: &str,
+        tool: &str,
+        args: Value,
+        session: Option<&str>,
+    ) -> Result<ToolOutput> {
+        let spec = self.page_action_spec(plugin_id, page_name, tool)?;
+        if !spec.read_only {
+            return Err(Error::bad_request(format!(
+                "动作 `{tool}` 会改动机器，需要确认：请在宿主界面完成二次确认"
+            )));
+        }
+        self.run_page_action(plugin_id, tool, args, session)
+    }
+
+    /// 执行一个已经由宿主界面确认过的页面动作。
+    ///
+    /// 只复核清单边界（页面、动作、`confirm` 子集）；令牌的一次性、TTL 与归属由 API 层负责。
+    /// 只读动作也允许走这里，方便确认接口统一调用。
+    pub fn call_page_action_confirmed(
         &self,
         plugin_id: &str,
         page_name: &str,
@@ -320,16 +388,24 @@ impl PluginHost {
                 "页面 `{page_name}` 没有声明动作 `{tool}`"
             )));
         }
-        // 清单校验已经挡过一遍；这里是运行期的第二道闸：工具可能被改名或换成可写实现。
-        match plugin.manifest.tool(tool) {
-            Some(decl) if decl.read_only => {}
-            _ => {
-                return Err(Error::bad_request(format!(
-                    "动作 `{tool}` 会改动机器，请在对话里让模型调用"
-                )))
-            }
+        let decl = plugin.manifest.tool(tool).ok_or_else(|| {
+            Error::bad_request(format!("插件 `{plugin_id}` 没有工具 `{tool}`"))
+        })?;
+        if !decl.read_only && !page.confirm.iter().any(|name| name == tool) {
+            return Err(Error::bad_request(format!(
+                "动作 `{tool}` 会改动机器，但没有写进页面 `{page_name}` 的 confirm"
+            )));
         }
+        self.run_page_action(plugin_id, tool, args, session)
+    }
 
+    fn run_page_action(
+        &self,
+        plugin_id: &str,
+        tool: &str,
+        args: Value,
+        session: Option<&str>,
+    ) -> Result<ToolOutput> {
         match self.inner.call_tool_in(plugin_id, tool, args, session) {
             Ok(value) => {
                 let text =

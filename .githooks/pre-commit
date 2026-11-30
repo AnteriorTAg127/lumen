@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# 高熵字符串 / 密钥前缀检查（见 scripts/check-secrets.sh）
+set -uo pipefail
+exec bash "$(git rev-parse --show-toplevel)/scripts/check-secrets.sh"
