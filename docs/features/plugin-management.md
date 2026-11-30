@@ -919,3 +919,26 @@ plugin.toml [[config]]  →  GET/PUT /api/plugins/{id}/config  →  设置页表
 1. ~~**市场**~~：**已完成（0.13.0）**——仓库索引（`index.json`，含 wasm SHA-256 与 `min_lumen`）→ 设置页「插件市场」面板 → `POST /api/plugins/market/install` 按 id 校验后安装；清单新增 `repository`/`license`/`min_lumen`，加载阶段再拦一次版本不符的插件。远程下载已在 0.16.0 补上：`repo` 是 http(s) 时拉 `<repo>/index.json`，再逐文件取清单、wasm 与页面，落盘前用索引里的 sha256 校验。
 2. **插件页面**：插件声明 `[[pages]]`（name/title/entry html），宿主用 iframe + postMessage 桥接只读 API——等价 AstrBot 的 plugin pages，但不让插件碰宿主 DOM。
 3. **版本约束与升级**：借鉴 DSH 的「补丁行 + 可回滚」，把启用状态与配置一起纳入导出/导入。
+
+## 四之十四、失败要说清是哪一种
+
+插件的错误以前只有两种面目：成功，或者「执行失败: <wasmi 的英文错误>」。真挂掉的时候
+（Rust 的 `panic!` / `abort()` / 断言失败编译到 wasm 里是 `unreachable`）看起来跟
+「插件返回了一个错误」一模一样，得拿着 wasmi 的原文去查。
+
+现在宿主分三层把话说清：
+
+| 表面 | 判定方式 | 文案 |
+| --- | --- | --- |
+| wasm trap | `wasmi::Error::as_trap_code()` | `（wasm 燃料耗尽…）` / `（插件执行到 unreachable：多半是它自己 panic!/abort 了）` / `（插件越界访问线性内存）` / `（调用栈溢出…）`，后面跟 `[trap: UnreachableCodeReached]` 这样的码 |
+| 宿主线程 panic | `catch_unwind` + panic 钩子 | `插件 \`x\` 执行 \`tool\` 时宿主线程 panic：<消息> at <file:line>` |
+| 超时 | 外层 5s / 8.5s 两档 | `超过 Ns 硬超时，已放弃等待` |
+
+宿主线程 panic 之后这个实例会被**标记为不可用**：`panic` 可能发生在 `host_call` 里，
+那时 wasm 调用栈已经半途中断、`Mutex` 也被毒化；继续调只会把「一次 panic」放大成
+「每次调用都失败」，而且错误文案更难查。之后的调用直接返回
+`插件 \`x\` 已停用：在 \`tool\` 里 panic：… （重载插件后恢复）`，重载（scan/reload）会造新的
+`LoadedPlugin`，标记自然清掉。
+
+失败类型同时进运行时台账的 `lastError`（见「运行时台账」一节），所以插件页能直接看到
+「最近一次是 trap 还是超时」。

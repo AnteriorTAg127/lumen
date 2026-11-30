@@ -156,6 +156,20 @@ const PROBE_WAT: &str = r#"
 )
 "#;
 
+/// 直接 `unreachable` 的插件：验证宿主把 wasm trap 分类成一句人能看懂的话。
+///
+/// Rust 里 `panic!` / `abort()` / `assert!` 失败编译到 wasm 之后就是这个指令，
+/// 所以这条用例代表「插件自己挂了」，不是「宿主编码出错」。
+const TRAP_WAT: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "lumen_alloc") (param i32) (result i32) (i32.const 4096))
+  (func (export "lumen_invoke")
+    (param i32) (param i32) (param i32) (param i32) (result i64)
+    unreachable)
+)
+"#;
+
 /// 读配置的探针：`lumen_invoke` 调 `host_call("config_get")`，把 out 缓冲区原样回给宿主。
 const CONFIG_WAT: &str = r#"
 (module
@@ -1003,5 +1017,33 @@ reads = ["tool.name", "tool.secret"]
             .any(|warning| warning.contains("`tool.name`")),
         "合法字段不该告警: {:?}",
         info.warnings
+    );
+}
+
+#[tokio::test]
+async fn trap_reports_which_kind_of_failure() {
+    let env = TestEnv::new("trap-kind");
+    let dir = env.dir.join("src").join("trapdemo");
+    std::fs::create_dir_all(&dir).expect("创建插件目录");
+    std::fs::write(dir.join("plugin.wasm"), TRAP_WAT).expect("写 wasm");
+    std::fs::write(
+        dir.join("plugin.toml"),
+        manifest_text("trapdemo", &[], &[("boom", "故意 unreachable 的探针")]),
+    )
+    .expect("写 plugin.toml");
+    env.host.install(&dir).await.expect("安装 trap 插件");
+
+    let error = env
+        .host
+        .call_tool("trapdemo", "boom", serde_json::json!({}))
+        .expect_err("unreachable 必须失败");
+    let text = error.to_string();
+    assert!(
+        text.contains("unreachable"),
+        "文案没有点出 unreachable：{text}"
+    );
+    assert!(
+        text.contains("[trap: UnreachableCodeReached]"),
+        "文案没有带上 trap 码：{text}"
     );
 }

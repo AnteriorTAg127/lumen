@@ -83,6 +83,12 @@ pub struct LoadedPlugin {
     pub specs: Vec<ToolSpec>,
     timeout: Duration,
     instance: Mutex<PluginInstance>,
+    /// 上一次调用把宿主线程 panicked 掉了：实例内部状态可能已经不一致（还被
+    /// `Mutex` 毒化），继续用只会把同一个错误放大成「每次调用都挂」。
+    /// 只有重新加载（scan/reload 会造新的 `LoadedPlugin`）才能清掉。
+    broken: std::sync::atomic::AtomicBool,
+    /// `mark_broken` 写进来的一句话（「在 tool 里 panic：… at file:line」）。
+    broken_detail: parking_lot::Mutex<Option<String>>,
 }
 
 impl LoadedPlugin {
@@ -176,7 +182,30 @@ impl LoadedPlugin {
                 alloc,
                 invoke,
             }),
+            broken: std::sync::atomic::AtomicBool::new(false),
+            broken_detail: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// 上一次调用把宿主线程 panic 掉时的说明；没坏就是 `None`。
+    ///
+    /// 为什么整实例停用而不是继续用：panic 可能发生在 `host_call` 里（我们的代码），
+    /// 那时 wasm 实例的调用栈已经半途中断、`Mutex` 也被毒化；再调一次只会把
+    /// 「一次 panic」变成「每次调用都失败」，而且错误文案更难查。
+    pub fn broken_reason(&self) -> Option<String> {
+        if !self.broken.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        Some(self.broken_detail.lock().clone().unwrap_or_else(|| {
+            "上一次调用把宿主线程 panic 了，实例状态已不可信（重载插件后恢复）".to_string()
+        }))
+    }
+
+    /// 记下 panic 的说明并把这个实例标成不可用（宿主侧 `invoke_on_thread` 调用）。
+    pub(crate) fn mark_broken(&self, detail: String) {
+        *self.broken_detail.lock() = Some(detail);
+        self.broken
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// 同步执行一次工具调用。**不要从 tokio worker 线程直接调用**（`host_call` 会 `block_on`）。
@@ -195,6 +224,12 @@ impl LoadedPlugin {
         args: &Value,
         session: Option<&str>,
     ) -> Result<Value> {
+        if let Some(reason) = self.broken_reason() {
+            return Err(Error::tool(format!(
+                "插件 `{}` 已停用：{reason}",
+                self.info.id
+            )));
+        }
         let mut guard = self.instance.try_lock_for(LOCK_WAIT).ok_or_else(|| {
             Error::tool(format!(
                 "插件 `{}` 正忙（上一次调用尚未返回，可能已超时）",
@@ -322,19 +357,40 @@ impl LoadedPlugin {
         Ok(ptr)
     }
 
+    /// 把 wasmi 的错误翻成一句人能看懂的话。
+    ///
+    /// 以前是按 `err.to_string()` 里有没有 `fuel` / `timeout` 猜的——猜错的代价不小：
+    /// 插件 `unreachable`（Rust 里 `panic!`/`abort` 编译出来的那条）会被报成
+    /// 「执行失败」且看不出是自己主动挂的，越界写内存也一样。现在按
+    /// [`wasmi::Error::as_trap_code`] 分类，trap 码一并留在文案里，方便按码查。
     fn exec_error(&self, tool: &str, err: wasmi::Error) -> Error {
         let text = err.to_string();
-        let hint = if text.contains("fuel") {
-            "（wasm 燃料耗尽：插件可能死循环或计算量过大）"
-        } else if text.contains("timeout") {
-            "（调用超时）"
-        } else {
-            ""
+        let trap = err.as_trap_code();
+        let hint = trap_hint(trap);
+        let code = match trap {
+            Some(code) => format!(" [trap: {code:?}]"),
+            None => String::new(),
         };
         Error::tool(format!(
-            "插件 `{}` 执行 `{tool}` 失败{hint}: {text}",
+            "插件 `{}` 执行 `{tool}` 失败{hint}{code}: {text}",
             self.info.id
         ))
+    }
+}
+
+/// trap 码 → 一句人话（空串 = 不是 trap，按普通错误报）。
+fn trap_hint(code: Option<wasmi::TrapCode>) -> &'static str {
+    match code {
+        Some(wasmi::TrapCode::OutOfFuel) => "（wasm 燃料耗尽：插件可能死循环或单次计算量过大）",
+        Some(wasmi::TrapCode::UnreachableCodeReached) => {
+            "（插件执行到 unreachable：多半是它自己 panic!/abort 了）"
+        }
+        Some(wasmi::TrapCode::MemoryOutOfBounds) => "（插件越界访问线性内存）",
+        Some(wasmi::TrapCode::TableOutOfBounds) => "（插件越界访问函数表）",
+        Some(wasmi::TrapCode::BadSignature) => "（间接调用签名不匹配）",
+        Some(wasmi::TrapCode::StackOverflow) => "（调用栈溢出：多半是无限递归）",
+        Some(_) => "（wasm trap）",
+        None => "",
     }
 }
 
@@ -439,5 +495,32 @@ fn write_guest(
         Ok(n)
     } else {
         Err(data.len().max(2))
+    }
+}
+
+#[cfg(test)]
+mod trap_tests {
+    use super::trap_hint;
+
+    #[test]
+    fn trap_codes_read_like_a_human() {
+        let cases = [
+            (wasmi::TrapCode::OutOfFuel, "燃料耗尽"),
+            (wasmi::TrapCode::UnreachableCodeReached, "unreachable"),
+            (wasmi::TrapCode::MemoryOutOfBounds, "越界访问线性内存"),
+            (wasmi::TrapCode::StackOverflow, "栈溢出"),
+        ];
+        for (code, expected) in cases {
+            let hint = trap_hint(Some(code));
+            assert!(
+                hint.contains(expected),
+                "trap {code:?} 的说明是 `{hint}`，里面没有 `{expected}`"
+            );
+        }
+    }
+
+    #[test]
+    fn non_trap_errors_have_no_hint() {
+        assert_eq!(trap_hint(None), "");
     }
 }

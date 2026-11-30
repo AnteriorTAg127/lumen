@@ -1388,11 +1388,37 @@ impl HostInner {
         std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                let out = task_plugin.invoke_with_session(
-                    &op_name,
-                    &thread_args,
-                    thread_session.as_deref(),
-                );
+                install_panic_recorder();
+                // 插件是别人的代码，宿主这侧（`host_call` 的实现）也在同一条调用栈上：
+                // 任何一处 panic 都会打断这次调用。以前 panic 只会让线程死掉、上游拿到
+                // 「调用线程异常退出」——什么线索都没有。现在接住 panic，把消息和位置
+                // 一起带出去，并把这个实例标成不可用（见 `LoadedPlugin::broken_reason`）。
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    task_plugin.invoke_with_session(
+                        &op_name,
+                        &thread_args,
+                        thread_session.as_deref(),
+                    )
+                }));
+                let out = match outcome {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        let detail = panic_detail(&payload);
+                        tracing::error!(
+                            plugin = %task_plugin.info.id,
+                            op = %op_name,
+                            panic = %detail,
+                            "插件调用把宿主线程 panic 了，实例已标记为不可用"
+                        );
+                        task_plugin.mark_broken(format!(
+                            "在 `{op_name}` 里 panic：{detail}（重载插件后恢复）"
+                        ));
+                        Err(Error::tool(format!(
+                            "插件 `{}` 执行 `{op_name}` 时宿主线程 panic：{detail}",
+                            task_plugin.info.id
+                        )))
+                    }
+                };
                 let _ = tx.send(out);
             })
             .map_err(|e| {
@@ -1418,6 +1444,60 @@ impl HostInner {
             )),
         }
     }
+}
+
+thread_local! {
+    /// 本线程最近一次 panic 的「位置 + 消息」。
+    ///
+    /// 用 thread-local 而不是全局表：插件调用各占一条线程，互不覆盖；`catch_unwind`
+    /// 之后紧接着读，不会被别的线程抢走。
+    static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+
+/// 装一次 panic 钩子：记下位置与消息，然后照常交给原来的钩子（日志里还得有）。
+fn install_panic_recorder() {
+    PANIC_HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}", loc.file(), loc.line()))
+                .unwrap_or_else(|| "位置未知".to_string());
+            let message = panic_message(info);
+            LAST_PANIC.with(|slot| {
+                *slot.borrow_mut() = Some(format!("{message} at {location}"));
+            });
+            previous(info);
+        }));
+    });
+}
+
+/// 从 `PanicHookInfo` 里抠出可读消息（`&str` / `String` / 其它类型）。
+fn panic_message(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let payload = info.payload();
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "panic（payload 不是字符串）".to_string()
+    }
+}
+
+/// `catch_unwind` 的 payload → 一句话：优先用钩子记下的「消息 at 位置」。
+fn panic_detail(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(recorded) = LAST_PANIC.with(|slot| slot.borrow_mut().take()) {
+        return recorded;
+    }
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_string();
+    }
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    "panic（payload 不是字符串）".to_string()
 }
 
 /// `invoke_on_thread` 的失败：把「超时」和「其它错误」分开，台账要分别计数。
@@ -1615,5 +1695,32 @@ impl lumen_tools::DynamicTools for PluginHost {
             return None;
         }
         Some(registry.call(ctx, name, arguments).await)
+    }
+}
+
+#[cfg(test)]
+mod panic_tests {
+    use super::{install_panic_recorder, panic_detail};
+
+    #[test]
+    fn panic_payload_carries_message_and_location() {
+        install_panic_recorder();
+        let caught = std::panic::catch_unwind(|| panic!("插件把宿主弄哭了"));
+        let payload = caught.expect_err("panic 必须被接住");
+        let detail = panic_detail(&payload);
+        assert!(detail.contains("插件把宿主弄哭了"), "缺少消息：{detail}");
+        assert!(
+            detail.contains("host.rs:"),
+            "缺少位置（应当是 file:line）：{detail}"
+        );
+    }
+
+    #[test]
+    fn panic_detail_falls_back_to_payload_when_hook_missed() {
+        // 钩子可能已经被别的测试消费过：payload 自己带的消息仍然要能读出来。
+        let caught = std::panic::catch_unwind(|| panic!("没有钩子也要能说清"));
+        let payload = caught.expect_err("panic 必须被接住");
+        let detail = panic_detail(&payload);
+        assert!(detail.contains("没有钩子也要能说清"), "缺少消息：{detail}");
     }
 }
