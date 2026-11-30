@@ -307,13 +307,17 @@ fn write_record_atomic(path: &Path, json: &str) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(err) => {
             let _ = std::fs::remove_file(&tmp);
+            // Windows 上 rename 不覆盖已存在的文件：退化成直接覆写。锁文件很小，
+            // 读者读到半截会按 Corrupt 处理并重试，所以这里不做更复杂的原子替换。
             #[cfg(windows)]
             {
                 let _ = err;
-                return std::fs::write(path, json);
+                std::fs::write(path, json)
             }
             #[cfg(not(windows))]
-            Err(err)
+            {
+                Err(err)
+            }
         }
     }
 }
