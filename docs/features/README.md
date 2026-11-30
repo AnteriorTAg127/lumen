@@ -174,3 +174,4 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 | M49 | 插件日志按会话归属 + 市场多仓库收藏 | `v0.41.0-d18`；`plugin_logs.session_id` 有值、`?sessionId=` 过滤与 `sessions[]` 汇总、CLI `--session`；`plugins.marketRepos` + `/api/plugins/market/repos` 并发探测 + 仓库选择器 |
 | M50 | 0.42.0 | 插件日志按会话汇总（`/logs/sessions`、warn/error 计数、未归属回合单独统计）；收藏源健康巡检（`/market/health`、签名档位、索引过期、`plugin market health`） |
 | M51 | 0.43.0 | 日志时间范围与未归属不截断（`?since=` 严格 RFC3339，orphan 单独聚合不占会话名额）；市场一键升级（`POST /api/plugins/market/upgrade-all`：拓扑序逐个装、单个失败不中断、`dryRun` 只算不装，面板「全部升级 (N)」+ 确认层 + 结果列表，CLI `plugin market upgrade`） |
+| M52 | 0.44.0 | 插件页面受控动作（`[[pages]].actions` 只能指向本插件的只读工具；`POST …/pages/{name}/actions/{tool}`；`lumen:action` 桥与 requestId 配对；成功写 `kind=tool` 审计）；`PluginInfo.warnings` 加载警告通道（每次 scan/reload 重算，`/plugins` 详情与设置页卡片展示） |

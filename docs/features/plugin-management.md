@@ -183,6 +183,34 @@ parent → iframe: {type:'lumen:data', requestId, ok, data}
 所以密钥类配置永远不会进到插件页面里。入口校验也收紧：entry 必须 `.html` 结尾、相对路径、不含 `..`，
 页面最多 8 个、单文件 ≤ 512 KB。
 
+### 页面动作
+
+页面能**读**五个只读键，也能**做**一件小事：调用本插件自己声明的、且 `read_only = true` 的工具。
+声明写在清单里，所以「哪个页面能调哪个工具」在装之前就定死了：
+
+```toml
+[[pages]]
+name = "overview"
+title = "总览"
+entry = "page.html"
+actions = ["hello_greet"]      # 最多 8 个，必须是本插件已声明且 read_only 的工具
+```
+
+- 清单硬错误：动作不存在、工具可写、重复、空名字、超过 `MAX_PAGE_ACTIONS = 8`。文案点名页面与动作，
+  例如 `插件 `hello` 的页面 `overview` 的动作 `hello_write` 不存在或不是只读工具`。
+- 桥新增一条请求：`{type:'lumen:action', requestId, tool, args}` →
+  `{type:'lumen:action-result', requestId, ok, content, isError}`；`requestId` 用于配对（按钮要等结果）。
+  不在该页 `actions` 里的 `tool` 由桥直接回 `ok:false`，不发请求。
+- 宿主侧再挡一次（`PluginHost::call_page_action`）：HTTP 是公开入口，前端不能当边界。
+  成功走 `POST /api/plugins/{id}/pages/{name}/actions/{tool}`，返回 `{content, ok, isError, display?}`
+  （`content` 就是工具返回值文本），**不弹审批**——只读工具本来就不弹；同时写一条审计
+  （`kind=tool`、`action=allow`、`subject=<plugin>:<tool>`、`note=插件页面动作：<page>`、
+  `meta={"source":"page",…}`）。
+- 边界不变：页面仍然拿不到任何会改动磁盘/网络的工具——除非那个工具**本身**声明为只读。
+  也就是说「能改动机器」这件事由工具的作者在清单里签字，页面只能行使已签字的只读部分。
+
+协议细节、错误码与审计字段见 [插件页面动作](plugin-page-actions.md)。
+
 ## 四之四、清单体检：装之前就问一次，但只回答不修
 
 AstrBot 那边踩过的坑很固定：插件作者把 `_conf_schema.json` 写漏一个 `description`、把图标/页面文件忘了打进包，
@@ -226,6 +254,46 @@ AstrBot 那边踩过的坑很固定：插件作者把 `_conf_schema.json` 写漏
 把 wasm 换成 40 MB 的稀疏文件后同一命令退出码 1，`✗ wasm 文件 `hello.wasm` 有 40000000 字节，超过宿主上限 32 MiB，装不上`。
 `POST /api/plugins/validate` 对 `plugins/cfgdemo` 返回 `ok:true` 且只有 warning，对不存在的目录返回 400「目录不存在：…」；
 冒烟里这三条是固定项。
+
+### 加载警告
+
+体检是**站在目录上、手动点一下**才跑；真正装上、加载的那一刻，同样的「说得不对」以前只落进
+`tracing::warn!`（日志里一行，界面看不到）和离线报告的第九条规则里。这既不对称也不够用：
+AstrBot 的配置面板会把「清单声明的和你实际的」摆到用户眼前，用户装完就知道哪儿不对。
+
+所以加载期把这类**不挡加载**的问题收进 `PluginInfo.warnings`（`crates/lumen-plugins/src/host.rs`
+的 `load_warnings`）：插件照样 `loaded`，工具照样注册，只是多一段「它说的和它有出入」的清单。
+
+| 告警 | 判据 | 文案（原文） |
+| --- | --- | --- |
+| 钩子 `kind` 与实际能力不符 | `PluginHookDecl::kind_mismatch()`：声明 `gate`/`notify` 与钩子点推导出来的不一致 | `钩子 `tool.before` 声明 kind = "notify"，但这个点的实际能力是 `gate`（宿主会采纳它的 deny）；改成 "gate" 或删掉这个字段` |
+| `reads` / `writes` 里有未知字段 | `field_errors()`：字段名不在 `HOOK_FIELDS` 里（运行时会被静默裁掉） | `钩子 `tool.before` 的 reads 里有未知字段 `tool.secret`；可用 tool.name / tool.args / …` |
+| `reads` / `writes` 合法但该点读/写不了 | `field_warnings()`：字段名合法，只是超出这个钩子点的能力 | `钩子 `turn.after` 写不了 `turn.note`：turn.after 的返回值被丢弃，改不了任何东西` |
+| 页面 entry 缺失 | `[[pages]]` 的 `entry` 在插件目录里找不到文件 | `页面 `docs` 的 entry `docs.html` 不存在，界面上打不开` |
+| `min_lumen` 比较不了 | 空串，或不是合法 semver（此时 `meets_min_lumen` 放行） | `min_lumen `1.0` 不是合法 semver：没法比较版本，已放行加载` |
+| 目录里有未声明的文件 | 顶层 `.wasm` 名字 != `wasm`，或 `.html` 不在 `pages[].entry` 里 | `目录里有未声明的文件 `hello.old.wasm`：宿主不会加载它，界面里也看不到（打包漏了？删掉或写进清单）` |
+
+三条边界，写清楚免得误读：
+
+- **不是错误。** 致命问题（清单解析失败、wasm 编译失败、缺依赖、缺能力授权）继续走
+  `status = "error"` / `"blocked"` + `lastError`；`warnings` 只装「能加载但说得不对」。
+- **每次重算，不缓存。** 存储层没有这一列，`list()` / `get()` 从落库的 `manifest` JSON 现算
+  （`recompute_warnings`）——所以改了 `plugin.toml` 点一次「重载」，告警跟着变；重启进程也不会
+  拿着上一次的旧值。
+- **运行期的事不算。** 「`turn.before` 声明了 `writes` 但一次都没真写」「wasm panic 的栈」这类只有跑过
+  才知道的问题不进 `warnings`（理由见 [`known-gaps.md`](known-gaps.md)）。
+
+界面上两处展示，一处展开、一处只提示：
+
+| 位置 | 行为 |
+| --- | --- |
+| `web/src/pages/plugins/PluginsPage.tsx` 详情卡 | 错误横幅下方一块「加载警告 N 条」，橙色左边框 + `<ul>`，每条一行；`0` 条时整块不渲染 |
+| `web/src/components/settings/PluginsSettings.tsx` 插件卡 | 状态徽标旁一个橙色小圆点，`title` 里带条数与第一条的摘要；不展开长文，点进 `/plugins` 看全文 |
+
+接口与类型：`GET /api/plugins`、`GET /api/plugins/{id}`、`scan` / `reload` 的返回值都自带该字段，
+`#[serde(default, skip_serializing_if = "Vec::is_empty")]`——**空数组不序列化**，没有告警的插件
+JSON 形状与之前完全一样（详见 [`docs/API.md`](../API.md)）。离线体检（`lumen plugin validate`）仍然保留：
+它比加载多了 `error` 级规则，而且装之前就能跑。
 
 ## 四之五、签名：先验钥匙再验内容
 

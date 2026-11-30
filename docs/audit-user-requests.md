@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.43.0-f20`，`cargo test --workspace` 607 passed、smoke 342 项、e2e 206 项（24 页），
+版本基线：`v0.44.0-g21`，`cargo test --workspace` 613 passed、smoke 347 项、e2e 214 项（26 页），
 Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 
 ## 一、初始目标（m00001）
@@ -203,3 +203,16 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 「插件源多起来以后要能看谁坏了」 | 已交付：`GET /api/plugins/market/health` 汇总 `total/reachable/stale/unsigned/trusted`，每个源带可达性、签名档位（active/retired/untrusted/unverified）、生成时间与是否过期（>7 天）、`entryIssues`；市场面板「巡检全部」渲染健康卡并能直接「选用」该源；CLI `lumen plugin market health [--json]` | 设置页 → 插件 → 市场 → 「巡检全部」；`lumen plugin market health` |
 | 「多监控磁盘」 | `target` 38 G → 清 `incremental` 与 `build/*/*/out` 大产物 → **31 G**（限制 32 G 内） | `du -sh target` |
 | 「子代理是个好东西」 | 本轮两个子代理并行（日志会话视图 / 源健康巡检），我只做 openapi 登记、门禁、e2e 与提交 | `docs/features/README.md` 的 M50 行 |
+
+## 十四、0.44.0 的复核：插件页面能操作了，声明写错能看见
+
+| 你（或文档）提过的点 | 状态 | 证据 |
+| --- | --- | --- |
+| 「AstrBot 的插件能带自己的界面并操作」 | 已交付（**只读边界**） | `[[pages]]` 加 `actions`（≤8，必须是本插件已声明且 `read_only = true` 的工具，违反是清单硬错误）；`POST /api/plugins/{id}/pages/{name}/actions/{tool}`；宿主 `PluginHost::call_page_action` 二次校验；前端桥加 `lumen:action` → `lumen:action-result`（requestId 配对，未声明动作本地拒绝、不发请求）；`plugins/hello/page.html` 的「打个招呼」按钮实测返回 `{"message":"你好，世界！"}`，并落一条 `kind=tool` 审计（`subject=hello:hello_greet`、`note=插件页面动作：overview`、`meta.source=page`）；被拒的调用不留审计 |
+| 「插件清单写错了，界面上根本看不出来」 | 已交付 | `PluginInfo.warnings`（空数组不序列化，老客户端不受影响）；`host.rs` 的 `load_warnings`/`recompute_warnings` 在每次 scan/reload 重算；实测 `warndemo` 两条真实文案（kind 与实际能力不符、`reads` 里有未知字段 `tool.secret`），插件仍 `loaded`；`/plugins` 详情「加载警告 N 条」，设置页卡片加小圆点 |
+| 「插件页面能不能调会改东西的工具」 | **故意不做** | 页面动作只放只读工具；会改磁盘/发网络的工具必须回到对话里走工具审批。理由写在 `docs/features/plugin-page-actions.md`「两层拒绝」 |
+| 「页面动作能不能弹审批」 | 未做 | 审批属于回合 SSE 的生命周期，页面动作是独立 HTTP 请求，没有回合上下文；真要做需要给审批中心加一个「非回合请求」通道（`ApprovalHub` 目前按 `session + message` 索引） |
+| 「e2e 要覆盖新界面」 | 已交付 | 新增 `plugins-page-action`（iframe 内真点按钮 → `#action-status` 以「动作：ok」开头、`#action-output` 非空）与 `plugins-warnings`（warndemo 有 2 条、pagedemo 0 条）两个页组，e2e **214 项 / 26 页**，release 与 debug 各跑两轮全绿 |
+| 「磁盘别炸」 | 达标 | 期间 `target` 峰值 41 G（另两个子代理并行编译），按规则删 `incremental` 与 `build/*/lumen-*/out` 里 >50M 的测试二进制后回到 **15 G**；根分区 153 G 可用 |
+
+本轮门禁：`cargo test --workspace` **613 passed**、release smoke **347/347**、release e2e **214/214（26 页）**、clippy/fmt/tsc/build 全绿、openapi **204 ops / 165 paths**。

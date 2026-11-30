@@ -1134,6 +1134,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 
 `PluginInfo.hooks` 列出清单里声明的钩子名（`tool.before` / `tool.after` / `turn.before` / `turn.after`）；`PluginInfo.hookDetails` 是同一批钩子的声明面 `[{name,title,kind,description,reads,writes,enforced}]`：`kind` 按钩子点推导（只有 `tool.before` 是 `gate`），`reads`/`writes` 取自清单、未声明时是 `[]`，`enforced` 为 `true` 表示声明了 `reads` 或 `writes`、宿主会按声明裁剪载荷 / 写回。两个字段都没有声明时是 `[]`（不是 `null`），老服务端可能只给 `hooks`。字段语义、每个钩子点的真实 payload 与「声明即边界」见 [`docs/features/plugin-hook-contract.md`](features/plugin-hook-contract.md)。
 
+`PluginInfo.warnings` 是加载期的「声明与实际不符」清单（`string[]`）：钩子 `kind` 与钩子点的真实能力不符、`reads`/`writes` 里出现白名单外的字段、清单声明了 `[[pages]]` 但 entry 文件不在、`min_lumen` 比较不了（空串 / 非法 semver，宿主按放行处理）、目录里有未声明的 `.wasm` / `.html`。这些**不是**错误：插件照样 `loaded`、工具照样注册（失败走 `status: "error"` + `lastError`）；每次 scan / reload 都从清单与目录重算，不落库也不缓存；空数组**不序列化**，所以没有告警的插件不带这个键（老客户端读到的 JSON 形状不变）。文案逐条给人读，界面上「加载警告」区块直接列出来。
+
 #### 清单里的 `[[commands]]`
 
 `plugin.toml` 多声明一段，`/hello 世界` 就变成「直接跑工具」的快捷方式：
@@ -2135,6 +2137,14 @@ export interface PluginInfo {
   hooks?: string[];
   /** 同一批钩子的声明面：`kind` 按钩子点推导，`reads`/`writes` 是清单里的声明（可能为空）。旧服务端省略该字段。 */
   hookDetails?: PluginHookDetail[];
+  /**
+   * 加载期的「声明与实际不符」：钩子 `kind` 与真实能力不符、`reads`/`writes` 越界、
+   * 页面入口缺失、`min_lumen` 比较不了、目录里有未声明的文件。
+   *
+   * 这些不是错误（`status` 仍是 `loaded`）：每次 scan / reload 重算，空数组**不序列化**，
+   * 所以没有告警的插件根本没有这个键。旧服务端省略该字段，按 `[]` 处理。
+   */
+  warnings?: string[];
 }
 export interface PluginHookDetail {
   name: string; title: string; kind: 'gate' | 'notify';

@@ -1083,6 +1083,17 @@ entry = "page.html"      # 相对 plugin.toml，必须以 .html 结尾，不许 
 `GET /api/plugins/{id}/pages`（清单）与 `GET /api/plugins/{id}/pages/{name}`（html，带 CSP）。
 `plugins/hello/page.html` 是可跑的示例：它把 `self` / `tools` / `sessions` / `stats` 渲染成四张卡片。
 
+**只读边界**：页面还能「做事」，但只限本插件自己声明的只读工具。清单里给页面写
+`actions = ["hello_greet"]`（最多 8 个），它就能用
+`{type:'lumen:action', requestId, tool, args}` 求宿主执行，宿主回
+`{type:'lumen:action-result', requestId, ok, content, isError}`——`content` 是工具返回值文本，
+`requestId` 用来配对，按钮等结果不会串号。硬约束有三层：清单校验只收 `read_only = true` 的工具
+（写可写工具直接报「不存在或不是只读工具」）；桥对没声明的动作直接回 `ok:false`，不发请求；
+`POST /api/plugins/{id}/pages/{name}/actions/{tool}` 在宿主侧再查一遍页面动作表与只读标记。
+所以**页面拿不到任何会改动磁盘/网络的工具**，除非那个工具本身声明为只读；成功动作写一条
+`kind=tool` 的审计（`subject=<plugin>:<tool>`、`note=插件页面动作：<page>`、`meta.source=page`），
+不弹审批（只读工具本来就不弹）。详见 [插件页面动作](docs/features/plugin-page-actions.md)。
+
 没有浏览器或要打包存档时，命令行也能取页面：
 
 ```bash
@@ -1562,8 +1573,8 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **342 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步、配置字段类型与审计游标、依赖安装计划、配置差异、插件日志与会话归属与时间范围、钩子声明约束、多仓库收藏、市场健康巡检、一键升级），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
-| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 24 页（独立插件页 `/plugins` 与其依赖关系图、聊天页 `/`、`/skills`、`/models`、`/traces`、`/audit`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / **远程插件市场（http 地址）** / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于 / 插件页窄屏（390×844））做 **206 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **347 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步、插件页面动作、配置字段类型与审计游标、依赖安装计划、配置差异、插件日志与会话归属与时间范围、钩子声明约束、多仓库收藏、市场健康巡检、一键升级），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 26 页（独立插件页 `/plugins` 与其依赖关系图、插件页的页面动作桥（iframe 内点按钮 → 宿主代调只读工具）、插件页的加载警告、聊天页 `/`、`/skills`、`/models`、`/traces`、`/audit`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / **远程插件市场（http 地址）** / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于 / 插件页窄屏（390×844））做 **214 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/target-budget.sh` | 构建目录守卫：报告 `target` 总量与 debug/release/incremental/build 分项，`--enforce` 时按「测试二进制副本 → incremental → `cargo clean --profile dev`」回收；`target/release` 永不删。退出码 0 在预算内 / 1 超预算只报告 / 2 回收后仍超 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
@@ -1574,7 +1585,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（342 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（347 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |
