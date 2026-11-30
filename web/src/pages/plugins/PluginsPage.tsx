@@ -28,6 +28,7 @@ import { PluginLogs } from './PluginLogs';
 import { RuntimeLedger } from './RuntimeLedger';
 import { StatsHistory } from './StatsHistory';
 import { HookCallLog } from './HookCallLog';
+import { buildPluginReport, pluginReportFilename, REPORT_LOG_LIMIT } from './report';
 import './plugins.css';
 
 /** 市场索引只在用户读过仓库时才有：本地存过地址就拿一份，用不上就安静地不显示徽标。 */
@@ -79,6 +80,8 @@ export function PluginsPage(): JSX.Element {
   /** 运行时台账只活在宿主内存里：插件清单变动（扫描/启停/卸载）后重取，读不到就当没有记录。 */
   const [stats, setStats] = useState<PluginStats[]>([]);
   const [statsLoading, setStatsLoading] = useState(false);
+  /** 报告里的 Lumen 版本：`/meta` 拿不到就省略那一行，不编造。 */
+  const [lumenVersion, setLumenVersion] = useState<string>();
   /** 按天台账（落库那份）：趋势问题，跟当前进程的累计值不是一回事。 */
   const [historyDays, setHistoryDays] = useState(14);
   const [history, setHistory] = useState<PluginStatsHistory | undefined>();
@@ -114,6 +117,15 @@ export function PluginsPage(): JSX.Element {
       .finally(() => { if (alive) setStatsLoading(false); });
     return () => { alive = false; };
   }, [data]);
+
+  // 版本只用于报告抬头：读不到就静默省略，不挡页面、不弹错。
+  useEffect(() => {
+    let alive = true;
+    api.meta()
+      .then(meta => { if (alive) setLumenVersion(meta.version); })
+      .catch(() => { if (alive) setLumenVersion(undefined); });
+    return () => { alive = false; };
+  }, []);
 
   // 按天台账跟着「选中的插件 + 窗口 + 清单变动」走：换插件就换那份趋势，读不到就当没落过库。
   useEffect(() => {
@@ -276,7 +288,8 @@ export function PluginsPage(): JSX.Element {
       <div className="plugins-main">
         {!data && !error && <div className="plugins-card plugins-skeleton" aria-busy="true" aria-label="正在加载插件"><span/><span/><span/></div>}
         {selected && <>
-          <PluginDetail key={selected.id} plugin={selected} versions={versions} busy={action.busy}
+          <PluginDetail key={selected.id} plugin={selected} plugins={plugins} versions={versions}
+            stats={stats.find(row => row.id === selected.id)} lumenVersion={lumenVersion} busy={action.busy}
             grants={grants[selected.id]} onGrant={(capability, grant) => setGrant(selected, capability, grant)}
             onToggle={enabled => toggle(selected, enabled)} onRemove={() => { removal.clear(); setRemoving(selected); }}/>
           <PermissionAudit plugins={plugins} selectedId={selected.id}/>
@@ -313,11 +326,16 @@ export function PluginsPage(): JSX.Element {
 }
 
 /** 右侧详情：概览 + 工具 + 钩子 + 页面 + 配置（含历史版本）+ 依赖。 */
-function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRemove }: {
+function PluginDetail({ plugin, plugins, versions, busy, grants, stats, lumenVersion, onGrant, onToggle, onRemove }: {
   plugin: PluginInfo;
+  plugins: PluginInfo[];
   versions: Record<string, string>;
   busy: boolean;
   grants?: PluginGrants;
+  /** 当前进程的运行时台账：报告里原样抄一份。 */
+  stats?: PluginStats;
+  /** `/meta` 里的宿主版本：拿不到就省略报告里那一行。 */
+  lumenVersion?: string;
   onGrant: (capability: string, grant: boolean) => void;
   onToggle: (enabled: boolean) => void;
   onRemove: () => void;
@@ -329,6 +347,10 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
   const [trialPoint, setTrialPoint] = useState('');
   const [trial, setTrial] = useState<PluginHookTryResult>();
   const [trialError, setTrialError] = useState('');
+  /** 导出报告的瞬时反馈：成功只留 3 秒，别一直占着详情头。 */
+  const [reportBusy, setReportBusy] = useState(false);
+  const [reportNotice, setReportNotice] = useState('');
+  const reportTimer = useRef<number>();
   // 试跑载荷：默认 / 手填 JSON / 当前会话里的真实调用（三选一，面板自己管状态）。
   const payload = useHookPayload();
 
@@ -363,6 +385,47 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
     finally { setTrialPoint(''); }
   };
 
+  // 提示只活 3 秒：卸载时把计时器收掉，免得留一个悬着的 setState。
+  useEffect(() => () => { if (reportTimer.current) window.clearTimeout(reportTimer.current); }, []);
+
+  /** 导出报告：配置 / 日志 / 页面按需现取，其余用页面已有的视图拼。 */
+  const exportReport = async () => {
+    if (reportBusy) return;
+    setReportBusy(true);
+    const flash = (text: string) => {
+      setReportNotice(text);
+      if (reportTimer.current) window.clearTimeout(reportTimer.current);
+      reportTimer.current = window.setTimeout(() => setReportNotice(''), 3000);
+    };
+    try {
+      const [config, logList, pageView] = await Promise.all([
+        api.pluginConfig(plugin.id).catch(() => undefined),
+        api.pluginLogs(plugin.id, REPORT_LOG_LIMIT).catch(() => undefined),
+        // blocked / error 的插件宿主不服务页面（409），这时退回清单里声明的 [[pages]]。
+        plugin.status === 'loaded'
+          ? api.pluginPages(plugin.id).catch(() => undefined)
+          : Promise.resolve(undefined),
+      ]);
+      const markdown = buildPluginReport({
+        plugin, plugins, config, logs: logList,
+        pages: pageView?.pages ?? pages,
+        grants, stats, lumenVersion,
+      });
+      const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = pluginReportFilename(plugin.id);
+      link.click();
+      URL.revokeObjectURL(url);
+      flash('已导出报告');
+    } catch (cause) {
+      flash(`导出失败：${errorMessage(cause)}`);
+    } finally {
+      setReportBusy(false);
+    }
+  };
+
   return <article className="plugins-card plugins-detail" aria-label={`${plugin.name} 详情`}>
     <header className="plugins-detail-head">
       <div className="plugins-detail-title">
@@ -370,10 +433,14 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
         <p>{plugin.description ?? '这个插件没有写描述。'}</p>
       </div>
       <div className="plugins-detail-actions">
+        {reportNotice && <span className="plugins-report-notice" role="status" aria-live="polite">{reportNotice}</span>}
         <label className="plugins-switch">
           <input type="checkbox" checked={plugin.enabled} disabled={busy} onChange={event => onToggle(event.target.checked)} aria-label={`启用 ${plugin.name}`}/>
           {plugin.enabled ? '已启用' : '已停用'}
         </label>
+        <button type="button" className="button secondary" disabled={busy || reportBusy}
+          title="导出 Markdown 状态报告（配置里的密钥会脱敏）" aria-label={`导出 ${plugin.name} 的状态报告`}
+          onClick={() => void exportReport()}><Download size={15}/> 导出报告</button>
         <button type="button" className="plugins-icon-button is-danger" disabled={busy} aria-label={`卸载 ${plugin.name}`} title="卸载插件" onClick={onRemove}><Trash2 size={15}/></button>
       </div>
     </header>

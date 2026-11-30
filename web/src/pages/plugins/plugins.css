@@ -108,6 +108,8 @@
 .plugins-detail-title h2 code { color: var(--muted); font-size: 11.5px; font-weight: 500; }
 .plugins-detail-title p { margin: 5px 0 0; max-width: 66ch; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
 .plugins-detail-actions { display: flex; align-items: center; gap: 8px; }
+/* 导出报告的瞬时反馈：3 秒后自己消失，不挤占详情头的常驻空间。 */
+.plugins-report-notice { color: var(--green); font-size: 11.5px; white-space: nowrap; }
 .plugins-switch {
   display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px;
   border: 1px solid var(--line); background: var(--field); color: var(--body); font-size: 11.5px; white-space: nowrap;

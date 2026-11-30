@@ -1028,6 +1028,12 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const current = [...document.querySelectorAll('a[aria-current="page"]')].map(clean).filter(text => text.includes('插件'));
       add('侧栏「插件」入口 aria-current=page', current.length === 1 && current[0] === '插件',
         current.join(' / ') || '没有 aria-current 的插件入口');
+
+      // ⑨ 导出报告：按钮在详情头右上角，选中插件时必须可用（下载行为留给 after 钩子验证）。
+      const reportButton = demoDetail ? [...demoDetail.querySelectorAll('.plugins-detail-actions button')]
+        .find(node => ((node.textContent) || '').includes('导出报告')) : null;
+      add('详情区有「导出报告」按钮且可用', !!reportButton && !reportButton.disabled,
+        reportButton ? (reportButton.disabled ? '按钮 disabled' : '可点') : '没找到按钮');
       return { checks };
     })()`,
     // ⑧ 后半 + 夹具收尾：
@@ -1035,9 +1041,31 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     //     跑完必须卸载，否则设置页「示例页面」按钮的全局查找会可能点到 hello，市场组也会看到「重新安装」；
     //   · 然后整页跳到 /settings，点「插件」tab 的「打开插件页 →」指路链接，断言 pushState 后 pathname === '/plugins'。
     // 没有任何固定 sleep：每一步都轮询 DOM 状态，最多 25 秒。
-    after: async ({ cdp }) => {
+    after: async ({ cdp, downloads, behaviorError }) => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+
+      // 导出报告是浏览器级下载：DOM 只留一句「已导出报告」，真正的证据是建议文件名。
+      // 必须放在卸载 hello / 跳设置页之前——那两步会把详情卡换掉。
+      const mark = downloads.length;
+      const reportDeadline = Date.now() + 8000;
+      let reportClicked = false;
+      let reportDownload;
+      while (Date.now() < reportDeadline) {
+        if (!reportClicked) {
+          try { reportClicked = (await clickButtonContaining(cdp, '导出报告')) === true; } catch { /* 下一轮再试 */ }
+        }
+        reportDownload = downloads.slice(mark)
+          .find(item => /^lumen-plugin-.+\.md$/.test(item.suggestedFilename ?? ''));
+        if (reportDownload) break;
+        await sleep(120);
+      }
+      const reportNotice = !!reportDownload
+        && await evaluate(cdp, "(document.body.innerText || '').includes('已导出报告')");
+      add('点「导出报告」触发浏览器下载（lumen-plugin-*.md）', !!reportDownload,
+        reportDownload
+          ? `${reportDownload.suggestedFilename}${reportNotice ? ' · 页面提示「已导出报告」' : ''}`
+          : (behaviorError || (reportClicked ? '8 秒内没有 Browser.downloadWillBegin' : '没有可点的「导出报告」按钮')));
 
       let removed = false;
       let removeDetail = '';
