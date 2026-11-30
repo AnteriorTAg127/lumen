@@ -1,2 +1,6 @@
+# pnpm 12：即使不是 monorepo，也必须给 packages（否则 install 直接报
+# 「packages field missing or empty」）；允许构建的依赖写在这里。
+packages:
+  - "."
 allowBuilds:
   esbuild: true
