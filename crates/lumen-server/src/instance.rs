@@ -428,18 +428,12 @@ impl InstanceLock {
                     #[cfg(not(unix))]
                     {
                         if let Some(claim) = try_takeover(&lock_path)? {
-                            let snapshot = claim.read_settled();
-                            if !claim.still_linked() {
-                                drop(claim);
-                                continue;
-                            }
-                            return match snapshot {
-                                Snapshot::Record(held) if holder_alive(&held) => {
-                                    drop(claim);
-                                    Err(AcquireError::busy_holder(&held))
-                                }
+                            // 报什么、写什么，判据都是**删之前**读到的那份 `observed`：
+                            // 删完再读只会读到我们自己刚建的空文件，接管就退化成「首次取得」，
+                            // 日志里那行「接管了 pid …」也就丢了（Windows 上正是这么漏的）。
+                            return match &observed {
                                 Snapshot::Record(held) => {
-                                    tracing::warn!("{}", takeover_note(&held));
+                                    tracing::warn!("{}", takeover_note(held));
                                     claim.finish(record, "已接管数据目录锁")
                                 }
                                 Snapshot::Missing | Snapshot::Corrupt => {
