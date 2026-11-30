@@ -684,6 +684,46 @@ composer 的补全很克制：输入框以 `/` 开头且**还没打空格**时�
 `lumen-server` 复用同一条 `plugins_bridge::new`。细节、v8 迁移的 SQL 与「为什么不放在安装期」
 写在 [`plugin-capability-grants.md`](plugin-capability-grants.md)。
 
+## 四之十二、待确认动作：宿主看得见，也能撤回
+
+页面动作的确认权原来只长在 iframe 里：插件页面调一个可写工具 → 宿主回 202 + `approvalId`，
+那条确认条渲染在页面自己身上。可令牌挂在**宿主内存**里，页面只是一块 `sandbox="allow-scripts"`
+的 iframe：换了标签、关了浮层、页面脚本崩了，那条令牌就变成了没人管的东西——用户在别的地方
+完全看不出「有个可写动作正卡着」。
+
+所以把账本挪了一半出来：
+
+| 接口 | 作用 |
+| --- | --- |
+| `GET /api/plugins/page-actions/pending` | `{ttlMs, max, items:[{id, plugin, page, tool, sessionId, ageMs, remainingMs}]}`，最老的排在最前 |
+| `POST /api/plugins/page-actions/{id}/cancel` | body 可选 `{note}`；成功 `{ok:true, id, cancelled:true}` |
+
+**令牌 TTL 120 秒**（`PAGE_APPROVAL_TTL`，同值以 `ttlMs` 回给前端做倒计时），内存里最多留 50 条
+（`PAGE_APPROVAL_MAX`）。令牌一次性：允许、取消、过期、归属不匹配都会消耗它，`confirm` 再点一次是 400。
+
+**为什么 GET 不清过期项**：清理只在 202 与 confirm 这两条路径上做，读接口纯粹是「看一眼」。
+要是 GET 顺手把过期项删了，同一条令牌在两次读之间会时有时无，前端那个倒计时就没法解释自己
+看到的数字；更糟的是 15 秒一次的轮询会把用户本该看见的「这条已经过期了」直接抹掉。读不做写：
+过期的条目照旧留在 `items` 里，`remainingMs` 给 0，由界面自己淡化。
+
+**取消写审计**：`kind=tool`、`subject=<plugin>:<tool>`、`action=deny`、`note=插件页面动作：<page>（已取消）`
+（带自定义 note 时接 ` · ` 后缀），`meta={source:"page", approvalId, plugin, page}`，会话归属照抄令牌。
+撤回和在 iframe 里点取消落的是同一张审计表，事后按「插件页面动作」查能一起看到。不存在的 id 是
+404「确认号不存在或已处理」，已过期是 410「确认号已过期」——两种都不写审计：什么都没发生的事
+不该在账上留一行。
+
+**iframe 无权确认**：页面里那条确认条仍然要用户点，但它只是宿主渲染的一块界面——消息桥只放行
+只读调用和「首发 202」，页面自己既列不出队列，也拿不到别的令牌的 id。撤回只从宿主页面发起：
+`/api/plugins/page-actions/{id}/cancel` 不在 iframe 的 postMessage 通道上，只能由宿主界面
+（`PluginsPage` 的「待确认的动作」横幅）带着会话令牌调。换句话说，把确认权收回来不是给 iframe
+多加一个按钮，而是把入口搬到 iframe 外面。
+
+前端这边：横幅 15 秒轮询一次（页面隐藏或卸载就停），倒计时每秒本地递减、归零自动重拉；
+拉取失败一律静默——它是旁路，不该用错误打断用户手里的事。取消成功提示「已取消，这条确认号作废」，
+列表随之变空且之前确实有条目时再补一句「已无待确认动作」。
+`crates/lumen-api/tests/page_action_pending.rs` 三个用例钉住这三件事：202 之后列表里有它、
+撤回之后列表干净且审计多一行 deny、不存在/过期分别 404/410。
+
 ## 四之二、市场：装了才校验已经太晚
 
 仓库 = 一个含 `index.json` 的目录，条目里带 `sha256`、`min_lumen`、权限与工具清单。

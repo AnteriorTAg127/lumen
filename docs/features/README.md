@@ -182,3 +182,4 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 首次使用与接入提供商、内置工具与审批、插件清单与 ABI（含沙箱上限）、上下文折叠与提示词缓存、记忆抽取速查、
 MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档里，这里只做检索入口。
 | M53 | 0.45.0 | 插件页面动作的两步确认：`[[pages]].confirm` 声明必须确认的非只读动作；首发 202 + approvalId（不执行），`/confirm` 才执行；令牌一次性 / 120 秒 / 归属校验；确认与否都进审计 |
+| M54 | 0.46.0 | 插件运行时台账（`/api/plugins/stats`、`/{id}/stats`、`/stats/reset`：调用/失败/钩子/拒绝/超时/平均/最长与最近一次错误，只在宿主内存里；插件页表格 + `lumen plugin stats`）；页面动作待确认上提（`/plugins/page-actions/pending` 与 `/{id}/cancel`：宿主页横幅、倒计时、撤回写 deny 审计） |

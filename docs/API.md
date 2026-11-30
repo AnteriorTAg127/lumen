@@ -1287,6 +1287,25 @@ CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <nam
 ```
 
 
+### 插件运行时台账
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/plugins/stats` | 每个插件的调用 / 失败 / 钩子 / 拒绝 / 超时次数与最近一次错误（宿主机内存，重启清零；没跑过的插件不出现） |
+| GET | `/api/plugins/{id}/stats` | 单个插件的台账；没有记录 → 404 |
+| POST | `/api/plugins/{id}/stats/reset` | 清零一个插件（幂等，不动插件自己写的日志） |
+
+字段：`id / calls / failures / hookRuns / hookDenials / timeouts / avgMs / maxMs / lastError / lastErrorAt / lastCallAt`。
+
+### 插件页面动作的待确认
+
+`[[pages]].confirm` 里的非只读动作首发只发令牌（202），需要宿主界面确认；下面两条让宿主能看见并撤回：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/plugins/page-actions/pending` | `{ ttlMs, max, items[] }`，按发起时间升序，`remainingMs` 归零表示已过期但尚未清理 |
+| POST | `/api/plugins/page-actions/{id}/cancel` | 撤回：作废令牌并写一条 `deny` 审计（`meta.source = "page"`）；不存在 404，过期 410 |
+
 ### Tools
 
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
