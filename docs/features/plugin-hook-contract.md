@@ -307,3 +307,82 @@ hello · tool.before
   文档只能解释，改语义会破坏既有插件。
 - `reads` 白名单（8 个字段）里没有 `assistantPreview`：`turn.after` 拿得到回复预览，
   却没法在清单里声明出来，只能声明 `session.id`。要补就得扩白名单，属于另一轮的事。
+- 钩子调用记录（下一节）看不到三种情况：订阅者列表为空（`hook_subscribers` 为空时宿主根本不调用，
+  自然没有记录，所以「装了钩子但一直没触发」和「钩子点没人订阅」在界面上都是空表）；
+  没有 tokio 上下文的同步路径（`invoke` 的直调分支，见 `hooks.rs`）不会套 5 s 超时，
+  所以那里永远出不了 `timeout` 行，只有 `allow` / `deny` / `error`；
+  多个插件订阅同一个点时，`tool.before` 一旦有人 `deny` 就短路返回，排在后面的插件
+  这一轮根本没被调用——记录里没有它们，是正常的，不是漏记。
+
+## 运行时证据：最近 500 次钩子调用
+
+0.47.0 起，宿主在自己的内存里留一份**逐条**的钩子调用记录，回答「上一次回调到底看到了什么、
+拦没拦、花多久」。这是契约的执行面：清单说「我订阅了 `tool.before`」，这里才能证明它真的被叫过。
+
+- `GET /api/plugins/{id}/hook-log?point=tool.before&limit=50` →
+  `{ plugin, items: [...], capacity: 500 }`，`items` **倒序**（最新在前）；`limit` 省略按 50，
+  clamp 到 1–200；`point` 省略等于不筛，给了非法值回 400
+  「未知钩子点 `x`；可用 tool.before / tool.after / turn.before / turn.after」。
+- `DELETE /api/plugins/{id}/hook-log` → `{ id, cleared: n }`。**幂等**：本来就没有记录也回 200 与
+  `cleared: 0`，不校验插件是否存在（和运行时台账的清零同口径）。
+- 每条记录长这样（字段名与 HTTP 一致，`micros` 是微秒，`ms` 是宿主顺手换算的毫秒）：
+
+  ```json
+  {
+    "id": 6,
+    "plugin": "hookdemo",
+    "point": "tool.before",
+    "verdict": "deny",
+    "micros": 702,
+    "ms": 0.7,
+    "at": "2026-11-30T16:15:31.034Z",
+    "sessionId": "s_de8efd870d524aa8961e8ba156917e4f",
+    "tool": "time_now",
+    "note": "这个目录不许写（演示：钩子调用记录）",
+    "payloadKeys": ["hook", "sessionId", "tool"],
+    "payloadBytes": 89
+  }
+  ```
+
+  `payloadKeys` 里只有三个键，正是因为这份清单声明了 `reads = ["tool.name", "session.id"]`：
+  真实回合里 `arguments` 被裁掉了，插件只看到工具名，记录里也就只有工具名。
+  注意「试跑」（`POST /api/plugins/{id}/hooks/{point}/try`）走的是另一条路——它把取样到的
+  载荷**原样**交给插件，不套 `reads` 裁剪，所以试跑产生的记录会多出 `arguments` / `result`
+  这类键。想知道真实回合到底给了什么，看回合里跑出来的那几条。
+
+### 只存形状，不存内容
+
+`payloadKeys` 是**裁剪之后**真正交给插件的 payload 顶层键（排序去重），`payloadBytes` 是它的 JSON
+字节数——**载荷内容一个字都不留**。理由不是节省内存，是隐私：`tool.before` 的 `arguments`
+是模型挑的参数（可能含路径、正文、密钥），`tool.after` 的 `result.preview`、
+`turn.before` 的 `userText`、`turn.after` 的 `assistantPreview` 都是用户原文。
+把这些留在宿主内存里再经由 HTTP 回给页面，等于给「钩子记录」开了一个读对话内容的旁路。
+
+所以界面上只能看到「它拿到了 `arguments` 与 `tool`，共 96 字节」。想知道内容，走插件自己的日志
+（`GET /api/plugins/{id}/logs`，那是插件主动写下来的东西，作者自己负责），或者用试跑面板重放一份。
+
+### 环形缓冲 500 条，重启清零
+
+- 上限 `HOOK_LOG_CAP = 500` 条（`crates/lumen-plugins/src/hook_log.rs`），满了丢**最旧**的。
+  按一天几百次回调算，这就是「最近一段时间」，不是全量审计——要全量得插件自己写日志。
+- 只在宿主进程内存里：重启清零，也不进库、不进导出包。和运行时台账（`/plugins/stats`）一样是
+  「这个进程的现场」，不是历史。
+- 只在**真正调用插件**时记一条：`hook_subscribers` 为空不记，所以「装了钩子但还没被触发」时
+  列表是空的——这是正常状态，不是接口坏了。
+
+### `verdict` 的四种取值
+
+| verdict | 含义 | `note` 里放什么 |
+| --- | --- | --- |
+| `allow` | 插件返回了非 `deny` 的结果（或返回值被忽略的点正常返回） | 空 |
+| `deny` | 插件返回 `{"action":"deny"}`（只认这一个值），工具调用被否决 | 插件的 `reason`，**截 200 字符** |
+| `error` | 插件 trap、返回的不是 JSON 对象、ABI 出来非零、调用线程挂了 | 错误摘要，**截 200 字符** |
+| `timeout` | 钩子 5 s 没返回，宿主放弃等待并按放行继续 | 固定文案「钩子 5s 内没有返回，宿主放弃等待并按放行继续」 |
+
+`timeout` 和 `error` 分开记，是因为两者对插件作者的含义完全不同：`error` 是插件自己写坏了
+（trap、返回垃圾），暂停在这个插件；`timeout` 是插件太慢或被死循环卡住，宿主已经**不再等它**，
+本轮按放行继续，但那条 wasm 线程还在后台跑——它之后就算跑完了也不会再补一条记录
+（记录靠一次性票据认领，超时分支先领走了，所以不会像运行时台账那样被记两次）。
+
+`note` 截断是硬规则：`reason` 来自插件，长度不受宿主控制，一条几万字符的理由会把整张表撑坏，
+也会把别的记录挤出内存。200 字符足够说清「为什么不许」，剩下的建议插件写进自己的日志。

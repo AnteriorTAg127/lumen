@@ -724,6 +724,49 @@ composer 的补全很克制：输入框以 `/` 开头且**还没打空格**时�
 `crates/lumen-api/tests/page_action_pending.rs` 三个用例钉住这三件事：202 之后列表里有它、
 撤回之后列表干净且审计多一行 deny、不存在/过期分别 404/410。
 
+## 四之十三、台账按天留存：重启也不丢趋势
+
+运行时台账原来只有一份：`StatsRegistry` 里的 `Mutex<BTreeMap<插件, PluginStats>>`。它回答的是
+「**这个进程**跑成什么样」——重启清零、没有历史，「昨天谁崩了多少次」在重启后就查不到了。把整份
+台账定期序列化也不对：总计数会重复写，清零又会被下一次快照写回来。
+
+所以分工是两份数据、两个问题：
+
+| 数据 | 位置 | 生命周期 | 回答的问题 |
+| --- | --- | --- | --- |
+| 累计台账 | `StatsRegistry` 内存 | 进程内，`reset()` 清零 | 现在谁慢、谁错、谁被钩子拦了 |
+| 按天台账 | `plugin_stats_daily` 表 | 落库，保留 90 天 | 昨天/上周的趋势，重启后仍在 |
+
+**增量而不是快照**：`StatsRegistry::take_delta()` 返回「当前 − 已持久化」的差，并把游标
+（`persisted`）推进到当前值。宿主每 60 秒取一次增量，逐插件写一行 `(plugin_id, day)`；
+周期里没有流量就什么都不写。`reset()` 会把游标一起清掉——否则清零后第一次 flush 会算出负差，
+被 `saturating_sub` 压成 0，插件就像「从来没跑过」一样再也不进按天表。
+
+**写入口只有一处**：`crates/lumen-server/src/main.rs` 的 `spawn_stats_flush` 在 tokio 运行时里
+起后台任务，`interval(60s)` 的第一个 tick 立即执行，所以启动后不用等一分钟就有数据；每 24 小时
+顺手 `prune_plugin_stats_daily(90)`。落库失败只 `warn!`，不影响 HTTP 服务，也不阻塞启动。
+
+- `LUMEN_STATS_FLUSH_SECS=2`：测试/演示用的短周期；
+- `LUMEN_STATS_FLUSH_SECS=0`：**关闭**按天留存，退回纯内存台账（重启清零）；
+- 不设或非整数：默认 60 秒（非整数会留一条 warning）。
+
+**累加语义**：同一天多次 flush 是 `INSERT … ON CONFLICT(plugin_id, day) DO UPDATE`，计数列
+`calls/failures/hook_runs/hook_denials/timeouts/total_micros` 相加；`max_micros` 取
+`MAX(旧, 新)`（一天里最慢的那次不能被后来的快调用拉低）；`last_error` 用
+`COALESCE(excluded.last_error, last_error)`——这一轮没出错就保留当天最近一次错误原文，
+`updated_at` 总是取本轮时间。日期统一是 UTC 的 `YYYY-MM-DD`（`chrono::Utc`），跨时区不会把
+「今天」算错，但也就意味着界面上的一天以 UTC 零点为界。
+
+**读接口**：`GET /api/plugins/stats/history?days=14&plugin=hello` 与
+`GET /api/plugins/{id}/stats/history?days=14`，返回 `{days, rows}`，行按 `day` 升序、同天按
+`pluginId` 升序；`days` 夹在 1..90（传 0 或 999 都只是夹取，不报错），`plugin` 省略/空白表示全部。
+`avgMs` 的分母是 `calls + hookRuns`，与内存台账同口径。前端 `StatsHistory` 组件按天分组、
+最近的在上，7/14/30 天三个 chip 换窗口。
+
+**边界**：一个数据目录只该有一个宿主进程——两个进程各自持有内存台账，各自 flush，按天表会被
+双计（表本身不会写坏，只是数字偏大）。另外增量是「取出即推进」，某一条 upsert 失败时这一轮的
+那份差就丢了（只留 warning）；按天表是趋势视图，不承担审计职责，审计走 `plugin_audit`。
+
 ## 四之二、市场：装了才校验已经太晚
 
 仓库 = 一个含 `index.json` 的目录，条目里带 `sha256`、`min_lumen`、权限与工具清单。

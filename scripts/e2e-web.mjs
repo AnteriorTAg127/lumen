@@ -683,6 +683,83 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     })()`,
   },
   {
+    // 运行时证据：台账（内存累计 + 按天留存）与钩子调用记录。这三块都是 0.46/0.47 新增的，
+    // 断言只钉「宿主有没有把这三份视图渲染出来、结构对不对」，不依赖具体流量数字。
+    key: 'plugins-runtime',
+    url: `/plugins?plugin=${keys.pagePlugin}`,
+    title: '插件页 · 运行时证据（台账 / 按天台账 / 钩子调用记录）',
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const ledger = document.querySelector('.runtime-ledger');
+      add('运行时台账表格存在', !!ledger);
+      if (ledger) {
+        const head = [...ledger.querySelectorAll('th, [role=columnheader]')].map(clean).join('|');
+        add('台账表头含「调用 / 失败 / 钩子」', ['调用', '失败', '钩子'].every(word => head.includes(word)), head.slice(0, 80));
+        add('台账有清零入口', !!ledger.querySelector('button'));
+      }
+      const history = document.querySelector('.stats-history');
+      add('按天台账卡片存在', !!history);
+      if (history) {
+        const chips = [...history.querySelectorAll('.stats-history-chip')].map(clean);
+        add('按天台账有三个窗口 chip', chips.length === 3, chips.join('/'));
+        const hasTable = !!history.querySelector('.stats-history-table');
+        const hasEmpty = /还没有落库记录|正在读/.test(clean(history));
+        add('按天台账要么给表要么给明确空态', hasTable || hasEmpty, hasTable ? 'table' : clean(history).slice(0, 60));
+      }
+      const hookLog = document.querySelector('.hook-log');
+      add('钩子调用记录存在', !!hookLog);
+      if (hookLog) {
+        add('钩子记录标题与说明齐全', clean(hookLog).includes('调用记录') && /只记形状|不存/.test(clean(hookLog)));
+        const empty = !!hookLog.querySelector('.hook-log-empty');
+        const table = !!hookLog.querySelector('.hook-log-table');
+        add('钩子记录要么给表要么给空态', empty || table, empty ? 'empty' : 'table');
+        add('钩子记录有刷新与清空按钮',
+          !!hookLog.querySelector('[aria-label="刷新钩子调用记录"]') && !!hookLog.querySelector('[aria-label="清空钩子调用记录"]'));
+      }
+      return { checks };
+    })()`,
+  },
+  {
+    // 技能页窄屏：竖屏手机上左清单 + 右编辑器要让位成上下堆叠，且不能横向溢出。
+    // 断言只看布局事实（有没有溢出、两块是否都还在、编辑器是否够高），不看具体技能内容。
+    key: 'skills-narrow',
+    path: '/skills',
+    title: '技能页 · 窄屏（390×844）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 20000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const box = node => node ? node.getBoundingClientRect() : null;
+      add('技能页骨架存在', !!document.querySelector('.skills-page'));
+      add('视口确实被压到 390 宽', window.innerWidth <= 420, 'innerWidth=' + window.innerWidth);
+      const doc = document.documentElement;
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        doc.scrollWidth <= window.innerWidth + 2, 'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      const list = document.querySelector('.skills-list');
+      const main = document.querySelector('.skills-main');
+      add('清单与编辑器都渲染了', !!list && !!main);
+      const lb = box(list); const mb = box(main);
+      if (lb && mb) {
+        const stacked = mb.top >= lb.bottom - 4 || mb.left <= lb.left + 4;
+        add('窄屏下清单与编辑器纵向堆叠', stacked,
+          'list=' + Math.round(lb.top) + '/' + Math.round(lb.bottom) + ' · main=' + Math.round(mb.left) + '/' + Math.round(mb.top));
+        add('编辑器有可用高度（> 260）', mb.height > 260, 'height=' + Math.round(mb.height));
+      } else {
+        add('窄屏下清单与编辑器纵向堆叠', false, '缺少 list 或 main');
+        add('编辑器有可用高度（> 260）', false, '缺少 list 或 main');
+      }
+      const items = [...document.querySelectorAll('.skills-item:not(.is-ghost)')];
+      add('清单条目可点（至少一条）', items.length >= 1, 'items=' + items.length);
+      if (items[0] && !document.querySelector('.skills-item.is-active')) items[0].click();
+      add('编辑器里有正文区域', !!document.querySelector('.skills-main textarea, .skills-main .skills-editor'));
+      return { checks };
+    })()`,
+  },
+  {
     // 页面动作桥（/plugins 的插件页 iframe）：pagedemo 的 overview 页声明了 actions = ["hello_greet"]，
     // iframe 里点「打个招呼」→ postMessage(lumen:action) → 宿主代调只读工具 → 回 lumen:action-result。
     // iframe 是 sandbox="allow-scripts" 的不透明源，宿主 JS 读不到它的 document；

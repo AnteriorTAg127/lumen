@@ -1294,8 +1294,25 @@ CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <nam
 | GET | `/api/plugins/stats` | 每个插件的调用 / 失败 / 钩子 / 拒绝 / 超时次数与最近一次错误（宿主机内存，重启清零；没跑过的插件不出现） |
 | GET | `/api/plugins/{id}/stats` | 单个插件的台账；没有记录 → 404 |
 | POST | `/api/plugins/{id}/stats/reset` | 清零一个插件（幂等，不动插件自己写的日志） |
+| GET | `/api/plugins/stats/history?days=14&plugin=hello` | 按天台账：最近 `days` 天（夹在 1..90，默认 14），按 `day` 升序 / 同天按插件升序；`plugin` 省略或空白表示全部 |
+| GET | `/api/plugins/{id}/stats/history?days=14` | 单个插件的按天台账，形状同上 |
 
 字段：`id / calls / failures / hookRuns / hookDenials / timeouts / avgMs / maxMs / lastError / lastErrorAt / lastCallAt`。
+
+历史接口返回 `{days, rows:[{pluginId, day, calls, failures, hookRuns, hookDenials, timeouts, avgMs, maxMs, lastError, updatedAt}]}`：
+`day` 是 UTC 日期 `YYYY-MM-DD`；`avgMs` 的分母是 `calls + hookRuns`（两位小数）；`days` 回的是**夹取之后**
+实际生效的窗口（传 0 → 1，传 999 → 90），不会因为越界报错。
+
+**存储**：历史读的是迁移 v11 建的 `plugin_stats_daily` 表，主键 `(plugin_id, day)`，列
+`calls / failures / hook_runs / hook_denials / timeouts / total_micros / max_micros / last_error / updated_at`
+（外加上面没有的 `total_micros`，用来重算平均）。宿主每 60 秒把内存台账的**增量**写进来，所以：
+
+- 同一天多次写入是**累加**（`ON CONFLICT … DO UPDATE` 把各计数相加），不是覆盖；
+- `max_micros` 取当天最大（`MAX(旧, 新)`），不会被后来的快调用拉低；
+- `last_error` 取当天最近一次非空错误（`COALESCE(excluded.last_error, last_error)`）；
+- 保留 90 天，宿主每 24 小时修剪一次更早的行；`LUMEN_STATS_FLUSH_SECS=0` 关闭落库（`2` 之类可缩短周期，方便演示/测试）。
+
+清了内存台账（`/stats/reset`）不会删历史行：两者是「当前进程」与「按天趋势」两件事。
 
 ### 插件页面动作的待确认
 

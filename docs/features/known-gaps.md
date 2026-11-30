@@ -57,5 +57,5 @@
 | --- | --- |
 | Rust 单元/集成 | `cargo test --workspace` 617 passed（0.45.0） |
 | API 冒烟 | `scripts/smoke.sh` 351 项，跑真实二进制（debug 或 release） |
-| 浏览器 e2e | `scripts/e2e-web.sh` 214 项 / 26 页，headless Chromium 走 CDP |
+| 浏览器 e2e | `scripts/e2e-web.sh` 234 项 / 28 页，headless Chromium 走 CDP |
 | 未覆盖 | Windows 只有交叉编译验证，没有真机跑测；插件页面已覆盖 390×844 窄屏（0.38.0 起） |

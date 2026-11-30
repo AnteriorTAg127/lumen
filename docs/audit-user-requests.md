@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.46.0-i23`，`cargo test --workspace` 637 passed、smoke 354 项、e2e 214 项（26 页），
+版本基线：`v0.47.0-j24`，`cargo test --workspace` 657 passed、smoke 354 项、e2e 234 项（28 页），
 Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 
 ## 一、初始目标（m00001）
@@ -223,6 +223,30 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | --- | --- | --- |
 | 插件页面能操作，但不能悄悄改机器（0.44 遗留） | 已交付 | `[[pages]].confirm` 声明必须确认的子集（非只读工具漏写即清单错误）；首发 `POST …/actions/{tool}` 对需确认的动作返回 **202 + approvalId** 且**不执行**；`POST …/actions/{tool}/confirm {approvalId, approve}` 才真跑，令牌**一次性 / 120 秒 / 最多 50 条 / 校验插件-页面-工具归属**；确认与否都写审计（`note` 区分「已确认」「已取消」） |
 | 前端确认层由宿主自己渲染 | 已交付 | `PluginPage.tsx` 内联确认条（不把令牌交给 iframe）；`lumen:action` → 202 → 用户点「确认执行」→ `lumen:action-result` |
-| 门禁 | 绿 | `cargo test --workspace` **637 passed**、release smoke **354/354**、release e2e **214/214（26 页）**、clippy/fmt/tsc/build 全绿、openapi **210 ops / 171 paths** |
+| 门禁 | 绿 | `cargo test --workspace` **657 passed**、release smoke **354/354**、release e2e **234/234（28 页）**、clippy/fmt/tsc/build 全绿、openapi **210 ops / 171 paths** |
 
 顺带修的两处：`scripts/smoke.sh` 的 `json()` 表达式里补上 `json` 模块（此前 `json.loads(d["content"])` 恒抛 `NameError`，导致「confirm 允许后执行」这项假红）；`crates/lumen-plugins/tests/hooks.rs::new_host_is_reachable_for_turn_side_hooks` 加串行锁（`current_host()` 是进程唯一 `Weak`，并行建宿主会互相顶掉）。
+
+## 十六、0.46.0 的复核：插件到底跑了多少次、错在哪，宿主自己数
+
+| 用户要求 | 状态 | 落地与证据 |
+| --- | --- | --- |
+| 「一切皆插件」要可观测（长程目标里的管理面） | 已交付 | `crates/lumen-plugins/src/stats.rs` 的 `StatsRegistry` 在 `call_tool_in` / `call_hook` 两个真入口记账：调用、失败、钩子次数、钩子拒绝、超时、总耗时、最长耗时、最后一次错误与时间；`GET /api/plugins/stats`、`/api/plugins/{id}/stats`、`POST …/stats/reset`、CLI `plugin stats`；插件页「运行时台账」表（截图 `/tmp/plugins-ledger.png`：`调用 1 · 平均 33.07 ms · 没有失败过`） |
+| 页面动作走两步确认后，待办要看得见 | 已交付 | `GET /api/plugins/page-actions/pending`（`ttlMs` / `remainingMs` / 最多 50 条，**读接口不清过期项**，过期返回 410 而不是 404）+ `POST …/pending/{id}/cancel`（作废令牌并写 `deny` 审计）；插件页横幅每秒递减、15 秒轮询、隐藏即停 |
+| 门禁 | 绿 | `cargo test --workspace` **657 passed**、release smoke **354/354**、release e2e **234/234（28 页）**、clippy/fmt/tsc/build 全绿、openapi **210 ops / 171 paths**；CI run 46448838163 七个 job 全 success |
+
+顺带修的：`crates/lumen-plugins/src/hooks.rs` 的宿主登记从「单槽 `Weak`」改成「名单 `Vec<Weak>`」，`current_host()` 取最后一个仍存活的登记者，新增 `registered_hosts()`；测试不再假定「我是最后一个」（此前 Ubuntu 单核调度下必踩，本机连跑三遍不复现）。
+
+仍未做（下一轮候选）：台账只存进程内存，重启清零；钩子真实读到的 payload 没有逐次证据；多实例共享 `--data-dir` 时待确认令牌与台账各看各的，需在文档里写清。
+
+## 十七、0.47.0 的复核：台账会留到明天，钩子真被跑过也留了证据
+
+| 用户要求 | 状态 | 落地与证据 |
+| --- | --- | --- |
+| 「长程运行的东西不能一重启就归零」 | 已交付 | 迁移 v11 建 `plugin_stats_daily(plugin_id, day, …)`；宿主每 60 秒把内存增量按 UTC 日期**累加**落库（`max_micros` 取大、`last_error` COALESCE、保留 90 天，`LUMEN_STATS_FLUSH_SECS=0` 可关）；`take_delta()` 用 persisted 游标，`reset()` 同步清游标；`GET /api/plugins/stats/history`、`/api/plugins/{id}/stats/history`；插件页「按天台账」卡片（7 / 14 / 30 天）。实测两次调用 → 等 4 秒 → 行 `calls=2 · avgMs 34.84 · maxMs 64.5`，重启后内存台账为空而历史不变 |
+| 「钩子声明是声明，运行起来到底读到了什么」 | 已交付 | `crates/lumen-plugins/src/hook_log.rs` 环形缓冲 500 条，只记**形状**（裁剪后交给插件的顶层键名 + JSON 字节数），不存内容；`GET/DELETE /api/plugins/{id}/hook-log`；插件页钩子小节新增「调用记录」表（时间/钩子点/结果/耗时/会话/工具/触发的键/说明，15 秒刷新、隐藏即停）。真实记录样例：`{"point":"tool.before","verdict":"deny","ms":0.7,"payloadKeys":["hook","sessionId","tool"],"payloadBytes":89,"note":"这个目录不许写（演示：钩子调用记录）"}` |
+| 门禁 | 绿 | `cargo test --workspace` **657 passed**、release smoke **354/354**、release e2e **234/234（28 页）**、clippy/fmt/tsc/build 全绿、openapi **214 ops / 174 paths** |
+
+顺手补的两处：`take_delta()` 里 `max_micros` 不做差（高水位差会把「两次各 3000µs」算成 0），改为记窗口内最大值；`HookLog` 的 `id` 与在飞票（timeout 先占号）分开两套自增，列表里不再出现号段断档。
+
+仍未做：台账 flush 是「先取增量再写库」，某轮 upsert 失败会丢这一分钟的差（只 warn）；多进程共享同一 `--data-dir` 会双计（表不会坏，数字偏大），文档已写明「一个数据目录只该有一个宿主进程」。
