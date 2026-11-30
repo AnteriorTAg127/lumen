@@ -176,6 +176,19 @@ if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
     | json 'd.get("ok") is False and d.get("cancelled") is True')" \
     "True" "confirm 取消返回 cancelled:true（不执行）"
 
+  # 宿主侧账本：GET 看得见所有挂着的令牌；撤不存在的号是 404；上面的令牌都消耗完了，列表应为空。
+  check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/page-actions/pending" \
+    | json 'isinstance(d, dict) and isinstance(d.get("items"), list) and d.get("ttlMs") == 120000 and d.get("max") == 50')" \
+    "True" "待确认动作账本可读（对象 + items 数组）"
+  PAGE_PENDING_404=$(curl -sS -o "$DATA_DIR/page-pending-404.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/plugins/page-actions/pa_smoke_unknown/cancel" \
+    -H 'content-type: application/json' -d '{}')
+  check "$PAGE_PENDING_404/$(json '"不存在或已处理" in str(d.get("error", ""))' <"$DATA_DIR/page-pending-404.json")" \
+    "404/True" "撤回不存在的确认号返回 404"
+  check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/page-actions/pending" \
+    | json 'isinstance(d.get("items"), list) and len(d["items"]) == 0')" \
+    "True" "令牌消耗完后账本 items 为空（GET 不伪造条目）"
+
   # 会话归属：mock 回合里调 hello_greet（插件内部 host_call("log")），
   # 这些行必须记到触发它的那一轮会话上，而不是恒为 NULL。
   LOG_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \

@@ -84,6 +84,16 @@ pub fn router() -> Router<Arc<AppState>> {
             "/plugins/{id}/pages/{name}/actions/{tool}/confirm",
             post(confirm_page_action),
         )
+        // 待确认动作的账本：宿主看得见全部、也能单条撤回。
+        // 这两条不接受 iframe 调用——页面令牌只是一个 id，撤回/确认权都在宿主。
+        .route(
+            "/plugins/page-actions/pending",
+            get(list_pending_page_actions),
+        )
+        .route(
+            "/plugins/page-actions/{id}/cancel",
+            post(cancel_page_action),
+        )
         // 插件钩子：列出声明 + 用默认/自定义 payload 试跑一次（不经过真实聊天）
         .route("/plugins/{id}/hooks", get(list_plugin_hooks))
         .route("/plugins/{id}/hooks/{point}/try", post(try_plugin_hook))
@@ -1302,6 +1312,7 @@ struct PageActionConfirmBody {
 /// 待确认动作的存活时间与内存上限。令牌只存在内存里：进程重启后未确认的动作自然作废。
 const PAGE_APPROVAL_TTL_SECS: u64 = 120;
 const PAGE_APPROVAL_TTL: Duration = Duration::from_secs(PAGE_APPROVAL_TTL_SECS);
+const PAGE_APPROVAL_TTL_MS: u64 = PAGE_APPROVAL_TTL_SECS * 1_000;
 const PAGE_APPROVAL_MAX: usize = 50;
 
 /// 已发出去、等宿主界面确认的一次页面动作。
@@ -1569,6 +1580,137 @@ async fn confirm_page_action(
     )
     .await;
     Ok(Json(page_action_payload(&id, &name, &tool, output)).into_response())
+}
+
+/// `POST /api/plugins/page-actions/{id}/cancel` 的请求体。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageActionCancelBody {
+    /// 撤回原因，接在标准文案后面进审计；缺省或空白就不加。
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// `GET /api/plugins/page-actions/pending`：宿主侧的待确认账本。
+///
+/// 纯只读：**不清过期项**。清理只发生在发令牌（容量满了才清）与 confirm / cancel 两条路径上，
+/// 这样界面能看见「这条已经过期、等它自己消失」，也不会因为刷新一下列表就改变谁的 410。
+async fn list_pending_page_actions() -> Json<Value> {
+    let now = Instant::now();
+    // 按 created 升序：最老的在最前面，界面据此先催最该处理的那条。
+    let mut rows: Vec<(Instant, Value)> = {
+        let pending = lock_pending();
+        pending
+            .iter()
+            .map(|(id, item)| {
+                let age_ms = now.saturating_duration_since(item.created).as_millis() as u64;
+                let remaining_ms = PAGE_APPROVAL_TTL_MS.saturating_sub(age_ms);
+                (
+                    item.created,
+                    json!({
+                        "id": id,
+                        "plugin": item.plugin,
+                        "page": item.page,
+                        "tool": item.tool,
+                        "sessionId": item.session,
+                        "ageMs": age_ms,
+                        // 常量 0：过期项留在列表里，但不会再显示负数倒计时。
+                        "remainingMs": if item.expired { 0 } else { remaining_ms },
+                    }),
+                )
+            })
+            .collect()
+    };
+    rows.sort_by_key(|(created, _)| *created);
+    Json(json!({
+        "ttlMs": PAGE_APPROVAL_TTL_MS,
+        "max": PAGE_APPROVAL_MAX,
+        "items": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+    }))
+}
+
+/// `POST /api/plugins/page-actions/{id}/cancel`：宿主撤回一条待确认动作。
+///
+/// 令牌一次性：先摘掉再校验，撤回之后 confirm 一定回 400。撤回写一条 `deny` 审计，
+/// 所以「发过令牌但没执行」在账本上留痕，而不是悄悄消失。
+async fn cancel_page_action(
+    State(state): State<Arc<AppState>>,
+    Path(approval_id): Path<String>,
+    body: Option<Json<PageActionCancelBody>>,
+) -> ApiResult<axum::response::Response> {
+    let note = body
+        .map(|Json(body)| body)
+        .unwrap_or_default()
+        .note
+        .map(|note| note.trim().to_string())
+        .filter(|note| !note.is_empty());
+
+    let cancelled = {
+        let mut pending = lock_pending();
+        let Some(item) = pending.remove(&approval_id) else {
+            return Err(ApiError::not_found("确认号不存在或已处理"));
+        };
+        if item.expired || item.created.elapsed() > PAGE_APPROVAL_TTL {
+            return Ok((
+                StatusCode::GONE,
+                Json(json!({
+                    "error": "确认号已过期",
+                    "code": "gone",
+                    "detail": null,
+                })),
+            )
+                .into_response());
+        }
+        item
+    };
+
+    record_page_action_cancel_audit(&state, &approval_id, &cancelled, note.as_deref()).await;
+    Ok(Json(json!({
+        "ok": true,
+        "id": approval_id,
+        "cancelled": true,
+    }))
+    .into_response())
+}
+
+/// 撤回的审计：`kind=tool`、`action=deny`，`meta` 里带 `approvalId`，
+/// 审计页据此把「发了令牌」和「谁撤的、什么时候撤的」对起来。
+///
+/// 与 confirm 路径的取消不同，这里多一个可选 `note`：宿主界面能把「换了参数重发」这类
+/// 原因写进去，事后看账本才知道为什么撤。
+async fn record_page_action_cancel_audit(
+    state: &AppState,
+    approval_id: &str,
+    action: &PendingPageAction,
+    note: Option<&str>,
+) {
+    let mut text = format!("插件页面动作：{}（已取消）", action.page);
+    if let Some(note) = note {
+        text.push_str(" · ");
+        text.push_str(note);
+    }
+    let meta = json!({
+        "source": "page",
+        "approvalId": approval_id,
+        "plugin": action.plugin,
+        "page": action.page,
+    });
+    let mut event = lumen_store::NewAuditEvent::new(
+        "tool",
+        format!("{}:{}", action.plugin, action.tool),
+        "deny",
+    )
+    .note(text)
+    .meta(meta.to_string());
+    if let Some(session) = action.session.as_deref() {
+        event = event.session(session);
+    }
+    if let Err(err) = state.store.record_audit(event).await {
+        tracing::warn!(
+            %err, approval_id = %approval_id, plugin = %action.plugin,
+            "写撤回审计失败（令牌已经作废，动作不会再执行）"
+        );
+    }
 }
 
 async fn set_enabled(
