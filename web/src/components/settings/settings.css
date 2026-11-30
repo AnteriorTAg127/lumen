@@ -25,6 +25,12 @@
 .settings-plugin { align-items: flex-start; }
 .settings-plugin-details, .settings-plugin > .error-label { flex-basis: 100%; }
 .settings-plugin code { color: var(--muted); font-size: 11px; }
+/* 加载警告的小圆点：设置页只提示「有几条」，点进 /plugins 看详情（长文不在这里展开）。
+   选择器要比 global.css 的 `.plugin-row :is(span,small)` 更具体，否则会被改成块级。 */
+.settings-plugin small > .plugin-warn-dot {
+  display: inline-block; width: 6px; height: 6px; margin: 0 0 1px 6px; border-radius: 50%;
+  background: light-dark(#a4681f, #e3b172); vertical-align: middle; cursor: help;
+}
 .settings-plugin-tools { display: grid; gap: 7px; padding: 0; margin: 0; list-style: none; }
 .settings-plugin-tools li { padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; }
 .settings-plugin-tools p { font-size: 12px; }

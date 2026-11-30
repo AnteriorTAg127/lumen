@@ -128,11 +128,25 @@ curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null && ok "插件扫�
 PLUGIN_SRC="$ROOT/plugins/hello"
 if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
   mkdir -p "$DATA_DIR/plugins/hello"
-  cp "$PLUGIN_SRC/plugin.toml" "$PLUGIN_SRC/hello.wasm" "$DATA_DIR/plugins/hello/"
+  cp "$PLUGIN_SRC/plugin.toml" "$PLUGIN_SRC/hello.wasm" "$PLUGIN_SRC/page.html" "$DATA_DIR/plugins/hello/"
   curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null
   curl -fsS "${AUTH[@]}" "$BASE/tools" | grep -q '"hello_greet"' && ok "插件工具已注册" || bad "插件工具没有注册"
   curl -fsS "${AUTH[@]}" -X POST "$BASE/tools/hello_greet/call" -H 'content-type: application/json' \
     -d '{"arguments":{"name":"YG"}}' | grep -q 'YG' && ok "插件工具调用成功" || bad "插件工具调用失败"
+
+  # 页面动作：页面只能调用自己声明过、且 read_only = true 的工具。
+  check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/hello/pages" \
+    | json 'd["pages"][0]["name"] == "overview" and d["pages"][0]["actions"] == ["hello_greet"]')" \
+    "True" "页面列表带 actions（hello_greet）"
+  check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_greet" \
+    -H 'content-type: application/json' -d '{"args":{"name":"YG"}}' \
+    | json 'd["ok"] is True and d["isError"] is False and d["page"] == "overview" and "YG" in d["content"]')" \
+    "True" "页面动作调用只读工具返回内容"
+  PAGE_ACTION_BAD=$(curl -sS -o "$DATA_DIR/page-action-bad.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter" \
+    -H 'content-type: application/json' -d '{}')
+  check "$PAGE_ACTION_BAD/$(json '("没有声明动作" in str(d.get("error", "")))' <"$DATA_DIR/page-action-bad.json")" \
+    "400/True" "未声明的页面动作返回 400"
 
   # 会话归属：mock 回合里调 hello_greet（插件内部 host_call("log")），
   # 这些行必须记到触发它的那一轮会话上，而不是恒为 NULL。
@@ -350,6 +364,18 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json 'next(p for p in d if p["
   "True" "hookDetails 标出受约束的钩子（声明了 reads）"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json 'next(p for p in d if p["id"] == "hookdemo")["hookDetails"][0]["reads"]')" \
   "['tool.name']" "hookDetails 回读声明的 reads"
+
+# 加载警告：清单说得不对（声明 notify，实际是 gate）不该挡住加载，但必须能在界面上看到。
+# 空数组不序列化，所以「没有告警」的插件根本不会带这个键。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/hello" | json 'isinstance(d.get("warnings", []), list) and d.get("warnings", []) == []')" \
+  "True" "没有声明问题时插件不带 warnings（空数组不序列化）"
+cp "$HOOK_DIR/plugin.toml" "$DATA_DIR/hookdemo.toml.bak"
+printf 'kind = "notify"\n' >>"$HOOK_DIR/plugin.toml"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null || bad "带告警的插件扫描失败"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json 'isinstance(next(p for p in d if p["id"] == "hookdemo")["warnings"], list) and next(p for p in d if p["id"] == "hookdemo")["status"] == "loaded" and "tool.before" in next(p for p in d if p["id"] == "hookdemo")["warnings"][0] and "notify" in next(p for p in d if p["id"] == "hookdemo")["warnings"][0]')" \
+  "True" "声明与实际不符时带非空 warnings，插件仍是 loaded"
+mv "$DATA_DIR/hookdemo.toml.bak" "$HOOK_DIR/plugin.toml"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null || bad "还原 hookdemo 清单后扫描失败"
 
 HSID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
   -d '{"title":"钩子冒烟"}' | json 'd["id"]')

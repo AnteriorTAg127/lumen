@@ -180,6 +180,19 @@
 .plugins-deps code { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
 .plugins-deps li.is-missing code { color: inherit; }
 
+/* 加载警告：橙色左框。tokens.css 里没有琥珀色档，这里就地取一对明暗值，
+   和危险（红）/ 提示（--indigo）分开，读起来像「说得不对，但还能用」。 */
+.plugins-warnings {
+  --plugins-warn: light-dark(#a4681f, #e3b172);
+  display: grid; gap: 5px; margin: 0 0 12px; padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--plugins-warn) 35%, var(--line));
+  border-left: 3px solid var(--plugins-warn);
+  border-radius: 9px; background: color-mix(in srgb, var(--plugins-warn) 7%, transparent);
+}
+.plugins-warnings h3 { margin: 0; color: var(--plugins-warn); font-size: 12px; font-weight: 600; }
+.plugins-warnings ul { display: grid; gap: 4px; margin: 0; padding-left: 18px; color: var(--body); font-size: 12px; }
+.plugins-warnings li { overflow-wrap: anywhere; }
+
 .plugins-lint { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; font-size: 12px; }
 .plugins-lint li { padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; color: var(--body); overflow-wrap: anywhere; }
 .plugins-lint li[data-level='error'] { border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); color: var(--danger); }

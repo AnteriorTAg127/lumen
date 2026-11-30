@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走二十三个页面做 DOM 断言。
+# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走二十六个页面做 DOM 断言。
 #
 # 用法：
 #   bash scripts/e2e-web.sh
@@ -384,6 +384,34 @@ HTML
 HELLO_DIR="$DATA_DIR/plugins/hello"
 mkdir -p "$HELLO_DIR"
 cp "$ROOT/plugins/hello/plugin.toml" "$ROOT/plugins/hello/hello.wasm" "$ROOT/plugins/hello/page.html" "$HELLO_DIR/"
+#   · pagedemo —— hello 的重命名副本，专供「页面动作桥」断言：清单里带 [[pages]] actions = ["hello_greet"]。
+#     工具名保持 hello_greet 不是偷懒：page.html 里硬编码了它（宿主报回来的 actions 不含它就把按钮禁掉），
+#     hello.wasm 的 lumen_invoke 也按 op == "hello_greet" 分发，改名两边都得跟着改。
+PAGEDEMO_DIR="$DATA_DIR/plugins/pagedemo"
+mkdir -p "$PAGEDEMO_DIR"
+cp "$ROOT/plugins/hello/plugin.toml" "$ROOT/plugins/hello/hello.wasm" "$ROOT/plugins/hello/page.html" "$PAGEDEMO_DIR/"
+# 只改 id 与显示名：id 要跟目录名一致，name 不能叫「Hello 插件」（插件页左栏、设置页都按名字找 hello）。
+sed -i 's/^id = "hello"/id = "pagedemo"/; s/^name = "Hello 插件"/name = "Page Demo 插件"/' "$PAGEDEMO_DIR/plugin.toml"
+#   · warndemo —— 必然产生加载警告：[[hooks]] 声明 kind = "gate"，但 tool.after 的实际能力是 notify；
+#     reads 里的 tool.secret 也不在钩子字段白名单（HOOK_FIELDS）里。声明写错只出 warnings、不挡加载，
+#     所以它 status 仍是 loaded —— 「加载警告」区块断言的就是这条边界。
+WARNDEMO_DIR="$DATA_DIR/plugins/warndemo"
+mkdir -p "$WARNDEMO_DIR"
+cp "$ROOT/plugins/hello/hello.wasm" "$WARNDEMO_DIR/hello.wasm"
+cat > "$WARNDEMO_DIR/plugin.toml" <<'TOML'
+id = "warndemo"
+name = "Warn Demo 插件"
+version = "0.1.0"
+description = "E2E 播种的插件：钩子 kind 与实际能力不符 + reads 里有未知字段，给「加载警告」区块当靶子"
+wasm = "hello.wasm"
+permissions = ["log"]
+
+[[hooks]]
+name = "tool.after"
+kind = "gate"
+reads = ["tool.secret"]
+TOML
+#   注意：hello / pagedemo / warndemo 三个目录各有一份 hello.wasm，是三个独立插件（宿主的 wasm 按目录加载）。
 #   · netprobe —— 只申请 http + time、不声明工具/页面：权限审计里必须出现「可访问网络」危险色。
 NETPROBE_DIR="$DATA_DIR/plugins/netprobe"
 mkdir -p "$NETPROBE_DIR"
@@ -458,6 +486,16 @@ PROBE_SCAN=$(curl -fsS -X POST "$BASE/plugins/scan")
 printf '%s' "$PROBE_SCAN" | grep -q '"id":"e2edemo"' && ok "扫描到插件 e2edemo" || die "插件播种失败"
 printf '%s' "$PROBE_SCAN" | grep -q '"id":"hello"' && ok "插件页夹具就绪：hello（kv+log）" || die "hello 插件播种失败"
 printf '%s' "$PROBE_SCAN" | grep -q '"id":"netprobe"' && ok "插件页夹具就绪：netprobe（http+time）" || die "netprobe 插件播种失败"
+printf '%s' "$PROBE_SCAN" | json 'next((p for p in d if p["id"] == "pagedemo"), {}).get("status") == "loaded" and any("hello_greet" in (page.get("actions") or []) for page in (next((p for p in d if p["id"] == "pagedemo"), {}).get("manifest") or {}).get("pages") or [])' | grep -q True \
+  && ok "页面动作夹具就绪：pagedemo 的 overview 页声明 actions = [hello_greet]" \
+  || die "pagedemo 没带页面动作：$(printf '%s' "$PROBE_SCAN" | json 'next((p for p in d if p["id"] == "pagedemo"), {})')"
+PROBE_PLUGINS=$(curl -fsS "$BASE/plugins")
+printf '%s' "$PROBE_PLUGINS" | json 'len(next((p for p in d if p["id"] == "warndemo"), {}).get("warnings") or []) >= 2 and any("tool.secret" in w for w in next((p for p in d if p["id"] == "warndemo"), {}).get("warnings") or []) and any("kind" in w for w in next((p for p in d if p["id"] == "warndemo"), {}).get("warnings") or [])' | grep -q True \
+  && ok "加载警告夹具就绪：warndemo 的 warnings ≥ 2 条（kind 不符 + 未知字段 tool.secret）" \
+  || die "warndemo 的 warnings 不够：$(printf '%s' "$PROBE_PLUGINS" | json 'next((p for p in d if p["id"] == "warndemo"), {})')"
+printf '%s' "$PROBE_PLUGINS" | json 'not (next((p for p in d if p["id"] == "pagedemo"), {}).get("warnings") or [])' | grep -q True \
+  && ok "加载警告夹具对照：pagedemo 没有 warnings（同一份 hello.wasm + page.html，清单没写错）" \
+  || die "pagedemo 不该有 warnings：$(printf '%s' "$PROBE_PLUGINS" | json 'next((p for p in d if p["id"] == "pagedemo"), {})')"
 printf '%s' "$PROBE_SCAN" | json 'next(p for p in d if p["id"] == "graphweb")["status"] == "loaded"' | grep -q True \
   && ok "依赖图夹具：graphweb 依赖 graphbase 且加载成功（无环链）" \
   || die "graphweb 没加载：$(printf '%s' "$PROBE_SCAN" | json 'next((p for p in d if p["id"] == "graphweb"), {})')"
@@ -753,9 +791,10 @@ CMD_SID=$(curl -fsS -X POST "$BASE/sessions" -H 'content-type: application/json'
 printf '\n\033[1m播种：通过 %d 项，失败 %d 项\033[0m\n' "$PASS" "$FAIL"
 
 # ---------- 浏览器 ----------
-say "真实浏览器：二十三个页面"
+say "真实浏览器：二十六个页面"
 CHROME_ARGS=(--base "$BASE_URL" --out "$OUT" --market-repo "$MARKET_REPO" --market-url "$MARKET_URL"
-  --trusted-key "$MARKET_PUB" --foreign-key "$FOREIGN_PUB" --cmd-session "$CMD_SID")
+  --trusted-key "$MARKET_PUB" --foreign-key "$FOREIGN_PUB" --cmd-session "$CMD_SID"
+  --page-plugin pagedemo --warn-plugin warndemo)
 [[ -n "${CHROME_BIN:-}" ]] && CHROME_ARGS+=(--chrome "$CHROME_BIN")
 set +e
 node "$ROOT/scripts/e2e-web.mjs" "${CHROME_ARGS[@]}" &

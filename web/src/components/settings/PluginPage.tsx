@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { api } from '../../lib/api';
 import type { PluginInfo, PluginPageSession, PluginPageStats } from '../../lib/types';
@@ -18,6 +18,19 @@ interface PageMessage {
   type?: string;
   requestId?: string | number;
   key?: PageKey;
+  /** `lumen:action` 要调用的工具名（必须在该页面的 `actions` 里）。 */
+  tool?: string;
+  /** `lumen:action` 的参数对象。 */
+  args?: Record<string, unknown>;
+}
+
+/** 从落库清单里找该页面声明的动作；详情接口会把磁盘清单的 `pages` 覆盖进来。 */
+function pageActionsOf(plugin: PluginInfo, page: string): string[] {
+  const pages = (plugin.manifest as { pages?: unknown } | null)?.pages;
+  if (!Array.isArray(pages)) return [];
+  const found = pages.find((entry) => (entry as { name?: unknown } | null)?.name === page) as { actions?: unknown } | undefined;
+  const actions = found?.actions;
+  return Array.isArray(actions) ? actions.filter((action): action is string => typeof action === 'string') : [];
 }
 
 /**
@@ -25,24 +38,33 @@ interface PageMessage {
  *
  * iframe 用 `sandbox="allow-scripts"` 打开，没有 `allow-same-origin`：页面跑在**不透明源**里，
  * 拿不到宿主的 DOM、Cookie 和接口；它要数据只能 `postMessage` 求宿主代取，而宿主只按白名单回只读元数据。
+ *
+ * 动作（`lumen:action`）是唯一的另一条出口：页面可以调用**本插件自己声明的只读工具**。
+ * 工具名不在该页 `actions` 里时，桥直接回 `ok:false`，连 HTTP 请求都不发。
  */
-export function PluginPage({ plugin, page, title, onClose }: {
+export function PluginPage({ plugin, page, title, onClose, actions: declared, sessionId }: {
   plugin: PluginInfo;
   page: string;
   title: string;
   onClose: () => void;
+  /** 该页面声明的动作（`GET /pages` 的 `actions`）；不传就从 `plugin.manifest.pages` 里找。 */
+  actions?: string[];
+  /** 归属回合：只进审计与插件日志的 `session_id`，不改变能调什么。 */
+  sessionId?: string;
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const [error, setError] = useState('');
   // 页面在**不透明源**里，宿主读不到它的 DOM；桥是否真的通，只能由「收到过请求」证明。
   const [bridge, setBridge] = useState<'idle' | 'ready'>('idle');
+  const actions = useMemo(() => declared ?? pageActionsOf(plugin, page), [declared, plugin, page]);
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       if (event.source !== frame.current?.contentWindow) return;
       const data = event.data as PageMessage | null;
-      if (!data || data.type !== 'lumen:request') return;
-      void answer(data);
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'lumen:request') void answer(data);
+      else if (data.type === 'lumen:action') void runAction(data);
     };
     const answer = async (data: PageMessage) => {
       const requestId = data.requestId;
@@ -83,14 +105,35 @@ export function PluginPage({ plugin, page, title, onClose }: {
         reply(false, '读取失败');
       }
     };
+    // 动作回包必须带 requestId：页面按钮常要等结果，靠它对上号。
+    const runAction = async (data: PageMessage) => {
+      const requestId = data.requestId;
+      setBridge('ready');
+      const reply = (ok: boolean, content: string, isError: boolean) => {
+        frame.current?.contentWindow?.postMessage({ type: 'lumen:action-result', requestId, ok, content, isError }, '*');
+      };
+      const tool = typeof data.tool === 'string' ? data.tool : '';
+      // 不在本页 `actions` 里：桥自己就拒，不发请求（后端还会再挡一次，同一条边界）。
+      if (!actions.includes(tool)) {
+        reply(false, `页面 \`${page}\` 没有声明动作 \`${tool}\``, true);
+        return;
+      }
+      try {
+        const result = await api.pluginPageAction(plugin.id, page, tool, data.args, sessionId);
+        reply(result.ok, result.content, result.isError);
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+        reply(false, '动作失败', true);
+      }
+    };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [plugin]);
+  }, [plugin, page, actions, sessionId]);
 
   return <div className="plugin-page-backdrop" role="dialog" aria-modal="true" aria-label={`${plugin.name} · ${title}`}>
     <div className="plugin-page-shell">
       <header className="plugin-page-head">
-        <div><strong>{title}</strong><small>{plugin.name} · <code>{page}</code> · sandbox iframe</small></div>
+        <div><strong>{title}</strong><small>{plugin.name} · <code>{page}</code> · sandbox iframe{actions.length > 0 ? ` · ${actions.length} 个只读动作` : ''}</small></div>
         <span className="plugin-page-bridge" data-bridge={bridge}>{bridge === 'ready' ? '桥已连通' : '等待页面'}</span>
         <button type="button" className="icon-button" onClick={onClose} aria-label="关闭插件页面"><X size={15}/></button>
       </header>
@@ -101,7 +144,7 @@ export function PluginPage({ plugin, page, title, onClose }: {
         className="plugin-page-frame"
         sandbox="allow-scripts"
         src={`/api/plugins/${encodeURIComponent(plugin.id)}/pages/${encodeURIComponent(page)}`}
-        onLoad={() => frame.current?.contentWindow?.postMessage({ type: 'lumen:init', plugin: { id: plugin.id, name: plugin.name, version: plugin.version } }, '*')}
+        onLoad={() => frame.current?.contentWindow?.postMessage({ type: 'lumen:init', plugin: { id: plugin.id, name: plugin.name, version: plugin.version }, page, actions }, '*')}
       />
     </div>
   </div>;

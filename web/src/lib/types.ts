@@ -147,6 +147,14 @@ export interface PluginInfo {
   hooks?: string[];
   /** 同一批钩子的声明面（`description` / `reads` / `writes` / 拦截还是通知）。旧后端没有该字段。 */
   hookDetails?: PluginHookDetail[];
+  /**
+   * 加载期的「声明与实际不符」：钩子 `kind` 与真实能力不符、`reads` / `writes` 越界、
+   * 页面入口缺失、`min_lumen` 比较不了、目录里有未声明的文件。
+   *
+   * **不是**错误：这些插件照样加载（`status` 仍是 `loaded`）。后端空数组不序列化，
+   * 旧后端完全没有这个字段，两种都按 `[]` 处理。
+   */
+  warnings?: string[];
 }
 
 /**
@@ -441,6 +449,24 @@ export interface PluginPageInfo {
   name: string;
   title: string;
   entry: string;
+  /**
+   * 页面可以调用的动作：本插件声明的、`readOnly = true` 的工具名（最多 8 个）。
+   * 页面桥只放行这里的工具，别的一律 `ok:false` 且不发请求。
+   */
+  actions: string[];
+}
+
+/** 一次页面动作的执行结果：`content` 是工具输出文本，`isError` 是工具自己报的错。 */
+export interface PluginPageActionResult {
+  plugin: string;
+  page: string;
+  tool: string;
+  /** 校验和执行都通过；`isError` 为 true 时仍是 200，`ok` 也会是 false。 */
+  ok: boolean;
+  content: string;
+  /** 后端给了结构化展示值才有。 */
+  display?: Json;
+  isError: boolean;
 }
 
 /** 一条插件斜杠指令：`/name 参数` 命中后直接跑 `tool`，一个模型请求都不发。 */

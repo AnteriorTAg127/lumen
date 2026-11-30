@@ -22,7 +22,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // ---------- 参数 ----------
 function parseArgs(argv) {
-  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '', marketRepo: '', marketUrl: '', trustedKey: '', foreignKey: '', cmdSession: '' };
+  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '', marketRepo: '', marketUrl: '', trustedKey: '', foreignKey: '', cmdSession: '', pagePlugin: 'pagedemo', warnPlugin: 'warndemo' };
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index];
     const value = argv[index + 1];
@@ -34,8 +34,10 @@ function parseArgs(argv) {
     else if (key === '--trusted-key' && value) { args.trustedKey = value; index += 1; }
     else if (key === '--foreign-key' && value) { args.foreignKey = value; index += 1; }
     else if (key === '--cmd-session' && value) { args.cmdSession = value; index += 1; }
+    else if (key === '--page-plugin' && value) { args.pagePlugin = value; index += 1; }
+    else if (key === '--warn-plugin' && value) { args.warnPlugin = value; index += 1; }
     else if (key === '--help' || key === '-h') {
-      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR] [--market-url URL] [--trusted-key HEX] [--foreign-key HEX] [--cmd-session ID]');
+      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR] [--market-url URL] [--trusted-key HEX] [--foreign-key HEX] [--cmd-session ID] [--page-plugin ID] [--warn-plugin ID]');
       process.exit(0);
     }
   }
@@ -314,7 +316,7 @@ async function attachBrowserEvents(endpoint) {
 const chatPathFor = id => (id ? `/?session=${encodeURIComponent(id)}` : '/');
 
 const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version: '' },
-  keys = { trusted: '', foreign: '', base: '', cmdSession: '', marketUrl: '' }) => [
+  keys = { trusted: '', foreign: '', base: '', cmdSession: '', marketUrl: '', pagePlugin: 'pagedemo', warnPlugin: 'warndemo' }) => [
   {
     // 插件斜杠指令（聊天页）：输入 `/` → GET /api/commands → `.composer-commands` 面板。
     // 这一组没法用纯 DOM 表达式断言：输入框是受控组件（直接写 value 再派发 input 会被 React 丢掉）、
@@ -679,6 +681,150 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('详情区有实际内容（高度 > 200）', !!db && db.height > 200, 'height=' + (db ? Math.round(db.height) : 0));
       return { checks };
     })()`,
+  },
+  {
+    // 页面动作桥（/plugins 的插件页 iframe）：pagedemo 的 overview 页声明了 actions = ["hello_greet"]，
+    // iframe 里点「打个招呼」→ postMessage(lumen:action) → 宿主代调只读工具 → 回 lumen:action-result。
+    // iframe 是 sandbox="allow-scripts" 的不透明源，宿主 JS 读不到它的 document；
+    // 进子帧只能靠 CDP：Page.getFrameTree 找到帧 + Page.createIsolatedWorld 开隔离世界（DOM 与主世界共享），
+    // 之后所有求值都带 contextId（见 attachPluginFrame）。
+    key: 'plugins-page-action',
+    url: `/plugins?plugin=${keys.pagePlugin}`,
+    title: '插件页 · 页面动作桥（iframe 内点按钮 → 宿主代调只读工具）',
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const pluginId = ${JSON.stringify(keys.pagePlugin)};
+      // ?plugin= 是选的稳定锚点（PluginsPage 读 URLSearchParams 后 setSelectedId），不靠「第一个」。
+      const detail = document.querySelector('.plugins-detail');
+      const idCell = detail ? clean(detail.querySelector('.plugins-meta dd')) : '';
+      const preview = detail
+        ? [...detail.querySelectorAll('.plugins-pages button')]
+          .find(node => (node.getAttribute('aria-label') || '').includes('overview'))
+        : null;
+      // 只点一次：浮层里的 iframe 会被重建，重复点等于把动作状态复位。
+      if (preview && !document.querySelector('.plugin-page-backdrop')) preview.click();
+      const frame = document.querySelector('.plugin-page-frame');
+      const src = frame ? (frame.getAttribute('src') || '') : '';
+      const sandbox = frame ? frame.getAttribute('sandbox') : '';
+      add('选中页面动作插件后点「预览」，.plugin-page-frame 打开它的 overview 页（sandbox=allow-scripts）',
+        !!detail && idCell === pluginId && !!preview && !!frame
+        && src.includes('/api/plugins/' + pluginId + '/pages/overview') && sandbox === 'allow-scripts',
+        'id=' + (idCell || '无') + ' · 预览按钮=' + (preview ? '有' : '无')
+        + ' · src=' + (src || '无') + ' · sandbox=' + (sandbox || '无'));
+      return { checks };
+    })()`,
+    // iframe 内的三步：进子帧上下文 → 找 DOM → 点按钮 → 等动作回包落到 #action-status / #action-output。
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      let attached;
+      try {
+        attached = await attachPluginFrame(cdp, `/api/plugins/${keys.pagePlugin}/pages/overview`, 15000);
+      } catch (error) {
+        add('进入 iframe 的执行上下文，找到 #action-output 与「打个招呼」按钮（未禁用）', false, error.message);
+        add('在 iframe 上下文里点一次「打个招呼」按钮', false, '没有拿到子帧 contextId');
+        add('点「打个招呼」后 8 秒内 #action-status 以「动作：ok」开头且 #action-output 非空', false, '没有拿到子帧 contextId');
+        return checks;
+      }
+      // ① 子帧 DOM 就位：#action-output 与按钮（真实 id 是 #action-greet，不是任务描述里的 #action-go）。
+      const dom = await pollChecks(cdp, `(() => {
+        const output = document.querySelector('#action-output');
+        const button = document.querySelector('#action-greet');
+        const status = document.querySelector('#action-status');
+        const label = button ? (button.textContent || '').trim() : '';
+        return { checks: [{
+          name: '进入 iframe 的执行上下文，找到 #action-output 与「打个招呼」按钮（未禁用）',
+          pass: !!output && !!button && label.includes('打个招呼') && button.disabled === false,
+          detail: 'output=' + (output ? '有' : '无') + ' · button=' + (button ? '有' : '无')
+            + ' · 文案=' + JSON.stringify(label) + ' · disabled=' + (button ? button.disabled : '无')
+            + ' · status=' + (status ? JSON.stringify((status.textContent || '').trim()) : '无'),
+        }] };
+      })()`, 12000, attached.contextId);
+      const first = dom.checks[0];
+      add(first?.name ?? '进入 iframe 的执行上下文，找到 #action-output 与「打个招呼」按钮（未禁用）',
+        !!first?.pass, first?.detail ?? '子帧里没有快照');
+
+      // ② 点按钮：写进 window.__e2ePageAction 保证只点一次（pollChecks 已退出，但异常重跑也幂等）。
+      const click = await evaluate(cdp, `(() => {
+        const memory = (window.__e2ePageAction = window.__e2ePageAction || {});
+        const button = document.querySelector('#action-greet');
+        if (!button) return { ok: false, detail: '子帧里没有 #action-greet' };
+        if (memory.clicked) return { ok: true, detail: '本轮已经点过（幂等跳过）' };
+        button.click();
+        memory.clicked = true;
+        return { ok: true, detail: '已在子帧上下文里点击 #action-greet' };
+      })()`, attached.contextId).catch(error => ({ ok: false, detail: error.message }));
+      add('在 iframe 上下文里点一次「打个招呼」按钮', !!click?.ok, click?.detail ?? '没有返回');
+
+      // ③ 动作回包：宿主最多等插件 8s，这里同样给 8s，失败时把两个选择器的当前文本都带进 detail。
+      const settled = await pollChecks(cdp, `(() => {
+        const status = document.querySelector('#action-status');
+        const output = document.querySelector('#action-output');
+        const text = status ? (status.textContent || '').trim() : '';
+        const body = output ? (output.textContent || '').trim() : '';
+        return { checks: [{
+          name: '点「打个招呼」后 8 秒内 #action-status 以「动作：ok」开头且 #action-output 非空',
+          pass: text.startsWith('动作：ok') && body.length > 0,
+          detail: '#action-status=' + JSON.stringify(text) + ' · #action-output=' + JSON.stringify(body.slice(0, 160)),
+        }] };
+      })()`, 8000, attached.contextId);
+      const last = settled.checks[0];
+      add(last?.name ?? '点「打个招呼」后 8 秒内 #action-status 以「动作：ok」开头且 #action-output 非空',
+        !!last?.pass, last?.detail ?? '子帧里没有快照');
+      return checks;
+    },
+  },
+  {
+    // 加载警告（详情卡里的 section.plugins-warnings）：warndemo 的清单**故意写错**——
+    // [[hooks]] name="tool.after" kind="gate"（tool.after 的实际能力是 notify，只有 tool.before 能 deny）
+    // + reads 里带 tool.secret（不在钩子字段白名单）。声明写错只进 warnings、不挡加载，status 仍是 loaded。
+    // 对照：pagedemo 用同一份 hello.wasm + page.html，清单没写错，详情里不该出现这个区块。
+    key: 'plugins-warnings',
+    url: `/plugins?plugin=${keys.warnPlugin}`,
+    title: '插件页 · 加载警告',
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const pluginId = ${JSON.stringify(keys.warnPlugin)};
+      const detail = document.querySelector('.plugins-detail');
+      const idCell = detail ? clean(detail.querySelector('.plugins-meta dd')) : '';
+      const warn = detail ? detail.querySelector('.plugins-warnings') : null;
+      const heading = warn ? clean(warn.querySelector('h3')) : '';
+      const items = warn ? [...warn.querySelectorAll('li')].map(clean) : [];
+      add('声明写错的插件详情出现 .plugins-warnings，条数 ≥ 1 且标题含「加载警告」',
+        !!detail && idCell === pluginId && !!warn && items.length >= 1 && heading.includes('加载警告'),
+        'id=' + (idCell || '无') + ' · 区块=' + (warn ? '有' : '无') + ' · 标题=' + JSON.stringify(heading)
+        + ' · ' + items.length + ' 条：' + (items.join(' / ').slice(0, 240) || '无'));
+      return { checks };
+    })()`,
+    // 对照页（清单没写错的 pagedemo）：整页导航过去，等详情卡换成它，再断言没有 .plugins-warnings。
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const pluginId = keys.pagePlugin;
+      await cdp.send('Page.navigate', { url: `${keys.base}/plugins?plugin=${pluginId}` }).catch(() => {});
+      await waitForDom(cdp, 15000);
+      const snapshot = await pollChecks(cdp, `(() => {
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const detail = document.querySelector('.plugins-detail');
+        const idCell = detail ? clean(detail.querySelector('.plugins-meta dd')) : '';
+        const warn = detail ? detail.querySelectorAll('.plugins-warnings') : null;
+        return { checks: [{
+          name: '清单没写错的插件详情里不出现 .plugins-warnings',
+          pass: !!detail && idCell === ${JSON.stringify(pluginId)} && !!warn && warn.length === 0,
+          detail: 'id=' + (idCell || '无') + ' · .plugins-warnings=' + (warn ? warn.length + ' 个' : '没有详情卡'),
+        }] };
+      })()`, 15000);
+      const check = snapshot.checks[0];
+      add(check?.name ?? '清单没写错的插件详情里不出现 .plugins-warnings',
+        !!check?.pass, check?.detail ?? '没有详情卡');
+      return checks;
+    },
   },
   {
     // 独立插件页（/plugins）：清单 → 详情 → 配置 → 权限审计 → 预览浮层。
@@ -2221,7 +2367,8 @@ async function main() {
 
   try {
     for (const page of pageChecks(providerName, args.marketRepo, upgradeFixture,
-      { trusted: args.trustedKey, foreign: args.foreignKey, base: args.base, cmdSession: args.cmdSession, marketUrl: args.marketUrl })) {
+      { trusted: args.trustedKey, foreign: args.foreignKey, base: args.base, cmdSession: args.cmdSession,
+        marketUrl: args.marketUrl, pagePlugin: args.pagePlugin, warnPlugin: args.warnPlugin })) {
       const target = page.url ?? page.path;
       say(`${target} · ${page.title}`);
       const errors = [];

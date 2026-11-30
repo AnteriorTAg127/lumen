@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionResult, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -10,6 +10,9 @@ const find = <T extends { id: string }>(items: T[], id: string, label: string) =
   if (!result) throw new Error(`找不到${label}`);
   return result;
 };
+/** 演示插件页面能用的动作：只读工具，最多 8 个（和后端 `MAX_PAGE_ACTIONS` 一致）。 */
+const mockPageActions = (plugin: PluginInfo) =>
+  plugin.tools.filter(tool => tool.readOnly).slice(0, 8).map(tool => tool.name);
 /** 演示模式里的配置历史：内存留档，够驱动「历史版本」那块 UI。 */
 type MockPluginVersion = PluginConfigVersion & { values: Record<string, unknown> };
 const pluginHistory = new Map<string, MockPluginVersion[]>();
@@ -100,12 +103,22 @@ export const demoPluginHookDetails: Record<string, PluginHookDetail[]> = {
 };
 /** 离线演示：清单里的 permissions 是能力白名单数组（见 crates/lumen-store/src/plugins.rs），mock 种子数据里是 {}，这里归一。 */
 const demoPluginPermissions: Record<string, string[]> = { hello: ['kv', 'log'] };
-/** 老数据没有 hooks / permissions 字段：这里补齐成线上契约的形状（hooks 永不为 null，permissions 是字符串数组）。 */
+/**
+ * 离线演示：加载期「声明与实际不符」的告警（形状对齐 `PluginInfo.warnings`）。
+ *
+ * 线上由宿主按清单 + 目录现算（`crates/lumen-plugins/src/host.rs` 的 `load_warnings`），
+ * 演示模式没有真清单，这里给 hello 一条，好让插件页的「加载警告」区块有内容可看。
+ */
+const demoPluginWarnings: Record<string, string[]> = {
+  hello: ['目录里有未声明的文件 `hello.old.wasm`：宿主不会加载它，界面里也看不到（打包漏了？删掉或写进清单）'],
+};
+/** 老数据没有 hooks / permissions / warnings 字段：这里补齐成线上契约的形状（数组，永不为 null）。 */
 const normalizePlugin = <T extends PluginInfo>(plugin: T): T => ({
   ...plugin,
   hooks: plugin.hooks ?? demoPluginHooks[plugin.id] ?? [],
   hookDetails: plugin.hookDetails ?? demoPluginHookDetails[plugin.id] ?? [],
   permissions: Array.isArray(plugin.permissions) ? plugin.permissions : demoPluginPermissions[plugin.id] ?? [],
+  warnings: plugin.warnings ?? demoPluginWarnings[plugin.id] ?? [],
 });
 /**
  * 演示模式的能力授权：内存里记「显式授予」与「显式撤销」两组。
@@ -954,8 +967,17 @@ export const mock = {
     skipped: [],
   }),
   pluginPages: (id: string) => {
-    find(db.plugins, id, '插件');
-    return clone({ id, pages: [{ name: 'overview', title: '概览', entry: 'page.html' }] });
+    const plugin = find(db.plugins, id, '插件');
+    return clone({ id, pages: [{ name: 'overview', title: '概览', entry: 'page.html', actions: mockPageActions(plugin) }] });
+  },
+  /** 页面动作：演示数据里同样只放行 `readOnly` 的工具，错误文案与后端保持一致。 */
+  pluginPageAction: (id: string, page: string, tool: string, args?: Record<string, unknown>, _sessionId?: string): PluginPageActionResult => {
+    const plugin = find(db.plugins, id, '插件');
+    if (page !== 'overview') throw new Error(`插件 \`${id}\` 没有页面 \`${page}\``);
+    if (!mockPageActions(plugin).includes(tool)) throw new Error(`页面 \`${page}\` 没有声明动作 \`${tool}\``);
+    if (!plugin.tools.find(item => item.name === tool)?.readOnly) throw new Error(`动作 \`${tool}\` 会改动机器，请在对话里让模型调用`);
+    const name = typeof args?.name === 'string' && args.name.trim() ? args.name.trim() : '世界';
+    return clone({ plugin: id, page, tool, ok: true, content: `你好，${name}！（演示数据，未调用真实插件）`, isError: false });
   },
   pluginConfig: (id: string) => {
     find(db.plugins, id, '插件');

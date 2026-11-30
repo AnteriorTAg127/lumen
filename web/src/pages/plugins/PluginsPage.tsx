@@ -333,6 +333,12 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
     </header>
     {plugin.lastError && <p className="error-label" role="alert">{plugin.lastError}</p>}
 
+    {/* 加载警告：插件照样能用，但声明面和宿主真实能力对不上，装的人有权先知道。 */}
+    {(plugin.warnings?.length ?? 0) > 0 && <section className="plugins-warnings" aria-label="加载警告">
+      <h3>加载警告 {plugin.warnings!.length} 条</h3>
+      <ul>{plugin.warnings!.map(warning => <li key={warning}>{warning}</li>)}</ul>
+    </section>}
+
     <dl className="plugins-meta">
       <dt>ID</dt><dd><code>{plugin.id}</code></dd>
       <dt>状态</dt><dd><span className="plugins-status"><i className="plugins-dot" data-status={plugin.status}/>{statusLabel(plugin.status)}</span></dd>
@@ -442,6 +448,6 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
     </section>
 
     <PluginLogs pluginId={plugin.id}/>
-    {openPage && <PluginPage plugin={plugin} page={openPage.name} title={openPage.title} onClose={() => setOpenPage(undefined)}/>}
+    {openPage && <PluginPage plugin={plugin} page={openPage.name} title={openPage.title} actions={openPage.actions} onClose={() => setOpenPage(undefined)}/>}
   </article>;
 }

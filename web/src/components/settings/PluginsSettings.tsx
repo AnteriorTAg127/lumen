@@ -211,7 +211,12 @@ function PluginItem({ plugin, versions, busy, onToggle, onDelete }: { plugin: Pl
   };
   return <article className="plugin-row settings-plugin">
     <div><strong>{item.name}</strong> <code>{item.version}</code><span>{item.path}</span>
-      <small>{statusName(item.status)} · {item.kind.toUpperCase()} · {item.tools.length} 个工具</small></div>
+      <small>{statusName(item.status)} · {item.kind.toUpperCase()} · {item.tools.length} 个工具
+        {/* 加载警告只给一个圆点 + title：详情去 /plugins 看，设置页不展开长文。 */}
+        {(item.warnings?.length ?? 0) > 0 && <span className="plugin-warn-dot" role="img"
+          aria-label={`${item.warnings!.length} 条加载警告`}
+          title={`${item.warnings!.length} 条加载警告：${item.warnings![0]}${item.warnings!.length > 1 ? ' …' : ''}`}/>}
+      </small></div>
     <div className="settings-toolbar"><label className="toggle-field"><input type="checkbox" checked={item.enabled} disabled={busy} onChange={event => onToggle(event.target.checked)} aria-label={`启用 ${item.name}`}/> 启用</label>
       {pages.map(page => <button key={page.name} type="button" className="button secondary" onClick={() => setOpenPage(page)} title={`打开插件页面 ${page.name}`}>{page.title}</button>)}
       <button type="button" className="icon-button settings-danger" disabled={busy} aria-label={`卸载 ${item.name}`} title="卸载插件" onClick={onDelete}><Trash2 size={15}/></button></div>
