@@ -1073,6 +1073,18 @@ pub enum ToolSource {
     },
 }
 
+/// 一次「把宿主搞挂」的记录（[`PluginInfo::last_crash`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCrash {
+    /// UTC ISO8601。
+    pub at: String,
+    /// `trap`（wasm 指令级失败）或 `panic`（宿主线程 panic）。
+    pub kind: String,
+    /// 人话说明，可能含 `file:line`。
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInfo {
@@ -1103,6 +1115,12 @@ pub struct PluginInfo {
     /// 每次 scan / reload 重算（不落库），空数组不序列化，保持既有 JSON 形状稳定。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// 这个实例最后一次把宿主搞挂的样子（wasm trap 或宿主线程 panic）。
+    ///
+    /// 只在内存里：实例重载 / 进程重启就清空——旧崩溃不该在「已经修好了」之后
+    /// 还挂在清单上吓人。`kind` 取 `trap` / `panic`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_crash: Option<PluginCrash>,
     pub installed_at: String,
     pub updated_at: String,
 }

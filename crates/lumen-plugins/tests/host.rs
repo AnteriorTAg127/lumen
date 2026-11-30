@@ -1046,4 +1046,20 @@ async fn trap_reports_which_kind_of_failure() {
         text.contains("[trap: UnreachableCodeReached]"),
         "文案没有带上 trap 码：{text}"
     );
+
+    // 清单上要留下「上一次挂在哪」：kind 区分 trap / panic，detail 带原因。
+    let info = env.host.get("trapdemo").await.expect("插件记录还在");
+    let crash = info.last_crash.expect("trap 之后应当留下崩溃记录");
+    assert_eq!(crash.kind, "trap");
+    assert!(
+        crash.detail.contains("unreachable"),
+        "崩溃记录没写清原因：{}",
+        crash.detail
+    );
+    assert!(!crash.at.is_empty(), "崩溃记录没有时间");
+
+    // 重载后是新实例，旧崩溃不该继续挂在清单上。
+    let _ = env.host.reload().await.expect("重载");
+    let fresh = env.host.get("trapdemo").await.expect("插件记录");
+    assert!(fresh.last_crash.is_none(), "重载后不该还留着旧崩溃");
 }

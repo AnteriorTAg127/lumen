@@ -89,6 +89,8 @@ pub struct LoadedPlugin {
     broken: std::sync::atomic::AtomicBool,
     /// `mark_broken` 写进来的一句话（「在 tool 里 panic：… at file:line」）。
     broken_detail: parking_lot::Mutex<Option<String>>,
+    /// 最后一次「把宿主搞挂」的记录（trap / panic），只在这个实例活着的时候有效。
+    last_failure: parking_lot::Mutex<Option<lumen_core::models::PluginCrash>>,
 }
 
 impl LoadedPlugin {
@@ -184,6 +186,7 @@ impl LoadedPlugin {
             }),
             broken: std::sync::atomic::AtomicBool::new(false),
             broken_detail: parking_lot::Mutex::new(None),
+            last_failure: parking_lot::Mutex::new(None),
         })
     }
 
@@ -201,8 +204,26 @@ impl LoadedPlugin {
         }))
     }
 
+    /// 最后一次「把宿主搞挂」的记录；没挂过就是 `None`。
+    ///
+    /// 与 [`broken_reason`](Self::broken_reason) 的区别：那条只在实例被停用后才有值，
+    /// 这里 trap 与 panic 都记——trap 用完可以继续用（燃料/越界是单次调用的问题），
+    /// 但「上一次它挂在哪」值得留在清单上给人看。
+    pub fn last_failure(&self) -> Option<lumen_core::models::PluginCrash> {
+        self.last_failure.lock().clone()
+    }
+
+    fn note_failure(&self, kind: &str, detail: String) {
+        *self.last_failure.lock() = Some(lumen_core::models::PluginCrash {
+            at: lumen_core::time::now_iso(),
+            kind: kind.to_string(),
+            detail,
+        });
+    }
+
     /// 记下 panic 的说明并把这个实例标成不可用（宿主侧 `invoke_on_thread` 调用）。
     pub(crate) fn mark_broken(&self, detail: String) {
+        self.note_failure("panic", detail.clone());
         *self.broken_detail.lock() = Some(detail);
         self.broken
             .store(true, std::sync::atomic::Ordering::Release);
@@ -371,10 +392,15 @@ impl LoadedPlugin {
             Some(code) => format!(" [trap: {code:?}]"),
             None => String::new(),
         };
-        Error::tool(format!(
+        let message = format!(
             "插件 `{}` 执行 `{tool}` 失败{hint}{code}: {text}",
             self.info.id
-        ))
+        );
+        if trap.is_some() {
+            // 只记 trap：普通 Err（插件返回 `{"error": …}`）是它在正常工作。
+            self.note_failure("trap", message.clone());
+        }
+        Error::tool(message)
     }
 }
 

@@ -875,8 +875,14 @@ impl HostInner {
                         } else {
                             // 交给 wasm 的是「授权集合」，不是清单——两道闸门用同一份事实。
                             let permissions = Permissions::from_list(granted);
-                            let base =
-                                self.make_info(m, &dir, true, "loaded", None, existing.as_ref());
+                            let base = self.make_info(
+                                m,
+                                &dir,
+                                true,
+                                "loaded",
+                                (None, existing.as_ref().and_then(|e| e.last_crash.clone())),
+                                existing.as_ref(),
+                            );
                             let config = crate::manifest::load_values(&self.config.data_dir, &m.id)
                                 .unwrap_or_else(|err| {
                                     tracing::warn!(plugin = %m.id, error = %err, "读取插件配置失败，按空配置加载");
@@ -902,13 +908,19 @@ impl HostInner {
             }
         }
 
+        // 崩溃记录跟着「这个实例」走：刚加载的实例还没挂过，那就没有；
+        // 加载失败（`loaded == None`）时保留上一次已知的那条，别把线索弄丢。
+        let crash = loaded
+            .as_ref()
+            .and_then(|plugin| plugin.last_failure())
+            .or_else(|| existing.as_ref().and_then(|e| e.last_crash.clone()));
         let info = match &manifest {
             Some(m) => self.make_info(
                 m,
                 &dir,
                 enabled,
                 &status,
-                last_error.clone(),
+                (last_error.clone(), crash),
                 existing.as_ref(),
             ),
             None => self.make_error_info(&id, &dir, enabled, last_error.clone(), existing.as_ref()),
@@ -958,6 +970,8 @@ impl HostInner {
         for plugin in &mut plugins {
             if let Some(l) = loaded.get(&plugin.id) {
                 plugin.tools = l.specs.clone();
+                // 崩溃记录只在内存实例上：DB 里没有，重载后自然清掉。
+                plugin.last_crash = l.last_failure();
             }
             recompute_warnings(plugin);
             stamp_sources(plugin);
@@ -969,6 +983,7 @@ impl HostInner {
         let mut info = self.store.get_plugin(id).await?;
         if let Some(l) = self.loaded.read().get(id) {
             info.tools = l.specs.clone();
+            info.last_crash = l.last_failure();
         }
         recompute_warnings(&mut info);
         stamp_sources(&mut info);
@@ -1114,9 +1129,12 @@ impl HostInner {
         dir: &Path,
         enabled: bool,
         status: &str,
-        last_error: Option<String>,
+        // 「上次为什么没成」两件事：加载错误（字符串）与最近一次崩溃（trap/panic）。
+        // 合成一个参数是为了不越过 clippy 的 7 参上限——它俩本来就总是一起传。
+        outcome: (Option<String>, Option<lumen_core::models::PluginCrash>),
         existing: Option<&PluginInfo>,
     ) -> PluginInfo {
+        let (last_error, last_crash) = outcome;
         PluginInfo {
             id: manifest.id.clone(),
             name: manifest.name.clone(),
@@ -1132,6 +1150,7 @@ impl HostInner {
             status: status.to_string(),
             last_error,
             warnings: load_warnings(manifest, dir),
+            last_crash,
             installed_at: existing
                 .map(|e| e.installed_at.clone())
                 .filter(|s| !s.is_empty())
@@ -1172,6 +1191,8 @@ impl HostInner {
             last_error,
             // 清单都没解析出来：声明面无从比对，告警留空；原因在 `last_error` 里。
             warnings: Vec::new(),
+            // 清单都读不出来时不会有实例，也就没有新的崩溃记录：保留上一次已知的那条。
+            last_crash: existing.and_then(|e| e.last_crash.clone()),
             installed_at: existing
                 .map(|e| e.installed_at.clone())
                 .filter(|s| !s.is_empty())

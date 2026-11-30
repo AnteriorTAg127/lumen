@@ -754,3 +754,24 @@
   font-size: 11px;
   white-space: nowrap;
 }
+
+/* 最近一次崩溃：一行能读，但长错误文本要能换行，别把详情撑出横向滚动。 */
+.plugins-crash {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: baseline;
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-left: 3px solid var(--danger, #d64545);
+  background: color-mix(in srgb, var(--danger, #d64545) 8%, transparent);
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.plugins-crash code {
+  flex: 1 1 100%;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  opacity: .85;
+}

@@ -155,6 +155,12 @@ export interface PluginInfo {
    * 旧后端完全没有这个字段，两种都按 `[]` 处理。
    */
   warnings?: string[];
+  /**
+   * 这个实例最后一次「把宿主搞挂」的样子（wasm trap 或宿主线程 panic）。
+   *
+   * 只在内存里：重载插件或重启进程就清空——旧崩溃不该在修好之后还挂在清单上。
+   */
+  lastCrash?: { at: string; kind: 'trap' | 'panic'; detail: string };
 }
 
 /**

@@ -298,6 +298,19 @@ function pluginReportSections(input: PluginReportInput, heading: SectionHeading)
     }
   }
 
+  // 崩溃记录：trap 与 panic 的处置不同（trap 只是这次调用坏了，panic 会把实例停用），
+  // 报告要一眼看出「哪种、什么时候、挂在哪」。
+  if (plugin.lastCrash) {
+    const kind = plugin.lastCrash.kind === 'panic' ? '宿主线程 panic' : 'wasm trap';
+    lines.push(
+      '',
+      `${heading} 最近一次崩溃`,
+      '',
+      `- ${kind} · ${plugin.lastCrash.at}`,
+      `- ${oneLine(plugin.lastCrash.detail)}`,
+    );
+  }
+
   lines.push('', `${heading} 加载警告`, '');
   const warnings = plugin.warnings ?? [];
   if (warnings.length === 0) {

@@ -34,6 +34,8 @@ fn row_to_plugin(row: &Row<'_>) -> rusqlite::Result<PluginInfo> {
         last_error: row.get("last_error")?,
         // 加载告警不落库：它只由清单与目录决定，宿主每次读出来重算（`PluginHost::list`）。
         warnings: Vec::new(),
+        // 崩溃记录同样不落库：它是「这个内存实例」的事，重载/重启即清。
+        last_crash: None,
         installed_at: row.get("installed_at")?,
         updated_at: row.get("updated_at")?,
     })
