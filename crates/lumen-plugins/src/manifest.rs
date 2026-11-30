@@ -72,6 +72,9 @@ pub const MAX_NAME_LEN: usize = 64;
 /// 单个插件允许声明的页面数量上限。
 pub const MAX_PAGES: usize = 8;
 
+/// 单个页面允许声明多少个动作（可调用的只读工具）。
+pub const MAX_PAGE_ACTIONS: usize = 8;
+
 /// 单个插件页面 html 的最大字节数。
 pub const MAX_PAGE_BYTES: u64 = 512 * 1024;
 
@@ -432,6 +435,12 @@ pub struct PluginPageDecl {
     pub title: String,
     /// 相对 `plugin.toml` 的 html 文件，必须以 `.html` 结尾，禁止绝对路径 / `..`。
     pub entry: String,
+    /// 页面可以调用的动作：本插件已声明的、且 `read_only = true` 的工具名。
+    ///
+    /// 页面只能读——这里列不出来的工具，页面就算在 `postMessage` 里点名也会被宿主与 API 拒绝。
+    /// 旧清单没有这个键，按空数组处理（只读数据桥照常可用）。
+    #[serde(default)]
+    pub actions: Vec<String>,
 }
 
 /// 插件配置项声明（AstrBot `_conf_schema.json` 的最小对等物）。
@@ -1019,6 +1028,45 @@ impl PluginManifest {
                 )));
             }
             validate_page_entry(&page.entry)?;
+            if page.actions.len() > MAX_PAGE_ACTIONS {
+                return Err(Error::bad_request(format!(
+                    "插件 `{}` 的页面 `{}` 声明了 {} 个动作，超过上限 {MAX_PAGE_ACTIONS}",
+                    self.id,
+                    page.name,
+                    page.actions.len()
+                )));
+            }
+            let mut action_names = std::collections::BTreeSet::new();
+            for action in &page.actions {
+                if action.trim().is_empty() {
+                    return Err(Error::bad_request(format!(
+                        "插件 `{}` 的页面 `{}` 有一个空的动作名",
+                        self.id, page.name
+                    )));
+                }
+                if action.trim() != action {
+                    return Err(Error::bad_request(format!(
+                        "插件 `{}` 的页面 `{}` 的动作名 `{action}` 首尾不能有空白",
+                        self.id, page.name
+                    )));
+                }
+                if !action_names.insert(action.as_str()) {
+                    return Err(Error::bad_request(format!(
+                        "插件 `{}` 的页面 `{}` 的动作 `{action}` 重复",
+                        self.id, page.name
+                    )));
+                }
+                // 动作只能是本插件自己声明的只读工具：页面拿不到任何会改动机器的东西。
+                match self.tools.iter().find(|tool| tool.name == *action) {
+                    Some(tool) if tool.read_only => {}
+                    _ => {
+                        return Err(Error::bad_request(format!(
+                            "插件 `{}` 的页面 `{}` 的动作 `{action}` 不存在或不是只读工具",
+                            self.id, page.name
+                        )))
+                    }
+                }
+            }
         }
         for (label, value) in [
             ("repository", &self.repository),

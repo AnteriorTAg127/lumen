@@ -1096,6 +1096,13 @@ pub struct PluginInfo {
     pub status: String,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// 加载期的「声明与实际不符」：钩子 `kind` 与真实能力不符、`reads`/`writes` 越界、
+    /// 页面入口缺失、`min_lumen` 比较不了之类。
+    ///
+    /// 这些**不是**错误：插件照样加载、工具照样注册，`status` 仍然是 `loaded`。
+    /// 每次 scan / reload 重算（不落库），空数组不序列化，保持既有 JSON 形状稳定。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub installed_at: String,
     pub updated_at: String,
 }

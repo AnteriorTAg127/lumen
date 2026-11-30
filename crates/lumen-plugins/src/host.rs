@@ -292,6 +292,56 @@ impl PluginHost {
         self.inner.call_tool_in(plugin_id, tool, args, session)
     }
 
+    /// 执行一个「插件页面动作」：只有**该页面声明过**、且工具本身 `read_only = true` 时才放行。
+    ///
+    /// 页面在 sandbox iframe 里跑，唯一的写入口就是这个方法：它不给页面任何能改动机器的能力，
+    /// 校验失败一律 [`Error::bad_request`]（HTTP 层会翻成 400 并回给页面）。工具本身执行失败
+    /// （wasm trap、超时、权限不足）不当作「越权」：返回 `ToolOutput` 里 `is_error = true` 的文本，
+    /// 让页面把失败原因显示出来。
+    pub fn call_page_action(
+        &self,
+        plugin_id: &str,
+        page_name: &str,
+        tool: &str,
+        args: Value,
+        session: Option<&str>,
+    ) -> Result<ToolOutput> {
+        let plugin = self.inner.loaded(plugin_id)?;
+        let page = plugin
+            .manifest
+            .pages
+            .iter()
+            .find(|page| page.name == page_name)
+            .ok_or_else(|| {
+                Error::bad_request(format!("插件 `{plugin_id}` 没有页面 `{page_name}`"))
+            })?;
+        if !page.actions.iter().any(|action| action == tool) {
+            return Err(Error::bad_request(format!(
+                "页面 `{page_name}` 没有声明动作 `{tool}`"
+            )));
+        }
+        // 清单校验已经挡过一遍；这里是运行期的第二道闸：工具可能被改名或换成可写实现。
+        match plugin.manifest.tool(tool) {
+            Some(decl) if decl.read_only => {}
+            _ => {
+                return Err(Error::bad_request(format!(
+                    "动作 `{tool}` 会改动机器，请在对话里让模型调用"
+                )))
+            }
+        }
+
+        match self.inner.call_tool_in(plugin_id, tool, args, session) {
+            Ok(value) => {
+                let text =
+                    serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+                Ok(ToolOutput::ok(text).with_display(value))
+            }
+            Err(e) => Ok(ToolOutput::err(format!(
+                "插件页面动作 `{tool}` 执行失败: {e}"
+            ))),
+        }
+    }
+
     /// 订阅了某个钩子的已加载插件 id，按 id 字典序（`loaded` 是 `BTreeMap`）。
     ///
     /// 只算启用的插件；钩子白名单已在清单校验里挡过，这里按去空白后的名字比较。
@@ -617,8 +667,8 @@ impl HostInner {
             // 钩子声明面与钩子点能力不符：只警告，不影响加载（未知字段在 lint 里是 Error）。
             // 声明不只用来展示：读了 `reads` 宿主就裁剪，`writes` 才允许写回；
             // 它仍然不是安全边界——能力授权与钩子点本身的动作才是。
-            for warning in m.hook_warnings() {
-                tracing::warn!(plugin = %m.id, warning = %warning, "钩子声明与实际能力不符");
+            for warning in load_warnings(m, &dir) {
+                tracing::warn!(plugin = %m.id, warning = %warning, "插件声明与实际不符");
             }
             let incompatible = match m.min_lumen.as_deref() {
                 Some(min) => !crate::registry::meets_min_lumen(env!("CARGO_PKG_VERSION"), min),
@@ -751,6 +801,7 @@ impl HostInner {
             if let Some(l) = loaded.get(&plugin.id) {
                 plugin.tools = l.specs.clone();
             }
+            recompute_warnings(plugin);
             stamp_sources(plugin);
         }
         Ok(plugins)
@@ -761,6 +812,7 @@ impl HostInner {
         if let Some(l) = self.loaded.read().get(id) {
             info.tools = l.specs.clone();
         }
+        recompute_warnings(&mut info);
         stamp_sources(&mut info);
         Ok(info)
     }
@@ -921,6 +973,7 @@ impl HostInner {
             manifest: manifest.to_json(),
             status: status.to_string(),
             last_error,
+            warnings: load_warnings(manifest, dir),
             installed_at: existing
                 .map(|e| e.installed_at.clone())
                 .filter(|s| !s.is_empty())
@@ -959,6 +1012,8 @@ impl HostInner {
                 .unwrap_or_else(|| Value::Object(Default::default())),
             status: "error".to_string(),
             last_error,
+            // 清单都没解析出来：声明面无从比对，告警留空；原因在 `last_error` 里。
+            warnings: Vec::new(),
             installed_at: existing
                 .map(|e| e.installed_at.clone())
                 .filter(|s| !s.is_empty())
@@ -1098,6 +1153,95 @@ fn stamp_sources(info: &mut PluginInfo) {
             plugin_name: plugin_name.clone(),
         };
     }
+}
+
+/// 加载期的「声明与实际不符」告警：把清单说的和宿主真有的对一遍。
+///
+/// 这些**不是**错误——插件照样加载、工具照样注册，所以不进 `status` / `last_error`；
+/// 致命问题（清单解析失败、wasm 编译失败、依赖缺失、能力未授权）继续走那两个字段。
+///
+/// 覆盖范围：
+/// - 钩子 `kind` 与钩子点的真实能力不符、`reads` / `writes` 里越界或未知的字段
+///   （[`PluginManifest::hook_warnings`]）；
+/// - 清单声明了 `[[pages]]`，但 `entry` 指向的文件不在（界面上点了只会 404）；
+/// - `min_lumen` 比较不了（空串或非法 semver）：宿主按「放行」处理，这里说一声；
+/// - 目录里有未声明的 `.wasm` / `.html`（和 lint 的 `files` 规则同一条判据）。
+///
+/// 每次 scan / reload / list 都重新算，不缓存：改了 `plugin.toml` 重载就跟着变。
+/// 运行期才知道的事（插件声明了 `writes` 却一次都没写、wasm panic 的栈）不在其中，
+/// 见 `docs/features/known-gaps.md`。
+pub(crate) fn load_warnings(manifest: &PluginManifest, dir: &Path) -> Vec<String> {
+    let mut warnings = manifest.hook_warnings();
+
+    for page in &manifest.pages {
+        let entry = page.entry.trim();
+        if !entry.is_empty() && !dir.join(entry).is_file() {
+            warnings.push(format!(
+                "页面 `{}` 的 entry `{entry}` 不存在，界面上打不开",
+                page.name.trim()
+            ));
+        }
+    }
+
+    // `meets_min_lumen` 比较不了时放行（见 `registry::meets_min_lumen`）：说一声，
+    // 免得以为「声明了 min_lumen」就等于校验过了。
+    if let Some(raw) = manifest.min_lumen.as_deref() {
+        let min = raw.trim();
+        if min.is_empty() {
+            warnings.push(
+                "min_lumen 是空字符串：没法比较版本，已按「不限制」放行加载；写清 `>=x.y.z` 或删掉这个字段"
+                    .to_string(),
+            );
+        } else if crate::registry::compare_versions(crate::lint::HOST_VERSION, min).is_none() {
+            warnings.push(format!(
+                "min_lumen `{min}` 不是合法 semver：没法比较版本，已放行加载"
+            ));
+        }
+    }
+
+    let declared_wasm = manifest.wasm.trim();
+    let declared_pages: Vec<&str> = manifest
+        .pages
+        .iter()
+        .map(|page| page.entry.trim())
+        .collect();
+    let mut stray: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            let undeclared = if lower.ends_with(".wasm") {
+                name != declared_wasm
+            } else {
+                lower.ends_with(".html") && !declared_pages.contains(&name.as_str())
+            };
+            if undeclared {
+                stray.push(name);
+            }
+        }
+    }
+    stray.sort();
+    for name in stray {
+        warnings.push(format!(
+            "目录里有未声明的文件 `{name}`：宿主不会加载它，界面里也看不到（打包漏了？删掉或写进清单）"
+        ));
+    }
+
+    warnings
+}
+
+/// 从落库的清单 JSON 重算告警。
+///
+/// `warnings` 不落库（存储层没有这一列，也不需要：它只由清单 + 目录决定），
+/// 所以 [`HostInner::list`] / [`HostInner::get`] 每次读出来都重算一遍。
+fn recompute_warnings(info: &mut PluginInfo) {
+    info.warnings = serde_json::from_value::<PluginManifest>(info.manifest.clone())
+        .map(|manifest| load_warnings(&manifest, Path::new(&info.path)))
+        .unwrap_or_default();
 }
 
 /// 递归复制插件目录（跳过 VCS / 构建产物 / 符号链接）。

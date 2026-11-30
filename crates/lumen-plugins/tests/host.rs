@@ -895,3 +895,113 @@ async fn plugin_below_min_lumen_is_not_loaded() {
     let message = info.last_error.clone().unwrap_or_default();
     assert!(message.contains("需要 Lumen ≥ 99.0.0"), "实际：{message}");
 }
+
+/// 声明面写错（`kind` 与实际能力不符）要收进 `PluginInfo.warnings`：
+/// 插件照样 `loaded`——这是「说得不对」，不是「跑不起来」。
+#[tokio::test]
+async fn scan_collects_hook_kind_mismatch_as_warning() {
+    let env = TestEnv::new("warn-kind");
+    let dir = env.plugins_dir.join("polite-gate");
+    std::fs::create_dir_all(&dir).expect("建目录");
+    std::fs::write(dir.join("plugin.wasm"), PROBE_WAT).expect("写 wasm");
+    std::fs::write(
+        dir.join("plugin.toml"),
+        r#"
+id = "polite-gate"
+name = "把门写成通知"
+version = "0.1.0"
+wasm = "plugin.wasm"
+
+[[tools]]
+name = "probe"
+description = "探针工具"
+read_only = true
+parameters = { type = "object", properties = {}, required = [] }
+
+# 声明成 notify，但 tool.before 是 gate：宿主会采纳它的 deny。
+[[hooks]]
+name = "tool.before"
+description = "想拦工具调用，却把自己写成了通知"
+kind = "notify"
+"#,
+    )
+    .expect("写清单");
+
+    let plugins = env.host.scan().await.expect("scan");
+    let info = plugins
+        .iter()
+        .find(|item| item.id == "polite-gate")
+        .expect("应被扫描到");
+    assert_eq!(info.status, "loaded", "声明写错不影响加载: {info:?}");
+    assert!(
+        info.warnings
+            .iter()
+            .any(|warning| warning.contains("tool.before")
+                && warning.contains("notify")
+                && warning.contains("gate")),
+        "warnings 里要有 kind 不符的说明: {:?}",
+        info.warnings
+    );
+
+    // 重读也要有：`warnings` 不落库，靠 list() 现算，不能只在 scan 的返回值里出现一次。
+    let listed = env.host.list().await.expect("list");
+    let again = listed
+        .iter()
+        .find(|item| item.id == "polite-gate")
+        .expect("list 里也要有");
+    assert_eq!(again.warnings, info.warnings, "list() 要重算出同一份告警");
+}
+
+/// `reads` 里写了白名单外的字段：告警要指名道姓，插件仍然是 `loaded`（运行时按读不到处理）。
+#[tokio::test]
+async fn scan_collects_unknown_reads_field_as_warning() {
+    let env = TestEnv::new("warn-reads");
+    let dir = env.plugins_dir.join("greedy-reader");
+    std::fs::create_dir_all(&dir).expect("建目录");
+    std::fs::write(dir.join("plugin.wasm"), PROBE_WAT).expect("写 wasm");
+    std::fs::write(
+        dir.join("plugin.toml"),
+        r#"
+id = "greedy-reader"
+name = "多读了一个字段"
+version = "0.1.0"
+wasm = "plugin.wasm"
+
+[[tools]]
+name = "probe"
+description = "探针工具"
+read_only = true
+parameters = { type = "object", properties = {}, required = [] }
+
+# tool.secret 不在钩子字段白名单里，运行时会被静默裁掉。
+[[hooks]]
+name = "tool.before"
+description = "想读一个不存在的字段"
+reads = ["tool.name", "tool.secret"]
+"#,
+    )
+    .expect("写清单");
+
+    let plugins = env.host.scan().await.expect("scan");
+    let info = plugins
+        .iter()
+        .find(|item| item.id == "greedy-reader")
+        .expect("应被扫描到");
+    assert_eq!(info.status, "loaded", "白名单外字段不挡加载: {info:?}");
+    assert!(
+        info.warnings
+            .iter()
+            .any(|warning| warning.contains("tool.secret") && warning.contains("reads")),
+        "warnings 里要指出是哪个字段越界: {:?}",
+        info.warnings
+    );
+    // 写对的那个字段不该被顺带点名。
+    assert!(
+        !info
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("`tool.name`")),
+        "合法字段不该告警: {:?}",
+        info.warnings
+    );
+}

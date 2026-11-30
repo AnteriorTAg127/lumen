@@ -26,6 +26,26 @@
   ol.titles b { color: #dfe6f2; font-weight: 500; }
   code { background: #1d2430; border-radius: 4px; padding: 1px 5px; font-size: 12.5px; }
   .waiting { color: #6b7686; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .row input {
+    flex: 1 1 140px; min-width: 0; padding: 6px 9px; color: #dfe6f2;
+    background: #11151b; border: 1px solid #2a323f; border-radius: 7px; font: inherit;
+  }
+  .row button {
+    padding: 6px 12px; color: #dfe6f2; background: #1d2530;
+    border: 1px solid #2f3a49; border-radius: 7px; font: inherit; cursor: pointer;
+  }
+  .row button:hover { background: #24303d; }
+  .row button:disabled { opacity: .5; cursor: not-allowed; }
+  #action-status { margin: 10px 0 0; font-size: 12.5px; }
+  #action-status[data-state="ok"] { color: #5fce9b; }
+  #action-status[data-state="失败"] { color: #f08a8a; }
+  pre.output {
+    margin: 8px 0 0; padding: 10px 12px; max-height: 200px; overflow: auto;
+    color: #c8d3e2; background: #11151b; border: 1px solid #232a35;
+    border-radius: 8px; font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap; word-break: break-word;
+  }
 </style>
 </head>
 <body>
@@ -40,6 +60,17 @@
   <section class="card">
     <h2>工具</h2>
     <ul id="tools"><li class="waiting">向宿主索取…</li></ul>
+  </section>
+
+  <section class="card">
+    <h2>页面动作（只读工具）</h2>
+    <p class="hint" style="margin-bottom: 10px;">页面只能调用本插件声明为 <code>read_only = true</code> 的工具；下面这个按钮走 <code>lumen:action</code> 桥，由宿主代调 <code>hello_greet</code>。</p>
+    <div class="row">
+      <input id="action-name" value="世界" maxlength="32" aria-label="要打招呼的名字">
+      <button id="action-greet" type="button">打个招呼</button>
+    </div>
+    <p id="action-status" class="waiting">动作：未执行</p>
+    <pre class="output" id="action-output" hidden></pre>
   </section>
 
   <section class="card">
@@ -143,6 +174,65 @@
       document.getElementById('stats').innerHTML = `<dt>状态</dt><dd class="waiting">${cause.message}</dd>`;
     }
   };
+
+  // ---- 页面动作桥：请求带 requestId，宿主回 lumen:action-result 与它配对 ----
+  let actionSeq = 0;
+  const actionPending = new Map();
+  const declaredActions = new Set();
+
+  const setStatus = (state, detail) => {
+    const status = document.getElementById('action-status');
+    status.dataset.state = state;
+    status.textContent = `动作：${state}${detail ? ` · ${detail}` : ''}`;
+  };
+
+  const callAction = (tool, args) => new Promise((resolve, reject) => {
+    const requestId = `act-${(++actionSeq).toString(36)}`;
+    actionPending.set(requestId, { resolve, reject });
+    parent.postMessage({ type: 'lumen:action', requestId, tool, args }, '*');
+    // 宿主最多等插件 8s；留点余量再判超时。
+    setTimeout(() => {
+      if (!actionPending.delete(requestId)) return;
+      reject(new Error('宿主没有响应动作请求'));
+    }, 9000);
+  });
+
+  addEventListener('message', (event) => {
+    const data = event.data;
+    if (!data) return;
+    if (data.type === 'lumen:init') {
+      // 新宿主会把本页 `actions` 一起报过来；老宿主没有这个字段，按钮照常可点（由后端兜底）。
+      if (Array.isArray(data.actions)) {
+        data.actions.forEach((tool) => declaredActions.add(tool));
+        if (!declaredActions.has('hello_greet')) {
+          document.getElementById('action-greet').disabled = true;
+          setStatus('未声明', '这个页面没有 `hello_greet` 动作');
+        }
+      }
+      return;
+    }
+    if (data.type !== 'lumen:action-result') return;
+    const slot = actionPending.get(data.requestId);
+    if (!slot) return;
+    actionPending.delete(data.requestId);
+    data.ok ? slot.resolve(data) : slot.reject(new Error(String(data.content ?? '动作失败')));
+  });
+
+  document.getElementById('action-greet').addEventListener('click', async () => {
+    const name = document.getElementById('action-name').value.trim() || '世界';
+    const output = document.getElementById('action-output');
+    setStatus('执行中', '正在调用 hello_greet…');
+    try {
+      const result = await callAction('hello_greet', { name });
+      output.hidden = false;
+      output.textContent = result.content;
+      setStatus(result.ok ? 'ok' : '失败', result.ok ? '宿主已返回内容' : '工具报错');
+    } catch (cause) {
+      output.hidden = false;
+      output.textContent = cause.message;
+      setStatus('失败', cause.message);
+    }
+  });
 
   loadSelfAndTools();
   loadSessions();

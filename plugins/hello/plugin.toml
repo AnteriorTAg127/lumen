@@ -26,3 +26,5 @@ parameters = { type = "object", properties = {}, required = [] }
 name = "overview"
 title = "示例页面"
 entry = "page.html"
+# 页面能调用的动作：只能是本插件声明过、且 read_only = true 的工具。
+actions = ["hello_greet"]

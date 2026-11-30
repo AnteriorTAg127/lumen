@@ -644,6 +644,13 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         (
+            "POST",
+            "/api/plugins/{id}/pages/{name}/actions/{tool}",
+            "plugins",
+            "执行插件页面动作（仅限该页声明过的只读工具，成功后写一条工具审计）",
+            false,
+        ),
+        (
             "GET",
             "/api/plugins/{id}/hooks",
             "plugins",

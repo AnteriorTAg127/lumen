@@ -72,6 +72,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/plugins/{id}/config/rollback", post(rollback_config))
         .route("/plugins/{id}/pages", get(list_plugin_pages))
         .route("/plugins/{id}/pages/{name}", get(serve_plugin_page))
+        // 页面动作：只放行页面自己声明过、且工具 `read_only = true` 的组合
+        .route(
+            "/plugins/{id}/pages/{name}/actions/{tool}",
+            post(call_page_action),
+        )
         // 插件钩子：列出声明 + 用默认/自定义 payload 试跑一次（不经过真实聊天）
         .route("/plugins/{id}/hooks", get(list_plugin_hooks))
         .route("/plugins/{id}/hooks/{point}/try", post(try_plugin_hook))
@@ -201,8 +206,38 @@ async fn get_plugin(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<PluginInfo>> {
-    let plugin = plugins_bridge::get(&state.plugins, &id).await.api()?;
+    let mut plugin = plugins_bridge::get(&state.plugins, &id).await.api()?;
+    attach_page_actions(&state, &mut plugin);
     Ok(Json(plugin))
+}
+
+/// 把**磁盘清单**里的页面声明（含 `actions`）盖到 `PluginInfo.manifest.pages` 上。
+///
+/// 落库的清单 JSON 是上一次扫描的快照：插件改了 `[[pages]]` 又没重扫时它会缺 `actions`，
+/// 前端读详情就看不到可调用动作。这里以插件目录里的 `plugin.toml` 为准，读不到就保持原样
+/// （详情接口不该因为清单读失败而整体 500）。
+fn attach_page_actions(state: &AppState, plugin: &mut PluginInfo) {
+    let Ok(manifest) = plugin_manifest(state, &plugin.id) else {
+        return;
+    };
+    if manifest.pages.is_empty() {
+        return;
+    }
+    let pages: Vec<Value> = manifest
+        .pages
+        .iter()
+        .map(|page| {
+            json!({
+                "name": page.name,
+                "title": page.title,
+                "entry": page.entry,
+                "actions": page.actions,
+            })
+        })
+        .collect();
+    if let Some(object) = plugin.manifest.as_object_mut() {
+        object.insert("pages".to_string(), Value::Array(pages));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1179,7 +1214,14 @@ async fn list_plugin_pages(
     let pages: Vec<Value> = manifest
         .pages
         .iter()
-        .map(|page| json!({ "name": page.name, "title": page.title, "entry": page.entry }))
+        .map(|page| {
+            json!({
+                "name": page.name,
+                "title": page.title,
+                "entry": page.entry,
+                "actions": page.actions,
+            })
+        })
         .collect();
     Ok(Json(json!({ "id": id, "pages": pages })))
 }
@@ -1224,6 +1266,87 @@ async fn serve_plugin_page(
         ),
     ];
     Ok((headers, html).into_response())
+}
+
+/// `POST /api/plugins/{id}/pages/{name}/actions/{tool}` 的请求体。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageActionBody {
+    /// 工具参数，缺省按 `{}` 处理；只接受 JSON 对象。
+    #[serde(default)]
+    args: Value,
+    /// 这次调用属于哪个回合：只影响审计与插件日志的 `session_id`。
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+/// 让插件页面执行一个动作（本插件声明过的只读工具）。
+///
+/// 页面在 `sandbox="allow-scripts"` 的 iframe 里，自身拿不到任何宿主能力；这是它唯一的
+/// 出口，且边界固定为「页面 `actions` 里列出的 tool 且 `read_only = true`」——校验在
+/// [`PluginHost::call_page_action`] 里做，失败是 400。
+///
+/// 不做审批：只读工具本来就不弹审批，页面动作因此只留一条审计（`kind='tool'`，
+/// `action='allow'`，`subject='<plugin>:<tool>'`，`meta.source='page'`）。审计写库失败
+/// 只告警——动作本身已经执行完，账本不该反过来否决结果。
+async fn call_page_action(
+    State(state): State<Arc<AppState>>,
+    Path((id, name, tool)): Path<(String, String, String)>,
+    body: Option<Json<PageActionBody>>,
+) -> ApiResult<Json<Value>> {
+    ensure_pages_available(&state, &id).await?;
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+    let args = match body.args {
+        Value::Null => json!({}),
+        value if value.is_object() => value,
+        _ => return Err(ApiError::bad_request("args 必须是 JSON 对象")),
+    };
+    let session = body
+        .session_id
+        .map(|session| session.trim().to_string())
+        .filter(|session| !session.is_empty());
+
+    let plugins = Arc::clone(&state.plugins);
+    let (task_id, task_page, task_tool) = (id.clone(), name.clone(), tool.clone());
+    let task_session = session.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        plugins.call_page_action(
+            &task_id,
+            &task_page,
+            &task_tool,
+            args,
+            task_session.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("插件页面动作线程失败：{err}")))?
+    .api()?;
+
+    let mut event = lumen_store::NewAuditEvent::new("tool", format!("{id}:{tool}"), "allow")
+        .note(format!("插件页面动作：{name}"))
+        .meta(json!({"source": "page", "pluginId": id, "page": name}).to_string());
+    if let Some(session) = session.as_deref() {
+        event = event.session(session);
+    }
+    if let Err(err) = state.store.record_audit(event).await {
+        tracing::warn!(
+            %err, plugin = %id, page = %name, tool = %tool,
+            "写页面动作审计失败（动作本身已执行）"
+        );
+    }
+
+    let mut payload = json!({
+        "plugin": id,
+        "page": name,
+        "tool": tool,
+        "ok": !output.is_error,
+        "content": output.content,
+        "isError": output.is_error,
+    });
+    if let Some(display) = output.display {
+        payload["display"] = display;
+    }
+    Ok(Json(payload))
 }
 
 async fn set_enabled(
