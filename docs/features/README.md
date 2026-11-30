@@ -184,3 +184,6 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M53 | 0.45.0 | 插件页面动作的两步确认：`[[pages]].confirm` 声明必须确认的非只读动作；首发 202 + approvalId（不执行），`/confirm` 才执行；令牌一次性 / 120 秒 / 归属校验；确认与否都进审计 |
 | M54 | 0.46.0 | 插件运行时台账（`/api/plugins/stats`、`/{id}/stats`、`/stats/reset`：调用/失败/钩子/拒绝/超时/平均/最长与最近一次错误，只在宿主内存里；插件页表格 + `lumen plugin stats`）；页面动作待确认上提（`/plugins/page-actions/pending` 与 `/{id}/cancel`：宿主页横幅、倒计时、撤回写 deny 审计） |
 | M55 | 0.47.0 | 台账按天留存（迁移 v11 `plugin_stats_daily`，宿主每 60 秒累加落库、保留 90 天、`LUMEN_STATS_FLUSH_SECS=0` 可关；`/api/plugins/stats/history` 两条）与钩子调用记录（`hook_log` 环形 500 条只记键名与字节数；`GET/DELETE /api/plugins/{id}/hook-log`）；插件页新增「按天台账」与「调用记录」 |
+| M56 | 0.48.0 | 一个数据目录只允许一个宿主（`lumen.lock`，第二个进程退出码 3；`LUMEN_ALLOW_MULTI=1` 旁路；陈旧锁接管并 warn；心跳 60 秒）；台账写库两段式（`delta_batch`/`commit_delta`，失败那一轮下一轮重试，`reset` 让在飞批次失效）；依赖关系图导出 SVG |
+| M57 | 0.49.0 | 锁改用 `flock` 收尾（拿到才算持有、复核 `(dev, ino)`、心跳原地覆写持锁 fd、`Drop` 先删文件再关 fd）；插件失败三层分类（wasm trap / 宿主线程 panic 停用实例 / 超时）；单插件状态报告导出 Markdown（密钥 `••••`） |
+| M58 | 0.50.0 | 插件状态**总览**报告（`lumen-plugins-all-<日期>.md`：摘要 + 逐插件节，复用单插件报告）；e2e 补模型页 / 协作页 / 设置页三个 390×844 窄屏页组（31 页 267 项） |

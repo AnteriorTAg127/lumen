@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.49.0-l26`，`cargo test --workspace` 682 passed、smoke 360 项、e2e 238 项（28 页），
+版本基线：`v0.50.0-m27`，`cargo test --workspace` 682 passed、smoke 360 项、e2e 267 项（31 页），
 Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 
 ## 一、初始目标（m00001）
@@ -211,7 +211,7 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 「AstrBot 的插件能带自己的界面并操作」 | 已交付（**只读边界**） | `[[pages]]` 加 `actions`（≤8，必须是本插件已声明且 `read_only = true` 的工具，违反是清单硬错误）；`POST /api/plugins/{id}/pages/{name}/actions/{tool}`；宿主 `PluginHost::call_page_action` 二次校验；前端桥加 `lumen:action` → `lumen:action-result`（requestId 配对，未声明动作本地拒绝、不发请求）；`plugins/hello/page.html` 的「打个招呼」按钮实测返回 `{"message":"你好，世界！"}`，并落一条 `kind=tool` 审计（`subject=hello:hello_greet`、`note=插件页面动作：overview`、`meta.source=page`）；被拒的调用不留审计 |
 | 「插件清单写错了，界面上根本看不出来」 | 已交付 | `PluginInfo.warnings`（空数组不序列化，老客户端不受影响）；`host.rs` 的 `load_warnings`/`recompute_warnings` 在每次 scan/reload 重算；实测 `warndemo` 两条真实文案（kind 与实际能力不符、`reads` 里有未知字段 `tool.secret`），插件仍 `loaded`；`/plugins` 详情「加载警告 N 条」，设置页卡片加小圆点 |
 | 「插件页面能不能调会改东西的工具」 | **故意不做** | 页面动作只放只读工具；会改磁盘/发网络的工具必须回到对话里走工具审批。理由写在 `docs/features/plugin-page-actions.md`「两层拒绝」 |
-| 「页面动作能不能弹审批」 | 未做 | 审批属于回合 SSE 的生命周期，页面动作是独立 HTTP 请求，没有回合上下文；真要做需要给审批中心加一个「非回合请求」通道（`ApprovalHub` 目前按 `session + message` 索引） |
+| 「页面动作能不能弹审批」 | **部分完成**（0.45 + 0.46） | 0.45：宿主自己渲染确认条 + 一次性令牌（120 秒）——是「页面动作自己的审批」，不进统一审批中心。0.46：`GET /api/plugins/page-actions/pending` 把待确认动作**上提到宿主页**（插件页横幅，每秒递减、过期返回 410），`POST /api/plugins/page-actions/{id}/cancel` 可撤回并落 deny 审计。仍未做：并入统一审批中心（`ApprovalHub` 按 `session + message` 索引，页面动作没有回合上下文，要新开一条「非回合请求」通道） |
 | 「e2e 要覆盖新界面」 | 已交付 | 新增 `plugins-page-action`（iframe 内真点按钮 → `#action-status` 以「动作：ok」开头、`#action-output` 非空）与 `plugins-warnings`（warndemo 有 2 条、pagedemo 0 条）两个页组，e2e **214 项 / 26 页**，release 与 debug 各跑两轮全绿 |
 | 「磁盘别炸」 | 达标 | 期间 `target` 峰值 41 G（另两个子代理并行编译），按规则删 `incremental` 与 `build/*/lumen-*/out` 里 >50M 的测试二进制后回到 **15 G**；根分区 153 G 可用 |
 
@@ -250,3 +250,42 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 顺手补的两处：`take_delta()` 里 `max_micros` 不做差（高水位差会把「两次各 3000µs」算成 0），改为记窗口内最大值；`HookLog` 的 `id` 与在飞票（timeout 先占号）分开两套自增，列表里不再出现号段断档。
 
 仍未做：台账 flush 是「先取增量再写库」，某轮 upsert 失败会丢这一分钟的差（只 warn）；多进程共享同一 `--data-dir` 会双计（表不会坏，数字偏大），文档已写明「一个数据目录只该有一个宿主进程」。
+
+## 十八、0.48.0 的复核：一个数据目录只许一个宿主，台账不再丢分钟
+
+| 你提过的点 | 状态 | 落地与证据 |
+| --- | --- | --- |
+| 「别又弄炸了」（同一个数据目录被两个进程写） | 已交付 | `crates/lumen-server/src/instance.rs`：`<data_dir>/lumen.lock`（`{pid, instance, startedAt, heartbeatAt, exe}`）；unix 靠 `/proc/<pid>` + 心跳判活，活着就**退出码 3**并打三行文案（宿主 pid、数据目录、`LUMEN_ALLOW_MULTI=1` 旁路）；陈旧锁接管时 warn「接管了 pid … 留下的陈旧锁」；`LUMEN_ALLOW_MULTI=1` 只写 `lumen.lock.<pid>`、不删别人的锁。实测：7787 上第二个实例 `exit=3`，`kill -9` 后新进程接管，两个 SIGTERM 后目录里无锁残留 |
+| 「台账别丢数据」 | 已交付 | 两段式：`StatsRegistry::delta_batch()` 取批次（水位不动）→ 逐条 `upsert_plugin_stats_daily`（200ms×2 重试）→ 全成功才 `commit_delta(generation)`；`reset()` 让 generation 前进，在飞的旧批次提交会被拒。9 个用例含「8 线程 ×100 次不丢不双计」 |
+| 「插件页要能把图发给别人」 | 已交付（顺带） | 依赖关系图卡片头「导出 SVG」，序列化前补 `xmlns`/宽高、内联写死配色、去掉交互属性，`lumen-plugin-deps-<日期>.svg` 可直接贴进 issue；e2e 用 `Browser.downloadWillBegin` 验文件名 |
+
+门禁：`cargo test --workspace` **672 passed**、release smoke **360/360**、release e2e **236/236（28 页）**、clippy/fmt/tsc/build 全绿。
+
+仍未做：Windows 上仍是「`create_new` + 心跳 5 分钟」，`create_new` 与写 JSON 之间有窄窗口（要 `CreateMutexW`/`LockFileEx` 才能对称解决）；pid 复用会误判 Busy（宁误报不并行写）；`/proc` 在容器里可能看不到别的命名空间的进程。
+
+## 十九、0.49.0 的复核：失败要分得清，锁要真的硬
+
+| 你提过的点 | 状态 | 落地与证据 |
+| --- | --- | --- |
+| 「插件失败别只给一句英文」 | 已交付 | 三层分类：**wasm trap**（`wasmi::TrapCode`：燃料耗尽 / `unreachable`＝多半它自己 panic 了 / 越界 / 栈溢出，末尾附 `[trap: …]`）、**宿主线程 panic**（`catch_unwind` + 一次性 panic 钩子记录 `消息 at file:line`，该实例立即标记停用，后续调用直接说「已停用，重载后恢复」——避免一次 panic 被放大成每次调用都失败）、**超时**（5s / 8.5s 外层）。真实输出见 `TRAP_WAT` 用例 |
+| 「两个进程同时判锁陈旧」 | 已交付 | unix 改用 `flock(LOCK_EX\|LOCK_NB)`（6 行 `extern "C"`，不引 `libc` 依赖）：拿到才算持有；拿到后复核 `(st_dev, st_ino)`，路径被换就重开重试；心跳**原地覆写持锁 fd**（`rename` 会换 inode 把锁弄丢）；`Drop` 先删文件再关 fd（反方向会留「别人刚 flock 成功、我们把文件 unlink、第三个进程建新文件又能拿锁」的双开窗口） |
+| 「插件状态要能发给别人看」 | 已交付 | 插件详情「导出报告」→ `lumen-plugin-<id>-<日期>.md`：清单 / 配置 / 能力授权 / 运行时台账 / 加载警告 / 最近日志；**secret 一律 `••••`**（后端本就不返回值，前端还要先判 `field.secret` 再走默认值回退）；样例 `grep -c "sk-"` = 0 |
+
+门禁：`cargo test --workspace` **682 passed**、release smoke **360/360**、release e2e **238/238（28 页）**、clippy/fmt/tsc/build 全绿、CI run 46497267173 **七个 job 全 success**。
+
+**这一轮 CI 抓到我自己写的真 bug**：Windows 上没有 flock，我把 `Contended` 当 unix 语义用，导致**任何陈旧锁都再也接管不了**——`kill -9` 之后数据目录在 Windows 上永远起不来；另有两条 cfg 相关（`Barrier` 未用、接管 warn 读到的是删完后的空文件）。三条都不是放宽断言解决的，而是改实现；`concurrent_acquire_only_one_wins` 收成 unix-only，并补一条 `stale_lock_is_taken_over_without_flock` 把「Windows kill -9 后还能起来」钉住。
+
+仍未做：Windows 的窄竞态（同上）；混跑 ≤0.47 的旧二进制会通过 `rename` 把锁文件换成新 inode、让新版的 flock 失去意义（升级期间别让新旧版本共用一个数据目录）；NFS/CIFS 上 flock 语义不可靠。
+
+## 二十、0.50.0 的复核：报告能整份发出去，窄屏真的量过
+
+| 你提过的点 | 状态 | 落地与证据 |
+| --- | --- | --- |
+| 「插件状态要能发给别人看」（0.49 只做了单个） | 已交付 | 插件页 hero 区「导出全部」→ `lumen-plugins-all-<日期>.md`：摘要（总数 / 已加载 / 被禁用或出错 / 网络权限未授权）+ 每个插件一节，正文复用单插件报告（`pluginReportSections` 抽出，单插件输出与 0.49 逐字节一致）；15 个插件的真实样例 538 行 / 8313 字节，`grep -c "sk-"` = **0** |
+| 「网络权限未授权」怎么算 | 已交付（口径写进报告） | 不能只看 `permissions.includes('http')`（那只是声明）：用 `status === 'blocked'` 且从 `lastError` 的「需要授权：…」里解析待授权项；解析不到才退回「非默认能力」。两例单测钉住：`kv` 被撤销不算网络待授权、`http` 未授权计 1 |
+| 「窄屏别只看插件页」 | 已交付 | e2e 新增 `models-narrow` / `collab-narrow` / `settings-narrow` 三个 390×844 页组：页面级 `scrollWidth <= innerWidth + 2`、骨架与关键控件可见、设置页两个标题 `scrollIntoView` 后量 `getBoundingClientRect()`（**不看 `textContent`**——`hidden` 的面板里文本照样有值）、模型卡用 `:not(.models-card-skeleton)` 排除骨架、点卡片用真鼠标并 `elementFromPoint` 命中校验 |
+| 「断言要能真的失败」 | 已交付 | 负向验证一次：把「记忆节奏」标题改成不存在的字符串 → 该条红、两条邻居仍绿、总数 266/1、`EXIT=1`，改回后 267/0 |
+
+门禁：`cargo test --workspace` **682 passed**、release smoke **360/360**、release e2e **267/267（31 页）**、clippy/fmt/tsc/build 全绿。
+
+仍未做：`/audit` 页还没有「导出全部状态」的入口（现在只有 JSON / CSV 导出与单插件报告）；窄屏还没覆盖 `/traces`、`/audit`、`/knowledge`。
