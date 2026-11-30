@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.41.0-d18`，`cargo test --workspace` 594 passed、smoke 327 项、e2e 206 项（24 页），
+版本基线：`v0.42.0-e19`，`cargo test --workspace` 599 passed、smoke 332 项、e2e 206 项（24 页），
 Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 
 ## 一、初始目标（m00001）
@@ -128,6 +128,7 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 0.38.0 | `v0.38.0-a15` | 兼容 AstrBot 的 `dict`/`list`（`json` 受限别名，保留原名）+ 11 种 kind；`lumen audit --cursor/--all/--total` 与「摘要/会话」两列（复用存储层分页）；e2e 加 `/plugins` 窄屏 390×844（无横向溢出、两栏堆叠）；549 tests / 299 smoke / 206 e2e（24 页） |
 | 0.39.0 | `v0.39.0-b16` | 市场安装先算依赖闭包：`GET /market/plan` + `withDependencies` 按拓扑序逐个装（远程逐包摘要校验）、`plugin install --with-deps --dry-run`、市场面板「需要先安装依赖」确认层；配置历史逐键差异（`diff_versions` / `/history/{file}/diff` / `plugin config-history --diff` / 设置页差异表）；568 tests / 307 smoke / 206 e2e |
 | 0.40.0 | `v0.40.0-c17` | 插件日志落库（迁移 v10 `plugin_logs`，每插件 2000 条，`GET/DELETE /api/plugins/{id}/logs`、`/logs/counts`、`lumen plugin logs`、`/plugins` 详情日志卡）；钩子 `reads/writes` 变成运行时边界（声明后只收到声明字段，未声明 `turn.note` 的写回被丢弃，未知字段升 Error，`hookDetails.enforced`）；587 tests / 319 smoke / 206 e2e |
+| 0.42.0 | `v0.42.0-e19` | 插件日志按会话汇总（`GET /api/plugins/{id}/logs/sessions`，warn/error 计数、首末时间、未归属回合单独统计；日志卡加会话 chip 与「打开会话 / 看这轮轨迹 / 复制 id」）；收藏插件源健康巡检（`GET /api/plugins/market/health`：可达性、签名档位、索引是否过期、`minLumen` 高于宿主的条目数，面板「巡检全部」+ `lumen plugin market health`）；599 tests / 332 smoke / 206 e2e |
 | 0.41.0 | `v0.41.0-d18` | 插件日志带上回合会话（`call_tool_in` → `HostState.session`，`?sessionId=` 与 `sessions[]`、CLI `--session`、日志卡会话下拉）；插件市场多仓库收藏（`plugins.marketRepos`、`/api/plugins/market/repos` 4 路并发探测、市场面板换仓库选择器 + 添加/移除、CLI `plugin market`）；594 tests / 327 smoke / 206 e2e |
 
 **现在真正还差的（诚实清单）**
@@ -192,3 +193,12 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 「钩子的透明度能不能变成约束」 | 已交付：声明了 `reads` 的钩子只收到声明过的字段（`hook`/`sessionId` 始终可见），空 `reads` 保持全量（旧清单行为不变）；`turn.before` 返回 note 但没声明 `writes=["turn.note"]` → 丢弃并 warn；未知字段从 Warning 升为 Error（`lumen plugin validate` 退出码 1）；`hookDetails[]` 增 `enforced`，`/plugins` 页徽标加「受约束」胶囊 | `lumen plugin validate plugins/hookdemo`；`/api/plugins` 里看 `hookDetails[].enforced`；文档 `docs/features/plugin-hook-contract.md` 第六节写清「裁剪不是沙箱」 |
 | 「多监控磁盘」 | `target` 峰值 32 G → 回收后 12 G；根分区 61 G 已用 / 136 G 可用（32%） | `du -sh target` |
 | 「子代理是个好东西」 | 本轮两个子代理并行（插件日志 / 钩子约束），我只做裁决（同一批文件的两处改动合并提交）、统一计数、跑门禁与 e2e | `docs/features/README.md` 的 M38（0.40 指针）与 M48 两行 |
+
+## 十三、0.42.0 的复核：日志能落到会话上，插件源能一眼看健康
+
+| 你的要求（原话要点） | 现在的状态 | 自己怎么验 |
+| --- | --- | --- |
+| 「插件出问题要能查，最好能对上哪一轮」 | 已交付：`session_id` 由宿主写入 `plugin_logs`；`GET /api/plugins/{id}/logs/sessions` 单条聚合出每个会话的 `total/warn/error` 与首末时间，`session_id IS NULL` 归「(未归属回合)」；日志卡顶部会话下拉 + 「全部会话 / 只看异常」chip，选中会话后可一键「打开会话」「看这轮的轨迹」「复制会话 id」 | `/plugins` → 选中插件 → 日志卡；或 `curl -s localhost:7787/api/plugins/hello/logs/sessions` |
+| 「插件源多起来以后要能看谁坏了」 | 已交付：`GET /api/plugins/market/health` 汇总 `total/reachable/stale/unsigned/trusted`，每个源带可达性、签名档位（active/retired/untrusted/unverified）、生成时间与是否过期（>7 天）、`entryIssues`；市场面板「巡检全部」渲染健康卡并能直接「选用」该源；CLI `lumen plugin market health [--json]` | 设置页 → 插件 → 市场 → 「巡检全部」；`lumen plugin market health` |
+| 「多监控磁盘」 | `target` 38 G → 清 `incremental` 与 `build/*/*/out` 大产物 → **31 G**（限制 32 G 内） | `du -sh target` |
+| 「子代理是个好东西」 | 本轮两个子代理并行（日志会话视图 / 源健康巡检），我只做 openapi 登记、门禁、e2e 与提交 | `docs/features/README.md` 的 M50 行 |

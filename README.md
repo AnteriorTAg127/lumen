@@ -1115,7 +1115,9 @@ wasm SHA-256、权限、工具与 `min_lumen`，安装前逐项核对：
 设置项 `plugins.marketRepos` 可以收藏最多 12 个插件源（本地目录或 http(s) 地址），市场面板顶部下拉直接切换，
 选中即自动读取索引；坏源只标红并给出原因，不影响其它源。收藏与可达性也走接口
 `GET /api/plugins/market/repos`（最多 4 个并发探测，远程单源 20 秒超时），命令行是
-`lumen plugin market repos|add|remove`。
+`lumen plugin market repos|add|remove`。收藏变多后可以用市场面板的「巡检全部」一次体检：
+`GET /api/plugins/market/health`（或 `lumen plugin market health [--json]`）给出每个源的可达性、
+签名档位、索引是否超过 7 天没更新、以及有多少条插件要求更高的 Lumen 版本，坏源单独一行说明原因。
 
 装了依赖的插件不必自己一个个补：条目声明了 `dependencies` 的，点「安装」会先请求
 `GET /api/plugins/market/plan?repo=&id=` 算一次账，弹一层「需要先安装依赖」列出装谁、什么版本、谁已满足；
@@ -1560,7 +1562,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **327 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步、配置字段类型与审计游标、依赖安装计划、配置差异、插件日志与会话归属、钩子声明约束、多仓库收藏），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **332 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步、配置字段类型与审计游标、依赖安装计划、配置差异、插件日志与会话归属、钩子声明约束、多仓库收藏），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 24 页（独立插件页 `/plugins` 与其依赖关系图、聊天页 `/`、`/skills`、`/models`、`/traces`、`/audit`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / **远程插件市场（http 地址）** / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于 / 插件页窄屏（390×844））做 **206 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/target-budget.sh` | 构建目录守卫：报告 `target` 总量与 debug/release/incremental/build 分项，`--enforce` 时按「测试二进制副本 → incremental → `cargo clean --profile dev`」回收；`target/release` 永不删。退出码 0 在预算内 / 1 超预算只报告 / 2 回收后仍超 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
@@ -1572,7 +1574,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（327 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（332 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |
