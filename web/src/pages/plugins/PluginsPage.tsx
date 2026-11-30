@@ -24,6 +24,7 @@ import { CapabilityGrants } from './CapabilityGrants';
 import { HookPayloadPanel, PAYLOAD_SOURCE_LABEL, useHookPayload } from './HookPayload';
 import { DependencyGraph } from './DependencyGraph';
 import { PermissionAudit } from './PermissionAudit';
+import { PluginLogs } from './PluginLogs';
 import './plugins.css';
 
 /** 市场索引只在用户读过仓库时才有：本地存过地址就拿一份，用不上就安静地不显示徽标。 */
@@ -362,6 +363,8 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
         <div className="plugins-hooks">{hookRows.map(hook => <span key={hook.name} className="plugins-hook">
           <span className={`plugins-hook-badge${hook.kind === 'gate' ? ' is-gate' : ' is-notify'}`}
             title={`${hook.name} · ${hookKindName(hook.kind)}：${hook.kind === 'gate' ? '它返回 deny 时这次工具调用就被拒绝' : '它的返回值被忽略，只做通知'}`}>{hookLine(hook)}</span>
+          {hook.enforced && <span className="plugins-hook-enforced"
+            title="受约束：宿主只把声明过的字段交给它（hook / sessionId 例外），没声明写权限的写回会被丢弃。裁剪不是沙箱——声明过的字段仍是完整内容。">受约束</span>}
           <button type="button" className="plugins-button is-tiny" disabled={Boolean(trialPoint) || payload.invalid}
             title={payload.invalid ? '载荷还没填对：先把手填 JSON 改对' : `试跑 ${hook.name}（载荷取「载荷」区里选的那一种）`} aria-label={`试跑钩子 ${hook.name}`}
             onClick={() => void tryHook(hook.name)}>{trialPoint === hook.name ? '试跑中…' : '试跑'}</button>
@@ -438,6 +441,7 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
           </li>)}</ul>)}
     </section>
 
+    <PluginLogs pluginId={plugin.id}/>
     {openPage && <PluginPage plugin={plugin} page={openPage.name} title={openPage.title} onClose={() => setOpenPage(undefined)}/>}
   </article>;
 }

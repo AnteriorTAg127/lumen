@@ -81,6 +81,11 @@ fn hook_manifest(id: &str, hooks: &[&str]) -> String {
     for hook in hooks {
         text.push_str("\n[[hooks]]\n");
         text.push_str(&format!("name = \"{hook}\"\n"));
+        // 0.40 起 `writes` 是运行时约束：不声明 `turn.note` 的钩子写回会被丢弃，
+        // 这里的夹具统一声明它（未声明的行为见 `hook_enforcement.rs`）。
+        if *hook == "turn.before" {
+            text.push_str("writes = [\"turn.note\"]\n");
+        }
     }
     text
 }

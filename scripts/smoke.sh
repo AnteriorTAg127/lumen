@@ -302,10 +302,17 @@ escaped = "".join("\\%02x" % byte for byte in raw)
 )
 (target / "plugin.toml").write_text(
     'id = "hookdemo"\nname = "钩子演示"\nversion = "0.1.0"\nwasm = "hookdemo.wasm"\n\n'
-    '[[hooks]]\nname = "tool.before"\n'
+    '[[hooks]]\nname = "tool.before"\nreads = ["tool.name"]\n'
 )
 PY
 curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null && ok "钩子插件已扫描" || bad "钩子插件扫描失败"
+
+# 声明即边界（0.40）：声明了 reads 的钩子在 hookDetails 里带 enforced=true；
+# 裁剪只影响载荷，`deny` 判定照旧（下面这条会话的拒绝消息就是证据）。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json 'next(p for p in d if p["id"] == "hookdemo")["hookDetails"][0]["enforced"]')" \
+  "True" "hookDetails 标出受约束的钩子（声明了 reads）"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json 'next(p for p in d if p["id"] == "hookdemo")["hookDetails"][0]["reads"]')" \
+  "['tool.name']" "hookDetails 回读声明的 reads"
 
 HSID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
   -d '{"title":"钩子冒烟"}' | json 'd["id"]')
@@ -367,9 +374,47 @@ curl -fsS -N "${AUTH[@]}" -X POST "$BASE/sessions/$TSID/messages" -H 'content-ty
 grep -q '"isError":false' "$DATA_DIR/turn-note.sse" && ok "turn.before 的 note 不影响工具调用" || bad "turn.before 影响了工具调用"
 check "$(curl -fsS "$BASE/health" | json 'd["ok"]')" "True" "turn.before 不影响健康检查"
 
+# 这个插件没声明 writes = ["turn.note"]：note 必须被丢弃（不标受约束 + 服务端 warn），
+# 但回合照常走完 —— 写回裁剪不是「插件报错」。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json 'next(p for p in d if p["id"] == "turndemo")["hookDetails"][0]["enforced"]')" \
+  "False" "没声明 writes 的钩子不标受约束"
+[[ "$(grep -c '没声明写权限' "$DATA_DIR/server.log" || true)" -ge 1 ]] \
+  && ok "未声明 turn.note 的写回被忽略并记 warn" || bad "未声明 turn.note 的写回没有被丢弃"
+[[ "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$TSID/messages" | grep -c '冒烟提示' || true)" -eq 0 ]] \
+  && ok "被丢弃的 note 没有进会话" || bad "被丢弃的 note 进了会话"
+
 # 收尾：这个插件留着会让后面每一轮都多一段提示，删掉还原环境。
 rm -rf "$TDIR"
 curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null
+
+# 体检门禁：`reads` 里的未知字段是 Error（裁剪按字段名逐字比对，写错等于没声明），
+# `lumen plugin validate` 因此退出码 1；同一份清单把字段改对就通过。
+LINT_DIR="$DATA_DIR/lint-badreads"
+mkdir -p "$LINT_DIR"
+printf '\0asm\1\0\0\0' > "$LINT_DIR/lintdemo.wasm"
+cat > "$LINT_DIR/plugin.toml" <<'TOML'
+id = "lintdemo"
+name = "体检演示"
+version = "0.1.0"
+wasm = "lintdemo.wasm"
+
+[[hooks]]
+name = "tool.before"
+description = "看一眼工具名"
+reads = ["tool.nope"]
+TOML
+set +e
+"$BIN" plugin validate "$LINT_DIR" >"$DATA_DIR/lint-badreads.log" 2>&1
+LINT_CODE=$?
+set -e
+check "$LINT_CODE" "1" "未知 reads 让 plugin validate 退出码 1"
+grep -q '未知字段 `tool.nope`' "$DATA_DIR/lint-badreads.log" && ok "体检指出未知字段与可用字段" || bad "体检没有指出未知字段"
+sed -i 's/"tool.nope"/"tool.name"/' "$LINT_DIR/plugin.toml"
+set +e
+"$BIN" plugin validate "$LINT_DIR" >/dev/null 2>&1
+LINT_OK_CODE=$?
+set -e
+check "$LINT_OK_CODE" "0" "reads 改对后 plugin validate 通过"
 
 # 插件配置（借鉴 AstrBot `_conf_schema.json`）：声明 → 宿主渲染 → 校验 → 落盘
 CFG_DIR="$DATA_DIR/plugins/cfgdemo"
@@ -438,6 +483,64 @@ check "$("$BIN" plugin config-history cfgdemo --diff "$CFG_NEW" --against "$CFG_
 check "$(curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/cfgdemo/config/history/$CFG_NEW/diff?against=nope.json")" "400" "diff 对照不存在的版本 400"
 curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/cfgdemo/config/rollback" -H 'content-type: application/json' -d "{\"file\":\"$CFG_OLD\"}" >/dev/null
 check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | json 'd["values"]["mode"] == "thorough"')" "True" "回滚后配置回到旧值"
+
+# 插件日志：插件调 host_call("log") 时宿主除写 tracing 外还落一份进库，
+# 进程重启后仍能查；这里是「调用 → 查得到 → 汇总看得到 → CLI 看得到 → 清得掉」的整条链路。
+say "插件日志"
+LOG_DIR="$DATA_DIR/plugins/logdemo"
+mkdir -p "$LOG_DIR"
+python3 - "$LOG_DIR" <<'PYLOG'
+import json, pathlib, sys
+
+target = pathlib.Path(sys.argv[1])
+
+
+def wat(raw: bytes) -> str:
+    # WAT 数据段只认反斜杠十六进制转义：中文与引号都按字节写，避免引号截断字符串。
+    return "".join("\\%02x" % byte for byte in raw)
+
+
+args = json.dumps({"level": "warn", "message": "冒烟日志：kv 写入被拒"},
+                  ensure_ascii=False, separators=(",", ":")).encode()
+ok = b'{"ok":true}'
+(target / "logdemo.wasm").write_text(
+    '(module\n'
+    '  (import "lumen" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32) (result i32)))\n'
+    '  (memory (export "memory") 2)\n'
+    '  (data (i32.const 1024) "log")\n'
+    '  (data (i32.const 1040) "%s")\n'
+    '  (data (i32.const 3000) "%s")\n'
+    '  (func (export "lumen_alloc") (param i32) (result i32) (i32.const 4096))\n'
+    '  (func (export "lumen_invoke") (param i32 i32 i32 i32) (result i64)\n'
+    '    (local $rc i32)\n'
+    '    (local.set $rc (call $host_call (i32.const 1024) (i32.const 3)\n'
+    '      (i32.const 1040) (i32.const %d) (i32.const 3000) (i32.const 512)))\n'
+    '    (if (result i64) (i32.lt_s (local.get $rc) (i32.const 0))\n'
+    '      (then (i64.const 0))\n'
+    '      (else (i64.or (i64.shl (i64.const 3000) (i64.const 32))\n'
+    '        (i64.extend_i32_u (local.get $rc)))))))\n'
+    % (wat(args), wat(ok), len(args))
+)
+(target / "plugin.toml").write_text(
+    'id = "logdemo"\nname = "日志演示"\nversion = "0.1.0"\nwasm = "logdemo.wasm"\n'
+    'permissions = ["log"]\n\n'
+    '[[tools]]\nname = "logdemo_probe"\ndescription = "写一条日志"\n'
+    'read_only = true\ndangerous = false\n'
+    'parameters = { type = "object", properties = {}, required = [] }\n'
+)
+PYLOG
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null
+curl -fsS "${AUTH[@]}" -X POST "$BASE/tools/logdemo_probe/call" -H 'content-type: application/json' \
+  -d '{"arguments":{}}' >/dev/null
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs" | json 'len(d["entries"]) >= 1 and d["entries"][0]["level"] == "warn" and "kv 写入被拒" in d["entries"][0]["message"]')" \
+  "True" "插件 host_call(\"log\") 落库后能查到"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/log-counts" | json 'd["counts"].get("logdemo", 0) >= 1')" \
+  "True" "日志条数汇总含该插件"
+check "$("$BIN" plugin logs logdemo --data-dir "$DATA_DIR" 2>/dev/null | grep -c 'warn')" \
+  "1" "CLI 能读插件日志"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/plugins/logdemo/logs" >/dev/null
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs" | json 'd["total"] == 0 and d["entries"] == []')" \
+  "True" "清空后日志为空"
 
 # 插件清单体检：只读目录，不安装、不建库；接口与 CLI 共用同一套规则
 check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/validate" -H 'content-type: application/json' \

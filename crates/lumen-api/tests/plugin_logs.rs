@@ -1,0 +1,178 @@
+//! 插件日志在 HTTP 层的契约：
+//!
+//! - `GET /api/plugins/{id}/logs` 返回 `{id, entries, total}`，新的在前，
+//!   `limit` 只影响 `entries`，`total` 始终是全量；
+//! - `DELETE /api/plugins/{id}/logs` 返回 `{id, removed}`，删完再查是空；
+//! - `GET /api/plugins/log-counts` 用一条请求给出每个插件的条数；
+//! - 插件不存在时列表/清空都 404（空列表会被误读成「它从来没打过日志」）。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{Request, StatusCode},
+    Router,
+};
+use lumen_agent::AgentService;
+use lumen_api::AppState;
+use lumen_core::{config::AppConfig, ids};
+use lumen_mcp::McpManager;
+use lumen_store::{PluginLogEntry, Store};
+use lumen_tools::ToolRegistry;
+use serde_json::Value;
+use tower::ServiceExt;
+
+const TOKEN: &str = "plugin-logs-fixture";
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 能加载、什么都不做的 wasm：这里测的是路由与落库形状，不是 wasm 行为。
+fn quiet_wat() -> String {
+    r#"(module
+  (memory (export "memory") 1)
+  (func (export "lumen_alloc") (param $len i32) (result i32) (i32.const 0))
+  (func (export "lumen_invoke") (param i32 i32 i32 i32) (result i64) (i64.const 0)))"#
+        .to_string()
+}
+
+fn write_plugin(plugins_dir: &std::path::Path, id: &str) {
+    let dir = plugins_dir.join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        format!(
+            r#"id = "{id}"
+name = "{id}"
+version = "0.1.0"
+wasm = "plugin.wasm"
+permissions = ["log"]
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("plugin.wasm"), quiet_wat()).unwrap();
+}
+
+async fn fixture() -> (TempDir, Router) {
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("lumen-plugin-logs-api-{}", ids::new_id())));
+    let mut config = AppConfig::resolve(Some(dir.0.clone()), None).unwrap();
+    config.token = Some(TOKEN.into());
+    config.ensure_dirs().unwrap();
+    let store = Store::open(config.db_path()).unwrap();
+    let agent = AgentService::new(store.clone(), config.clone(), ToolRegistry::with_builtins());
+    let plugins = lumen_api::plugins_bridge::new(&store, &config).unwrap();
+    write_plugin(&config.plugins_dir, "demo");
+    plugins.scan().await.unwrap();
+
+    // 直接落三条日志（新的在前由 `at` 决定），再起 HTTP 层。
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "info", "启动完成").at("2026-11-30T08:00:00.000Z"),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "WARN", "kv 写入被拒").at("2026-11-30T08:01:02.123Z"),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "error", "请求超时").at("2026-11-30T08:02:00.000Z"),
+        )
+        .await
+        .unwrap();
+    // 另一个插件的一行：验证 counts 分插件、清空不误伤。
+    store
+        .insert_plugin_log(PluginLogEntry::new("other", "info", "别家的日志"))
+        .await
+        .unwrap();
+
+    let (events, _) = tokio::sync::broadcast::channel(8);
+    let mcp = McpManager::new(Arc::new(store.clone()), config.mcp_config_path(), events);
+    let app = lumen_api::router(Arc::new(AppState::new(store, config, agent, plugins, mcp)));
+    (dir, app)
+}
+
+async fn send(app: &Router, method: &str, uri: &str) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("Authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let raw = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    let value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, value)
+}
+
+#[tokio::test]
+async fn logs_list_clear_and_counts_have_stable_shapes() {
+    let (_dir, app) = fixture().await;
+
+    // limit 只影响 entries，total 是全量。
+    let (status, body) = send(&app, "GET", "/api/plugins/demo/logs?limit=2").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], "demo");
+    assert_eq!(body["total"], 3, "total 不受 limit 影响: {body}");
+    let entries = body["entries"].as_array().expect("entries 是数组");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["message"], "请求超时", "新的在前: {body}");
+    assert_eq!(entries[1]["level"], "warn", "等级写入时归一: {body}");
+    assert_eq!(entries[0]["pluginId"], "demo");
+    assert!(entries[0]["sessionId"].is_null(), "没有回合就是 null");
+    assert!(entries[0]["at"].as_str().unwrap().ends_with('Z'));
+
+    // 默认 limit（不带查询串）也能用。
+    let (status, body) = send(&app, "GET", "/api/plugins/demo/logs").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["entries"].as_array().unwrap().len(), 3);
+
+    // 汇总：两个插件各一条/三条，没有日志的插件不出现。
+    let (status, body) = send(&app, "GET", "/api/plugins/log-counts").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["counts"]["demo"], 3, "{body}");
+    assert_eq!(body["counts"]["other"], 1, "{body}");
+
+    // 清空只清自己。
+    let (status, body) = send(&app, "DELETE", "/api/plugins/demo/logs").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], "demo");
+    assert_eq!(body["removed"], 3, "{body}");
+
+    let (status, body) = send(&app, "GET", "/api/plugins/demo/logs").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 0, "{body}");
+    assert!(body["entries"].as_array().unwrap().is_empty());
+
+    let (_, body) = send(&app, "GET", "/api/plugins/log-counts").await;
+    assert!(body["counts"].get("demo").is_none(), "{body}");
+    assert_eq!(body["counts"]["other"], 1, "清空不该动别的插件: {body}");
+
+    // 再清一次是 0，不报错。
+    let (status, body) = send(&app, "DELETE", "/api/plugins/demo/logs").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["removed"], 0);
+}
+
+#[tokio::test]
+async fn unknown_plugin_is_404_for_list_and_clear() {
+    let (_dir, app) = fixture().await;
+
+    let (status, body) = send(&app, "GET", "/api/plugins/nope/logs").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.to_string().contains("nope"), "{body}");
+
+    let (status, body) = send(&app, "DELETE", "/api/plugins/nope/logs").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}

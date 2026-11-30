@@ -1,0 +1,324 @@
+//! 插件日志（`plugin_logs`）。
+//!
+//! 语义见 `docs/features/plugin-logs.md`：插件通过 `host_call("log", {level, message})`
+//! 输出的内容，除了照旧写 `tracing`，还会落进这张表，于是页面、CLI、HTTP 都能
+//! 回头查「这个插件刚才说了什么」。
+//!
+//! 四条约定：
+//!
+//! - **等级归一**：只认 `debug` / `info` / `warn` / `error`，其它一律按 `info`
+//!   （[`normalize_level`]）；插件写 `warning`、`WARN` 或干脆不写都能用；
+//! - **每条都裁剪**：写入在同一个事务里把该插件裁到 [`PLUGIN_LOG_RETAIN`] 条，
+//!   表长只跟插件数量有关，不跟运行时长有关；
+//! - **写失败不影响插件**：本模块只返回 `Result`，调用方（宿主 `abi::dispatch`）
+//!   自己 `tracing::warn!` 兜错——日志写不进去，插件调用照样成功；
+//! - **删除是显式的**：除了保留策略裁剪，只有 [`Store::clear_plugin_logs`] 能删。
+
+use std::collections::BTreeMap;
+
+use lumen_core::{time, Result};
+use rusqlite::{params, Row};
+use serde::Serialize;
+
+use crate::db::{db_err, Store};
+
+/// 每个插件最多保留的条数。调大只会让 `GET /api/plugins/{id}/logs` 的首屏更慢，
+/// 调小会更快丢掉「昨晚那次失败」的上下文，2000 条对本地单机够用。
+pub const PLUGIN_LOG_RETAIN: i64 = 2000;
+
+/// 单次查询允许返回的最大条数；请求超过就夹到这个值。
+pub const PLUGIN_LOG_PAGE_MAX: i64 = 500;
+
+/// 单条 `message` 的最大字符数。宿主在写库前按字符截断，保证一条日志不会因为
+/// 插件打印了整个响应体而把表格撑爆；`Store` 不再二次截断（CLI 导入的历史数据
+/// 应当保持原样）。
+pub const PLUGIN_LOG_MESSAGE_MAX: usize = 2000;
+
+/// 一条插件日志。`id` 是 [`lumen_core::new_id`] 生成的十六进制串，`at` 是
+/// `time::now_iso()` 的 UTC 毫秒时间戳（按字符串排序即按时间排序）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginLogEntry {
+    pub id: String,
+    pub plugin_id: String,
+    pub level: String,
+    pub message: String,
+    pub at: String,
+    /// 日志来自哪次回合；加载期钩子的日志没有回合，就是 `None`。
+    pub session_id: Option<String>,
+}
+
+impl PluginLogEntry {
+    /// 新日志：`id` 与 `at` 在这里生成，`level` 归一，`session_id` 留空。
+    pub fn new(
+        plugin_id: impl Into<String>,
+        level: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        let level = level.into();
+        Self {
+            id: lumen_core::new_id(),
+            plugin_id: plugin_id.into(),
+            level: normalize_level(&level).to_string(),
+            message: message.into(),
+            at: time::now_iso(),
+            session_id: None,
+        }
+    }
+
+    pub fn session(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    /// 指定落库时间（测试要构造「跨天 / 同一毫秒」的样本时才用得上）。
+    pub fn at(mut self, at: impl Into<String>) -> Self {
+        self.at = at.into();
+        self
+    }
+}
+
+/// 把插件给的等级收敛成四个之一：`debug` / `info` / `warn` / `error`。
+///
+/// 大小写不敏感、去掉首尾空白；**只认这四个词**，别的一律归 `info`（插件写
+/// `warning`、`err`、`trace` 或干脆不写都能用，只是会被当成普通信息）。
+pub fn normalize_level(level: &str) -> &'static str {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "debug" => "debug",
+        "warn" => "warn",
+        "error" => "error",
+        _ => "info",
+    }
+}
+
+impl Store {
+    /// 落一条日志，并在**同一个事务**里把该插件裁到 [`PLUGIN_LOG_RETAIN`] 条。
+    ///
+    /// `entry.id` 为空串时补一个新 id，`at` 为空串时补当前时间，`level` 归一。
+    /// 裁剪用 `at DESC, id DESC`，和列表查询同一套排序，所以被裁掉的总是屏幕
+    /// 最下面那几条。`session_id` 原样保存（可为 `None`）。
+    pub async fn insert_plugin_log(&self, entry: PluginLogEntry) -> Result<PluginLogEntry> {
+        let mut entry = entry;
+        if entry.id.trim().is_empty() {
+            entry.id = lumen_core::new_id();
+        }
+        if entry.at.trim().is_empty() {
+            entry.at = time::now_iso();
+        }
+        entry.level = normalize_level(&entry.level).to_string();
+        let saved = entry.clone();
+        self.call_mut(move |conn| {
+            let tx = conn.transaction().map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO plugin_logs (id, plugin_id, level, message, at, session_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    saved.id,
+                    saved.plugin_id,
+                    saved.level,
+                    saved.message,
+                    saved.at,
+                    saved.session_id,
+                ],
+            )
+            .map_err(db_err)?;
+            trim_plugin(&tx, &saved.plugin_id, PLUGIN_LOG_RETAIN).map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(())
+        })
+        .await?;
+        Ok(entry)
+    }
+
+    /// 某插件最近的日志，新的在前（`ORDER BY at DESC, id DESC`）。
+    ///
+    /// `limit` 夹到 `1..=`[`PLUGIN_LOG_PAGE_MAX`]：请求 0 或负数时给 1，
+    /// 请求 10000 时给 500——上限是为了别让一次点击把整个插件历史塞进响应。
+    pub async fn list_plugin_logs(
+        &self,
+        plugin_id: &str,
+        limit: i64,
+    ) -> Result<Vec<PluginLogEntry>> {
+        let plugin_id = plugin_id.to_string();
+        let limit = limit.clamp(1, PLUGIN_LOG_PAGE_MAX);
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, plugin_id, level, message, at, session_id
+                     FROM plugin_logs WHERE plugin_id = ?1
+                     ORDER BY at DESC, id DESC LIMIT ?2",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![plugin_id, limit], row_to_entry)
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 某插件一共有多少条日志（不受 `limit` 影响，给响应里的 `total` 用）。
+    pub async fn count_plugin_logs(&self, plugin_id: &str) -> Result<i64> {
+        let plugin_id = plugin_id.to_string();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM plugin_logs WHERE plugin_id = ?1",
+                params![plugin_id],
+                |row| row.get(0),
+            )
+            .map_err(db_err)
+        })
+        .await
+    }
+
+    /// 每个插件只留最近 `keep_per_plugin` 条，返回删掉的总条数。
+    ///
+    /// 写入路径已经按 [`PLUGIN_LOG_RETAIN`] 裁剪过，这里是给「手工修库 / 以后想
+    /// 收紧上限」用的显式入口；`keep <= 0` 等价于清空全部插件。
+    pub async fn prune_plugin_logs(&self, keep_per_plugin: i64) -> Result<usize> {
+        let keep = keep_per_plugin.max(0);
+        self.call(move |conn| {
+            if keep == 0 {
+                return conn.execute("DELETE FROM plugin_logs", []).map_err(db_err);
+            }
+            // 先取插件清单再逐个裁剪：`NOT IN (... LIMIT N)` 表达不了「每个插件各留
+            // N 条」，逐个插件跑一遍既直白又能吃到 `(plugin_id, at DESC)` 索引。
+            let ids: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT DISTINCT plugin_id FROM plugin_logs")
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(db_err)?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    ids.push(row.map_err(db_err)?);
+                }
+                ids
+            };
+            let mut removed = 0usize;
+            for plugin_id in ids {
+                removed += conn
+                    .execute(
+                        "DELETE FROM plugin_logs
+                         WHERE plugin_id = ?1 AND id NOT IN (
+                             SELECT id FROM plugin_logs
+                             WHERE plugin_id = ?1
+                             ORDER BY at DESC, id DESC LIMIT ?2
+                         )",
+                        params![plugin_id, keep],
+                    )
+                    .map_err(db_err)?;
+            }
+            Ok(removed)
+        })
+        .await
+    }
+
+    /// 清空某个插件的日志，返回删掉的条数（插件不存在也返回 0，不报错）。
+    pub async fn clear_plugin_logs(&self, plugin_id: &str) -> Result<usize> {
+        let plugin_id = plugin_id.to_string();
+        self.call(move |conn| {
+            conn.execute(
+                "DELETE FROM plugin_logs WHERE plugin_id = ?1",
+                params![plugin_id],
+            )
+            .map_err(db_err)
+        })
+        .await
+    }
+
+    /// 所有插件的日志条数（`plugin_id -> count`），没有日志的插件不出现。
+    ///
+    /// 给 `GET /api/plugins/log-counts` 用：页面只要一条汇总查询就能在每个插件卡
+    /// 上标出「有 3 条警告」，不必逐个插件请求。
+    pub async fn plugin_log_counts(&self) -> Result<BTreeMap<String, usize>> {
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT plugin_id, COUNT(*) FROM plugin_logs GROUP BY plugin_id")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(db_err)?;
+            let mut out = BTreeMap::new();
+            for row in rows {
+                let (plugin_id, count) = row.map_err(db_err)?;
+                out.insert(
+                    plugin_id,
+                    usize::try_from(count.max(0)).unwrap_or(usize::MAX),
+                );
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
+fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<PluginLogEntry> {
+    Ok(PluginLogEntry {
+        id: row.get(0)?,
+        plugin_id: row.get(1)?,
+        level: row.get(2)?,
+        message: row.get(3)?,
+        at: row.get(4)?,
+        session_id: row.get(5)?,
+    })
+}
+
+/// 把单个插件裁到最近 `keep` 条；`keep <= 0` 表示该插件一条不留。
+fn trim_plugin(conn: &rusqlite::Connection, plugin_id: &str, keep: i64) -> rusqlite::Result<usize> {
+    if keep <= 0 {
+        return conn.execute(
+            "DELETE FROM plugin_logs WHERE plugin_id = ?1",
+            params![plugin_id],
+        );
+    }
+    conn.execute(
+        "DELETE FROM plugin_logs
+         WHERE plugin_id = ?1 AND id NOT IN (
+             SELECT id FROM plugin_logs
+             WHERE plugin_id = ?1
+             ORDER BY at DESC, id DESC LIMIT ?2
+         )",
+        params![plugin_id, keep],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_levels() {
+        assert_eq!(normalize_level("DEBUG"), "debug");
+        assert_eq!(normalize_level(" info "), "info");
+        assert_eq!(normalize_level("Warn"), "warn");
+        assert_eq!(normalize_level("warn"), "warn");
+        assert_eq!(normalize_level("ERROR"), "error");
+        // 只认四个词：常见别名也按 `info` 处理，等级集合始终可枚举。
+        assert_eq!(normalize_level("warning"), "info");
+        assert_eq!(normalize_level("fatal"), "info");
+        assert_eq!(normalize_level("notice"), "info");
+        assert_eq!(normalize_level(""), "info");
+    }
+
+    #[test]
+    fn entry_constructor_normalizes_and_generates_id() {
+        let entry = PluginLogEntry::new("demo", "WARN", "kv 写入被拒");
+        assert!(!entry.id.is_empty());
+        assert_eq!(entry.plugin_id, "demo");
+        assert_eq!(entry.level, "warn");
+        assert_eq!(entry.message, "kv 写入被拒");
+        assert!(entry.session_id.is_none());
+        assert!(entry.at.ends_with('Z'));
+        let entry = entry.session("sess_1").at("2026-11-30T00:00:00.000Z");
+        assert_eq!(entry.session_id.as_deref(), Some("sess_1"));
+        assert_eq!(entry.at, "2026-11-30T00:00:00.000Z");
+    }
+}

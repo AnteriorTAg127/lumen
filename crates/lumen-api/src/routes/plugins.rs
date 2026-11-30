@@ -46,6 +46,12 @@ pub fn router() -> Router<Arc<AppState>> {
             get(get_plugin_grants).post(post_plugin_grant),
         )
         .route("/plugins/{id}/grants/events", get(plugin_grant_events))
+        // 插件日志：宿主把 `host_call("log")` 落进库，这里只读 + 清空
+        .route(
+            "/plugins/{id}/logs",
+            get(plugin_logs).delete(clear_plugin_logs),
+        )
+        .route("/plugins/log-counts", get(plugin_log_counts))
         .route("/plugins/{id}", get(get_plugin).delete(remove_plugin))
         .route("/plugins/{id}/enabled", post(set_enabled))
         .route(
@@ -273,6 +279,59 @@ async fn plugin_grant_events(
         .await
         .api()?;
     Ok(Json(json!({ "id": id, "events": events })))
+}
+
+// ---------------------------------------------------------------------------
+// 插件日志
+// ---------------------------------------------------------------------------
+
+/// `GET /api/plugins/{id}/logs` 未给 `limit` 时的默认条数。页面最多显示 200 行，
+/// 默认值和它对齐；存储层还会把任何请求夹到 1..=500。
+const PLUGIN_LOG_LIMIT: i64 = 200;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginLogQuery {
+    pub limit: Option<i64>,
+}
+
+/// `GET /api/plugins/{id}/logs`：最近的插件日志（新的在前）+ 该插件总条数。
+///
+/// 返回 `{id, entries:[{id, pluginId, level, message, at, sessionId}], total}`。
+/// `total` 不受 `limit` 影响，页面才能显示「已显示 200 / 共 4213 条」。
+/// 插件不存在时 404——空列表会被误读成「它从来没打过日志」。
+async fn plugin_logs(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<PluginLogQuery>,
+) -> ApiResult<Json<Value>> {
+    let _ = plugins_bridge::get(&state.plugins, &id).await.api()?;
+    let limit = query.limit.unwrap_or(PLUGIN_LOG_LIMIT);
+    let entries = state.store.list_plugin_logs(&id, limit).await.api()?;
+    let total = state.store.count_plugin_logs(&id).await.api()?;
+    Ok(Json(
+        json!({ "id": id, "entries": entries, "total": total }),
+    ))
+}
+
+/// `DELETE /api/plugins/{id}/logs`：清空该插件的日志，返回 `{id, removed}`。
+///
+/// 日志是插件输出，不是账本，所以允许删除；删完的 `total` 归零，历史不补写。
+async fn clear_plugin_logs(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let _ = plugins_bridge::get(&state.plugins, &id).await.api()?;
+    let removed = state.store.clear_plugin_logs(&id).await.api()?;
+    Ok(Json(json!({ "id": id, "removed": removed })))
+}
+
+/// `GET /api/plugins/log-counts`：`{counts: {pluginId: n}}`，没有日志的插件不出现。
+///
+/// 列表页用一次请求就能在每个插件卡上标出「有 3 条日志」，不必逐个插件再查。
+async fn plugin_log_counts(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let counts = state.store.plugin_log_counts().await.api()?;
+    Ok(Json(json!({ "counts": counts })))
 }
 
 /// 插件被 `blocked` 时不给页面：409（资源在，但当前状态与请求冲突）。

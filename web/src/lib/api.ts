@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketIndex, MarketInstallResult, MarketPlan, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView,
+  InstallOrderResult, MarketIndex, MarketInstallResult, MarketPlan, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView,
   Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -283,6 +283,15 @@ export const api = {
   ),
   /** 最近 50 条授予/撤销事件（`auto` 是常规能力首次落库，不是你点的）。 */
   pluginGrantEvents: (id: string) => via(() => get<PluginGrantEvents>(`/plugins/${segment(id)}/grants/events`), () => mock.pluginGrantEvents(id)),
+  /** 插件日志：新的在前，`limit` 只影响 entries（后端夹到 1–500），`total` 是全量。 */
+  pluginLogs: (id: string, limit = 200) => via(
+    () => get<PluginLogList>(`/plugins/${segment(id)}/logs?limit=${Math.trunc(limit)}`),
+    () => mock.pluginLogs(id, limit),
+  ),
+  /** 清空该插件的日志；删了不补写，所以界面上要二次确认。 */
+  clearPluginLogs: (id: string) => via(() => del<PluginLogCleared>(`/plugins/${segment(id)}/logs`), () => mock.clearPluginLogs(id)),
+  /** 一次拿到全部插件的日志条数（列表卡上的小徽标用）。 */
+  pluginLogCounts: () => via(() => get<PluginLogCounts>('/plugins/log-counts'), mock.pluginLogCounts),
   exportPlugins: (secrets = false) => via(() => get<PluginBundle>(`/plugins/export${secrets ? '?secrets=true' : ''}`), () => mock.exportPlugins(secrets)),
   importPlugins: (bundle: PluginBundle, dryRun = false) => via(() => post<PluginImportReport>('/plugins/import', { bundle, dryRun }), () => mock.importPlugins(bundle, dryRun)),
   pluginPages: (id: string) => via(() => get<PluginPagesView>(`/plugins/${segment(id)}/pages`), () => mock.pluginPages(id)),

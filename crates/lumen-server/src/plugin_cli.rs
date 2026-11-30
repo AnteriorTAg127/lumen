@@ -161,6 +161,21 @@ pub enum PluginAction {
         #[arg(long, value_name = "TARGET", requires = "diff")]
         against: Option<String>,
     },
+    /// 查看插件的运行日志（`host_call("log")` 落库的那些，新的在前）
+    #[command(name = "logs")]
+    Logs {
+        /// 插件 id
+        id: String,
+        /// 最多显示多少条（1–500，默认 50）
+        #[arg(long, default_value_t = 50, value_name = "N")]
+        limit: i64,
+        /// 清空这个插件的日志（打印删掉的条数）
+        #[arg(long)]
+        clear: bool,
+        /// 输出 JSON（字段与 `GET /api/plugins/{id}/logs` 一致）
+        #[arg(long)]
+        json: bool,
+    },
     /// 导出插件状态（启用与否 + 配置）到 bundle 文件；`-` 表示打印到标准输出
     Export {
         /// 输出文件；`-` 打印到标准输出
@@ -1246,6 +1261,81 @@ fn resolve_page_path(dir: &Path, entry: &str) -> std::result::Result<PathBuf, St
     Ok(canonical)
 }
 
+/// `lumen plugin logs <id>`：打印最近的运行日志，`--clear` 清空，`--json` 给脚本用。
+///
+/// 日志是插件调 `host_call("log")` 时宿主落库的，不依赖插件此刻还装着——
+/// 卸载之后仍然能查到最后一次运行说过什么，所以这里不校验插件是否存在。
+async fn run_logs(
+    store: &lumen_store::Store,
+    id: &str,
+    limit: i64,
+    clear: bool,
+    json: bool,
+) -> std::result::Result<(), String> {
+    if clear {
+        let removed = store
+            .clear_plugin_logs(id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if json {
+            let value = serde_json::json!({ "id": id, "removed": removed });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+            );
+        } else if removed == 0 {
+            println!("· {} 没有日志可清", id);
+        } else {
+            println!("✓ 已清空 {id} 的 {removed} 条日志");
+        }
+        return Ok(());
+    }
+
+    let entries = store
+        .list_plugin_logs(id, limit)
+        .await
+        .map_err(|e| e.to_string())?;
+    let total = store
+        .count_plugin_logs(id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if json {
+        let value = serde_json::json!({ "id": id, "entries": entries, "total": total });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    if entries.is_empty() {
+        // 空有两种原因：还没打过日志，或者插件已经卸了。分清楚，别让人白等。
+        let installed = store.get_plugin(id).await.is_ok();
+        println!(
+            "· {} 还没有输出日志{}",
+            id,
+            if installed {
+                ""
+            } else {
+                "（这个插件目前也没安装）"
+            }
+        );
+        return Ok(());
+    }
+    println!(
+        "{} 的日志（显示 {} / 共 {} 条，新 → 旧）",
+        id,
+        entries.len(),
+        total
+    );
+    for entry in &entries {
+        println!(
+            "{}  {:<6} {}：{}",
+            entry.at, entry.level, entry.plugin_id, entry.message
+        );
+    }
+    Ok(())
+}
+
 fn load_plugin(
     config: &AppConfig,
     id: &str,
@@ -1430,6 +1520,8 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
         std::sync::Arc::new(config.clone()),
     );
     let conflict_store = store.clone();
+    // 日志查询不经过 host（插件可能已卸载，日志还在），先留一个句柄。
+    let log_store = store.clone();
     // 能力闸门读 `plugin_grants`：CLI 与服务共用一个实现（lumen_api::plugin_grants）。
     let grants = lumen_api::plugin_grants::StoreGrants::new(store.clone());
     let host = PluginHost::with_grants(store, config.clone(), grants).map_err(|e| e.to_string())?;
@@ -1915,6 +2007,12 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             println!("提示：真正的实例化检查发生在安装/重载时（宿主会用 wasmi 校验导入导出）");
             Ok(())
         }
+        PluginAction::Logs {
+            id,
+            limit,
+            clear,
+            json,
+        } => run_logs(&log_store, &id, limit, clear, json).await,
         PluginAction::Export { path, secrets } => {
             let plugins = host.list().await.map_err(|e| e.to_string())?;
             let bundle = lumen_plugins::bundle::export(&host, &plugins, secrets)

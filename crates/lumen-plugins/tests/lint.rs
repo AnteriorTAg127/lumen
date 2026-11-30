@@ -232,6 +232,51 @@ fn hook_declaration_mismatch_is_warning() {
     );
 }
 
+/// `reads` / `writes` 里的未知字段是 **Error**：裁剪按字段名逐字比对，写错一个字母
+/// 就等于什么都没声明——那是约束失效，不是「表达不准确」。
+#[test]
+fn hook_unknown_field_is_error() {
+    let dir = clean_plugin("hook-unknown");
+    let manifest = format!(
+        "{}\n[[hooks]]\nname = \"tool.before\"\ndescription = \"调用前看一眼\"\nreads = [\"tool.name\", \"tool.nope\"]\nwrites = [\"turn.nope\"]\n",
+        CLEAN.trim_end()
+    );
+    std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+    let report = lint_dir(&dir).unwrap();
+
+    assert!(!report.ok(), "未知字段必须让体检失败：{:?}", report.issues);
+    assert_eq!(
+        report.error_count(),
+        2,
+        "reads / writes 各一条：{:?}",
+        report.issues
+    );
+    assert_eq!(
+        fields(&report),
+        vec![
+            ("hooks.tool.before", LintLevel::Error),
+            ("hooks.tool.before", LintLevel::Error),
+        ]
+    );
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|issue| issue.message.contains("未知字段 `tool.nope`")
+                && issue.message.contains("可用 tool.name")),
+        "Error 要说清哪个字段、可用字段有哪些：{:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|issue| issue.message.contains("未知字段 `turn.nope`")),
+        "writes 里的未知字段同样要报 Error：{:?}",
+        report.issues
+    );
+}
+
 #[test]
 fn stray_wasm_and_html_are_warned() {
     let dir = clean_plugin("stray");

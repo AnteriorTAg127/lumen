@@ -297,6 +297,30 @@ impl PluginHost {
         self.inner.call_hook(plugin_id, hook, args)
     }
 
+    /// 某个插件对某钩子声明的 `reads`；插件没加载或没订阅这个点返回 `None`。
+    ///
+    /// 空 `Vec` 与 `None` 在裁剪上等价（都表示「没声明，收全量」）：区别只在调试日志。
+    pub fn hook_declared_reads(&self, plugin_id: &str, hook: &str) -> Option<Vec<String>> {
+        self.inner
+            .loaded
+            .read()
+            .get(plugin_id)
+            .and_then(|plugin| plugin.manifest.hook(hook))
+            .map(|decl| decl.reads.clone())
+    }
+
+    /// 插件是否在清单里给这个钩子声明了某个写字段（目前只有 `turn.note`）。
+    ///
+    /// 写回裁剪用它：没声明就丢，不让「清单说改不了、运行时却能改」的事发生。
+    pub fn hook_declares_write(&self, plugin_id: &str, hook: &str, field: &str) -> bool {
+        self.inner
+            .loaded
+            .read()
+            .get(plugin_id)
+            .and_then(|plugin| plugin.manifest.hook(hook))
+            .is_some_and(|decl| decl.writes.iter().any(|item| item.trim() == field))
+    }
+
     /// 已注册的斜杠指令，按指令名升序。
     ///
     /// 全局唯一性在这里判定：重名时按插件 id 字典序先到先得，后者被跳过并 warn，
@@ -575,9 +599,9 @@ impl HostInner {
         };
 
         if let Some(m) = &manifest {
-            // 钩子声明与实际能力不符：只警告，不影响加载。
-            // 这是透明度（用户装之前就知道它会读什么、能不能拦），不是安全边界——
-            // 真正的边界是能力授权与钩子点本身的 payload/返回动作。
+            // 钩子声明面与钩子点能力不符：只警告，不影响加载（未知字段在 lint 里是 Error）。
+            // 声明不只用来展示：读了 `reads` 宿主就裁剪，`writes` 才允许写回；
+            // 它仍然不是安全边界——能力授权与钩子点本身的动作才是。
             for warning in m.hook_warnings() {
                 tracing::warn!(plugin = %m.id, warning = %warning, "钩子声明与实际能力不符");
             }

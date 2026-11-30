@@ -13,6 +13,7 @@
 | `turn.before` 的 `deny` 语义与 `tool.before` 同名不同义 | 前者是「本插件本轮不参与」，后者是「否决这次工具调用」 | 改名会破坏已有插件；已在 `plugin-hook-contract.md` 里明写区别。要彻底解决得引入 `abstain` 这样的第三个动作 |
 | `PluginInfo` 没有 warnings 通道 | 加载期的「钩子声明与实际能力不符」只进 `tracing::warn!` 与 lint 报告 | 接口加字段是向后兼容的，但要同时决定「warnings 是否随每次 reload 重算」；动 `crates/lumen-core/src/models.rs` 与 `host.rs` |
 | 插件页面桥只读四个键 | `self` / `tools` / `config` / `sessions` / `stats` | 每加一个键都是扩大沙箱能力面，得先想清楚泄露边界，再动 `PluginPage.tsx` 的白名单 |
+| 插件日志只收 `host_call("log")` | 0.40.0 起这些行会落库（每插件 2000 条上限），但宿主侧的 `tracing` 与插件的 stdout 都不进这张表 | wasm 里本来没有 stdout；宿主自己的日志另有出口。硬要合并会在同一张表里混两种来源、筛选反而变难。要收宿主输出得在 `host.rs` 的 `invoke_on_thread` 外面挂 writer |
 
 ## 二、审批日志与审计
 

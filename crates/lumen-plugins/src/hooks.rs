@@ -58,13 +58,20 @@
 //! 按插件 id 字典序回调；`tool.before` 里第一个 `deny` 立即返回，后续订阅者不再调用。
 //! `turn.before` 不短路（每个插件都可能带自己的 note），只按条数/长度上限收集。
 //!
-//! # 安全边界
+//! # 声明即边界（0.40 起）
 //!
-//! 钩子只拿到宿主主动塞进 `args` 的那几个字段：工具名、参数、会话 id、（after 的）结果预览；
-//! 回合级只有会话 id、本轮用户文本（截断 2000 字符）与助手文本预览。它拿不到会话历史、
-//! 配置、其它插件的数据，也**不能**通过返回值改写参数或结果——`tool.before` 的 `deny` 是唯一的
-//! 写权力，而且只能否掉，不能替换；`turn.before` 的 note 只是**附加提示**，宿主不会把它
-//! 当成用户发言或系统指令。
+//! 清单里的 `reads` / `writes` 不再只是展示面，宿主按它们裁剪：
+//!
+//! - 某个钩子在清单里写了非空 `reads`，payload 只留声明过的顶层键（[`filter_payload`]）；
+//!   留空 = 老清单语义，收全量。
+//! - [`ALWAYS_VISIBLE`] 里的键（钩子名与会话 id）是宿主注入的上下文，不用声明也永远可见；
+//!   `plugin.config` / `plugin.kv` 走 ABI 读，同样不用声明（受能力授权约束）。
+//! - `turn.before` 的 `note` 只有声明了 `writes = ["turn.note"]` 才被采纳，否则丢弃并 warn。
+//!   `tool.before` 目前不支持改写参数（只有 allow / deny），将来支持也按同一规则。
+//!
+//! **裁剪不是沙箱**：声明过的字段仍然整份交给插件（参数、结果预览原样），插件在自己的
+//! wasm 里想怎么处理就怎么处理；真正的能力边界仍然是 `permissions` 授权。裁剪解决的是
+//! 「插件没声明也能看到全部载荷」这件事，让清单所说的和宿主所做的对上。
 
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -207,8 +214,9 @@ pub const HOOK_KINDS: [&str; 2] = ["gate", "notify"];
 
 /// `reads` / `writes` 允许出现的字段名。
 ///
-/// 这是一张**透明度**白名单，不是安全边界：写错只会被 lint 与加载日志指出来，
-/// 宿主能塞给插件的仍然只有 payload 里那几个键。
+/// 0.40 起这张表就是**裁剪依据**：清单里声明了非空 `reads` 时，只有这里列出的字段能进载荷
+/// （[`filter_payload`]），写错名字等于没声明 —— 所以 lint 对未知字段直接报错。
+/// 表本身仍不是安全边界：它决定「给不给」，给了就是整份内容，能力边界还是 `permissions`。
 pub const HOOK_FIELDS: [&str; 8] = [
     "tool.name",
     "tool.args",
@@ -223,10 +231,78 @@ pub const HOOK_FIELDS: [&str; 8] = [
 /// 任何钩子点都能碰到的东西：插件自己的配置与键值（受能力授权约束，与钩子点无关）。
 pub const ALWAYS_READS: [&str; 2] = ["plugin.config", "plugin.kv"];
 
+/// 宿主注入、不用声明也永远出现在 payload 里的顶层键。
+///
+/// `hook` 让插件知道自己被哪个点回调（一次 wasm 调用里也靠它分支），`sessionId` 是
+/// 日志与幂等的锚点——这两样是「谁在什么上下文里被调用」，不是业务数据，藏起来只会
+/// 让插件没法工作。`plugin.config` / `plugin.kv` 通过 ABI 读，同样不用写进 `reads`。
+pub const ALWAYS_VISIBLE: [&str; 2] = ["hook", "sessionId"];
+
 /// 字段名是否在白名单里（大小写敏感，与 [`HOOK_FIELDS`] 逐字比对）。
 pub fn field_known(field: &str) -> bool {
     let field = field.trim();
     HOOK_FIELDS.contains(&field)
+}
+
+/// 声明字段 → payload 顶层键。
+///
+/// 只映射真正在 payload 里出现的读字段：`turn.note` 是写、`plugin.config` / `plugin.kv`
+/// 走 ABI，`turn.after` 的 `assistantPreview` 没有可声明的名字——它们都不在这里。
+fn payload_key(field: &str) -> Option<&'static str> {
+    match field.trim() {
+        "tool.name" => Some("tool"),
+        "tool.args" => Some("arguments"),
+        "tool.result" => Some("result"),
+        "turn.text" => Some("userText"),
+        "session.id" => Some("sessionId"),
+        _ => None,
+    }
+}
+
+/// 按清单声明的 `reads` 裁剪钩子载荷（`reads` 生效的落点）。
+///
+/// `declared` 为空 → 原样返回：0.35 之前的清单没有 `reads`，它们继续看到全量。
+/// 非空 → 只保留声明过的顶层键：
+///
+/// - 未知声明（不在 [`HOOK_FIELDS`] 里）与这个点读不到的字段直接忽略，不报错；
+/// - [`ALWAYS_VISIBLE`] 永远保留（`hook` / `sessionId`），插件不用声明也能拿到上下文；
+/// - 裁剪后是空对象也照发：插件可以据此判断「这次什么都没给它」，而不是拿到一份
+///   看起来像「没有数据」的全量载荷。
+pub fn filter_payload(point: HookPoint, declared: &[String], payload: &Value) -> Value {
+    if declared.is_empty() {
+        return payload.clone();
+    }
+    let Some(object) = payload.as_object() else {
+        return payload.clone();
+    };
+    let readable = point.reads();
+    let mut keys: Vec<&str> = ALWAYS_VISIBLE.to_vec();
+    for field in declared {
+        let field = field.trim();
+        if !field_known(field) || !readable.contains(&field) {
+            continue;
+        }
+        if let Some(key) = payload_key(field) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for (key, value) in object {
+        if keys.contains(&key.as_str()) {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// 读某个插件在这个点的 `reads` 并裁剪载荷；查不到声明时按「没声明」处理（收全量）。
+fn payload_for(host: &PluginHost, plugin_id: &str, point: HookPoint, raw: &Value) -> Value {
+    let declared = host
+        .hook_declared_reads(plugin_id, point.as_str())
+        .unwrap_or_default();
+    filter_payload(point, &declared, raw)
 }
 
 /// `kind` 的中文说法：`gate` → 拦截，`notify` → 通知。
@@ -347,8 +423,9 @@ pub async fn run_tool_before(
     if subscribers.is_empty() {
         return HookOutcome::allow();
     }
-    let payload = before_payload(tool, arguments, session_id);
+    let raw = before_payload(tool, arguments, session_id);
     for plugin_id in subscribers {
+        let payload = payload_for(host, &plugin_id, point, &raw);
         match invoke(host, &plugin_id, point, &payload).await {
             Ok(value) => match verdict(&plugin_id, point, &value) {
                 Verdict::Allow => {}
@@ -420,8 +497,9 @@ pub async fn run_tool_after(
     if subscribers.is_empty() {
         return;
     }
-    let payload = after_payload(tool, arguments, session_id, is_error, preview);
+    let raw = after_payload(tool, arguments, session_id, is_error, preview);
     for plugin_id in subscribers {
+        let payload = payload_for(host, &plugin_id, point, &raw);
         match invoke(host, &plugin_id, point, &payload).await {
             Ok(value) => tracing::debug!(
                 plugin = %plugin_id,
@@ -468,6 +546,8 @@ pub fn turn_after_payload(session_id: &str, assistant_preview: &str) -> Value {
 /// 任何失败（非法 JSON、缺 `action`、未知 `action`、超时、wasm trap）都当「没有 note」，
 /// 绝不让插件的错误挡住一个回合。`{"action":"deny"}` 的语义是「本插件本轮不参与」，
 /// 它带的 `note` 也被忽略——回合层没有「拦下整个回合」这种权力。
+///
+/// 写回受 `writes` 约束：清单里没写 `turn.note` 的插件返回 note 会被丢弃并 warn。
 pub async fn collect_turn_notes(
     host: &PluginHost,
     session_id: &str,
@@ -481,17 +561,28 @@ pub async fn collect_turn_notes(
     // 宿主侧本来就在 BTreeMap 上遍历（已是有序的），这里再显式排一次：
     // 「按插件 id 升序」是注入顺序契约，不依赖 host 内部容器实现。
     subscribers.sort();
-    let payload = turn_before_payload(session_id, user_text);
+    let raw = turn_before_payload(session_id, user_text);
     let mut notes: Vec<(String, String)> = Vec::new();
     for plugin_id in subscribers {
         if notes.len() >= MAX_TURN_NOTES {
             break;
         }
+        let payload = payload_for(host, &plugin_id, point, &raw);
         match invoke(host, &plugin_id, point, &payload).await {
             Ok(value) => {
-                if let Some(note) = turn_note(&plugin_id, &value) {
-                    notes.push((plugin_id, note));
+                let Some(note) = turn_note(&plugin_id, &value) else {
+                    continue;
+                };
+                // 写回同样要声明：`writes = ["turn.note"]` 才采纳。
+                if !host.hook_declares_write(&plugin_id, point.as_str(), "turn.note") {
+                    tracing::warn!(
+                        plugin = %plugin_id,
+                        hook = %point,
+                        "钩子 `turn.before` 返回了没声明写权限的 `turn.note`，已忽略"
+                    );
+                    continue;
                 }
+                notes.push((plugin_id, note));
             }
             Err(err) => tracing::warn!(
                 plugin = %plugin_id,
@@ -513,8 +604,9 @@ pub async fn run_turn_after(host: &PluginHost, session_id: &str, assistant_previ
     if subscribers.is_empty() {
         return;
     }
-    let payload = turn_after_payload(session_id, assistant_preview);
+    let raw = turn_after_payload(session_id, assistant_preview);
     for plugin_id in subscribers {
+        let payload = payload_for(host, &plugin_id, point, &raw);
         match invoke(host, &plugin_id, point, &payload).await {
             Ok(value) => tracing::debug!(
                 plugin = %plugin_id,

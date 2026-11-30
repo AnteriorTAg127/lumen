@@ -5,7 +5,8 @@
 它能看到什么、会不会改东西、能不能拦下这次调用、会不会拖慢每一次工具调用，全靠读插件源码。
 
 这个契约把「副作用面」搬进清单：作者写清楚，宿主如实展示，用户装之前就能判断。
-**它是透明度，不是安全边界**——真正的边界仍然是能力授权（见文末）。
+0.40 起它不只是展示：**声明就是边界**——写了 `reads`，宿主只把声明过的字段交给钩子；
+没写 `writes = ["turn.note"]`，`turn.before` 的 `note` 会被丢弃（见第六节）。
 
 ## 一、清单字段
 
@@ -27,17 +28,25 @@ writes = []                                           # 可选：声明能改什
 | `name` | string | `tool.before` / `tool.after` / `turn.before` / `turn.after`，最多 4 条、不可重名 | **报错**，插件不加载 |
 | `description` | string? | 按 `char` 计 ≤ 200（`MAX_HOOK_DESCRIPTION_LEN`） | **报错**，插件不加载 |
 | `kind` | `"gate"` \| `"notify"`? | 白名单，去空白后转小写比对 | **报错**，插件不加载 |
-| `reads` | string[] | 取值白名单见下 | **warning**，照常加载 |
-| `writes` | string[] | 取值白名单见下 | **warning**，照常加载 |
+| `reads` | string[] | 取值白名单见下 | 未知字段 **报错**；合法但该点读不到 → warning |
+| `writes` | string[] | 取值白名单见下 | 未知字段 **报错**；合法但该点写不了 → warning |
 
 `reads` / `writes` 的取值白名单（`crates/lumen-plugins/src/hooks.rs` 的 `HOOK_FIELDS`）：
 
 `tool.name` · `tool.args` · `tool.result` · `turn.text` · `turn.note` · `session.id` · `plugin.config` · `plugin.kv`
 
-为什么前三个字段报错、后两个只 warning：`description` 和 `kind` 是**展示层**的承诺，
-写坏了市场条目就会撒谎，必须拦住；`reads` / `writes` 是**对账**用的声明，
-写错只是这一行不准确，宿主不会因此改变行为，没必要让整个插件装不上——
-于是它们进 lint（`⚠`）与加载日志，用户和作者都能看见。
+四种情况的边界在哪：
+
+- `description` / `kind` 写坏是**展示层**撒谎，也会让用户误判「它拦不拦」，必须拦住（报错）；
+- `reads` / `writes` 里的**未知字段**是**约束失效**：裁剪按字段名逐字比对，写错一个字母就等于
+  什么都没声明，作者以为「我只让它看工具名」，实际它看到全量——这必须是 **Error**（`✗`），
+  体检退出码 1，装不上也发不出去；
+- 字段名合法但这个钩子点**读不到 / 写不了**（比如 `tool.after` 写 `reads = ["turn.text"]`）
+  只是「表达不准确」，宿主照旧按钩子点裁剪，所以是 **Warning**（`⚠`）；
+- `kind` 与实际能力不符同理：`tool.after` 标成 `gate` 不会让它拦得住东西，Warning。
+
+加载时这些仍然只打日志、不拒绝启动（老插件不能因为升级就装不上），但 `lumen plugin lint`
+和插件页的体检会给出 `✗`。
 
 `plugin.config` / `plugin.kv` 不在 payload 里：它们是插件通过宿主函数读自己的配置与键值，
 本来就受能力授权（`config` / `kv`）约束，与钩子点无关，所以任何钩子点都可以声明。
@@ -105,6 +114,9 @@ lint 报一条 `⚠ 钩子的 kind·reads·writes 与实际能力不符`，加�
   但 `reads` 白名单里没有它的字段名——读得到，却声明不出来（见文末「已知缺口」）。
 - 能返回：**什么都不能**，返回值被忽略。
 
+上面写的是**每个钩子点可能出现的全部字段**。钩子声明了非空 `reads` 时，宿主先裁剪再调用：
+只保留声明过的顶层键，外加永远可见的 `hook` / `sessionId`——规则见第六节。
+
 任何钩子调用都受 `HOOK_TIMEOUT = 5s` 约束：插件卡住不会卡住工具调用，超时按 `allow` 放行。
 这也是「会不会拖慢每一次工具调用」的答案：最坏 5 秒，且失败不阻断。
 
@@ -115,6 +127,8 @@ lint 报一条 `⚠ 钩子的 kind·reads·writes 与实际能力不符`，加�
   lint 会为此报警，用户可以据此判断这个插件是不是懒得说。
 - 插件页（`/plugins`）：徽标显示同一行摘要，下面一块是 `description` + `读 X` / `写 Y` 小标签；
   没有写能力的钩子挂一个「改不了任何东西」的标签，比空着更有信息量。
+- 声明了 `reads` 或 `writes` 的钩子，徽标旁多一个「受约束」小标签（`hookDetails[].enforced`）：
+  鼠标悬浮说明「只会收到声明过的字段」。它标记的是**会被裁剪**，不是「更安全」——见第六节。
 - 「拦截 / 通知」永远由宿主展示，不由插件自报：即便清单写 `kind = "gate"`，
   `tool.after` 的徽标也只会显示「通知」。
 
@@ -124,7 +138,9 @@ lint 报一条 `⚠ 钩子的 kind·reads·writes 与实际能力不符`，加�
 ## 四、HTTP 字段
 
 - `GET /api/plugins`：每项仍保留老契约的 `hooks: string[]`（名字数组），新增
-  `hookDetails: [{ name, title, kind, description, reads, writes }]`。老客户端不受影响。
+  `hookDetails: [{ name, title, kind, description, reads, writes, enforced }]`。老客户端不受影响。
+  `enforced` 为 `true` = 声明了 `reads` 或 `writes`，宿主会按声明裁剪载荷 / 写回；
+  两者都没有（或老后端没给这个字段）就是 `false`。
 - `GET /api/plugins/{id}/hooks`：返回 `{ id, hooks: [{ name, label, title, kind, description, reads, writes }] }`，
   `label` 与 `title` 同值（`label` 是历史字段名）。
 - 市场索引（`GET /api/plugins/market`）：条目同样 `hooks: string[]` + `hookDetails: HookEntry[]`。
@@ -215,21 +231,65 @@ hello · tool.before
   allow（1 ms）
 ```
 
-## 六、透明度不是安全边界
+## 六、声明即边界
 
-这份契约让用户**看见**副作用，但没有任何一条字段能**阻止**副作用：
+0.40 起，`reads` / `writes` 是**运行时约束**，不是注释。三条规则都在
+`crates/lumen-plugins/src/hooks.rs` 里：`filter_payload()` 裁载荷，`collect_turn_notes()`
+裁写回，`ALWAYS_VISIBLE` 定义例外。
 
-- 写错 `reads` 不会让插件少读一个字段，payload 该有的还是会有；
-- 声明 `kind = "notify"` 不会让 `tool.before` 失去否决权；
-- 声明 `writes = []` 不会让 `turn.before` 的 `note` 失效。
+### 6.1 `reads`：载荷裁剪
 
-真正的边界是能力授权：插件能读哪些文件、能不能发网络请求、能不能用 `kv` / `config`，
+某个钩子声明了非空 `reads`，宿主在调用它之前把载荷裁到只剩声明过的**顶层键**：
+
+| 声明 | 拿到的键 | 说明 |
+| --- | --- | --- |
+| `tool.name` | `tool` | |
+| `tool.args` | `arguments` | 整个参数对象，不按子键裁 |
+| `tool.result` | `result` | 只有 `tool.after` 读得到 |
+| `turn.text` | `userText` | 只有 `turn.before` 读得到 |
+| `session.id` | `sessionId` | 不声明也有，见下 |
+
+- **没写 `reads`（空数组）= 收全量**：0.35 之前的老清单不懂这个字段，升级后不能突然变哑。
+- **永远可见**：`hook`（它在哪个点被回调）与 `sessionId`（日志 / 幂等的锚点）由宿主注入，
+  不用声明；`plugin.config` / `plugin.kv` 走 ABI（`config_get` / `kv_get`），也不在载荷里。
+- **未知字段、这个点读不到的字段、写字段混进 `reads`**：忽略，不报错（lint 里前者是 Error）。
+  裁剪后哪怕只剩 `{"hook":…,"sessionId":…}` 也照发——插件能分辨「这次什么都没给它」。
+- **裁剪只影响看到的载荷，不影响判定**：`tool.before` / `turn.before` 的 `allow` / `deny`
+  与裁剪无关，gate 语义没变。
+
+### 6.2 `writes`：写回裁剪
+
+目前唯一可写的是 `turn.before` 的 `note`：
+
+- 声明了 `writes = ["turn.note"]` → note 进本轮上下文（仍受 800 字符 / 4 条上限约束）；
+- 没声明却返回了 `note` → **丢弃**，并打一行警告日志，文案是
+  「钩子 `<id>` 返回了没声明写权限的 `turn.note`，已忽略」；
+- 返回值里的其它字段（`reason` 等）在这个点本来就被忽略，与 `writes` 无关。
+
+`tool.before` 只能 `allow` / `deny`，没有改参数的通道，所以没有可裁的写回；将来如果加了
+`args` 改写，按同一规则（必须声明，否则丢弃）。
+
+### 6.3 裁剪不是沙箱
+
+这一点必须说清楚，否则「受约束」会被读成「安全」：
+
+- 裁剪只决定**给不给你这个字段**；给了就是整份内容。声明了 `tool.args` 的钩子能看到
+  参数里的全部路径、全部文本，包括用户粘贴的密钥——宿主不做字段级脱敏。
+- 钩子仍然能 `deny`、仍然能通过 ABI 用 `kv` / `http` / `config`（受 `permissions` 约束），
+  仍然会占用最坏 5 秒（`HOOK_TIMEOUT`）。
+- 声明写错（未知字段）不会让插件变安全，只会让它少看东西——所以 lint 把未知字段判 **Error**，
+  让作者在发布前就撞上。
+
+真正的边界仍是能力授权：插件能读哪些文件、能不能发网络请求、能不能用 `kv` / `config`，
 由 `permissions` 与用户在插件页逐项授予决定（见 `plugin-management.md` 的授权一节）。
-钩子契约解决的是「我以为它只是看看，结果它动手了」这种信息不对称，不是权限控制。
+`reads` / `writes` 解决的是「我以为它只看看工具名，结果它拿走了整段参数」这种信息不对称，
+让声明可核对——不是权限控制。
 
 ## 七、兼容与旧行为
 
-- 老清单（只有 `name`）：加载、落库、`hook_names()`、`hook_subscribed()` 行为全部不变。
+- 老清单（只有 `name`）：加载、落库、`hook_names()`、`hook_subscribed()` 行为全部不变；
+  没有 `reads` 就收全量载荷，没有 `writes` 就写不回 `note`——后者是唯一的行为变化，
+  且在 0.40 之前从未被真正采纳过写权限声明，属于「说得到做不到」变成「说到做到」。
 - 老索引：`hooks: ["tool.before"]` 反序列化成 `HookEntry { name, .. }`，再序列化仍是裸字符串，
   `canonical_bytes()` 与升级前逐字节一致（`crates/lumen-plugins/tests/hook_contract.rs::old_index_hooks_strings_keep_canonical_bytes`）。
 - 新索引：写了新字段的钩子序列化成对象 `{ name, title, kind, description, reads }`，

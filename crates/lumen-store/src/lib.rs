@@ -8,6 +8,7 @@
 
 pub mod audit;
 pub mod db;
+mod migrate_v10;
 mod migrate_v2;
 mod migrate_v3;
 mod migrate_v4;
@@ -30,6 +31,7 @@ mod messages;
 pub mod orchestration;
 mod personas;
 mod plugin_grants;
+pub mod plugin_logs;
 mod plugins;
 mod prompt_templates;
 mod providers;
@@ -56,6 +58,9 @@ pub use budgets::{
 pub use db::Store;
 pub use lumen_core::models::cost::*;
 pub use memory::MemoryFilter;
+pub use plugin_logs::{
+    PluginLogEntry, PLUGIN_LOG_MESSAGE_MAX, PLUGIN_LOG_PAGE_MAX, PLUGIN_LOG_RETAIN,
+};
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use sessions::{auto_title, SessionFilter};
 pub use skills::{Skill, SkillStore, SkillSummary};

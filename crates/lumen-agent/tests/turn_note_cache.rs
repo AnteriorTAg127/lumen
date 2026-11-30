@@ -123,7 +123,7 @@ fn write_turn_plugin(host: &PluginHost, id: &str, note_json: &str) {
     std::fs::create_dir_all(&dir).expect("创建插件目录");
     std::fs::write(dir.join("plugin.wasm"), reply_wat(note_json)).expect("写 wasm");
     let manifest = format!(
-        "id = \"{id}\"\nname = \"{id} 回合提示\"\nversion = \"0.1.0\"\nwasm = \"plugin.wasm\"\n\n[[hooks]]\nname = \"turn.before\"\n"
+        "id = \"{id}\"\nname = \"{id} 回合提示\"\nversion = \"0.1.0\"\nwasm = \"plugin.wasm\"\n\n[[hooks]]\nname = \"turn.before\"\nwrites = [\"turn.note\"]\n"
     );
     std::fs::write(dir.join("plugin.toml"), manifest).expect("写清单");
 }

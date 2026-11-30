@@ -651,7 +651,9 @@ plugin.toml [[config]]  →  GET/PUT /api/plugins/{id}/config  →  设置页表
 `reads` / `writes`（白名单：`tool.name` / `tool.args` / `tool.result` / `turn.text` / `turn.note` /
 `session.id` / `plugin.config` / `plugin.kv`）。市场条目显示成一行「钩子 · 工具调用前（拦截）· 读：工具名 / 参数」，
 插件页展开 description 与读写标签；`kind` 与实际能力不符（例如 `tool.after` 标成 `gate`）进 lint 与加载日志，
-但**不阻止加载**——这是透明度，不是安全边界：能读什么、能不能拦始终由钩子点与能力授权决定。
+但**不阻止加载**（0.40 起例外：`reads`/`writes` 里的未知字段在体检里是 Error，因为它就是裁剪依据）。
+声明 ≠ 安全边界：给了字段就是整份内容，能读什么、能不能拦仍由钩子点与能力授权决定，详见
+[`plugin-hook-contract.md`](plugin-hook-contract.md) 第六节「声明即边界」。
 完整契约（每个钩子点的真实 payload、能做的动作、「试跑 ≠ 安全」）见
 [`plugin-hook-contract.md`](plugin-hook-contract.md)。
 

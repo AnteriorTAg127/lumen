@@ -694,6 +694,27 @@ pub fn routes() -> Vec<Route> {
         ),
         (
             "GET",
+            "/api/plugins/{id}/logs",
+            "plugins",
+            "插件最近的运行日志（新的在前，limit 默认 200、上限 500，total 是全量条数）",
+            false,
+        ),
+        (
+            "DELETE",
+            "/api/plugins/{id}/logs",
+            "plugins",
+            "清空某个插件的运行日志（返回删掉的条数）",
+            false,
+        ),
+        (
+            "GET",
+            "/api/plugins/log-counts",
+            "plugins",
+            "全部插件的日志条数（没有日志的插件不出现）",
+            false,
+        ),
+        (
+            "GET",
             "/api/plugins/export",
             "plugins",
             "导出插件启用状态与配置（密钥默认抹掉）",

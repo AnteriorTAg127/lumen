@@ -189,6 +189,35 @@ export interface PluginGrantEvent {
 export interface PluginGrantEvents { id: string; events: PluginGrantEvent[] }
 
 /**
+ * 插件日志的等级：宿主写入时归一化，库里只会有这四个值
+ * （`warning` / `fatal` / `trace` 之类统统落到 `info`）。
+ */
+export type PluginLogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+/**
+ * 一行插件日志：`GET /api/plugins/{id}/logs`。
+ *
+ * 来源是插件自己调的 `host_call("log", {level, message})`：宿主除了写 tracing，
+ * 还落一份进库（每插件最多留 2000 条），所以进程重启后仍然看得到。
+ * `sessionId` 是触发那次调用的回合，宿主拿不到时为 `null`。
+ */
+export interface PluginLogEntry {
+  id: string;
+  pluginId: string;
+  level: PluginLogLevel;
+  message: string;
+  at: IsoUtc;
+  sessionId: string | null;
+}
+
+/** `GET /api/plugins/{id}/logs`：`entries` 受 `limit` 限制，`total` 是全量。 */
+export interface PluginLogList { id: string; entries: PluginLogEntry[]; total: number }
+/** `DELETE /api/plugins/{id}/logs`：删掉的条数。 */
+export interface PluginLogCleared { id: string; removed: number }
+/** `GET /api/plugins/log-counts`：没有日志的插件不出现。 */
+export interface PluginLogCounts { counts: Record<string, number> }
+
+/**
  * 统一审批日志的一行：`GET /api/audit`。
  *
  * `kind='tool'` 是工具调用的审批决定（`allow` / `deny` / `always`），
@@ -415,8 +444,9 @@ export type PluginHookKind = 'gate' | 'notify';
  * 钩子的声明面：市场条目与插件页用它渲染
  * 「钩子 · 工具调用前（拦截）· 读工具名与参数」。
  *
- * `title` / `kind` 由钩子点推导，`description` 来自清单（可能没写）；
- * 声明与实际能力不符时服务端只给 lint 警告，不阻止加载——这是透明度，不是安全边界。
+ * `title` / `kind` 由钩子点推导，`description` 来自清单（可能没写）。
+ * 0.40 起「声明即边界」：声明了 `reads` 的钩子只收到声明字段，没声明 `writes` 的
+ * `turn.note` 会被丢弃；`kind` 与实际能力不符仍只是 lint 警告（那是语义，不是约束）。
  */
 export interface PluginHookDetail {
   name: string;
@@ -425,6 +455,8 @@ export interface PluginHookDetail {
   description: string | null;
   reads: string[];
   writes: string[];
+  /** 声明了 `reads` 或 `writes`，宿主要按声明裁剪载荷 / 写回；老后端没有这个字段。 */
+  enforced?: boolean;
 }
 
 /** `GET /api/plugins/{id}/hooks`：清单里声明的钩子（声明面 + 旧字段 `label`）。 */

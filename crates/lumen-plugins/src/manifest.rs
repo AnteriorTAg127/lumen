@@ -279,10 +279,33 @@ impl PluginHookDecl {
         ))
     }
 
-    /// `reads` / `writes` 里写错或写超能力的字段，逐条给一句人话。
+    /// `reads` / `writes` 里根本不存在的字段名，逐条给一句人话。
     ///
-    /// 只用于 lint 与加载日志：这些是**声明**，不影响宿主塞给插件的 payload。
-    pub fn field_notes(&self) -> Vec<String> {
+    /// 这是**错误**级：裁剪会把它们当「没有声明」，插件以为自己读得到、实际拿到的是
+    /// 一个不带这个键的载荷——发布前就该拦住，不该留到运行时才发现。
+    pub fn field_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (label, fields) in [("reads", &self.reads), ("writes", &self.writes)] {
+            for field in fields {
+                let field = field.trim();
+                if field.is_empty() || crate::hooks::field_known(field) {
+                    continue;
+                }
+                errors.push(format!(
+                    "钩子 `{}` 的 {label} 里有未知字段 `{field}`；可用 {}",
+                    self.name.trim(),
+                    crate::hooks::HOOK_FIELDS.join(" / ")
+                ));
+            }
+        }
+        errors
+    }
+
+    /// `reads` / `writes` 里写对名字、但这个点读不到 / 写不了的字段（**警告**级）。
+    ///
+    /// 字段名是合法的，只是声明超出了钩子点的能力：不影响加载（`warnings()` 会把这些
+    /// 和 [`Self::field_errors`] 一起列出来），运行时按「读不到」处理。
+    pub fn field_warnings(&self) -> Vec<String> {
         let mut notes = Vec::new();
         let Some(point) = self.point() else {
             return notes;
@@ -290,16 +313,10 @@ impl PluginHookDecl {
         let available = point.reads();
         for field in &self.reads {
             let field = field.trim();
-            if field.is_empty() {
+            if field.is_empty() || !crate::hooks::field_known(field) {
                 continue;
             }
-            if !crate::hooks::field_known(field) {
-                notes.push(format!(
-                    "钩子 `{}` 的 reads 里有未知字段 `{field}`；可用：{}",
-                    self.name.trim(),
-                    crate::hooks::HOOK_FIELDS.join(" / ")
-                ));
-            } else if !available.contains(&field) && !crate::hooks::ALWAYS_READS.contains(&field) {
+            if !available.contains(&field) && !crate::hooks::ALWAYS_READS.contains(&field) {
                 notes.push(format!(
                     "钩子 `{}` 读不到 `{field}`：这个点只带 {}",
                     self.name.trim(),
@@ -309,16 +326,10 @@ impl PluginHookDecl {
         }
         for field in &self.writes {
             let field = field.trim();
-            if field.is_empty() {
+            if field.is_empty() || !crate::hooks::field_known(field) {
                 continue;
             }
-            if !crate::hooks::field_known(field) {
-                notes.push(format!(
-                    "钩子 `{}` 的 writes 里有未知字段 `{field}`；可用：{}",
-                    self.name.trim(),
-                    crate::hooks::HOOK_FIELDS.join(" / ")
-                ));
-            } else if !point.writes().contains(&field) {
+            if !point.writes().contains(&field) {
                 let hint = if point.writes().is_empty() {
                     format!("{} 的返回值被丢弃，改不了任何东西", self.name.trim())
                 } else {
@@ -330,6 +341,15 @@ impl PluginHookDecl {
                 ));
             }
         }
+        notes
+    }
+
+    /// `reads` / `writes` 的全部字段问题（错误在前、警告在后），按声明顺序。
+    ///
+    /// 加载日志用它：未知字段会让裁剪静默丢键，所以即便只是日志也要说出来。
+    pub fn field_notes(&self) -> Vec<String> {
+        let mut notes = self.field_errors();
+        notes.extend(self.field_warnings());
         notes
     }
 
@@ -1246,8 +1266,9 @@ impl PluginManifest {
 
     /// 钩子声明面本身的问题（kind 与钩子点不符、reads/writes 写超能力）。
     ///
-    /// 不阻断加载：这些是**透明度**问题，不是安全问题（安全边界是能力授权）。
-    /// 加载时打 warning 日志（`PluginHost::sync_one`），体检时进 [`crate::lint`]。
+    /// 不阻断加载：声明面写错不会让插件变危险（安全边界是能力授权），只是白写。
+    /// 加载时打 warning 日志（`PluginHost::sync_one`），体检时进 [`crate::lint`]
+    /// ——其中未知字段在体检里是 Error，因为 0.40 起 `reads` / `writes` 就是裁剪依据。
     pub fn hook_warnings(&self) -> Vec<String> {
         self.hooks.iter().flat_map(|hook| hook.warnings()).collect()
     }

@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketPlan, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketPlan, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -95,6 +95,7 @@ export const demoPluginHookDetails: Record<string, PluginHookDetail[]> = {
     description: '每次工具调用前看一眼工具名与参数，命中只读白名单以外的写操作就拒绝。',
     reads: ['tool.name', 'tool.args', 'session.id'],
     writes: [],
+    enforced: true,
   }],
 };
 /** 离线演示：清单里的 permissions 是能力白名单数组（见 crates/lumen-store/src/plugins.rs），mock 种子数据里是 {}，这里归一。 */
@@ -361,6 +362,28 @@ function redactMock(text: string): string {
   return text
     .replace(/sk-[A-Za-z0-9_-]{4,}/g, 'sk-••••')
     .replace(/((?:api[_-]?key|access[_-]?token|key|token)=)[^&\s"'<>,}\]]+/gi, '$1••••');
+}
+
+/**
+ * 演示模式里的插件日志：内存留档，够驱动详情区的「日志」卡片。
+ *
+ * 真机上这些行是宿主动笔写的（插件调 `host_call("log")`，宿主裁剪到每插件 2000 条），
+ * mock 只给一个演示插件塞几种等级，让筛选 chips 有东西可切。
+ */
+const pluginLogStore = new Map<string, PluginLogEntry[]>([[
+  'hello',
+  [
+    { id: 'log-demo-4', pluginId: 'hello', level: 'error', message: '钩子 tool.before 返回的不是 JSON 对象，已按原参数放行', at: new Date(Date.now() - 42_000).toISOString(), sessionId: 'welcome' },
+    { id: 'log-demo-3', pluginId: 'hello', level: 'warn', message: 'kv 写入被拒：value 超过 64 KB 上限', at: new Date(Date.now() - 96_000).toISOString(), sessionId: 'welcome' },
+    { id: 'log-demo-2', pluginId: 'hello', level: 'info', message: '插件已加载：1 个工具、0 个页面', at: new Date(Date.now() - 3_600_000).toISOString(), sessionId: null },
+    { id: 'log-demo-1', pluginId: 'hello', level: 'debug', message: 'kv 读取 miss：prefs.theme', at: new Date(Date.now() - 3_660_000).toISOString(), sessionId: null },
+  ],
+]]);
+
+/** 找插件 + 取它的日志（`find` 不存在就抛「找不到插件」，与后端 404 对齐）。 */
+function pluginLogsOf(id: string): PluginLogEntry[] {
+  find(db.plugins, id, '插件');
+  return pluginLogStore.get(id) ?? [];
 }
 
 export const mock = {
@@ -672,6 +695,22 @@ export const mock = {
   pluginGrantEvents: (id: string): PluginGrantEvents => {
     find(db.plugins, id, '插件');
     return { id, events: clone(grantState(id).events.slice(0, 50)) };
+  },
+  pluginLogs: (id: string, limit = 200): PluginLogList => {
+    const entries = pluginLogsOf(id);
+    const cap = Math.max(1, Math.min(500, Math.trunc(limit) || 200));
+    return { id, entries: clone(entries.slice(0, cap)), total: entries.length };
+  },
+  clearPluginLogs: (id: string): PluginLogCleared => {
+    pluginLogsOf(id);
+    const removed = (pluginLogStore.get(id) ?? []).length;
+    pluginLogStore.set(id, []);
+    return { id, removed };
+  },
+  pluginLogCounts: (): PluginLogCounts => {
+    const counts: Record<string, number> = {};
+    for (const [id, entries] of pluginLogStore) if (entries.length) counts[id] = entries.length;
+    return { counts };
   },
   pluginGraph: (): PluginGraph => mockPluginGraph(),
   installOrder: () => {

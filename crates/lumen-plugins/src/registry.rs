@@ -214,6 +214,9 @@ impl HookEntry {
     }
 
     /// API/前端用的详情对象：`title` / `kind` 一定填好，缺省字段是 `null` / `[]`。
+    ///
+    /// `enforced` 表示这个钩子的声明会被宿主执行：写了 `reads`（载荷裁剪）或
+    /// `writes`（写回裁剪）就是 `true`；空声明 = 老清单语义，收全量、写回不受限。
     pub fn to_detail_json(&self) -> serde_json::Value {
         serde_json::json!({
             "name": self.name,
@@ -222,6 +225,7 @@ impl HookEntry {
             "description": self.description,
             "reads": self.reads,
             "writes": self.writes,
+            "enforced": !(self.reads.is_empty() && self.writes.is_empty()),
         })
     }
 }

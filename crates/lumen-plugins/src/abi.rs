@@ -285,11 +285,8 @@ pub fn dispatch(state: &HostState, op: &str, args: &Value) -> Result<Value, Stri
 // ---------------------------------------------------------------------------
 
 fn log_op(state: &HostState, args: &Value) -> Result<Value, String> {
-    let level = args
-        .get("level")
-        .and_then(|v| v.as_str())
-        .unwrap_or("info")
-        .to_ascii_lowercase();
+    let level = args.get("level").and_then(|v| v.as_str()).unwrap_or("info");
+    let level = lumen_store::plugin_logs::normalize_level(level);
     let message = args
         .get("message")
         .map(|v| match v {
@@ -298,14 +295,37 @@ fn log_op(state: &HostState, args: &Value) -> Result<Value, String> {
         })
         .unwrap_or_default();
     let plugin = state.plugin_id.as_str();
-    match level.as_str() {
+    match level {
         "error" => tracing::error!(target: "lumen_plugin", plugin, "{message}"),
-        "warn" | "warning" => tracing::warn!(target: "lumen_plugin", plugin, "{message}"),
+        "warn" => tracing::warn!(target: "lumen_plugin", plugin, "{message}"),
         "debug" => tracing::debug!(target: "lumen_plugin", plugin, "{message}"),
-        "trace" => tracing::trace!(target: "lumen_plugin", plugin, "{message}"),
         _ => tracing::info!(target: "lumen_plugin", plugin, "{message}"),
     }
+    // 终端之外再落一份进库：宿主进程退出后，页面/CLI 还能查到「这个插件刚才说了什么」。
+    // 写库失败只记一条 warn ——日志是旁路，绝不能让插件的 `log` 调用因此失败。
+    record_plugin_log(state, level, &message);
     Ok(json!({ "ok": true }))
+}
+
+/// 把一条插件日志写进 `plugin_logs`。
+///
+/// `message` 按字符截到 [`lumen_store::PLUGIN_LOG_MESSAGE_MAX`]：插件偶尔会
+/// 打印整个响应体，日志表不该被一行撑爆。任何错误都在这里被吞掉并降级成
+/// `tracing::warn!`，调用方（[`log_op`]）永远返回成功。
+fn record_plugin_log(state: &HostState, level: &str, message: &str) {
+    let message: String = message
+        .chars()
+        .take(lumen_store::PLUGIN_LOG_MESSAGE_MAX)
+        .collect();
+    let entry = lumen_store::PluginLogEntry::new(state.plugin_id.clone(), level, message);
+    if let Err(err) = state.runtime.block_on(state.store.insert_plugin_log(entry)) {
+        tracing::warn!(
+            target: "lumen_plugin",
+            plugin = state.plugin_id.as_str(),
+            error = %err,
+            "插件日志落库失败（不影响插件调用）"
+        );
+    }
 }
 
 fn kv_key(args: &Value) -> Result<String, String> {

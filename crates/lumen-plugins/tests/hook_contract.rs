@@ -178,7 +178,14 @@ writes = ["turn.note"]
     std::fs::write(dir.join("plugin.toml"), text).unwrap();
     std::fs::write(dir.join("mismatch.wasm"), b"\0asm\x01\0\0\0").unwrap();
     let report = lumen_plugins::lint::lint_dir(&dir).expect("体检只读，能跑");
-    assert!(report.ok(), "声明面问题都是 warning，不是 error");
+    // 0.40 起「声明即边界」：未知字段 = 裁剪失效 = Error；kind / 读不到只是语义提示。
+    assert!(!report.ok(), "未知字段必须让体检失败：{:?}", report.issues);
+    assert_eq!(
+        report.error_count(),
+        1,
+        "只有 `tool.nope` 是 Error：{:?}",
+        report.issues
+    );
     let hook_issues: Vec<&str> = report
         .issues
         .iter()
@@ -194,6 +201,12 @@ writes = ["turn.note"]
             .iter()
             .any(|m| m.contains("声明 kind = \"gate\"")),
         "声明与实际能力不符要提示：{hook_issues:?}"
+    );
+    assert!(
+        hook_issues
+            .iter()
+            .any(|m| m.contains("未知字段 `tool.nope`")),
+        "未知字段要在体检里出现：{hook_issues:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -184,6 +184,47 @@ const CONFIG_WAT: &str = r#"
 )
 "#;
 
+/// 把 `lumen_invoke` 收到的参数原样转给 `host_call("log")`：这样测试能从工具参数
+/// 控制 `level` / `message`，验证宿主的等级归一、消息截断与落库。
+const LOG_FORWARD_WAT: &str = r#"
+(module
+  (import "lumen" "host_call"
+    (func $host_call (param i32 i32 i32 i32 i32 i32) (result i32)))
+
+  (memory (export "memory") 2)
+  (global $bump (mut i32) (i32.const 4096))
+
+  (data (i32.const 1024) "log")
+  (data (i32.const 2048) "{\22ok\22:true}")
+  (data (i32.const 2100) "{\22error\22:\22denied\22}")
+
+  (func (export "lumen_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (local.get $len)))
+    (local.get $ptr))
+
+  (func (export "lumen_invoke")
+    (param $op_ptr i32) (param $op_len i32) (param $args_ptr i32) (param $args_len i32)
+    (result i64)
+    (local $rc i32)
+    (local.set $rc
+      (call $host_call
+        (i32.const 1024) (i32.const 3)
+        (local.get $args_ptr) (local.get $args_len)
+        (i32.const 3000) (i32.const 512)))
+    (if (result i64) (i32.lt_s (local.get $rc) (i32.const 0))
+      (then
+        (i64.or
+          (i64.shl (i64.extend_i32_u (i32.const 2100)) (i64.const 32))
+          (i64.extend_i32_u (i32.const 18))))
+      (else
+        (i64.or
+          (i64.shl (i64.extend_i32_u (i32.const 2048)) (i64.const 32))
+          (i64.extend_i32_u (i32.const 11))))))
+)
+"#;
+
 // ---------------------------------------------------------------------------
 // 1. 清单解析
 // ---------------------------------------------------------------------------
@@ -400,6 +441,62 @@ async fn wat_plugin_permission_denied_is_a_tool_error() {
         .expect("不应 panic");
     assert!(output.is_error);
     assert!(output.content.contains("denied"), "{}", output.content);
+}
+
+// ---------------------------------------------------------------------------
+// 4b. 插件日志落库
+// ---------------------------------------------------------------------------
+
+/// 插件调一次 `host_call("log")`，宿主就应该在 `plugin_logs` 里留下一行：
+/// 等级归一（`WARN` → `warn`，认不出的 → `info`），消息按字符截到 2000。
+#[tokio::test]
+async fn log_host_call_persists_a_row() {
+    let env = TestEnv::new("wat-log-persist");
+    let dir = env.dir.join("src").join("probe");
+    std::fs::create_dir_all(&dir).expect("创建插件目录");
+    std::fs::write(dir.join("plugin.wasm"), LOG_FORWARD_WAT).expect("写 wasm");
+    std::fs::write(
+        dir.join("plugin.toml"),
+        manifest_text("probe", &["log"], &[("probe", "日志探针")]),
+    )
+    .expect("写 plugin.toml");
+    let info = env.host.install(&dir).await.expect("安装日志探针");
+    assert_eq!(info.status, "loaded", "last_error={:?}", info.last_error);
+    assert!(env.store.plugin_log_counts().await.unwrap().is_empty());
+
+    let value = env
+        .host
+        .call_tool(
+            "probe",
+            "probe",
+            json!({ "level": "WARN", "message": "kv 写入被拒" }),
+        )
+        .expect("插件应该成功");
+    assert_eq!(value, json!({ "ok": true }));
+
+    let rows = env.store.list_plugin_logs("probe", 10).await.unwrap();
+    assert_eq!(rows.len(), 1, "一次 log 调用落一行");
+    assert_eq!(rows[0].plugin_id, "probe");
+    assert_eq!(rows[0].level, "warn", "等级写入时归一");
+    assert_eq!(rows[0].message, "kv 写入被拒");
+    assert!(rows[0].session_id.is_none(), "宿主还没接回合，不该编造 id");
+    assert_eq!(
+        env.store.plugin_log_counts().await.unwrap().get("probe"),
+        Some(&1)
+    );
+
+    // 认不出的等级归 info；超长消息按字符截到 2000。
+    let long = "日".repeat(2500);
+    env.host
+        .call_tool(
+            "probe",
+            "probe",
+            json!({ "level": "fatal", "message": long }),
+        )
+        .expect("插件应该成功");
+    let rows = env.store.list_plugin_logs("probe", 10).await.unwrap();
+    assert_eq!(rows[0].level, "info", "只认四个等级，其余归 info");
+    assert_eq!(rows[0].message.chars().count(), 2000);
 }
 
 // ---------------------------------------------------------------------------

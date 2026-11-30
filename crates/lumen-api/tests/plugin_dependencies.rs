@@ -414,11 +414,18 @@ writes = ["turn.note"]
             "description": "工作目录之外的写入一律拒绝",
             "reads": ["tool.name", "tool.args"],
             "writes": [],
+            // 声明了 reads 就有 enforced：宿主要按声明裁剪载荷。
+            "enforced": true,
         }),
         "拦截型钩子要有 title / kind / description"
     );
     assert_eq!(details[1]["kind"], "notify", "没写 kind 按钩子点推导");
     assert_eq!(details[1]["writes"], json!(["turn.note"]));
+    assert_eq!(
+        details[1]["enforced"],
+        json!(true),
+        "写了 writes 也算受约束"
+    );
     assert_eq!(details[1]["title"], "回合开始前");
 }
 
@@ -464,6 +471,11 @@ reads = ["tool.name", "tool.args"]
     assert_eq!(
         row["hookDetails"][0]["reads"],
         json!(["tool.name", "tool.args"])
+    );
+    assert_eq!(
+        row["hookDetails"][0]["enforced"],
+        json!(true),
+        "声明了 reads 的钩子要标受约束：{row}"
     );
 
     let (status, body) = send(&app, "GET", "/api/plugins/guard/hooks", Value::Null).await;

@@ -19,6 +19,7 @@
 //! | Error | 依赖声明非法 / 依赖自己 / 依赖不满足形状 | 装上去永远 `缺少依赖`，白装 |
 //! | Warning | 工具没有 `description` | 模型挑工具全靠它 |
 //! | Warning | 钩子没有 `description` | 市场和插件页只能显示名字，看不出它做什么 |
+//! | Error | 钩子的 `reads` / `writes` 里有未知字段 | 裁剪按字段名逐字比对：写错等于没声明 |
 //! | Warning | 钩子的 `kind` / `reads` / `writes` 与实际能力不符 | 让人以为能拦、能改，实际做不到 |
 //! | Warning | 目录里有未声明的 `.wasm` / `.html` | 打包时最容易漏的那一个 |
 //!
@@ -452,11 +453,12 @@ fn check_tool_docs(manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
     }
 }
 
-/// ⑦ 钩子要说得清：没有 description、声明面与实际能力不符都只是警告。
+/// ⑦ 钩子要说得清：没有 description、声明面写超能力是警告，写了不存在的字段是错误。
 ///
-/// 这里是**透明度**检查，不是安全边界：钩子能读什么、能不能拦，最终由
-/// `hooks.rs` 里那个钩子点的 payload 与返回动作决定，`kind` / `reads` / `writes`
-/// 只是声明。声明错了不阻止加载（老插件照常跑），但要让作者看见。
+/// `reads` / `writes` 从 0.40 起**就是**运行时约束：裁剪按字段名逐字比对，未知字段
+/// 会被静默丢掉，插件以为自己读得到、实际拿到的是少一个键的载荷。所以这里升级成
+/// Error——发布前拦住，别等运行时才发现。`kind` 与实际能力不符仍然是 Warning：
+/// 宿主永远按钩子点决定能不能拦，那只是语义没对齐，不影响任何行为。
 fn check_hooks(manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
     for hook in &manifest.hooks {
         let name = hook.name.trim();
@@ -473,8 +475,14 @@ fn check_hooks(manifest: &PluginManifest, issues: &mut Vec<LintIssue>) {
                 ),
             ));
         }
-        for warning in hook.warnings() {
-            issues.push(LintIssue::warning(&field, warning));
+        if let Some(message) = hook.kind_mismatch() {
+            issues.push(LintIssue::warning(&field, message));
+        }
+        for message in hook.field_errors() {
+            issues.push(LintIssue::error(&field, message));
+        }
+        for message in hook.field_warnings() {
+            issues.push(LintIssue::warning(&field, message));
         }
     }
 }

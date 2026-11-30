@@ -421,12 +421,14 @@ writes = []                                     # 可选：声明能改什么（
 | `name` | string | 四个钩子点之一，最多 4 条、不可重名 | 不合法直接报错 |
 | `description` | string? | ≤200 字符（按 `char` 计） | 超长报错；人读的一句话，市场和插件页直接展示 |
 | `kind` | `gate` \| `notify`? | 白名单 | 非法值报错；**只是声明**，能不能拦由钩子点决定 |
-| `reads` | string[] | `tool.name` / `tool.args` / `tool.result` / `turn.text` / `turn.note` / `session.id` / `plugin.config` / `plugin.kv` | 非法值只 warning，不阻止加载 |
-| `writes` | string[] | 同上 | 同上 |
+| `reads` | string[] | `tool.name` / `tool.args` / `tool.result` / `turn.text` / `turn.note` / `session.id` / `plugin.config` / `plugin.kv` | 未知字段是 **Error**；合法但该点读不到 → warning |
+| `writes` | string[] | 同上 | 未知字段是 **Error**；合法但该点写不了 → warning |
 
-`kind` / `reads` / `writes` 与实际能力不符时，lint（`⚠`）和加载日志都会指出来，不会静默——
-但**透明度 ≠ 安全边界**：这些字段只是声明，改动它们不会改变宿主行为，真正的边界是能力授权。
-完整契约（每个钩子点的真实 payload、能做的动作、和「试跑」的关系）见
+0.40 起 **声明即边界**：写了非空 `reads`，宿主只把声明过的字段交给钩子（`hook` / `sessionId`
+不用声明也永远可见，没写 `reads` 的老清单照旧收全量）；`turn.before` 的 `note` 只有声明了
+`writes = ["turn.note"]` 才会被采用，否则丢弃并 warn。`kind` 与实际能力不符仍只是 warning
+（那是语义，不是约束）。裁剪不是沙箱：给了字段就是整份内容，真正的能力边界仍是 `permissions`。
+完整契约（每个钩子点的真实 payload、裁剪规则、和「试跑」的关系）见
 [`docs/features/plugin-hook-contract.md`](docs/features/plugin-hook-contract.md)。
 
 宿主用现成的 `lumen_invoke` 回调，`op = "hook"`，入参是 `{"hook","tool","arguments","sessionId"}`
@@ -449,7 +451,8 @@ writes = []                                     # 可选：声明能改什么（
 **视为放行并记 warn**——插件崩了不该卡住用户的操作。`tool.after` 只是通知：返回值忽略、
 `tokio::spawn` 后台执行，不拖慢回合。钩子读不到会话正文、记忆、密钥，它只有「放行」或
 「拒绝并给理由」这一项权力。`GET /api/plugins` 的每项带 `hooks: [name...]`（老契约）与
-`hookDetails: [{name,title,kind,description,reads,writes}]`，界面靠后者标出「工具调用前（拦截）· 读：工具名 / 参数」。
+`hookDetails: [{name,title,kind,description,reads,writes,enforced}]`，界面靠后者标出「工具调用前（拦截）· 读：工具名 / 参数」，
+声明了 `reads`/`writes` 的钩子再多一个「受约束」标签（`enforced: true`，悬浮说明「只会收到声明过的字段」）。
 
 调试时不用真的聊天：`lumen plugin hooks list <id>` 每行列出 `tool.before  工具调用前`，
 `lumen plugin hooks try <id> tool.before` 调一次钩子，打印载荷来源、载荷预览、`allow` / `deny: 理由` /
@@ -512,6 +515,31 @@ tool = "hello_greet"        # 必须是本插件已声明过的工具
 `GET /api/commands` 返回 `{"items":[{name,description,plugin,tool,args}],"pluginAvailable":true}`
 （没声明参数模板的指令 `args` 是 `[]`），
 `lumen plugin commands [--json]` 用同一套只读目录扫描在终端里列（不建库、不启动服务）。
+
+### 插件日志
+
+插件写的日志留得下来。`log(level, message)`（底层是 `host_call("log", …)`）除了照旧进 `tracing`，
+宿主还会把它落进 `plugin_logs` 表：
+
+- **等级归一**：只认 `debug` / `info` / `warn` / `error`，`warning`、`fatal`、`trace` 之类一律记成 `info`
+  ——各家 SDK 的等级语义不统一，入库前先收成四档，筛选才可靠；
+- **每插件最多 2000 条**：写入与裁剪在同一个事务里，超出就删最旧的；单条消息截到 2000 字符；
+- **写库失败不影响插件**：落库出错只记一条 `tracing::warn!`，插件的 `log` 调用照样返回成功——
+  日志是诊断手段，不该反过来把插件调用弄挂。
+
+三个端点：`GET /api/plugins/{id}/logs?limit=`（新 → 旧，`limit` 默认 200、夹到 1–500，`total` 是全量）、
+`DELETE /api/plugins/{id}/logs`（清空，返回删掉的条数）、`GET /api/plugins/log-counts`（每个插件的条数）。
+CLI 是 `lumen plugin logs <id> [--limit N] [--json]`，加 `--clear` 清空：
+
+```console
+$ lumen plugin logs hello --limit 2
+hello 的日志（显示 2 / 共 12 条，新 → 旧）
+2026-11-30T08:01:02.123Z  warn   hello：kv 写入被拒：value 超过 64 KB 上限
+2026-11-30T08:00:41.008Z  info   hello：插件已加载：1 个工具
+```
+
+插件详情页的「日志」卡把这些行按 全部 / 警告 / 错误 筛出来，最多 200 行；「清空」会二次确认。
+设计细节见 [`docs/features/plugin-logs.md`](docs/features/plugin-logs.md)。
 
 ---
 
@@ -1520,7 +1548,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **307 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步、配置字段类型与审计游标），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **319 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步、配置字段类型与审计游标、依赖安装计划、配置差异、插件日志、钩子声明约束），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 24 页（独立插件页 `/plugins` 与其依赖关系图、聊天页 `/`、`/skills`、`/models`、`/traces`、`/audit`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / **远程插件市场（http 地址）** / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于 / 插件页窄屏（390×844））做 **206 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/target-budget.sh` | 构建目录守卫：报告 `target` 总量与 debug/release/incremental/build 分项，`--enforce` 时按「测试二进制副本 → incremental → `cargo clean --profile dev`」回收；`target/release` 永不删。退出码 0 在预算内 / 1 超预算只报告 / 2 回收后仍超 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
@@ -1532,7 +1560,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（307 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（319 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |
