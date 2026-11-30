@@ -32,6 +32,8 @@ export const initialSettings: AppSettings = {
   defaultProviderId: 'prov_mock', defaultModelId: 'lumen-mock', defaultPersonaId: 'persona_default', autoCompactThreshold: .72,
   compactKeepRecent: 12, memoryEnabled: true, memoryAutoExtract: false, memoryExtractEvery: 4, memoryMinImportance: 0.45, timeAwareness: true, timezone: 'Asia/Shanghai', maxTurnSteps: 12,
   workspaceRoot: null, theme: 'dark', language: 'zh-CN', telemetry: false, showReasoning: true,
+  // 演示模式预置一个本地插件源，市场面板的下拉框一打开就有东西可选。
+  plugins: { trustedKeys: [], retiredKeys: [], marketRepos: ['/demo/plugin-repo'] },
   capabilities: {
     decision: null, image: { providerId: 'prov_minimax', modelId: 'MiniMax-H3-Image' },
     audio: { providerId: 'prov_minimax', modelId: 'speech-2.8-hd' }, music: { providerId: 'prov_minimax', modelId: 'music-3.0' },
