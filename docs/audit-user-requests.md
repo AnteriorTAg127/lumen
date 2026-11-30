@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.50.0-m27`，`cargo test --workspace` 682 passed、smoke 360 项、e2e 267 项（31 页），
+版本基线：`v0.51.0-n28`，`cargo test --workspace` 686 passed、smoke 360 项、e2e 297 项（34 页），
 Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 
 ## 一、初始目标（m00001）
@@ -289,3 +289,18 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 门禁：`cargo test --workspace` **682 passed**、release smoke **360/360**、release e2e **267/267（31 页）**、clippy/fmt/tsc/build 全绿。
 
 仍未做：`/audit` 页还没有「导出全部状态」的入口（现在只有 JSON / CSV 导出与单插件报告）；窄屏还没覆盖 `/traces`、`/audit`、`/knowledge`。
+
+## 二十一、0.51.0 的复核：诊断包能直接发给别人，崩溃有据可查
+
+| 你提过的点 | 状态 | 落地与证据 |
+| --- | --- | --- |
+| 「出问题别让我一条条告诉你要查什么」 | 已交付 | `GET /api/diagnostics` 从「实例健康」扩成完整诊断包（`providers` / `plugins` / `settings` / `grants` / `stats` / `audit` / `limits`），`/audit` 页一键导出 `lumen-diagnostics-<日期>.json` |
+| 「发出去不能带密钥」 | 已交付 | provider `apiKey` 与 `headers` **完全不输出**、`baseUrl` 抹 `token=`、代理剥 `user:pass@`、`workspaceRoot`/`marketRepos` 只留末段、信任公钥换成等长 `••••`（保留「是否强制验签」这一位信息）、插件 secret `••••`；4 条测试 + 实测 `grep -c "sk-live"` = 0 |
+| 「包太大怎么办」 | 已交付 | 2 MiB 上限，三级降级 `stats.rows→200` → `plugins.hooks→数量` → `stats.rows→[]`，实际用到的档位写进 `limits.degraded` 且 `truncated=true`，不静默截断 |
+| 「插件崩了要能看见」 | 已交付 | `PluginInfo.lastCrash{at,kind,detail}`（`trap` 只这次调用坏、`panic` 会把实例停用；只存内存，重载清空），插件页红条 + 报告里「最近一次崩溃」小节；`crates/lumen-plugins/tests/host.rs` 钉住 kind/detail/清空 |
+
+门禁：`cargo test --workspace` **686 passed**、release smoke **360/360**、release e2e **297/297（34 页）**、clippy/fmt/tsc/build 全绿。
+
+**顺手修的真 bug**（子代理跑窄屏断言时发现）：`/audit` 的 `toggleDenyOnly` 用渲染闭包里的旧 `since` 调 `syncUrl`，先点「最近 1 小时」再点「只看被拒绝」，第二次 `replaceState` 会把地址栏的 `since` 抹掉——分享出去的链接就丢了时间范围。
+
+仍未做：页面动作并入统一审批中心（现在仍是页面自己的确认条 + 待确认横幅）；Windows 上锁的窄竞态；`/plugins` 之外的窄屏只覆盖到「骨架 + 关键控件可见」，没做到交互全覆盖。

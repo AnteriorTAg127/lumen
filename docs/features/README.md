@@ -187,3 +187,4 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M56 | 0.48.0 | 一个数据目录只允许一个宿主（`lumen.lock`，第二个进程退出码 3；`LUMEN_ALLOW_MULTI=1` 旁路；陈旧锁接管并 warn；心跳 60 秒）；台账写库两段式（`delta_batch`/`commit_delta`，失败那一轮下一轮重试，`reset` 让在飞批次失效）；依赖关系图导出 SVG |
 | M57 | 0.49.0 | 锁改用 `flock` 收尾（拿到才算持有、复核 `(dev, ino)`、心跳原地覆写持锁 fd、`Drop` 先删文件再关 fd）；插件失败三层分类（wasm trap / 宿主线程 panic 停用实例 / 超时）；单插件状态报告导出 Markdown（密钥 `••••`） |
 | M58 | 0.50.0 | 插件状态**总览**报告（`lumen-plugins-all-<日期>.md`：摘要 + 逐插件节，复用单插件报告）；e2e 补模型页 / 协作页 / 设置页三个 390×844 窄屏页组（31 页 267 项） |
+| M59 | 0.51.0 | 诊断包 `GET /api/diagnostics` 重做成可交付的排查包（脱敏：provider 密钥与 headers 完全不输出、baseUrl 抹 `token=`、代理剥 `user:pass@`、路径只留末段、信任公钥换成等长 `••••`、插件 secret `••••`、超 2 MiB 三级降级并写 `limits.degraded`），`/audit` 页「导出诊断包」；插件最近一次崩溃进 `PluginInfo.lastCrash`（trap / panic 两个 kind，只存内存，重载即清）并显示在插件页与报告里；e2e 补 `/traces`、`/audit`、`/knowledge` 三个窄屏页组（**34 页 297 项**）；修 `/audit` 点范围 chip 再点「只看被拒绝」会把地址栏 `since` 抹掉的真 bug |

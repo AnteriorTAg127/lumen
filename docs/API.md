@@ -2851,56 +2851,56 @@ interface AttemptRecord extends Timestamped {
 
 ## 运行诊断（Diagnostics）
 
-`GET /api/diagnostics` 需要令牌。一次返回"这台实例现在怎么样"：表规模、悬挂任务、存储体积、集成状态与进程资源。它是给运维、`scripts/smoke.sh` 和排查问题用的，不是给页面轮询的高频接口（体积统计会遍历数据目录，建议 ≥30 秒一次或手动触发）。
+`GET /api/diagnostics` 需要令牌。一次返回"这台实例现在怎么样"，同时**也是一份可交付的诊断包**：前端「审批日志」页的「导出诊断包」按钮就是把它原样存成 `lumen-diagnostics-<日期>.json` 交给维护者。体积统计会遍历数据目录，别高频轮询（≥30 秒或手动触发）。
+
+**它做了哪些脱敏**（`crates/lumen-api/src/routes/diagnostics.rs`，逐条有测试）：
+
+| 来源 | 处理 |
+| --- | --- |
+| `provider.apiKey`、`provider.headers` | **完全不输出**（连 `••••` 都不给，避免"这里有密钥"本身成为信息） |
+| `provider.baseUrl` | 抹掉 `token=` / `key=` 查询参数，保留其它参数 |
+| `AppSettings.network.proxy` | 剥掉 `user:pass@`，留 `host:port`（排查要用） |
+| `AppSettings.workspaceRoot`、`plugins.marketRepos` | 绝对路径只留最后一段 |
+| `plugins.trustedKeys` / `retiredKeys` | 换成**等长** `••••` 数组：不给公钥，但保留"有没有配信任、是否强制验签" |
+| 插件配置 | 按清单 `secret` 标记 → `••••`；嵌套键名命中 `key/token/secret/password/credential/authorization/cookie/signature` → `••••` |
+| 任意字符串 | 以 `sk-`/`sk_live_`/`ghp_`/`xoxb-` 开头的 token → `••••`；URL 里的 userinfo 与绝对路径逐段洗 |
+| 消息正文 / 文档内容 | 从不查，包里只有计数 |
+
+顶层键（实测 `0.51.0`）：
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
-| `version` | string | 程序版本 |
-| `uptimeSecs` | number | 进程已运行秒数 |
-| `schemaVersion` | number | 数据库 schema 版本（应为 4） |
-| `counts.sessions` / `messages` / `contextBlocks` | number | 会话、消息、上下文块总量 |
-| `counts.memories` / `documents` / `chunks` / `embeddings` | number | 记忆、知识文档、分片、向量总量 |
-| `counts.plugins` | number | 已安装插件数 |
-| `counts.traces` / `tracesRunning` | number | Trace 总数 / 仍在运行的 Trace 数 |
-| `counts.attemptsOpen` | number | 未结算的模型尝试（>0 说明回合卡住） |
-| `counts.jobsPending` | number | 待处理的知识库任务 |
-| `counts.healthOpen` | number | 处于熔断（open）的提供商数 |
-| `counts.sessionsArchivedActive` | number | 非归档会话数 |
-| `counts.maxMessageSeq` | number | 全库最大消息序号 |
-| `storage.dataDir` | string | 数据目录绝对路径 |
-| `storage.dbBytes` / `walBytes` / `shmBytes` | number | 数据库与 WAL/SHM 体积 |
-| `storage.dataDirBytes` | number | 数据目录总占用（含会话文件、暂存、插件） |
-| `integrations.tools` | number | 当前可用工具数（内置 + 插件 + MCP） |
-| `integrations.plugins` / `pluginsEnabled` | number | 插件总数 / 启用数 |
-| `integrations.mcpServers` / `mcpConnected` | number | MCP 服务器总数 / 已连接数 |
-| `integrations.pendingApprovals` | number | 等待用户决定的审批数 |
-| `process.residentBytes` | number \| null | 常驻内存；仅 Linux 提供 |
-| `process.threads` | number \| null | 线程数；仅 Linux 提供 |
+| `generatedAt` | string | 生成时刻（UTC） |
+| `lumen` | object | `version` / `platform` / `arch` / `uptimeSecs` / `dataDir`（只留末段） |
+| `counts` | object | 表规模与悬挂任务：`sessions`/`messages`/`memory`/`memories`/`skills`/`documents`/`chunks`/`embeddings`/`plugins`/`providers`/`traces`/`tracesRunning`/`contextBlocks`/`attemptsOpen`/`jobsPending`/`healthOpen`/`schemaVersion` |
+| `storage` | object | `dataDir`(末段) / `dbBytes` / `walBytes` / `shmBytes` / `dataDirBytes` |
+| `integrations` | object | `tools` / `plugins` / `pluginsEnabled` / `mcpServers` / `mcpConnected` / `pendingApprovals` |
+| `process` | object | `residentBytes` / `threads`（仅 Linux 有值） |
+| `providers[]` | array | `id` / `name` / `kind` / `enabled` / `baseUrl`(已洗) / `models`(数量) |
+| `settings` | object | 已脱敏的 `AppSettings` |
+| `plugins[]` | array | 每个插件的 id / 名称 / 版本 / 状态 / 能力 / 警告数 / 是否崩溃过（不含路径与正文） |
+| `grants[]` | array | 能力授权表（无秘密） |
+| `stats` | object | 最近 `days` 天的按模型用量聚合（行数受限） |
+| `audit` | object | `total` + `byAction` 六类计数 |
+| `limits` | object | `maxBundleBytes`(2097152) / `truncated` / `degraded[]`（实际用到的降级档位） |
 
-实测响应（空库，`lumen 0.4.0`）：
+超过 2 MiB 时按三级降级并在 `limits.degraded` 写明用了哪档：`stats.rows → 200` → `plugins.hooks → 数量` → `stats.rows → []`；`limits.truncated` 同时为 `true`，不会静默截断。
+
+实测响应（`0.50.0`，真实数据目录，节选）：
 
 ```json
 {
-  "version": "0.4.0",
-  "uptimeSecs": 1,
-  "schemaVersion": 4,
-  "counts": {
-    "sessions": 0, "messages": 0, "contextBlocks": 0,
-    "memories": 0, "documents": 0, "chunks": 0, "embeddings": 0,
-    "plugins": 0, "traces": 0, "tracesRunning": 0,
-    "attemptsOpen": 0, "jobsPending": 0, "healthOpen": 0,
-    "sessionsArchivedActive": 0, "maxMessageSeq": 0
-  },
-  "storage": {
-    "dataDir": "/home/you/.lumen",
-    "dbBytes": 4096, "walBytes": 749872, "shmBytes": 32768,
-    "dataDirBytes": 787373
-  },
-  "integrations": {
-    "tools": 27, "plugins": 0, "pluginsEnabled": 0,
-    "mcpServers": 0, "mcpConnected": 0, "pendingApprovals": 0
-  },
-  "process": { "residentBytes": 22110208, "threads": 28 }
+  "generatedAt": "2026-11-30T23:44:41Z",
+  "lumen": { "version": "0.50.0", "platform": "linux", "arch": "x86_64", "uptimeSecs": 90, "dataDir": "lumen" },
+  "counts": { "sessions": 8, "messages": 161, "memories": 19, "skills": 1, "documents": 7,
+              "chunks": 416, "embeddings": 418, "plugins": 1, "providers": 2, "traces": 56,
+              "tracesRunning": 0, "contextBlocks": 2, "attemptsOpen": 0, "jobsPending": 0,
+              "healthOpen": 0, "schemaVersion": 11 },
+  "storage": { "dataDir": "lumen", "dbBytes": 3854336, "walBytes": 49472, "shmBytes": 32768, "dataDirBytes": 4085452 },
+  "integrations": { "tools": 38, "plugins": 1, "pluginsEnabled": 1, "mcpServers": 0, "mcpConnected": 0, "pendingApprovals": 0 },
+  "process": { "residentBytes": 26198016, "threads": 28 },
+  "audit": { "total": 3, "byAction": { "allow": 3, "always": 0, "auto": 0, "deny": 0, "grant": 0, "revoke": 0 } },
+  "limits": { "maxBundleBytes": 2097152, "truncated": false, "degraded": [] }
 }
 ```
 
