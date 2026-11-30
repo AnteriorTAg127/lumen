@@ -127,6 +127,7 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 0.37.0 | `v0.37.0-z14` | 配置项类型 4 → 9（`text/int/float/json/file`，各有上限与目录内校验）；审批记录带会话标题（`LEFT JOIN`，不加外键）+ 结构化 `metaView` + `GET /api/audit/page` 游标分页；e2e 覆盖**远程市场**（本地 `http.server`）；534 tests / 295 smoke / 198 e2e（23 页） |
 | 0.38.0 | `v0.38.0-a15` | 兼容 AstrBot 的 `dict`/`list`（`json` 受限别名，保留原名）+ 11 种 kind；`lumen audit --cursor/--all/--total` 与「摘要/会话」两列（复用存储层分页）；e2e 加 `/plugins` 窄屏 390×844（无横向溢出、两栏堆叠）；549 tests / 299 smoke / 206 e2e（24 页） |
 | 0.39.0 | `v0.39.0-b16` | 市场安装先算依赖闭包：`GET /market/plan` + `withDependencies` 按拓扑序逐个装（远程逐包摘要校验）、`plugin install --with-deps --dry-run`、市场面板「需要先安装依赖」确认层；配置历史逐键差异（`diff_versions` / `/history/{file}/diff` / `plugin config-history --diff` / 设置页差异表）；568 tests / 307 smoke / 206 e2e |
+| 0.40.0 | `v0.40.0-c17` | 插件日志落库（迁移 v10 `plugin_logs`，每插件 2000 条，`GET/DELETE /api/plugins/{id}/logs`、`/logs/counts`、`lumen plugin logs`、`/plugins` 详情日志卡）；钩子 `reads/writes` 变成运行时边界（声明后只收到声明字段，未声明 `turn.note` 的写回被丢弃，未知字段升 Error，`hookDetails.enforced`）；587 tests / 319 smoke / 206 e2e |
 
 **现在真正还差的（诚实清单）**
 
@@ -181,3 +182,12 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 「配置改了啥看不出来」 | 已交付：`GET /api/plugins/{id}/config/history/{file}/diff?against=current|文件` 逐键给 `before/after`，密钥两侧都是 `••••`（能看出换了，看不出换成什么）；CLI `plugin config-history <id> --diff <文件>`；设置页历史每行「对比当前 / 与上一版对比」，差异表就地展开、增删改三色 | `/settings` → 插件 → 展开配置 → 历史版本；`lumen plugin config-history hello --diff <文件名>` |
 | 「子代理是个好东西」 | 本轮两个子代理并行（依赖安装计划 / 配置差异），我只做裁决（openapi 计数统一改、文件归属划分）、补 e2e 的依赖确认层、统一门禁与提交 | `docs/features/README.md` 的 M46/M47 两行 |
 | 「多监控磁盘」 | `target` 峰值 36 G → 删 `build/<pkg>/out` 测试副本 + `incremental` → 12 G；根分区 41 G 已用 / 156 G 可用（21%） | `du -sh target`、`bash scripts/target-budget.sh` |
+
+## 十二、0.40.0 的复核：插件说的话能查了，钩子的声明开始算数
+
+| 你的要求（原话要点） | 现在的状态 | 自己怎么验 |
+| --- | --- | --- |
+| 「参考 AstrBot 的管理模式」——插件出问题要能查 | 已交付：`host_call("log")` 落 `plugin_logs`（迁移 v10），等级归一（`debug/info/warn/error`）、消息截 2000 字符、每插件保留最近 2000 条；`GET /api/plugins/{id}/logs`（limit 1–500）、`DELETE`、`/api/plugins/log-counts`；CLI `plugin logs <id> [--limit] [--json] [--clear]`；`/plugins` 详情「日志」卡带等级筛选与清空 | `/plugins` 选中一个插件看「日志」卡；`lumen plugin logs hello --limit 20`；写库失败只 warn，插件调用不受影响 |
+| 「钩子的透明度能不能变成约束」 | 已交付：声明了 `reads` 的钩子只收到声明过的字段（`hook`/`sessionId` 始终可见），空 `reads` 保持全量（旧清单行为不变）；`turn.before` 返回 note 但没声明 `writes=["turn.note"]` → 丢弃并 warn；未知字段从 Warning 升为 Error（`lumen plugin validate` 退出码 1）；`hookDetails[]` 增 `enforced`，`/plugins` 页徽标加「受约束」胶囊 | `lumen plugin validate plugins/hookdemo`；`/api/plugins` 里看 `hookDetails[].enforced`；文档 `docs/features/plugin-hook-contract.md` 第六节写清「裁剪不是沙箱」 |
+| 「多监控磁盘」 | `target` 峰值 32 G → 回收后 12 G；根分区 61 G 已用 / 136 G 可用（32%） | `du -sh target` |
+| 「子代理是个好东西」 | 本轮两个子代理并行（插件日志 / 钩子约束），我只做裁决（同一批文件的两处改动合并提交）、统一计数、跑门禁与 e2e | `docs/features/README.md` 的 M38（0.40 指针）与 M48 两行 |
