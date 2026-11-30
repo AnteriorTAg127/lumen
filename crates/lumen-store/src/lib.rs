@@ -9,6 +9,7 @@
 pub mod audit;
 pub mod db;
 mod migrate_v10;
+mod migrate_v11;
 mod migrate_v2;
 mod migrate_v3;
 mod migrate_v4;
@@ -32,6 +33,7 @@ pub mod orchestration;
 mod personas;
 mod plugin_grants;
 pub mod plugin_logs;
+pub mod plugin_stats;
 mod plugins;
 mod prompt_templates;
 mod providers;
@@ -62,6 +64,9 @@ pub use plugin_logs::{
     normalize_log_since, PluginLogEntry, PluginLogOrphan, PluginLogSession,
     PluginLogSessionSummary, PluginLogSessions, PLUGIN_LOG_MESSAGE_MAX, PLUGIN_LOG_ORPHAN_TITLE,
     PLUGIN_LOG_PAGE_MAX, PLUGIN_LOG_RETAIN, PLUGIN_LOG_SESSION_LIMIT, PLUGIN_LOG_SESSION_LIMIT_MAX,
+};
+pub use plugin_stats::{
+    DailyStats, PLUGIN_STATS_KEEP_DAYS_MAX, PLUGIN_STATS_QUERY_DAYS_MAX, PLUGIN_STATS_RETAIN_DAYS,
 };
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use sessions::{auto_title, SessionFilter};

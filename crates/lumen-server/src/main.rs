@@ -7,6 +7,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use lumen_agent::AgentService;
@@ -14,8 +15,12 @@ use lumen_api::AppState;
 use lumen_core::config::{resolve_workspace_path, AppConfig};
 use lumen_core::Result;
 use lumen_mcp::McpManager;
-use lumen_store::Store;
+use lumen_plugins::PluginHost;
+use lumen_store::plugin_stats::utc_today;
+use lumen_store::{DailyStats, Store};
 use lumen_tools::ToolRegistry;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, MissedTickBehavior};
 use tracing_subscriber::EnvFilter;
 
 mod audit_cli;
@@ -210,6 +215,12 @@ async fn run(cli: Cli) -> Result<()> {
         mcp,
     ));
 
+    // 4.5) 台账按天留存：后台把内存增量写进 `plugin_stats_daily`（不阻塞启动）。
+    match spawn_stats_flush(state.store.clone(), state.plugins.clone()) {
+        Some(_handle) => {}
+        None => tracing::info!("插件台账按天留存已关闭（LUMEN_STATS_FLUSH_SECS=0）"),
+    }
+
     print_banner(&config, &addr, plugin_count, tool_count);
 
     if config.open_browser {
@@ -219,6 +230,109 @@ async fn run(cli: Cli) -> Result<()> {
     lumen_api::serve(state, addr).await?;
     tracing::info!("已退出");
     Ok(())
+}
+
+/// 台账落库周期：默认 60 秒把内存里的增量写进 `plugin_stats_daily`。
+///
+/// 环境变量 `LUMEN_STATS_FLUSH_SECS` 可覆盖；显式设为 `0` 表示**关闭**按天留存
+/// （退回纯内存台账，重启清零）。非整数按默认处理并留一条 warning。
+const STATS_FLUSH_DEFAULT_SECS: u64 = 60;
+/// 修剪周期：一天扫一次过期行，别每 60 秒都做全表 DELETE。
+const STATS_PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// 按天台账保留窗口（与 `lumen_store` 的默认一致）。
+const STATS_RETAIN_DAYS: i64 = lumen_store::PLUGIN_STATS_RETAIN_DAYS;
+
+/// 读 `LUMEN_STATS_FLUSH_SECS`：`None` 表示按天留存被关掉。
+fn stats_flush_secs() -> Option<u64> {
+    let raw = match std::env::var("LUMEN_STATS_FLUSH_SECS") {
+        Ok(raw) => raw,
+        Err(_) => return Some(STATS_FLUSH_DEFAULT_SECS),
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Some(STATS_FLUSH_DEFAULT_SECS);
+    }
+    match raw.parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(secs),
+        Err(_) => {
+            tracing::warn!(
+                value = raw,
+                "LUMEN_STATS_FLUSH_SECS 不是整数，按默认 {} 秒处理",
+                STATS_FLUSH_DEFAULT_SECS
+            );
+            Some(STATS_FLUSH_DEFAULT_SECS)
+        }
+    }
+}
+
+/// 起后台任务：每个周期 `take_stats_delta()` 一次，逐插件按 UTC 日期累加落库；
+/// 每 24 小时修剪一次 90 天以前的行。
+///
+/// 任务随运行时退出，句柄不需要保留。写库/修剪失败只 `warn!`，不影响 HTTP 服务。
+fn spawn_stats_flush(store: Store, plugins: Arc<PluginHost>) -> Option<JoinHandle<()>> {
+    let period = Duration::from_secs(stats_flush_secs()?);
+    tracing::info!(
+        secs = period.as_secs(),
+        retain_days = STATS_RETAIN_DAYS,
+        "插件台账按天留存已启用"
+    );
+    let handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        // 落库是增量语义，错过几个 tick 不会丢数据；按 Delay 排，避免补 tick 打满 CPU。
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut prune_at = Instant::now() + STATS_PRUNE_EVERY;
+        loop {
+            ticker.tick().await;
+            flush_plugin_stats(&store, &plugins).await;
+            if Instant::now() >= prune_at {
+                prune_at = Instant::now() + STATS_PRUNE_EVERY;
+                match store.prune_plugin_stats_daily(STATS_RETAIN_DAYS).await {
+                    Ok(0) => {}
+                    Ok(removed) => tracing::debug!(removed, "修剪过期插件台账"),
+                    Err(err) => tracing::warn!(error = %err, "修剪插件台账失败"),
+                }
+            }
+        }
+    });
+    Some(handle)
+}
+
+/// 把当前增量写进 `plugin_stats_daily`：一次 `take_delta` 对应一轮写库，
+/// 游标由 `take_delta` 推进，所以下一轮不会重复计数。
+async fn flush_plugin_stats(store: &Store, plugins: &PluginHost) {
+    let delta = plugins.take_stats_delta();
+    if delta.is_empty() {
+        return;
+    }
+    let day = utc_today();
+    let now = lumen_core::time::now_iso();
+    let mut written = 0usize;
+    for (plugin_id, delta) in delta {
+        let row = DailyStats {
+            plugin_id: plugin_id.clone(),
+            day: day.clone(),
+            calls: i64::try_from(delta.calls).unwrap_or(i64::MAX),
+            failures: i64::try_from(delta.failures).unwrap_or(i64::MAX),
+            hook_runs: i64::try_from(delta.hook_runs).unwrap_or(i64::MAX),
+            hook_denials: i64::try_from(delta.hook_denials).unwrap_or(i64::MAX),
+            timeouts: i64::try_from(delta.timeouts).unwrap_or(i64::MAX),
+            total_micros: i64::try_from(delta.total_micros).unwrap_or(i64::MAX),
+            max_micros: i64::try_from(delta.max_micros).unwrap_or(i64::MAX),
+            last_error: delta.last_error,
+            updated_at: now.clone(),
+        };
+        match store.upsert_plugin_stats_daily(&row).await {
+            Ok(()) => written += 1,
+            // 单条写失败只记日志：这一轮的增量已经取出，下轮不会补，但服务照常跑。
+            Err(err) => {
+                tracing::warn!(plugin = %plugin_id, error = %err, "插件台账落库失败")
+            }
+        }
+    }
+    if written > 0 {
+        tracing::debug!(plugins = written, day = %day, "插件台账已落库");
+    }
 }
 
 /// 合并 CLI / 环境变量 / 默认值，得到最终运行配置。

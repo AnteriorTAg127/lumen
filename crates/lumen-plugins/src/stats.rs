@@ -6,6 +6,10 @@
 //! 落库的那份是 `plugin_logs`（插件自己写的日志），两者的口径不同——日志是插件想说的，
 //! 台账是宿主看到的，所以这里不写库，也不和日志混在一起。
 //!
+//! 进程内这份仍然只做「当前值」；要跨重启看趋势，宿主每 60 秒调一次
+//! [`StatsRegistry::take_delta`]，把「上次 flush 以来的增量」交给 `plugin_stats_daily`
+//! 按天累加（见 `lumen-store::plugin_stats`）。增量与清理都在这里：台账自己不碰 SQLite。
+//!
 //! # 只收两种结局
 //!
 //! - 工具 / 页面动作调用：[`CallOutcome`]（成功 / 出错 / 超时）；
@@ -85,13 +89,67 @@ impl PluginStats {
     }
 }
 
+/// 两次 flush 之间攒下来的增量。
+///
+/// 字段取 [`PluginStats`] 里**可累加**的那部分：宿主每 60 秒调一次
+/// [`StatsRegistry::take_delta`]，把这份增量按天累加进 `plugin_stats_daily`。
+///
+/// `last_error` 是「这段时间里最后一句错误」，不是全天累计的列表：同一行里更早的
+/// 错误原文由落库时的 `COALESCE` 保住，所以这里没新错误就给 `None`。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatsDelta {
+    pub calls: u64,
+    pub failures: u64,
+    pub hook_runs: u64,
+    pub hook_denials: u64,
+    pub timeouts: u64,
+    pub total_micros: u64,
+    pub max_micros: u64,
+    pub last_error: Option<String>,
+}
+
+impl StatsDelta {
+    /// 这段时间没有任何新流量（错误永远伴随计数，所以只看计数就够）。
+    pub fn is_empty(&self) -> bool {
+        self.calls == 0
+            && self.failures == 0
+            && self.hook_runs == 0
+            && self.hook_denials == 0
+            && self.timeouts == 0
+            && self.total_micros == 0
+            && self.max_micros == 0
+    }
+}
+
+/// 台账的内部状态：当前值 + 已导出游标。
+///
+/// `persisted` 是上次 [`StatsRegistry::take_delta`] 时交出去的那份快照，增量就是
+/// 「`current` − `persisted`」。`pending_max` / `pending_error` 单独记，因为
+/// 「这段时间里最慢的一次」「这段时间里最后一句错误」都推不出来：昨天最慢 5s、
+/// 今天最慢 3s 时，当前最大值减去游标是 0，可今天这一行该记 3s。
+#[derive(Debug, Default)]
+struct Ledger {
+    current: BTreeMap<String, PluginStats>,
+    persisted: BTreeMap<String, PluginStats>,
+    pending_max: BTreeMap<String, u64>,
+    pending_error: BTreeMap<String, String>,
+}
+
+impl Ledger {
+    fn note_timing(&mut self, plugin: &str, micros: u64) {
+        let max = self.pending_max.entry(plugin.to_string()).or_insert(0);
+        *max = (*max).max(micros);
+    }
+}
+
 /// 所有插件的运行时台账。
 ///
 /// 一把 `Mutex` 兜住整张表：写入发生在插件调用线程，读发生在 API handler，
-/// 粒度是「一行」，锁里只做算术，不会碰到 wasm 或 IO。
+/// 粒度是「一行」，锁里只做算术，不会碰到 wasm 或 IO。游标也在同一把锁里，
+/// 所以 `take_delta` 与 `record_*` 之间不会出现「取走一半、丢掉一半」。
 #[derive(Debug, Default)]
 pub struct StatsRegistry {
-    inner: Mutex<BTreeMap<String, PluginStats>>,
+    inner: Mutex<Ledger>,
 }
 
 impl StatsRegistry {
@@ -104,25 +162,32 @@ impl StatsRegistry {
     ///
     /// `micros` 是调用方量到的墙钟耗时；`at` 是 RFC3339 时间串（`time::now_iso()`）。
     pub fn record_call(&self, plugin: &str, outcome: CallOutcome, micros: u64, at: &str) {
-        let mut map = self.inner.lock();
-        let entry = map.entry(plugin.to_string()).or_default();
+        let mut ledger = self.inner.lock();
+        ledger.note_timing(plugin, micros);
+        let entry = ledger.current.entry(plugin.to_string()).or_default();
         entry.calls += 1;
         entry.total_micros = entry.total_micros.saturating_add(micros);
         entry.max_micros = entry.max_micros.max(micros);
         entry.last_call_at = Some(at.to_string());
-        match outcome {
-            CallOutcome::Ok => {}
+        let new_error = match outcome {
+            CallOutcome::Ok => None,
             CallOutcome::Error { message } => {
                 entry.failures = entry.failures.saturating_add(1);
-                entry.last_error = Some(message);
+                entry.last_error = Some(message.clone());
                 entry.last_error_at = Some(at.to_string());
+                Some(message)
             }
             CallOutcome::Timeout => {
                 entry.failures = entry.failures.saturating_add(1);
                 entry.timeouts = entry.timeouts.saturating_add(1);
-                entry.last_error = Some(format!("调用超时（{}ms）", micros / 1000));
+                let message = format!("调用超时（{}ms）", micros / 1000);
+                entry.last_error = Some(message.clone());
                 entry.last_error_at = Some(at.to_string());
+                Some(message)
             }
+        };
+        if let Some(message) = new_error {
+            ledger.pending_error.insert(plugin.to_string(), message);
         }
     }
 
@@ -132,20 +197,29 @@ impl StatsRegistry {
     /// 「插件没跑起来」和「插件跑出错了」是同一类问题。超时走
     /// [`record_hook_timeout`](Self::record_hook_timeout)。
     pub fn record_hook(&self, plugin: &str, outcome: HookOutcomeKind, micros: u64, at: &str) {
-        let mut map = self.inner.lock();
-        let entry = map.entry(plugin.to_string()).or_default();
+        let mut ledger = self.inner.lock();
+        ledger.note_timing(plugin, micros);
+        let entry = ledger.current.entry(plugin.to_string()).or_default();
         entry.hook_runs += 1;
         entry.total_micros = entry.total_micros.saturating_add(micros);
         entry.max_micros = entry.max_micros.max(micros);
         entry.last_call_at = Some(at.to_string());
-        match outcome {
-            HookOutcomeKind::Allow => {}
-            HookOutcomeKind::Deny => entry.hook_denials = entry.hook_denials.saturating_add(1),
+        let new_error = match outcome {
+            HookOutcomeKind::Allow => None,
+            HookOutcomeKind::Deny => {
+                entry.hook_denials = entry.hook_denials.saturating_add(1);
+                None
+            }
             HookOutcomeKind::Error => {
                 entry.failures = entry.failures.saturating_add(1);
-                entry.last_error = Some("钩子执行出错（细节见服务日志）".to_string());
+                let message = "钩子执行出错（细节见服务日志）".to_string();
+                entry.last_error = Some(message.clone());
                 entry.last_error_at = Some(at.to_string());
+                Some(message)
             }
+        };
+        if let Some(message) = new_error {
+            ledger.pending_error.insert(plugin.to_string(), message);
         }
     }
 
@@ -155,41 +229,97 @@ impl StatsRegistry {
     /// 那里既没有 `HookOutcomeKind` 也拿不到 guest 的错误文案——它只知道「等够了」。
     /// 钩子仍然算跑过一次（`hook_runs`），否则台账里会凭空少一次调用。
     pub fn record_hook_timeout(&self, plugin: &str, micros: u64, at: &str) {
-        let mut map = self.inner.lock();
-        let entry = map.entry(plugin.to_string()).or_default();
+        let mut ledger = self.inner.lock();
+        ledger.note_timing(plugin, micros);
+        let entry = ledger.current.entry(plugin.to_string()).or_default();
         entry.hook_runs += 1;
         entry.failures = entry.failures.saturating_add(1);
         entry.timeouts = entry.timeouts.saturating_add(1);
         entry.total_micros = entry.total_micros.saturating_add(micros);
         entry.max_micros = entry.max_micros.max(micros);
         entry.last_call_at = Some(at.to_string());
-        entry.last_error = Some(format!("钩子超时（{}ms）", micros / 1000));
+        let message = format!("钩子超时（{}ms）", micros / 1000);
+        entry.last_error = Some(message.clone());
         entry.last_error_at = Some(at.to_string());
+        ledger.pending_error.insert(plugin.to_string(), message);
     }
 
     /// 全部插件的快照，按插件 id 升序（`BTreeMap`）。
     pub fn snapshot(&self) -> BTreeMap<String, PluginStats> {
-        self.inner.lock().clone()
+        self.inner.lock().current.clone()
     }
 
     /// 单个插件的快照：没跑过就是 `None`（API 层翻成 404）。
     pub fn snapshot_of(&self, plugin: &str) -> Option<PluginStats> {
-        self.inner.lock().get(plugin).cloned()
+        self.inner.lock().current.get(plugin).cloned()
+    }
+
+    /// 取走「上次调用以来」的增量，并把游标推进到当前快照。
+    ///
+    /// 两次调用拿到的增量互不重叠；没有新流量的插件不出现在结果里。宿主拿它去
+    /// `plugin_stats_daily` 按天累加（见 `lumen-store::plugin_stats`）。
+    ///
+    /// - 计数（`calls / failures / hook_runs / hook_denials / timeouts / total_micros`）
+    ///   是「当前 − 已持久化」；
+    /// - `max_micros` 是这段时间里**单次最长**，不是最大值之差（见 `Ledger`）；
+    /// - `last_error` 只在这段时间里真的出过错时才有值（`Some`），否则 `None`
+    ///   ——落库时 `COALESCE` 会保住这一天更早的错误原文。
+    pub fn take_delta(&self) -> BTreeMap<String, StatsDelta> {
+        let mut ledger = self.inner.lock();
+        let mut out = BTreeMap::new();
+        for (id, current) in &ledger.current {
+            let prev = ledger.persisted.get(id);
+            let delta = StatsDelta {
+                calls: current.calls.saturating_sub(prev.map_or(0, |p| p.calls)),
+                failures: current
+                    .failures
+                    .saturating_sub(prev.map_or(0, |p| p.failures)),
+                hook_runs: current
+                    .hook_runs
+                    .saturating_sub(prev.map_or(0, |p| p.hook_runs)),
+                hook_denials: current
+                    .hook_denials
+                    .saturating_sub(prev.map_or(0, |p| p.hook_denials)),
+                timeouts: current
+                    .timeouts
+                    .saturating_sub(prev.map_or(0, |p| p.timeouts)),
+                total_micros: current
+                    .total_micros
+                    .saturating_sub(prev.map_or(0, |p| p.total_micros)),
+                max_micros: ledger.pending_max.get(id).copied().unwrap_or(0),
+                last_error: ledger.pending_error.get(id).cloned(),
+            };
+            if !delta.is_empty() {
+                out.insert(id.clone(), delta);
+            }
+        }
+        // 游标推进到「刚交出去的那份快照」：这次提交之后新记的调用，下回才是增量。
+        ledger.persisted = ledger.current.clone();
+        ledger.pending_max.clear();
+        ledger.pending_error.clear();
+        out
     }
 
     /// 清空一个插件的台账，返回「原来有没有记录」（`false` = 本来就没有）。
+    ///
+    /// 游标一起清零：否则清零后再跑出来的调用会被「当前 − 旧游标」压成 0，
+    /// 那一整天的数字都会少算。
     pub fn reset(&self, plugin: &str) -> bool {
-        self.inner.lock().remove(plugin).is_some()
+        let mut ledger = self.inner.lock();
+        ledger.persisted.remove(plugin);
+        ledger.pending_max.remove(plugin);
+        ledger.pending_error.remove(plugin);
+        ledger.current.remove(plugin).is_some()
     }
 
     /// 台账里有几条（有记录才是一条，跑过但清零的不算）。
     pub fn len(&self) -> usize {
-        self.inner.lock().len()
+        self.inner.lock().current.len()
     }
 
     /// 一条记录都没有。
     pub fn is_empty(&self) -> bool {
-        self.inner.lock().is_empty()
+        self.inner.lock().current.is_empty()
     }
 }
 
@@ -302,5 +432,89 @@ mod tests {
             Some("2026-11-30T00:00:01.000Z"),
             "但最近调用时间要往前推"
         );
+    }
+
+    #[test]
+    fn delta_is_incremental_and_cursor_advances() {
+        let registry = StatsRegistry::new();
+        registry.record_call("hello", CallOutcome::Ok, 1_000, at());
+        registry.record_call(
+            "hello",
+            CallOutcome::Error {
+                message: "炸了".into(),
+            },
+            3_000,
+            at(),
+        );
+
+        let first = registry.take_delta();
+        let delta = first.get("hello").expect("有增量");
+        assert_eq!(delta.calls, 2);
+        assert_eq!(delta.failures, 1);
+        assert_eq!(delta.total_micros, 4_000);
+        assert_eq!(delta.max_micros, 3_000);
+        assert_eq!(delta.last_error.as_deref(), Some("炸了"));
+
+        assert!(registry.take_delta().is_empty(), "没有新流量就没有增量");
+
+        registry.record_call("hello", CallOutcome::Ok, 10, at());
+        let second = registry.take_delta();
+        assert_eq!(second["hello"].calls, 1, "只报这一窗的增量");
+        assert_eq!(second["hello"].failures, 0);
+        assert_eq!(second["hello"].total_micros, 10);
+        assert_eq!(
+            second["hello"].last_error, None,
+            "这一窗没出错，就不把旧错误再交一遍"
+        );
+
+        // 增量不影响 API 看到的当前值。
+        let stats = registry.snapshot_of("hello").expect("还在");
+        assert_eq!(stats.calls, 3);
+        assert_eq!(stats.failures, 1);
+    }
+
+    #[test]
+    fn delta_max_is_per_window_not_high_water_gap() {
+        let registry = StatsRegistry::new();
+        registry.record_call("hello", CallOutcome::Ok, 5_000, at());
+        assert_eq!(registry.take_delta()["hello"].max_micros, 5_000);
+
+        // 这一窗最慢只有 3ms，比历史最慢的 5ms 小：增量仍要报 3ms。
+        registry.record_call("hello", CallOutcome::Ok, 3_000, at());
+        assert_eq!(registry.take_delta()["hello"].max_micros, 3_000);
+        assert_eq!(
+            registry.snapshot_of("hello").expect("还在").max_micros,
+            5_000,
+            "当前值里的最长耗时只增不减"
+        );
+    }
+
+    #[test]
+    fn reset_clears_the_delta_cursor() {
+        let registry = StatsRegistry::new();
+        registry.record_call("hello", CallOutcome::Ok, 1_000, at());
+        let _ = registry.take_delta();
+        assert!(registry.reset("hello"));
+
+        // 清零后重新跑：增量必须是 1，而不是「当前 1 − 旧游标 1 = 0」。
+        registry.record_call("hello", CallOutcome::Ok, 200, at());
+        let delta = registry.take_delta();
+        assert_eq!(delta["hello"].calls, 1);
+        assert_eq!(delta["hello"].total_micros, 200);
+    }
+
+    #[test]
+    fn hook_timeout_shows_up_in_delta() {
+        let registry = StatsRegistry::new();
+        registry.record_hook_timeout("guard", 5_000_000, at());
+        let delta = registry.take_delta();
+        assert_eq!(delta["guard"].hook_runs, 1);
+        assert_eq!(delta["guard"].timeouts, 1);
+        assert_eq!(delta["guard"].failures, 1);
+        assert_eq!(delta["guard"].max_micros, 5_000_000);
+        assert!(delta["guard"]
+            .last_error
+            .as_deref()
+            .is_some_and(|message| message.contains("钩子超时")));
     }
 }

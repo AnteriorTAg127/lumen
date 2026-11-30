@@ -311,3 +311,56 @@ fn timeouts_are_counted_apart_from_errors() {
         .as_deref()
         .is_some_and(|m| m.contains("钩子超时")));
 }
+
+// ---------------------------------------------------------------------------
+// 6. 增量导出（按天落库用）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn take_stats_delta_reports_only_new_traffic_and_reset_clears_the_cursor() {
+    let env = TestEnv::new("delta");
+    env.install("probe", PROBE_TOOL, &reply_wat(r#"{"ok":true}"#))
+        .await;
+
+    env.host
+        .call_tool("probe", "probe", json!({}))
+        .expect("调 probe");
+    let first = env.host.take_stats_delta();
+    let delta = first.get("probe").expect("跑过就有增量");
+    assert_eq!(delta.calls, 1);
+    assert_eq!(delta.failures, 0);
+    assert_eq!(delta.hook_runs, 0, "工具调用不算钩子");
+    assert_eq!(
+        delta.max_micros, delta.total_micros,
+        "只有一趟时最长就是总量"
+    );
+    assert!(delta.total_micros > 0, "耗时是量出来的，不会是 0");
+    assert!(delta.last_error.is_none(), "成功不带错误");
+
+    assert!(
+        env.host.take_stats_delta().is_empty(),
+        "没有新流量就不该再报一遍，否则落库会双计"
+    );
+
+    // 失败也走增量：错误文本只在这一窗里交一次。
+    env.host
+        .call_tool("probe", "no_such_tool", json!({}))
+        .expect_err("拒单");
+    let failed = env.host.take_stats_delta();
+    let delta = failed.get("probe").expect("失败也是增量");
+    assert_eq!(delta.calls, 1);
+    assert_eq!(delta.failures, 1);
+    assert!(delta
+        .last_error
+        .as_deref()
+        .is_some_and(|message| message.contains("no_such_tool")));
+
+    // 清零必须把游标一起清掉：清零后再跑出来的调用要从 1 开始报，不能被旧游标压成 0。
+    assert!(env.host.reset_stats("probe"));
+    env.host
+        .call_tool("probe", "probe", json!({}))
+        .expect("清零后照常能调");
+    let after_reset = env.host.take_stats_delta();
+    assert_eq!(after_reset["probe"].calls, 1, "清零后的增量不能是 0");
+    assert_eq!(env.stats_of("probe").calls, 1);
+}

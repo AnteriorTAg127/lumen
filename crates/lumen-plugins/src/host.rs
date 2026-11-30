@@ -51,9 +51,13 @@ use lumen_tools::{ToolOutput, ToolRegistry};
 
 use crate::abi::{DbRuntime, Permissions};
 use crate::grants::{self, DefaultGrants, GrantResolver};
+use crate::hook_log::{
+    self, HookCall, HookLog, VERDICT_ALLOW, VERDICT_DENY, VERDICT_ERROR, VERDICT_TIMEOUT,
+};
+use crate::hooks::HookPoint;
 use crate::manifest::{path_within, PluginManifest};
 use crate::runtime::{build_engine, LoadedPlugin, DEFAULT_CALL_TIMEOUT};
-use crate::stats::{CallOutcome, HookOutcomeKind, PluginStats, StatsRegistry};
+use crate::stats::{CallOutcome, HookOutcomeKind, PluginStats, StatsDelta, StatsRegistry};
 use crate::tool::PluginTool;
 
 /// 插件宿主。
@@ -92,6 +96,9 @@ pub(crate) struct HostInner {
     grants: Arc<dyn GrantResolver>,
     /// 运行时台账：调用 / 失败 / 钩子 / 超时 / 耗时 / 最近错误，进程内，重启清零。
     stats: Arc<StatsRegistry>,
+    /// 钩子调用记录：最近 [`crate::hook_log::HOOK_LOG_CAP`] 次的逐条证据，进程内，重启清零。
+    /// 只存键名与字节数，不存载荷内容（见 [`crate::hook_log`]）。
+    hook_log: Arc<HookLog>,
 }
 
 impl PluginHost {
@@ -124,6 +131,7 @@ impl PluginHost {
                 loaded: RwLock::new(BTreeMap::new()),
                 grants,
                 stats: Arc::new(StatsRegistry::new()),
+                hook_log: Arc::new(HookLog::new()),
             }),
         });
         // 登记给钩子调用方（agent 回合拿不到宿主引用，见 `crate::hooks::current_host`）。
@@ -460,6 +468,33 @@ impl PluginHost {
     /// 清空一个插件的台账，返回「原来有没有记录」（`false` = 本来就没有）。
     pub fn reset_stats(&self, id: &str) -> bool {
         self.inner.stats.reset(id)
+    }
+
+    /// 取走「上次调用以来」的台账增量，交给 `plugin_stats_daily` 按天落库。
+    ///
+    /// 宿主每 60 秒调一次（见 `crates/lumen-server/src/main.rs`）：两次调用之间的增量
+    /// 互不重叠，落库失败丢掉的是「最后一分钟」而不是整天的数。`reset_stats` 会把
+    /// 游标一起清零，所以清零之后新跑出来的调用仍然从 1 开始计。
+    pub fn take_stats_delta(&self) -> BTreeMap<String, StatsDelta> {
+        self.inner.stats.take_delta()
+    }
+
+    /// 最近的钩子调用记录，**倒序**（最新在前）。
+    ///
+    /// `plugin` / `point` 都是可选过滤；`limit` clamp 到 `1..=200`。
+    /// 记录只在进程内存里（[`HookLog`]）：重启清零，也不进库。
+    pub fn hook_calls(
+        &self,
+        plugin: Option<&str>,
+        point: Option<HookPoint>,
+        limit: usize,
+    ) -> Vec<HookCall> {
+        self.inner.hook_log.recent(plugin, point, limit)
+    }
+
+    /// 清空钩子调用记录（可按插件），返回删掉的条数；幂等，0 也正常返回。
+    pub fn clear_hook_calls(&self, plugin: Option<&str>) -> usize {
+        self.inner.hook_log.clear(plugin)
     }
 
     /// 钩子超时的外部记账口子：`hooks::invoke` 的 5s 超时用。
@@ -1187,6 +1222,10 @@ impl HostInner {
     /// 其余（含缺 `action`、未知 `action`）都是放行。
     pub(crate) fn call_hook(&self, plugin_id: &str, hook: &str, args: Value) -> Result<Value> {
         let plugin = self.loaded(plugin_id)?;
+        // 先登记一张在飞票：5s 超时那条路径上只有插件 id 和耗时（`hooks::invoke` 不归
+        // 这个模块改），钩子点与载荷形状全靠这张票认领，见 `crate::hook_log`。
+        let point = HookPoint::parse(hook);
+        let ticket = point.map(|point| hook_log::begin(plugin_id, point, &args));
         let started = Instant::now();
         let outcome = self.dispatch_hook(plugin, plugin_id, hook, &args);
         let micros = started.elapsed().as_micros() as u64;
@@ -1207,6 +1246,35 @@ impl HostInner {
             Err(_) => self
                 .stats
                 .record_hook(plugin_id, HookOutcomeKind::Error, micros, &at),
+        }
+        // 逐条证据：只记形状（键名 + 字节数）与结局，不记载荷内容。
+        // 票据已被 5s 超时分支认领时 `finish` 给 `None`——那条路径已经记过超时，不重复记。
+        if let (Some(point), Some(ticket)) = (point, ticket) {
+            if let Some((_, shape)) = hook_log::finish(ticket) {
+                let (verdict, note) = match &outcome {
+                    Ok(value) if hook_denied(value) => {
+                        (VERDICT_DENY, hook_log::denial_reason(value))
+                    }
+                    Ok(_) => (VERDICT_ALLOW, None),
+                    Err(failure) => {
+                        let note = Some(hook_log::clip_note(&failure.error.to_string()));
+                        if failure.timed_out {
+                            (VERDICT_TIMEOUT, note)
+                        } else {
+                            (VERDICT_ERROR, note)
+                        }
+                    }
+                };
+                let mut call = HookCall::new(plugin_id, point, verdict);
+                call.micros = micros;
+                call.at = at.clone();
+                call.session_id = shape.session_id;
+                call.tool = shape.tool;
+                call.note = note;
+                call.payload_keys = shape.payload_keys;
+                call.payload_bytes = shape.payload_bytes;
+                self.hook_log.record(call);
+            }
         }
         outcome.map_err(|failure| failure.error)
     }
@@ -1256,9 +1324,13 @@ impl HostInner {
     /// 那条路径上 `call_hook` 还没返回（wasm 线程被弃置），所以代价是：同一趟钩子
     /// 若之后真的返回，`call_hook` 还会再记一次——`hook_runs` 会看到两趟。
     /// 这是「弃置线程」语义的固有重复，宁可多记一条超时也不假装没发生。
+    ///
+    /// 逐条记录这边不复刻重复：超时分支在这里认领在飞票并记 `timeout`，
+    /// 被弃置的线程稍后返回时票已经没了，`call_hook` 不会再记第二条。
     pub(crate) fn note_hook_timeout(&self, plugin_id: &str, micros: u64) {
-        self.stats
-            .record_hook_timeout(plugin_id, micros, &time::now_iso());
+        let at = time::now_iso();
+        self.stats.record_hook_timeout(plugin_id, micros, &at);
+        self.hook_log.record_timeout(plugin_id, micros, &at);
     }
 
     /// 取已加载且启用的插件。

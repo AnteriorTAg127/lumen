@@ -9,7 +9,7 @@ use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use crate::db::json;
 
 /// 当前 schema 版本。每次新增迁移 +1，并在 `MIGRATIONS` 里追加一条。
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// 顺序迁移表：`(目标版本, SQL)`，只会在 `user_version` 小于目标时执行一次。
 ///
@@ -25,6 +25,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (8, crate::migrate_v8::SQL),
     (9, crate::migrate_v9::SQL),
     (10, crate::migrate_v10::SQL),
+    (11, crate::migrate_v11::SQL),
 ];
 
 const SCHEMA_V1: &str = r#"

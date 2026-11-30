@@ -77,6 +77,7 @@ pub mod abi;
 pub mod bundle;
 pub mod config_history;
 pub mod grants;
+pub mod hook_log;
 pub mod hooks;
 pub mod host;
 pub mod lint;
@@ -117,5 +118,5 @@ pub use registry::{
     HookEntry, RegistryEntry, RegistryIndex, VersionConstraint,
 };
 pub use runtime::{build_engine, HostContext, LoadedPlugin, DEFAULT_CALL_TIMEOUT, FUEL_PER_CALL};
-pub use stats::{CallOutcome, HookOutcomeKind, PluginStats, StatsRegistry};
+pub use stats::{CallOutcome, HookOutcomeKind, PluginStats, StatsDelta, StatsRegistry};
 pub use tool::PluginTool;
