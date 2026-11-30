@@ -104,6 +104,7 @@ sdk/ 插件 SDK（wasm32）   web/ React SPA   plugins/ 示例插件 crate   des
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、会话列表、检索、RSS，产出 Markdown 表到 `docs/bench.md` |
 | `lumen plugin …` | 插件 `list` / `install` / `verify` / `index` / `deps` / `graph` / `logs` / `grant`，与服务同一张表，不启服务也能用 |
 | `cargo test --workspace` | 质量门禁：**617 passed**；另有 `fmt --check`、`clippy -D warnings`、`tsc --noEmit`、openapi **205 ops / 166 paths** |
+| `git config core.hooksPath .githooks` | 每个新克隆都要跑一次：启用提交前的高熵字符串扫描（`scripts/check-secrets.sh`） |
 
 ## 文档索引
 
