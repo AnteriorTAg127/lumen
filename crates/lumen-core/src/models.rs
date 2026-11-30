@@ -1312,14 +1312,23 @@ impl PluginSettings {
 /// 收藏仓库上限：再多下拉框就不好用了，也让设置体积可控。
 const MAX_MARKET_REPOS: usize = 12;
 
-/// 是否是合法的仓库地址：`http(s)://…` 或 `/` 开头的绝对路径。
+/// 是否是合法的仓库地址：`http(s)://…` 或绝对路径。
+///
+/// 绝对路径不能只看 `/` 开头——Windows 上 `C:\data\plugin-repo` 也是绝对路径，
+/// 之前这种写法会被静默丢掉，导致「保存成功但列表是空的」。
 fn is_market_repo(repo: &str) -> bool {
     let lower = repo.to_ascii_lowercase();
     let remote = lower
         .strip_prefix("http://")
         .or_else(|| lower.strip_prefix("https://"))
         .is_some_and(|rest| !rest.trim().is_empty());
-    remote || (repo.starts_with('/') && repo.len() > 1)
+    if remote {
+        return true;
+    }
+    if repo.len() < 2 {
+        return false;
+    }
+    std::path::Path::new(repo).is_absolute()
 }
 
 fn normalize_public_keys(keys: &[String]) -> Vec<String> {
@@ -1627,5 +1636,28 @@ mod approval_mode_tests {
     fn unknown_mode_is_rejected_and_falls_back_conservatively() {
         assert_eq!(ApprovalMode::parse_checked("yolo"), None);
         assert_eq!(ApprovalMode::parse("yolo"), ApprovalMode::Ask);
+    }
+}
+
+#[cfg(test)]
+mod market_repo_tests {
+    use super::is_market_repo;
+
+    #[test]
+    fn accepts_http_and_unix_absolute_paths() {
+        assert!(is_market_repo("https://example.com/plugins"));
+        assert!(is_market_repo("http://127.0.0.1:7890/repo"));
+        assert!(is_market_repo("/srv/lumen/plugin-repo"));
+        assert!(!is_market_repo("relative/dir"));
+        assert!(!is_market_repo("https://"));
+        assert!(!is_market_repo(""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn accepts_windows_absolute_paths() {
+        assert!(is_market_repo(r"C:\data\plugin-repo"));
+        assert!(is_market_repo(r"\\server\share\plugin-repo"));
+        assert!(!is_market_repo(r"data\plugin-repo"));
     }
 }
