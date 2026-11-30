@@ -82,6 +82,7 @@ pub mod host;
 pub mod lint;
 pub mod manifest;
 pub mod runtime;
+pub mod stats;
 pub mod tool;
 
 pub mod registry;
@@ -116,4 +117,5 @@ pub use registry::{
     HookEntry, RegistryEntry, RegistryIndex, VersionConstraint,
 };
 pub use runtime::{build_engine, HostContext, LoadedPlugin, DEFAULT_CALL_TIMEOUT, FUEL_PER_CALL};
+pub use stats::{CallOutcome, HookOutcomeKind, PluginStats, StatsRegistry};
 pub use tool::PluginTool;

@@ -726,16 +726,23 @@ async fn invoke(
     let id = plugin_id.to_string();
     let args = payload.clone();
     let name = point.as_str();
-    let task = tokio::task::spawn_blocking(move || host.call_hook(&id, name, args));
+    // 再来一份给阻塞线程：超时分支还要用 `host` 记账，不能把它 move 走。
+    let task_host = host.clone();
+    let task = tokio::task::spawn_blocking(move || task_host.call_hook(&id, name, args));
     match timeout(HOOK_TIMEOUT, task).await {
         Ok(Ok(result)) => result,
         Ok(Err(join)) => Err(Error::internal(format!(
             "插件 `{plugin_id}` 的钩子 `{point}` 调用线程失败: {join}"
         ))),
-        Err(_) => Err(Error::tool(format!(
-            "插件 `{plugin_id}` 的钩子 `{point}` 超过 {}s，已放弃等待",
-            HOOK_TIMEOUT.as_secs()
-        ))),
+        Err(_) => {
+            // 超时现场只在这里：`call_hook` 还没返回（线程被弃置），台账从这儿补一笔，
+            // 否则「钩子跑超时了」在运行时台账里会整段消失。
+            host.note_hook_timeout(plugin_id, HOOK_TIMEOUT.as_micros() as u64);
+            Err(Error::tool(format!(
+                "插件 `{plugin_id}` 的钩子 `{point}` 超过 {}s，已放弃等待",
+                HOOK_TIMEOUT.as_secs()
+            )))
+        }
     }
 }
 

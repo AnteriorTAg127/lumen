@@ -183,6 +183,19 @@ pub enum PluginAction {
         #[arg(long, value_name = "RFC3339")]
         since: Option<String>,
     },
+    /// 插件运行时台账：调用 / 失败 / 钩子 / 超时 / 耗时 / 最近错误
+    ///
+    /// 台账活在**服务进程**的内存里，命令行这里是新起的一个进程，一次调用都没跑过，
+    /// 所以落在终端上的永远是空表——这条命令的作用是把「为什么没有数字」讲清楚。
+    /// 要真数字请看 `GET /api/plugins/stats` 或界面的运行时台账表。
+    #[command(name = "stats")]
+    Stats {
+        /// 只看这一个插件（省略则逐个列出插件目录里的插件）
+        id: Option<String>,
+        /// 输出 JSON（字段与 `GET /api/plugins/stats` 一致）
+        #[arg(long)]
+        json: bool,
+    },
     /// 导出插件状态（启用与否 + 配置）到 bundle 文件；`-` 表示打印到标准输出
     Export {
         /// 输出文件；`-` 打印到标准输出
@@ -411,6 +424,12 @@ fn run_inner(action: PluginAction, data_dir: Option<PathBuf>) -> std::result::Re
     if let PluginAction::Graph { json } = action {
         let config = AppConfig::resolve(data_dir, None).map_err(|e| e.to_string())?;
         return run_graph(&config, json);
+    }
+
+    // `stats` 既不建库也不建目录：台账只活在服务进程内存里（见 `run_stats`）。
+    if let PluginAction::Stats { id, json } = &action {
+        let config = AppConfig::resolve(data_dir, None).map_err(|e| e.to_string())?;
+        return run_stats(&config, id.as_deref(), *json);
     }
 
     let config = AppConfig::resolve(data_dir, None).map_err(|e| e.to_string())?;
@@ -1243,6 +1262,64 @@ fn run_graph(config: &AppConfig, json: bool) -> std::result::Result<(), String> 
         "{} 个依赖环，安装顺序排不出来（先解开环再装）",
         graph.cycles.len()
     ))
+}
+
+/// `lumen plugin stats [<id>] [--json]`：打印插件的运行时台账。
+///
+/// 台账（`lumen_plugins::StatsRegistry`）活在**宿主进程的内存**里：谁被调用多少次、
+/// 失败几次、钩子跑了几趟、最长一次多久、最近一次错误是什么。命令行不启动服务，
+/// 手上这个进程一次 guest 调用都没跑过，所以终端里永远是空表——`plugins` 恒为 `[]`。
+///
+/// 那这条命令有什么用？把「为什么没有数字」讲清楚，并指出真数字在哪：
+/// `GET /api/plugins/stats`，或界面「插件 → 运行时台账」。插件目录只读，不建库、
+/// 不建数据目录，服务在跑时照跑不误。
+fn run_stats(
+    config: &AppConfig,
+    only: Option<&str>,
+    json: bool,
+) -> std::result::Result<(), String> {
+    const EMPTY: &str = "没有运行时记录（进程刚起或还没调用过）";
+    const WHERE: &str = "真数字看 `GET /api/plugins/stats`（或界面「插件 → 运行时台账」）";
+
+    // 指定了 id 就先确认它真在插件目录里：不然「没有记录」和「没有这个插件」
+    // 会挤成同一句话，用户分不清是该去调用一次还是该去装插件。
+    let installed: Vec<String> = match only {
+        Some(id) => {
+            if load_installed_manifest(config, id).is_none() {
+                return Err(format!(
+                    "插件 `{id}` 不在 {} 里（先 `lumen plugin list` 看装了什么）",
+                    config.plugins_dir.display()
+                ));
+            }
+            vec![id.to_string()]
+        }
+        None => scan_manifests(config)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect(),
+    };
+
+    if json {
+        // 字段与 `GET /api/plugins/stats` 同形；这里只可能是空数组（见函数注释）。
+        let payload = match only {
+            Some(id) => serde_json::json!({ "plugins": [], "id": id, "note": EMPTY }),
+            None => serde_json::json!({ "plugins": [], "note": EMPTY }),
+        };
+        let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        println!("{text}");
+        return Ok(());
+    }
+
+    if installed.is_empty() {
+        println!("{} 里还没有插件。", config.plugins_dir.display());
+        return Ok(());
+    }
+    println!("运行时台账：进程内数据，重启清零");
+    for id in &installed {
+        println!("  {id:<24} {EMPTY}");
+    }
+    println!("  · {WHERE}");
+    Ok(())
 }
 
 /// 把列表拼成一行；空列表用 `empty` 兜底（免得打出一行只有标题的空话）。
@@ -2579,6 +2656,7 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
         }
         PluginAction::Hooks { .. } => unreachable!("hooks 已在 run_inner 里提前处理"),
         PluginAction::Commands { .. } => unreachable!("commands 已在 run_inner 里提前处理"),
+        PluginAction::Stats { .. } => unreachable!("stats 已在 run_inner 里提前处理"),
         PluginAction::Index { .. } => unreachable!("index 已在 run_inner 里提前处理"),
         PluginAction::Keygen { .. } => unreachable!("keygen 已在 run_inner 里提前处理"),
     }

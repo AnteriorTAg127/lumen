@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 use serde_json::Value;
@@ -53,6 +53,7 @@ use crate::abi::{DbRuntime, Permissions};
 use crate::grants::{self, DefaultGrants, GrantResolver};
 use crate::manifest::{path_within, PluginManifest};
 use crate::runtime::{build_engine, LoadedPlugin, DEFAULT_CALL_TIMEOUT};
+use crate::stats::{CallOutcome, HookOutcomeKind, PluginStats, StatsRegistry};
 use crate::tool::PluginTool;
 
 /// 插件宿主。
@@ -89,6 +90,8 @@ pub(crate) struct HostInner {
     loaded: RwLock<BTreeMap<String, Arc<LoadedPlugin>>>,
     /// 能力授权查询口子。默认实现不落库（只按策略过滤），见 [`crate::grants`]。
     grants: Arc<dyn GrantResolver>,
+    /// 运行时台账：调用 / 失败 / 钩子 / 超时 / 耗时 / 最近错误，进程内，重启清零。
+    stats: Arc<StatsRegistry>,
 }
 
 impl PluginHost {
@@ -120,6 +123,7 @@ impl PluginHost {
                 runtime,
                 loaded: RwLock::new(BTreeMap::new()),
                 grants,
+                stats: Arc::new(StatsRegistry::new()),
             }),
         });
         // 登记给钩子调用方（agent 回合拿不到宿主引用，见 `crate::hooks::current_host`）。
@@ -438,6 +442,29 @@ impl PluginHost {
     /// 同步 API，语义与 [`PluginHost::call_tool`] 一致（独立线程 + 8.5s 硬超时）。
     pub fn call_hook(&self, plugin_id: &str, hook: &str, args: Value) -> Result<Value> {
         self.inner.call_hook(plugin_id, hook, args)
+    }
+
+    /// 全部插件的运行时台账，按插件 id 升序。
+    ///
+    /// 台账在进程内存里（[`StatsRegistry`]）：进程重启清零，也不进库。
+    /// 快照是克隆出来的，调用方随便怎么改都不会影响宿主。
+    pub fn stats(&self) -> BTreeMap<String, PluginStats> {
+        self.inner.stats.snapshot()
+    }
+
+    /// 单个插件的运行时台账；这个进程里没跑过（或刚清零）返回 `None`。
+    pub fn stats_of(&self, id: &str) -> Option<PluginStats> {
+        self.inner.stats.snapshot_of(id)
+    }
+
+    /// 清空一个插件的台账，返回「原来有没有记录」（`false` = 本来就没有）。
+    pub fn reset_stats(&self, id: &str) -> bool {
+        self.inner.stats.reset(id)
+    }
+
+    /// 钩子超时的外部记账口子：`hooks::invoke` 的 5s 超时用。
+    pub(crate) fn note_hook_timeout(&self, plugin_id: &str, micros: u64) {
+        self.inner.note_hook_timeout(plugin_id, micros);
     }
 
     /// 某个插件对某钩子声明的 `reads`；插件没加载或没订阅这个点返回 `None`。
@@ -1105,6 +1132,10 @@ impl HostInner {
     }
 
     /// 工具调用的统一入口：`session` 只为日志归属服务，不改变 wasm 调用协议。
+    ///
+    /// 这里也是**唯一**的调用记账点：`call_tool`、两个页面动作入口、斜杠指令
+    /// 全都落到这个方法，所以只记一次就不会重复计数。
+    /// `loaded()` 之前的宿主校验（未加载 / 已禁用）不记账——插件压根没跑起来。
     pub(crate) fn call_tool_in(
         &self,
         plugin_id: &str,
@@ -1113,6 +1144,24 @@ impl HostInner {
         session: Option<&str>,
     ) -> Result<Value> {
         let plugin = self.loaded(plugin_id)?;
+        let started = Instant::now();
+        // 插件调用放到独立线程：host_call 里要 block_on 存储层，不能占用 tokio worker；
+        // 同时给外层一个硬超时。
+        let outcome = self.dispatch_tool(plugin, plugin_id, tool, &args, session);
+        let micros = started.elapsed().as_micros() as u64;
+        self.record_call(plugin_id, &outcome, micros);
+        outcome.map_err(|failure| failure.error)
+    }
+
+    /// 工具调用本体：清单里没声明的工具在这里被拒（算一次失败的调用）。
+    fn dispatch_tool(
+        &self,
+        plugin: Arc<LoadedPlugin>,
+        plugin_id: &str,
+        tool: &str,
+        args: &Value,
+        session: Option<&str>,
+    ) -> std::result::Result<Value, InvokeFailure> {
         if plugin.manifest.tool(tool).is_none() {
             let names: Vec<&str> = plugin
                 .manifest
@@ -1120,36 +1169,96 @@ impl HostInner {
                 .iter()
                 .map(|t| t.name.as_str())
                 .collect();
-            return Err(Error::bad_request(format!(
+            return Err(InvokeFailure::error(Error::bad_request(format!(
                 "插件 `{plugin_id}` 没有工具 `{tool}`；可用工具：{}",
                 if names.is_empty() {
                     "（无）".to_string()
                 } else {
                     names.join(", ")
                 }
-            )));
+            ))));
         }
-
-        // 插件调用放到独立线程：host_call 里要 block_on 存储层，不能占用 tokio worker；
-        // 同时给外层一个硬超时。
-        self.invoke_on_thread(plugin, tool, &args, session)
+        self.invoke_on_thread(plugin, tool, args, session)
     }
 
     /// 钩子回调：`op` 固定 `"hook"`，其余与工具调用同一条路径。
+    ///
+    /// 结局按 `hooks::verdict` 的同一口径记：只有明确的 `{"action":"deny"}` 算拦截，
+    /// 其余（含缺 `action`、未知 `action`）都是放行。
     pub(crate) fn call_hook(&self, plugin_id: &str, hook: &str, args: Value) -> Result<Value> {
         let plugin = self.loaded(plugin_id)?;
+        let started = Instant::now();
+        let outcome = self.dispatch_hook(plugin, plugin_id, hook, &args);
+        let micros = started.elapsed().as_micros() as u64;
+        let at = time::now_iso();
+        match &outcome {
+            Ok(value) => {
+                let kind = if hook_denied(value) {
+                    HookOutcomeKind::Deny
+                } else {
+                    HookOutcomeKind::Allow
+                };
+                self.stats.record_hook(plugin_id, kind, micros, &at);
+            }
+            // 超时单独记：钩子的超时现场也可能在 `hooks::invoke` 的 5s 那层。
+            Err(failure) if failure.timed_out => {
+                self.stats.record_hook_timeout(plugin_id, micros, &at);
+            }
+            Err(_) => self
+                .stats
+                .record_hook(plugin_id, HookOutcomeKind::Error, micros, &at),
+        }
+        outcome.map_err(|failure| failure.error)
+    }
+
+    /// 钩子回调本体：没声明该钩子的插件在这里被拒（算一次失败的钩子）。
+    fn dispatch_hook(
+        &self,
+        plugin: Arc<LoadedPlugin>,
+        plugin_id: &str,
+        hook: &str,
+        args: &Value,
+    ) -> std::result::Result<Value, InvokeFailure> {
         if !plugin.manifest.hook_subscribed(hook) {
             let names = plugin.manifest.hook_names();
-            return Err(Error::bad_request(format!(
+            return Err(InvokeFailure::error(Error::bad_request(format!(
                 "插件 `{plugin_id}` 没有声明钩子 `{hook}`；已声明：{}",
                 if names.is_empty() {
                     "（无）".to_string()
                 } else {
                     names.join(", ")
                 }
-            )));
+            ))));
         }
-        self.invoke_on_thread(plugin, crate::hooks::HOOK_OP, &args, None)
+        self.invoke_on_thread(plugin, crate::hooks::HOOK_OP, args, None)
+    }
+
+    /// 把一次工具调用的结局摊成台账的一行。
+    fn record_call(
+        &self,
+        plugin_id: &str,
+        outcome: &std::result::Result<Value, InvokeFailure>,
+        micros: u64,
+    ) {
+        let recorded = match outcome {
+            Ok(_) => CallOutcome::Ok,
+            Err(failure) if failure.timed_out => CallOutcome::Timeout,
+            Err(failure) => CallOutcome::Error {
+                message: failure.error.to_string(),
+            },
+        };
+        self.stats
+            .record_call(plugin_id, recorded, micros, &time::now_iso());
+    }
+
+    /// 钩子被 `hooks::invoke` 的 5s 超时放弃时，从那一层补记一笔。
+    ///
+    /// 那条路径上 `call_hook` 还没返回（wasm 线程被弃置），所以代价是：同一趟钩子
+    /// 若之后真的返回，`call_hook` 还会再记一次——`hook_runs` 会看到两趟。
+    /// 这是「弃置线程」语义的固有重复，宁可多记一条超时也不假装没发生。
+    pub(crate) fn note_hook_timeout(&self, plugin_id: &str, micros: u64) {
+        self.stats
+            .record_hook_timeout(plugin_id, micros, &time::now_iso());
     }
 
     /// 取已加载且启用的插件。
@@ -1171,13 +1280,14 @@ impl HostInner {
     /// 把一次 guest 调用丢到独立线程 + 外层硬超时。
     ///
     /// `op` 是 `lumen_invoke` 的第一个参数：工具名，或钩子回调的 `"hook"`。
+    /// 返回值里的 [`InvokeFailure::timed_out`] 让调用方把「超时」和「出错」分开记账。
     fn invoke_on_thread(
         &self,
         plugin: Arc<LoadedPlugin>,
         op: &str,
         args: &Value,
         session: Option<&str>,
-    ) -> Result<Value> {
+    ) -> std::result::Result<Value, InvokeFailure> {
         let plugin_id = plugin.info.id.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let task_plugin = plugin.clone();
@@ -1195,27 +1305,58 @@ impl HostInner {
                 );
                 let _ = tx.send(out);
             })
-            .map_err(|e| Error::internal(format!("启动插件调用线程失败: {e}")))?;
+            .map_err(|e| {
+                InvokeFailure::error(Error::internal(format!("启动插件调用线程失败: {e}")))
+            })?;
 
         let wait = DEFAULT_CALL_TIMEOUT + Duration::from_millis(500);
         match rx.recv_timeout(wait) {
-            Ok(result) => result,
+            Ok(result) => result.map_err(InvokeFailure::error),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 tracing::error!(
                     plugin = %plugin_id,
                     op = %op,
                     "插件调用超过硬超时，线程被弃置"
                 );
-                Err(Error::tool(format!(
+                Err(InvokeFailure::timeout(Error::tool(format!(
                     "插件 `{plugin_id}` 的 `{op}` 超过 {}s 硬超时，已放弃等待（插件线程可能仍在运行）",
                     wait.as_secs()
-                )))
+                ))))
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Error::tool(format!(
-                "插件 `{plugin_id}` 的 `{op}` 调用线程异常退出"
-            ))),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(InvokeFailure::error(
+                Error::tool(format!("插件 `{plugin_id}` 的 `{op}` 调用线程异常退出")),
+            )),
         }
     }
+}
+
+/// `invoke_on_thread` 的失败：把「超时」和「其它错误」分开，台账要分别计数。
+struct InvokeFailure {
+    error: Error,
+    /// 是不是撞上了外层硬超时（`Timeout` 变体只在这个分支里用）。
+    timed_out: bool,
+}
+
+impl InvokeFailure {
+    fn error(error: Error) -> Self {
+        Self {
+            error,
+            timed_out: false,
+        }
+    }
+
+    fn timeout(error: Error) -> Self {
+        Self {
+            error,
+            timed_out: true,
+        }
+    }
+}
+
+/// 钩子返回值算不算「拦截」：口径与 [`crate::hooks`] 的 `verdict` 完全一致，
+/// 只认 `{"action":"deny"}`，其它一律按放行。
+fn hook_denied(value: &Value) -> bool {
+    value.get("action").and_then(Value::as_str).map(str::trim) == Some("deny")
 }
 
 /// 把工具来源校正为 `ToolSource::Plugin{..}`。
