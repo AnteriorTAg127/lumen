@@ -169,3 +169,12 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 「审批日志能查但读不懂」——终端里也要能读 | 已交付：`lumen audit --cursor <id>` 翻页（提示下一页命令并带过滤条件）、`--all`（100 条一页到底，与 `--limit` 互斥）、`--total`（只打总数）；默认每行加「摘要」「会话」两列，会话优先标题、回落 id 前 12 位；CLI 复用 `Store::list_audit_page`，不自己拼 SQL | `lumen audit --limit 2`、`lumen audit --total --kind plugin`、`lumen audit --all` |
 | 「多监控磁盘」 | 本轮 `target` 峰值 34 G → 删 `build/<pkg>/out` 测试副本 + `incremental` → 11 G；根分区 40 G 已用 / 157 G 可用（21%）；`scripts/target-budget.sh` 可一键复现 | `du -sh target`、`bash scripts/target-budget.sh` |
 | 「子代理是个好东西」 | 本轮两个子代理（AstrBot 别名 / 审计 CLI 翻页），我只做接线、补窄屏 e2e（`plugins-narrow`，390×844）、统一门禁与提交 | `docs/features/README.md` 的 M44/M45 两行 |
+
+## 十一、0.39.0 的复核：装插件不再「装完才发现缺东西」，配置改动看得见
+
+| 你的要求（原话要点） | 现在的状态 | 自己怎么验 |
+| --- | --- | --- |
+| 「参考 AstrBot 的管理模式」——插件安装 | 已交付：`GET /api/plugins/market/plan` 先算依赖闭包（这次装哪些、哪些已满足、哪些挡路），`POST /market/install` 的 `withDependencies` 按拓扑序逐个装，远程仓库逐包 `materialize` + sha256 校验；缺依赖/版本不满足/成环都在装之前拒绝，文案带具体需求（`本机 base 是 0.1.0，不满足 >=0.2.0`）；CLI `plugin install --with-deps --dry-run` | 市场面板点「安装」会先弹「需要先安装依赖」；`lumen plugin install kit --repo /tmp/lumen-market-repo --with-deps --dry-run` |
+| 「配置改了啥看不出来」 | 已交付：`GET /api/plugins/{id}/config/history/{file}/diff?against=current|文件` 逐键给 `before/after`，密钥两侧都是 `••••`（能看出换了，看不出换成什么）；CLI `plugin config-history <id> --diff <文件>`；设置页历史每行「对比当前 / 与上一版对比」，差异表就地展开、增删改三色 | `/settings` → 插件 → 展开配置 → 历史版本；`lumen plugin config-history hello --diff <文件名>` |
+| 「子代理是个好东西」 | 本轮两个子代理并行（依赖安装计划 / 配置差异），我只做裁决（openapi 计数统一改、文件归属划分）、补 e2e 的依赖确认层、统一门禁与提交 | `docs/features/README.md` 的 M46/M47 两行 |
+| 「多监控磁盘」 | `target` 峰值 36 G → 删 `build/<pkg>/out` 测试副本 + `incremental` → 12 G；根分区 41 G 已用 / 156 G 可用（21%） | `du -sh target`、`bash scripts/target-budget.sh` |
