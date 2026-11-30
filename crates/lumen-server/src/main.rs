@@ -24,8 +24,11 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tracing_subscriber::EnvFilter;
 
 mod audit_cli;
+mod instance;
 mod pair_cli;
 mod plugin_cli;
+
+use instance::{AcquireError, InstanceLock};
 
 const DEFAULT_LOG: &str = "lumen=info,tower_http=warn";
 
@@ -139,7 +142,7 @@ fn main() -> ExitCode {
     };
 
     match runtime.block_on(run(cli)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("启动失败：{err}");
             ExitCode::FAILURE
@@ -147,10 +150,21 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<()> {
+async fn run(cli: Cli) -> Result<ExitCode> {
     let config = build_config(&cli)?;
     init_tracing(&config.log_level);
     config.ensure_dirs()?;
+
+    // 0) 数据目录独占：台账与页面动作令牌都在进程内存，两个宿主指同一个目录会双计、
+    //    互相覆盖插件目录索引。必须在 `Store::open` 之前把锁拿到手。
+    let lock = match InstanceLock::acquire(&config.data_dir) {
+        Ok(lock) => lock,
+        Err(AcquireError::Busy(busy)) => {
+            instance::report_busy(&busy, &config.data_dir);
+            return Ok(ExitCode::from(instance::EXIT_DATA_DIR_BUSY));
+        }
+        Err(err) => return Err(lumen_core::Error::config(err.to_string())),
+    };
 
     let addr = listen_addr(&config)?;
     tracing::debug!(
@@ -216,7 +230,8 @@ async fn run(cli: Cli) -> Result<()> {
     ));
 
     // 4.5) 台账按天留存：后台把内存增量写进 `plugin_stats_daily`（不阻塞启动）。
-    match spawn_stats_flush(state.store.clone(), state.plugins.clone()) {
+    // 顺手复用这个 60 秒循环刷新 `<data-dir>/lumen.lock` 的心跳，不另起定时器。
+    match spawn_stats_flush(state.store.clone(), state.plugins.clone(), lock.heartbeat()) {
         Some(_handle) => {}
         None => tracing::info!("插件台账按天留存已关闭（LUMEN_STATS_FLUSH_SECS=0）"),
     }
@@ -229,7 +244,10 @@ async fn run(cli: Cli) -> Result<()> {
 
     lumen_api::serve(state, addr).await?;
     tracing::info!("已退出");
-    Ok(())
+    // `lock` 在这里落到作用域末尾，`Drop` 删掉自己的锁文件；SIGINT/SIGTERM 走
+    // `serve` 的优雅关闭也会回到这里。kill -9 只能靠下一次启动的陈旧检测。
+    drop(lock);
+    Ok(ExitCode::SUCCESS)
 }
 
 /// 台账落库周期：默认 60 秒把内存里的增量写进 `plugin_stats_daily`。
@@ -266,11 +284,17 @@ fn stats_flush_secs() -> Option<u64> {
     }
 }
 
-/// 起后台任务：每个周期 `take_stats_delta()` 一次，逐插件按 UTC 日期累加落库；
+/// 起后台任务：每个周期 `stats_delta_batch()` 一次，写库成功才 `commit_stats_delta`；
 /// 每 24 小时修剪一次 90 天以前的行。
 ///
-/// 任务随运行时退出，句柄不需要保留。写库/修剪失败只 `warn!`，不影响 HTTP 服务。
-fn spawn_stats_flush(store: Store, plugins: Arc<PluginHost>) -> Option<JoinHandle<()>> {
+/// 同一个 tick 顺带刷新数据目录锁的心跳（`heartbeat`），所以锁的活性与台账落库同频，
+/// 不额外起定时器。任务随运行时退出，句柄不需要保留。写库/修剪失败只 `warn!`，
+/// 不影响 HTTP 服务。
+fn spawn_stats_flush(
+    store: Store,
+    plugins: Arc<PluginHost>,
+    heartbeat: instance::Heartbeat,
+) -> Option<JoinHandle<()>> {
     let period = Duration::from_secs(stats_flush_secs()?);
     tracing::info!(
         secs = period.as_secs(),
@@ -284,6 +308,8 @@ fn spawn_stats_flush(store: Store, plugins: Arc<PluginHost>) -> Option<JoinHandl
         let mut prune_at = Instant::now() + STATS_PRUNE_EVERY;
         loop {
             ticker.tick().await;
+            // 先续心跳：即使下面的落库卡住，别的进程也能看出这个宿主还活着。
+            heartbeat.touch();
             flush_plugin_stats(&store, &plugins).await;
             if Instant::now() >= prune_at {
                 prune_at = Instant::now() + STATS_PRUNE_EVERY;
@@ -298,17 +324,22 @@ fn spawn_stats_flush(store: Store, plugins: Arc<PluginHost>) -> Option<JoinHandl
     Some(handle)
 }
 
-/// 把当前增量写进 `plugin_stats_daily`：一次 `take_delta` 对应一轮写库，
-/// 游标由 `take_delta` 推进，所以下一轮不会重复计数。
+/// 把当前增量写进 `plugin_stats_daily`：**两段式**——先取批次，写库成功才提交水位。
+///
+/// - `stats_delta_batch` 取的时候不推进水位，所以某一轮写库失败不再等于「丢掉这一分钟」；
+/// - 提交推进的是批次自己那份差，批次取走之后新记的调用不会被一起标成已提交；
+/// - 任意一条写失败就整批不提交，下一轮连同新流量重写一遍。代价是同一轮里已经写成功的
+///   那几条会再累加一次（最多偏大一个周期的量），换来的是失败条目一条不丢。
 async fn flush_plugin_stats(store: &Store, plugins: &PluginHost) {
-    let delta = plugins.take_stats_delta();
-    if delta.is_empty() {
+    let batch = plugins.stats_delta_batch();
+    if batch.is_empty() {
         return;
     }
     let day = utc_today();
     let now = lumen_core::time::now_iso();
     let mut written = 0usize;
-    for (plugin_id, delta) in delta {
+    let mut failed = 0usize;
+    for (plugin_id, delta) in &batch.entries {
         let row = DailyStats {
             plugin_id: plugin_id.clone(),
             day: day.clone(),
@@ -319,19 +350,52 @@ async fn flush_plugin_stats(store: &Store, plugins: &PluginHost) {
             timeouts: i64::try_from(delta.timeouts).unwrap_or(i64::MAX),
             total_micros: i64::try_from(delta.total_micros).unwrap_or(i64::MAX),
             max_micros: i64::try_from(delta.max_micros).unwrap_or(i64::MAX),
-            last_error: delta.last_error,
+            last_error: delta.last_error.clone(),
             updated_at: now.clone(),
         };
-        match store.upsert_plugin_stats_daily(&row).await {
+        let mut attempt = 0u32;
+        let result = loop {
+            match store.upsert_plugin_stats_daily(&row).await {
+                // busy/IO 抖动多半 200ms 内自愈，重试两次能少很多「整批重写」。
+                Err(err) if attempt < 2 => {
+                    attempt += 1;
+                    tracing::debug!(
+                        plugin = %plugin_id,
+                        attempt,
+                        error = %err,
+                        "插件台账落库失败，稍后重试"
+                    );
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                other => break other,
+            }
+        };
+        match result {
             Ok(()) => written += 1,
-            // 单条写失败只记日志：这一轮的增量已经取出，下轮不会补，但服务照常跑。
             Err(err) => {
-                tracing::warn!(plugin = %plugin_id, error = %err, "插件台账落库失败")
+                failed += 1;
+                tracing::warn!(
+                    plugin = %plugin_id,
+                    generation = batch.generation,
+                    error = %err,
+                    "插件台账落库失败（这批不提交，下一轮重来）"
+                );
             }
         }
     }
-    if written > 0 {
-        tracing::debug!(plugins = written, day = %day, "插件台账已落库");
+    if failed == 0 {
+        // 全部写成功才推进水位：下一轮只报新流量。
+        debug_assert!(plugins.commit_stats_delta(batch.generation));
+        if written > 0 {
+            tracing::debug!(plugins = written, day = %day, "插件台账已落库");
+        }
+    } else {
+        tracing::warn!(
+            failed,
+            total = batch.len(),
+            generation = batch.generation,
+            "插件台账本轮未提交，下一轮重试"
+        );
     }
 }
 
