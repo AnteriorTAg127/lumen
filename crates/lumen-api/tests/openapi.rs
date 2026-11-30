@@ -83,10 +83,10 @@ async fn openapi_lists_every_route() {
     // `paths.len()` 是路径条数（一个路径可挂多个方法），对账看的是后者。
     assert_eq!(
         operation_count(paths),
-        205,
+        210,
         "openapi 的 method×path 条数与实际路由不一致（新增/删除端点后同步改这个数字）"
     );
-    assert_eq!(paths.len(), 166, "路径条数与实际路由去重后的路径数不一致");
+    assert_eq!(paths.len(), 171, "路径条数与实际路由去重后的路径数不一致");
 
     // 0.20.0 补登记的几条：插件页桥、冲突裁决、插件状态、出网探针。
     let documented = [
@@ -111,6 +111,12 @@ async fn openapi_lists_every_route() {
         ("/api/sync/plugin-state/export", "post"),
         ("/api/sync/plugin-state/import", "post"),
         ("/api/sync/plugin-state/push", "post"),
+        // 0.46.0：运行时台账与页面动作待确认（都在宿主机内存里，重启清零）。
+        ("/api/plugins/stats", "get"),
+        ("/api/plugins/{id}/stats", "get"),
+        ("/api/plugins/{id}/stats/reset", "post"),
+        ("/api/plugins/page-actions/pending", "get"),
+        ("/api/plugins/page-actions/{id}/cancel", "post"),
         ("/api/network", "get"),
         ("/api/network/test", "post"),
         // 0.28.0：插件配置的历史与回滚（改错了能退回去）。
