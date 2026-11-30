@@ -322,7 +322,7 @@ async function attachBrowserEvents(endpoint) {
   return { downloads, behaviorError, close: () => cdp.close() };
 }
 
-// ---------- 二十二个页面的断言 ----------
+// ---------- 三十四个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
 // 需要 CDP 事件（下载、文件选择器）或真实交互的页面另带 after({ cdp, downloads })，返回额外断言。
 
@@ -1002,6 +1002,229 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('通用面板的输入框没有被压成 0 宽（可见 input 宽度 > 40）',
         widths.length >= 1 && Math.max(...widths) > 40,
         'inputs=' + widths.length + ' · 最宽=' + (widths.length ? Math.max(...widths) : 0) + ' · 最窄=' + (widths.length ? Math.min(...widths) : 0));
+      return { checks };
+    })()`,
+  },
+  {
+    // 轨迹页窄屏（390×844）：.traces-grid 在 1080px 断点换成单列，所以「左列表 → 右工作台」必须上下堆叠。
+    // 堆叠只量两个 getBoundingClientRect()（工作台顶端不低于列表底端），不去读 media query 文本。
+    // 「点了第一条」的证据不看文案：selectTrace 会把 ?trace=<id> 写进地址栏，所以查 location.search。
+    // 瀑布有两种合法形态：有阶段行（.waterfall .waterfall-row 与每行一条 .waterfall-bar），
+    // 或者 Waterfall 组件自己给的「这条回合没有记录阶段。」（class 是 .trace-empty，不是 .traces-empty——
+    // 后者是加载中/详情空态，拿它判空态会把「正在读取阶段与尝试…」当成通过）。
+    key: 'traces-narrow',
+    path: '/traces',
+    title: '轨迹页 · 窄屏（390×844）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const box = node => node ? node.getBoundingClientRect() : null;
+      add('轨迹页骨架存在（.traces-page / .traces-shell / .traces-hero）',
+        !!document.querySelector('.traces-page') && !!document.querySelector('.traces-shell')
+          && !!document.querySelector('.traces-hero'),
+        'page=' + (document.querySelector('.traces-page') ? '有' : '无')
+          + ' · shell=' + (document.querySelector('.traces-shell') ? '有' : '无')
+          + ' · hero=' + (document.querySelector('.traces-hero') ? '有' : '无'));
+      add('视口确实被压到 390 宽', window.innerWidth <= 420, 'innerWidth=' + window.innerWidth);
+      const doc = document.documentElement;
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        doc.scrollWidth <= window.innerWidth + 2, 'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      const list = document.querySelector('.traces-list');
+      const bench = document.querySelector('.traces-workbench');
+      add('轨迹列表与工作台都渲染了（.traces-list / .traces-workbench）', !!list && !!bench,
+        'list=' + (list ? '有' : '无') + ' · workbench=' + (bench ? '有' : '无'));
+      const lb = box(list); const bb = box(bench);
+      if (lb && bb) {
+        add('窄屏下列表与工作台纵向堆叠（工作台顶端不低于列表底端）', bb.top >= lb.bottom - 4,
+          'list.top/bottom=' + Math.round(lb.top) + '/' + Math.round(lb.bottom)
+            + ' · workbench.left/top=' + Math.round(bb.left) + '/' + Math.round(bb.top)
+            + ' · 列表内滚 ' + list.scrollHeight + '/' + list.clientHeight);
+      } else {
+        add('窄屏下列表与工作台纵向堆叠（工作台顶端不低于列表底端）', false, '缺少 .traces-list 或 .traces-workbench');
+      }
+      const items = [...document.querySelectorAll('.traces-list .traces-item')];
+      const listEmpty = document.querySelector('.traces-list .traces-empty');
+      add('列表要么有轨迹项，要么给明确空态（.traces-item / .traces-empty）',
+        items.length >= 1 || !!listEmpty,
+        'items=' + items.length + ' · 空态=' + (listEmpty ? JSON.stringify(clean(listEmpty)) : '无'));
+      if (items.length && !window.__e2eTracesNarrow) {
+        const id = clean(items[0].querySelector('code'));
+        window.__e2eTracesNarrow = { id };
+        items[0].click();
+      }
+      add('点第一条轨迹后地址栏写上 ?trace=（.traces-item 的 onClick 走 selectTrace）',
+        !!window.__e2eTracesNarrow && location.search.includes('trace='),
+        '第一条=' + (window.__e2eTracesNarrow ? window.__e2eTracesNarrow.id || '（无 id 文本）' : '没有可点的项')
+          + ' · search=' + (location.search || '（空）'));
+      const board = document.querySelector('.traces-workbench .trace-board');
+      const rows = [...document.querySelectorAll('.traces-workbench .waterfall .waterfall-row')];
+      const bars = document.querySelectorAll('.traces-workbench .waterfall .waterfall-bar').length;
+      const noSpans = clean(document.querySelector('.traces-workbench .trace-empty'));
+      add('轨迹详情出现（.trace-board 带 data-status）', !!board,
+        board ? 'data-status=' + (board.getAttribute('data-status') || '无') : '没有 .trace-board');
+      add('瀑布有阶段行（.waterfall .waterfall-row 与每行一条 .waterfall-bar）或明确说「没有记录阶段」',
+        (rows.length >= 1 && bars >= rows.length) || noSpans.includes('没有记录阶段'),
+        'rows=' + rows.length + ' · bars=' + bars + ' · 空态=' + (noSpans ? JSON.stringify(noSpans) : '无'));
+      const kpis = [...document.querySelectorAll('.traces-workbench .trace-kpi')];
+      const visibleKpis = kpis.filter(node => { const rect = box(node); return !!rect && rect.width > 0 && rect.height > 0; });
+      add('工作台的 KPI 卡都还在（.trace-kpi ≥ 6 且可见）',
+        kpis.length >= 6 && visibleKpis.length === kpis.length,
+        'kpis=' + kpis.length + ' · 可见=' + visibleKpis.length);
+      return { checks };
+    })()`,
+  },
+  {
+    // 审批日志页窄屏（390×844）：顶部五张 KPI 卡（1100px 断点先降 3 列、860px 再降 2 列），
+    // 下面才是筛选区与账本。这里量四件事：无横向溢出、概览卡可见、时间范围 chip ≥ 3 且真的能切、
+    // 「只看被拒绝」点下去列表区还行（并且列表头真的写上「只看拒绝」，不是只翻了个 aria）。
+    // 不碰导出按钮：它正被另一个子代理改成诊断包，这一组故意对它零断言，免得撞上半成品。
+    key: 'audit-narrow',
+    path: '/audit',
+    title: '审批日志页 · 窄屏（390×844）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const box = node => node ? node.getBoundingClientRect() : null;
+      const shown = node => { const rect = box(node); return !!rect && rect.width > 0 && rect.height > 0; };
+      add('审批日志页骨架存在（.audit-page / .audit-shell / .audit-hero）',
+        !!document.querySelector('.audit-page') && !!document.querySelector('.audit-shell')
+          && !!document.querySelector('.audit-hero'),
+        'page=' + (document.querySelector('.audit-page') ? '有' : '无')
+          + ' · shell=' + (document.querySelector('.audit-shell') ? '有' : '无')
+          + ' · hero=' + (document.querySelector('.audit-hero') ? '有' : '无'));
+      add('视口确实被压到 390 宽', window.innerWidth <= 420, 'innerWidth=' + window.innerWidth);
+      const doc = document.documentElement;
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        doc.scrollWidth <= window.innerWidth + 2, 'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      const overview = document.querySelector('.audit-overview');
+      const kpis = [...document.querySelectorAll('.audit-overview .audit-kpis .audit-kpi')];
+      const visibleKpis = kpis.filter(shown);
+      add('顶部概览卡存在（.audit-overview 里 5 张 .audit-kpi 都可见）',
+        !!overview && kpis.length >= 5 && visibleKpis.length === kpis.length,
+        'overview=' + (overview ? '有' : '无') + ' · kpis=' + kpis.length + ' · 可见=' + visibleKpis.length
+          + ' · ' + kpis.map(node => Math.round(box(node).width) + '×' + Math.round(box(node).height)).join(' '));
+      const rangeChips = [...document.querySelectorAll('.audit-range .audit-chip')];
+      const rangeLabels = rangeChips.map(clean);
+      add('时间范围 chip ≥ 3 且都可点（.audit-range .audit-chip 无 disabled）',
+        rangeChips.length >= 3 && rangeChips.every(node => !node.disabled) && rangeLabels.every(Boolean),
+        'chips=' + rangeChips.length + ' · ' + (rangeLabels.join(' / ') || '无'));
+      // 地址栏证据必须在点下去的那一瞬间取：applyRange / toggleDenyOnly 都直接 history.replaceState，
+      // 但 toggleDenyOnly 用的是本次渲染闭包里的 since。同一任务里先点范围再点「只看被拒绝」，
+      // 后者会用旧闭包（since='') 把 since 从地址栏抹掉——所以「since 写进去了」只能在点击瞬间取证，
+      // 用点击之后读到的最终 URL 判会假红（第一遍真是这么红的）。
+      const evidence = window.__e2eAuditNarrow || (window.__e2eAuditNarrow = {});
+      if (!evidence.range) {
+        const pick = rangeChips.find(node => node.getAttribute('aria-pressed') !== 'true' && !node.disabled);
+        if (pick) {
+          evidence.range = clean(pick);
+          pick.click();
+          evidence.searchAfterRange = location.search;
+        }
+      }
+      const active = rangeChips.find(node => node.getAttribute('aria-pressed') === 'true');
+      add('点一个时间范围 chip 之后它变成选中态（aria-pressed / data-active），并在点击瞬间把 since 写进地址栏',
+        !!evidence.range && !!active && clean(active) === evidence.range
+          && active.getAttribute('data-active') === 'true'
+          && String(evidence.searchAfterRange || '').includes('since='),
+        '点了=' + (evidence.range || '没有可点的 chip') + ' · 现在选中=' + (active ? clean(active) : '无')
+          + ' · 点击瞬间的 search=' + (evidence.searchAfterRange || '（空）'));
+      const deny = document.querySelector('.audit-chip-deny');
+      add('「只看被拒绝」chip 存在（.audit-chip-deny，文案含「只看被拒绝」）',
+        !!deny && clean(deny).includes('只看被拒绝') && !deny.disabled,
+        deny ? JSON.stringify(clean(deny)) + ' · aria-pressed=' + deny.getAttribute('aria-pressed') : '没有 .audit-chip-deny');
+      if (deny && !window.__e2eAuditDeny) { window.__e2eAuditDeny = true; deny.click(); }
+      const list = document.querySelector('.audit-list');
+      const head = clean(document.querySelector('.audit-list .audit-list-head'));
+      const error = clean(document.querySelector('.audit-error'));
+      add('点「只看被拒绝」之后列表区还在、列表头写明「只看拒绝」、且没有错误条',
+        !!window.__e2eAuditDeny && !!list && !!document.querySelector('.audit-list .audit-list-head')
+          && head.includes('只看拒绝') && !error,
+        'list=' + (list ? '有' : '无') + ' · 列表头=' + JSON.stringify(head.slice(0, 60))
+          + ' · 错误条=' + (error ? JSON.stringify(error.slice(0, 60)) : '无'));
+      return { checks };
+    })()`,
+  },
+  {
+    // 知识库页窄屏（390×844）：.kb-columns 在 1030px 断点换成单列，文档库与索引概览要上下堆叠。
+    // 「上传」按钮不真点（点了会开导入弹窗，真传文件不是这里的活儿）：改成 scrollIntoView 之后量矩形
+    // + elementFromPoint 命中，证明它既在视口里、也没被别的元素盖住——这比只查 disabled 硬。
+    // 「向量模型与索引」标题同理：设置页那组踩过的坑在这页也有，h2 在 DOM 里不等于看得见，
+    // 所以一律 scrollIntoView({block:'center'}) 之后读 getBoundingClientRect + computedStyle。
+    key: 'knowledge-narrow',
+    path: '/knowledge',
+    title: '知识库页 · 窄屏（390×844）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const box = node => node ? node.getBoundingClientRect() : null;
+      const shown = node => { const rect = box(node); return !!rect && rect.width > 0 && rect.height > 0; };
+      add('知识库骨架存在（.knowledge-page / .kb-page / .kb-hero）',
+        !!document.querySelector('.knowledge-page') && !!document.querySelector('.kb-page')
+          && !!document.querySelector('.kb-hero'),
+        'page=' + (document.querySelector('.knowledge-page') ? '有' : '无')
+          + ' · inner=' + (document.querySelector('.kb-page') ? '有' : '无')
+          + ' · hero=' + (document.querySelector('.kb-hero') ? '有' : '无'));
+      add('视口确实被压到 390 宽', window.innerWidth <= 420, 'innerWidth=' + window.innerWidth);
+      const doc = document.documentElement;
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        doc.scrollWidth <= window.innerWidth + 2, 'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      // 两个面板靠 aria-labelledby 认（.kb-panel 是共用类，文档库与索引概览都用它）：
+      //   kb-documents → DocumentList，kb-stats → KnowledgeStats。
+      const docs = document.querySelector('.kb-columns .kb-panel[aria-labelledby="kb-documents"]');
+      const stats = document.querySelector('.kb-columns .kb-panel[aria-labelledby="kb-stats"]');
+      add('文档列表与右侧面板都渲染了（[aria-labelledby=kb-documents] / [aria-labelledby=kb-stats]）',
+        !!docs && shown(docs) && !!stats && shown(stats),
+        'documents=' + (docs ? Math.round(box(docs).width) + '×' + Math.round(box(docs).height) : '无')
+          + ' · stats=' + (stats ? Math.round(box(stats).width) + '×' + Math.round(box(stats).height) : '无'));
+      const db = box(docs); const sb = box(stats);
+      if (db && sb) {
+        add('窄屏下文档列表与右侧面板纵向堆叠（面板顶端不低于列表底端）', sb.top >= db.bottom - 4,
+          'documents.top/bottom=' + Math.round(db.top) + '/' + Math.round(db.bottom)
+            + ' · stats.left/top=' + Math.round(sb.left) + '/' + Math.round(sb.top));
+      } else {
+        add('窄屏下文档列表与右侧面板纵向堆叠（面板顶端不低于列表底端）', false, '缺少任一 .kb-panel');
+      }
+      const upload = document.querySelector('.kb-hero .kb-upload') || document.querySelector('button.kb-upload');
+      if (upload) upload.scrollIntoView({ block: 'center', inline: 'nearest' });
+      const ub = box(upload);
+      const style = upload ? getComputedStyle(upload) : null;
+      const point = ub ? document.elementFromPoint(
+        Math.round(ub.x + ub.width / 2), Math.round(ub.y + ub.height / 2)) : null;
+      const hit = !!upload && !!point && (point === upload || upload.contains(point));
+      add('「上传」按钮存在且在视口里可点（未 disabled · pointer-events 不是 none · elementFromPoint 命中它自己；不真上传）',
+        !!upload && clean(upload).includes('上传') && !upload.disabled
+          && !!style && style.pointerEvents !== 'none' && style.visibility !== 'hidden' && style.display !== 'none'
+          && !!ub && ub.width > 0 && ub.height > 0
+          && ub.top >= -1 && ub.bottom <= window.innerHeight + 2 && ub.left >= -1 && ub.right <= window.innerWidth + 2
+          && hit,
+        upload
+          ? '文案=' + JSON.stringify(clean(upload)) + ' · disabled=' + upload.disabled
+            + ' · rect=' + Math.round(ub.left) + ',' + Math.round(ub.top) + ' ' + Math.round(ub.width) + '×' + Math.round(ub.height)
+            + ' · 视口=0..' + window.innerWidth + '/0..' + window.innerHeight
+            + ' · 命中=' + (point ? String(point.className || point.tagName).slice(0, 40) : '无') + (hit ? '（是它）' : '（不是它）')
+          : '没有 button.kb-upload');
+      const title = document.querySelector('.kb-panel.kb-embed h2');
+      if (title) title.scrollIntoView({ block: 'center', inline: 'nearest' });
+      const tb = box(title);
+      const tStyle = title ? getComputedStyle(title) : null;
+      const painted = !!tStyle && tStyle.display !== 'none' && tStyle.visibility !== 'hidden' && Number(tStyle.opacity || 1) > 0;
+      add('「向量模型与索引」标题滚到视口中间后真的可见（量 getBoundingClientRect，不看 textContent）',
+        !!title && clean(title) === '向量模型与索引' && painted && !!tb && tb.height > 0
+          && tb.top >= -1 && tb.bottom <= window.innerHeight + 2 && tb.width > 0,
+        title
+          ? '文案=' + JSON.stringify(clean(title)) + ' · rect=' + Math.round(tb.left) + ',' + Math.round(tb.top)
+            + ' ' + Math.round(tb.width) + '×' + Math.round(tb.height) + ' · 视口高=' + window.innerHeight
+            + ' · 画出来=' + (painted ? '是' : '否')
+          : 'DOM 里没有 .kb-embed h2');
       return { checks };
     })()`,
   },
@@ -2552,6 +2775,11 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const labels = presets.map(clean);
       add('时间预设四个选项齐全', ['最近 1 小时', '最近 24 小时', '最近 7 天', '全部'].every(label => labels.includes(label)),
         labels.join(' / '));
+      // 导出诊断包是导出菜单旁的独立按钮（菜单项仍是 JSON / CSV 两项，别混进来）。
+      const diagButton = [...document.querySelectorAll('.audit-hero-actions button')]
+        .find(node => clean(node).includes('导出诊断包'));
+      add('有「导出诊断包」按钮且可用', !!diagButton && diagButton.disabled === false,
+        diagButton ? clean(diagButton) + ' · disabled=' + diagButton.disabled : '导出菜单旁没有该按钮');
       return { checks };
     })()`,
     after: async ({ cdp, downloads, behaviorError }) => {
@@ -2614,6 +2842,29 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('导出按钮触发下载且文件名匹配 lumen-audit-日期.(json|csv)', !!download,
         download ? download.suggestedFilename
           : (behaviorError || (trigger ? (csvClicked ? '8 秒内没有 Browser.downloadWillBegin' : '没点到 CSV 菜单项') : '没点到「导出」按钮')));
+
+      // ③½ 导出诊断包：再显式设一次下载行为（deny = 不落盘，但 eventsEnabled 仍推事件），
+      // 然后点按钮、等 Browser.downloadWillBegin 给出 lumen-diagnostics-<日期>.json。
+      let bundleBehaviorError = '';
+      try {
+        await cdp.send('Browser.setDownloadBehavior', { behavior: 'deny', eventsEnabled: true });
+      } catch (error) {
+        bundleBehaviorError = error.message;
+      }
+      const bundleMark = downloads.length;
+      const bundleClicked = await clickButtonContaining(cdp, '导出诊断包');
+      let bundleDownload;
+      const bundleDeadline = Date.now() + 8000;
+      while (Date.now() < bundleDeadline) {
+        bundleDownload = downloads.slice(bundleMark)
+          .find(item => /^lumen-diagnostics-.+\.json$/.test(item.suggestedFilename || ''));
+        if (bundleDownload) break;
+        await sleep(120);
+      }
+      add('「导出诊断包」触发下载且文件名匹配 lumen-diagnostics-日期.json', !!bundleDownload,
+        bundleDownload ? bundleDownload.suggestedFilename
+          : (bundleBehaviorError || behaviorError
+            || (bundleClicked ? '8 秒内没有 Browser.downloadWillBegin' : '没点到「导出诊断包」按钮')));
 
       // ④ 点「最近 1 小时」：URL 要同步 ?since=，chip 变成当前项。
       const presetClicked = await clickButtonContaining(cdp, '最近 1 小时');
