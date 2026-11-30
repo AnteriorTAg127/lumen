@@ -63,11 +63,12 @@
   </section>
 
   <section class="card">
-    <h2>页面动作（只读工具）</h2>
-    <p class="hint" style="margin-bottom: 10px;">页面只能调用本插件声明为 <code>read_only = true</code> 的工具；下面这个按钮走 <code>lumen:action</code> 桥，由宿主代调 <code>hello_greet</code>。</p>
+    <h2>页面动作（只读 + 需确认）</h2>
+    <p class="hint" style="margin-bottom: 10px;">页面只能调用本插件声明的工具。只读的 <code>hello_greet</code> 直接执行；<code>hello_counter</code> 会改动机器，由 <b>宿主界面</b>弹确认层——iframe 里没有授权权。</p>
     <div class="row">
       <input id="action-name" value="世界" maxlength="32" aria-label="要打招呼的名字">
       <button id="action-greet" type="button">打个招呼</button>
+      <button id="action-counter" type="button">计数 +1（需确认）</button>
     </div>
     <p id="action-status" class="waiting">动作：未执行</p>
     <pre class="output" id="action-output" hidden></pre>
@@ -204,9 +205,11 @@
       // 新宿主会把本页 `actions` 一起报过来；老宿主没有这个字段，按钮照常可点（由后端兜底）。
       if (Array.isArray(data.actions)) {
         data.actions.forEach((tool) => declaredActions.add(tool));
-        if (!declaredActions.has('hello_greet')) {
-          document.getElementById('action-greet').disabled = true;
-          setStatus('未声明', '这个页面没有 `hello_greet` 动作');
+        for (const [id, tool] of [['action-greet', 'hello_greet'], ['action-counter', 'hello_counter']]) {
+          if (!declaredActions.has(tool)) {
+            document.getElementById(id).disabled = true;
+            setStatus('未声明', `这个页面没有 \`${tool}\` 动作`);
+          }
         }
       }
       return;
@@ -216,6 +219,21 @@
     if (!slot) return;
     actionPending.delete(data.requestId);
     data.ok ? slot.resolve(data) : slot.reject(new Error(String(data.content ?? '动作失败')));
+  });
+
+  document.getElementById('action-counter').addEventListener('click', async () => {
+    const output = document.getElementById('action-output');
+    setStatus('等待确认', '计数会改动机器，请在宿主界面点「允许执行」');
+    try {
+      const result = await callAction('hello_counter', {});
+      output.hidden = false;
+      output.textContent = result.content;
+      setStatus(result.ok ? 'ok' : '失败', result.ok ? '宿主已返回内容' : '工具报错');
+    } catch (cause) {
+      output.hidden = false;
+      output.textContent = cause.message;
+      setStatus('已取消/失败', cause.message);
+    }
   });
 
   document.getElementById('action-greet').addEventListener('click', async () => {

@@ -422,8 +422,13 @@ fn manifest_accepts_all_four_hooks() {
 // 宿主登记
 // ---------------------------------------------------------------------------
 
+/// 这几个用例都盯着进程唯一的 `current_host()`：并行建宿主会互相顶掉，
+/// 于是给它们一把锁，串行执行。
+static HOST_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn new_host_is_reachable_for_turn_side_hooks() {
+    let _guard = HOST_SLOT.lock().await;
     let env = TestEnv::new("current");
     let current = current_host().expect("PluginHost::new 会登记当前宿主");
     assert!(

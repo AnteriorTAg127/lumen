@@ -26,5 +26,7 @@ parameters = { type = "object", properties = {}, required = [] }
 name = "overview"
 title = "示例页面"
 entry = "page.html"
-# 页面能调用的动作：只能是本插件声明过、且 read_only = true 的工具。
-actions = ["hello_greet"]
+# 页面能调用的动作：本插件声明过的工具。只读工具直接执行；会改动机器的
+# 必须同时写进 confirm，由宿主界面二次确认后才执行。
+actions = ["hello_greet", "hello_counter"]
+confirm = ["hello_counter"]

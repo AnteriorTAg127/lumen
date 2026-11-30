@@ -3,10 +3,11 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
-use axum::http::header;
+use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -16,6 +17,7 @@ use lumen_plugins::registry::{RegistryEntry, SignatureVerdict};
 use lumen_plugins::HookEntry;
 use lumen_plugins::HookPoint;
 use lumen_store::{normalize_log_since, PluginLogSession, PLUGIN_LOG_SESSION_LIMIT};
+use lumen_tools::ToolOutput;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -72,10 +74,15 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/plugins/{id}/config/rollback", post(rollback_config))
         .route("/plugins/{id}/pages", get(list_plugin_pages))
         .route("/plugins/{id}/pages/{name}", get(serve_plugin_page))
-        // 页面动作：只放行页面自己声明过、且工具 `read_only = true` 的组合
+        // 页面动作：只读工具直接执行；非只读工具先发一次性确认令牌（202），
+        // 由宿主界面确认后再执行（`/confirm`）。
         .route(
             "/plugins/{id}/pages/{name}/actions/{tool}",
             post(call_page_action),
+        )
+        .route(
+            "/plugins/{id}/pages/{name}/actions/{tool}/confirm",
+            post(confirm_page_action),
         )
         // 插件钩子：列出声明 + 用默认/自定义 payload 试跑一次（不经过真实聊天）
         .route("/plugins/{id}/hooks", get(list_plugin_hooks))
@@ -232,6 +239,7 @@ fn attach_page_actions(state: &AppState, plugin: &mut PluginInfo) {
                 "title": page.title,
                 "entry": page.entry,
                 "actions": page.actions,
+                "confirm": page.confirm,
             })
         })
         .collect();
@@ -1220,6 +1228,7 @@ async fn list_plugin_pages(
                 "title": page.title,
                 "entry": page.entry,
                 "actions": page.actions,
+                "confirm": page.confirm,
             })
         })
         .collect();
@@ -1280,20 +1289,117 @@ struct PageActionBody {
     session_id: Option<String>,
 }
 
-/// 让插件页面执行一个动作（本插件声明过的只读工具）。
+/// `POST /api/plugins/{id}/pages/{name}/actions/{tool}/confirm` 的请求体。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageActionConfirmBody {
+    #[serde(default)]
+    approval_id: Option<String>,
+    #[serde(default)]
+    approve: Option<bool>,
+}
+
+/// 待确认动作的存活时间与内存上限。令牌只存在内存里：进程重启后未确认的动作自然作废。
+const PAGE_APPROVAL_TTL_SECS: u64 = 120;
+const PAGE_APPROVAL_TTL: Duration = Duration::from_secs(PAGE_APPROVAL_TTL_SECS);
+const PAGE_APPROVAL_MAX: usize = 50;
+
+/// 已发出去、等宿主界面确认的一次页面动作。
+struct PendingPageAction {
+    plugin: String,
+    page: String,
+    tool: String,
+    args: Value,
+    session: Option<String>,
+    created: Instant,
+    /// 集成测试用的过期标记；生产路径永远为 `false`。
+    expired: bool,
+}
+
+fn pending_page_actions() -> &'static Mutex<HashMap<String, PendingPageAction>> {
+    static PENDING: OnceLock<Mutex<HashMap<String, PendingPageAction>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lock_pending() -> std::sync::MutexGuard<'static, HashMap<String, PendingPageAction>> {
+    pending_page_actions()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 只给集成测试用：把指定令牌标成已过期，确认接口应回 410。只动这一条，避免影响并行测试。
+#[doc(hidden)]
+pub fn expire_page_approval_for_test(approval_id: &str) -> bool {
+    let mut pending = lock_pending();
+    match pending.get_mut(approval_id) {
+        Some(item) => {
+            item.expired = true;
+            true
+        }
+        None => false,
+    }
+}
+
+/// 写一条页面动作审计。`meta.source` 恒为 `page`；确认过的动作额外带 `approvalId`。
+async fn record_page_action_audit(
+    state: &AppState,
+    plugin: &str,
+    page: &str,
+    tool: &str,
+    action: &str,
+    approval_id: Option<&str>,
+    session: Option<&str>,
+) {
+    let mut meta = json!({"source": "page", "pluginId": plugin, "page": page});
+    if let Some(approval_id) = approval_id {
+        meta["approvalId"] = json!(approval_id);
+    }
+    let note = if action == "deny" {
+        format!("插件页面动作：{page}（用户取消）")
+    } else if approval_id.is_some() {
+        format!("插件页面动作：{page}（已确认）")
+    } else {
+        format!("插件页面动作：{page}")
+    };
+    let mut event = lumen_store::NewAuditEvent::new("tool", format!("{plugin}:{tool}"), action)
+        .note(note)
+        .meta(meta.to_string());
+    if let Some(session) = session {
+        event = event.session(session);
+    }
+    if let Err(err) = state.store.record_audit(event).await {
+        tracing::warn!(
+            %err, plugin = %plugin, page = %page, tool = %tool,
+            "写页面动作审计失败（动作本身已执行或已被取消）"
+        );
+    }
+}
+
+fn page_action_payload(plugin: &str, page: &str, tool: &str, output: ToolOutput) -> Value {
+    let mut payload = json!({
+        "plugin": plugin,
+        "page": page,
+        "tool": tool,
+        "ok": !output.is_error,
+        "content": output.content,
+        "isError": output.is_error,
+    });
+    if let Some(display) = output.display {
+        payload["display"] = display;
+    }
+    payload
+}
+
+/// 让插件页面执行一个动作。
 ///
-/// 页面在 `sandbox="allow-scripts"` 的 iframe 里，自身拿不到任何宿主能力；这是它唯一的
-/// 出口，且边界固定为「页面 `actions` 里列出的 tool 且 `read_only = true`」——校验在
-/// [`PluginHost::call_page_action`] 里做，失败是 400。
-///
-/// 不做审批：只读工具本来就不弹审批，页面动作因此只留一条审计（`kind='tool'`，
-/// `action='allow'`，`subject='<plugin>:<tool>'`，`meta.source='page'`）。审计写库失败
-/// 只告警——动作本身已经执行完，账本不该反过来否决结果。
+/// 只读工具保持 0.44.0 的直接执行；非只读工具不执行，改成发一次性令牌（202），
+/// 等宿主界面确认后再走 [`confirm_page_action`]。确认权只属于宿主——iframe 是插件自己的代码，
+/// 它发来的任何「已确认」都不算数。
 async fn call_page_action(
     State(state): State<Arc<AppState>>,
     Path((id, name, tool)): Path<(String, String, String)>,
     body: Option<Json<PageActionBody>>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<axum::response::Response> {
     ensure_pages_available(&state, &id).await?;
     let body = body.map(|Json(body)| body).unwrap_or_default();
     let args = match body.args {
@@ -1305,6 +1411,62 @@ async fn call_page_action(
         .session_id
         .map(|session| session.trim().to_string())
         .filter(|session| !session.is_empty());
+
+    let plugins = Arc::clone(&state.plugins);
+    let (task_id, task_page, task_tool) = (id.clone(), name.clone(), tool.clone());
+    let spec = tokio::task::spawn_blocking(move || {
+        plugins.page_action_spec(&task_id, &task_page, &task_tool)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("插件页面动作线程失败：{err}")))?
+    .api()?;
+
+    if spec.needs_confirmation() {
+        let approval_id = lumen_core::ids::prefixed("pa");
+        {
+            let mut pending = lock_pending();
+            // 只有到容量上限才清过期项：提前清掉会让「过期确认」变成 400，区分不出 410。
+            if pending.len() >= PAGE_APPROVAL_MAX {
+                pending
+                    .retain(|_, item| !item.expired && item.created.elapsed() <= PAGE_APPROVAL_TTL);
+                if pending.len() >= PAGE_APPROVAL_MAX {
+                    if let Some(oldest) = pending
+                        .iter()
+                        .min_by_key(|(_, item)| item.created)
+                        .map(|(id, _)| id.clone())
+                    {
+                        pending.remove(&oldest);
+                    }
+                }
+            }
+            pending.insert(
+                approval_id.clone(),
+                PendingPageAction {
+                    plugin: id.clone(),
+                    page: name.clone(),
+                    tool: tool.clone(),
+                    args: args.clone(),
+                    session: session.clone(),
+                    created: Instant::now(),
+                    expired: false,
+                },
+            );
+        }
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "needsApproval": true,
+                "approvalId": approval_id,
+                "plugin": id,
+                "page": name,
+                "tool": tool,
+                "args": args,
+                "spec": { "name": spec.name, "description": spec.description },
+                "expiresInSec": PAGE_APPROVAL_TTL_SECS,
+            })),
+        )
+            .into_response());
+    }
 
     let plugins = Arc::clone(&state.plugins);
     let (task_id, task_page, task_tool) = (id.clone(), name.clone(), tool.clone());
@@ -1322,31 +1484,91 @@ async fn call_page_action(
     .map_err(|err| ApiError::internal(format!("插件页面动作线程失败：{err}")))?
     .api()?;
 
-    let mut event = lumen_store::NewAuditEvent::new("tool", format!("{id}:{tool}"), "allow")
-        .note(format!("插件页面动作：{name}"))
-        .meta(json!({"source": "page", "pluginId": id, "page": name}).to_string());
-    if let Some(session) = session.as_deref() {
-        event = event.session(session);
-    }
-    if let Err(err) = state.store.record_audit(event).await {
-        tracing::warn!(
-            %err, plugin = %id, page = %name, tool = %tool,
-            "写页面动作审计失败（动作本身已执行）"
-        );
+    record_page_action_audit(&state, &id, &name, &tool, "allow", None, session.as_deref()).await;
+    Ok(Json(page_action_payload(&id, &name, &tool, output)).into_response())
+}
+
+/// 确认（或取消）一个待执行的页面动作。
+///
+/// 令牌一次性：先摘掉再校验，无论执行成功、失败、过期还是归属不匹配都不会留下第二次机会。
+/// `approve=false` 只写 `deny` 审计；`approve=true` 执行工具并写 `allow` 审计。
+async fn confirm_page_action(
+    State(state): State<Arc<AppState>>,
+    Path((id, name, tool)): Path<(String, String, String)>,
+    body: Option<Json<PageActionConfirmBody>>,
+) -> ApiResult<axum::response::Response> {
+    ensure_pages_available(&state, &id).await?;
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+    let approval_id = body
+        .approval_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| ApiError::bad_request("approvalId 不能为空"))?
+        .to_string();
+    let approve = body
+        .approve
+        .ok_or_else(|| ApiError::bad_request("approve 不能为空"))?;
+
+    let pending = {
+        let mut guard = lock_pending();
+        let Some(item) = guard.remove(&approval_id) else {
+            return Err(ApiError::bad_request("确认令牌不存在或已被使用"));
+        };
+        if item.expired || item.created.elapsed() > PAGE_APPROVAL_TTL {
+            return Ok((
+                StatusCode::GONE,
+                Json(json!({ "error": "确认已过期，请重新触发", "code": "gone" })),
+            )
+                .into_response());
+        }
+        if item.plugin != id || item.page != name || item.tool != tool {
+            return Err(ApiError::bad_request("确认令牌与插件/页面/工具不匹配"));
+        }
+        item
+    };
+
+    if !approve {
+        record_page_action_audit(
+            &state,
+            &id,
+            &name,
+            &tool,
+            "deny",
+            Some(&approval_id),
+            pending.session.as_deref(),
+        )
+        .await;
+        return Ok(Json(json!({ "ok": false, "cancelled": true })).into_response());
     }
 
-    let mut payload = json!({
-        "plugin": id,
-        "page": name,
-        "tool": tool,
-        "ok": !output.is_error,
-        "content": output.content,
-        "isError": output.is_error,
-    });
-    if let Some(display) = output.display {
-        payload["display"] = display;
-    }
-    Ok(Json(payload))
+    let plugins = Arc::clone(&state.plugins);
+    let (task_id, task_page, task_tool) = (id.clone(), name.clone(), tool.clone());
+    let task_session = pending.session.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        plugins.call_page_action_confirmed(
+            &task_id,
+            &task_page,
+            &task_tool,
+            pending.args,
+            task_session.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("插件页面动作线程失败：{err}")))?
+    .api()?;
+
+    record_page_action_audit(
+        &state,
+        &id,
+        &name,
+        &tool,
+        "allow",
+        Some(&approval_id),
+        pending.session.as_deref(),
+    )
+    .await;
+    Ok(Json(page_action_payload(&id, &name, &tool, output)).into_response())
 }
 
 async fn set_enabled(

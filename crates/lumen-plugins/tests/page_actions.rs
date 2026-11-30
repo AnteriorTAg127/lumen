@@ -1,10 +1,11 @@
 //! 插件页面动作（`PluginHost::call_page_action`）的集成测试。
 //!
-//! 覆盖三条边界：
+//! 覆盖四条边界：
 //!
 //! 1. 页面没声明动作 → `BadRequest`，请求根本到不了 wasm；
-//! 2. 动作指向非只读（或不存在的）工具 → 清单本身就是硬错误；
-//! 3. 正常动作：走真实的 `lumen_invoke` 链路，返回 `ToolOutput` 文本 + `display`。
+//! 2. 动作指向不存在的工具 → 清单硬错误；非只读工具没写进 `confirm` 也是硬错误；
+//! 3. 只读动作：走真实的 `lumen_invoke` 链路，返回 `ToolOutput` 文本 + `display`；
+//! 4. 非只读动作：宿主层不做确认，`call_page_action` 一律 `BadRequest`（确认在 API 层）。
 //!
 //! 夹具与 `tests/host.rs` 同构：临时目录 + 真 `Store` + 手写 WAT 插件。
 
@@ -47,13 +48,22 @@ impl TestEnv {
     }
 
     /// 写一个 WAT 插件（清单带 `[[pages]]`），返回源目录。
-    fn write_page_plugin(&self, id: &str, tools: &[(&str, bool)], actions: &[&str]) -> PathBuf {
+    fn write_page_plugin(
+        &self,
+        id: &str,
+        tools: &[(&str, bool)],
+        actions: &[&str],
+        confirm: &[&str],
+    ) -> PathBuf {
         let dir = self.dir.join("src").join(id);
         std::fs::create_dir_all(&dir).expect("创建插件目录");
         std::fs::write(dir.join("plugin.wasm"), PROBE_WAT).expect("写 wasm");
         std::fs::write(dir.join("page.html"), "<!doctype html><title>t</title>").expect("写页面");
-        std::fs::write(dir.join("plugin.toml"), manifest_text(id, tools, actions))
-            .expect("写 plugin.toml");
+        std::fs::write(
+            dir.join("plugin.toml"),
+            manifest_text(id, tools, actions, confirm),
+        )
+        .expect("写 plugin.toml");
         dir
     }
 }
@@ -64,7 +74,7 @@ impl Drop for TestEnv {
     }
 }
 
-fn manifest_text(id: &str, tools: &[(&str, bool)], actions: &[&str]) -> String {
+fn manifest_text(id: &str, tools: &[(&str, bool)], actions: &[&str], confirm: &[&str]) -> String {
     let mut text = String::new();
     text.push_str(&format!("id = \"{id}\"\n"));
     text.push_str(&format!("name = \"{id} 页面探针\"\n"));
@@ -89,6 +99,14 @@ fn manifest_text(id: &str, tools: &[(&str, bool)], actions: &[&str]) -> String {
     text.push_str("title = \"概览\"\n");
     text.push_str("entry = \"page.html\"\n");
     text.push_str(&format!("actions = [{actions}]\n"));
+    if !confirm.is_empty() {
+        let confirm = confirm
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!("confirm = [{confirm}]\n"));
+    }
     text
 }
 
@@ -148,7 +166,7 @@ fn bad_request_message(err: Error) -> String {
 #[tokio::test]
 async fn undeclared_page_action_is_rejected() {
     let env = TestEnv::new("undeclared");
-    let source = env.write_page_plugin("hello", &[("hello_greet", true)], &[]);
+    let source = env.write_page_plugin("hello", &[("hello_greet", true)], &[], &[]);
     env.host.install(&source).await.expect("安装页面插件");
 
     // 工具声明了、但页面没把它列进 actions：同样拒绝。
@@ -175,24 +193,51 @@ async fn undeclared_page_action_is_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. 非只读 / 不存在的工具不能出现在 actions 里
+// 2. 动作必须存在；非只读动作必须写进 confirm
 // ---------------------------------------------------------------------------
 
 #[test]
-fn page_actions_must_be_read_only_declared_tools() {
-    // `hello_write` 存在，但 `read_only = false`。
-    let text = manifest_text("hello", &[("hello_write", false)], &["hello_write"]);
-    let message = bad_request_message(PluginManifest::parse(&text).expect_err("可写工具必须被拒"));
+fn mutating_page_action_requires_confirm_entry() {
+    // `hello_write` 存在，但 `read_only = false` 且没写进 confirm：清单硬错误。
+    let text = manifest_text("hello", &[("hello_write", false)], &["hello_write"], &[]);
+    let message = bad_request_message(PluginManifest::parse(&text).expect_err("可写动作必须确认"));
     assert!(
-        message.contains("页面 `overview` 的动作 `hello_write` 不存在或不是只读工具"),
-        "错误文案要能直接读懂：{message}"
+        message.contains("页面 `overview` 的动作 `hello_write` 会改动机器，必须同时写进 confirm"),
+        "错误文案要直说缺什么：{message}"
+    );
+
+    // 写进 confirm 之后清单通过，confirm 原样保留。
+    let text = manifest_text(
+        "hello",
+        &[("hello_write", false), ("hello_greet", true)],
+        &["hello_write", "hello_greet"],
+        &["hello_write"],
+    );
+    let manifest = PluginManifest::parse(&text).expect("非只读动作 + confirm 是合法清单");
+    assert_eq!(manifest.pages[0].confirm, vec!["hello_write".to_string()]);
+    assert_eq!(
+        manifest.pages[0].actions,
+        vec!["hello_write".to_string(), "hello_greet".to_string()]
+    );
+
+    // confirm 只能收紧 actions：不在 actions 里的条目没有意义。
+    let text = manifest_text(
+        "hello",
+        &[("hello_greet", true), ("hello_write", false)],
+        &["hello_greet"],
+        &["hello_write"],
+    );
+    let message = bad_request_message(PluginManifest::parse(&text).expect_err("confirm 越界"));
+    assert!(
+        message.contains("confirm 条目 `hello_write` 不在 actions 里"),
+        "错误文案要指认越界条目：{message}"
     );
 
     // 根本不是本插件的工具。
-    let text = manifest_text("hello", &[("hello_greet", true)], &["hello_nope"]);
+    let text = manifest_text("hello", &[("hello_greet", true)], &["hello_nope"], &[]);
     let message = bad_request_message(PluginManifest::parse(&text).expect_err("未知工具必须被拒"));
     assert!(
-        message.contains("动作 `hello_nope` 不存在或不是只读工具"),
+        message.contains("动作 `hello_nope` 不存在"),
         "错误文案要能直接读懂：{message}"
     );
 
@@ -201,14 +246,48 @@ fn page_actions_must_be_read_only_declared_tools() {
         "hello",
         &[("hello_greet", true)],
         &["hello_greet", "hello_greet"],
+        &[],
     );
     let message = bad_request_message(PluginManifest::parse(&text).expect_err("重复动作必须被拒"));
     assert!(message.contains("的动作 `hello_greet` 重复"), "{message}");
 
-    // 只读工具 + 已声明：清单必须通过。
-    let text = manifest_text("hello", &[("hello_greet", true)], &["hello_greet"]);
+    // 只读工具 + 已声明：清单必须通过，且不需要 confirm。
+    let text = manifest_text("hello", &[("hello_greet", true)], &["hello_greet"], &[]);
     let manifest = PluginManifest::parse(&text).expect("合法页面动作");
     assert_eq!(manifest.pages[0].actions, vec!["hello_greet".to_string()]);
+    assert!(manifest.pages[0].confirm.is_empty());
+}
+
+/// 宿主层不做确认：即使清单写了 confirm，`call_page_action` 也只回「需要确认」；
+/// 真正的执行走 `call_page_action_confirmed`（API 层拿到用户确认后才会调）。
+#[tokio::test]
+async fn mutating_page_action_needs_host_confirmation() -> Result<()> {
+    let env = TestEnv::new("mutating");
+    let source = env.write_page_plugin(
+        "hello",
+        &[("hello_write", false)],
+        &["hello_write"],
+        &["hello_write"],
+    );
+    env.host.install(&source).await.expect("安装页面插件");
+
+    let err = env
+        .host
+        .call_page_action("hello", "overview", "hello_write", json!({}), None)
+        .expect_err("非只读动作不能直接执行");
+    let message = bad_request_message(err);
+    assert!(
+        message.contains("需要确认"),
+        "宿主层要把确认责任交给 API 层：{message}"
+    );
+
+    let output = env
+        .host
+        .call_page_action_confirmed("hello", "overview", "hello_write", json!({}), None)
+        .expect("已确认的动作应该执行");
+    assert!(!output.is_error, "探针正常返回：{output:?}");
+    assert_eq!(output.display, Some(json!({ "ok": true })));
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +301,7 @@ async fn declared_read_only_action_returns_tool_output() -> Result<()> {
         "hello",
         &[("hello_greet", true), ("hello_counter", false)],
         &["hello_greet"],
+        &[],
     );
     env.host.install(&source).await.expect("安装页面插件");
 

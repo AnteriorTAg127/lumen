@@ -647,7 +647,14 @@ pub fn routes() -> Vec<Route> {
             "POST",
             "/api/plugins/{id}/pages/{name}/actions/{tool}",
             "plugins",
-            "执行插件页面动作（仅限该页声明过的只读工具，成功后写一条工具审计）",
+            "执行插件页面动作（仅限该页声明过的只读工具；需要确认的动作返回 202 与待确认号，成功后写一条工具审计）",
+            false,
+        ),
+        (
+            "POST",
+            "/api/plugins/{id}/pages/{name}/actions/{tool}/confirm",
+            "plugins",
+            "确认并执行插件页面动作（待确认号一次性、120 秒过期；确认与否都留审计）",
             false,
         ),
         (

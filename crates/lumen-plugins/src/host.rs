@@ -330,9 +330,10 @@ impl PluginHost {
                 "页面 `{page_name}` 没有声明动作 `{tool}`"
             )));
         }
-        let decl = plugin.manifest.tool(tool).ok_or_else(|| {
-            Error::bad_request(format!("插件 `{plugin_id}` 没有工具 `{tool}`"))
-        })?;
+        let decl = plugin
+            .manifest
+            .tool(tool)
+            .ok_or_else(|| Error::bad_request(format!("插件 `{plugin_id}` 没有工具 `{tool}`")))?;
         Ok(PageActionSpec {
             name: decl.name.clone(),
             description: decl.description.clone(),
@@ -388,9 +389,10 @@ impl PluginHost {
                 "页面 `{page_name}` 没有声明动作 `{tool}`"
             )));
         }
-        let decl = plugin.manifest.tool(tool).ok_or_else(|| {
-            Error::bad_request(format!("插件 `{plugin_id}` 没有工具 `{tool}`"))
-        })?;
+        let decl = plugin
+            .manifest
+            .tool(tool)
+            .ok_or_else(|| Error::bad_request(format!("插件 `{plugin_id}` 没有工具 `{tool}`")))?;
         if !decl.read_only && !page.confirm.iter().any(|name| name == tool) {
             return Err(Error::bad_request(format!(
                 "动作 `{tool}` 会改动机器，但没有写进页面 `{page_name}` 的 confirm"

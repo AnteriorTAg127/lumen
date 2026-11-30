@@ -435,12 +435,19 @@ pub struct PluginPageDecl {
     pub title: String,
     /// 相对 `plugin.toml` 的 html 文件，必须以 `.html` 结尾，禁止绝对路径 / `..`。
     pub entry: String,
-    /// 页面可以调用的动作：本插件已声明的、且 `read_only = true` 的工具名。
+    /// 页面可以调用的动作：本插件已声明的工具名，只读与否都行。
     ///
-    /// 页面只能读——这里列不出来的工具，页面就算在 `postMessage` 里点名也会被宿主与 API 拒绝。
-    /// 旧清单没有这个键，按空数组处理（只读数据桥照常可用）。
+    /// 只读工具直接执行；会改动机器的工具必须先由**宿主界面**二次确认，条目必须同时写进
+    /// [`confirm`](Self::confirm)，否则清单校验失败。这里列不出来的工具，页面就算在
+    /// `postMessage` 里点名也会被宿主与 API 拒绝。旧清单没有这个键，按空数组处理。
     #[serde(default)]
     pub actions: Vec<String>,
+    /// `actions` 中需要二次确认的工具名子集。
+    ///
+    /// 只读工具不需要确认；非只读工具必须列在这里，否则清单硬错误。确认发生在宿主界面，
+    /// 不是插件页面自己——iframe 里的「已确认」不算数。
+    #[serde(default)]
+    pub confirm: Vec<String>,
 }
 
 /// 插件配置项声明（AstrBot `_conf_schema.json` 的最小对等物）。
@@ -1056,15 +1063,54 @@ impl PluginManifest {
                         self.id, page.name
                     )));
                 }
-                // 动作只能是本插件自己声明的只读工具：页面拿不到任何会改动机器的东西。
-                match self.tools.iter().find(|tool| tool.name == *action) {
-                    Some(tool) if tool.read_only => {}
-                    _ => {
-                        return Err(Error::bad_request(format!(
-                            "插件 `{}` 的页面 `{}` 的动作 `{action}` 不存在或不是只读工具",
-                            self.id, page.name
-                        )))
-                    }
+                // 动作必须是本插件自己声明过的工具（只读与否分别处理）。
+                if !self.tools.iter().any(|tool| tool.name == *action) {
+                    return Err(Error::bad_request(format!(
+                        "插件 `{}` 的页面 `{}` 的动作 `{action}` 不存在",
+                        self.id, page.name
+                    )));
+                }
+            }
+            let mut confirm_names = std::collections::BTreeSet::new();
+            for name in &page.confirm {
+                if name.trim().is_empty() {
+                    return Err(Error::bad_request(format!(
+                        "插件 `{}` 的页面 `{}` 有一个空的 confirm 条目",
+                        self.id, page.name
+                    )));
+                }
+                if name.trim() != name {
+                    return Err(Error::bad_request(format!(
+                        "插件 `{}` 的页面 `{}` 的 confirm 条目 `{name}` 首尾不能有空白",
+                        self.id, page.name
+                    )));
+                }
+                if !confirm_names.insert(name.as_str()) {
+                    return Err(Error::bad_request(format!(
+                        "插件 `{}` 的页面 `{}` 的 confirm 条目 `{name}` 重复",
+                        self.id, page.name
+                    )));
+                }
+                if !action_names.contains(name.as_str()) {
+                    return Err(Error::bad_request(format!(
+                        "插件 `{}` 的页面 `{}` 的 confirm 条目 `{name}` 不在 actions 里",
+                        self.id, page.name
+                    )));
+                }
+            }
+            // 会改动机器的动作必须显式列入 confirm：没写就是清单错误，不给默认放行。
+            for action in &page.actions {
+                let read_only = self
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == *action)
+                    .map(|tool| tool.read_only)
+                    .unwrap_or(false);
+                if !read_only && !confirm_names.contains(action.as_str()) {
+                    return Err(Error::bad_request(format!(
+                        "插件 `{}` 的页面 `{}` 的动作 `{action}` 会改动机器，必须同时写进 confirm",
+                        self.id, page.name
+                    )));
                 }
             }
         }
