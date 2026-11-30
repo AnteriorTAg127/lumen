@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { api } from '../../lib/api';
-import type { PluginInfo, PluginPageSession, PluginPageStats } from '../../lib/types';
+import type { Json, PluginInfo, PluginPageSession, PluginPageStats } from '../../lib/types';
 
 /**
  * 宿主提供给插件页面的只读数据键。
@@ -39,8 +39,11 @@ function pageActionsOf(plugin: PluginInfo, page: string): string[] {
  * iframe 用 `sandbox="allow-scripts"` 打开，没有 `allow-same-origin`：页面跑在**不透明源**里，
  * 拿不到宿主的 DOM、Cookie 和接口；它要数据只能 `postMessage` 求宿主代取，而宿主只按白名单回只读元数据。
  *
- * 动作（`lumen:action`）是唯一的另一条出口：页面可以调用**本插件自己声明的只读工具**。
+ * 动作（`lumen:action`）是唯一的另一条出口：页面可以调用**本插件自己声明的工具**。
  * 工具名不在该页 `actions` 里时，桥直接回 `ok:false`，连 HTTP 请求都不发。
+ *
+ * 只读工具直接执行；非只读工具由后端回 202，宿主在这里渲染确认层——**授权发生在这个
+ * 宿主界面里，不在 iframe 里**。iframe 是插件自己的代码，它说「已确认」不算数。
  */
 export function PluginPage({ plugin, page, title, onClose, actions: declared, sessionId }: {
   plugin: PluginInfo;
@@ -57,6 +60,15 @@ export function PluginPage({ plugin, page, title, onClose, actions: declared, se
   // 页面在**不透明源**里，宿主读不到它的 DOM；桥是否真的通，只能由「收到过请求」证明。
   const [bridge, setBridge] = useState<'idle' | 'ready'>('idle');
   const actions = useMemo(() => declared ?? pageActionsOf(plugin, page), [declared, plugin, page]);
+  // 非只读动作：后端只回 202 + 令牌，结果要等用户在宿主界面点头。
+  const [pending, setPending] = useState<{
+    requestId?: string | number;
+    approvalId: string;
+    tool: string;
+    args: Json;
+    description: string;
+  } | null>(null);
+  const [deciding, setDeciding] = useState(false);
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
@@ -109,8 +121,8 @@ export function PluginPage({ plugin, page, title, onClose, actions: declared, se
     const runAction = async (data: PageMessage) => {
       const requestId = data.requestId;
       setBridge('ready');
-      const reply = (ok: boolean, content: string, isError: boolean) => {
-        frame.current?.contentWindow?.postMessage({ type: 'lumen:action-result', requestId, ok, content, isError }, '*');
+      const reply = (ok: boolean, content: string, isError: boolean, extra?: Record<string, unknown>) => {
+        frame.current?.contentWindow?.postMessage({ type: 'lumen:action-result', requestId, ok, content, isError, ...extra }, '*');
       };
       const tool = typeof data.tool === 'string' ? data.tool : '';
       // 不在本页 `actions` 里：桥自己就拒，不发请求（后端还会再挡一次，同一条边界）。
@@ -120,6 +132,17 @@ export function PluginPage({ plugin, page, title, onClose, actions: declared, se
       }
       try {
         const result = await api.pluginPageAction(plugin.id, page, tool, data.args, sessionId);
+        if ('needsApproval' in result) {
+          // 不把 202 回给 iframe：确认层属于宿主，插件页面既看不到令牌也不能自己批准。
+          setPending({
+            requestId,
+            approvalId: result.approvalId,
+            tool: result.tool,
+            args: result.args,
+            description: result.spec.description,
+          });
+          return;
+        }
         reply(result.ok, result.content, result.isError);
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : String(cause));
@@ -130,10 +153,42 @@ export function PluginPage({ plugin, page, title, onClose, actions: declared, se
     return () => window.removeEventListener('message', onMessage);
   }, [plugin, page, actions, sessionId]);
 
+  /** 宿主侧确认：允许/取消都消耗令牌，结果再通过桥回给页面。 */
+  const decide = async (approve: boolean) => {
+    if (!pending || deciding) return;
+    setDeciding(true);
+    try {
+      const result = await api.pluginPageActionConfirm(plugin.id, page, pending.tool, pending.approvalId, approve);
+      if (!('content' in result)) {
+        frame.current?.contentWindow?.postMessage({
+          type: 'lumen:action-result', requestId: pending.requestId, ok: false,
+          content: '用户取消了这次动作', isError: true, cancelled: true, approvalId: pending.approvalId,
+        }, '*');
+      } else {
+        frame.current?.contentWindow?.postMessage({
+          type: 'lumen:action-result', requestId: pending.requestId, ok: result.ok,
+          content: result.content, isError: result.isError, approvalId: pending.approvalId,
+        }, '*');
+      }
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      setError(message);
+      frame.current?.contentWindow?.postMessage({
+        type: 'lumen:action-result', requestId: pending.requestId, ok: false,
+        content: message, isError: true, approvalId: pending.approvalId,
+      }, '*');
+    } finally {
+      setPending(null);
+      setDeciding(false);
+    }
+  };
+  const argsPreview = pending ? JSON.stringify(pending.args ?? {}, null, 2) : '';
+  const truncatedArgs = argsPreview.length > 400 ? `${argsPreview.slice(0, 400)}…（已截断）` : argsPreview;
+
   return <div className="plugin-page-backdrop" role="dialog" aria-modal="true" aria-label={`${plugin.name} · ${title}`}>
     <div className="plugin-page-shell">
       <header className="plugin-page-head">
-        <div><strong>{title}</strong><small>{plugin.name} · <code>{page}</code> · sandbox iframe{actions.length > 0 ? ` · ${actions.length} 个只读动作` : ''}</small></div>
+        <div><strong>{title}</strong><small>{plugin.name} · <code>{page}</code> · sandbox iframe{actions.length > 0 ? ` · ${actions.length} 个动作（写操作需宿主确认）` : ''}</small></div>
         <span className="plugin-page-bridge" data-bridge={bridge}>{bridge === 'ready' ? '桥已连通' : '等待页面'}</span>
         <button type="button" className="icon-button" onClick={onClose} aria-label="关闭插件页面"><X size={15}/></button>
       </header>
@@ -146,6 +201,18 @@ export function PluginPage({ plugin, page, title, onClose, actions: declared, se
         src={`/api/plugins/${encodeURIComponent(plugin.id)}/pages/${encodeURIComponent(page)}`}
         onLoad={() => frame.current?.contentWindow?.postMessage({ type: 'lumen:init', plugin: { id: plugin.id, name: plugin.name, version: plugin.version }, page, actions }, '*')}
       />
+      {pending && <div className="plugin-page-approval" role="alertdialog" aria-modal="true" aria-label={`允许 ${pending.tool} 执行？`}>
+        <div className="plugin-page-approval-card">
+          <h3>插件 <code>{plugin.name}</code> 想执行 <code>{pending.tool}</code></h3>
+          <p className="plugin-page-approval-warn">这会改动机器/访问网络，由你决定是否允许。</p>
+          {pending.description && <p className="plugin-page-approval-desc">{pending.description}</p>}
+          <pre className="plugin-page-approval-args" aria-label="动作参数">{truncatedArgs}</pre>
+          <div className="plugin-page-approval-actions">
+            <button type="button" onClick={() => void decide(false)} disabled={deciding}>取消</button>
+            <button type="button" className="primary" onClick={() => void decide(true)} disabled={deciding}>允许执行</button>
+          </div>
+        </div>
+      </div>}
     </div>
   </div>;
 }

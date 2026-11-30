@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionResult, PluginPagesView,
+  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView,
   Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -324,17 +324,31 @@ export const api = {
   importPlugins: (bundle: PluginBundle, dryRun = false) => via(() => post<PluginImportReport>('/plugins/import', { bundle, dryRun }), () => mock.importPlugins(bundle, dryRun)),
   pluginPages: (id: string) => via(() => get<PluginPagesView>(`/plugins/${segment(id)}/pages`), () => mock.pluginPages(id)),
   /**
-   * 让插件页面执行一个动作（页面自己声明的只读工具）。
+   * 让插件页面执行一个动作。
    *
-   * 不做审批：只读工具本来就不弹审批；后端会写一条 `kind=tool / action=allow` 的审计。
-   * 未声明或不可写的动作是 400（`Error` 抛出），工具自己失败则是 200 + `isError`。
+   * 只读工具直接返回结果；非只读工具回 HTTP 202 + `needsApproval`，工具**没有执行**。
+   * 确认权在宿主界面：`PluginPage.tsx` 渲染确认层，再调 `pluginPageActionConfirm`。
+   * 未声明或越界的动作是 400（`Error` 抛出），工具自己失败则是 200 + `isError`。
    */
   pluginPageAction: (id: string, page: string, tool: string, args?: Record<string, unknown>, sessionId?: string) => via(
-    () => post<PluginPageActionResult>(
+    () => post<PluginPageActionResponse>(
       `/plugins/${segment(id)}/pages/${segment(page)}/actions/${segment(tool)}`,
       { args: args ?? {}, sessionId },
     ),
     () => mock.pluginPageAction(id, page, tool, args, sessionId),
+  ),
+  /**
+   * 确认或取消一个待执行的页面动作。
+   *
+   * 令牌一次性：允许、取消、过期、归属不匹配都会消耗掉它。`approve=false` 回
+   * `{ok:false,cancelled:true}`；过期是 410，重放/错配是 400。
+   */
+  pluginPageActionConfirm: (id: string, page: string, tool: string, approvalId: string, approve: boolean) => via(
+    () => post<PluginPageActionConfirmResult>(
+      `/plugins/${segment(id)}/pages/${segment(page)}/actions/${segment(tool)}/confirm`,
+      { approvalId, approve },
+    ),
+    () => mock.pluginPageActionConfirm(id, page, tool, approvalId, approve),
   ),
   pluginConfig: (id: string) => via(() => get<PluginConfigView>(`/plugins/${segment(id)}/config`), () => mock.pluginConfig(id)),
   savePluginConfig: (id: string, values: Record<string, unknown>) => via(() => put<PluginConfigSaved>(`/plugins/${segment(id)}/config`, { values }), () => mock.savePluginConfig(id, values)),

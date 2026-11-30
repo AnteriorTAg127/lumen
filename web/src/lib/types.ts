@@ -450,10 +450,12 @@ export interface PluginPageInfo {
   title: string;
   entry: string;
   /**
-   * 页面可以调用的动作：本插件声明的、`readOnly = true` 的工具名（最多 8 个）。
+   * 页面可以调用的动作：本插件声明的工具名，只读与否都行（最多 8 个）。
    * 页面桥只放行这里的工具，别的一律 `ok:false` 且不发请求。
    */
   actions: string[];
+  /** `actions` 中需要宿主界面二次确认的工具名（非只读工具必须在这里）。 */
+  confirm: string[];
 }
 
 /** 一次页面动作的执行结果：`content` 是工具输出文本，`isError` 是工具自己报的错。 */
@@ -468,6 +470,34 @@ export interface PluginPageActionResult {
   display?: Json;
   isError: boolean;
 }
+
+/**
+ * 非只读动作的第一步：宿主不发结果，先回一个一次性确认令牌（HTTP 202）。
+ * 插件页面拿不到这个对象——`PluginPage.tsx` 会把它换成宿主侧的确认层。
+ */
+export interface PluginPageActionApproval {
+  needsApproval: true;
+  approvalId: string;
+  plugin: string;
+  page: string;
+  tool: string;
+  args: Json;
+  spec: { name: string; description: string };
+  /** 令牌有效期；过期后确认接口回 410。 */
+  expiresInSec: number;
+}
+
+/** 页面动作首次调用的响应：只读工具直接给结果，非只读工具给确认令牌。 */
+export type PluginPageActionResponse = PluginPageActionResult | PluginPageActionApproval;
+
+/** 用户在宿主界面取消：没有执行，审计里落一条 `deny`。 */
+export interface PluginPageActionCancelled {
+  ok: false;
+  cancelled: true;
+}
+
+/** 确认接口的结果：允许 → 正常执行结果；取消 → `cancelled`。 */
+export type PluginPageActionConfirmResult = PluginPageActionResult | PluginPageActionCancelled;
 
 /** 一条插件斜杠指令：`/name 参数` 命中后直接跑 `tool`，一个模型请求都不发。 */
 export interface PluginCommandInfo {

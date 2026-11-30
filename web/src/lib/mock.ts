@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionResult, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -10,9 +10,14 @@ const find = <T extends { id: string }>(items: T[], id: string, label: string) =
   if (!result) throw new Error(`找不到${label}`);
   return result;
 };
-/** 演示插件页面能用的动作：只读工具，最多 8 个（和后端 `MAX_PAGE_ACTIONS` 一致）。 */
+/** 演示插件页面能用的动作：本插件工具，最多 8 个（和后端 `MAX_PAGE_ACTIONS` 一致）。 */
 const mockPageActions = (plugin: PluginInfo) =>
-  plugin.tools.filter(tool => tool.readOnly).slice(0, 8).map(tool => tool.name);
+  plugin.tools.slice(0, 8).map(tool => tool.name);
+/** 其中需要宿主二次确认的非只读工具；与清单的 `confirm` 同义。 */
+const mockPageConfirm = (plugin: PluginInfo) =>
+  plugin.tools.filter(tool => !tool.readOnly).slice(0, 8).map(tool => tool.name);
+/** 演示模式的待确认令牌：只存在内存里，刷新页面即失效（和真后端一致）。 */
+const mockPageApprovals = new Map<string, { plugin: string; page: string; tool: string; args: Record<string, unknown> }>();
 /** 演示模式里的配置历史：内存留档，够驱动「历史版本」那块 UI。 */
 type MockPluginVersion = PluginConfigVersion & { values: Record<string, unknown> };
 const pluginHistory = new Map<string, MockPluginVersion[]>();
@@ -968,16 +973,41 @@ export const mock = {
   }),
   pluginPages: (id: string) => {
     const plugin = find(db.plugins, id, '插件');
-    return clone({ id, pages: [{ name: 'overview', title: '概览', entry: 'page.html', actions: mockPageActions(plugin) }] });
+    return clone({ id, pages: [{ name: 'overview', title: '概览', entry: 'page.html', actions: mockPageActions(plugin), confirm: mockPageConfirm(plugin) }] });
   },
-  /** 页面动作：演示数据里同样只放行 `readOnly` 的工具，错误文案与后端保持一致。 */
-  pluginPageAction: (id: string, page: string, tool: string, args?: Record<string, unknown>, _sessionId?: string): PluginPageActionResult => {
+  /**
+   * 页面动作：只读工具直接回结果；非只读工具回 202 形状的确认令牌，不执行。
+   * 错误文案与后端保持一致。
+   */
+  pluginPageAction: (id: string, page: string, tool: string, args?: Record<string, unknown>, _sessionId?: string): PluginPageActionResponse => {
     const plugin = find(db.plugins, id, '插件');
     if (page !== 'overview') throw new Error(`插件 \`${id}\` 没有页面 \`${page}\``);
     if (!mockPageActions(plugin).includes(tool)) throw new Error(`页面 \`${page}\` 没有声明动作 \`${tool}\``);
-    if (!plugin.tools.find(item => item.name === tool)?.readOnly) throw new Error(`动作 \`${tool}\` 会改动机器，请在对话里让模型调用`);
-    const name = typeof args?.name === 'string' && args.name.trim() ? args.name.trim() : '世界';
-    return clone({ plugin: id, page, tool, ok: true, content: `你好，${name}！（演示数据，未调用真实插件）`, isError: false });
+    const declared = plugin.tools.find(item => item.name === tool);
+    if (!declared) throw new Error(`插件 \`${id}\` 没有工具 \`${tool}\``);
+    if (!declared.readOnly) {
+      const approvalId = `pa_${makeId()}`;
+      const pendingArgs = args ?? {};
+      mockPageApprovals.set(approvalId, { plugin: id, page, tool, args: pendingArgs });
+      return clone({
+        needsApproval: true, approvalId, plugin: id, page, tool, args: pendingArgs as Json,
+        spec: { name: declared.name, description: declared.description }, expiresInSec: 120,
+      });
+    }
+    return clone({ plugin: id, page, tool, ok: true, content: '你好，世界！（演示数据，未调用真实插件）', isError: false });
+  },
+  /** 确认/取消演示动作：一次性令牌，错配或重放直接报错。 */
+  pluginPageActionConfirm: (id: string, page: string, tool: string, approvalId: string, approve: boolean): PluginPageActionConfirmResult => {
+    const pending = mockPageApprovals.get(approvalId);
+    if (!pending || pending.plugin !== id || pending.page !== page || pending.tool !== tool) {
+      throw new Error('确认令牌不存在或已被使用');
+    }
+    mockPageApprovals.delete(approvalId);
+    if (!approve) return { ok: false, cancelled: true };
+    const plugin = find(db.plugins, id, '插件');
+    const declared = plugin.tools.find(item => item.name === tool);
+    if (!declared) throw new Error(`插件 \`${id}\` 没有工具 \`${tool}\``);
+    return clone({ plugin: id, page, tool, ok: true, content: `已执行 ${tool}（演示数据，未调用真实插件）`, isError: false });
   },
   pluginConfig: (id: string) => {
     find(db.plugins, id, '插件');
