@@ -12,7 +12,7 @@
 | `reads` 白名单没有 `assistantPreview` | `turn.after` 的实现能读到回复预览，但声明不出来，只能写 `session.id` | 白名单一旦扩就会成为对外契约，得连带 lint 与文档一起改；短期按「只声明能证明的」保守处理 |
 | `turn.before` 的 `deny` 语义与 `tool.before` 同名不同义 | 前者是「本插件本轮不参与」，后者是「否决这次工具调用」 | 改名会破坏已有插件；已在 `plugin-hook-contract.md` 里明写区别。要彻底解决得引入 `abstain` 这样的第三个动作 |
 | 加载期的「声明与实际不符」原本没有接口通道 | **已补**：`PluginInfo.warnings: string[]`（空数组不序列化），覆盖钩子 `kind` 不符、`reads`/`writes` 越界或未知字段、页面 entry 缺失、`min_lumen` 比较不了、目录里有未声明的 `.wasm`/`.html`；插件页详情卡有「加载警告 N 条」区块，设置页卡片只给一个圆点 + `title` | 已定：数据不落库，`list()` / `get()` 每次从落库的清单 JSON 重算（`crates/lumen-plugins/src/host.rs` 的 `load_warnings` / `recompute_warnings`），所以改清单重载即生效、重启不会拿旧值。**仍然不做**：① 跑一次才知道的「声明了 `writes` 却一次都没真写」，要做得在 `hooks.rs` 的写回路径记账；② wasm 运行时 panic 的栈（不进 `warnings`，只看插件日志与 `lastError`）；③ 宿主开机时对全量插件跑完整 lint（`error` 级规则仍只由 `plugin validate` 手动触发） |
-| 插件页面桥只读 | `self` / `tools` / `config` / `sessions` / `stats` 五个键；写操作只能经页面动作调用本插件的只读工具 | 再扩就是扩大沙箱面；有写需求的插件请把动作声明成 `read_only = true` 的工具，改动机器的事仍走对话里的工具审批 |
+| 插件页面动作 | 页面桥仍是五个只读键（`self` / `tools` / `config` / `sessions` / `stats`）；动作可调只读工具，也可调会改动机器的工具，但必须由宿主界面二次确认（202 + approvalId → confirm） | 已补（两步确认）：**不允许在 iframe 内确认**——iframe 是插件自己的代码，给它授权权等于让插件自批；确认层由宿主渲染，令牌一次性、120 秒过期、校验插件/页面/工具归属，允许与取消两态都写审计 |
 | 插件日志只收 `host_call("log")` | 0.40.0 起这些行会落库（每插件 2000 条上限），但宿主侧的 `tracing` 与插件的 stdout 都不进这张表 | wasm 里本来没有 stdout；宿主自己的日志另有出口。硬要合并会在同一张表里混两种来源、筛选反而变难。要收宿主输出得在 `host.rs` 的 `invoke_on_thread` 外面挂 writer |
 
 | 一键升级没有逐条进度 | 一次 `POST /api/plugins/market/upgrade-all` 装完才返回，界面只能显示「正在升级 1/N」然后直接换结果列表 | 要逐条回报得把 handler 换成 SSE 流式响应，smoke 与前端都要跟着改；前端退回「逐个调单装接口」能拿到真进度，但会丢掉后端的依赖排序与跳过理由，不划算 |
@@ -55,7 +55,7 @@
 
 | 层 | 现状 |
 | --- | --- |
-| Rust 单元/集成 | `cargo test --workspace` 613 passed（0.43.0） |
-| API 冒烟 | `scripts/smoke.sh` 347 项，跑真实二进制（debug 或 release） |
+| Rust 单元/集成 | `cargo test --workspace` 617 passed（0.45.0） |
+| API 冒烟 | `scripts/smoke.sh` 351 项，跑真实二进制（debug 或 release） |
 | 浏览器 e2e | `scripts/e2e-web.sh` 206 项 / 24 页，headless Chromium 走 CDP |
 | 未覆盖 | Windows 只有交叉编译验证，没有真机跑测；插件页面已覆盖 390×844 窄屏（0.38.0 起） |

@@ -41,7 +41,8 @@ for _ in $(seq 1 100); do
 done
 curl -fsS "$BASE/health" >/dev/null || { echo "服务没起来，日志：" >&2; tail -40 "$DATA_DIR/server.log" >&2; exit 1; }
 
-json() { python3 -c 'import json,sys;d=json.load(sys.stdin);print(eval(sys.argv[1],{"d":d}))' "$1"; }
+# 表达式里可以直接用 d（解析后的 JSON）与 json 模块（例如 json.loads(d["content"])）。
+json() { python3 -c 'import json,sys;d=json.load(sys.stdin);print(eval(sys.argv[1],{"d":d,"json":json}))' "$1"; }
 
 # ---------- 审批日志 ----------
 say "审批日志"
@@ -134,19 +135,46 @@ if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
   curl -fsS "${AUTH[@]}" -X POST "$BASE/tools/hello_greet/call" -H 'content-type: application/json' \
     -d '{"arguments":{"name":"YG"}}' | grep -q 'YG' && ok "插件工具调用成功" || bad "插件工具调用失败"
 
-  # 页面动作：页面只能调用自己声明过、且 read_only = true 的工具。
+  # 页面动作：只读工具直接执行；会改动机器的工具走宿主界面两步确认。
   check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/hello/pages" \
-    | json 'd["pages"][0]["name"] == "overview" and d["pages"][0]["actions"] == ["hello_greet"]')" \
-    "True" "页面列表带 actions（hello_greet）"
+    | json 'd["pages"][0]["name"] == "overview" and d["pages"][0]["actions"] == ["hello_greet", "hello_counter"] and d["pages"][0]["confirm"] == ["hello_counter"]')" \
+    "True" "页面列表带 actions 与 confirm"
   check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_greet" \
     -H 'content-type: application/json' -d '{"args":{"name":"YG"}}' \
     | json 'd["ok"] is True and d["isError"] is False and d["page"] == "overview" and "YG" in d["content"]')" \
     "True" "页面动作调用只读工具返回内容"
   PAGE_ACTION_BAD=$(curl -sS -o "$DATA_DIR/page-action-bad.json" -w '%{http_code}' \
-    "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter" \
+    "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_nope" \
     -H 'content-type: application/json' -d '{}')
   check "$PAGE_ACTION_BAD/$(json '("没有声明动作" in str(d.get("error", "")))' <"$DATA_DIR/page-action-bad.json")" \
     "400/True" "未声明的页面动作返回 400"
+
+  # 非只读动作：首发 202 只发令牌，不执行（确认后 count 必须是 1，不是 2）。
+  PAGE_ACTION_202=$(curl -sS -o "$DATA_DIR/page-action-202.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter" \
+    -H 'content-type: application/json' -d '{"args":{}}')
+  AID=$(json 'd["approvalId"]' <"$DATA_DIR/page-action-202.json")
+  check "$PAGE_ACTION_202/$(json 'd.get("needsApproval") is True and isinstance(d.get("approvalId"), str) and d.get("expiresInSec") == 120' <"$DATA_DIR/page-action-202.json")" \
+    "202/True" "非只读动作返回 202 + approvalId（未执行）"
+  PAGE_ACTION_CONFIRM=$(curl -sS -o "$DATA_DIR/page-action-confirm.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter/confirm" \
+    -H 'content-type: application/json' -d "{\"approvalId\":\"$AID\",\"approve\":true}")
+  check "$PAGE_ACTION_CONFIRM/$(json 'd.get("ok") is True and d.get("display", {}).get("count") == 1' <"$DATA_DIR/page-action-confirm.json")" \
+    "200/True" "confirm 允许后执行，且 202 确实没执行过"
+  PAGE_ACTION_REPLAY=$(curl -sS -o "$DATA_DIR/page-action-replay.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter/confirm" \
+    -H 'content-type: application/json' -d "{\"approvalId\":\"$AID\",\"approve\":true}")
+  check "$PAGE_ACTION_REPLAY/$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("code"))' <"$DATA_DIR/page-action-replay.json")" \
+    "400/bad_request" "同一令牌重放返回 400"
+
+  # 取消：回 {ok:false,cancelled:true}，工具不执行（count 仍为 1）。
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter" \
+    -H 'content-type: application/json' -d '{"args":{}}' >"$DATA_DIR/page-action-cancel-202.json"
+  CANCEL_AID=$(json 'd["approvalId"]' <"$DATA_DIR/page-action-cancel-202.json")
+  check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter/confirm" \
+    -H 'content-type: application/json' -d "{\"approvalId\":\"$CANCEL_AID\",\"approve\":false}" \
+    | json 'd.get("ok") is False and d.get("cancelled") is True')" \
+    "True" "confirm 取消返回 cancelled:true（不执行）"
 
   # 会话归属：mock 回合里调 hello_greet（插件内部 host_call("log")），
   # 这些行必须记到触发它的那一轮会话上，而不是恒为 NULL。
