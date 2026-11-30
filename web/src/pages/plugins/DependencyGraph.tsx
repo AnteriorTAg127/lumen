@@ -1,6 +1,6 @@
 /** 「依赖关系」卡片：把 `GET /api/plugins/graph` 的 nodes / edges / cycles / missing 摊成一张 SVG。 */
-import { AlertTriangle, GitBranch, Loader2 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Download, GitBranch, Loader2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../lib/api';
 import { errorMessage } from '../../components/settings/common';
 import type { PluginGraph } from '../../lib/types';
@@ -121,11 +121,16 @@ function layout(graph: PluginGraph): Layout {
 }
 
 /** 一张图摊平：节点方块 + 箭头；环上的节点和边用危险色。 */
-function GraphCanvas({ graph, selectedId, onSelect }: { graph: PluginGraph; selectedId: string; onSelect: (id: string) => void }) {
+function GraphCanvas({ graph, selectedId, onSelect, svgRef }: {
+  graph: PluginGraph;
+  selectedId: string;
+  onSelect: (id: string) => void;
+  svgRef: React.RefObject<SVGSVGElement>;
+}) {
   const shape = useMemo(() => layout(graph), [graph]);
   return (
     <div className="plugins-graph-canvas">
-      <svg role="img" aria-label="插件依赖图" viewBox={`0 0 ${shape.width} ${shape.height}`} width={shape.width} height={shape.height}>
+      <svg ref={svgRef} role="img" aria-label="插件依赖图" viewBox={`0 0 ${shape.width} ${shape.height}`} width={shape.width} height={shape.height}>
         <defs>
           <marker id="plugins-graph-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path className="plugins-graph-head" d="M 0 0 L 10 5 L 0 10 z" />
@@ -166,6 +171,53 @@ function GraphCanvas({ graph, selectedId, onSelect }: { graph: PluginGraph; sele
   );
 }
 
+/**
+ * 导出这张图的独立 SVG：把页面样式收成一份内联 `<style>`，去掉交互属性。
+ *
+ * 为什么要重写而不是直接 `outerHTML`：页面里的颜色来自 CSS 变量与类选择器，
+ * 离开文档就全丢；`role/tabIndex/onClick` 这些交互属性在静态图里也没意义。
+ * 颜色写死成与界面一致的一组（深色底），保证拿到的文件在浏览器、GitHub、Inkscape 里都像样。
+ */
+const SVG_STYLE = [
+  '.bg{fill:#0d1117}',
+  '.plugins-graph-edge{fill:none;stroke:#4b5563;stroke-width:1.4}',
+  '.plugins-graph-edge.is-cycle{stroke:#ef4444;stroke-dasharray:5 4}',
+  '.plugins-graph-head{fill:#4b5563}',
+  '.plugins-graph-head.is-danger{fill:#ef4444}',
+  '.plugins-graph-node rect{fill:#151a21;stroke:#2b3440;stroke-width:1.2}',
+  '.plugins-graph-node text{fill:#e6edf3;font:12px ui-monospace,SFMono-Regular,Menlo,monospace}',
+  '.plugins-graph-node.is-cycle rect{stroke:#ef4444}',
+  '.plugins-graph-node.is-active rect{stroke:#4f9cf9;stroke-width:2}',
+  '.plugins-graph-node-mark{fill:#ef4444}',
+].join('');
+
+function standaloneSvg(source: SVGSVGElement): string {
+  const clone = source.cloneNode(true) as SVGSVGElement;
+  const viewBox = clone.getAttribute('viewBox') ?? '';
+  const [, , width = '0', height = '0'] = viewBox.split(/\s+/);
+  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  clone.setAttribute('width', width);
+  clone.setAttribute('height', height);
+  clone.removeAttribute('role');
+  clone.removeAttribute('aria-label');
+  for (const node of [...clone.querySelectorAll('[role=button]')]) {
+    node.removeAttribute('role');
+    node.removeAttribute('tabindex');
+    node.removeAttribute('aria-label');
+  }
+  const style = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+  style.textContent = SVG_STYLE;
+  const background = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+  background.setAttribute('class', 'bg');
+  background.setAttribute('x', '0');
+  background.setAttribute('y', '0');
+  background.setAttribute('width', width);
+  background.setAttribute('height', height);
+  clone.insertBefore(background, clone.firstChild);
+  clone.insertBefore(style, clone.firstChild);
+  return `<?xml version="1.0" encoding="UTF-8"?>\n${new XMLSerializer().serializeToString(clone)}`;
+}
+
 export function DependencyGraph({ selectedId, onSelect, refreshToken }: {
   selectedId: string;
   onSelect: (id: string) => void;
@@ -173,6 +225,8 @@ export function DependencyGraph({ selectedId, onSelect, refreshToken }: {
   refreshToken: number;
 }) {
   const [graph, setGraph] = useState<PluginGraph>();
+  const svgRef = useRef<SVGSVGElement>(null);
+  const [exported, setExported] = useState('');
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -194,8 +248,31 @@ export function DependencyGraph({ selectedId, onSelect, refreshToken }: {
   return (
     <section className="plugins-card plugins-graph">
       <header className="plugins-card-head">
-        <h2><GitBranch size={14} /> 依赖关系</h2>
-        <p>一眼看清谁等谁。箭头指向「被依赖的插件」，按安装顺序从左往右排；环上的插件装不上，用红色标出来。</p>
+        <div>
+          <h2><GitBranch size={14} /> 依赖关系</h2>
+          <p>一眼看清谁等谁。箭头指向「被依赖的插件」，按安装顺序从左往右排；环上的插件装不上，用红色标出来。</p>
+        </div>
+        <div className="plugins-graph-actions">
+          {exported && <span className="plugins-graph-exported" role="status">{exported}</span>}
+          <button type="button" className="plugins-button is-tiny" disabled={!graph || graph.nodes.length === 0}
+            title="导出为独立 SVG：带背景与配色，可直接放进文档或 issue"
+            onClick={() => {
+              const node = svgRef.current;
+              if (!node) return;
+              const svg = standaloneSvg(node);
+              const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+              const url = URL.createObjectURL(blob);
+              const link = document.createElement('a');
+              link.href = url;
+              link.download = `lumen-plugin-deps-${new Date().toISOString().slice(0, 10)}.svg`;
+              link.click();
+              setTimeout(() => URL.revokeObjectURL(url), 4000);
+              setExported('已导出 SVG');
+              setTimeout(() => setExported(''), 3000);
+            }}>
+            <Download size={12} /> 导出 SVG
+          </button>
+        </div>
       </header>
       {error ? <p className="plugins-banner is-error"><AlertTriangle size={13} /><span>{error}</span></p> : null}
       {!graph ? (
@@ -206,7 +283,7 @@ export function DependencyGraph({ selectedId, onSelect, refreshToken }: {
         <p className="plugins-empty-line">没有声明依赖。</p>
       ) : (
         <div className="plugins-graph-body">
-          <GraphCanvas graph={graph} selectedId={selectedId} onSelect={onSelect} />
+          <GraphCanvas graph={graph} selectedId={selectedId} onSelect={onSelect} svgRef={svgRef} />
           <aside className="plugins-graph-notes">
             <p className="plugins-graph-summary">
               {graph.nodes.length} 个节点 · {graph.edges.length} 条边 · 可排 {graph.order.length} 个

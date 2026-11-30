@@ -28,6 +28,8 @@ check() { if [[ "$1" == "$2" ]]; then ok "$3"; else bad "$3（期望 $2，实际
 [[ -x "$BIN" ]] || { echo "找不到可执行文件：$BIN（先 cargo build -p lumen-server）" >&2; exit 1; }
 
 export LUMEN_DATA_DIR="$DATA_DIR" LUMEN_PORT="$PORT" LUMEN_HOST=127.0.0.1
+# 台账落库按秒跑，冒烟里才等得起（真机默认 60 秒）。
+export LUMEN_STATS_FLUSH_SECS=1
 [[ -n "$TOKEN" ]] && export LUMEN_TOKEN="$TOKEN"
 "$BIN" >"$DATA_DIR/server.log" 2>&1 &
 PID=$!
@@ -1566,6 +1568,22 @@ check "$(curl -sS "${AUTH[@]}" -X PUT "$BASE/plugins/kinddemo/config" -H 'conten
   "True" "dict 只收 JSON 对象（数组被拒）"
 
 AUDIT_TOTAL=$("$BIN" audit --total --data-dir "$DATA_DIR" 2>/dev/null)
+# —— 数据目录独占 + 两段式台账 ——
+LOCK_JSON=$(cat "$DATA_DIR/lumen.lock" 2>/dev/null || true)
+check "$(printf '%s' "$LOCK_JSON" | json 'd["pid"] > 0 and len(d["instance"]) == 12 and "." in d["heartbeatAt"]')" "True" "数据目录锁记录了 pid / instance / heartbeatAt"
+set +e
+LUMEN_DATA_DIR="$DATA_DIR" LUMEN_PORT=7845 LUMEN_HOST=127.0.0.1 "$BIN" >"$DATA_DIR/second.log" 2>&1
+SECOND_STATUS=$?
+set -e
+check "$SECOND_STATUS" "3" "同一个数据目录起第二个宿主被拒（退出码 3）"
+check "$(grep -c '数据目录已有宿主在跑' "$DATA_DIR/second.log")" "1" "被拒时说明是谁在跑"
+check "$(grep -c 'LUMEN_ALLOW_MULTI=1' "$DATA_DIR/second.log")" "1" "被拒时给了并行跑的办法"
+# 台账：上面对 hello_greet 至少调过一次，flush 周期 1 秒，等两轮再看按天表。
+sleep 2.5
+HISTORY=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/hello/stats/history?days=7")
+check "$(printf '%s' "$HISTORY" | json 'isinstance(d["rows"], list) and any(r["calls"] >= 1 for r in d["rows"])')" "True" "按天台账落库（calls ≥ 1）"
+check "$(printf '%s' "$HISTORY" | json 'all(isinstance(r["maxMs"], (int, float)) and r["maxMs"] >= 0 for r in d["rows"])')" "True" "按天台账带 maxMs（窗口最大值，不是差值）"
+
 check "$(printf '%s' "$AUDIT_TOTAL" | grep -q '^共 [0-9]* 条$' && echo True || echo False)" "True" "CLI audit --total 只打印总数"
 set +e
 "$BIN" audit --all --limit 2 --data-dir "$DATA_DIR" >/dev/null 2>&1

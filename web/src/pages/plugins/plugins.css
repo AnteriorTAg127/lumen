@@ -738,3 +738,17 @@
   color: var(--text-dim);
   font-weight: 500;
 }
+
+/* 依赖图卡片头：标题与动作用两端对齐（导出按钮不挤在说明文字下面）。 */
+.plugins-graph-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.plugins-graph-exported {
+  color: var(--text-dim);
+  font-size: 11px;
+  white-space: nowrap;
+}

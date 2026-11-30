@@ -1213,8 +1213,37 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('点环上节点 cycle_a 后左栏对应插件被选中（.plugins-item.is-active）',
         !!memory.activeSeen || activeName.includes('Cycle A'),
         '选中的是：' + (memory.activeSeen || activeName || '没有 .plugins-item.is-active'));
+
+      // —— ⑧ 导出 SVG：按钮在卡片头，图有节点时必须可用（没有节点时禁用才是对的）。
+      const exportButton = card ? [...card.querySelectorAll('header button')]
+        .find(node => ((node.textContent) || '').includes('导出 SVG')) : null;
+      add('依赖图卡片头有「导出 SVG」按钮且可用', !!exportButton && !exportButton.disabled,
+        exportButton ? (exportButton.disabled ? '按钮 disabled' : '可点') : '没找到按钮');
       return { checks };
     })()`,
+    // 导出是浏览器级行为：DOM 里只有一句「已导出 SVG」的提示，真正的证据是下载事件的建议文件名。
+    after: async ({ cdp, downloads, behaviorError }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const mark = downloads.length;
+      const deadline = Date.now() + 8000;
+      let download;
+      let clicked = false;
+      while (Date.now() < deadline) {
+        if (!clicked) {
+          try { clicked = (await clickButtonContaining(cdp, '导出 SVG')) === true; } catch { /* 下一轮再试 */ }
+        }
+        download = downloads.slice(mark).find(item => /^lumen-plugin-deps-.+\.svg$/.test(item.suggestedFilename ?? ''));
+        if (download) break;
+        await sleep(120);
+      }
+      const notice = !!download && await evaluate(cdp, "(document.body.innerText || '').includes('已导出 SVG')");
+      add('点「导出 SVG」触发浏览器下载（lumen-plugin-deps-*.svg）', !!download,
+        download
+          ? `${download.suggestedFilename}${notice ? ' · 页面提示「已导出 SVG」' : ''}`
+          : (behaviorError || (clicked ? '8 秒内没有 Browser.downloadWillBegin' : '没有可点的「导出 SVG」按钮')));
+      return checks;
+    },
   },
   {
     key: 'settings-plugins',
