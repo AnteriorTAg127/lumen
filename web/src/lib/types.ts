@@ -215,6 +215,34 @@ export interface PluginLogEntry {
 export interface PluginLogSession { id: string; title: string; count: number }
 
 /**
+ * `GET /api/plugins/{id}/logs/sessions` 的一行：一个会话在该插件日志里的汇总。
+ * `sessionId` 为空串表示「未归属回合」，这一组不会出现在 `sessions` 里，
+ * 而是由响应顶层的 `orphan` 给出。
+ */
+export interface PluginLogSessionSummary {
+  sessionId: string;
+  title: string;
+  total: number;
+  warn: number;
+  error: number;
+  firstAt: IsoUtc;
+  lastAt: IsoUtc;
+}
+
+/** 未归属回合的日志条数：加载期钩子、`sessionId` 为 NULL 的历史数据。 */
+export interface PluginLogOrphan { total: number; warn: number; error: number }
+
+/**
+ * `GET /api/plugins/{id}/logs/sessions`：会话汇总（最近活跃的在前，最多 20 个）
+ * + 未归属回合的一组。页面下拉与「只看异常」用它，不必再翻明细。
+ */
+export interface PluginLogSessionsView {
+  id: string;
+  sessions: PluginLogSessionSummary[];
+  orphan: PluginLogOrphan;
+}
+
+/**
  * `GET /api/plugins/{id}/logs`：`entries` 受 `limit` 限制，`total` 是当前筛选下的总量；
  * `sessions` 始终是该插件的全部会话（不受 `sessionId` 筛选影响）。
  */
@@ -725,10 +753,43 @@ export interface MarketRepo {
   reachable: boolean;
   plugins: number;
   error: string | null;
+  /** 索引带 ed25519 签名（只代表作者签过；不可达时为 false）。 */
+  signed: boolean;
+  /** 验签档位；没有签名或源不可达时为 null（老服务没有这个字段）。 */
+  trust: MarketTrust | null;
+  /** 索引 `generatedAt` 原文；读不到索引时为 null。 */
+  generatedAt: string | null;
+  /** 索引过期：生成时间距今 > 7 天，或缺失/解析不了。不可达的源固定为 false。 */
+  stale: boolean;
+  /** 索引里 `minLumen` 高于当前宿主版本的插件条数（本机装不动）。 */
+  entryIssues: number;
 }
 
 export interface MarketRepoList {
   repos: MarketRepo[];
+}
+
+/** 源健康巡检的汇总：服务端算好，前端/CLI 不各算一遍。 */
+export interface MarketHealthSummary {
+  /** 收藏源总数。 */
+  total: number;
+  /** 索引读得到的源数。 */
+  reachable: number;
+  /** 索引过期（或生成时间缺失/解析不了）的源数。 */
+  stale: number;
+  /** 可达但没签名的源数（坏源不重复计）。 */
+  unsigned: number;
+  /** 验签命中信任列表（active 或 retired）的源数。 */
+  trusted: number;
+}
+
+/** `GET /api/plugins/market/health`：一次巡检所有收藏源。 */
+export interface MarketHealth {
+  /** 巡检时间（UTC，毫秒精度 RFC3339）。 */
+  checkedAt: IsoUtc;
+  /** 逐个源的探测结果，顺序与收藏顺序一致。 */
+  repos: MarketRepo[];
+  summary: MarketHealthSummary;
 }
 
 export interface PluginConfigSaved {

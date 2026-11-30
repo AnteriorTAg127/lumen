@@ -1,8 +1,8 @@
-import { Download, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-react';
+import { Download, FolderSearch, RefreshCw, ShieldCheck, Trash2, Upload } from 'lucide-react';
 import type { CSSProperties } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { InstallOrderResult, Json, MarketEntry, MarketIndex, MarketPlan, MarketRepo, MarketSignature, PluginConfigDiff, PluginConfigField, PluginConfigKind, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import type { InstallOrderResult, Json, MarketEntry, MarketHealth, MarketIndex, MarketPlan, MarketRepo, MarketSignature, PluginConfigDiff, PluginConfigField, PluginConfigKind, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
 import { HookPayloadPanel, PAYLOAD_SOURCE_LABEL, useHookPayload } from '../../pages/plugins/HookPayload';
 import PluginConflictsPanel from './PluginConflictsPanel';
 import { ConfigDiffTable } from './ConfigDiffTable';
@@ -376,6 +376,10 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const [addBusy, setAddBusy] = useState(false);
   const [removeRepo, setRemoveRepo] = useState<MarketRepo>();
   const removeRepoAction = useSettingsAction();
+  /** 巡检结果：只活在这个组件里（不写 localStorage），重开面板即重新点。 */
+  const [health, setHealth] = useState<MarketHealth>();
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [healthError, setHealthError] = useState('');
   const picker = useRef<HTMLDetailsElement>(null);
   const booted = useRef(false);
   // 仓库级签名状态：enforced 表示设置里填了信任公钥，此时未通过就不能装
@@ -402,6 +406,14 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
     if (picker.current) picker.current.open = false;
     setRepo(url);
     void readIndex(url);
+  };
+
+  /** 巡检全部收藏源：一次请求拿回逐源健康 + 服务端汇总（前端不重算口径）。 */
+  const runHealth = async () => {
+    setHealthLoading(true); setHealthError('');
+    try { setHealth(await api.marketHealth()); }
+    catch (cause) { setHealth(undefined); setHealthError(errorMessage(cause)); }
+    finally { setHealthLoading(false); }
   };
 
   /** 首次进面板：先拿收藏列表，再选「上次用的源」；上次是临时地址也读一次，但不自动收藏。 */
@@ -569,12 +581,42 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
         </details>
         <button type="button" className="button secondary" onClick={() => { setAddUrl(''); setAddError(''); setAddOpen(true); }}>+ 添加仓库</button>
         {selectedRepo && <button type="button" className="button secondary" onClick={() => { removeRepoAction.clear(); setRemoveRepo(selectedRepo); }}>移除</button>}
+        <button type="button" className="button secondary" disabled={healthLoading} onClick={() => void runHealth()}>
+          <ShieldCheck size={14}/> {healthLoading ? '巡检中…' : '巡检全部'}
+        </button>
         <button type="button" className="button secondary" disabled={loading} onClick={() => void load()}>{loading ? '读取中…' : '读取索引'}</button>
         <button type="button" className="button secondary" disabled={loading || !repo.trim()} onClick={() => void previewOrder()}>预览安装顺序</button>
       </div>
     </div>
     {error && <div className="error-label settings-feedback" role="alert">{error}</div>}
     {notice && <div className="settings-status settings-feedback" role="status">{notice}</div>}
+    {healthError && <div className="error-label settings-feedback" role="alert">巡检失败：{healthError}</div>}
+    {health && <div className="plugin-market-health">
+      <div className="plugin-market-health-head">
+        <strong>源健康巡检</strong>
+        <small>巡检于 {formatTime(health.checkedAt)}</small>
+      </div>
+      <p className="plugin-market-health-summary">
+        {health.summary.reachable}/{health.summary.total} 可达 · {health.summary.stale} 个索引过期 · {health.summary.unsigned} 个未签名
+      </p>
+      {health.repos.length === 0
+        ? <p className="settings-help">还没有收藏的插件源。</p>
+        : <ul className="plugin-market-health-list">
+            {health.repos.map(item => <li key={item.url} className={item.reachable ? '' : 'is-bad'}>
+              <span className={`plugin-market-dot${item.reachable ? '' : ' is-bad'}`} aria-hidden="true" title={item.reachable ? '索引可读' : item.error ?? '不可达'}/>
+              <span className="plugin-market-health-name">{item.name}</span>
+              <small className="plugin-market-health-count">{item.plugins} 个插件</small>
+              <span className={`settings-tag${probeTagClass(item)}`} title={probeTitle(item)}>{probeLabel(item)}</span>
+              <small className={`plugin-market-health-when${item.stale ? ' is-stale' : ''}`}>
+                {item.generatedAt ? `生成于 ${formatTime(item.generatedAt)}` : '没有生成时间'}
+                {item.stale && ' · 索引已过期'}
+              </small>
+              {item.entryIssues > 0 && <small className="plugin-market-health-issues" title="这些插件的 minLumen 高于当前 Lumen，装上也加载不了">{item.entryIssues} 条要求更高的 Lumen</small>}
+              {item.error && <small className="plugin-market-health-error">{item.error}</small>}
+              <button type="button" className="button secondary" disabled={healthLoading} onClick={() => selectRepo(item.url)}>{item.url === repo ? '重新读取' : '选用'}</button>
+            </li>)}
+          </ul>}
+    </div>}
     {index && <div className="plugin-market-body">
       <p className="settings-help">{index.name} · 生成于 {formatTime(index.generatedAt)} · {index.plugins.length} 个插件 · 当前 Lumen {index.currentVersion}</p>
       <p className="plugin-market-signature">
@@ -989,6 +1031,39 @@ export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: 
       description={`把「${name}」的配置恢复到 ${formatTime(restoring.savedAt)} 那一版？当前值会被覆盖；覆盖前的值也会留成一条历史，随时能再退回来。`}
       action={rollback} onClose={() => setRestoring(undefined)} onConfirm={restore}/>}
   </>;
+}
+
+/**
+ * 巡检行用的轻量映射：探针只有 `signed` + `trust`（没有 `SignatureVerdict` 的 label/detail），
+ * 这里把它翻成与 `signatureLabel` 同一套语义，免得两处对「可信」给不同说法。
+ */
+function probeLabel(repo: MarketRepo): string {
+  if (!repo.reachable) return '签名未知';
+  if (!repo.signed) return '未签名';
+  switch (repo.trust) {
+    case 'active': return '已签名 · 可信';
+    case 'retired': return '已签名 · 旧密钥';
+    case 'untrusted': return '签名不可信';
+    default: return '已签名 · 未强制校验';
+  }
+}
+
+/** 与 `signatureTagClass` 同语义：可信中性，不可信/未强制校验 warn。 */
+function probeTagClass(repo: MarketRepo): string {
+  if (!repo.reachable || !repo.signed) return '';
+  return repo.trust === 'active' || repo.trust === 'retired' ? '' : ' warn';
+}
+
+/** 胶囊的悬浮说明：档位含义 + 该怎么修。 */
+function probeTitle(repo: MarketRepo): string {
+  if (!repo.reachable) return repo.error ?? '索引不可读，签名状态未知';
+  if (!repo.signed) return '索引没有签名（信任列表为空时仍可安装）';
+  switch (repo.trust) {
+    case 'active': return '已签名且通过信任校验（active）';
+    case 'retired': return '旧密钥签名（retired）：能装，但建议作者用新密钥重签';
+    case 'untrusted': return '签名 keyId 不在信任列表里（untrusted），安装会被拒绝';
+    default: return '已签名，但信任列表为空、未强制校验（unverified）';
+  }
 }
 
 /** 胶囊配色：可信为中性，不可信/未强制校验用 warn。 */

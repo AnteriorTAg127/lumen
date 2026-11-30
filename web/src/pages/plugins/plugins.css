@@ -426,6 +426,33 @@
   color: var(--text); font: 11.5px/1.4 var(--sans);
 }
 .plugin-logs-session-pick select:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: 1px; }
+.plugin-logs-sessions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.plugin-logs-chips { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.plugin-logs-chip {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 0 9px;
+  border: 1px dashed var(--line); border-radius: 999px; background: transparent;
+  color: var(--muted); font-size: 11.5px; font-weight: 520;
+}
+.plugin-logs-chip:hover { color: var(--text); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); }
+.plugin-logs-chip[data-active='true'] {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
+  background: color-mix(in srgb, var(--accent) 11%, var(--surface));
+  color: var(--accent);
+}
+.plugin-logs-links {
+  display: inline-flex; flex-wrap: wrap; align-items: center; gap: 9px;
+  margin-left: 4px; font-size: 11px; font-weight: 500; letter-spacing: 0;
+}
+.plugin-logs-link {
+  padding: 0; border: 0; background: none; color: var(--accent);
+  font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
+}
+.plugin-logs-link:hover { color: var(--text); }
+.plugin-logs-link:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  outline-offset: 2px; border-radius: 3px;
+}
 .plugin-logs-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
 .plugin-logs-list {
   display: grid; gap: 0; margin: 0; padding: 0; list-style: none;

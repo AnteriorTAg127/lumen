@@ -254,6 +254,72 @@ async fn session_filter_and_summary_are_exposed_over_http() {
 }
 
 #[tokio::test]
+async fn session_summaries_expose_counts_orphan_and_title_fallback() {
+    let (_dir, store, app) = fixture_with_store().await;
+    let mut session = Session::new("汇总会话");
+    session.id = "s_summary_1234567890".into();
+    store.create_session(session).await.unwrap();
+
+    for (level, message, at) in [
+        ("info", "这一轮开始", "2026-11-30T08:04:00.000Z"),
+        ("warn", "这一轮警告", "2026-11-30T08:05:00.000Z"),
+        ("error", "这一轮错误", "2026-11-30T08:06:00.000Z"),
+    ] {
+        store
+            .insert_plugin_log(
+                PluginLogEntry::new("demo", level, message)
+                    .at(at)
+                    .session("s_summary_1234567890"),
+            )
+            .await
+            .unwrap();
+    }
+    // 会话不在 sessions 表里：标题回落 id 前 12 位。
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "info", "没登记标题的回合")
+                .at("2026-11-30T08:07:00.000Z")
+                .session("s_orphan_abcdefghijk"),
+        )
+        .await
+        .unwrap();
+
+    let (status, body) = send(&app, "GET", "/api/plugins/demo/logs/sessions").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], "demo", "{body}");
+    let sessions = body["sessions"].as_array().expect("sessions 是数组");
+    assert_eq!(sessions.len(), 2, "未归属不占会话位: {body}");
+    // 最近活跃（08:07）的会话在前。
+    assert_eq!(sessions[0]["sessionId"], "s_orphan_abcdefghijk", "{body}");
+    assert_eq!(
+        sessions[0]["title"], "s_orphan_abc",
+        "无标题回落到 id 前 12 位"
+    );
+    assert_eq!(sessions[0]["total"], 1, "{body}");
+    assert_eq!(sessions[0]["warn"], 0, "{body}");
+    assert_eq!(sessions[0]["error"], 0, "{body}");
+    assert_eq!(sessions[0]["firstAt"], "2026-11-30T08:07:00.000Z");
+    assert_eq!(sessions[0]["lastAt"], "2026-11-30T08:07:00.000Z");
+
+    assert_eq!(sessions[1]["sessionId"], "s_summary_1234567890", "{body}");
+    assert_eq!(sessions[1]["title"], "汇总会话", "标题来自 sessions 表");
+    assert_eq!(sessions[1]["total"], 3, "{body}");
+    assert_eq!(sessions[1]["warn"], 1, "{body}");
+    assert_eq!(sessions[1]["error"], 1, "{body}");
+    assert_eq!(sessions[1]["firstAt"], "2026-11-30T08:04:00.000Z");
+    assert_eq!(sessions[1]["lastAt"], "2026-11-30T08:06:00.000Z");
+
+    // fixture 里 demo 还有 3 条没有 sessionId 的日志，全部归到 orphan。
+    assert_eq!(body["orphan"]["total"], 3, "{body}");
+    assert_eq!(body["orphan"]["warn"], 1, "{body}");
+    assert_eq!(body["orphan"]["error"], 1, "{body}");
+
+    // 插件不存在时 404，和 /logs 一致。
+    let (status, body) = send(&app, "GET", "/api/plugins/nope/logs/sessions").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
 async fn unknown_plugin_is_404_for_list_and_clear() {
     let (_dir, app) = fixture().await;
 

@@ -98,6 +98,18 @@ pub struct PluginLogSession {
     pub count: i64,
 }
 
+/// 一个会话的汇总：总数 + warn/error 条数 + 首末时间。
+/// `session_id` 为空串表示「未归属回合」（加载期钩子、`session_id IS NULL` 的历史日志）。
+pub struct PluginLogSessionSummary {
+    pub session_id: String,
+    pub title: String,
+    pub total: i64,
+    pub warn: i64,
+    pub error: i64,
+    pub first_at: String,
+    pub last_at: String,
+}
+
 impl Store {
     pub async fn insert_plugin_log(&self, entry: PluginLogEntry) -> Result<PluginLogEntry>;
     pub async fn list_plugin_logs(&self, plugin_id: &str, limit: i64) -> Result<Vec<PluginLogEntry>>;
@@ -117,6 +129,14 @@ impl Store {
     /// 会话汇总：按最近一条日志倒序，`LEFT JOIN sessions` 取标题，
     /// 标题缺失时回落 id 前 12 个字符；最多 20 条。
     pub async fn plugin_log_sessions(&self, plugin_id: &str) -> Result<Vec<PluginLogSession>>;
+    /// 会话汇总（`GROUP BY session_id` + `LEFT JOIN sessions`）：总数、warn/error、
+    /// 首末时间；`limit` 默认 20、夹到 1–50；未归属回合合成一条 `"(未归属回合)"`、
+    /// `session_id` 为空串，排在最后。
+    pub async fn plugin_log_session_summaries(
+        &self,
+        plugin_id: &str,
+        limit: i64,
+    ) -> Result<Vec<PluginLogSessionSummary>>;
     pub async fn prune_plugin_logs(&self, keep_per_plugin: i64) -> Result<usize>;
     pub async fn clear_plugin_logs(&self, plugin_id: &str) -> Result<usize>;
     pub async fn plugin_log_counts(&self) -> Result<BTreeMap<String, usize>>;
@@ -140,9 +160,10 @@ impl Store {
 | --- | --- | --- |
 | 查询 | `GET /api/plugins/{id}/logs?limit=&sessionId=` | `{id, entries, total, sessions}`；`limit` 默认 200、夹到 1–500；`total` 是当前筛选下的总量；`sessionId` 空串等于不筛；`sessions` 是该插件出现过的会话（最多 20 条），不受筛选影响 |
 | 清空 | `DELETE /api/plugins/{id}/logs` | `{id, removed}`；删了不补写（没有按会话删的入口） |
+| 会话汇总 | `GET /api/plugins/{id}/logs/sessions` | `{id, sessions:[{sessionId, title, total, warn, error, firstAt, lastAt}], orphan:{total, warn, error}}`；`sessions` 按最近活跃倒序、最多 20 个；未归属回合（`sessionId` 为 `NULL`）不占会话位，归到 `orphan` |
 | 汇总 | `GET /api/plugins/log-counts?sessionId=` | `{counts:{pluginId:n}}`，没有日志的插件不出现；带 `sessionId` 时只数该会话 |
 | 终端 | `lumen plugin logs <id> [--limit N] [--json] [--clear] [--session ID]` | 与接口同一份数据；`--session` 只读那一轮；`--clear` 清空并打印条数 |
-| 页面 | 插件详情 →「日志」卡（`web/src/pages/plugins/PluginLogs.tsx`） | 全部 / 警告 / 错误 三档筛选 + 会话下拉；每行末尾显示会话标题（无标题显示 id 前 12 位，加载期显示 `-`，`title` 挂完整 id） |
+| 页面 | 插件详情 →「日志」卡（`web/src/pages/plugins/PluginLogs.tsx`） | 全部 / 警告 / 错误 三档筛选 + 会话下拉（值来自 `/logs/sessions`）+「全部会话 / 只看异常」范围 chip；选中会话后卡头出现「打开会话 / 看这轮的轨迹 / 复制会话 id」；每行末尾显示会话标题（截到 18 字符，`title` 挂 `标题 · 完整 id`；无标题回落 id 前 12 位，加载期显示 `-`） |
 
 字段形状见 [`docs/API.md`](../API.md) 的「插件运行日志」表。CLI 输出形如：
 
@@ -153,11 +174,67 @@ hello 的日志（显示 1 / 共 1 条，新 → 旧）
 2026-11-30T08:01:02.123Z  探索 Lumen    warn   hello：kv 写入被拒：value 超过 64 KB 上限
 ```
 
+## 按会话看日志
+
+`session_id` 只回答「这条日志属于哪一轮」，不回答「哪一轮出过事」。下面的聚合把会话变成
+可直接行动的信息：每个会话多少条、其中多少 `warn`/`error`、从什么时候开始、最后一条在什么时候。
+
+### 接口
+
+`GET /api/plugins/{id}/logs/sessions`（存储层 `Store::plugin_log_session_summaries`）：
+
+```json
+{
+  "id": "hello",
+  "sessions": [
+    {
+      "sessionId": "s_demo1234567890",
+      "title": "探索 Lumen",
+      "total": 4,
+      "warn": 1,
+      "error": 1,
+      "firstAt": "2026-11-30T08:00:00.000Z",
+      "lastAt": "2026-11-30T08:40:00.000Z"
+    }
+  ],
+  "orphan": { "total": 2, "warn": 0, "error": 1 }
+}
+```
+
+口径：
+
+- 一条 SQL 完成：`GROUP BY COALESCE(session_id, '')` + `LEFT JOIN sessions` 取标题，
+  `warn`/`error` 用 `SUM(CASE WHEN level = … THEN 1 ELSE 0 END)`，`MIN(at)`/`MAX(at)` 给首末时间；
+- 按 `MAX(at) DESC` 排，最多 20 个会话（`limit` 允许 1–50）；`title` 缺失时回落 id 前 12 个字符；
+- `session_id` 为 `NULL` 或空串的日志（加载期钩子、历史数据）合成「未归属回合」一组，
+  `sessionId` 为空串、标题固定 `(未归属回合)`，**排在最后**；接口把它拆出来放进 `orphan`，
+  `sessions` 里不会出现空 id；
+- 插件不存在时 404，和 `/logs` 一致——空汇总会被误读成「它从来没打过日志」。
+
+### 页面
+
+「日志」卡顶部一行是会话下拉 + 范围 chip：
+
+- 下拉的每一项来自上面的 `sessions`，显示 `标题（总数 · 异常 n）`；`全部会话` 是空值（不筛）；
+- `只看异常` 把下拉收窄到 `warn + error > 0` 的会话（当前选中的会话若没有异常会被清掉）；
+- 选中某个会话后，卡头出现三个出口：`打开会话` → `/?session=<id>`、`看这轮的轨迹` →
+  `/traces?session=<id>`、`复制会话 id`（Clipboard API 不可用时退回临时 `textarea`）。
+  跳转沿用 `history.pushState` + `PopStateEvent('popstate')`，由 App 的 `getPage()` 接管；
+- 行尾会话列显示标题（超过 18 字符截断），`title` 属性是 `标题 · 完整 id`；未归属的行显示 `-`；
+- 顶部提示会补一句「另有 N 条未归属回合的日志（M 条异常）」，这些行只在「全部会话」下出现；
+- 加载态 / 空态沿用原来的两行提示，没有新增 spinner 或骨架屏。
+
+涉及文件：`crates/lumen-store/src/plugin_logs.rs`、`crates/lumen-api/src/routes/plugins.rs`、
+`web/src/pages/plugins/PluginLogs.tsx`、`web/src/pages/plugins/plugins.css`、
+`web/src/lib/{types,api,mock}.ts`。
+
 ## 6. 测试与冒烟
 
 - `crates/lumen-store/tests/plugin_logs.rs`：写入与读取顺序、`limit` 夹取、每插件 2000 上限裁剪、
   `clear` 只清自己、`prune` + `counts`；按会话筛（含空白=不筛、未知会话为 0）；
   会话汇总（`sessions` 标题 join、无标题回落 id 前 12 位、按最近活跃倒序）；
+  按会话汇总（`summarizes_session_totals_and_recency`：多会话分组合计、warn/error 计数、按最近时间排序、
+  `limit` 生效；`summarizes_null_sessions_as_trailing_orphan`：`NULL`/空串归到「未归属回合」且排最后）；
 - `crates/lumen-plugins/tests/host.rs::log_host_call_persists_a_row`：跑一个转发参数的 WAT 插件，
   验证等级归一（`WARN` → `warn`、`fatal` → `info`）与 2500 字中文消息截到 2000 字符；
   `call_tool_in_attributes_logs_to_the_session`：`call_tool_in(..., Some("s_demo"))` 落的行
@@ -165,9 +242,13 @@ hello 的日志（显示 1 / 共 1 条，新 → 旧）
   下一次调用不会串用上一次的会话；
 - `crates/lumen-api/tests/plugin_logs.rs`：列表 / 清空 / 汇总的形状，未知插件 404；
   `?sessionId=` 过滤、`sessions` 形状（标题 join + 回落）、`log-counts?sessionId=`；
+  `/logs/sessions` 的形状（`sessionId`/`title`/`total`/`warn`/`error`/首末时间、未归属进 `orphan`、
+  标题回落、未知插件 404）；
 - `scripts/smoke.sh` 的「工具与插件」段：跑一轮带 `hello_greet` 的 mock 回合 →
   `/plugins/hello/logs?sessionId=<会话>` 至少一条且 `sessionId` 对得上 → `log-counts?sessionId=`
-  只数该会话、未知会话为空 → `lumen plugin logs hello --session <id>` 输出含会话短 id；
+  只数该会话、未知会话为空 → `lumen plugin logs hello --session <id>` 输出含会话短 id →
+  `/plugins/hello/logs/sessions` 至少有一个会话且 `total > 0`、所有会话与 `orphan` 都满足
+  `warn + error <= total`；
   后面的「插件日志」段仍覆盖 `logdemo` 的落库、汇总、CLI 与清空。
 
 ## 7. 已知边界

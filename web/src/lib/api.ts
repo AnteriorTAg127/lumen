@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView,
+  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView,
   Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -258,6 +258,8 @@ export const api = {
   marketIndex: (repo: string) => via(() => get<MarketIndex>(`/plugins/market?repo=${encodeURIComponent(repo)}`), () => mock.marketIndex(repo)),
   /** 收藏的插件源 + 每个源的实时可达性；坏源只带错误，不影响整份列表。 */
   marketRepos: () => via(() => get<MarketRepoList>('/plugins/market/repos'), mock.marketRepos),
+  /** 一次巡检所有收藏源：可达性 + 签名档位 + 索引新鲜度；summary 由服务端汇总。 */
+  marketHealth: () => via(() => get<MarketHealth>('/plugins/market/health'), mock.marketHealth),
   /** `withDependencies` 为 true 时后端会先算计划，把缺的依赖按顺序一起装。 */
   marketInstall: (repo: string, id: string, upgrade = false, withDependencies = false) => via(
     () => post<MarketInstallResult>('/plugins/market/install', { repo, id, upgrade, withDependencies }),
@@ -296,6 +298,14 @@ export const api = {
   ),
   /** 清空该插件的日志；删了不补写，所以界面上要二次确认。 */
   clearPluginLogs: (id: string) => via(() => del<PluginLogCleared>(`/plugins/${segment(id)}/logs`), () => mock.clearPluginLogs(id)),
+  /**
+   * 按会话汇总该插件的日志：`sessions` 最多 20 个、最近活跃的在前，`orphan` 是
+   * 未归属回合的总数。会话下拉与「只看异常」用它，不用再翻一遍明细。
+   */
+  pluginLogSessions: (id: string) => via(
+    () => get<PluginLogSessionsView>(`/plugins/${segment(id)}/logs/sessions`),
+    () => mock.pluginLogSessions(id),
+  ),
   /** 一次拿到全部插件的日志条数（列表卡上的小徽标用）。 */
   pluginLogCounts: () => via(() => get<PluginLogCounts>('/plugins/log-counts'), mock.pluginLogCounts),
   exportPlugins: (secrets = false) => via(() => get<PluginBundle>(`/plugins/export${secrets ? '?secrets=true' : ''}`), () => mock.exportPlugins(secrets)),

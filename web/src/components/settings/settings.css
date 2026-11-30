@@ -199,6 +199,20 @@
 .plugin-market-plan-order li.is-target { font-weight: 600; }
 .plugin-market-plan-order code { padding: 1px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface-2); }
 .plugin-market-plan-order small { flex-basis: 100%; }
+/* 源健康巡检：一次看清所有收藏源（可达 / 签名 / 新鲜度），一行一个源 */
+.plugin-market-health { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
+.plugin-market-health-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.plugin-market-health-head small { margin: 0; color: var(--text-muted); font-size: 11.5px; }
+.plugin-market-health-summary { margin: 0; width: fit-content; padding: 3px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); font-size: 12.5px; color: var(--text); font-variant-numeric: tabular-nums; }
+.plugin-market-health-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.plugin-market-health-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: 12.5px; }
+.plugin-market-health-list li.is-bad { border-color: color-mix(in srgb, var(--danger, #e4798b) 40%, var(--line)); }
+.plugin-market-health-name { font-weight: 600; }
+.plugin-market-health-count, .plugin-market-health-when { color: var(--text-muted); }
+.plugin-market-health-when.is-stale { color: var(--warn, #d08a3a); font-weight: 600; }
+.plugin-market-health-issues { color: var(--warn, #d08a3a); }
+.plugin-market-health-error { flex-basis: 100%; color: var(--danger, #e4798b); font-size: 11px; line-height: 1.35; }
+.plugin-market-health-list .button { margin-left: auto; padding: 3px 9px; font-size: 11.5px; }
 .settings-tag.warn { border-color: color-mix(in srgb, var(--warn, #d08a3a) 50%, var(--line)); color: var(--warn, #d08a3a); }
 
 /* 插件页面：sandbox iframe + postMessage 只读桥 */

@@ -17,7 +17,10 @@ use lumen_agent::AgentService;
 use lumen_api::AppState;
 use lumen_core::{config::AppConfig, ids};
 use lumen_mcp::McpManager;
-use lumen_plugins::{registry::RegistryIndex, PluginHost};
+use lumen_plugins::{
+    registry::{generate_signing_key, RegistryIndex},
+    PluginHost,
+};
 use lumen_store::Store;
 use lumen_tools::ToolRegistry;
 use serde_json::{json, Value};
@@ -133,4 +136,97 @@ async fn market_repos_lists_reachable_and_broken_repos() {
     assert_eq!(repos[1]["plugins"], 0, "{body}");
     let error = repos[1]["error"].as_str().expect("坏仓库必须带 error");
     assert!(error.contains("读取仓库索引失败"), "{error}");
+}
+
+/// 巡检报告：一个可达 + 一个不可达 → `total:2` / `reachable:1`。
+///
+/// 可达的那个索引是签过名的，但设置里没有信任公钥（默认不强制验签），
+/// 所以档位落在 `unverified`——与市场列表 `signature.trust` 同一套语义。
+#[tokio::test]
+async fn market_health_summarizes_reachability_and_trust() {
+    let (dir, app, repo) = fixture().await;
+    write_plugin(&repo, "hello", "0.1.0");
+    let (secret, _public) = generate_signing_key();
+    let mut index = RegistryIndex::build(&repo, Some("巡检仓库".into())).unwrap();
+    index.sign(&secret).unwrap();
+    index.write(&repo.join("index.json")).unwrap();
+
+    let missing = dir.0.join("missing-repo");
+    let repo_url = repo.display().to_string();
+    let missing_url = missing.display().to_string();
+    let (status, body) = send(
+        &app,
+        "PATCH",
+        "/api/settings",
+        json!({ "plugins": { "marketRepos": [repo_url, missing_url] } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = send(&app, "GET", "/api/plugins/market/health", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["checkedAt"].is_string(), "{body}");
+    assert_eq!(body["repos"].as_array().map(Vec::len), Some(2), "{body}");
+    // 签名但未强制验签：signed 为真、档位 unverified，不算进 unsigned，也不算 trusted。
+    assert_eq!(
+        body["summary"],
+        json!({ "total": 2, "reachable": 1, "stale": 0, "unsigned": 0, "trusted": 0 }),
+        "{body}"
+    );
+
+    let good = &body["repos"][0];
+    assert_eq!(good["reachable"], true, "{body}");
+    assert_eq!(good["plugins"], 1, "{body}");
+    assert_eq!(good["signed"], true, "{body}");
+    assert_eq!(good["trust"], "unverified", "{body}");
+    assert_eq!(good["stale"], false, "{body}");
+    assert_eq!(good["entryIssues"], 0, "{body}");
+    assert_eq!(good["error"], Value::Null, "{body}");
+    assert!(good["generatedAt"].is_string(), "{body}");
+
+    let bad = &body["repos"][1];
+    assert_eq!(bad["reachable"], false, "{body}");
+    assert_eq!(bad["plugins"], 0, "{body}");
+    assert_eq!(bad["signed"], false, "{body}");
+    assert_eq!(bad["trust"], Value::Null, "{body}");
+    assert_eq!(bad["stale"], false, "{body}");
+    assert_eq!(bad["generatedAt"], Value::Null, "{body}");
+    let error = bad["error"].as_str().expect("坏源必须带 error");
+    assert!(error.contains("读取仓库索引失败"), "{error}");
+}
+
+/// 过期索引：`generatedAt` 写成 2020 年 → `stale:true`，并计进 `summary.stale`。
+///
+/// 未签名的索引同时给出 `trust:null`（没有签名就没有档位）与 `unsigned:1`。
+#[tokio::test]
+async fn market_health_flags_stale_index() {
+    let (_dir, app, repo) = fixture().await;
+    write_plugin(&repo, "hello", "0.1.0");
+    let mut index = RegistryIndex::build(&repo, Some("过期仓库".into())).unwrap();
+    index.generated_at = "2020-01-01T00:00:00Z".into();
+    index.write(&repo.join("index.json")).unwrap();
+
+    let repo_url = repo.display().to_string();
+    let (status, body) = send(
+        &app,
+        "PATCH",
+        "/api/settings",
+        json!({ "plugins": { "marketRepos": [repo_url] } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = send(&app, "GET", "/api/plugins/market/health", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let probe = &body["repos"][0];
+    assert_eq!(probe["stale"], true, "{body}");
+    assert_eq!(probe["generatedAt"], "2020-01-01T00:00:00Z", "{body}");
+    assert_eq!(probe["signed"], false, "{body}");
+    assert_eq!(probe["trust"], Value::Null, "{body}");
+    assert_eq!(probe["reachable"], true, "{body}");
+    assert_eq!(
+        body["summary"],
+        json!({ "total": 1, "reachable": 1, "stale": 1, "unsigned": 1, "trusted": 0 }),
+        "{body}"
+    );
 }

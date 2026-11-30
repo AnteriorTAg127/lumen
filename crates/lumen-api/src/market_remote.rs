@@ -188,7 +188,16 @@ pub fn compatible(entry: &RegistryEntry) -> bool {
     }
 }
 
+/// 索引多久没重新生成就算过期（[`MarketRepoProbe::stale`]）。
+///
+/// 7 天是「作者还在维护」的经验线：市场索引是构建产物，超过一周没重签就没法
+/// 反映仓库里新增/下架的插件。用秒数存常量，`chrono::Duration` 不是 const 构造。
+const STALE_AFTER_DAYS: i64 = 7;
+
 /// 单个收藏仓库的探测结果（`GET /api/plugins/market/repos` 的条目）。
+///
+/// 前 6 个字段是 0.41 的老契约（顺序不变），后面 5 个是源健康巡检新增的：
+/// 签名档位、索引新鲜度、以及「这个源有多少插件本机装不动」。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MarketRepoProbe {
@@ -204,10 +213,34 @@ pub struct MarketRepoProbe {
     pub plugins: usize,
     /// 不可达原因（一句话）；可达时为 `null`。
     pub error: Option<String>,
+    /// 索引带 ed25519 签名（只代表作者签过，不代表可信）；不可达时为 `false`。
+    pub signed: bool,
+    /// 验签档位：`active` / `retired` / `untrusted` / `unverified`；没有签名（或读不到索引）时为 `None`。
+    pub trust: Option<String>,
+    /// 索引里的 `generatedAt` 原文；没写或读不到索引时为 `None`。
+    pub generated_at: Option<String>,
+    /// 索引是否过期：可达且 `generatedAt` 距今超过 [`STALE_AFTER_DAYS`] 天，或时间缺失/解析不了。
+    ///
+    /// 读不到索引时固定在 `false`——「源本身坏了」由 `reachable:false` + `error` 说，
+    /// 不要在同一行里再报一次「过期」。
+    pub stale: bool,
+    /// 索引里有多少条插件的 `minLumen` 高于当前宿主版本（市场里会显示「装不动」，这里只计数）。
+    pub entry_issues: usize,
 }
 
 /// 探测一个仓库的索引。失败不返回 Err，而是落成 `reachable:false` + `error`。
+///
+/// 不强制验签（信任列表按空处理）：调用方要按用户设置判档时用 [`probe_repo_with_trust`]。
 pub async fn probe_repo(repo: &str) -> MarketRepoProbe {
+    probe_repo_with_trust(repo, &[], &[]).await
+}
+
+/// 按给定信任列表探测一个仓库：`active_keys` 非空即强制验签，语义与市场列表/安装裁决一致。
+pub async fn probe_repo_with_trust(
+    repo: &str,
+    active_keys: &[String],
+    retired_keys: &[String],
+) -> MarketRepoProbe {
     let repo = repo.trim();
     let remote = is_remote(repo);
     let mut probe = MarketRepoProbe {
@@ -217,6 +250,11 @@ pub async fn probe_repo(repo: &str) -> MarketRepoProbe {
         reachable: false,
         plugins: 0,
         error: None,
+        signed: false,
+        trust: None,
+        generated_at: None,
+        stale: false,
+        entry_issues: 0,
     };
 
     let loaded = if remote {
@@ -232,21 +270,122 @@ pub async fn probe_repo(repo: &str) -> MarketRepoProbe {
             }
             probe.plugins = index.plugins.len();
             probe.reachable = true;
+
+            // 签名档位：与 `GET /market` 顶层 `signature.trust` 同一套判定，未签名时留 None。
+            let verdict =
+                lumen_plugins::registry::signature_verdict(&index, active_keys, retired_keys);
+            probe.signed = verdict.signed;
+            probe.trust = verdict.signed.then(|| verdict.trust_slug().to_string());
+
+            // 新鲜度：解析不了（含空串、非 RFC3339）也算过期，但要在 error 里说清楚为什么。
+            let generated = index.generated_at.trim();
+            probe.generated_at = (!generated.is_empty()).then(|| generated.to_string());
+            match lumen_core::time::parse_iso(generated) {
+                Some(at) => {
+                    let age = chrono::Utc::now().signed_duration_since(at);
+                    probe.stale = age > chrono::Duration::days(STALE_AFTER_DAYS);
+                }
+                None => {
+                    probe.stale = true;
+                    probe.error = Some(if generated.is_empty() {
+                        "索引没有写 generatedAt，无法判断是否过期（重新生成索引即可补上）".into()
+                    } else {
+                        format!(
+                            "索引的 generatedAt `{generated}` 不是 RFC3339 时间，无法判断是否过期"
+                        )
+                    });
+                }
+            }
+
+            // 「本机装不动」的条目数：minLumen 高于当前宿主版本，与市场条目的 compatible 同一口径。
+            probe.entry_issues = index
+                .plugins
+                .iter()
+                .filter(|entry| !compatible(entry))
+                .count();
         }
         Err(err) => probe.error = Some(format!("读取仓库索引失败：{}", err.err)),
     }
     probe
 }
 
-/// 并发探测多个仓库（最多 4 个并发），结果顺序与输入一致。
+/// 并发探测多个仓库（最多 4 个并发），结果顺序与输入一致（不强制验签）。
 pub async fn probe_repos(repos: &[String]) -> Vec<MarketRepoProbe> {
+    probe_repos_with_trust(repos, &[], &[]).await
+}
+
+/// 按给定信任列表并发探测多个仓库，语义同 [`probe_repo_with_trust`]。
+pub async fn probe_repos_with_trust(
+    repos: &[String],
+    active_keys: &[String],
+    retired_keys: &[String],
+) -> Vec<MarketRepoProbe> {
     use futures_util::stream::StreamExt;
 
     futures_util::stream::iter(repos.iter().cloned())
-        .map(|repo| async move { probe_repo(&repo).await })
+        .map(|repo| async move { probe_repo_with_trust(&repo, active_keys, retired_keys).await })
         .buffered(4)
         .collect()
         .await
+}
+
+/// 一次巡检的汇总（服务端算好再下发，前端与 CLI 不各算一遍）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketHealthSummary {
+    /// 收藏源总数。
+    pub total: usize,
+    /// 索引读得到的源数。
+    pub reachable: usize,
+    /// 索引过期（或生成时间缺失/解析不了）的源数。
+    pub stale: usize,
+    /// 可达但没签名的源数；坏源不重复计，免得把「不可达」再报一次「未签名」。
+    pub unsigned: usize,
+    /// 验签命中信任列表（`active` 或 `retired`）的源数。
+    pub trusted: usize,
+}
+
+impl MarketHealthSummary {
+    /// 从探测结果汇总；口径见各字段注释。
+    pub fn of(repos: &[MarketRepoProbe]) -> Self {
+        Self {
+            total: repos.len(),
+            reachable: repos.iter().filter(|probe| probe.reachable).count(),
+            stale: repos.iter().filter(|probe| probe.stale).count(),
+            unsigned: repos
+                .iter()
+                .filter(|probe| probe.reachable && !probe.signed)
+                .count(),
+            trusted: repos
+                .iter()
+                .filter(|probe| matches!(probe.trust.as_deref(), Some("active" | "retired")))
+                .count(),
+        }
+    }
+}
+
+/// `GET /api/plugins/market/health` 与 `lumen plugin market health --json` 的共同形状。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketHealthReport {
+    /// 巡检时间（UTC，毫秒精度 RFC3339）。
+    pub checked_at: String,
+    /// 逐个源的探测结果，顺序与设置里的收藏顺序一致。
+    pub repos: Vec<MarketRepoProbe>,
+    /// 服务端算好的汇总。
+    pub summary: MarketHealthSummary,
+}
+
+impl MarketHealthReport {
+    /// 用一次探测的结果生成报告；时间取「现在」。
+    pub fn new(repos: Vec<MarketRepoProbe>) -> Self {
+        let summary = MarketHealthSummary::of(&repos);
+        Self {
+            checked_at: lumen_core::time::now_iso(),
+            repos,
+            summary,
+        }
+    }
 }
 
 /// 索引读不到时的仓库显示名：本地取目录名，远程取 URL 末段。

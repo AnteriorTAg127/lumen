@@ -34,6 +34,15 @@ pub const PLUGIN_LOG_PAGE_MAX: i64 = 500;
 /// 应当保持原样）。
 pub const PLUGIN_LOG_MESSAGE_MAX: usize = 2000;
 
+/// [`Store::plugin_log_session_summaries`] 单次最多返回的会话数。
+pub const PLUGIN_LOG_SESSION_LIMIT_MAX: i64 = 50;
+
+/// [`Store::plugin_log_session_summaries`] 的默认会话数（页面下拉一屏够用）。
+pub const PLUGIN_LOG_SESSION_LIMIT: i64 = 20;
+
+/// 未归属回合的显示名。`session_id` 用空串表示，页面据此把这一组当成「没有回合」。
+pub const PLUGIN_LOG_ORPHAN_TITLE: &str = "(未归属回合)";
+
 /// 一条插件日志。`id` 是 [`lumen_core::new_id`] 生成的十六进制串，`at` 是
 /// `time::now_iso()` 的 UTC 毫秒时间戳（按字符串排序即按时间排序）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -88,6 +97,24 @@ pub struct PluginLogSession {
     pub id: String,
     pub title: String,
     pub count: i64,
+}
+
+/// 一个会话在当前插件日志里的**汇总**（页面的会话下拉与「只看异常」用它）。
+///
+/// 与 [`PluginLogSession`] 的区别：这里除了总数，还算好 `warn` / `error` 的条数
+/// 和时间范围，页面不用再翻一遍明细就能标出「哪一轮出过事」。
+/// `session_id` 为空串表示「未归属回合」（加载期钩子、`session_id IS NULL` 的历史
+/// 日志），这一组永远排在最后。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginLogSessionSummary {
+    pub session_id: String,
+    pub title: String,
+    pub total: i64,
+    pub warn: i64,
+    pub error: i64,
+    pub first_at: String,
+    pub last_at: String,
 }
 
 /// 把插件给的等级收敛成四个之一：`debug` / `info` / `warn` / `error`。
@@ -250,6 +277,70 @@ impl Store {
                     id,
                     count,
                 });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 按会话汇总该插件的日志：总数、`warn`/`error` 条数、最早/最近时间。
+    ///
+    /// 一条 SQL 完成：`GROUP BY COALESCE(session_id, '')` + `LEFT JOIN sessions`
+    /// 拿标题。`session_id` 为 `NULL` 或空串的日志合成「未归属回合」一组，排在
+    /// 最后，`session_id` 用空串返回；`title` 回落到 id 前 12 个字符，和
+    /// [`Store::plugin_log_sessions`] 一致。`limit` 夹到 1..=[`PLUGIN_LOG_SESSION_LIMIT_MAX`]，
+    /// 缺省用 [`PLUGIN_LOG_SESSION_LIMIT`]。
+    pub async fn plugin_log_session_summaries(
+        &self,
+        plugin_id: &str,
+        limit: i64,
+    ) -> Result<Vec<PluginLogSessionSummary>> {
+        let plugin_id = plugin_id.to_string();
+        let limit = if limit <= 0 {
+            PLUGIN_LOG_SESSION_LIMIT
+        } else {
+            limit.min(PLUGIN_LOG_SESSION_LIMIT_MAX)
+        };
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT COALESCE(l.session_id, '') AS sid,
+                            s.title,
+                            COUNT(*) AS total,
+                            SUM(CASE WHEN l.level = 'warn' THEN 1 ELSE 0 END) AS warn,
+                            SUM(CASE WHEN l.level = 'error' THEN 1 ELSE 0 END) AS error,
+                            MIN(l.at) AS first_at,
+                            MAX(l.at) AS last_at
+                     FROM plugin_logs l
+                     LEFT JOIN sessions s ON s.id = l.session_id
+                     WHERE l.plugin_id = ?1
+                     GROUP BY sid
+                     ORDER BY (sid = '') ASC, MAX(l.at) DESC, sid ASC
+                     LIMIT ?2",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![plugin_id, limit], |row| {
+                    let session_id: String = row.get(0)?;
+                    let title: Option<String> = row.get(1)?;
+                    Ok(PluginLogSessionSummary {
+                        title: if session_id.is_empty() {
+                            PLUGIN_LOG_ORPHAN_TITLE.to_string()
+                        } else {
+                            session_title(title.as_deref(), &session_id)
+                        },
+                        session_id,
+                        total: row.get(2)?,
+                        warn: row.get(3)?,
+                        error: row.get(4)?,
+                        first_at: row.get(5)?,
+                        last_at: row.get(6)?,
+                    })
+                })
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
             }
             Ok(out)
         })

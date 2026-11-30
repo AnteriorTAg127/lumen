@@ -152,6 +152,11 @@ if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
     "True" "未知会话没有日志计数"
   check "$("$BIN" plugin logs hello --data-dir "$DATA_DIR" --session "$LOG_SID" --limit 5 2>/dev/null \
     | grep -q "会话\[${LOG_SID:0:12}\]" && echo yes || echo no)" "yes" "CLI --session 显示会话短 id"
+  SESSION_SUMMARIES=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/hello/logs/sessions")
+  check "$(echo "$SESSION_SUMMARIES" | json "any(s['sessionId'] == '$LOG_SID' and s['total'] > 0 for s in d['sessions'])")" \
+    "True" "/logs/sessions 至少一条会话且 total > 0"
+  check "$(echo "$SESSION_SUMMARIES" | json "all(s['warn'] + s['error'] <= s['total'] for s in d['sessions']) and d['orphan']['warn'] + d['orphan']['error'] <= d['orphan']['total']")" \
+    "True" "/logs/sessions 的 warn+error 不超过 total"
 else
   ok "跳过插件调用（未构建 hello.wasm）"
 fi
@@ -1197,6 +1202,15 @@ check "$(printf '%s' "$MARKET_REPOS" | json 'd["repos"][1]["reachable"] is False
   "True" "不存在的路径 reachable:false 且带 error"
 CLI_REPOS=$("$BIN" plugin market repos --data-dir "$DATA_DIR" 2>/dev/null)
 printf '%s' "$CLI_REPOS" | grep -q "冒烟插件源" && ok "CLI plugin market repos 输出含仓库名" || bad "CLI plugin market repos 未列出收藏仓库"
+# 源健康巡检：summary 由服务端算，坏源只影响 reachable，不算进可达
+MARKET_HEALTH=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/market/health")
+check "$(printf '%s' "$MARKET_HEALTH" | json 'd["summary"]["total"] == 2 and len(d["repos"]) == 2')" \
+  "True" "健康巡检：summary.total 等于收藏数"
+check "$(printf '%s' "$MARKET_HEALTH" | json 'd["summary"]["reachable"] == 1 and d["repos"][1]["reachable"] is False')" \
+  "True" "健康巡检：坏源不计入 reachable"
+CLI_HEALTH=$("$BIN" plugin market health --data-dir "$DATA_DIR" 2>/dev/null)
+if printf '%s' "$CLI_HEALTH" | grep -q '可达' && printf '%s' "$CLI_HEALTH" | grep -q '不可达'; then \
+  ok "CLI plugin market health 输出含可达/不可达"; else bad "CLI plugin market health 未打印可达性"; fi
 
 # ---------------------------------------------------------------------------
 # 运行诊断（里程碑 G）：表规模、悬挂任务、体积与健康判据

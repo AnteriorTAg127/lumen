@@ -339,6 +339,142 @@ async fn summarizes_sessions_with_title_join_and_fallback() {
 }
 
 #[tokio::test]
+async fn summarizes_session_totals_and_recency() {
+    let (_dir, store) = store();
+    let mut alpha = Session::new("甲会话");
+    alpha.id = "s_alpha_1234567890".to_string();
+    store.create_session(alpha.clone()).await.unwrap();
+    let mut beta = Session::new("乙会话");
+    beta.id = "s_beta_1234567890".to_string();
+    store.create_session(beta.clone()).await.unwrap();
+
+    // 甲：4 条，最近 08:40；乙：1 条，08:30。甲更新，所以排前面。
+    for (level, message, at) in [
+        ("info", "甲一开始", "2026-11-30T08:00:00.000Z"),
+        ("warn", "甲警告", "2026-11-30T08:10:00.000Z"),
+        ("error", "甲错误", "2026-11-30T08:20:00.000Z"),
+        ("info", "甲收尾", "2026-11-30T08:40:00.000Z"),
+    ] {
+        store
+            .insert_plugin_log(
+                PluginLogEntry::new("demo", level, message)
+                    .at(at)
+                    .session(alpha.id.clone()),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "info", "乙的唯一一条")
+                .at("2026-11-30T08:30:00.000Z")
+                .session(beta.id.clone()),
+        )
+        .await
+        .unwrap();
+    // 别的插件的同一个会话不算进 demo 的汇总。
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("other", "error", "别家")
+                .at("2026-11-30T08:50:00.000Z")
+                .session(alpha.id.clone()),
+        )
+        .await
+        .unwrap();
+
+    let rows = store
+        .plugin_log_session_summaries("demo", 20)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "只算 demo 的两个会话: {rows:?}");
+    assert_eq!(rows[0].session_id, alpha.id);
+    assert_eq!(rows[0].title, "甲会话", "标题来自 sessions 表");
+    assert_eq!(
+        (rows[0].total, rows[0].warn, rows[0].error),
+        (4, 1, 1),
+        "总数与 warn/error 分别计数"
+    );
+    assert_eq!(rows[0].first_at, "2026-11-30T08:00:00.000Z");
+    assert_eq!(rows[0].last_at, "2026-11-30T08:40:00.000Z");
+    assert_eq!(rows[1].session_id, beta.id);
+    assert_eq!((rows[1].total, rows[1].warn, rows[1].error), (1, 0, 0));
+
+    // limit 生效，且优先保留最近的会话。
+    let rows = store.plugin_log_session_summaries("demo", 1).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].session_id, alpha.id);
+
+    // plugin_id 过滤独立生效。
+    let other = store
+        .plugin_log_session_summaries("other", 20)
+        .await
+        .unwrap();
+    assert_eq!(other.len(), 1);
+    assert_eq!((other[0].total, other[0].warn, other[0].error), (1, 0, 1));
+}
+
+#[tokio::test]
+async fn summarizes_null_sessions_as_trailing_orphan() {
+    let (_dir, store) = store();
+    let mut titled = Session::new("有归属的回合");
+    titled.id = "s_titled_1234567890".to_string();
+    store.create_session(titled.clone()).await.unwrap();
+
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "info", "带回合")
+                .at("2026-11-30T08:00:00.000Z")
+                .session(titled.id.clone()),
+        )
+        .await
+        .unwrap();
+    // 加载期钩子没有回合：None 与空串都归到同一组「未归属回合」。
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "warn", "加载期警告").at("2026-11-30T08:10:00.000Z"),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "error", "加载期错误").at("2026-11-30T08:20:00.000Z"),
+        )
+        .await
+        .unwrap();
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("demo", "debug", "空串回合")
+                .at("2026-11-30T08:30:00.000Z")
+                .session(""),
+        )
+        .await
+        .unwrap();
+    // 别的插件的未归属日志不算进 demo。
+    store
+        .insert_plugin_log(
+            PluginLogEntry::new("other", "error", "别家").at("2026-11-30T08:40:00.000Z"),
+        )
+        .await
+        .unwrap();
+
+    let rows = store
+        .plugin_log_session_summaries("demo", 20)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2, "会话 + 一条未归属: {rows:?}");
+    assert_eq!(rows[0].session_id, titled.id);
+    assert_eq!(rows[1].session_id, "", "未归属用空串表示");
+    assert_eq!(rows[1].title, "(未归属回合)");
+    assert_eq!((rows[1].total, rows[1].warn, rows[1].error), (3, 1, 1));
+    assert_eq!(rows[1].first_at, "2026-11-30T08:10:00.000Z");
+    assert_eq!(rows[1].last_at, "2026-11-30T08:30:00.000Z");
+    assert!(
+        rows[1].last_at > rows[0].last_at,
+        "未归属组比有归属会话更新，但必须排在最后"
+    );
+}
+
+#[tokio::test]
 async fn prune_and_counts_per_plugin() {
     let (_dir, store) = store();
     for index in 0..4 {

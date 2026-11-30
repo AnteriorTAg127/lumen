@@ -238,6 +238,13 @@ pub enum PluginAction {
 pub enum MarketAction {
     /// 列出收藏的仓库与可达性
     Repos,
+    /// 巡检全部收藏源：可达性、签名档位、索引新鲜度、装不动的条目数
+    #[command(name = "health")]
+    Health {
+        /// 输出与 `GET /api/plugins/market/health` 同形的 JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// 收藏一个仓库（http(s) 地址或绝对路径）
     Add { url: String },
     /// 从收藏里移除一个仓库（只改收藏，不动已装插件）
@@ -1615,6 +1622,71 @@ async fn run_market(
                     );
                 }
             }
+            Ok(())
+        }
+        MarketAction::Health { json } => {
+            let repos = settings.plugins.normalized_market_repos();
+            if repos.is_empty() {
+                println!("（还没有收藏仓库）用 `lumen plugin market add <url>` 添加");
+                return Ok(());
+            }
+            // 与 HTTP 端点同一套探测与汇总：信任公钥从设置读，`--json` 直接复用同一份报告结构。
+            let probes = lumen_api::market_remote::probe_repos_with_trust(
+                &repos,
+                &settings.plugins.normalized_keys(),
+                &settings.plugins.normalized_retired_keys(),
+            )
+            .await;
+            let report = lumen_api::market_remote::MarketHealthReport::new(probes);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            for probe in &report.repos {
+                // 一行一个源：可达性 · 名字 · 插件数 · 签名档 · 生成时间 [· 过期/版本不满足] [· 错误] · 地址
+                let mut facts: Vec<String> = Vec::new();
+                if probe.reachable {
+                    facts.push(format!("{} 个插件", probe.plugins));
+                    facts.push(format!(
+                        "签名 {}",
+                        probe.trust.as_deref().unwrap_or("未签名")
+                    ));
+                    if let Some(at) = probe.generated_at.as_deref() {
+                        facts.push(format!("生成于 {at}"));
+                    }
+                    if probe.stale {
+                        facts.push("索引已过期".to_string());
+                    }
+                    if probe.entry_issues > 0 {
+                        facts.push(format!("{} 条插件要求更高的 Lumen", probe.entry_issues));
+                    }
+                }
+                if let Some(err) = probe.error.as_deref() {
+                    facts.push(err.to_string());
+                }
+                facts.push(probe.url.clone());
+                println!(
+                    "  {} · {} · {}",
+                    if probe.reachable {
+                        "✓ 可达"
+                    } else {
+                        "✗ 不可达"
+                    },
+                    probe.name,
+                    facts.join(" · ")
+                );
+            }
+            println!(
+                "  共 {} 个源：{} 个可达 · {} 个索引过期 · {} 个未签名 · {} 个可信",
+                report.summary.total,
+                report.summary.reachable,
+                report.summary.stale,
+                report.summary.unsigned,
+                report.summary.trusted
+            );
             Ok(())
         }
         MarketAction::Add { url } => {

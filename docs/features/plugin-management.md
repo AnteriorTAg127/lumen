@@ -641,9 +641,33 @@ PATCH `/api/settings` 时与 `trustedKeys` 一起深合并，落库前按「去�
 新地址可以临时读取一次但不自动收藏。
 
 `GET /api/plugins/market/repos` 逐个探测（远程 `fetch_index` 自带 20 秒超时，最多 4 个并发），
-返回 `{repos:[{url,kind,name,reachable,plugins,error}]}`；单个源坏了只是 `reachable:false` 加一句
-`error`，不影响其它源。CLI 同一套规则：`lumen plugin market repos` 列收藏与可达性，
-`lumen plugin market add <url>` / `remove <url>` 写回设置。
+返回 `{repos:[{url,kind,name,reachable,plugins,error,signed,trust,generatedAt,stale,entryIssues}]}`；
+单个源坏了只是 `reachable:false` 加一句 `error`，不影响其它源。CLI 同一套规则：
+`lumen plugin market repos` 列收藏与可达性，`lumen plugin market add <url>` / `remove <url>` 写回设置。
+
+### 源健康巡检
+
+收藏多了以后，「哪个源该留着」不能只看连不连得上。`GET /api/plugins/market/health` 一次返回
+`{checkedAt, repos:[…], summary:{total, reachable, stale, unsigned, trusted}}`：`repos` 与
+`/market/repos` 同形（老 6 个字段顺序不变，新增字段追加在末尾），`summary` 由**服务端**汇总，
+前端与 CLI 不各算一遍，口径只维护一处：
+
+- `signed` / `trust`：`trust` 是 `active` / `retired` / `untrusted` / `unverified`，与市场列表
+  `signature.trust` 同一套验签判定（按设置里的 `trustedKeys` / `retiredKeys` 判档）；没签名时
+  `signed:false`、`trust:null`——不把「没签」硬塞进四档里。
+- `generatedAt` / `stale`：`generatedAt` 是索引原文；`stale` 表示它距今超过 7 天，或者缺失/不是
+  RFC3339（后者在 `error` 里写清原因）。源本身读不到时 `stale` 固定 `false`：坏源已经由
+  `reachable:false` + `error` 表达，不在同一行再报一次「过期」。
+- `entryIssues`：索引里 `minLumen` 高于当前宿主版本的条数（与市场条目 `compatible` 同一口径），
+  告诉你「这个源里有几个包装上也加载不了」。
+- `summary.unsigned` 只数**可达**的源（坏源没有签名信息，算进来会重复计数）；
+  `summary.trusted` 含退役密钥命中（能装，但要提示重签）。
+
+市场面板工具栏的「巡检全部」调这个端点，在面板顶部画一张 `.plugin-market-health` 卡：一行
+`2/3 可达 · 1 个索引过期 · 1 个未签名` 摘要，下面逐源一行（可达圆点、名字、插件数、签名胶囊、
+生成时间，过期时橙色「索引已过期」、错误一句话，右侧「选用」直接切到该源）；结果只存组件 state，
+不写 `localStorage`。CLI 是 `lumen plugin market health [--json]`，`--json` 与 HTTP 响应同形，
+文本模式每源一行（`✓ 可达 · e2e-market · 7 个插件 · 签名 active · 生成于 …`）并在末尾给出摘要行。
 
 ## 四之一、四步闭环
 

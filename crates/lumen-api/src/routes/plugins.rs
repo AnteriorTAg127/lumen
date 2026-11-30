@@ -14,10 +14,12 @@ use lumen_plugins::config_history;
 use lumen_plugins::registry::{RegistryEntry, SignatureVerdict};
 use lumen_plugins::HookEntry;
 use lumen_plugins::HookPoint;
+use lumen_store::PLUGIN_LOG_SESSION_LIMIT;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{ApiError, ApiResult, IntoApi};
+use crate::market_remote::MarketHealthReport;
 use crate::plugins_bridge;
 use crate::state::AppState;
 use crate::util;
@@ -51,6 +53,8 @@ pub fn router() -> Router<Arc<AppState>> {
             "/plugins/{id}/logs",
             get(plugin_logs).delete(clear_plugin_logs),
         )
+        // 会话维度的汇总：页面下拉与「只看异常」一次取完
+        .route("/plugins/{id}/logs/sessions", get(plugin_log_sessions))
         .route("/plugins/log-counts", get(plugin_log_counts))
         .route("/plugins/{id}", get(get_plugin).delete(remove_plugin))
         .route("/plugins/{id}/enabled", post(set_enabled))
@@ -73,6 +77,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/plugins/market", get(market_index))
         // 收藏的仓库：逐个探测索引，坏仓库只标红，不影响其它仓库
         .route("/plugins/market/repos", get(market_repos))
+        // 一次看清所有收藏源的健康状况：可达性 + 签名 + 索引新鲜度 + 装不动的条目数
+        .route("/plugins/market/health", get(market_health))
         // 装之前先算账：这次会装谁、谁已经满足、谁挡住（挡路也返回 200，好显示原因）
         .route("/plugins/market/plan", get(market_plan))
         .route("/plugins/market/install", post(market_install))
@@ -343,6 +349,43 @@ async fn plugin_logs(
         "entries": entries,
         "total": total,
         "sessions": sessions,
+    })))
+}
+
+/// `GET /api/plugins/{id}/logs/sessions`：按会话汇总该插件的日志。
+///
+/// 返回 `{id, sessions:[{sessionId, title, total, warn, error, firstAt, lastAt}], orphan}`
+/// ——`sessions` 按最近一条日志倒序，最多 20 个；`session_id` 缺失的历史日志与
+/// 加载期钩子的日志归到 `orphan`（`{total, warn, error}`），不占 `sessions` 的位置。
+/// `title` 优先取会话标题，会话已删除或没标题时回落 id 前 12 个字符；未归属回合
+/// 的标题固定为 `(未归属回合)`。插件不存在时 404，和 `/logs` 一致。
+async fn plugin_log_sessions(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let _ = plugins_bridge::get(&state.plugins, &id).await.api()?;
+    let rows = state
+        .store
+        .plugin_log_session_summaries(&id, PLUGIN_LOG_SESSION_LIMIT)
+        .await
+        .api()?;
+    let mut sessions = Vec::new();
+    let mut orphan = json!({ "total": 0, "warn": 0, "error": 0 });
+    for row in rows {
+        if row.session_id.is_empty() {
+            orphan = json!({
+                "total": row.total,
+                "warn": row.warn,
+                "error": row.error,
+            });
+        } else {
+            sessions.push(row);
+        }
+    }
+    Ok(Json(json!({
+        "id": id,
+        "sessions": sessions,
+        "orphan": orphan,
     })))
 }
 
@@ -1328,11 +1371,35 @@ fn signature_json(verdict: &lumen_plugins::registry::SignatureVerdict) -> Value 
 ///
 /// 设置里的顺序即返回顺序；单个仓库失败只带 `reachable:false` 与一句话原因，
 /// 不影响其它仓库（下拉框照常可用）。并发上限由 `probe_repos` 控制为 4。
+///
+/// 探测按设置里的信任公钥判档（与安装裁决同一套语义），因此这里的 `trust`
+/// 和「市场列表顶层的 `signature.trust`」对同一个源给的是同一档。
 async fn market_repos(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
     let settings = state.store.app_settings().await.api()?;
     let repos = settings.plugins.normalized_market_repos();
-    let probes = crate::market_remote::probe_repos(&repos).await;
+    let probes = crate::market_remote::probe_repos_with_trust(
+        &repos,
+        &settings.plugins.normalized_keys(),
+        &settings.plugins.normalized_retired_keys(),
+    )
+    .await;
     Ok(Json(json!({ "repos": probes })))
+}
+
+/// 所有收藏源的体检报告：逐个探测 + 服务端汇总。
+///
+/// `summary` 由服务端算，前端/CLI 不各算一遍（口径只在这里维护一处）：
+/// `unsigned` 只数可达的源，`trusted` 含退役密钥命中（可信但会打重签提示）。
+async fn market_health(State(state): State<Arc<AppState>>) -> ApiResult<Json<MarketHealthReport>> {
+    let settings = state.store.app_settings().await.api()?;
+    let repos = settings.plugins.normalized_market_repos();
+    let probes = crate::market_remote::probe_repos_with_trust(
+        &repos,
+        &settings.plugins.normalized_keys(),
+        &settings.plugins.normalized_retired_keys(),
+    )
+    .await;
+    Ok(Json(crate::market_remote::MarketHealthReport::new(probes)))
 }
 
 /// 列出仓库索引里的插件，并标出哪些已经装过。

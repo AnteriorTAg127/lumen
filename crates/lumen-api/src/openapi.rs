@@ -708,6 +708,13 @@ pub fn routes() -> Vec<Route> {
         ),
         (
             "GET",
+            "/api/plugins/{id}/logs/sessions",
+            "plugins",
+            "按会话汇总某个插件的日志（warn/error 计数与首末时间，未归属回合在 orphan）",
+            false,
+        ),
+        (
+            "GET",
             "/api/plugins/log-counts",
             "plugins",
             "全部插件的日志条数（没有日志的插件不出现）",
@@ -739,6 +746,13 @@ pub fn routes() -> Vec<Route> {
             "/api/plugins/market/repos",
             "plugins",
             "列出收藏的插件仓库（最多 4 个并发探测可达性，单个失败不影响其它）",
+            false,
+        ),
+        (
+            "GET",
+            "/api/plugins/market/health",
+            "plugins",
+            "巡检收藏的插件源健康状况：可达性、签名档位、索引新鲜度、minLumen 高于宿主版本的条目数（summary 由服务端汇总）",
             false,
         ),
         (
