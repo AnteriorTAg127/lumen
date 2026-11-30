@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, Download, KeyRound, RefreshCw, ScrollText, ShieldCheck, ShieldX, Terminal, Undo2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download, FileJson, KeyRound, RefreshCw, ScrollText, ShieldCheck, ShieldX, Terminal, Undo2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from '../../lib/api';
@@ -123,6 +123,7 @@ export function AuditPage() {
   const [tick, setTick] = useState(0);
   const [exportOpen, setExportOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [bundleExporting, setBundleExporting] = useState(false);
   const [notice, setNotice] = useState('');
 
   // 第一页：过滤条件变化或刷新时重取。游标分页只追加，不重建整表。
@@ -214,15 +215,21 @@ export function AuditPage() {
     return () => window.removeEventListener('popstate', restore);
   }, []);
 
-  /** `?since=`、`?subject=`、`?action=` 是页面状态：分享 / 刷新 / 跳回来都能还原。 */
-  const syncUrl = useCallback((nextSince: string, nextSubject: string, nextDeny = denyOnly) => {
+  /**
+   * `?since=`、`?subject=`、`?action=` 是页面状态：分享 / 刷新 / 跳回来都能还原。
+   *
+   * 三个参数都必须由调用方给出**最新值**：早先这里读的是闭包里的 `since`，
+   * 先点范围 chip 再点「只看被拒绝」时，第二次 replaceState 会用旧的空 `since`
+   * 把地址栏里刚写进去的范围抹掉（分享出去的链接就丢了时间范围）。
+   */
+  const syncUrl = useCallback((nextSince: string, nextSubject: string, nextDeny: boolean) => {
     const search = new URLSearchParams(location.search);
     if (nextSince) search.set('since', nextSince); else search.delete('since');
     if (nextSubject) search.set('subject', nextSubject); else search.delete('subject');
     if (nextDeny) search.set('action', 'deny'); else search.delete('action');
     const qs = search.toString();
     history.replaceState(null, '', `${location.pathname}${qs ? `?${qs}` : ''}${location.hash}`);
-  }, [denyOnly]);
+  }, []);
 
   const applyFilters = useCallback(() => {
     setAppliedSession(sessionId.trim());
@@ -233,13 +240,13 @@ export function AuditPage() {
     const next = preset?.ms ? new Date(Date.now() - preset.ms).toISOString() : '';
     setRange(key);
     setSince(next);
-    syncUrl(next, subject);
+    syncUrl(next, subject, denyOnly);
   };
 
   const toggleSubject = (value: string) => {
     const next = subject === value ? '' : value;
     setSubject(next);
-    syncUrl(since, next);
+    syncUrl(since, next, denyOnly);
   };
 
   const toggleDenyOnly = () => {
@@ -277,6 +284,34 @@ export function AuditPage() {
     }
   };
 
+  /**
+   * 诊断包：拉一次 `GET /api/diagnostics`（后端已经脱敏：没有密钥、没有消息正文），
+   * 原样落成一个 JSON 文件发给维护者。3 秒后自动收提示，不挡住下面的表格。
+   */
+  const exportDiagnostics = async () => {
+    setExportOpen(false);
+    setBundleExporting(true);
+    setNotice('');
+    try {
+      const bundle = await api.diagnostics();
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `lumen-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setNotice('已导出诊断包');
+      window.setTimeout(() => setNotice(current => current === '已导出诊断包' ? '' : current), 3000);
+    } catch (cause) {
+      setNotice(cause instanceof Error ? cause.message : '导出诊断包失败');
+    } finally {
+      setBundleExporting(false);
+    }
+  };
+
   const totals = rollup?.totals;
   const bySubject = rollup?.bySubject ?? [];
   const byDay = rollup?.byDay ?? [];
@@ -306,6 +341,10 @@ export function AuditPage() {
             </button>
           </div>}
         </div>
+        <button type="button" className="button secondary audit-diagnostics-trigger" onClick={() => void exportDiagnostics()}
+          disabled={bundleExporting}>
+          <FileJson size={14}/> {bundleExporting ? '导出中…' : '导出诊断包'}
+        </button>
         <button type="button" className="button secondary" onClick={refresh} disabled={loading || summaryLoading}><RefreshCw size={14}/> 刷新</button>
       </div>
     </header>
@@ -390,10 +429,10 @@ export function AuditPage() {
       </div>
       <div className="audit-chips" role="group" aria-label="类型">
         {(['all', 'tool', 'plugin'] as const).map(value => <button key={value} type="button" className="audit-chip" data-active={kind === value} aria-pressed={kind === value}
-          onClick={() => { setKind(value); setSubject(''); syncUrl(since, ''); }}>{value === 'all' ? '全部' : kindLabels[value]}</button>)}
+          onClick={() => { setKind(value); setSubject(''); syncUrl(since, '', denyOnly); }}>{value === 'all' ? '全部' : kindLabels[value]}</button>)}
       </div>
       {subject && <button type="button" className="audit-chip audit-chip-subject" data-active="true"
-        onClick={() => { setSubject(''); syncUrl(since, ''); }} title="清除对象筛选">对象：{subject} ×</button>}
+        onClick={() => { setSubject(''); syncUrl(since, '', denyOnly); }} title="清除对象筛选">对象：{subject} ×</button>}
       <button type="button" className="audit-chip audit-chip-deny" data-active={denyOnly}
         aria-pressed={denyOnly} onClick={toggleDenyOnly} title="只筛下面的列表，不影响上方概览">
         <ShieldX size={13}/> 只看被拒绝

@@ -454,6 +454,8 @@ export const api = {
     () => mock.auditExport(options, format),
   ),
   decideApproval: (id: string, decision: ApprovalInputDecision) => via(() => post<ApprovalResult>(`/approvals/${segment(id)}`, { decision }), () => mock.decideApproval(id, decision)),
+  /** 诊断包：脱敏后的运行态快照（版本 / 表规模 / 插件 / 台账），给用户导出排查用；与本机状态强相关，不进 mock。 */
+  diagnostics: () => get<Record<string, unknown>>('/diagnostics'),
   // 技能是磁盘上的 SKILL.md，没有离线副本可回放：这里全部直连后端，不进 mock 分支。
   listSkills: (input: { query?: string; enabledOnly?: boolean } = {}) => get<SkillListResult>(`/skills${query({ query: input.query, enabledOnly: input.enabledOnly })}`),
   readSkill: (name: string) => get<SkillDetail>(`/skills/${segment(name)}`),
