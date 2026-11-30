@@ -501,3 +501,105 @@
   .plugin-logs-session-pick select { max-width: 150px; }
   .plugin-logs-time-chips { margin-left: 0; padding-left: 0; border-left: 0; }
 }
+
+/* ---------------------------------------------------------------- 待确认动作（宿主侧账本） */
+.plugins-pending {
+  display: grid; gap: 8px; margin: 0 0 14px; padding: 11px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  border-left: 3px solid var(--accent); border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+}
+.plugins-pending-head { display: grid; gap: 4px; }
+.plugins-pending-head h2 {
+  display: flex; align-items: center; gap: 6px; margin: 0;
+  color: color-mix(in srgb, var(--accent) 72%, var(--heading-muted));
+  font-size: 12px; font-weight: 620; letter-spacing: .02em;
+}
+.plugins-pending-head p { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.6; }
+.plugins-pending-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.plugins-pending-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 6px 9px; border: 1px solid var(--soft-line); border-radius: 8px;
+  background: var(--surface); color: var(--body); font-size: 12px;
+}
+/* 过期项不藏：它还在账本里（GET 不清），只是再也确认不了，颜色淡下去提示「该撤/该重发」。 */
+.plugins-pending-row.is-expired { opacity: .58; }
+.plugins-pending-what { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; }
+.plugins-pending-what b { color: var(--text); font-weight: 600; }
+.plugins-pending-what code { font-family: var(--mono); color: var(--heading-muted); }
+.plugins-pending-age { margin-left: auto; color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.plugins-pending-row .plugins-button { flex: none; }
+.plugins-pending-note { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--accent); font-size: 12px; }
+.plugins-pending-note.is-error { color: var(--danger); }
+/* 窄屏：三块改成可换行的纵列，按钮靠右，别让长工具名把行撑出横向滚动。 */
+@media (max-width: 720px) {
+  .plugins-pending-row { align-items: flex-start; row-gap: 6px; }
+  .plugins-pending-what { flex: 1 1 100%; }
+  .plugins-pending-age { margin-left: 0; }
+  .plugins-pending-row .plugins-button { margin-left: auto; }
+}
+
+/* ---------------------------------------------------------------- 运行时台账（宿主侧计数） */
+/* 一屏回答「谁跑了多少、错在哪」：左边插件、中间六列计数、右边一句错误原文。
+   窄屏不许横向滚：计数列压到 40px，错误列整行掉到下一排。 */
+.runtime-ledger-summary { display: flex; flex-wrap: wrap; gap: 6px; }
+.runtime-ledger-pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--field);
+  color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.runtime-ledger-pill.is-warn { border-color: color-mix(in srgb, var(--indigo) 40%, var(--line)); color: var(--indigo); }
+.runtime-ledger-pill.is-bad { border-color: color-mix(in srgb, var(--danger) 42%, var(--line)); color: var(--danger); }
+
+.runtime-ledger-table { display: grid; gap: 0; margin: 10px 0 0; }
+.runtime-ledger-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) 46px 46px 46px 46px 46px 74px 74px minmax(0, 1.5fr) 70px;
+  gap: 8px; align-items: center;
+  padding: 5px 2px; border-top: 1px solid var(--soft-line);
+  font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.runtime-ledger-row:first-child { border-top: 0; }
+/* 有失败的行整行染一点红：扫一眼就知道该点谁（不是告警，只是提亮）。 */
+.runtime-ledger-row.is-bad { background: color-mix(in srgb, var(--danger) 5%, transparent); }
+.runtime-ledger-head {
+  border-top: 0; padding-bottom: 4px;
+  color: var(--dim); font-size: 10.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase;
+}
+.runtime-ledger-head > span:nth-child(n+2):nth-child(-n+8) { text-align: right; }
+.runtime-ledger-plugin { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.runtime-ledger-plugin code {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--heading-muted); font-family: var(--mono); font-size: 11.5px;
+}
+.runtime-ledger-tag {
+  flex: none; padding: 0 5px; border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--danger) 42%, var(--line)); color: var(--danger);
+  font-size: 10px; line-height: 1.6;
+}
+.runtime-ledger-num { text-align: right; color: var(--body); }
+.runtime-ledger-num.is-dim { color: var(--muted); }
+.runtime-ledger-num.is-warn { color: var(--indigo); font-weight: 600; }
+.runtime-ledger-num.is-bad { color: var(--danger); font-weight: 620; }
+.runtime-ledger-error {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--body); font-size: 11.5px;
+}
+.runtime-ledger-when { margin-right: 5px; color: var(--dim); font-family: var(--mono); font-size: 11px; }
+.runtime-ledger-off { color: var(--dim); }
+.runtime-ledger-actions { display: flex; justify-content: flex-end; }
+.runtime-ledger-foot { margin: 9px 0 0; color: var(--dim); font-size: 11px; line-height: 1.65; }
+.runtime-ledger-link { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; color: var(--muted); text-decoration: none; }
+.runtime-ledger-link:hover { color: var(--accent); }
+/* 窄屏：表头藏掉，每行摊成一张小卡片——插件名一行，六个数各带 `data-label` 的标签
+   （离开表头光看数字没人认得出哪列是哪列），错误原文整行掉到下面。 */
+@media (max-width: 900px) {
+  .runtime-ledger-head { display: none; }
+  .runtime-ledger-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 8px 2px; }
+  .runtime-ledger-row.is-bad { background: color-mix(in srgb, var(--danger) 5%, transparent); }
+  .runtime-ledger-plugin { flex: 1 1 100%; }
+  .runtime-ledger-num { text-align: left; }
+  .runtime-ledger-num::before { content: attr(data-label) ' '; color: var(--dim); font-size: 10.5px; font-weight: 500; }
+  .runtime-ledger-error { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; }
+  .runtime-ledger-actions { flex: none; margin-left: auto; }
+}

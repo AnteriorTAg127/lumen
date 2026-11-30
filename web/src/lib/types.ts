@@ -266,6 +266,39 @@ export interface PluginLogCleared { id: string; removed: number }
 export interface PluginLogCounts { counts: Record<string, number> }
 
 /**
+ * 插件运行时台账的一行：`GET /api/plugins/stats`。
+ *
+ * 和日志不是一回事：日志是**插件自己写的**（落库、重启还在），台账是**宿主数出来的**
+ * （只在内存里、重启清零）。所以没跑过的插件不会出现在列表里——是「没有记录」，
+ * 不是「全 0」；`lastCallAt` / `lastErrorAt` 也只在真有调用/失败时才有值。
+ */
+export interface PluginStats {
+  id: string;
+  /** 工具 / 页面动作 / 斜杠指令的调用次数：一次 wasm 进去算一次。 */
+  calls: number;
+  /** 失败的调用数：宿主拒单（没声明的工具）、guest trap、超时都算。 */
+  failures: number;
+  /** 钩子回调次数：`tool.before` / `tool.after` / `turn.before` / `turn.after`。 */
+  hookRuns: number;
+  /** 钩子返回 `{"action":"deny"}` 的次数（拦下来是正常工作，不算失败）。 */
+  hookDenials: number;
+  /** 撞上宿主硬超时（8.5s）或钩子超时（5s）的次数，同时计入 `failures`。 */
+  timeouts: number;
+  /** 平均一次调用/钩子的耗时（毫秒，两位小数；亚毫秒调用也看得出差别）。 */
+  avgMs: number;
+  /** 最慢一次的耗时（毫秒）。 */
+  maxMs: number;
+  /** 最近一次错误的原文；后来的成功**不会**清空它。 */
+  lastError: string | null;
+  lastErrorAt: IsoUtc | null;
+  lastCallAt: IsoUtc | null;
+}
+/** `GET /api/plugins/stats`：只列有记录的插件，按 id 升序。 */
+export interface PluginStatsList { plugins: PluginStats[] }
+/** `POST /api/plugins/{id}/stats/reset`：幂等，本来就没记录也返回 `ok`。 */
+export interface PluginStatsReset { ok: boolean; id: string }
+
+/**
  * 统一审批日志的一行：`GET /api/audit`。
  *
  * `kind='tool'` 是工具调用的审批决定（`allow` / `deny` / `always`），
@@ -498,6 +531,41 @@ export interface PluginPageActionCancelled {
 
 /** 确认接口的结果：允许 → 正常执行结果；取消 → `cancelled`。 */
 export type PluginPageActionConfirmResult = PluginPageActionResult | PluginPageActionCancelled;
+
+/**
+ * 宿主侧账本里的一条待确认动作（`GET /api/plugins/page-actions/pending`）。
+ *
+ * iframe 拿不到这份数据：页面只知道「我发了个动作、在等结果」，看不到别人发的、
+ * 也撤不回。列表与撤回都只属于宿主界面。
+ */
+export interface PendingPageAction {
+  /** 一次性确认号，撤回与确认都用它。 */
+  id: string;
+  plugin: string;
+  page: string;
+  tool: string;
+  /** 发起时带的会话 id；没带就是 null。 */
+  sessionId: string | null;
+  /** 令牌发出到现在过了多久（毫秒），列表按它升序。 */
+  ageMs: number;
+  /** 距离作废还有多久（毫秒）；已过期的不低于 0。 */
+  remainingMs: number;
+}
+
+/** `{ttlMs, max, items}`：`ttlMs` 是令牌寿命，`max` 是内存里最多留几条。 */
+export interface PendingPageActions {
+  ttlMs: number;
+  max: number;
+  /** 最老的在最前面；过期的仍留在列表里（`remainingMs` 为 0），GET 不清它。 */
+  items: PendingPageAction[];
+}
+
+/** 撤回一条待确认动作：令牌当场作废，审计落一条 `deny`。 */
+export interface PageActionCancelResult {
+  ok: true;
+  id: string;
+  cancelled: true;
+}
 
 /** 一条插件斜杠指令：`/name 参数` 命中后直接跑 `tool`，一个模型请求都不发。 */
 export interface PluginCommandInfo {

@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView,
+  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsList, PluginStatsReset,
   Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -320,6 +320,13 @@ export const api = {
     () => get<PluginLogCounts>(`/plugins/log-counts${since ? `?since=${encodeURIComponent(since)}` : ''}`),
     () => mock.pluginLogCounts(since),
   ),
+  /** 全部插件的运行时台账：只含这个进程里跑过的，重启清零。 */
+  pluginStats: () => via(() => get<PluginStatsList>('/plugins/stats'), () => mock.pluginStats()),
+  /** 清空一个插件的台账（不影响它的日志）；后端幂等，本来没记录也返回 ok。 */
+  resetPluginStats: (id: string) => via(
+    () => post<PluginStatsReset>(`/plugins/${segment(id)}/stats/reset`, {}),
+    () => mock.resetPluginStats(id),
+  ),
   exportPlugins: (secrets = false) => via(() => get<PluginBundle>(`/plugins/export${secrets ? '?secrets=true' : ''}`), () => mock.exportPlugins(secrets)),
   importPlugins: (bundle: PluginBundle, dryRun = false) => via(() => post<PluginImportReport>('/plugins/import', { bundle, dryRun }), () => mock.importPlugins(bundle, dryRun)),
   pluginPages: (id: string) => via(() => get<PluginPagesView>(`/plugins/${segment(id)}/pages`), () => mock.pluginPages(id)),
@@ -349,6 +356,26 @@ export const api = {
       { approvalId, approve },
     ),
     () => mock.pluginPageActionConfirm(id, page, tool, approvalId, approve),
+  ),
+  /**
+   * 宿主侧账本：所有还挂着的待确认页面动作。
+   *
+   * iframe 里那台页面看不到这份数据——它只知道「自己发了个动作、在等结果」。列表归宿主，
+   * 所以撤销也只能在宿主这边做。`items` 最老的在前，过期项仍留在里面（`remainingMs` 为 0）。
+   */
+  pendingPageActions: () => via(
+    () => get<PendingPageActions>('/plugins/page-actions/pending'),
+    () => mock.pendingPageActions(),
+  ),
+  /**
+   * 撤回一条待确认动作：令牌当场作废，审计落一条 `deny`。
+   *
+   * 不存在/已处理是 404，过期是 410——两种都说明这条号已经没用了，界面应该刷新列表。
+   * `note` 会接在审计文案后面，用来记「为什么撤」。
+   */
+  cancelPageAction: (id: string, note?: string) => via(
+    () => post<PageActionCancelResult>(`/plugins/page-actions/${segment(id)}/cancel`, note ? { note } : {}),
+    () => mock.cancelPageAction(id, note),
   ),
   pluginConfig: (id: string) => via(() => get<PluginConfigView>(`/plugins/${segment(id)}/config`), () => mock.pluginConfig(id)),
   savePluginConfig: (id: string, values: Record<string, unknown>) => via(() => put<PluginConfigSaved>(`/plugins/${segment(id)}/config`, { values }), () => mock.savePluginConfig(id, values)),

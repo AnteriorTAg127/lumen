@@ -6,8 +6,8 @@
  * 配置与历史版本、依赖；底部是只读的权限审计矩阵。
  * 配置表单、冲突裁决、插件页面 iframe、市场面板都复用 `components/settings/` 的实现，这里只排版。
  */
-import { Download, Eye, FolderSearch, Puzzle, RefreshCw, Search, ShieldAlert, Trash2, Upload, Wrench } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { Clock3, Download, Eye, FolderSearch, Puzzle, RefreshCw, Search, ShieldAlert, Trash2, Upload, Wrench } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 // 配置表单、插件页面浮层、市场面板的样式都在 settings.css 里：这里直接引入，避免复制。
 import '../../components/settings/settings.css';
 import { PluginPage } from '../../components/settings/PluginPage';
@@ -19,12 +19,13 @@ import {
 } from '../../components/settings/PluginsSettings';
 import { DeleteConfirmation, errorMessage, useSettingsAction, useSettingsResource } from '../../components/settings/common';
 import { api } from '../../lib/api';
-import type { MarketIndex, PluginGrants, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import type { MarketIndex, PendingPageAction, PluginGrants, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo, PluginStats } from '../../lib/types';
 import { CapabilityGrants } from './CapabilityGrants';
 import { HookPayloadPanel, PAYLOAD_SOURCE_LABEL, useHookPayload } from './HookPayload';
 import { DependencyGraph } from './DependencyGraph';
 import { PermissionAudit } from './PermissionAudit';
 import { PluginLogs } from './PluginLogs';
+import { RuntimeLedger } from './RuntimeLedger';
 import './plugins.css';
 
 /** 市场索引只在用户读过仓库时才有：本地存过地址就拿一份，用不上就安静地不显示徽标。 */
@@ -73,6 +74,9 @@ export function PluginsPage(): JSX.Element {
   const [grants, setGrants] = useState<Record<string, PluginGrants>>({});
   /** 依赖图跟着插件状态走：扫描 / 启停 / 卸载之后 +1，卡片据此重算。 */
   const [graphToken, setGraphToken] = useState(0);
+  /** 运行时台账只活在宿主内存里：插件清单变动（扫描/启停/卸载）后重取，读不到就当没有记录。 */
+  const [stats, setStats] = useState<PluginStats[]>([]);
+  const [statsLoading, setStatsLoading] = useState(false);
   const filePicker = useRef<HTMLInputElement>(null);
 
   // 选中项跟着数据走：优先 URL 的 ?plugin=（审计页的跳转靠它），
@@ -92,6 +96,16 @@ export function PluginsPage(): JSX.Element {
     api.pluginGrants()
       .then(view => { if (alive) setGrants(Object.fromEntries(view.items.map(row => [row.id, row]))); })
       .catch(() => { if (alive) setGrants({}); });
+    return () => { alive = false; };
+  }, [data]);
+
+  useEffect(() => {
+    let alive = true;
+    setStatsLoading(true);
+    api.pluginStats()
+      .then(view => { if (alive) setStats(view.plugins); })
+      .catch(() => { if (alive) setStats([]); })
+      .finally(() => { if (alive) setStatsLoading(false); });
     return () => { alive = false; };
   }, [data]);
 
@@ -160,6 +174,14 @@ export function PluginsPage(): JSX.Element {
       : `${head} · 「${result.plugin.name}」已加载`;
   });
 
+  /** 清零只动运行时台账（宿主内存里的计数），不碰插件自己写的那份日志。 */
+  const resetStats = (id: string) => void action.run(async () => {
+    await api.resetPluginStats(id);
+    setStats(rows => rows.filter(row => row.id !== id));
+    const name = data?.find(row => row.id === id)?.name ?? id;
+    return `已清零「${name}」的运行时台账（日志不受影响）`;
+  });
+
   const toggle = (plugin: PluginInfo, enabled: boolean) => void action.run(async () => {
     const saved = await api.enablePlugin(plugin.id, enabled);
     setData(items => (items ?? []).map(row => row.id === saved.id ? mergeHooks(saved, items) : row));
@@ -186,6 +208,9 @@ export function PluginsPage(): JSX.Element {
         }}/>
       </div>
     </header>
+
+    {/* 待确认动作：页面发的可写动作挂在宿主这里，确认/撤回只属于这一页。 */}
+    <PendingActions names={Object.fromEntries(plugins.map(plugin => [plugin.id, plugin.name]))}/>
 
     {action.notice && <div className={`plugins-banner${action.notice.error ? ' is-error' : ' is-ok'}`} role={action.notice.error ? 'alert' : 'status'}>
       {action.notice.error && <ShieldAlert size={15}/>}<span>{action.notice.text}</span>
@@ -238,6 +263,7 @@ export function PluginsPage(): JSX.Element {
             onToggle={enabled => toggle(selected, enabled)} onRemove={() => { removal.clear(); setRemoving(selected); }}/>
           <PermissionAudit plugins={plugins} selectedId={selected.id}/>
         </>}
+        <RuntimeLedger stats={stats} loading={statsLoading} onReset={resetStats}/>
       </div>
     </div>
 
@@ -450,4 +476,126 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
     <PluginLogs pluginId={plugin.id}/>
     {openPage && <PluginPage plugin={plugin} page={openPage.name} title={openPage.title} actions={openPage.actions} onClose={() => setOpenPage(undefined)}/>}
   </article>;
+}
+/** 待确认动作的轮询间隔：令牌寿命 120 秒，15 秒一次就够跟上「别处确认掉了」。 */
+const PENDING_POLL_MS = 15_000;
+/** 一条提示留多久：够看清，又不会一直占着版面。 */
+const PENDING_NOTICE_MS = 6_000;
+
+/**
+ * 「待确认的动作」横幅：宿主侧的账本。
+ *
+ * 插件页面（sandbox iframe）发一个可写动作时，令牌挂在宿主这边；iframe 只知道「我在等结果」，
+ * 看不到这条队列、也撤不回。所以这份列表、倒计时和「取消」按钮都长在宿主页面上：
+ * 用户在别处也能看出「有东西卡着装不上」，并且当场作废，不用回去点页面里那条确认条。
+ *
+ * 两处刷新：一次 15 秒的轮询（页面隐藏时不发），以及某条倒计时走到 0 的那一刻（令牌会过期，
+ * 列表得跟着变）。拉取失败一律安静——这条横幅是旁路，不该用错误打断用户手里的事。
+ */
+function PendingActions({ names }: { names: Record<string, string> }) {
+  /** 列表和它的取样时刻一起存：倒计时要在前端每秒重算，不能每秒钟问一次后端。 */
+  const [feed, setFeed] = useState<{ items: PendingPageAction[]; at: number }>();
+  const [now, setNow] = useState(() => Date.now());
+  const [cancelling, setCancelling] = useState('');
+  const [notice, setNotice] = useState<{ text: string; error: boolean }>();
+  /** 上一次看到的条数：用来分辨「刚被清空」，好补一句「已无待确认动作」。 */
+  const seen = useRef(0);
+  const inFlight = useRef(false);
+
+  const load = useCallback(async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    try {
+      const view = await api.pendingPageActions();
+      setFeed({ items: view.items, at: Date.now() });
+      setNow(Date.now());
+      if (seen.current > 0 && view.items.length === 0) {
+        setNotice(current => ({
+          text: current?.text.startsWith('已取消') ? '已取消，这条确认号作废 · 已无待确认动作' : '已无待确认动作',
+          error: false,
+        }));
+      }
+      seen.current = view.items.length;
+    } catch {
+      // 静默：读不到就维持上一次的样子，倒计时照走。
+    } finally {
+      inFlight.current = false;
+    }
+  }, []);
+
+  // 轮询：进来先拉一次，之后每 15 秒；页面隐藏就停，回到前台立刻对齐。
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void load();
+    }, PENDING_POLL_MS);
+    const onVisible = () => { if (document.visibilityState === 'visible') void load(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
+  }, [load]);
+
+  // 每秒重画倒计时；某条刚好走到 0（原本还有剩）就重新拉一次，把过期后的账本对齐。
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      // 页面藏起来就不再倒计时：回来时上面那个 visibilitychange 会把列表和时钟一起对齐。
+      if (document.visibilityState !== 'visible') return;
+      const at = Date.now();
+      setNow(at);
+      if (feed?.items.some(item => item.remainingMs > 0 && at - feed.at >= item.remainingMs)) void load();
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [feed, load]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(undefined), PENDING_NOTICE_MS);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const cancel = async (id: string) => {
+    setCancelling(id);
+    try {
+      await api.cancelPageAction(id);
+      setNotice({ text: '已取消，这条确认号作废', error: false });
+    } catch (cause) {
+      // 404/410 都说明这条号早没了：如实说，然后靠下面的刷新对齐列表。
+      setNotice({ text: errorMessage(cause), error: true });
+    } finally {
+      setCancelling('');
+    }
+    await load();
+  };
+
+  const items = feed?.items ?? [];
+  if (items.length === 0 && !notice) return null;
+  const at = feed?.at ?? now;
+
+  return <section className="plugins-pending" role="status" aria-live="polite" aria-label="待确认的插件页面动作">
+    {items.length > 0 && <>
+      <header className="plugins-pending-head">
+        <h2><Clock3 size={14}/> 待确认的动作 <span className="plugins-count">{items.length}</span></h2>
+        <p>插件页面发起的可写工具停在这里，还没有执行。确认或撤回都只能在宿主这一页做：iframe 自己既看不到这条队列，也撤不回。</p>
+      </header>
+      <ul className="plugins-pending-list">{items.map(item => {
+        // 剩余时间按取样时刻往后推：每秒本地递减，归零后再由上面的 effect 去重拉。
+        const left = Math.max(0, item.remainingMs - Math.max(0, now - at));
+        const name = names[item.plugin] ?? item.plugin;
+        return <li key={item.id} className={`plugins-pending-row${left === 0 ? ' is-expired' : ''}`}>
+          <span className="plugins-pending-what">
+            <b title={item.plugin}>{name}</b> · {item.page} · <code>{item.tool}</code>
+          </span>
+          <span className="plugins-pending-age" title={item.sessionId
+            ? `令牌 ${item.id}，来自会话 ${item.sessionId}`
+            : `令牌 ${item.id}，没有绑定会话`}>剩 {Math.ceil(left / 1000)} 秒</span>
+          <button type="button" className="plugins-button is-tiny" disabled={cancelling === item.id}
+            aria-label={`取消 ${item.plugin} 的 ${item.tool}`} onClick={() => void cancel(item.id)}>
+            {cancelling === item.id ? '撤回中…' : '取消'}
+          </button>
+        </li>;
+      })}</ul>
+    </>}
+    {notice && <p className={`plugins-pending-note${notice.error ? ' is-error' : ''}`} role={notice.error ? 'alert' : undefined}>
+      {notice.error && <ShieldAlert size={14}/>}{notice.text}
+    </p>}
+  </section>;
 }

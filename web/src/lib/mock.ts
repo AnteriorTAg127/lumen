@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsList, PluginStatsReset, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -17,7 +17,12 @@ const mockPageActions = (plugin: PluginInfo) =>
 const mockPageConfirm = (plugin: PluginInfo) =>
   plugin.tools.filter(tool => !tool.readOnly).slice(0, 8).map(tool => tool.name);
 /** 演示模式的待确认令牌：只存在内存里，刷新页面即失效（和真后端一致）。 */
-const mockPageApprovals = new Map<string, { plugin: string; page: string; tool: string; args: Record<string, unknown> }>();
+const mockPageApprovals = new Map<string, { plugin: string; page: string; tool: string; args: Record<string, unknown>; created: number }>();
+/** 演示模式下的令牌寿命，与后端 `PAGE_APPROVAL_TTL` 对齐。 */
+const MOCK_PAGE_APPROVAL_TTL_MS = 120_000;
+const MOCK_PAGE_APPROVAL_MAX = 50;
+/** 演示模式的种子只放一次：撤掉之后列表就该真的变空，而不是下一轮又冒出来一条。 */
+let mockPageSeeded = false;
 /** 演示模式里的配置历史：内存留档，够驱动「历史版本」那块 UI。 */
 type MockPluginVersion = PluginConfigVersion & { values: Record<string, unknown> };
 const pluginHistory = new Map<string, MockPluginVersion[]>();
@@ -397,6 +402,24 @@ const pluginLogStore = new Map<string, PluginLogEntry[]>([[
     { id: 'log-demo-1', pluginId: 'hello', level: 'debug', message: 'kv 读取 miss：prefs.theme', at: new Date(Date.now() - 3_660_000).toISOString(), sessionId: null },
   ],
 ]]);
+
+/**
+ * 演示用的运行时台账：**进程内**数据（后端那份也在宿主内存里、重启清零），
+ * 所以这里同样是一份 Map——清零就是把键删掉，不走 `persist`。
+ *
+ * 数字特意造得「像跑过一阵」：有失败、有超时、有被拦下来的钩子，
+ * 好让界面上的四个计数与「最后一次错误」都不是空的。
+ */
+const pluginStatsStore = new Map<string, PluginStats>([
+  ['hello', {
+    id: 'hello',
+    calls: 42, failures: 3, hookRuns: 128, hookDenials: 4, timeouts: 1,
+    avgMs: 12.35, maxMs: 340.5,
+    lastError: '钩子 tool.before 返回的不是 JSON 对象，已按原参数放行',
+    lastErrorAt: new Date(Date.now() - 42_000).toISOString(),
+    lastCallAt: new Date(Date.now() - 12_000).toISOString(),
+  }],
+]);
 
 /** 找插件 + 取它的日志（`find` 不存在就抛「找不到插件」，与后端 404 对齐）。 */
 function pluginLogsOf(id: string): PluginLogEntry[] {
@@ -875,6 +898,15 @@ export const mock = {
     }
     return { counts };
   },
+  /** 运行时台账：没有记录的插件不出现（与后端一致）。 */
+  pluginStats: (): PluginStatsList => ({
+    plugins: [...pluginStatsStore.values()].sort((left, right) => left.id.localeCompare(right.id)),
+  }),
+  /** 清零是幂等的：本来就没有记录也返回 ok（后端不校验插件是否存在）。 */
+  resetPluginStats: (id: string): PluginStatsReset => {
+    pluginStatsStore.delete(id);
+    return { ok: true, id };
+  },
   pluginGraph: (): PluginGraph => mockPluginGraph(),
   installOrder: () => {
     // mock 没有真仓库：按 id 字典序给一个稳定顺序（真实顺序由后端拓扑排序算）。
@@ -988,7 +1020,7 @@ export const mock = {
     if (!declared.readOnly) {
       const approvalId = `pa_${makeId()}`;
       const pendingArgs = args ?? {};
-      mockPageApprovals.set(approvalId, { plugin: id, page, tool, args: pendingArgs });
+      mockPageApprovals.set(approvalId, { plugin: id, page, tool, args: pendingArgs, created: Date.now() });
       return clone({
         needsApproval: true, approvalId, plugin: id, page, tool, args: pendingArgs as Json,
         spec: { name: declared.name, description: declared.description }, expiresInSec: 120,
@@ -1008,6 +1040,47 @@ export const mock = {
     const declared = plugin.tools.find(item => item.name === tool);
     if (!declared) throw new Error(`插件 \`${id}\` 没有工具 \`${tool}\``);
     return clone({ plugin: id, page, tool, ok: true, content: `已执行 ${tool}（演示数据，未调用真实插件）`, isError: false });
+  },
+  /**
+   * 宿主侧账本（演示）：内存里那几条令牌，外加一条种子——演示模式打开插件页就该看得见横幅。
+   * 口径跟后端一致：最老的在前，过期项仍留着但 `remainingMs` 不低于 0。
+   */
+  pendingPageActions: (): PendingPageActions => {
+    if (!mockPageSeeded && mockPageApprovals.size === 0) {
+      const owner = db.plugins.find(item => item.tools.some(tool => !tool.readOnly));
+      mockPageApprovals.set(`pa_${makeId()}`, {
+        plugin: owner?.id ?? 'hello',
+        page: 'overview',
+        tool: owner?.tools.find(tool => !tool.readOnly)?.name ?? 'hello_counter',
+        args: {},
+        created: Date.now() - 42_000,
+      });
+      mockPageSeeded = true;
+    }
+    const now = Date.now();
+    const items = [...mockPageApprovals.entries()]
+      .map(([id, entry]) => {
+        const ageMs = Math.max(0, now - entry.created);
+        return {
+          id,
+          plugin: entry.plugin,
+          page: entry.page,
+          tool: entry.tool,
+          sessionId: null,
+          ageMs,
+          remainingMs: Math.max(0, MOCK_PAGE_APPROVAL_TTL_MS - ageMs),
+        };
+      })
+      .sort((left, right) => right.ageMs - left.ageMs);
+    return clone({ ttlMs: MOCK_PAGE_APPROVAL_TTL_MS, max: MOCK_PAGE_APPROVAL_MAX, items });
+  },
+  /** 撤回（演示）：令牌一次性，撤完就没了；文案跟真接口一样，方便对着看 404/410。 */
+  cancelPageAction: (id: string, _note?: string): PageActionCancelResult => {
+    const entry = mockPageApprovals.get(id);
+    if (!entry) throw new Error('确认号不存在或已处理');
+    if (Date.now() - entry.created >= MOCK_PAGE_APPROVAL_TTL_MS) throw new Error('确认号已过期');
+    mockPageApprovals.delete(id);
+    return { ok: true, id, cancelled: true };
   },
   pluginConfig: (id: string) => {
     find(db.plugins, id, '插件');
