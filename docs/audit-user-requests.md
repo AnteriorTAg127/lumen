@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.45.0-h22`，`cargo test --workspace` 620 passed、smoke 351 项、e2e 214 项（26 页），
+版本基线：`v0.45.0-h22`，`cargo test --workspace` 623 passed、smoke 351 项、e2e 214 项（26 页），
 Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 
 ## 一、初始目标（m00001）
@@ -223,6 +223,6 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | --- | --- | --- |
 | 插件页面能操作，但不能悄悄改机器（0.44 遗留） | 已交付 | `[[pages]].confirm` 声明必须确认的子集（非只读工具漏写即清单错误）；首发 `POST …/actions/{tool}` 对需确认的动作返回 **202 + approvalId** 且**不执行**；`POST …/actions/{tool}/confirm {approvalId, approve}` 才真跑，令牌**一次性 / 120 秒 / 最多 50 条 / 校验插件-页面-工具归属**；确认与否都写审计（`note` 区分「已确认」「已取消」） |
 | 前端确认层由宿主自己渲染 | 已交付 | `PluginPage.tsx` 内联确认条（不把令牌交给 iframe）；`lumen:action` → 202 → 用户点「确认执行」→ `lumen:action-result` |
-| 门禁 | 绿 | `cargo test --workspace` **620 passed**、release smoke **351/351**、release e2e **214/214（26 页）**、clippy/fmt/tsc/build 全绿、openapi **205 ops / 166 paths** |
+| 门禁 | 绿 | `cargo test --workspace` **623 passed**、release smoke **351/351**、release e2e **214/214（26 页）**、clippy/fmt/tsc/build 全绿、openapi **205 ops / 166 paths** |
 
 顺带修的两处：`scripts/smoke.sh` 的 `json()` 表达式里补上 `json` 模块（此前 `json.loads(d["content"])` 恒抛 `NameError`，导致「confirm 允许后执行」这项假红）；`crates/lumen-plugins/tests/hooks.rs::new_host_is_reachable_for_turn_side_hooks` 加串行锁（`current_host()` 是进程唯一 `Weak`，并行建宿主会互相顶掉）。
