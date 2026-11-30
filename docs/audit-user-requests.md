@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.42.0-e19`，`cargo test --workspace` 599 passed、smoke 332 项、e2e 206 项（24 页），
+版本基线：`v0.43.0-f20`，`cargo test --workspace` 607 passed、smoke 342 项、e2e 206 项（24 页），
 Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 
 ## 一、初始目标（m00001）
@@ -129,6 +129,7 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 0.39.0 | `v0.39.0-b16` | 市场安装先算依赖闭包：`GET /market/plan` + `withDependencies` 按拓扑序逐个装（远程逐包摘要校验）、`plugin install --with-deps --dry-run`、市场面板「需要先安装依赖」确认层；配置历史逐键差异（`diff_versions` / `/history/{file}/diff` / `plugin config-history --diff` / 设置页差异表）；568 tests / 307 smoke / 206 e2e |
 | 0.40.0 | `v0.40.0-c17` | 插件日志落库（迁移 v10 `plugin_logs`，每插件 2000 条，`GET/DELETE /api/plugins/{id}/logs`、`/logs/counts`、`lumen plugin logs`、`/plugins` 详情日志卡）；钩子 `reads/writes` 变成运行时边界（声明后只收到声明字段，未声明 `turn.note` 的写回被丢弃，未知字段升 Error，`hookDetails.enforced`）；587 tests / 319 smoke / 206 e2e |
 | 0.42.0 | `v0.42.0-e19` | 插件日志按会话汇总（`GET /api/plugins/{id}/logs/sessions`，warn/error 计数、首末时间、未归属回合单独统计；日志卡加会话 chip 与「打开会话 / 看这轮轨迹 / 复制 id」）；收藏插件源健康巡检（`GET /api/plugins/market/health`：可达性、签名档位、索引是否过期、`minLumen` 高于宿主的条目数，面板「巡检全部」+ `lumen plugin market health`）；599 tests / 332 smoke / 206 e2e |
+| 0.43.0 | `v0.43.0-f20` | 日志时间范围（`?since=` 严格 RFC3339，非法 400；三个 time chip；CLI `--since`）与未归属回合单独聚合（不再被会话 `LIMIT` 截断）；市场一键升级（`upgrade-all`，依赖拓扑序、失败不中断、`dryRun`，CLI `plugin market upgrade`，面板「全部升级 (N)」）；607 tests / 342 smoke / 206 e2e（24 页） |
 | 0.41.0 | `v0.41.0-d18` | 插件日志带上回合会话（`call_tool_in` → `HostState.session`，`?sessionId=` 与 `sessions[]`、CLI `--session`、日志卡会话下拉）；插件市场多仓库收藏（`plugins.marketRepos`、`/api/plugins/market/repos` 4 路并发探测、市场面板换仓库选择器 + 添加/移除、CLI `plugin market`）；594 tests / 327 smoke / 206 e2e |
 
 **现在真正还差的（诚实清单）**

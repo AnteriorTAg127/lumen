@@ -199,6 +199,21 @@
 .plugin-market-plan-order li.is-target { font-weight: 600; }
 .plugin-market-plan-order code { padding: 1px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface-2); }
 .plugin-market-plan-order small { flex-basis: 100%; }
+/* 一键升级：执行中的计数、结果列表（成功绿勾 / 跳过灰字 / 失败红字） */
+.plugin-market-upgrade-progress { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); }
+.plugin-market-upgrade-result { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.plugin-market-upgrade-result .settings-help { margin: 0; }
+.plugin-market-upgrade-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.plugin-market-upgrade-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-muted); }
+.plugin-market-upgrade-list strong { color: var(--text); font-weight: 600; }
+.plugin-market-upgrade-list code { padding: 1px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); }
+.plugin-market-upgrade-list small { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.plugin-market-upgrade-mark { width: 12px; text-align: center; font-weight: 700; }
+.plugin-market-upgrade-list li.is-ok .plugin-market-upgrade-mark { color: var(--green, #4fbf7f); }
+.plugin-market-upgrade-list li.is-failed, .plugin-market-upgrade-list li.is-failed .plugin-market-upgrade-mark { color: var(--danger, #e4798b); }
+.plugin-market-upgrade-list li.is-skipped { color: var(--text-muted); }
+.plugin-market-upgrade-reason { flex-basis: 100%; font-size: 11.5px; line-height: 1.35; }
+.plugin-market-upgrade-result .settings-toolbar { margin: 0; }
 /* 源健康巡检：一次看清所有收藏源（可达 / 签名 / 新鲜度），一行一个源 */
 .plugin-market-health { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
 .plugin-market-health-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }

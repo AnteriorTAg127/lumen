@@ -15,6 +15,8 @@
 | 插件页面桥只读四个键 | `self` / `tools` / `config` / `sessions` / `stats` | 每加一个键都是扩大沙箱能力面，得先想清楚泄露边界，再动 `PluginPage.tsx` 的白名单 |
 | 插件日志只收 `host_call("log")` | 0.40.0 起这些行会落库（每插件 2000 条上限），但宿主侧的 `tracing` 与插件的 stdout 都不进这张表 | wasm 里本来没有 stdout；宿主自己的日志另有出口。硬要合并会在同一张表里混两种来源、筛选反而变难。要收宿主输出得在 `host.rs` 的 `invoke_on_thread` 外面挂 writer |
 
+| 一键升级没有逐条进度 | 一次 `POST /api/plugins/market/upgrade-all` 装完才返回，界面只能显示「正在升级 1/N」然后直接换结果列表 | 要逐条回报得把 handler 换成 SSE 流式响应，smoke 与前端都要跟着改；前端退回「逐个调单装接口」能拿到真进度，但会丢掉后端的依赖排序与跳过理由，不划算 |
+
 ## 二、审批日志与审计
 
 | 缺口 | 现状 | 要补就动这里 |

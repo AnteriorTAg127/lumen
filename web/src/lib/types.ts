@@ -216,8 +216,8 @@ export interface PluginLogSession { id: string; title: string; count: number }
 
 /**
  * `GET /api/plugins/{id}/logs/sessions` 的一行：一个会话在该插件日志里的汇总。
- * `sessionId` 为空串表示「未归属回合」，这一组不会出现在 `sessions` 里，
- * 而是由响应顶层的 `orphan` 给出。
+ * `sessionId` 一定非空——「未归属回合」不进 `sessions`，而是由响应顶层的 `orphan`
+ * 单独给出，且不占 20 个会话的名额。
  */
 export interface PluginLogSessionSummary {
   sessionId: string;
@@ -244,7 +244,7 @@ export interface PluginLogSessionsView {
 
 /**
  * `GET /api/plugins/{id}/logs`：`entries` 受 `limit` 限制，`total` 是当前筛选下的总量；
- * `sessions` 始终是该插件的全部会话（不受 `sessionId` 筛选影响）。
+ * `sessions` 是该插件在 `since` 范围内出现过的全部会话（不受 `sessionId` 筛选影响）。
  */
 export interface PluginLogList {
   id: string;
@@ -790,6 +790,44 @@ export interface MarketHealth {
   /** 逐个源的探测结果，顺序与收藏顺序一致。 */
   repos: MarketRepo[];
   summary: MarketHealthSummary;
+}
+
+/** 一键升级里的一条结果：成功和失败都在 `upgraded` 里，靠 `ok` 区分。 */
+export interface MarketUpgradeItem {
+  id: string;
+  /** 是否装上/校验通过。 */
+  ok: boolean;
+  /** 升级前本机版本；没装过（正常情况下不会出现）时为 null。 */
+  fromVersion: string | null;
+  /** 仓库里的目标版本。 */
+  toVersion: string;
+  /** 失败原因；成功时为 null。 */
+  error: string | null;
+}
+
+/** 没升级的条目 + 具体理由（需要更高 Lumen / 不降级 / 签名不可信 / 缺依赖）。 */
+export interface MarketUpgradeSkip {
+  id: string;
+  reason: string;
+}
+
+/** 一键升级的计数：candidates 只算通过初筛的，skipped 是初筛挡下的。 */
+export interface MarketUpgradeSummary {
+  candidates: number;
+  upgraded: number;
+  skipped: number;
+  failed: number;
+}
+
+/** `POST /api/plugins/market/upgrade-all`：逐个升级已装且仓库更新的插件，单个失败不中断。 */
+export interface MarketUpgradeReport {
+  /** 实际读取的仓库地址（相对路径已解析成绝对路径）。 */
+  repo: string;
+  /** 只算不装时为 true。 */
+  dryRun: boolean;
+  upgraded: MarketUpgradeItem[];
+  skipped: MarketUpgradeSkip[];
+  summary: MarketUpgradeSummary;
 }
 
 export interface PluginConfigSaved {

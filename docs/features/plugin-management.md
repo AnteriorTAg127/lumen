@@ -669,6 +669,31 @@ PATCH `/api/settings` 时与 `trustedKeys` 一起深合并，落库前按「去�
 不写 `localStorage`。CLI 是 `lumen plugin market health [--json]`，`--json` 与 HTTP 响应同形，
 文本模式每源一行（`✓ 可达 · e2e-market · 7 个插件 · 签名 active · 生成于 …`）并在末尾给出摘要行。
 
+### 一键升级
+
+市场条目已经有「已装 / 可升级」标记，但源里攒了七八个更新时一个个点太笨，0.42 起加了批量入口：
+`POST /api/plugins/market/upgrade-all`（body `{repo, dryRun?, allowHashMismatch?}`）一次把「本机装了且仓库版本更高」
+的插件按依赖序升完，单个失败不中断。
+
+- **只升已装的**：没装过的条目不会被顺手装进来（那是「安装」，不是「升级」）；本机版本高于仓库的进
+  `skipped`，理由写「本机版本更新（1.2.0 > 1.0.0），不降级」——宁可不动，也不替人回退。
+- **先过两道闸**：`minLumen` 不满足（「需要 Lumen ≥ 99.0.0（当前 0.41.0）」）与签名不可信
+  （索引没签名但本机要求强制校验、或 keyId 不在信任列表里）都在计划阶段就落进 `skipped`，不白下载一次 wasm。
+- **顺序来自 `plan_install`**：候选都从「已装表」里摘掉再逐个算计划，于是拓扑序算出的是「被依赖的在前」，
+  同一批里 A 依赖 B 就先升 B；闭包里有候选之外的依赖 → 跳过并说明「需要先安装依赖 X（一键升级只升已装的，不装新插件）」。
+- **失败不连坐**：每个插件各自 `stage`（远程仓库即 `materialize` + 摘要校验）→ 安装 → `cleanup`，
+  某一只的 wasm 摘要对不上就只把它记成 `{ok:false, error}`，后面的照升。结果结构：
+  `{repo, dryRun, upgraded:[{id, ok, fromVersion, toVersion, error}], skipped:[{id, reason}], summary:{candidates, upgraded, skipped, failed}}`。
+- **dryRun**：`upgraded` 里照样列出会升谁、从哪版到哪版，但一个都不装——smoke 用它验「算得对、版本没动」。
+- **CLI**：`lumen plugin market upgrade <repo> [--dry-run] [--json]`，`--json` 与 HTTP 响应同形；
+  文本模式 dry-run 打「可升级 N 个插件（dry-run，一个都没装）：」，真跑打「升级完成：成功 N 个，失败 N 个，跳过 N 个（候选 N）」。
+- **界面**：工具栏的「全部升级 (N)」只在该源有 `hasUpdate` 条目时出现，点开先弹确认层（列出 `名字 旧 → 新`），
+  确认后才发请求；完成后把报告摊成一小段列表（成功绿勾、跳过灰字带理由、失败红字），再 `load(true)` 重读索引。
+  仓库签名不可信时按钮禁用（`signature.detail` 进 tooltip）。
+
+*边界*：一次性请求没有逐条进度，界面只能显示「正在升级 1/N」然后直接换结果列表。想要真正的 i/N 得让后端
+用 SSE 流式回报，或者前端退回「逐个调单装接口」——后者会丢掉后端的依赖排序与跳过理由，不划算，所以先这样。
+
 ## 四之一、四步闭环
 
 ```

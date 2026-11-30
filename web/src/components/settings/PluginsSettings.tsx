@@ -2,7 +2,7 @@ import { Download, FolderSearch, RefreshCw, ShieldCheck, Trash2, Upload } from '
 import type { CSSProperties } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { InstallOrderResult, Json, MarketEntry, MarketHealth, MarketIndex, MarketPlan, MarketRepo, MarketSignature, PluginConfigDiff, PluginConfigField, PluginConfigKind, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import type { InstallOrderResult, Json, MarketEntry, MarketHealth, MarketIndex, MarketPlan, MarketRepo, MarketSignature, MarketUpgradeReport, PluginConfigDiff, PluginConfigField, PluginConfigKind, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
 import { HookPayloadPanel, PAYLOAD_SOURCE_LABEL, useHookPayload } from '../../pages/plugins/HookPayload';
 import PluginConflictsPanel from './PluginConflictsPanel';
 import { ConfigDiffTable } from './ConfigDiffTable';
@@ -382,10 +382,17 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const [healthError, setHealthError] = useState('');
   const picker = useRef<HTMLDetailsElement>(null);
   const booted = useRef(false);
+  /** 一键升级：确认层列出的待升级条目、执行中的 i/N、以及拿回来的报告。 */
+  const [upgradePrompt, setUpgradePrompt] = useState<MarketEntry[]>();
+  const [upgradeBusy, setUpgradeBusy] = useState<{ current: number; total: number }>();
+  const [upgradeReport, setUpgradeReport] = useState<MarketUpgradeReport>();
+  const [upgradeError, setUpgradeError] = useState('');
   // 仓库级签名状态：enforced 表示设置里填了信任公钥，此时未通过就不能装
   const signature = index?.signature;
   const untrusted = Boolean(signature?.enforced && !(signature.trusted && signature.verified));
   const selectedRepo = repos.find(item => item.url === repo);
+  // 「全部升级」只在本机装了、仓库里版本更高时出现；数量直接写在按钮上
+  const updatable = index?.plugins.filter(entry => entry.hasUpdate) ?? [];
 
   /** 真正读索引；`quiet` 用于安装后的自动重读，不刷提示行。 */
   const readIndex = async (target: string, quiet = false) => {
@@ -534,6 +541,25 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
     return text;
   };
 
+  /**
+   * 一键升级：确认层的数据就来自当前索引（不额外打请求），确认后才调后端。
+   * 后端一个请求按依赖序装完、单个失败不中断；进度只能给到「正在升级 1/N」，
+   * 报告回来立刻换成结果列表，不假装逐条推进。
+   */
+  const runUpgrade = async () => {
+    const targets = upgradePrompt ?? [];
+    setUpgradePrompt(undefined);
+    if (targets.length === 0) return;
+    setUpgradeBusy({ current: 1, total: targets.length });
+    setUpgradeError(''); setUpgradeReport(undefined); setNotice('');
+    try {
+      setUpgradeReport(await api.marketUpgradeAll(repo.trim()));
+      onInstalled();
+      await load(true);
+    } catch (cause) { setUpgradeError(errorMessage(cause)); }
+    finally { setUpgradeBusy(undefined); }
+  };
+
   return <section className="plugin-market" aria-busy={loading}>
     <div className="plugin-market-head">
       <div>
@@ -586,11 +612,42 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
         </button>
         <button type="button" className="button secondary" disabled={loading} onClick={() => void load()}>{loading ? '读取中…' : '读取索引'}</button>
         <button type="button" className="button secondary" disabled={loading || !repo.trim()} onClick={() => void previewOrder()}>预览安装顺序</button>
+        {updatable.length > 0 && <button type="button" className="button primary"
+          disabled={loading || untrusted || installing !== '' || upgradeBusy !== undefined}
+          title={untrusted ? signature?.detail ?? '仓库签名未通过信任策略' : `按依赖顺序把这 ${updatable.length} 个插件升到仓库版本`}
+          onClick={() => { setUpgradeError(''); setUpgradeReport(undefined); setUpgradePrompt(updatable); }}>
+          <RefreshCw size={14}/> 全部升级 ({updatable.length})
+        </button>}
       </div>
     </div>
     {error && <div className="error-label settings-feedback" role="alert">{error}</div>}
     {notice && <div className="settings-status settings-feedback" role="status">{notice}</div>}
     {healthError && <div className="error-label settings-feedback" role="alert">巡检失败：{healthError}</div>}
+    {upgradeBusy && <div className="plugin-market-upgrade-progress" role="status">
+      <RefreshCw size={14}/> 正在升级 {upgradeBusy.current}/{upgradeBusy.total}…
+    </div>}
+    {upgradeError && <div className="error-label settings-feedback" role="alert">一键升级失败：{upgradeError}</div>}
+    {upgradeReport && <div className="plugin-market-upgrade-result">
+      <p className="settings-help">
+        一键升级{upgradeReport.dryRun ? '预演' : ''}：成功 {upgradeReport.summary.upgraded} 个 · 跳过 {upgradeReport.summary.skipped} 个 · 失败 {upgradeReport.summary.failed} 个（候选 {upgradeReport.summary.candidates} 个）
+      </p>
+      <ul className="plugin-market-upgrade-list">
+        {upgradeReport.upgraded.map(item => <li key={item.id} className={item.ok ? 'is-ok' : 'is-failed'}>
+          <span className="plugin-market-upgrade-mark" aria-hidden="true">{item.ok ? '✓' : '✗'}</span>
+          <code>{item.id}</code>
+          <small>{item.fromVersion ? `v${item.fromVersion} → v${item.toVersion}` : `v${item.toVersion}`}</small>
+          {!item.ok && <span className="plugin-market-upgrade-reason">{item.error ?? '未知原因'}</span>}
+        </li>)}
+        {upgradeReport.skipped.map(item => <li key={`skip-${item.id}`} className="is-skipped">
+          <span className="plugin-market-upgrade-mark" aria-hidden="true">·</span>
+          <code>{item.id}</code>
+          <span className="plugin-market-upgrade-reason">跳过：{item.reason}</span>
+        </li>)}
+      </ul>
+      <div className="settings-toolbar">
+        <button type="button" className="button secondary" onClick={() => setUpgradeReport(undefined)}>收起</button>
+      </div>
+    </div>}
     {health && <div className="plugin-market-health">
       <div className="plugin-market-health-head">
         <strong>源健康巡检</strong>
@@ -665,6 +722,21 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
         })}
       </ul>
     </div>}
+    {upgradePrompt && <Modal title="全部升级" onClose={() => setUpgradePrompt(undefined)}>
+      <p className="settings-modal-copy">
+        这些插件会升到仓库里的版本，按依赖顺序逐个装；单个失败不会中断其它，装完自动刷新索引。
+      </p>
+      <ul className="plugin-market-upgrade-list">
+        {upgradePrompt.map(entry => <li key={entry.id}>
+          <strong>{entry.name}</strong>
+          <code>v{entry.installedVersion ?? '?'} → v{entry.version}</code>
+        </li>)}
+      </ul>
+      <div className="form-actions">
+        <button type="button" className="button secondary" onClick={() => setUpgradePrompt(undefined)}>取消</button>
+        <button type="button" className="button primary" onClick={() => void runUpgrade()}>开始升级</button>
+      </div>
+    </Modal>}
     {confirm && <DeleteConfirmation title="卸载插件"
       description={`从本机卸载「${confirm.name}」${confirm.installedVersion ? ` v${confirm.installedVersion}` : ''}？卸载后市场条目会立刻回到「安装」态。`}
       action={remove} onClose={() => setConfirm(undefined)} onConfirm={() => uninstall(confirm)}/>}

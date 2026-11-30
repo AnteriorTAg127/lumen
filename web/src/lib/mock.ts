@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -386,6 +386,11 @@ function pluginLogsOf(id: string): PluginLogEntry[] {
   return pluginLogStore.get(id) ?? [];
 }
 
+/** 时间范围：`at >= since`（两边都是 UTC ISO 串，直接字典序比较）；省略等于不筛。 */
+function sinceLogs(entries: PluginLogEntry[], since?: string): PluginLogEntry[] {
+  return since ? entries.filter(entry => entry.at >= since) : entries;
+}
+
 /**
  * 汇总日志里出现过的会话：最近活跃的在前，最多 20 个；标题从演示会话里查，
  * 查不到（会话已删）就回落到 id 前 12 位——与后端 `plugin_log_sessions` 同口径。
@@ -424,7 +429,7 @@ function pluginLogOrphan(entries: PluginLogEntry[]): PluginLogOrphan {
 
 /**
  * 按会话汇总：最近活跃的在前，最多 20 个；标题从演示会话里查，查不到就回落到
- * id 前 12 位——与后端 `plugin_log_session_summaries` 同口径。
+ * id 前 12 位——与后端 `plugin_log_sessions` 同口径。
  */
 function pluginLogSessionSummaries(entries: PluginLogEntry[]): PluginLogSessionSummary[] {
   const buckets = new Map<string, PluginLogSessionSummary>();
@@ -734,6 +739,8 @@ export const mock = {
           ? `旧密钥签名：keyId ${keyId.slice(0, 8)}…（建议用新密钥重签后重新索引）`
           : '已签名（信任列表为空，未强制校验）',
     };
+    // 仓库里的 hello 是 0.2.0，本机装的是 0.1.0 时就能演示「全部升级」。
+    const helloVersion = db.plugins.find(item => item.id === 'hello')?.version ?? null;
     return clone({
       repo,
       name: 'demo-registry',
@@ -741,7 +748,7 @@ export const mock = {
       currentVersion: '0.13.0',
       signature,
       plugins: [
-        { id: 'hello', name: '问候插件', version: '0.1.0', description: '演示插件', author: 'lumen', permissions: ['log'], tools: 1, pages: [], hooks: ['tool.before'], hookDetails: demoPluginHookDetails.hello, minLumen: null, sha256: '', path: 'hello', installed: db.plugins.some(item => item.id === 'hello'), installedVersion: db.plugins.find(item => item.id === 'hello')?.version ?? null, hasUpdate: false, compatible: true, signed: true, trust, trustKeyPrefix: signature.trustKeyPrefix, dependencies: {} as Record<string, string>, missingDependencies: [] },
+        { id: 'hello', name: '问候插件', version: '0.2.0', description: '演示插件', author: 'lumen', permissions: ['log'], tools: 1, pages: [], hooks: ['tool.before'], hookDetails: demoPluginHookDetails.hello, minLumen: null, sha256: '', path: 'hello', installed: helloVersion !== null, installedVersion: helloVersion, hasUpdate: helloVersion !== null && helloVersion !== '0.2.0', compatible: true, signed: true, trust, trustKeyPrefix: signature.trustKeyPrefix, dependencies: {} as Record<string, string>, missingDependencies: [] },
         { id: 'needy', name: '缺依赖演示', version: '0.3.0', description: '依赖 base-tools，但本机没装', author: 'lumen', permissions: [], tools: 0, pages: [], hooks: [], minLumen: null, sha256: '', path: 'needy', installed: false, installedVersion: null, hasUpdate: false, compatible: true, signed: true, trust, trustKeyPrefix: signature.trustKeyPrefix, dependencies: { 'base-tools': '>=0.2.0' }, missingDependencies: ['base-tools >=0.2.0（当前未安装）'] },
         { id: 'future', name: '未来插件', version: '9.0.0', description: '需要更新的宿主机', author: 'lumen', permissions: [], tools: 0, pages: [], hooks: [], minLumen: '99.0.0', sha256: '', path: 'future', installed: false, installedVersion: null, hasUpdate: false, compatible: false, signed: true, trust, trustKeyPrefix: signature.trustKeyPrefix, dependencies: {} as Record<string, string>, missingDependencies: [] },
       ],
@@ -816,8 +823,8 @@ export const mock = {
     find(db.plugins, id, '插件');
     return { id, events: clone(grantState(id).events.slice(0, 50)) };
   },
-  pluginLogs: (id: string, limit = 200, sessionId?: string): PluginLogList => {
-    const entries = pluginLogsOf(id);
+  pluginLogs: (id: string, limit = 200, sessionId?: string, since?: string): PluginLogList => {
+    const entries = sinceLogs(pluginLogsOf(id), since);
     const sessions = pluginLogSessions(entries);
     const filtered = sessionId ? entries.filter(entry => entry.sessionId === sessionId) : entries;
     const cap = Math.max(1, Math.min(500, Math.trunc(limit) || 200));
@@ -828,8 +835,8 @@ export const mock = {
       sessions: clone(sessions),
     };
   },
-  pluginLogSessions: (id: string): PluginLogSessionsView => {
-    const entries = pluginLogsOf(id);
+  pluginLogSessions: (id: string, since?: string): PluginLogSessionsView => {
+    const entries = sinceLogs(pluginLogsOf(id), since);
     return {
       id,
       sessions: clone(pluginLogSessionSummaries(entries)),
@@ -842,9 +849,12 @@ export const mock = {
     pluginLogStore.set(id, []);
     return { id, removed };
   },
-  pluginLogCounts: (): PluginLogCounts => {
+  pluginLogCounts: (since?: string): PluginLogCounts => {
     const counts: Record<string, number> = {};
-    for (const [id, entries] of pluginLogStore) if (entries.length) counts[id] = entries.length;
+    for (const [id, entries] of pluginLogStore) {
+      const visible = sinceLogs(entries, since).length;
+      if (visible) counts[id] = visible;
+    }
     return { counts };
   },
   pluginGraph: (): PluginGraph => mockPluginGraph(),
@@ -907,6 +917,23 @@ export const mock = {
       install,
       blocked: { versionIssues: [], missing, reason },
     };
+  },
+  /** 一键升级：dryRun 只算不装；真跑时只把演示插件的版本推到仓库版本，跳过项给具体理由。 */
+  marketUpgradeAll: (repo: string, dryRun = false): MarketUpgradeReport => {
+    const market = mock.marketIndex(repo);
+    const upgraded: MarketUpgradeItem[] = [];
+    const skipped: MarketUpgradeSkip[] = [];
+    for (const entry of market.plugins) {
+      if (!entry.installed || !entry.hasUpdate) continue;
+      if (!entry.compatible) { skipped.push({ id: entry.id, reason: `需要 Lumen ≥ ${entry.minLumen ?? '?'}（当前 ${market.currentVersion}）` }); continue; }
+      if (market.signature?.enforced && !market.signature.trusted) { skipped.push({ id: entry.id, reason: '签名不可信，不自动升级' }); continue; }
+      if ((entry.missingDependencies ?? []).length > 0) { skipped.push({ id: entry.id, reason: `缺依赖：${entry.missingDependencies!.join('、')}` }); continue; }
+      const row = db.plugins.find(item => item.id === entry.id);
+      const fromVersion = row?.version ?? entry.installedVersion ?? null;
+      if (!dryRun && row) { Object.assign(row, { version: entry.version, updatedAt: date() }); persist('plugins', db.plugins); }
+      upgraded.push({ id: entry.id, ok: true, fromVersion, toVersion: entry.version, error: null });
+    }
+    return { repo: market.repo, dryRun, upgraded, skipped, summary: { candidates: upgraded.length, upgraded: upgraded.length, skipped: skipped.length, failed: 0 } };
   },
   exportPlugins: async (secrets = false) => ({
     format: 'lumen-plugins/1',

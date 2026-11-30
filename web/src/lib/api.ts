@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView,
+  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView,
   Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -270,6 +270,11 @@ export const api = {
     () => get<MarketPlan>(`/plugins/market/plan?repo=${encodeURIComponent(repo)}&id=${encodeURIComponent(id)}`),
     () => mock.marketPlan(repo, id),
   ),
+  /** 一键升级：只升「本机装了且仓库版本更高」的条目，单个失败不中断；`dryRun` 只算不装。 */
+  marketUpgradeAll: (repo: string, dryRun = false, allowHashMismatch = false) => via(
+    () => post<MarketUpgradeReport>('/plugins/market/upgrade-all', { repo, dryRun, allowHashMismatch }),
+    () => mock.marketUpgradeAll(repo, dryRun),
+  ),
   /** 预览安装顺序：不传 repo 就看本机这批已装插件怎么排。 */
   installOrder: (repo?: string) => via(
     () => post<InstallOrderResult>('/plugins/install-order', repo?.trim() ? { repo: repo.trim() } : {}),
@@ -289,25 +294,32 @@ export const api = {
   pluginGrantEvents: (id: string) => via(() => get<PluginGrantEvents>(`/plugins/${segment(id)}/grants/events`), () => mock.pluginGrantEvents(id)),
   /**
    * 插件日志：新的在前，`limit` 只影响 entries（后端夹到 1–500），`total` 是当前筛选下的总量。
-   * 传 `sessionId` 只看那一轮会话写的行；空串/不传等于不筛。
+   * 传 `sessionId` 只看那一轮会话写的行；传 `since`（RFC3339）只看该时间之后的日志。
+   * 空串/不传都等于不筛。
    */
-  pluginLogs: (id: string, limit = 200, sessionId?: string) => via(
+  pluginLogs: (id: string, limit = 200, sessionId?: string, since?: string) => via(
     () => get<PluginLogList>(`/plugins/${segment(id)}/logs?limit=${Math.trunc(limit)}${
-      sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ''}`),
-    () => mock.pluginLogs(id, limit, sessionId),
+      sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ''}${
+      since ? `&since=${encodeURIComponent(since)}` : ''}`),
+    () => mock.pluginLogs(id, limit, sessionId, since),
   ),
   /** 清空该插件的日志；删了不补写，所以界面上要二次确认。 */
   clearPluginLogs: (id: string) => via(() => del<PluginLogCleared>(`/plugins/${segment(id)}/logs`), () => mock.clearPluginLogs(id)),
   /**
    * 按会话汇总该插件的日志：`sessions` 最多 20 个、最近活跃的在前，`orphan` 是
-   * 未归属回合的总数。会话下拉与「只看异常」用它，不用再翻一遍明细。
+   * 未归属回合的全量计数（不占 20 个名额）。`since` 同时收窄两组。
+   * 会话下拉与「只看异常」用它，不用再翻一遍明细。
    */
-  pluginLogSessions: (id: string) => via(
-    () => get<PluginLogSessionsView>(`/plugins/${segment(id)}/logs/sessions`),
-    () => mock.pluginLogSessions(id),
+  pluginLogSessions: (id: string, since?: string) => via(
+    () => get<PluginLogSessionsView>(`/plugins/${segment(id)}/logs/sessions${
+      since ? `?since=${encodeURIComponent(since)}` : ''}`),
+    () => mock.pluginLogSessions(id, since),
   ),
-  /** 一次拿到全部插件的日志条数（列表卡上的小徽标用）。 */
-  pluginLogCounts: () => via(() => get<PluginLogCounts>('/plugins/log-counts'), mock.pluginLogCounts),
+  /** 一次拿到全部插件的日志条数（列表卡上的小徽标用）；`since` 只数该时间之后的日志。 */
+  pluginLogCounts: (since?: string) => via(
+    () => get<PluginLogCounts>(`/plugins/log-counts${since ? `?since=${encodeURIComponent(since)}` : ''}`),
+    () => mock.pluginLogCounts(since),
+  ),
   exportPlugins: (secrets = false) => via(() => get<PluginBundle>(`/plugins/export${secrets ? '?secrets=true' : ''}`), () => mock.exportPlugins(secrets)),
   importPlugins: (bundle: PluginBundle, dryRun = false) => via(() => post<PluginImportReport>('/plugins/import', { bundle, dryRun }), () => mock.importPlugins(bundle, dryRun)),
   pluginPages: (id: string) => via(() => get<PluginPagesView>(`/plugins/${segment(id)}/pages`), () => mock.pluginPages(id)),

@@ -8,6 +8,9 @@
  * 会话这一层用 `GET /api/plugins/{id}/logs/sessions` 的汇总（total/warn/error/首末时间），
  * 于是下拉里能直接标出「哪一轮出过事」；选中会话后卡头给出打开会话、看轨迹、复制 id
  * 三个出口，把「看日志」接到「去那一轮」。
+ *
+ * 时间范围是三个 chip（全部时间 / 近 1 小时 / 近 24 小时）：切了就把算出来的 `since`
+ * 同时传给明细与汇总两个接口，服务端裁剪，前端只负责显示空态。
  */
 import { RefreshCw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
@@ -30,6 +33,20 @@ const FILTERS: { key: LevelFilter; label: string }[] = [
 /** 会话范围：全部会话 / 只看有 warn+error 的会话。 */
 type SessionScope = 'all' | 'abnormal';
 const isAbnormal = (session: PluginLogSessionSummary) => session.warn + session.error > 0;
+
+/** 时间范围 chip：`hours` 为 undefined 表示不筛。 */
+type TimeRange = 'all' | '1h' | '24h';
+const TIME_RANGES: { key: TimeRange; label: string; hours?: number }[] = [
+  { key: 'all', label: '全部时间' },
+  { key: '1h', label: '近 1 小时', hours: 1 },
+  { key: '24h', label: '近 24 小时', hours: 24 },
+];
+
+/** 时间 chip → 接口的 `since`（RFC3339 UTC 毫秒串）；「全部时间」不传。 */
+function sinceFor(range: TimeRange): string | undefined {
+  const hours = TIME_RANGES.find(item => item.key === range)?.hours;
+  return hours ? new Date(Date.now() - hours * 3_600_000).toISOString() : undefined;
+}
 
 /** `at` 是 UTC ISO：卡片里只显示时分秒，完整时间挂在 `title` 上。 */
 function clock(iso: string): string {
@@ -94,14 +111,16 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
     setLoadedPlugin(pluginId);
     setSession('');
   }
-  // 明细与汇总一起取：一个是当前筛选下的行，一个是全部会话的计数/首末时间。
+  const [timeRange, setTimeRange] = useState<TimeRange>('all');
+  // 明细与汇总一起取：一个是当前筛选下的行，一个是（同一时间范围内）全部会话的计数/首末时间。
   const load = useCallback(async () => {
+    const since = sinceFor(timeRange);
     const [list, summaries] = await Promise.all([
-      api.pluginLogs(pluginId, LOG_LIMIT, session || undefined),
-      api.pluginLogSessions(pluginId),
+      api.pluginLogs(pluginId, LOG_LIMIT, session || undefined, since),
+      api.pluginLogSessions(pluginId, since),
     ]);
     return { list, summaries };
-  }, [pluginId, session]);
+  }, [pluginId, session, timeRange]);
   const { data, error, retry } = useSettingsResource(load);
   const [filter, setFilter] = useState<LevelFilter>('all');
   const [scope, setScope] = useState<SessionScope>('all');
@@ -139,6 +158,11 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
     // 只看异常时，当前选中的会话若没有异常就不该继续筛着（下拉里已经没有它了）。
     const nextVisible = next === 'abnormal' ? summaries.filter(isAbnormal) : summaries;
     if (session && !nextVisible.some(item => item.sessionId === session)) setSession('');
+  };
+  const chooseTimeRange = (next: TimeRange) => {
+    setTimeRange(next);
+    // 换了时间窗，上一轮选中的会话可能已经不在范围内：回到「全部会话」，别让下拉悬空。
+    setSession('');
   };
   const copySessionId = async (id: string) => {
     setCopied(await copyText(id) ? id : '');
@@ -192,6 +216,15 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
             只看异常<span className="plugin-logs-count">{abnormalCount}</span>
           </button>
         </div>
+        <div className="plugin-logs-time-chips" role="group" aria-label="时间范围">
+          {TIME_RANGES.map(item => <button key={item.key} type="button" className="plugin-logs-chip"
+            title={item.hours ? `只看最近 ${item.hours} 小时的日志` : '不按时间筛选'}
+            data-active={timeRange === item.key ? 'true' : undefined}
+            aria-pressed={timeRange === item.key}
+            onClick={() => chooseTimeRange(item.key)}>
+            {item.label}
+          </button>)}
+        </div>
       </div>
       <div className="plugin-logs-filters" role="group" aria-label="按等级筛选日志">
         {FILTERS.map(item => <button key={item.key} type="button" className="plugin-logs-filter"
@@ -218,7 +251,9 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
         </p>
       : entries.length === 0
         ? <p className="plugins-hint">
-            {session ? '这个会话还没有该插件的日志' : '这个插件还没有输出日志'}
+            {timeRange !== 'all'
+              ? '这个时间范围内没有日志'
+              : session ? '这个会话还没有该插件的日志' : '这个插件还没有输出日志'}
           </p>
         : shown.length === 0
           ? <p className="plugins-hint">没有「{FILTERS.find(item => item.key === filter)?.label}」级别的日志。</p>

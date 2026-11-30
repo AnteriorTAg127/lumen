@@ -157,6 +157,19 @@ if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
     "True" "/logs/sessions 至少一条会话且 total > 0"
   check "$(echo "$SESSION_SUMMARIES" | json "all(s['warn'] + s['error'] <= s['total'] for s in d['sessions']) and d['orphan']['warn'] + d['orphan']['error'] <= d['orphan']['total']")" \
     "True" "/logs/sessions 的 warn+error 不超过 total"
+
+  # 时间范围：since 是严格 RFC3339，非法输入是 400；orphan 与会话一样受 since 收窄，
+  # 但它是单独聚合的——会话再多也不会把「未归属」挤掉。
+  LOG_FUTURE=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/hello/logs?limit=5&since=2999-01-01T00:00:00.000Z")
+  check "$(echo "$LOG_FUTURE" | json 'd["total"] == 0 and len(d["entries"]) == 0 and len(d["sessions"]) == 0')" \
+    "True" "since 未来时间过滤掉所有日志"
+  LOG_BAD=$(curl -sS -o "$DATA_DIR/since-invalid.json" -w '%{http_code}' \
+    "${AUTH[@]}" "$BASE/plugins/hello/logs?since=yesterday")
+  check "$LOG_BAD/$(json 'd["error"]' <"$DATA_DIR/since-invalid.json")" \
+    "400/since 需要 RFC3339 时间" "非法 since 返回 400"
+  SINCE_SESSIONS=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/hello/logs/sessions?since=2000-01-01T00:00:00.000Z")
+  check "$(echo "$SINCE_SESSIONS" | json "d['orphan']['total'] >= 1 and all(s['sessionId'] for s in d['sessions'])")" \
+    "True" "/logs/sessions?since= 的 orphan 仍在且不占会话位"
 else
   ok "跳过插件调用（未构建 hello.wasm）"
 fi
@@ -638,6 +651,65 @@ check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'conte
   "('kit', ['base', 'kit'], [])" "带依赖安装成功：installed 按顺序列出 base → kit"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json 'sorted(p["id"] for p in d if p["id"] in ("base", "kit"))')" \
   "['base', 'kit']" "装完后 /api/plugins 里 base 与 kit 都在"
+
+# 一键升级：先按 0.1.0 装两个插件，再把仓库推到 0.2.0，dryRun 只算、真跑按依赖序升、坏摘要不中断。
+say "一键升级"
+UP_REPO="$DATA_DIR/market-upgrade"
+rm -rf "$UP_REPO" && mkdir -p "$UP_REPO/alpha" "$UP_REPO/beta"
+for up_id in alpha beta; do
+  cp "$PLUGIN_SRC/plugin.toml" "$PLUGIN_SRC/hello.wasm" "$PLUGIN_SRC/page.html" "$UP_REPO/$up_id/" 2>/dev/null || true
+done
+# 只改清单头部（往下 [[tools]]/[[pages]] 里的 name 不动），再重建索引
+up_seed() {
+  python3 - "$UP_REPO" "$1" <<'PYUP'
+import pathlib, sys
+root, version = pathlib.Path(sys.argv[1]), sys.argv[2]
+for plugin_id, name in (("alpha", "甲插件"), ("beta", "乙插件")):
+    path = root / plugin_id / "plugin.toml"
+    header, lines = True, []
+    for line in path.read_text().splitlines():
+        if line.startswith("["):
+            header = False
+        if header and line.startswith("id = "):
+            line = f'id = "{plugin_id}"'
+        elif header and line.startswith("name = "):
+            line = f'name = "{name}"'
+        elif header and line.startswith("version = "):
+            line = f'version = "{version}"'
+        lines.append(line)
+    path.write_text("\n".join(lines) + "\n")
+PYUP
+  "$BIN" plugin index "$UP_REPO" --name smoke-upgrade --data-dir "$DATA_DIR" >/dev/null 2>&1
+}
+up_seed 0.1.0
+for up_id in alpha beta; do
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' \
+    -d "{\"repo\":\"$UP_REPO\",\"id\":\"$up_id\"}" >/dev/null
+done
+up_seed 0.2.0
+UP_DRY="$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/upgrade-all" -H 'content-type: application/json' \
+  -d "{\"repo\":\"$UP_REPO\",\"dryRun\":true}")"
+check "$(printf '%s' "$UP_DRY" | json '(d["summary"]["candidates"], d["dryRun"], [i["toVersion"] for i in d["upgraded"]])')" \
+  "(2, True, ['0.2.0', '0.2.0'])" "upgrade-all dryRun：2 个候选，都不装"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json 'sorted(p["version"] for p in d if p["id"] in ("alpha", "beta"))')" \
+  "['0.1.0', '0.1.0']" "dryRun 之后本机版本不变"
+check "$("$BIN" plugin market upgrade "$UP_REPO" --dry-run --data-dir "$DATA_DIR" 2>/dev/null | grep -c '可升级')" \
+  "1" "CLI market upgrade --dry-run 输出含「可升级」"
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/upgrade-all" -H 'content-type: application/json' \
+  -d "{\"repo\":\"$UP_REPO\"}" | json '(d["summary"]["upgraded"], d["summary"]["failed"])')" \
+  "(2, 0)" "真升级：两个都成功"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/market?repo=$UP_REPO" | json 'sorted((p["installedVersion"], p["hasUpdate"]) for p in d["plugins"])')" \
+  "[('0.2.0', False), ('0.2.0', False)]" "升级后 installedVersion 变成 0.2.0、hasUpdate 归位"
+# 坏摘要：先按好文件建索引，再把 wasm 写坏——摘要对不上，只该这一个失败
+up_seed 0.3.0
+# 摘要只覆盖清单里 wasm 指向的那个文件（hello.wasm），所以坏的是它
+printf 'not a wasm' > "$UP_REPO/beta/hello.wasm"
+UP_BROKEN="$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/upgrade-all" -H 'content-type: application/json' \
+  -d "{\"repo\":\"$UP_REPO\"}")"
+check "$(printf '%s' "$UP_BROKEN" | json '(d["summary"]["candidates"], d["summary"]["upgraded"], d["summary"]["failed"], [i["ok"] for i in d["upgraded"]], any("摘要不匹配" in (i["error"] or "") for i in d["upgraded"]))')" \
+  "(2, 1, 1, [True, False], True)" "坏摘要进 failed，另一个照常升级"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json 'sorted((p["id"], p["version"]) for p in d if p["id"] in ("alpha", "beta"))')" \
+  "[('alpha', '0.3.0'), ('beta', '0.2.0')]" "失败一个不影响另一个：alpha 0.3.0、beta 留在 0.2.0"
 
 # 插件签名链：keygen → index --sign → verify；改一个字节就失败；信任策略在安装口上裁决
 say "插件签名"
