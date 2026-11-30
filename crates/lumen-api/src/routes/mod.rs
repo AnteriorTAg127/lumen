@@ -5,6 +5,7 @@ pub mod audit;
 pub mod chat;
 pub mod context;
 pub mod devices;
+pub mod diagnostics;
 pub mod files;
 pub mod health;
 pub mod knowledge;
@@ -41,6 +42,7 @@ use crate::state::AppState;
 pub fn protected_router() -> Router<Arc<AppState>> {
     Router::new()
         .merge(health::meta_router())
+        .merge(diagnostics::router())
         .merge(providers::router())
         .merge(personas::router())
         .merge(sessions::router())
