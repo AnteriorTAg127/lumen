@@ -175,3 +175,10 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 | M50 | 0.42.0 | 插件日志按会话汇总（`/logs/sessions`、warn/error 计数、未归属回合单独统计）；收藏源健康巡检（`/market/health`、签名档位、索引过期、`plugin market health`） |
 | M51 | 0.43.0 | 日志时间范围与未归属不截断（`?since=` 严格 RFC3339，orphan 单独聚合不占会话名额）；市场一键升级（`POST /api/plugins/market/upgrade-all`：拓扑序逐个装、单个失败不中断、`dryRun` 只算不装，面板「全部升级 (N)」+ 确认层 + 结果列表，CLI `plugin market upgrade`） |
 | M52 | 0.44.0 | 插件页面受控动作（`[[pages]].actions` 只能指向本插件的只读工具；`POST …/pages/{name}/actions/{tool}`；`lumen:action` 桥与 requestId 配对；成功写 `kind=tool` 审计）；`PluginInfo.warnings` 加载警告通道（每次 scan/reload 重算，`/plugins` 详情与设置页卡片展示） |
+
+---
+
+**从 README 搬出来的使用细节**：[overview-details.md](overview-details.md) —— 架构图与 crate 职责、命令行参数与环境变量、
+首次使用与接入提供商、内置工具与审批、插件清单与 ABI（含沙箱上限）、上下文折叠与提示词缓存、记忆抽取速查、
+MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档里，这里只做检索入口。
+| M53 | 0.45.0 | 插件页面动作的两步确认：`[[pages]].confirm` 声明必须确认的非只读动作；首发 202 + approvalId（不执行），`/confirm` 才执行；令牌一次性 / 120 秒 / 归属校验；确认与否都进审计 |
