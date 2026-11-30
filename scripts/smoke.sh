@@ -413,6 +413,29 @@ CFG_HIST="$(curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config/history")"
 check "$(printf '%s' "$CFG_HIST" | json 'len(d["versions"]) >= 2')" "True" "插件配置历史至少两条"
 CFG_OLD="$(printf '%s' "$CFG_HIST" | json 'd["versions"][1]["file"]')"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config/history/$CFG_OLD" | json 'd["values"]["api_key"] == "••••"')" "True" "历史版本里密钥已掩码"
+# 差异视图：历史为空时 diff 返回 404（新建的空插件没有任何快照）
+DIFF_DIR="$DATA_DIR/plugins/diffempty"
+mkdir -p "$DIFF_DIR"
+if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then cp "$PLUGIN_SRC/hello.wasm" "$DIFF_DIR/diffempty.wasm"; else printf '\0asm\1\0\0\0' > "$DIFF_DIR/diffempty.wasm"; fi
+cat > "$DIFF_DIR/plugin.toml" <<'TOML'
+id = "diffempty"
+name = "差异演示"
+version = "0.1.0"
+wasm = "diffempty.wasm"
+
+[[config]]
+key = "mode"
+kind = "select"
+default = "fast"
+options = ["fast", "thorough"]
+TOML
+curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null
+check "$(curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/diffempty/config/history/20200101T000000000Z-aaaaaa.json/diff")" "404" "历史为空时 diff 404"
+CFG_NEW="$(printf '%s' "$CFG_HIST" | json 'd["versions"][0]["file"]')"
+# 密钥那两版的值本来就换了：差异里应当出现 api_key，但两侧都是 ••••，看不出明文
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config/history/$CFG_NEW/diff?against=$CFG_OLD" | json 'any(c["key"] == "mode" and c["before"] == "thorough" and c["after"] == "fast" for c in d["diff"]["changes"]) and any(c["key"] == "api_key" and c["before"] == "••••" and c["after"] == "••••" for c in d["diff"]["changes"])')" "True" "diff 接口给出逐键差异"
+check "$("$BIN" plugin config-history cfgdemo --diff "$CFG_NEW" --against "$CFG_OLD" --data-dir "$DATA_DIR" 2>/dev/null | grep -c 'mode:')" "1" "CLI 历史差异列出改动的键"
+check "$(curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/cfgdemo/config/history/$CFG_NEW/diff?against=nope.json")" "400" "diff 对照不存在的版本 400"
 curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/cfgdemo/config/rollback" -H 'content-type: application/json' -d "{\"file\":\"$CFG_OLD\"}" >/dev/null
 check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/cfgdemo/config" | json 'd["values"]["mode"] == "thorough"')" "True" "回滚后配置回到旧值"
 
@@ -442,6 +465,52 @@ printf '%s' "$MKT_JSON" | grep -q '"compatible":false' && ok "市场标出最低
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_REPO\",\"id\":\"future\"}" | grep -q '400' && ok "低版本插件被拒装" || bad "低版本插件没有被拒"
 curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"$MKT_REPO\",\"id\":\"hello\"}" | grep -q '"id":"hello"' && ok "市场安装插件成功" || bad "市场安装失败"
 curl -sS "${AUTH[@]}" -o /dev/null -w '%{http_code}' "$BASE/plugins/market?repo=/nonexistent" | grep -q '400' && ok "不存在的仓库 400" || bad "不存在的仓库未 400"
+
+# 带依赖安装：GET /market/plan 先算账，withDependencies 时按计划顺序连带装。
+# 用真 wasm（hello.wasm）造仓库：这条要真的装进宿主并在 /api/plugins 里出现。
+say "带依赖安装"
+PLAN_REPO="$DATA_DIR/market-plan"
+rm -rf "$PLAN_REPO"
+mkdir -p "$PLAN_REPO/base" "$PLAN_REPO/kit" "$PLAN_REPO/needy"
+for plan_id in base kit needy; do
+  cp "$PLUGIN_SRC/plugin.toml" "$PLUGIN_SRC/hello.wasm" "$PLUGIN_SRC/page.html" "$PLAN_REPO/$plan_id/" 2>/dev/null || true
+done
+python3 - "$PLAN_REPO" <<'PYPLAN'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+# (名字, 版本, 追加的依赖段)：kit 欠 base >=0.2.0，needy 欠一个仓库里根本没有的 ghost
+specs = {
+    "base": ("基础插件", "0.3.0", ""),
+    "kit": ("套件插件", "1.0.0", '\n[dependencies]\nbase = ">=0.2.0"\n'),
+    "needy": ("缺依赖演示", "0.3.0", '\n[dependencies]\nghost = "*"\n'),
+}
+for plugin_id, (name, version, extra) in specs.items():
+    path = root / plugin_id / "plugin.toml"
+    lines = []
+    header = True  # 只改清单头部：往下是 [[tools]]/[[pages]]，那里的 name 是工具名/页面名
+    for line in path.read_text().splitlines():
+        if line.startswith("["):
+            header = False
+        if header and line.startswith("id = "):
+            line = f'id = "{plugin_id}"'
+        elif header and line.startswith("name = "):
+            line = f'name = "{name}"'
+        elif header and line.startswith("version = "):
+            line = f'version = "{version}"'
+        lines.append(line)
+    path.write_text("\n".join(lines) + extra + "\n")
+PYPLAN
+"$BIN" plugin index "$PLAN_REPO" --name smoke-market-plan --data-dir "$DATA_DIR" >/dev/null 2>&1
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/market/plan?repo=$PLAN_REPO&id=kit" | json '(d["order"], d["already"], d["blocked"]["reason"])')" \
+  "(['base', 'kit'], [], None)" "market/plan 给出安装顺序：base → kit（没有挡路的）"
+check "$(curl -sS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' \
+  -d "{\"repo\":\"$PLAN_REPO\",\"id\":\"needy\",\"withDependencies\":true}" | json '(d["code"], "仓库里没有" in d["error"])')" \
+  "('bad_request', True)" "缺依赖时 withDependencies 安装 400 且文案含「仓库里没有」"
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' \
+  -d "{\"repo\":\"$PLAN_REPO\",\"id\":\"kit\",\"withDependencies\":true}" | json '(d["id"], d["installed"], d["already"])')" \
+  "('kit', ['base', 'kit'], [])" "带依赖安装成功：installed 按顺序列出 base → kit"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins" | json 'sorted(p["id"] for p in d if p["id"] in ("base", "kit"))')" \
+  "['base', 'kit']" "装完后 /api/plugins 里 base 与 kit 都在"
 
 # 插件签名链：keygen → index --sign → verify；改一个字节就失败；信任策略在安装口上裁决
 say "插件签名"

@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.38.0-a15`，`cargo test --workspace` 549 passed、smoke 299 项、e2e 206 项（24 页），
+版本基线：`v0.39.0-b16`，`cargo test --workspace` 568 passed、smoke 307 项、e2e 206 项（24 页），
 Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 
 ## 一、初始目标（m00001）
@@ -160,3 +160,12 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 「审批日志能查但读不懂」 | 一行记录现在有会话标题（`LEFT JOIN sessions`，**表不加外键**：会删/改历史）、摘要（工具名 + 参数预览 + 调用 id + 审批 id + 能力 + 插件 + source）、展开看原始 JSON；`GET /api/audit/page` 游标分页（不重不漏，`total` 实时），老 `/api/audit` 仍返回数组 | `/audit` 页「加载更多」与「已加载 N / 共 M 条」；`curl /api/audit/page?limit=3` |
 | 「多监控磁盘」 | 本轮 `target` 峰值 33 GiB → `scripts/target-budget.sh --enforce` 回收到 14 GiB；现在 11 GiB（根分区 20% 可用） | `du -sh target`、`df -h /` |
 | 「子代理是个好东西」 | 本轮两个子代理并行（配置类型 / 审计详情），我只做接线、审 diff、跑门禁与提交；新页面与接口的 e2e 断言由我自己补（远程市场） | `docs/features/README.md` 的 M42/M43 两行 |
+
+## 十、0.38.0 的复核：AstrBot 清单能照抄，审计日志能在终端翻
+
+| 你的要求（原话要点） | 现在的状态 | 自己怎么验 |
+| --- | --- | --- |
+| 「参考 AstrBot 的管理模式」——`_conf_schema.json` 里的 `dict` / `list` | 已交付：`dict`（只收 JSON 对象、默认 `{}`）、`list`（只收 JSON 数组、默认 `[]`）作为 `json` 的受限别名，与 `json` 共用 `max_bytes`（缺省 16 KiB / 硬顶 64 KiB），`kind` 保留原名不折叠；声明与默认值形态冲突是清单硬错误；`json` 本身行为一个字没改（仍两种都收） | `lumen plugin validate plugins/astrbot-demo`（只警告「AstrBot 兼容写法」）；设置页插件配置面板里两个字段的占位符分别是 `{"key":"value"}` 与 `["a","b"]` |
+| 「审批日志能查但读不懂」——终端里也要能读 | 已交付：`lumen audit --cursor <id>` 翻页（提示下一页命令并带过滤条件）、`--all`（100 条一页到底，与 `--limit` 互斥）、`--total`（只打总数）；默认每行加「摘要」「会话」两列，会话优先标题、回落 id 前 12 位；CLI 复用 `Store::list_audit_page`，不自己拼 SQL | `lumen audit --limit 2`、`lumen audit --total --kind plugin`、`lumen audit --all` |
+| 「多监控磁盘」 | 本轮 `target` 峰值 34 G → 删 `build/<pkg>/out` 测试副本 + `incremental` → 11 G；根分区 40 G 已用 / 157 G 可用（21%）；`scripts/target-budget.sh` 可一键复现 | `du -sh target`、`bash scripts/target-budget.sh` |
+| 「子代理是个好东西」 | 本轮两个子代理（AstrBot 别名 / 审计 CLI 翻页），我只做接线、补窄屏 e2e（`plugins-narrow`，390×844）、统一门禁与提交 | `docs/features/README.md` 的 M44/M45 两行 |
