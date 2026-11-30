@@ -291,6 +291,20 @@ function clickButtonContaining(cdp, label) {
 }
 
 /**
+ * CDP 真实鼠标点：moved → pressed → released 全走 Input 域，浏览器自己派发 mousedown/up/click。
+ * 坐标来自页面里 getBoundingClientRect + elementFromPoint 的命中结果，不调用 el.click()。
+ */
+async function dispatchRealClick(cdp, x, y) {
+  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1,
+  });
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1,
+  });
+}
+
+/**
  * 浏览器级连接：只为了拿下载事件。
  * behavior=deny 表示不落盘、也不建下载目录，但 eventsEnabled 仍会推 Browser.downloadWillBegin，
  * 里面的建议文件名足以证明「这次点击真的触发了下载」，比断言提示文案更硬。
@@ -760,6 +774,238 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     })()`,
   },
   {
+    // 模型页窄屏（390×844）：既量布局（无横向溢出 / 卡片可见 / 模态 chip 行不越界），也量真实交互。
+    // 交互为什么点「移除」而不是「设为默认」：播种数据里只有一张卡，且它已经是默认模型，
+    // 「设为默认」是 disabled（点了也没反应，等于假通过）；「移除」会打开该模型的详情确认弹窗，
+    // 弹窗里带 displayName + id，能证明「点的是第一张卡、弹的是这张卡」；点「取消」收尾，不改任何数据。
+    key: 'models-narrow',
+    path: '/models',
+    title: '模型页 · 窄屏（390×844）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 20000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const box = node => node ? node.getBoundingClientRect() : null;
+      const shown = node => { const rect = box(node); return !!rect && rect.width > 0 && rect.height > 0; };
+      const page = document.querySelector('.models-page');
+      const shell = document.querySelector('.models-shell');
+      const main = document.querySelector('.models-main');
+      add('模型页骨架存在（.models-page / .models-shell / .models-main）', !!page && !!shell && !!main,
+        'page=' + (page ? '有' : '无') + ' · shell=' + (shell ? '有' : '无') + ' · main=' + (main ? '有' : '无'));
+      add('视口确实被压到 390 宽', window.innerWidth <= 420, 'innerWidth=' + window.innerWidth);
+      const doc = document.documentElement;
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        doc.scrollWidth <= window.innerWidth + 2, 'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      const cards = [...document.querySelectorAll('.models-grid .models-card:not(.models-card-skeleton)')];
+      const visibleCards = cards.filter(shown);
+      add('模型卡片至少一张可见（.models-card，排除加载骨架）',
+        visibleCards.length >= 1, 'cards=' + cards.length + ' · visible=' + visibleCards.length);
+      const chips = document.querySelector('.models-chips');
+      const chipButtons = chips ? [...chips.querySelectorAll('button')] : [];
+      const chipRect = box(chips);
+      add('模态筛选 chip 行存在（.models-chips：全部 + 各模态）',
+        !!chips && chipButtons.length >= 3,
+        'chips=' + chipButtons.length + ' · 前两个=' + chipButtons.slice(0, 2).map(node => (node.textContent || '').trim()).join(' / '));
+      // 行内横滚是允许的（.settings-tabs 同款做法），但不许把页面顶宽：右边界必须留在视口里，
+      // 页面级 scrollWidth 由上面那条单独管，这里不重复判 overflow。
+      add('chip 行不出页面（右边界留在视口内；行内横滚与否交给 CSS）',
+        !!chipRect && chipRect.right <= window.innerWidth + 2 && chipRect.left >= -1,
+        'left=' + Math.round(chipRect ? chipRect.left : 0) + ' · right=' + Math.round(chipRect ? chipRect.right : 0)
+          + ' · innerWidth=' + window.innerWidth
+          + ' · 行内 ' + (chips ? chips.scrollWidth : 0) + '/' + (chips ? chips.clientWidth : 0));
+      const defaultCard = visibleCards.find(card => card.querySelector('.models-default'));
+      add('卡片上有选中态（默认模型带 .models-default 徽标）', !!defaultCard,
+        defaultCard ? '默认卡片=' + ((defaultCard.querySelector('h3') || {}).textContent || '').trim() : '没有 .models-default');
+      return { checks };
+    })()`,
+    // 交互部分：卡片在折叠线以下，先把「移除」滚到视口中间再取中心 + elementFromPoint 命中，
+    // 命中目标就是按钮本身才派发 CDP 鼠标事件（被遮挡就如实报错，不退化成 el.click()）。
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const spot = await evaluate(cdp, `(() => {
+        const card = [...document.querySelectorAll('.models-grid .models-card')]
+          .find(node => !node.classList.contains('models-card-skeleton'));
+        if (!card) return null;
+        const button = [...card.querySelectorAll('button')]
+          .find(node => (node.getAttribute('aria-label') || '').startsWith('移除模型'));
+        if (!button) return null;
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return {
+          x, y,
+          label: button.getAttribute('aria-label') || '',
+          title: ((card.querySelector('h3') || {}).textContent || '').trim(),
+          id: ((card.querySelector('.models-id') || {}).textContent || '').trim(),
+          hit: hit ? String(hit.className || hit.tagName) : '',
+          inside: !!hit && (hit === button || button.contains(hit)),
+        };
+      })()`);
+      const dialogName = '真鼠标点第一张卡片的「移除」后出现该模型的详情弹窗（role=dialog · 「移除模型」· 含模型 ID）';
+      const closeName = '点「取消」关掉弹窗，模型卡片没被删掉（只读收尾）';
+      if (!spot) {
+        add(dialogName, false, '找不到第一张卡片上的「移除」按钮');
+        add(closeName, false, '没有走到点击');
+        return checks;
+      }
+      if (!spot.inside) {
+        add(dialogName, false, '命中点被别的元素挡住（' + spot.hit + '），没有派发鼠标事件');
+        add(closeName, false, '没有走到点击');
+        return checks;
+      }
+      await dispatchRealClick(cdp, spot.x, spot.y);
+      const dialog = await pollChecks(cdp, `(() => {
+        const node = document.querySelector('.modal-overlay .modal.models-dialog[role=dialog]');
+        const title = node ? (((node.querySelector('h2') || {}).textContent) || '').trim() : '';
+        const copy = node ? (((node.querySelector('.models-dialog-copy') || {}).textContent) || '') : '';
+        const hasId = copy.includes(${JSON.stringify(spot.id)});
+        return { checks: [{
+          name: ${JSON.stringify(dialogName)},
+          pass: !!node && title === '移除模型' && hasId && copy.includes(${JSON.stringify(spot.title)}),
+          detail: 'dialog=' + (node ? '有' : '无') + ' · 标题=' + JSON.stringify(title)
+            + ' · 命中 ' + ${JSON.stringify(spot.label)} + ' (${spot.x},${spot.y}) · 含模型 ' + ${JSON.stringify(spot.id)} + '：' + (hasId ? '是' : '否'),
+        }]};
+      })()`, 8000);
+      if (dialog.checks.length) checks.push(...dialog.checks);
+      else add(dialogName, false, '8 秒内没有读到弹窗断言结果');
+      const cancel = await evaluate(cdp, `(() => {
+        const node = document.querySelector('.modal-overlay .modal.models-dialog[role=dialog]');
+        if (!node) return null;
+        const button = [...node.querySelectorAll('button')].find(item => (item.textContent || '').trim() === '取消');
+        if (!button) return null;
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, hit: hit ? String(hit.className || hit.tagName) : '', inside: !!hit && (hit === button || button.contains(hit)) };
+      })()`);
+      if (cancel && cancel.inside) await dispatchRealClick(cdp, cancel.x, cancel.y);
+      const closed = await pollChecks(cdp, `(() => {
+        const node = document.querySelector('.modal-overlay .modal.models-dialog');
+        const cards = document.querySelectorAll('.models-grid .models-card:not(.models-card-skeleton)').length;
+        return { checks: [{
+          name: ${JSON.stringify(closeName)},
+          pass: !node && cards >= 1,
+          detail: '弹窗=' + (node ? '还在' : '已关') + ' · 卡片=' + cards + ' 张'
+            + ' · 取消点=' + ${cancel && cancel.inside ? "'CDP 鼠标'" : "'没点到（被遮挡或没找到）'"},
+        }]};
+      })()`, 5000);
+      if (closed.checks.length) checks.push(...closed.checks);
+      else add(closeName, false, '5 秒内没有读到收尾断言结果');
+      return checks;
+    },
+  },
+  {
+    // 协作页窄屏（390×844）：四个 tab 复用 .settings-tabs（自带 overflow:auto，横向滚动留在行内），
+    // 所以页面级只量 documentElement.scrollWidth；tab 能不能切、切完容器在不在，都在这里切一遍看。
+    key: 'collab-narrow',
+    path: '/collab',
+    title: '协作页 · 窄屏（390×844）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 20000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      add('协作页骨架存在（.collab-page / .page-inner）',
+        !!document.querySelector('.collab-page') && !!document.querySelector('.collab-page .page-inner'));
+      add('视口确实被压到 390 宽', window.innerWidth <= 420, 'innerWidth=' + window.innerWidth);
+      const doc = document.documentElement;
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        doc.scrollWidth <= window.innerWidth + 2, 'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      const tabs = [...document.querySelectorAll('.collab-tabs [role=tab]')];
+      const labels = tabs.map(clean);
+      add('四个 tab 都在且可点（设备 / 配对 / 同步 / 冲突）',
+        tabs.length === 4 && ['设备', '配对', '同步', '冲突'].every(word => labels.some(label => label.startsWith(word)))
+          && tabs.every(item => !item.disabled),
+        'tabs=' + tabs.length + ' · ' + (labels.join(' / ') || '无'));
+      const conflictTab = tabs.find(item => clean(item).startsWith('冲突'));
+      if (conflictTab && conflictTab.getAttribute('aria-selected') !== 'true') conflictTab.click();
+      add('点「冲突」后该 tab 变成选中态',
+        !!conflictTab && conflictTab.getAttribute('aria-selected') === 'true' && conflictTab.classList.contains('selected'),
+        conflictTab ? 'aria-selected=' + conflictTab.getAttribute('aria-selected') + ' · class=' + conflictTab.className : '没有「冲突」tab');
+      const toolbar = document.querySelector('.collab-toolbar');
+      const container = document.querySelector('.collab-conflicts');
+      add('切到「冲突」后容器出现（.collab-toolbar / .collab-conflicts）',
+        !!toolbar && !!container, 'toolbar=' + (toolbar ? '有' : '无') + ' · conflicts=' + (container ? '有' : '无'));
+      const items = document.querySelectorAll('.collab-conflict');
+      const empty = document.querySelector('.collab-empty');
+      const emptyCard = document.querySelector('.collab-card');
+      add('空态文案或冲突列表二者其一存在',
+        (!!empty && clean(emptyCard).includes('没有待处理的冲突')) || items.length > 0,
+        '空态=' + (empty ? JSON.stringify(clean(empty).slice(0, 40)) : '无') + ' · 列表=' + items.length + ' 条');
+      return { checks };
+    })()`,
+  },
+  {
+    // 设置页窄屏（390×844）：左边 7 个 tab 排成一行，行自带 overflow:auto，页面不该被顶宽。
+    // 关键坑在「看不看得见」：tabpanel 用 hidden 挂起、通用面板要等 settings 异步取回来才渲染，
+    // 所以标题一律 scrollIntoView 之后读 getBoundingClientRect（display:none 的节点 height=0，骗不过去）；
+    // 只查 textContent 会把「DOM 里有值但被 display:none 藏起来」当成通过。
+    key: 'settings-narrow',
+    path: '/settings',
+    title: '设置页 · 窄屏（390×844）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 20000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      add('设置页骨架存在（.settings-page / .settings-tabs）',
+        !!document.querySelector('.settings-page') && !!document.querySelector('.settings-tabs'));
+      add('视口确实被压到 390 宽', window.innerWidth <= 420, 'innerWidth=' + window.innerWidth);
+      const doc = document.documentElement;
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        doc.scrollWidth <= window.innerWidth + 2, 'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      const tabs = [...document.querySelectorAll('.settings-tabs [role=tab]')];
+      const labels = tabs.map(clean);
+      const row = tabs.length ? tabs[0].closest('.settings-tabs') : null;
+      const rowRect = row ? row.getBoundingClientRect() : null;
+      add('左侧设置 tab 列表可见（7 个 tab 按顺序，第一排不出视口）',
+        tabs.length === 7 && !!rowRect && rowRect.height > 0 && rowRect.right <= window.innerWidth + 2
+          && ['提供商', '人设', '通用', '插件', 'MCP 服务', 'Prompt 模板', '关于'].every((word, index) => labels[index] === word),
+        'tabs=' + tabs.length + ' · ' + (labels.join(' / ') || '无')
+          + (rowRect ? ' · 行 right=' + Math.round(rowRect.right) : ''));
+      const general = tabs.find(item => clean(item) === '通用');
+      if (general && general.getAttribute('aria-selected') !== 'true') general.click();
+      add('点「通用」后该 tab 选中',
+        !!general && general.getAttribute('aria-selected') === 'true' && general.classList.contains('selected'),
+        general ? 'aria-selected=' + general.getAttribute('aria-selected') : '没有「通用」tab');
+      const measure = node => {
+        if (!node) return null;
+        node.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = node.getBoundingClientRect();
+        const style = getComputedStyle(node);
+        const painted = style.display !== 'none' && style.visibility !== 'hidden';
+        return {
+          top: Math.round(rect.top), bottom: Math.round(rect.bottom), height: Math.round(rect.height),
+          visible: painted && rect.height > 0 && rect.top >= -1 && rect.bottom <= window.innerHeight + 2,
+        };
+      };
+      const heading = (tag, text) => [...document.querySelectorAll('.settings-page ' + tag)].find(node => clean(node) === text);
+      const memory = measure(heading('h3', '记忆节奏'));
+      add('点「通用」后「记忆节奏」能滚到并真的可见（getBoundingClientRect，不看 textContent）',
+        !!memory && memory.visible,
+        memory ? 'top=' + memory.top + ' · bottom=' + memory.bottom + ' · height=' + memory.height + ' · 视口=0..' + window.innerHeight
+          : 'DOM 里没有 h3「记忆节奏」');
+      const network = measure(heading('h2', '网络与代理'));
+      add('「网络与代理」能滚到并真的可见（getBoundingClientRect，不看 textContent）',
+        !!network && network.visible,
+        network ? 'top=' + network.top + ' · bottom=' + network.bottom + ' · height=' + network.height + ' · 视口=0..' + window.innerHeight
+          : 'DOM 里没有 h2「网络与代理」');
+      const widths = [...document.querySelectorAll('.settings-page input')]
+        .map(node => Math.round(node.getBoundingClientRect().width)).filter(width => width > 0);
+      add('通用面板的输入框没有被压成 0 宽（可见 input 宽度 > 40）',
+        widths.length >= 1 && Math.max(...widths) > 40,
+        'inputs=' + widths.length + ' · 最宽=' + (widths.length ? Math.max(...widths) : 0) + ' · 最窄=' + (widths.length ? Math.min(...widths) : 0));
+      return { checks };
+    })()`,
+  },
+  {
     // 页面动作桥（/plugins 的插件页 iframe）：pagedemo 的 overview 页声明了 actions = ["hello_greet"]，
     // iframe 里点「打个招呼」→ postMessage(lumen:action) → 宿主代调只读工具 → 回 lumen:action-result。
     // iframe 是 sandbox="allow-scripts" 的不透明源，宿主 JS 读不到它的 document；
@@ -1034,6 +1280,12 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         .find(node => ((node.textContent) || '').includes('导出报告')) : null;
       add('详情区有「导出报告」按钮且可用', !!reportButton && !reportButton.disabled,
         reportButton ? (reportButton.disabled ? '按钮 disabled' : '可点') : '没找到按钮');
+
+      // ⑩ 全部报告：按钮在 hero 的工具栏里，和「导出状态」同一行（下载行为留给 after 钩子验证）。
+      const allButton = [...document.querySelectorAll('.plugins-intro-actions button')]
+        .find(node => ((node.textContent) || '').includes('导出全部'));
+      add('hero 区有「导出全部」按钮且可用', !!allButton && !allButton.disabled,
+        allButton ? (allButton.disabled ? '按钮 disabled' : '可点') : '没找到按钮');
       return { checks };
     })()`,
     // ⑧ 后半 + 夹具收尾：
@@ -1066,6 +1318,27 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         reportDownload
           ? `${reportDownload.suggestedFilename}${reportNotice ? ' · 页面提示「已导出报告」' : ''}`
           : (behaviorError || (reportClicked ? '8 秒内没有 Browser.downloadWillBegin' : '没有可点的「导出报告」按钮')));
+
+      // 全部报告：hero 区的「导出全部」按钮，文件名 lumen-plugins-all-YYYY-MM-DD.md。
+      const allMark = downloads.length;
+      const allDeadline = Date.now() + 8000;
+      let allClicked = false;
+      let allDownload;
+      while (Date.now() < allDeadline) {
+        if (!allClicked) {
+          try { allClicked = (await clickButtonContaining(cdp, '导出全部')) === true; } catch { /* 下一轮再试 */ }
+        }
+        allDownload = downloads.slice(allMark)
+          .find(item => /^lumen-plugins-all-.+\.md$/.test(item.suggestedFilename ?? ''));
+        if (allDownload) break;
+        await sleep(120);
+      }
+      const allNotice = !!allDownload
+        && await evaluate(cdp, "(document.body.innerText || '').includes('已导出全部报告')");
+      add('点「导出全部」触发浏览器下载（lumen-plugins-all-*.md）', !!allDownload,
+        allDownload
+          ? `${allDownload.suggestedFilename}${allNotice ? ' · 页面提示「已导出全部报告」' : ''}`
+          : (behaviorError || (allClicked ? '8 秒内没有 Browser.downloadWillBegin' : '没有可点的「导出全部」按钮')));
 
       let removed = false;
       let removeDetail = '';
