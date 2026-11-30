@@ -477,3 +477,58 @@ reads = ["tool.name", "tool.args"]
     assert_eq!(body["hooks"][0]["kind"], "gate");
     assert_eq!(body["hooks"][0]["writes"], json!([]));
 }
+
+/// `GET /api/plugins/market/plan`：先算账再动手——会装谁、谁已满足、谁挡住。
+///
+/// 挡路时也返回 200（原因在 `blocked` 里），前端要能拿它显示原因，
+/// 而不是只收到一句 400。
+#[tokio::test]
+async fn market_plan_reports_order_and_blockers() {
+    let (_dir, app, repo) = fixture().await;
+    write_plugin(&repo, "base", "0.3.0", &[]);
+    write_plugin(&repo, "web", "1.0.0", &[("base", ">=0.2.0")]);
+    // 依赖一个仓库里没有的插件：这一条要落在 blocked.missing 里
+    write_plugin(&repo, "kit", "0.3.0", &[("ghost", "*")]);
+    build_index(&repo);
+    let repo_arg = repo.to_string_lossy().to_string();
+
+    let (status, body) = send(
+        &app,
+        "GET",
+        &format!("/api/plugins/market/plan?repo={repo_arg}&id=web"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["repo"], json!(repo_arg), "{body}");
+    assert_eq!(body["id"], "web", "{body}");
+    assert_eq!(body["order"], json!(["base", "web"]), "{body}");
+    assert_eq!(body["already"], json!([]), "{body}");
+    assert_eq!(body["install"][0]["id"], "base", "{body}");
+    assert_eq!(body["install"][0]["version"], "0.3.0", "{body}");
+    assert_eq!(
+        body["install"][1]["dependencies"],
+        json!({ "base": ">=0.2.0" }),
+        "条目摘要要带依赖声明：{body}"
+    );
+    assert_eq!(body["blocked"]["versionIssues"], json!([]), "{body}");
+    assert_eq!(body["blocked"]["missing"], json!([]), "{body}");
+    assert_eq!(body["blocked"]["reason"], Value::Null, "{body}");
+
+    // 缺依赖：200 + blocked 里给原因
+    let (status, body) = send(
+        &app,
+        "GET",
+        &format!("/api/plugins/market/plan?repo={repo_arg}&id=kit"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["blocked"]["missing"][0]["plugin"], "kit", "{body}");
+    assert_eq!(
+        body["blocked"]["missing"][0]["requirement"], "ghost *",
+        "{body}"
+    );
+    let reason = body["blocked"]["reason"].as_str().expect("要有原因");
+    assert!(reason.contains("仓库里没有"), "{reason}");
+}

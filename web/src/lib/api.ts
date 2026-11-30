@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketIndex, MarketInstallResult, Persona, PersonaInput, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView,
+  InstallOrderResult, MarketIndex, MarketInstallResult, MarketPlan, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPagesView,
   Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -256,9 +256,15 @@ export const api = {
   enablePlugin: (id: string, enabled: boolean) => via(() => post<PluginInfo>(`/plugins/${segment(id)}/enabled`, { enabled }), () => mock.enablePlugin(id, enabled)),
   deletePlugin: (id: string) => via(() => del<Deleted>(`/plugins/${segment(id)}`), () => mock.deletePlugin(id)),
   marketIndex: (repo: string) => via(() => get<MarketIndex>(`/plugins/market?repo=${encodeURIComponent(repo)}`), () => mock.marketIndex(repo)),
-  marketInstall: (repo: string, id: string, upgrade = false) => via(
-    () => post<MarketInstallResult>('/plugins/market/install', { repo, id, upgrade }),
-    () => mock.marketInstall(repo, id, upgrade),
+  /** `withDependencies` 为 true 时后端会先算计划，把缺的依赖按顺序一起装。 */
+  marketInstall: (repo: string, id: string, upgrade = false, withDependencies = false) => via(
+    () => post<MarketInstallResult>('/plugins/market/install', { repo, id, upgrade, withDependencies }),
+    () => mock.marketInstall(repo, id, upgrade, withDependencies),
+  ),
+  /** 带依赖安装的预演：会装谁、谁已满足、谁挡住（挡路也返回 200，原因在 blocked 里）。 */
+  marketPlan: (repo: string, id: string) => via(
+    () => get<MarketPlan>(`/plugins/market/plan?repo=${encodeURIComponent(repo)}&id=${encodeURIComponent(id)}`),
+    () => mock.marketPlan(repo, id),
   ),
   /** 预览安装顺序：不传 repo 就看本机这批已装插件怎么排。 */
   installOrder: (repo?: string) => via(
@@ -285,6 +291,11 @@ export const api = {
   pluginConfigHistory: (id: string) => via(() => get<PluginConfigHistory>(`/plugins/${segment(id)}/config/history`), () => mock.pluginConfigHistory(id)),
   pluginConfigVersion: (id: string, file: string) => via(() => get<PluginConfigVersionView>(`/plugins/${segment(id)}/config/history/${segment(file)}`), () => mock.pluginConfigVersion(id, file)),
   rollbackPluginConfig: (id: string, file: string) => via(() => post<PluginConfigRollback>(`/plugins/${segment(id)}/config/rollback`, { file }), () => mock.rollbackPluginConfig(id, file)),
+  /** 一版与对照方（`current` 或另一份快照）的逐键差异；密钥只出现 ••••。 */
+  pluginConfigDiff: (id: string, file: string, against = 'current') => via(
+    () => get<PluginConfigDiff>(`/plugins/${segment(id)}/config/history/${segment(file)}/diff?against=${segment(against)}`),
+    () => mock.pluginConfigDiff(id, file, against),
+  ),
   validatePlugin: (dir: string) => via(() => post<PluginLintReport>('/plugins/validate', { dir }), () => mock.validatePlugin(dir)),
   /** 试跑一次钩子：三种取样方式互斥；都不给就用后端按钩子点构造的默认载荷。 */
   tryPluginHook: (id: string, point: string, input: PluginHookTryInput = {}) => {

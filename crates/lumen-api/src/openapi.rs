@@ -616,6 +616,13 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         (
+            "GET",
+            "/api/plugins/{id}/config/history/{file}/diff",
+            "plugins",
+            "对比某一版历史配置（?against=current|文件名；逐键 before/after，密钥掩码为 ••••）",
+            false,
+        ),
+        (
             "POST",
             "/api/plugins/{id}/config/rollback",
             "plugins",
@@ -704,6 +711,13 @@ pub fn routes() -> Vec<Route> {
             "/api/plugins/market",
             "plugins",
             "列出插件仓库索引（含已安装与兼容标记）",
+            false,
+        ),
+        (
+            "GET",
+            "/api/plugins/market/plan",
+            "plugins",
+            "算一次带依赖安装的计划：会装谁、谁已满足、谁挡住（挡路也返回 200，原因在 blocked 里）",
             false,
         ),
         (

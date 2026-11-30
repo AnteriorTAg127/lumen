@@ -1174,6 +1174,170 @@ pub fn resolve_order_nodes(
     Ok(graph.order)
 }
 
+// ---------------------------------------------------------------------------
+// 插件依赖：安装计划
+// ---------------------------------------------------------------------------
+
+/// 一次「从仓库装某个插件」的安装计划。
+///
+/// 只算账、不碰磁盘：待装的闭包全部来自同一个仓库索引（远程仓库先取
+/// `index.json`），本机已装的版本由调用方传进来——插件 crate 不认识宿主。
+///
+/// `order` 与 `already` 是**互斥**的两拨：进 `order` 的这次都会装，进
+/// `already` 的一个都不碰。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallPlan {
+    /// 这次真的要装的插件，按依赖在前排序（不含 [`Self::already`]）。
+    pub order: Vec<String>,
+    /// 本机已有且版本满足、因此不用重装的依赖（字典序）。
+    pub already: Vec<String>,
+    /// 本机装了但版本不满足：`(插件 id, 它没满足的版本约束)`。
+    ///
+    /// 不擅自降级/升级：怎么处理由调用方决定（HTTP 400 让用户自己带 `upgrade`）。
+    pub version_issues: Vec<(String, String)>,
+    /// 仓库里没有的依赖：`(依赖方, 需求标签)`，标签形如 `base >=0.2.0`。
+    pub missing: Vec<(String, String)>,
+}
+
+impl InstallPlan {
+    /// 有没有挡路的东西（缺依赖 / 版本不满足）。
+    pub fn blocked(&self) -> bool {
+        !self.missing.is_empty() || !self.version_issues.is_empty()
+    }
+
+    /// 挡路的原因，逐条人话；空表示可以照 [`Self::order`] 装。
+    ///
+    /// `installed` 只用来在「版本不满足」里报出本机当前版本。
+    pub fn blockers(&self, installed: &BTreeMap<String, String>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (dependent, label) in &self.missing {
+            out.push(format!("插件 `{dependent}` 需要 `{label}`，仓库里没有"));
+        }
+        for (key, constraint) in &self.version_issues {
+            let current = installed.get(key).map(String::as_str).unwrap_or("未知版本");
+            out.push(format!("本机 `{key}` 是 {current}，不满足 `{constraint}`"));
+        }
+        out
+    }
+
+    /// 挡路的一句话原因（多条用「；」连起来），HTTP 400 / CLI 直接用这句。
+    pub fn blocked_reason(&self, installed: &BTreeMap<String, String>) -> Option<String> {
+        let blockers = self.blockers(installed);
+        if blockers.is_empty() {
+            None
+        } else {
+            Some(blockers.join("；"))
+        }
+    }
+}
+
+/// 算安装计划：挡路的东西**不报错**，留在 [`InstallPlan::missing`] /
+/// [`InstallPlan::version_issues`] 里——界面要能拿出原因来显示，而不是只收到一句 400。
+///
+/// 从 `target` 出发按 `dependencies` 递归取闭包，每个依赖按四选一处理：
+///
+/// 1. 本机已装、版本满足 → `already`，不重装，也不再往下走它的依赖；
+/// 2. 本机已装、版本不满足 → `version_issues`（不擅自升降级）；
+/// 3. 本机没装、仓库里有 → 收进待装闭包，继续递归它自己的依赖；
+/// 4. 本机没装、仓库里也没有 → `missing`。
+///
+/// 待装闭包交给 [`resolve_order_nodes`] 排序；`target` 不在仓库里、或闭包成环
+/// （含自依赖）时返回 `Err`——环排不出顺序，也就没法装。
+pub fn plan_install_report(
+    index: &RegistryIndex,
+    installed: &BTreeMap<String, String>,
+    target: &str,
+) -> Result<InstallPlan> {
+    let root = index.entry(target)?;
+    // 待装闭包：id → 索引条目（BTreeMap 让结果与遍历顺序无关）
+    let mut todo: BTreeMap<String, &RegistryEntry> = BTreeMap::new();
+    todo.insert(root.id.clone(), root);
+    let mut queue: Vec<&RegistryEntry> = vec![root];
+    let mut already: BTreeSet<String> = BTreeSet::new();
+    let mut version_issues: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut missing: BTreeSet<(String, String)> = BTreeSet::new();
+    while let Some(entry) = queue.pop() {
+        for (key, constraint) in &entry.dependencies {
+            // 自依赖排不进顺序，留给下面的拓扑排序按环报错
+            if key == &entry.id {
+                continue;
+            }
+            match installed.get(key) {
+                Some(version) => {
+                    if satisfies(version, constraint) {
+                        already.insert(key.clone());
+                    } else {
+                        version_issues.insert((key.clone(), constraint.trim().to_string()));
+                    }
+                }
+                None => match index.entry(key) {
+                    Ok(found) => {
+                        if !todo.contains_key(&found.id) {
+                            todo.insert(found.id.clone(), found);
+                            queue.push(found);
+                        }
+                    }
+                    Err(_) => {
+                        missing.insert((entry.id.clone(), requirement_label(key, constraint)));
+                    }
+                },
+            }
+        }
+    }
+
+    // 只把「这次真要装」的依赖留给排序：已满足的和仓库里没有的已经记在案上了，
+    // 再塞进排序输入会让 resolve_order_nodes 把它们当成缺依赖重报一遍。
+    let nodes: Vec<DependencyNode> = todo
+        .iter()
+        .map(|(id, entry)| {
+            let dependencies: BTreeMap<String, String> = entry
+                .dependencies
+                .iter()
+                .filter(|(key, _)| todo.contains_key(*key))
+                .map(|(key, constraint)| (key.clone(), constraint.clone()))
+                .collect();
+            (id.clone(), entry.version.clone(), dependencies)
+        })
+        .collect();
+    let order = match resolve_order_nodes(&nodes) {
+        Ok(order) => order,
+        Err(errors) => {
+            // 输入里只剩真要装的条目，走到这里只可能是环（含自依赖）
+            let graph = dependency_graph_nodes(&nodes);
+            let message = graph
+                .cycles
+                .first()
+                .map(|cycle| cycle_message(cycle))
+                .unwrap_or_else(|| errors.join("；"));
+            return Err(Error::bad_request(message));
+        }
+    };
+
+    Ok(InstallPlan {
+        order,
+        already: already.into_iter().collect(),
+        version_issues: version_issues.into_iter().collect(),
+        missing: missing.into_iter().collect(),
+    })
+}
+
+/// [`plan_install_report`] 的裁决版：缺依赖 / 版本不满足 / 成环一律 `Err`。
+///
+/// 文案直接给人看，HTTP 400 与 CLI 用的是同一句：
+/// `插件 \`kit\` 需要 \`base ^0.2\`，仓库里没有` /
+/// `本机 \`base\` 是 0.1.0，不满足 \`>=0.2.0\``。
+pub fn plan_install(
+    index: &RegistryIndex,
+    installed: &BTreeMap<String, String>,
+    target: &str,
+) -> Result<InstallPlan> {
+    let plan = plan_install_report(index, installed, target)?;
+    match plan.blocked_reason(installed) {
+        Some(reason) => Err(Error::bad_request(reason)),
+        None => Ok(plan),
+    }
+}
+
 /// 文件 SHA-256（小写 hex）。
 pub fn file_sha256(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path)

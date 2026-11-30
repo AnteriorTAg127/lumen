@@ -2,9 +2,10 @@ import { Download, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-react'
 import type { CSSProperties } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { InstallOrderResult, Json, MarketEntry, MarketIndex, MarketSignature, PluginConfigField, PluginConfigKind, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import type { InstallOrderResult, Json, MarketEntry, MarketIndex, MarketPlan, MarketSignature, PluginConfigDiff, PluginConfigField, PluginConfigKind, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
 import { HookPayloadPanel, PAYLOAD_SOURCE_LABEL, useHookPayload } from '../../pages/plugins/HookPayload';
 import PluginConflictsPanel from './PluginConflictsPanel';
+import { ConfigDiffTable } from './ConfigDiffTable';
 import { Modal } from '../Modal';
 import { PluginPage } from './PluginPage';
 import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, errorMessage, useSettingsAction, useSettingsResource } from './common';
@@ -359,8 +360,10 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const [installing, setInstalling] = useState('');
   const [notice, setNotice] = useState('');
   const [confirm, setConfirm] = useState<MarketEntry>();
-  /** 申请了 http 的条目：装之前先过一层「它会访问网络」的确认。 */
-  const [networkRisk, setNetworkRisk] = useState<MarketEntry>();
+  /** 申请了 http 的条目：装之前先过一层「它会访问网络」的确认（记住要不要连带装依赖）。 */
+  const [networkRisk, setNetworkRisk] = useState<{ entry: MarketEntry; withDependencies: boolean }>();
+  /** 声明了依赖的条目：先算一次计划，弹「需要先安装依赖」的确认层。 */
+  const [depPrompt, setDepPrompt] = useState<{ entry: MarketEntry; plan: MarketPlan }>();
   const [plan, setPlan] = useState<InstallOrderResult>();
   const remove = useSettingsAction();
   // 仓库级签名状态：enforced 表示设置里填了信任公钥，此时未通过就不能装
@@ -387,23 +390,40 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
     catch (cause) { setPlan(undefined); setError(errorMessage(cause)); }
   };
 
-  const install = async (entry: MarketEntry) => {
+  const install = async (entry: MarketEntry, withDependencies = false) => {
     setInstalling(entry.id); setError(''); setNotice('');
     try {
       // 有更新才带 upgrade=true；同版本重装沿用原有覆盖行为
-      const plugin = await api.marketInstall(repo.trim(), entry.id, entry.hasUpdate);
+      const plugin = await api.marketInstall(repo.trim(), entry.id, entry.hasUpdate, withDependencies);
       onInstalled();
       await load(true);
       const done = plugin.upgradedFrom ? `已升级 ${plugin.upgradedFrom} → ${plugin.version}` : `已安装 ${plugin.name} ${plugin.version}`;
-      setNotice(plugin.signatureWarning ? `${done} · ${plugin.signatureWarning}` : done);
+      // 连带装上的依赖也报一句：用户要为它们负责（工具、权限都跟着进来了）
+      const deps = (plugin.installed ?? []).filter(id => id !== entry.id);
+      const extra = withDependencies && deps.length > 0 ? `（连带装了 ${deps.join('、')}）` : '';
+      setNotice(plugin.signatureWarning ? `${done}${extra} · ${plugin.signatureWarning}` : `${done}${extra}`);
     } catch (cause) { setError(errorMessage(cause)); }
     finally { setInstalling(''); }
   };
 
-  /** 装之前先看它要不要联网：要的走确认层，不要的照旧一步装完。 */
-  const requestInstall = (entry: MarketEntry) => {
-    if (usesNetwork(entry)) { setNetworkRisk(entry); return; }
-    void install(entry);
+  /**
+   * 装之前的两道预检：
+   *
+   * 1. 声明了 `dependencies` → 先 `api.marketPlan` 算账，弹确认层列出「按什么顺序装」；
+   * 2. 申请了 `http` → 过一层「它会访问网络」的确认。
+   *
+   * 都没有就照旧一步装完。
+   */
+  const requestInstall = async (entry: MarketEntry) => {
+    if (Object.keys(entry.dependencies ?? {}).length > 0) {
+      setInstalling(entry.id); setError(''); setNotice('');
+      try { setDepPrompt({ entry, plan: await api.marketPlan(repo.trim(), entry.id) }); }
+      catch (cause) { setError(errorMessage(cause)); }
+      finally { setInstalling(''); }
+      return;
+    }
+    if (usesNetwork(entry)) { setNetworkRisk({ entry, withDependencies: false }); return; }
+    await install(entry);
   };
 
   const uninstall = async (entry: MarketEntry) => {
@@ -482,23 +502,63 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
       action={remove} onClose={() => setConfirm(undefined)} onConfirm={() => uninstall(confirm)}/>}
     {networkRisk && <Modal title="该插件会访问网络" onClose={() => setNetworkRisk(undefined)}>
       <p className="settings-modal-copy">
-        安装「{networkRisk.name}」v{networkRisk.version} 后，它可以请求任意 http(s) 地址，
+        安装「{networkRisk.entry.name}」v{networkRisk.entry.version} 后，它可以请求任意 http(s) 地址，
         包括 127.0.0.1 和内网——插件拿到什么、发到哪儿，宿主不做内容检查。
       </p>
       <ul className="plugin-market-risk-list">
-        {networkRisk.permissions.map(cap => {
+        {networkRisk.entry.permissions.map(cap => {
           const item = marketCapability(cap);
           return <li key={cap}><code>{cap}</code>{item ? ` — ${item.detail}` : '（宿主不认识的未知能力）'}</li>;
         })}
       </ul>
       <p className="settings-help">
-        还会带来 {networkRisk.pages?.length ?? 0} 个页面
-        {networkRisk.pages?.length ? `（${networkRisk.pages.join(' / ')}）` : ''}
-        、{networkRisk.hooks?.length ?? 0} 个钩子、{networkRisk.tools} 个工具。
+        还会带来 {networkRisk.entry.pages?.length ?? 0} 个页面
+        {networkRisk.entry.pages?.length ? `（${networkRisk.entry.pages.join(' / ')}）` : ''}
+        、{networkRisk.entry.hooks?.length ?? 0} 个钩子、{networkRisk.entry.tools} 个工具。
+        {networkRisk.withDependencies ? '这次会连带装上它缺的依赖，每个依赖的权限同样生效。' : ''}
       </p>
       <div className="form-actions">
         <button type="button" className="button secondary" onClick={() => setNetworkRisk(undefined)}>取消</button>
-        <button type="button" className="button primary" onClick={() => { const entry = networkRisk; setNetworkRisk(undefined); void install(entry); }}>仍要安装</button>
+        <button type="button" className="button primary" onClick={() => { const risk = networkRisk; setNetworkRisk(undefined); void install(risk.entry, risk.withDependencies); }}>仍要安装</button>
+      </div>
+    </Modal>}
+
+    {depPrompt && <Modal title="需要先安装依赖" onClose={() => setDepPrompt(undefined)}>
+      <p className="settings-modal-copy">
+        装「{depPrompt.entry.name}」要连带装 {Math.max(depPrompt.plan.order.length - 1, 0)} 个依赖，
+        按这个顺序来（被依赖的在前）：
+      </p>
+      <ol className="plugin-market-plan-order">
+        {depPrompt.plan.order.map(id => {
+          const item = depPrompt.plan.install.find(row => row.id === id);
+          const requirement = Object.entries(item?.dependencies ?? {})
+            .map(([dep, constraint]) => `${dep} ${constraint}`)
+            .join('、');
+          return <li key={id} className={id === depPrompt.plan.id ? 'is-target' : ''}>
+            <code>{id}</code>
+            {item ? <span>v{item.version}</span> : null}
+            {id === depPrompt.plan.id && <span className="settings-tag">目标</span>}
+            {item && !item.compatible && <span className="settings-tag warn">需要 Lumen ≥ {item.minLumen}</span>}
+            {requirement && <small className="settings-help">依赖 {requirement}</small>}
+          </li>;
+        })}
+      </ol>
+      {depPrompt.plan.already.length > 0 && <p className="settings-help">已满足、不重装：{depPrompt.plan.already.join('、')}</p>}
+      {(depPrompt.plan.blocked.versionIssues.length > 0 || depPrompt.plan.blocked.missing.length > 0) && <div className="error-label settings-feedback" role="alert">
+        {depPrompt.plan.blocked.reason ?? '依赖没满足，装不了。'}
+        <small className="settings-help">后端不擅自替你升/降版本：先手工把上面这些依赖装成需要的版本。</small>
+      </div>}
+      <div className="form-actions">
+        <button type="button" className="button secondary" onClick={() => setDepPrompt(undefined)}>取消</button>
+        <button type="button" className="button primary"
+          disabled={depPrompt.plan.blocked.versionIssues.length > 0 || depPrompt.plan.blocked.missing.length > 0}
+          onClick={() => {
+            const { entry, plan } = depPrompt;
+            setDepPrompt(undefined);
+            // 依赖和网络两道确认都要过：先从计划层进来，再看它要不要联网
+            if (usesNetwork(entry)) { setNetworkRisk({ entry, withDependencies: plan.order.length > 1 }); return; }
+            void install(entry, plan.order.length > 1);
+          }}>继续安装（含依赖）</button>
       </div>
     </Modal>}
   </section>;
@@ -575,6 +635,10 @@ export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: 
   const [versions, setVersions] = useState<PluginConfigVersion[]>([]);
   const [viewing, setViewing] = useState<PluginConfigVersionView>();
   const [restoring, setRestoring] = useState<PluginConfigVersion>();
+  /** 历史行的差异表：一次只展开一行，点另一行会替换。 */
+  const [diff, setDiff] = useState<{ file: string; data: PluginConfigDiff }>();
+  /** 正在拉哪一份差异（`文件|对照方`），只用来禁用按钮、防连点。 */
+  const [diffBusy, setDiffBusy] = useState('');
   /** `file` 字段的候选：只列后端已经暴露的页面文件，开不出任意目录浏览。 */
   const [files, setFiles] = useState<string[]>([]);
   const rollback = useSettingsAction();
@@ -650,6 +714,18 @@ export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: 
   };
 
   /** 回滚后重新读一次表单：所见即现在生效的值。 */
+  /** 拉一份差异：`against` 是 `current` 或另一份快照的文件名。 */
+  const openDiff = async (version: PluginConfigVersion, against: string) => {
+    const key = `${version.file}|${against}`;
+    if (diffBusy) return;
+    setDiffBusy(key); setError('');
+    try {
+      const data = await api.pluginConfigDiff(pluginId, version.file, against);
+      setDiff({ file: version.file, data });
+    } catch (cause) { setError(errorMessage(cause)); }
+    finally { setDiffBusy(''); }
+  };
+
   const restore = async (): Promise<string> => {
     if (!restoring) return '没有选中历史版本';
     const label = formatTime(restoring.savedAt);
@@ -729,16 +805,28 @@ export function PluginConfigPanel({ pluginId, name }: { pluginId: string; name: 
           <button type="button" className="button" disabled={busy || blocked} title={blocked ? '有 json/dict/list 字段还不是合法写法' : undefined} onClick={() => void save()}>{busy ? '保存中…' : '保存配置'}</button>
           <button type="button" className="button secondary" disabled={busy} onClick={() => { setDraft({ ...view.values }); setTouched({}); setNotice(''); setError(''); }}>还原</button>
         </div>}
-        {versions.length >= 2 && <details className="settings-disclosure plugin-config-history">
+        {versions.length > 0 && <details className="settings-disclosure plugin-config-history">
           <summary>历史版本<span className="settings-help">（{versions.length} 个，可回滚）</span></summary>
           <ul className="plugin-history-list">
-            {versions.map(version => <li key={version.file} className="plugin-history-item">
-              <span className="plugin-history-when">{formatTime(version.savedAt)} · {changedSummary(version)}</span>
-              <span className="plugin-history-actions">
-                <button type="button" className="button secondary" disabled={busy || loading} onClick={() => void openVersion(version)}>查看</button>
-                <button type="button" className="button secondary" disabled={busy || loading} onClick={() => setRestoring(version)}>恢复这一版</button>
-              </span>
-            </li>)}
+            {versions.map((version, index) => {
+              // 列表是新 → 旧，所以「上一版」是下标更大的那一项；最老的一版没有。
+              const previous = versions[index + 1];
+              return <li key={version.file} className="plugin-history-entry">
+                <div className="plugin-history-item">
+                  <span className="plugin-history-when">{formatTime(version.savedAt)} · {changedSummary(version)}</span>
+                  <span className="plugin-history-actions">
+                    <button type="button" className="button secondary" disabled={busy || loading} onClick={() => void openVersion(version)}>查看</button>
+                    <button type="button" className="button secondary" disabled={busy || loading || diffBusy !== ''}
+                      onClick={() => void openDiff(version, 'current')}>{diffBusy === `${version.file}|current` ? '对比中…' : '对比当前'}</button>
+                    <button type="button" className="button secondary" disabled={busy || loading || !previous}
+                      title={previous ? '和上一次留档比' : '再往前没有版本了'}
+                      onClick={() => previous && void openDiff(version, previous.file)}>与上一版对比</button>
+                    <button type="button" className="button secondary" disabled={busy || loading} onClick={() => setRestoring(version)}>恢复这一版</button>
+                  </span>
+                </div>
+                {diff?.file === version.file && <ConfigDiffTable diff={diff.data} onClose={() => setDiff(undefined)}/>}
+              </li>;
+            })}
           </ul>
         </details>}
       </div>

@@ -346,6 +346,28 @@ export interface PluginConfigRollback {
   savedAt: IsoUtc;
 }
 
+/** 差异表的一行：`before` / `after` 缺一边就表示这个键被新增或删除。 */
+export interface PluginConfigDiffRow {
+  key: string;
+  /** 较旧那一侧的取值；`null` = 当时没有这个键。 */
+  before: unknown;
+  /** 较新那一侧的取值；`null` = 现在没有这个键。 */
+  after: unknown;
+  /** 清单里 `secret = true`：两侧的值都已掩码成 ••••。 */
+  secret: boolean;
+}
+
+/** `GET .../history/{file}/diff`：某一版与对照方（`current` 或另一份快照）的逐键差异。 */
+export interface PluginConfigDiff {
+  /** 被对比的那一版（请求路径里的文件名）。 */
+  file: string;
+  /** 对照方：`current`，或另一份快照的文件名。 */
+  other: string;
+  changes: PluginConfigDiffRow[];
+  /** 两侧取值一致的键（只给键名，不带值）。 */
+  unchanged: string[];
+}
+
 export interface PluginPageInfo {
   name: string;
   title: string;
@@ -543,6 +565,47 @@ export interface MarketEntry {
   missingDependencies?: string[];
 }
 
+/** `GET /plugins/market/plan` 里的一条待装插件：确认层要显示「装谁、什么版本」。 */
+export interface MarketPlanEntry {
+  id: string;
+  name: string;
+  version: string;
+  description: string | null;
+  permissions: string[];
+  /** 提供的工具数量（与市场列表同一口径）。 */
+  tools: number;
+  minLumen: string | null;
+  /** 当前 Lumen 够不够这个条目；不够时确认层照旧能看，装的时候后端会拦。 */
+  compatible: boolean;
+  sha256: string;
+  path: string;
+  /** 依赖 id → 版本约束（它自己欠的，不是整条链）。 */
+  dependencies: Record<string, string>;
+}
+
+/** 挡住带依赖安装的两类原因；都为空表示可以照 `order` 装。 */
+export interface MarketPlanBlocked {
+  /** 本机装了但版本不满足（后端不擅自升降级）。 */
+  versionIssues: { id: string; requirement: string; installed: string | null }[];
+  /** 仓库里也没有的依赖：`requirement` 形如 `base >=0.2.0`。 */
+  missing: { plugin: string; requirement: string }[];
+  /** 一句话原因，直接显示；没有挡路时为 null。 */
+  reason: string | null;
+}
+
+/** `GET /plugins/market/plan`：带依赖安装的预演（挡路也 200，原因在 `blocked` 里）。 */
+export interface MarketPlan {
+  /** 后端实际读的那个仓库（远程是索引地址，本地是解析后的绝对路径）。 */
+  repo: string;
+  id: string;
+  /** 这次会装的顺序：被依赖的在前，含目标自己。 */
+  order: string[];
+  /** 已满足、这次不重装的依赖。 */
+  already: string[];
+  install: MarketPlanEntry[];
+  blocked: MarketPlanBlocked;
+}
+
 /** `POST /plugins/install-order` 的预览：先装谁、还缺什么、为什么排不出来。 */
 export interface InstallOrderResult {
   /** 拓扑序：被依赖的插件在前；有 errors 时为空（先修问题再预览）。 */
@@ -577,6 +640,10 @@ export interface MarketInstallResult extends PluginInfo {
   upgradedFrom: string | null;
   /** 旧密钥签名时提示重签；当前密钥/未强制校验为 null。 */
   signatureWarning?: string | null;
+  /** 带依赖安装时，这次真正装上的插件（按安装顺序）；老服务的单个安装没有这个字段。 */
+  installed?: string[];
+  /** 带依赖安装时，本来就满足、没有重装的依赖。 */
+  already?: string[];
 }
 
 /** 仓库索引的签名状态：`trusted` 表示 keyId 命中设置里的信任公钥。 */

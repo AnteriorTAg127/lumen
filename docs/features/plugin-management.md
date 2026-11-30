@@ -283,7 +283,66 @@ text-kit = "*"
 
 设计取舍：约束只支持 `*` / `>=x.y.z` / `=x.y.z`，不做完整的 semver range。理由是插件之间的依赖关系通常只有「要这个 API」和「要这个修订」两种诉求，范围语法会带来「同一台机器装出不同组合」的排查成本，而 `>=` 已经能表达向下兼容。
 
-## 四之七、配置的历史：改错了要能退回去
+## 四之七、安装一个插件，先把它欠的装上
+
+上一节说的是「装进去之后不满足依赖会怎样」——不加载、标 error、能改配置但跑不起来。这一节补上前面那一步：
+用户点的是一只插件，缺的依赖由安装口自己按顺序补齐，而不是让用户照着错误提示一个个去仓库里翻。
+
+**先算账，再动手。** `registry::plan_install` 从目标出发，按清单里的 `dependencies` 在**同一个仓库**里递归取闭包，
+每个依赖四选一：
+
+1. 本机已装、版本满足约束 → 进 `already`，这次不碰（也不再往它自己的依赖里走）；
+2. 本机已装、版本不满足 → 进 `version_issues`（`(id, 约束)`）。**不擅自升/降级**：机器的版本是用户的状态，
+   安装口替它做决定会顺手破坏别的插件；
+3. 本机没装、仓库里有 → 进待装闭包，继续递归它自己的依赖；
+4. 本机没装、仓库里也没有 → 进 `missing`（`(依赖方, 需求标签)`，标签形如 `base >=0.2.0`）。
+
+待装闭包交给现成的 `resolve_order_nodes` 排序（被依赖的在前、同层按 id 字典序），排不出来就是环，
+文案沿用「检测到依赖环：a → b → a」。闭包里只留「这次真要装」的节点：已满足的和仓库里没有的已经记在案上了，
+再塞进排序输入只会被当成缺依赖重报一遍。
+
+**两个入口，两种语气。** `plan_install_report` 挡路也返回 `Ok`——界面要能拿出原因来显示，而不是只收到一句 400；
+`plan_install` 是裁决版，挡路即 `Error::bad_request`，文案直接给人看：
+
+```text
+插件 `kit` 需要 `ghost *`，仓库里没有
+本机 `base` 是 0.1.0，不满足 `>=0.2.0`
+```
+
+对应两个出口：
+
+- `GET /api/plugins/market/plan?repo=&id=`：`{repo, id, order, already, install:[…条目摘要], blocked:{versionIssues, missing, reason}}`。
+  `order` 是「这次会装的顺序」，`already` 是已满足的依赖；`blocked` 非空时**也是 200**，前端拿它禁用「继续安装」。
+- `POST /api/plugins/market/install` 带 `withDependencies: true`：先 `plan_install`（有挡路就 400，一句原因），
+  再按 `order` 逐个装（远程仓库每个包都要 `materialize` + 摘要校验，装完 `cleanup`；本地目录直接装），
+  响应在原有字段之外多 `installed`（这次真装上的，按顺序）与 `already`（本来就满足的）。
+
+**失败要说得清。** 任何一个包装不上，`withDependencies` 不回滚已经装好的那些——本地目录安装本来就没有事务，
+假装回滚只会留下更乱的状态。响应改说清三件事：装到第几个失败、失败的是谁、已经装好的是哪些：
+
+```text
+按依赖安装失败：第 2/3 个 `kit` 没装上（插件 `kit` 要求 `base >=0.3.0`）；已经装好：base（不回滚，需要的话手动卸载）
+```
+
+CLI 是同一套判断（`lumen plugin install <id> --repo <dir|http> [--with-deps] [--dry-run]`）：
+
+```bash
+lumen plugin install kit --repo ./market --with-deps --dry-run
+# 将安装：base 0.2.0 → kit 0.3.0（已满足：core）
+lumen plugin install kit --repo ./market --with-deps --yes
+```
+
+`--dry-run` 只打印计划（挡路时打印「装不上：…」并退非零）；`--with-deps` 按计划逐个装，多只插件时确认文案带
+「（第 n/总数 个）」。本地目录安装没有索引，算不出闭包，所以这两个参数必须配 `--repo`。
+
+界面同理：市场条目声明了 `dependencies` 的，点「安装」先请求 plan，弹一层「需要先安装依赖」——按顺序列出
+`id v版本`，标明哪个是目标、哪个已满足、哪个版本够不够；`blocked` 非空就把原因写在弹层里并禁用「继续安装」。
+按钮是「取消」/「继续安装（含依赖）」。申请了 `http` 的条目仍然再过一层联网确认，两道确认都要过。
+
+**边界**：只在同一个仓库里找依赖。跨仓库拼接需要用户明确指定「从哪个仓库补」，否则同名插件谁都能顶替，
+是比缺少依赖更坏的事。
+
+## 四之八、配置的历史：改错了要能退回去
 
 DSH 的「补丁行可回滚」给了一个很具体的提示：只要每次落盘都能指认「改的是哪一行」「上一版长什么样」，
 用户就敢在设置页里动手。插件配置照这个思路做，但粒度是**整份配置**而不是行——`[[config]]` 的键是插件声明的，
@@ -352,7 +411,113 @@ CLI config-set ├→ save_values ─→ 与上一版比较 → 变了才 append
 - `cargo test --workspace` 433 项；新增 `crates/lumen-plugins/tests/config_history.rs` 8 例：保存两次得 2 条、值不变不记、`changed` 首版为全部键后只列变化键、写 25 次只剩 20、回滚写回旧值并再记一条、`../x.json` 400、快照权限 600、回滚按当前清单校验；
 - smoke 263 项（原 260 + 3）：保存两次后 history ≥ 2 条、`GET .../history/{file}` 里 `api_key` 是 `••••`、回滚后 `GET /config` 的 `mode` 回到旧值。
 
-## 四之八、指令：不进模型的快捷方式
+## 四之九、配置改了啥，一眼看明白
+
+「历史版本」只回答「有哪几版」，「查看」只回答「这一版长什么样」。真正要判断的是**改了哪一个键、从什么改成什么**：
+`api_key` 换了、`mode` 从 fast 变成 thorough、某个键上一版有这一版没了。逐版点开对比是全靠眼睛的活，
+所以差异由后端算，界面与 CLI 只负责画。
+
+### 差异从哪来：还是磁盘上那两份快照
+
+没有新增任何「变更日志」：两条路径，拿到的都是已经存在的两份 `{"savedAt","values"}` JSON。
+
+```text
+diff_versions(data, id, older, newer)        快照 ↔ 快照（两份都在 history 目录里）
+diff_against_current(data, id, file, current) 快照 ↔ 当前配置（当前配置由调用方给）
+```
+
+`diff_against_current` 的当前值不由库自己读：API 层用 `manifest::load_values` 取（它与 `GET /config` 同源），
+测试里可以直接喂一份 `Value`，不必真落盘。这样「历史里的一版」和「现在生效的一版」在同一个坐标系里比。
+
+### 方向恒按时间，不按谁先被点到
+
+每一行差异都是 `before` = 较早那一侧、`after` = 较晚那一侧，与请求顺序无关：
+
+- 快照 ↔ 快照：按 `savedAt` 排；`VersionDiff.file` 是较新那份、`other` 是较旧那份；
+- 快照 ↔ 当前：`file` 是快照、`other` 是 `current`（当前永远最新）。
+
+所以「用新的一版对比旧的一版」和「用旧的一版对比新的一版」看到的是同一张表，界面不会因为先点了哪一行而反向。
+
+### 三列怎么分类
+
+| 形状 | 含义 | 界面上色 |
+| --- | --- | --- |
+| `before: null`、`after: 值` | 这一版**新加**了键 | `settings-diff-add`（绿） |
+| `before: 值`、`after: null` | 这一版**删掉**了键 | `settings-diff-remove`（红） |
+| 两侧都有值但不等 | 改值 | `settings-diff-change`（金） |
+| 两侧取值相同 | 落进 `unchanged`（只给键名，不带值） | 不上色，收在表下一行 |
+
+键名是两侧并集、字典序，所以同一份差异永远同一个顺序，截图对得上。比较用 `serde_json::Value` 的相等
+（对象键序不影响判断，`1` 与 `1.0` 算不同值——配置本来就不该在这上面摇摆）。
+
+### 密钥：只出现 ••••
+
+清单里 `secret = true` 的键，两侧值一律换成 `••••` 且 `secret: true`，前端据此标「（密钥）」。
+实现上不猜键名，而是读 `<data>/plugins/<id>/plugin.toml` 拿 secret 键集合：
+
+- 清单读不到（插件已卸载/目录被挪走）→ **所有键都当密钥**。这是安全侧默认：宁可整表打码，也不把明文塞进响应；
+- 密钥改过的话差异里会出现 `api_key: •••• → ••••`——**能看出「密钥换了」，看不出换成什么**；两侧相等则落进 `unchanged`，连 `••••` 都不出现。
+
+这是与 `GET /config/history/{file}` 同一条规矩：明文只活在磁盘上，任何读路径都打码。
+
+### 接口
+
+```text
+GET /api/plugins/{id}/config/history/{file}/diff?against=current|<file>
+→ {"plugin":"kinds","diff":{"file":"2026...-a1b2c3.json","other":"current","changes":[{"key":"mode","before":"fast","after":"thorough","secret":false}],"unchanged":["api_key"]}}
+```
+
+- `against` 缺省 `current`；给别的快照文件名就是那两版对比；
+- `{file}` 必是 `list_versions` 里的成员 → 不在就 404（与「这一版不存在」同语义）；
+- `against` 不是 `current` 又不在列表里 → 400，提示只能是 `current` 或某一份快照的名字；
+- 文件名必须只含 `[A-Za-z0-9._-]` 且不含 `..` → 否则 400。白名单仍然是「列表成员」，正则只是第一道闸；
+- 历史为空 → 404（这一版不存在），不是 200 带一张空表：空表会让人以为「两版一样」。
+
+### CLI
+
+```text
+$ lumen plugin config-history kinds
+kinds 的配置历史（2 版，新 → 旧）
+  2026-11-29 20:14:30 · 20261129T201430123Z-a1b2c3.json · 变更 1 个键
+  2026-11-29 20:11:02 · 20261129T201102450Z-9f8e7d.json · 变更 2 个键
+  看某一版改了什么：--diff <文件> [--against current|文件]
+
+$ lumen plugin config-history kinds --diff 20261129T201430123Z-a1b2c3.json
+kinds：20261129T201430123Z-a1b2c3.json ↔ current（1 个键变化，1 个未变）
+  mode: fast → thorough
+```
+
+带 `--diff` 时不列版本、只打印差异：`key: 旧值 → 新值`，新增写 `(新增)`、删除写 `(删除)`，密钥两侧都是 `••••`。
+`--against` 依赖 `--diff`（clap 的 `requires`），单给会被参数解析挡下；`--against` 指向不存在的快照是运行期报错，
+提示里带上「跑 config-history 看现有版本」，不让人对着一个文件名干瞪眼。
+
+### 界面
+
+设置页「插件」的「历史版本」每行末尾从两个按钮变成四个：查看 / 对比当前 / 与上一版对比 / 恢复这一版。
+
+- 「与上一版对比」= 与列表里下一行（更旧的那一版）比；最老的一版没有「上一版」，按钮 `disabled` 并带说明 title；
+- 差异表就地展开在**被点的那一行下面**，不是弹窗：行与表的位置关系本身就说明「哪一版在跟谁比」，关掉窗口不会丢上下文；
+- 一次只展开一行（再点另一行就换），表头写明两侧是谁，表下一行列出未变的键；
+- 三条上色分别对应新增 / 删除 / 改值，深浅都走 `--diff-add-bg` / `--diff-del-bg` / `--accent-third`，明暗主题各一套。
+
+少于两个版本时整块历史仍然隐藏——但判据从「≥2 版」放宽到「≥1 版」：只有一版时「对比当前」依然有意义
+（那一版就是「上一次改之前」），只有「与上一版对比」没有对象。
+
+### 边界
+
+- **不算「谁改的」**：快照里没有身份，差异里也不编一个。
+- **不做逐行 diff**：配置是键值对，不是文本；逐行 diff 会把 `{"a":1,"b":2}` 的重排当成改动。
+- **不缓存差异**：每次请求现读两份文件、现算并集。20 份上限、每份几十个键，成本可以忽略；缓存反而要处理「快照被同步包塞进来」的失效。
+- **`unchanged` 只给键名**：给值就等于给了一份 `GET /config` 的镜像，还得重新处理掩码。
+
+实测（`cargo test --workspace` + smoke）：
+
+- `crates/lumen-plugins/tests/config_diff.rs` 8 例：新增/删除键、改值、secret 掩码、显式 secret 键优先于清单、
+  清单缺失时全掩码、`against=current`、非法文件名（含 `../`）、快照内容不可解析；
+- `crates/lumen-api/tests/plugin_config_diff_api.rs` 3 例：对当前的差异形状与掩码、两版之间的时间方向、400/404 分支；
+- smoke 加 4 项：历史为空时 diff 404、`--diff` 的 CLI 输出含 `mode:`、`against=nope.json` 400、diff 接口给出逐键差异。
+
+## 四之十、指令：不进模型的快捷方式
 
 钩子改的是「一次工具调用」，指令改的是「一整轮」。AstrBot 的 Star 可以注册命令，用户打
 `/hello` 就直接进插件函数；在 Lumen 里这件事被压到清单上——`[[commands]]` 指向本插件的一个工具，
@@ -430,7 +595,7 @@ composer 的补全很克制：输入框以 `/` 开头且**还没打空格**时�
 - `cargo test --workspace` 456 项；`crates/lumen-plugins/tests/commands.rs` 11 例（清单解析、非法 name/未声明 tool/重复与超限被拒、重名先到先得、`run_command` 命中/未命中/工具报错、`text`+`args` 切分，以及参数模板的解析/非法与重复/超过 8 个被拒）与 `crates/lumen-agent/tests/plugin_commands.rs` 5 例（`/hello 世界` 时 mock provider 的请求计数为 **0**、助手消息是工具输出、usage 全 0；`/unknown` 与正文里的 `/api/commands` 都走模型；`/deploy staging 2` 的具名映射与多给词、少参数回用法行且仍 0 请求）；
 - smoke 274 项：`GET /api/commands` 列出 fixture 的 `hello`、`lumen plugin commands` 输出含 `/hello`、发 `/hello` 后会话里出现插件写的助手消息、该轮 `lifetime.promptTokens` 增量为 0；参数模板再验 `args` 数组、`/deploy staging 2` 的入参写进助手消息、`/deploy staging` 回用法行。
 
-## 四之九、能力授权：签发在安装期，生效在加载期
+## 四之十一、能力授权：签发在安装期，生效在加载期
 
 市场那层「申请 `http` 要先确认」只覆盖了**一条安装路径**：本地目录安装、`lumen plugin install`、
 装完直接改磁盘上的 `plugin.toml` 再重载，都能绕过那次点击。所以权威点不在安装期，而在

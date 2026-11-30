@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketPlan, MarketTrust, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -679,7 +679,7 @@ export const mock = {
     const order = db.plugins.map(item => item.id).sort((left, right) => left.localeCompare(right));
     return { order, missing: [] as string[], errors: [] as string[] };
   },
-  marketInstall: (repo: string, id: string, upgrade = false) => {
+  marketInstall: (repo: string, id: string, upgrade = false, withDependencies = false) => {
     const entry = find(db.plugins, id, '插件');
     const upgradedFrom = upgrade ? entry.version : null;
     const version = upgrade ? '0.2.0' : entry.version;
@@ -687,11 +687,52 @@ export const mock = {
       && (db.settings.plugins?.retiredKeys ?? []).length > 0;
     Object.assign(entry, { version, path: `${repo}/${id}`, updatedAt: date() });
     persist('plugins', db.plugins);
+    // 带依赖安装：mock 里没有真仓库，按计划里的顺序回一份「装了什么」
+    const plan = withDependencies ? mock.marketPlan(repo, id) : undefined;
     return normalizePlugin(clone({
       ...entry,
       upgradedFrom,
       signatureWarning: retiredOnly ? '旧密钥签名：…（建议用新密钥重签后重新索引）' : null,
+      ...(withDependencies ? { installed: plan!.order, already: plan!.already } : {}),
     }));
+  },
+  /** 带依赖安装的预演：按演示仓库里的 `dependencies` 走一遍闭包（缺的落进 blocked）。 */
+  marketPlan: (repo: string, id: string): MarketPlan => {
+    const market = mock.marketIndex(repo);
+    const byId = new Map(market.plugins.map(entry => [entry.id, entry]));
+    const root = byId.get(id);
+    if (!root) throw new Error(`仓库里没有插件 \`${id}\``);
+    const order: string[] = [];
+    const already: string[] = [];
+    const seen = new Set<string>();
+    const missing: { plugin: string; requirement: string }[] = [];
+    const visit = (entry: (typeof market.plugins)[number]) => {
+      if (seen.has(entry.id)) return;
+      seen.add(entry.id);
+      for (const [dep, constraint] of Object.entries(entry.dependencies ?? {})) {
+        const found = byId.get(dep);
+        if (!found) { missing.push({ plugin: entry.id, requirement: `${dep} ${constraint}` }); continue; }
+        if (found.installed) { if (!already.includes(dep)) already.push(dep); continue; }
+        visit(found);
+      }
+      order.push(entry.id);
+    };
+    visit(root);
+    const install = order
+      .map(dep => byId.get(dep))
+      .filter((item): item is (typeof market.plugins)[number] => Boolean(item))
+      .map(item => ({ id: item.id, name: item.name, version: item.version, description: item.description, permissions: item.permissions, tools: item.tools, minLumen: item.minLumen, compatible: item.compatible, sha256: item.sha256, path: item.path, dependencies: item.dependencies ?? {} }));
+    const reason = missing.length
+      ? missing.map(item => `插件 \`${item.plugin}\` 需要 \`${item.requirement}\`，仓库里没有`).join('；')
+      : null;
+    return {
+      repo,
+      id,
+      order,
+      already,
+      install,
+      blocked: { versionIssues: [], missing, reason },
+    };
   },
   exportPlugins: async (secrets = false) => ({
     format: 'lumen-plugins/1',
@@ -749,6 +790,34 @@ export const mock = {
       id,
       versions: (pluginHistory.get(id) ?? []).map(({ savedAt, file, keys, changed }) => ({ savedAt, file, keys, changed })),
     });
+  },
+  pluginConfigDiff: (id: string, file: string, against = 'current'): PluginConfigDiff => {
+    const version = requirePluginVersion(id, file);
+    // 方向恒按时间：before 取较早的一侧，after 取较晚的一侧。
+    let older: Record<string, unknown>;
+    let newer: Record<string, unknown>;
+    if (against === 'current') {
+      older = version.values;
+      newer = { mode: 'fast', ...(db.pluginConfig?.[id] ?? {}) };
+    } else {
+      const peer = requirePluginVersion(id, against);
+      const versionFirst = version.savedAt <= peer.savedAt;
+      older = versionFirst ? version.values : peer.values;
+      newer = versionFirst ? peer.values : version.values;
+    }
+    const before = maskPluginValues(older);
+    const after = maskPluginValues(newer);
+    const changes: PluginConfigDiffRow[] = [];
+    const unchanged: string[] = [];
+    for (const key of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()) {
+      const secret = key === 'api_key';
+      const left = key in before ? before[key] : null;
+      const right = key in after ? after[key] : null;
+      if (left === null || right === null || JSON.stringify(left) !== JSON.stringify(right)) {
+        changes.push({ key, before: left, after: right, secret });
+      } else unchanged.push(key);
+    }
+    return clone({ file, other: against, changes, unchanged });
   },
   pluginConfigVersion: (id: string, file: string): PluginConfigVersionView => {
     const version = requirePluginVersion(id, file);

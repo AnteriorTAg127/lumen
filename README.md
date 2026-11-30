@@ -1074,8 +1074,13 @@ wasm SHA-256、权限、工具与 `min_lumen`，安装前逐项核对：
 ```
 
 接口是 `GET /api/plugins/market?repo=<dir>`（返回条目 + `installed` + `compatible`）与
-`POST /api/plugins/market/install`（`{repo, id, allowHashMismatch?, upgrade?}`）。三条拒绝路径都有明确文案：
+`POST /api/plugins/market/install`（`{repo, id, allowHashMismatch?, upgrade?, withDependencies?}`）。三条拒绝路径都有明确文案：
 索引里没有该 id → 404（并列出可用 id）、摘要不匹配 → 400、`min_lumen` 高于当前版本 → 400。
+
+装了依赖的插件不必自己一个个补：条目声明了 `dependencies` 的，点「安装」会先请求
+`GET /api/plugins/market/plan?repo=&id=` 算一次账，弹一层「需要先安装依赖」列出装谁、什么版本、谁已满足；
+确认后安装口按依赖顺序连带装（`withDependencies: true`），缺依赖或版本不满足时只报原因、不擅自动你的版本。
+CLI 是同一套：`lumen plugin install <id> --repo <dir|http> --with-deps`，加 `--dry-run` 只看计划。
 
 升级语义（同一个接口，靠版本比较决定动作）：
 
@@ -1162,17 +1167,22 @@ lint 会提示新清单直接写 `json`。
 **历史**：每次保存只要写进去的值和上一版不同，宿主就在 `<data>/plugin-config/history/<plugin-id>/` 留一份快照
 （`20261129T201430123Z-a1b2c3.json`，权限 600），最多留 20 份，超出删最旧的。快照文件名按时间单调递增，
 列表接口直接按文件名倒序就是「新 → 旧」，同毫秒内连续保存也不会乱序。留档挂在 `save_values` 里面，
-所以接口保存、CLI `plugin config-set`、导入、同步 import 走的是同一条路径，都自动有历史。三个只读端点：
+所以接口保存、CLI `plugin config-set`、导入、同步 import 走的是同一条路径，都自动有历史。四个只读端点：
 `GET /api/plugins/{id}/config/history`（每版的时间与「变化了哪些键」）、`GET .../history/{file}`（某版的完整取值）、
-`POST .../config/rollback`（body `{"file": "..."}`）。它们响应里的 `secret` 字段一律掩码成 `••••`，
+`GET .../history/{file}/diff`（逐键差异，见下）、`POST .../config/rollback`（body `{"file": "..."}`）。它们响应里的 `secret` 字段一律掩码成 `••••`，
 密钥只在磁盘上保留原值——回滚需要它，界面永远看不到它；快照文件名只接受 `[A-Za-z0-9._-]` 且必须在列表里出现过，
 `../x.json` 这类路径穿越直接 400。
 
 **回滚**：`POST .../config/rollback` 的顺序是「读旧值 → 按当前清单逐键校验 → 写回 → 再记一条快照」，
 所以回滚本身也是一次保存：退回去之后还能再退回来，插件升级后旧快照里过不了校验的值（比如废弃的枚举）
 宁可 400 也不写进去。设置页「插件」的表单下方有可折叠的「历史版本」：每行是「时间 · 变化键（最多 3 个，
-多了写『等 N 个』）」，「查看」弹只读键值表，「恢复这一版」二次确认后写回并刷新表单（提示「已恢复到 <时间>」）；
-少于 2 个版本时整块不显示——只有一版时没什么可退的。
+多了写『等 N 个』）」，「查看」弹只读键值表，「恢复这一版」二次确认后写回并刷新表单（提示「已恢复到 <时间>」）。
+
+**差异**：光看「变了哪几个键」不够，还得知道「从什么变成什么」。`GET .../config/history/{file}/diff?against=current|<file>`
+逐键给出 `{key, before, after, secret}`（`before` 恒取较早的一侧、`after` 恒取较晚的一侧，缺一侧就是新增/删除），
+两侧一样的键只落进 `unchanged`。命令行走 `lumen plugin config-history <id> --diff <文件> [--against current|<文件>]`，
+输出 `mode: fast → thorough` 这种一行一改的写法。历史列表每行因此多了「对比当前」「与上一版对比」两个按钮，
+点开后就在该行下面展开差异表（新增绿、删除红、改值金），密钥两侧都只显示 `••••`——读路径永远拿不到明文。
 
 ### 插件清单体检
 
@@ -1510,7 +1520,7 @@ cargo test -p lumen-plugins --test host -- --ignored
 | `scripts/build.sh` / `scripts/build.ps1` | 前端产物 + `cargo build --release`，打印二进制路径与体积；支持 `--target` |
 | `scripts/release.sh` / `scripts/release.ps1` | 校验版本号、创建本地 tag、提示 push（不会真的 push） |
 | `scripts/build-plugins.sh` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`；可传插件名只构建一个，中间产物收在 `target/plugins-wasm/` 并按清单拷回插件目录 |
-| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **299 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步、配置字段类型与审计游标），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
+| `scripts/smoke.sh` | 端到端冒烟：临时数据目录起服务，跑 **307 项**断言（会话、SSE、工具、审批、插件、MCP、上下文折叠、记忆、编排、知识库、路由、预算、模板、Trace、维护、诊断、图片、插件 CLI、插件钩子试跑、协作与远程、缓存与记忆节奏、模型模态与能力绑定、生成工具与技能库、出网代理、插件页面与状态同步、配置字段类型与审计游标），`BIN=target/release/lumen PORT=7810 bash scripts/smoke.sh` |
 | `scripts/e2e-web.sh` | 真实浏览器端到端：临时实例（端口 7811）+ headless Chromium 走 24 页（独立插件页 `/plugins` 与其依赖关系图、聊天页 `/`、`/skills`、`/models`、`/traces`、`/audit`、`/stats`、`/knowledge`，以及设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / **远程插件市场（http 地址）** / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于 / 插件页窄屏（390×844））做 **206 项** DOM 断言并截图，需本机有 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/target-budget.sh` | 构建目录守卫：报告 `target` 总量与 debug/release/incremental/build 分项，`--enforce` 时按「测试二进制副本 → incremental → `cargo clean --profile dev`」回收；`target/release` 永不删。退出码 0 在预算内 / 1 超预算只报告 / 2 回收后仍超 |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、500 会话列表、记忆/知识检索、上下文状态、诊断与 RSS，产出 Markdown 表（`OUT=docs/bench.md`） |
@@ -1522,7 +1532,7 @@ CI（`.github/workflows/ci.yml`）六个 job：
 | --- | --- | --- |
 | `check` | ubuntu + windows 双矩阵：前端构建 → `fmt` → `clippy -D warnings` → `test` → release 构建 | 是（`fmt`/`clippy` 已从"允许失败"转为硬门禁） |
 | `web` | `tsc --noEmit` + `pnpm build` | 是 |
-| `smoke` | release 构建后跑 `scripts/smoke.sh`（299 项） | 是 |
+| `smoke` | release 构建后跑 `scripts/smoke.sh`（307 项） | 是 |
 | `wasm` | 构建 `plugins/hello` 到 `wasm32-unknown-unknown` | 是 |
 | `bench` | 跑 `scripts/bench.sh`，表格作为产物保留 | 否（只抓趋势） |
 | `coverage` | `cargo llvm-cov` 生成 lcov 并写入 job summary | 否（先积累基线） |

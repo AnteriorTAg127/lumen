@@ -67,6 +67,12 @@ pub enum PluginAction {
         /// 允许 wasm 摘要与索引不一致（确认来源可信再用）
         #[arg(long)]
         allow_hash_mismatch: bool,
+        /// 连同仓库里缺的依赖一起装（按「被依赖的在前」逐个装，需配合 --repo）
+        #[arg(long)]
+        with_deps: bool,
+        /// 只打印安装计划，不落地（需配合 --repo）
+        #[arg(long)]
+        dry_run: bool,
     },
     /// 卸载插件
     Remove {
@@ -142,6 +148,18 @@ pub enum PluginAction {
         id: String,
         /// 例如 `mode=thorough api_key=sk-xxx`
         values: Vec<String>,
+    },
+    /// 插件配置的历史版本：列出留档的版本，或看某一版改了什么（只读，不建库）
+    #[command(name = "config-history")]
+    ConfigHistory {
+        /// 插件 id
+        id: String,
+        /// 只看这一版与对照方的差异（文件名取自 `config-history <id>` 的输出）
+        #[arg(long, value_name = "FILE")]
+        diff: Option<String>,
+        /// 对照方：另一份快照的文件名，或 `current`（本机当前配置，缺省）
+        #[arg(long, value_name = "TARGET", requires = "diff")]
+        against: Option<String>,
     },
     /// 导出插件状态（启用与否 + 配置）到 bundle 文件；`-` 表示打印到标准输出
     Export {
@@ -1264,6 +1282,53 @@ fn clean_error(err: lumen_core::Error) -> String {
     text
 }
 
+/// 打印一份配置差异：`key: 旧值 → 新值`，新增 / 删除各自带标记。
+///
+/// 取值走 [`render_value`]（字符串原样、整数不带小数点）；密钥在库里就已经是 `••••`。
+fn print_config_diff(plugin_id: &str, diff: &lumen_plugins::VersionDiff) {
+    if diff.changes.is_empty() {
+        println!(
+            "{}：{} ↔ {} 没有变化（{} 个键一致）",
+            plugin_id,
+            diff.file,
+            diff.other,
+            diff.unchanged.len()
+        );
+        return;
+    }
+    println!(
+        "{}：{} ↔ {}（{} 个键变化，{} 个未变）",
+        plugin_id,
+        diff.file,
+        diff.other,
+        diff.changes.len(),
+        diff.unchanged.len()
+    );
+    for change in &diff.changes {
+        let line = match (&change.before, &change.after) {
+            (None, Some(after)) => format!("(新增) {}", render_value(after)),
+            (Some(before), None) => format!("{} (删除)", render_value(before)),
+            (Some(before), Some(after)) => {
+                format!("{} → {}", render_value(before), render_value(after))
+            }
+            (None, None) => "（无值）".to_string(),
+        };
+        println!("  {}: {}", change.key, line);
+    }
+    if !diff.unchanged.is_empty() {
+        println!("  未变：{}", diff.unchanged.join(", "));
+    }
+}
+
+/// `2026-01-01T00:01:02.345Z` → `2026-01-01 00:01:02`。
+///
+/// 纯字符串切：命令行不该为了显示一行时间把 chrono 拖进来。
+fn short_time(saved_at: &str) -> String {
+    let head = saved_at.trim_end_matches('Z');
+    let head = head.split('.').next().unwrap_or(head);
+    head.replace('T', " ")
+}
+
 fn coerce_value(kind: &str, raw: &str) -> std::result::Result<serde_json::Value, String> {
     match kind {
         "number" => {
@@ -1469,70 +1534,165 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             yes,
             force,
             allow_hash_mismatch,
+            with_deps,
+            dry_run,
         } => {
-            let mut remote_dir: Option<PathBuf> = None;
-            let dir = match repo {
-                Some(repo) if lumen_api::market_remote::is_remote(&repo) => {
-                    let (base, index) = lumen_api::market_remote::fetch_index(&repo)
-                        .await
-                        .map_err(|e| e.payload().error)?;
-                    let entry = index.entry(&target).map_err(|e| e.to_string())?;
-                    if let Some(min) = entry.min_lumen.as_deref() {
-                        if !lumen_plugins::registry::meets_min_lumen(env!("CARGO_PKG_VERSION"), min)
-                        {
-                            return Err(format!(
-                                "插件 `{}` 需要 Lumen ≥ {min}，当前是 {}",
-                                entry.id,
-                                env!("CARGO_PKG_VERSION")
-                            ));
-                        }
-                    }
-                    let dir =
-                        lumen_api::market_remote::materialize(&base, entry, allow_hash_mismatch)
-                            .await
-                            .map_err(|e| e.payload().error)?;
-                    println!(
-                        "远程仓库 {} · {} {}（sha256 ✓）",
-                        index.name, entry.name, entry.version
+            let repo_arg = repo
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            if repo_arg.is_empty() {
+                if with_deps || dry_run {
+                    return Err(
+                        "`--with-deps` / `--dry-run` 要用 `--repo` 指一个仓库（本地目录没有索引，算不出依赖闭包）"
+                            .into(),
                     );
-                    remote_dir = Some(dir.clone());
-                    dir
                 }
-                Some(repo) => {
-                    let repo = PathBuf::from(repo);
-                    let index = RegistryIndex::load(&repo).map_err(|e| e.to_string())?;
-                    let entry = index.entry(&target).map_err(|e| e.to_string())?;
-                    let (manifest, dir) =
-                        verify_entry(&repo, entry, env!("CARGO_PKG_VERSION"), allow_hash_mismatch)
-                            .map_err(|e| e.to_string())?;
-                    println!(
-                        "仓库 {} · {} {}（sha256 ✓）",
-                        index.name, manifest.name, manifest.version
-                    );
-                    dir
-                }
-                None => {
-                    let dir = PathBuf::from(&target);
-                    let manifest = PluginManifest::from_dir(&dir).map_err(|e| e.to_string())?;
-                    println!("本地目录 · {} {}", manifest.name, manifest.version);
-                    dir
-                }
-            };
-            let manifest = PluginManifest::from_dir(&dir).map_err(|e| e.to_string())?;
-            print_permissions(&manifest);
-            check_version_policy(&host, &manifest, force).await?;
-            confirm(yes, "继续安装？")?;
-
-            let info = host.install(&dir).await.map_err(|e| e.to_string())?;
-            if let Some(dir) = remote_dir {
-                lumen_api::market_remote::cleanup(&dir);
+                // 老路径：直接装本地目录，依赖由宿主自己的检查兜着
+                let dir = PathBuf::from(&target);
+                let manifest = PluginManifest::from_dir(&dir).map_err(|e| e.to_string())?;
+                println!("本地目录 · {} {}", manifest.name, manifest.version);
+                print_permissions(&manifest);
+                check_version_policy(&host, &manifest, force).await?;
+                confirm(yes, "继续安装？")?;
+                let info = host.install(&dir).await.map_err(|e| e.to_string())?;
+                println!(
+                    "✓ 已安装 {} {}（{} 个工具）",
+                    info.name,
+                    info.version,
+                    info.tools.len()
+                );
+                println!("  重启服务或点「重载插件」后生效");
+                return Ok(());
             }
-            println!(
-                "✓ 已安装 {} {}（{} 个工具）",
-                info.name,
-                info.version,
-                info.tools.len()
-            );
+
+            // 仓库：远程先取 index.json，本地直接读
+            let (index, remote_base) = if lumen_api::market_remote::is_remote(&repo_arg) {
+                let (base, index) = lumen_api::market_remote::fetch_index(&repo_arg)
+                    .await
+                    .map_err(|e| e.payload().error)?;
+                (index, Some(base))
+            } else {
+                let index =
+                    RegistryIndex::load(&PathBuf::from(&repo_arg)).map_err(|e| e.to_string())?;
+                (index, None)
+            };
+            let label = if remote_base.is_some() {
+                format!("远程仓库 {}", index.name)
+            } else {
+                format!("仓库 {}", index.name)
+            };
+
+            // 计划：装谁、谁已满足、谁挡住（缺依赖 / 版本不满足都在这里判）
+            let installed = installed_versions(&host).await;
+            let plan = if with_deps || dry_run {
+                let plan =
+                    lumen_plugins::registry::plan_install_report(&index, &installed, &target)
+                        .map_err(|e| e.to_string())?;
+                if let Some(reason) = plan.blocked_reason(&installed) {
+                    println!("装不上：{reason}");
+                    return Err(reason);
+                }
+                Some(plan)
+            } else {
+                None
+            };
+            if dry_run {
+                if let Some(plan) = plan.as_ref() {
+                    print_plan(&index, plan);
+                }
+                return Ok(());
+            }
+
+            // 要装的清单：`--with-deps` 时按依赖顺序，否则只有目标自己
+            let order: Vec<String> = match (&plan, with_deps) {
+                (Some(plan), true) => plan.order.clone(),
+                _ => vec![target.clone()],
+            };
+            let total = order.len();
+            let mut done: Vec<String> = Vec::new();
+            for (position, id) in order.iter().enumerate() {
+                let entry = index.entry(id).map_err(|e| e.to_string())?;
+                // 依赖也要过最低版本闸门：装进去跑不起来等于白装
+                if let Some(min) = entry.min_lumen.as_deref() {
+                    if !lumen_plugins::registry::meets_min_lumen(env!("CARGO_PKG_VERSION"), min) {
+                        return Err(format!(
+                            "插件 `{}` 需要 Lumen ≥ {min}，当前是 {}",
+                            entry.id,
+                            env!("CARGO_PKG_VERSION")
+                        ));
+                    }
+                }
+                let mut remote_dir: Option<PathBuf> = None;
+                let dir = match &remote_base {
+                    Some(base) => {
+                        let dir =
+                            lumen_api::market_remote::materialize(base, entry, allow_hash_mismatch)
+                                .await
+                                .map_err(|e| e.payload().error)?;
+                        println!("{label} · {} {}（sha256 ✓）", entry.name, entry.version);
+                        remote_dir = Some(dir.clone());
+                        dir
+                    }
+                    None => {
+                        let (manifest, dir) = verify_entry(
+                            &PathBuf::from(&repo_arg),
+                            entry,
+                            env!("CARGO_PKG_VERSION"),
+                            allow_hash_mismatch,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        println!(
+                            "{label} · {} {}（sha256 ✓）",
+                            manifest.name, manifest.version
+                        );
+                        dir
+                    }
+                };
+                let manifest = PluginManifest::from_dir(&dir).map_err(|e| e.to_string())?;
+                print_permissions(&manifest);
+                check_version_policy(&host, &manifest, force).await?;
+                if total > 1 {
+                    confirm(
+                        yes,
+                        &format!("安装 `{}`（第 {}/{total} 个）？", manifest.id, position + 1),
+                    )?;
+                } else {
+                    confirm(yes, "继续安装？")?;
+                }
+                let result = host.install(&dir).await;
+                if let Some(dir) = remote_dir {
+                    lumen_api::market_remote::cleanup(&dir);
+                }
+                match result {
+                    Ok(info) => {
+                        done.push(info.id.clone());
+                        println!(
+                            "✓ 已安装 {} {}（{} 个工具）",
+                            info.name,
+                            info.version,
+                            info.tools.len()
+                        );
+                    }
+                    Err(err) => {
+                        let done_text = if done.is_empty() {
+                            "一个都没装成".to_string()
+                        } else {
+                            format!("已经装好：{}", done.join("、"))
+                        };
+                        return Err(format!(
+                            "按依赖安装失败：第 {}/{total} 个 `{id}` 没装上（{err}）；{done_text}（不回滚，需要的话手动卸载）",
+                            position + 1
+                        ));
+                    }
+                }
+            }
+            if let Some(plan) = plan.as_ref() {
+                if !plan.already.is_empty() {
+                    println!("  已满足：{}", plan.already.join("、"));
+                }
+            }
             println!("  重启服务或点「重载插件」后生效");
             Ok(())
         }
@@ -1619,6 +1779,89 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
                 serde_json::to_string(&saved).unwrap_or_default()
             );
             println!("  已加载的插件下次调用即生效；停用的插件下次启用时读取");
+            Ok(())
+        }
+        PluginAction::ConfigHistory { id, diff, against } => {
+            let (manifest, _) = load_plugin(config, &id)?;
+            let data_dir = &config.data_dir;
+            let versions = lumen_plugins::config_history::list_versions(data_dir, &manifest.id)
+                .map_err(clean_error)?;
+            let Some(diff) = diff else {
+                // 不带 --diff：只列版本（时间、文件、变更键数）。
+                if versions.is_empty() {
+                    println!("· {} 还没有配置历史（改一次配置就会自动留档）", manifest.id);
+                    return Ok(());
+                }
+                println!(
+                    "{} 的配置历史（{} 版，新 → 旧）",
+                    manifest.id,
+                    versions.len()
+                );
+                for version in &versions {
+                    let changed = if version.changed.is_empty() {
+                        "无变化".to_string()
+                    } else {
+                        format!("变更 {} 个键", version.changed.len())
+                    };
+                    println!(
+                        "  {} · {} · {}",
+                        short_time(&version.saved_at),
+                        version.file,
+                        changed
+                    );
+                }
+                println!("  看某一版改了什么：--diff <文件> [--against current|文件]");
+                return Ok(());
+            };
+
+            let against = against.unwrap_or_else(|| lumen_plugins::CURRENT_LABEL.to_string());
+            let against = against.trim();
+            let secret_keys: Vec<String> = manifest
+                .config
+                .iter()
+                .filter(|field| field.secret)
+                .map(|field| field.key.clone())
+                .collect();
+            let diff = if against == lumen_plugins::CURRENT_LABEL {
+                let current = lumen_plugins::manifest::load_values(data_dir, &manifest.id)
+                    .map_err(clean_error)?;
+                lumen_plugins::diff_against_current_with_secrets(
+                    data_dir,
+                    &manifest.id,
+                    &diff,
+                    &current,
+                    &secret_keys,
+                )
+                .map_err(clean_error)?
+            } else {
+                // 两版快照之间：谁新谁旧按列表顺序（新 → 旧）判，标签跟着请求走。
+                let index = |file: &str| versions.iter().position(|version| version.file == file);
+                let (Some(left), Some(right)) = (index(&diff), index(against)) else {
+                    let missing = if index(&diff).is_none() {
+                        diff.as_str()
+                    } else {
+                        against
+                    };
+                    return Err(format!(
+                        "插件 `{}` 没有历史版本 `{missing}`（跑 `config-history {}` 看现有版本）",
+                        manifest.id, manifest.id
+                    ));
+                };
+                let (older, newer) = if left < right {
+                    (against, diff.as_str())
+                } else {
+                    (diff.as_str(), against)
+                };
+                lumen_plugins::diff_versions_with_secrets(
+                    data_dir,
+                    &manifest.id,
+                    older,
+                    newer,
+                    &secret_keys,
+                )
+                .map_err(clean_error)?
+            };
+            print_config_diff(&manifest.id, &diff);
             Ok(())
         }
         PluginAction::Remove { id, yes } => {
@@ -1881,6 +2124,36 @@ fn permission_list(raw: &serde_json::Value) -> String {
     } else {
         caps.join(", ")
     }
+}
+
+/// 本机已装插件版本表（安装计划据此区分「已满足」和「版本不满足」）。
+async fn installed_versions(host: &PluginHost) -> std::collections::BTreeMap<String, String> {
+    host.list()
+        .await
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|item| (item.id, item.version))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `--dry-run` 的计划输出：`将安装：base 0.2.0 → kit 0.3.0（已满足：core）`。
+fn print_plan(index: &RegistryIndex, plan: &lumen_plugins::registry::InstallPlan) {
+    let steps: Vec<String> = plan
+        .order
+        .iter()
+        .map(|id| match index.entry(id) {
+            Ok(entry) => format!("{} {}", entry.id, entry.version),
+            Err(_) => id.clone(),
+        })
+        .collect();
+    let mut line = format!("将安装：{}", steps.join(" → "));
+    if !plan.already.is_empty() {
+        line.push_str(&format!("（已满足：{}）", plan.already.join("、")));
+    }
+    println!("{line}");
 }
 
 fn print_permissions(manifest: &PluginManifest) {

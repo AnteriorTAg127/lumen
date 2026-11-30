@@ -11,6 +11,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use lumen_core::models::PluginInfo;
 use lumen_plugins::config_history;
+use lumen_plugins::registry::{RegistryEntry, SignatureVerdict};
 use lumen_plugins::HookEntry;
 use lumen_plugins::HookPoint;
 use serde::Deserialize;
@@ -64,7 +65,14 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/plugins/{id}/hooks", get(list_plugin_hooks))
         .route("/plugins/{id}/hooks/{point}/try", post(try_plugin_hook))
         .route("/plugins/market", get(market_index))
+        // 装之前先算账：这次会装谁、谁已经满足、谁挡住（挡路也返回 200，好显示原因）
+        .route("/plugins/market/plan", get(market_plan))
         .route("/plugins/market/install", post(market_install))
+        // 改了啥：和上一版 / 任意一版 / 本机当前配置逐键对比
+        .route(
+            "/plugins/{id}/config/history/{file}/diff",
+            get(get_config_diff),
+        )
         // DELETE 与 GET 同路径，分别注册一次以保持代码可读
         .route("/plugins/{id}/delete", delete(remove_plugin_alias))
 }
@@ -642,6 +650,86 @@ async fn get_config_version(
     })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffQuery {
+    /// 对照方：某份快照的文件名，或 `current`（本机当前配置，缺省）。
+    #[serde(default)]
+    pub against: Option<String>,
+}
+
+/// 某一版配置改了什么：`?against=current`（缺省）比本机当前配置，`?against=<文件>`
+/// 比另一份快照。逐键给出 `before` / `after`（`None` = 那一版没有这个键），密钥掩码成 `••••`。
+///
+/// 方向恒按时间：`before` 来自较旧的一侧、`after` 来自较新的一侧；响应里的 `file` 跟着
+/// 请求路径走、`other` 跟着 `against` 走，所以前端不用自己判断谁新谁旧。
+async fn get_config_diff(
+    State(state): State<Arc<AppState>>,
+    Path((id, file)): Path<(String, String)>,
+    Query(query): Query<DiffQuery>,
+) -> ApiResult<Json<Value>> {
+    // 插件不存在 → 404；路径里的文件名不合规 → 400。
+    let manifest = plugin_manifest(&state, &id)?;
+    let file = file.trim().to_string();
+    if !config_history::is_diff_file_name(&file) {
+        return Err(ApiError::bad_request(format!(
+            "非法的历史版本文件名 `{file}`"
+        )));
+    }
+    let data_dir = &state.config.data_dir;
+    let versions = config_history::list_versions(data_dir, &id).api()?;
+    let position = |name: &str| versions.iter().position(|version| version.file == name);
+    let Some(file_index) = position(&file) else {
+        return Err(ApiError::not_found(format!(
+            "插件 `{id}` 没有历史版本 `{file}`"
+        )));
+    };
+
+    let against = query
+        .against
+        .as_deref()
+        .unwrap_or(config_history::CURRENT_LABEL)
+        .trim()
+        .to_string();
+    let secret_keys: Vec<String> = manifest
+        .config
+        .iter()
+        .filter(|field| field.secret)
+        .map(|field| field.key.clone())
+        .collect();
+
+    let mut diff = if against == config_history::CURRENT_LABEL {
+        // 当前配置读的是磁盘上的真值（可能被手改过），不是「最新快照」。
+        let current = lumen_plugins::manifest::load_values(data_dir, &id).api()?;
+        config_history::diff_against_current_with_secrets(
+            data_dir,
+            &id,
+            &file,
+            &current,
+            &secret_keys,
+        )
+        .api()?
+    } else {
+        let Some(against_index) = position(&against) else {
+            return Err(ApiError::bad_request(format!(
+                "没有历史版本 `{against}`：`against` 只能是 `current` 或某一份快照的文件名"
+            )));
+        };
+        // 列表新 → 旧：下标小的更新。
+        if file_index < against_index {
+            config_history::diff_versions_with_secrets(data_dir, &id, &against, &file, &secret_keys)
+                .api()?
+        } else {
+            config_history::diff_versions_with_secrets(data_dir, &id, &file, &against, &secret_keys)
+                .api()?
+        }
+    };
+    // 标签跟着请求走：file 是路径里那一版，other 是对照方。
+    diff.file = file;
+    diff.other = against;
+    Ok(Json(json!({ "plugin": id, "diff": diff })))
+}
+
 /// 回滚到某一版：写回旧值并再记一条快照，返回合并默认值后的新取值。
 async fn rollback_config(
     State(state): State<Arc<AppState>>,
@@ -1012,6 +1100,9 @@ struct MarketInstallBody {
     /// 允许用仓库里的更高版本覆盖本机已装版本（默认只允许同版本重装）。
     #[serde(default)]
     upgrade: bool,
+    /// 连带把仓库里缺的依赖一起装（默认 false：只装这一个，保持老行为）。
+    #[serde(default)]
+    with_dependencies: bool,
 }
 
 fn market_repo(state: &AppState, raw: Option<&str>) -> Result<PathBuf, ApiError> {
@@ -1066,7 +1157,7 @@ fn upgrade_state(installed: Option<&str>, target: &str) -> (Option<String>, bool
 /// - 已装更高版本：无论 `upgrade` 都是 400（不降级）；
 /// - 已装更低版本：只有 `upgrade=true` 才允许覆盖，否则 400 并说明要怎么升；
 /// - 同版本（或任一端不是合法 semver）：保持原来的覆盖安装行为。
-fn plan_install(
+fn upgrade_verdict(
     id: &str,
     installed: Option<&str>,
     target: &str,
@@ -1241,78 +1332,303 @@ async fn remote_market_index(state: &Arc<AppState>, repo: &str) -> ApiResult<Jso
     })))
 }
 
-/// 从仓库安装：先按索引校验摘要与最低版本，再交给宿主安装。
+/// 装一个插件（或连它的依赖一起装）：先按索引校验摘要与最低版本，再交给宿主。
 ///
-/// `upgrade=true` 才允许用仓库里的更高版本覆盖本机已装版本；已装版本更高时
-/// 一律 400（不降级）。升级成功时响应里带 `upgradedFrom`。
+/// - 默认只装目标条目：`upgrade=true` 才允许用仓库里的更高版本覆盖本机已装版本，
+///   已装版本更高时一律 400（不降级）；升级成功时响应里带 `upgradedFrom`。
+/// - `withDependencies=true` 时先算安装计划，按「被依赖的在前」逐个装（见 [`install_tree`]）。
 async fn market_install(
     State(state): State<Arc<AppState>>,
     Json(body): Json<MarketInstallBody>,
 ) -> ApiResult<Json<Value>> {
     let raw_repo = body.repo.as_deref().unwrap_or_default().trim().to_string();
     let id = util::required(body.id.as_deref(), "id")?;
-    if crate::market_remote::is_remote(&raw_repo) {
+    let (source, index, signature) = if crate::market_remote::is_remote(&raw_repo) {
         let (base, index) = crate::market_remote::fetch_index(&raw_repo).await?;
         // 先验钥匙再验内容：信任策略不通过，连插件文件都不下载
-        let (active_keys, retired_keys) = trust_lists(&state).await;
-        let signature =
-            lumen_plugins::registry::authorize_signature(&index, &active_keys, &retired_keys)
-                .api()?;
-        let entry = index.entry(&id).map_err(ApiError::from)?;
-        if !entry
-            .min_lumen
-            .as_deref()
-            .map(|min| lumen_plugins::registry::meets_min_lumen(crate::VERSION, min))
-            .unwrap_or(true)
-        {
-            return Err(ApiError::bad_request(format!(
-                "插件 `{id}` 需要 Lumen ≥ {}，当前是 {}",
-                entry.min_lumen.as_deref().unwrap_or_default(),
-                crate::VERSION
-            )));
-        }
-        let installed = installed_versions(&state).await;
-        let upgraded_from = plan_install(
-            &id,
-            installed.get(&id).map(String::as_str),
-            &entry.version,
-            body.upgrade,
-        )?;
-        let dir = crate::market_remote::materialize(
-            &base,
-            entry,
-            body.allow_hash_mismatch.unwrap_or(false),
-        )
-        .await?;
-        let result = plugins_bridge::install(&state.plugins, &dir).await;
-        crate::market_remote::cleanup(&dir);
-        return Ok(Json(install_payload(
-            result.api()?,
-            upgraded_from,
-            &signature,
-        )));
+        let signature = authorize(&state, &index).await?;
+        (MarketSource::Remote(base), index, signature)
+    } else {
+        let repo = market_repo(&state, body.repo.as_deref())?;
+        let index = lumen_plugins::registry::RegistryIndex::load(&repo).api()?;
+        let signature = authorize(&state, &index).await?;
+        (MarketSource::Local(repo), index, signature)
+    };
+
+    if body.with_dependencies {
+        return install_tree(&state, &source, &index, &signature, &body, &id).await;
     }
-    let repo = market_repo(&state, body.repo.as_deref())?;
-    let index = lumen_plugins::registry::RegistryIndex::load(&repo).api()?;
-    let (active_keys, retired_keys) = trust_lists(&state).await;
-    let signature =
-        lumen_plugins::registry::authorize_signature(&index, &active_keys, &retired_keys).api()?;
+
     let entry = index.entry(&id).api()?;
+    check_min_lumen(entry)?;
     let installed = installed_versions(&state).await;
-    let upgraded_from = plan_install(
+    let upgraded_from = upgrade_verdict(
         &id,
         installed.get(&id).map(String::as_str),
         &entry.version,
         body.upgrade,
     )?;
-    let (_, dir) = lumen_plugins::registry::verify_entry_trusted(
-        &repo,
-        entry,
-        crate::VERSION,
-        body.allow_hash_mismatch.unwrap_or(false),
+    let (dir, temporary) = source
+        .stage(entry, body.allow_hash_mismatch.unwrap_or(false), &signature)
+        .await?;
+    let result = plugins_bridge::install(&state.plugins, &dir).await;
+    // 远程包是临时目录，装完（成功或失败）都要清理；本地仓库目录不能删
+    if temporary {
+        crate::market_remote::cleanup(&dir);
+    }
+    Ok(Json(install_payload(
+        result.api()?,
+        upgraded_from,
         &signature,
-    )
-    .api()?;
-    let plugin = plugins_bridge::install(&state.plugins, &dir).await.api()?;
-    Ok(Json(install_payload(plugin, upgraded_from, &signature)))
+    )))
+}
+
+/// 安装计划查询：这次会装谁、谁已经满足、谁挡住。
+///
+/// 挡路（缺依赖 / 版本不满足）时**仍然 200**，把原因放在 `blocked` 里——
+/// 界面要拿它解释「为什么不让装」，真正的裁决在 `install`。`order` 为空表示没得装。
+async fn market_plan(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MarketPlanQuery>,
+) -> ApiResult<Json<Value>> {
+    let raw_repo = query.repo.as_deref().unwrap_or_default().trim().to_string();
+    let id = util::required(query.id.as_deref(), "id")?;
+    let (repo_label, index) = if crate::market_remote::is_remote(&raw_repo) {
+        crate::market_remote::fetch_index(&raw_repo).await?
+    } else {
+        let repo = market_repo(&state, query.repo.as_deref())?;
+        let index = lumen_plugins::registry::RegistryIndex::load(&repo).api()?;
+        (repo.display().to_string(), index)
+    };
+    let installed = installed_versions(&state).await;
+    let table = installed_table(&installed);
+    // 挡路也要拿到明细，所以用 report 版；只有「id 不在仓库里」「成环」才会 Err
+    let plan = lumen_plugins::registry::plan_install_report(&index, &table, &id).api()?;
+    let current = crate::VERSION;
+    let install: Vec<Value> = plan
+        .order
+        .iter()
+        .filter_map(|dep| index.entry(dep).ok())
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "name": entry.name,
+                "version": entry.version,
+                "description": entry.description,
+                "permissions": entry.permissions,
+                "tools": entry.tools.len(),
+                "minLumen": entry.min_lumen,
+                "compatible": entry
+                    .min_lumen
+                    .as_deref()
+                    .map(|min| lumen_plugins::registry::meets_min_lumen(current, min))
+                    .unwrap_or(true),
+                "sha256": entry.sha256,
+                "path": entry.path,
+                "dependencies": entry.dependencies,
+            })
+        })
+        .collect();
+    let version_issues: Vec<Value> = plan
+        .version_issues
+        .iter()
+        .map(|(dep, constraint)| {
+            json!({
+                "id": dep,
+                "requirement": constraint,
+                "installed": installed.get(dep),
+            })
+        })
+        .collect();
+    let missing: Vec<Value> = plan
+        .missing
+        .iter()
+        .map(|(dependent, requirement)| {
+            json!({
+                "plugin": dependent,
+                "requirement": requirement,
+            })
+        })
+        .collect();
+    let reason = plan.blocked_reason(&table);
+    Ok(Json(json!({
+        "repo": repo_label,
+        "id": id,
+        "order": plan.order,
+        "already": plan.already,
+        "install": install,
+        "blocked": {
+            "versionIssues": version_issues,
+            "missing": missing,
+            "reason": reason,
+        },
+    })))
+}
+
+/// 安装计划查询参数：仓库 + 要装的插件 id。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MarketPlanQuery {
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// 读信任策略并裁决签名：不通过就 400，插件的字节一个都不下载。
+async fn authorize(
+    state: &AppState,
+    index: &lumen_plugins::registry::RegistryIndex,
+) -> ApiResult<SignatureVerdict> {
+    let (active_keys, retired_keys) = trust_lists(state).await;
+    lumen_plugins::registry::authorize_signature(index, &active_keys, &retired_keys).api()
+}
+
+/// 最低 Lumen 版本闸门：依赖也要过，装进去跑不起来等于白装。
+fn check_min_lumen(entry: &RegistryEntry) -> Result<(), ApiError> {
+    let Some(min) = entry.min_lumen.as_deref() else {
+        return Ok(());
+    };
+    if lumen_plugins::registry::meets_min_lumen(crate::VERSION, min) {
+        return Ok(());
+    }
+    Err(ApiError::bad_request(format!(
+        "插件 `{}` 需要 Lumen ≥ {min}，当前是 {}",
+        entry.id,
+        crate::VERSION
+    )))
+}
+
+/// 本机已装版本表：`HashMap` → 排序的 `BTreeMap`（计划按 id 排序，结果稳定）。
+fn installed_table(installed: &HashMap<String, String>) -> BTreeMap<String, String> {
+    installed
+        .iter()
+        .map(|(id, version)| (id.clone(), version.clone()))
+        .collect()
+}
+
+/// 安装来源：本地仓库直接装，远程仓库每个包都要取临时目录再清理。
+enum MarketSource {
+    /// 本地仓库目录：`verify_entry_trusted` 直接校验仓库里的文件，目录不能删。
+    Local(PathBuf),
+    /// 远程仓库：`materialize` 落到临时目录，装完必须 `cleanup`。
+    Remote(String),
+}
+
+impl MarketSource {
+    /// 把一条索引条目落成「宿主能装的目录」，第二个返回值表示这目录用完要不要清理。
+    async fn stage(
+        &self,
+        entry: &RegistryEntry,
+        allow_hash_mismatch: bool,
+        signature: &SignatureVerdict,
+    ) -> ApiResult<(PathBuf, bool)> {
+        match self {
+            MarketSource::Local(repo) => {
+                let (_, dir) = lumen_plugins::registry::verify_entry_trusted(
+                    repo,
+                    entry,
+                    crate::VERSION,
+                    allow_hash_mismatch,
+                    signature,
+                )
+                .api()?;
+                Ok((dir, false))
+            }
+            MarketSource::Remote(base) => {
+                let dir =
+                    crate::market_remote::materialize(base, entry, allow_hash_mismatch).await?;
+                Ok((dir, true))
+            }
+        }
+    }
+}
+
+/// 带依赖安装：按计划顺序逐个装，任一步失败就停下，并把「装到第几个、已装哪些」写进错误。
+///
+/// 不回滚：宿主是逐条落库的，把刚装好的依赖删掉只会让用户多赔一遍。但响应 / 错误必须列清楚，
+/// 界面才知道现在停在哪一步（`installed` / `already`）。
+async fn install_tree(
+    state: &Arc<AppState>,
+    source: &MarketSource,
+    index: &lumen_plugins::registry::RegistryIndex,
+    signature: &SignatureVerdict,
+    body: &MarketInstallBody,
+    target: &str,
+) -> ApiResult<Json<Value>> {
+    let installed = installed_versions(state).await;
+    let table = installed_table(&installed);
+    // 缺依赖 / 版本不满足都会在这里 400，文案直接给人看
+    let plan = lumen_plugins::registry::plan_install(index, &table, target).api()?;
+    // 目标本身的升级裁决沿用单条安装的逻辑；依赖都是「本机没装」的，不存在这层问题
+    let target_entry = index.entry(target).api()?;
+    let upgraded_from = upgrade_verdict(
+        target,
+        installed.get(target).map(String::as_str),
+        &target_entry.version,
+        body.upgrade,
+    )?;
+    let allow_hash_mismatch = body.allow_hash_mismatch.unwrap_or(false);
+    let total = plan.order.len();
+    let mut done: Vec<String> = Vec::new();
+    let mut installed_plugin: Option<PluginInfo> = None;
+    for (position, id) in plan.order.iter().enumerate() {
+        let entry = index.entry(id).api()?;
+        check_min_lumen(entry)?;
+        let staged = source.stage(entry, allow_hash_mismatch, signature).await;
+        let (dir, temporary) = match staged {
+            Ok(staged) => staged,
+            Err(err) => return Err(tree_failure(position, total, id, &done, err)),
+        };
+        let result = plugins_bridge::install(&state.plugins, &dir).await;
+        if temporary {
+            crate::market_remote::cleanup(&dir);
+        }
+        match result {
+            Ok(plugin) => {
+                done.push(plugin.id.clone());
+                if plugin.id == target {
+                    installed_plugin = Some(plugin);
+                }
+            }
+            Err(err) => {
+                return Err(tree_failure(
+                    position,
+                    total,
+                    id,
+                    &done,
+                    ApiError::from(err),
+                ))
+            }
+        }
+    }
+    let plugin = installed_plugin
+        .ok_or_else(|| ApiError::internal(format!("装完一轮却没拿到 `{target}` 的安装结果")))?;
+    let mut payload = install_payload(plugin, upgraded_from, signature);
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("installed".to_string(), json!(done));
+        object.insert("already".to_string(), json!(plan.already));
+    }
+    Ok(Json(payload))
+}
+
+/// 按依赖安装中途失败：错误里带「第几个、哪个、已装哪些」，界面照这个把状态画对。
+fn tree_failure(
+    position: usize,
+    total: usize,
+    id: &str,
+    done: &[String],
+    err: ApiError,
+) -> ApiError {
+    let done_text = if done.is_empty() {
+        "一个都没装成".to_string()
+    } else {
+        format!("已经装好：{}", done.join("、"))
+    };
+    ApiError::bad_request(format!(
+        "按依赖安装失败：第 {}/{} 个 `{id}` 没装上（{}）；{done_text}（不回滚，需要的话手动卸载）",
+        position + 1,
+        total,
+        err.message()
+    ))
 }
