@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsList, PluginStatsReset, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -420,6 +420,62 @@ const pluginStatsStore = new Map<string, PluginStats>([
     lastCallAt: new Date(Date.now() - 12_000).toISOString(),
   }],
 ]);
+
+/**
+ * 演示用的钩子调用记录：同样只活在内存里（后端那份也在宿主进程内存，重启清零），
+ * 清空就是删键。三条覆盖 allow / deny / timeout，`payloadKeys` 只放键名——
+ * 和真后端一样，载荷内容一个字都不留（里面有用户文本与工具参数）。
+ */
+const hookLogStore = new Map<string, HookCallEntry[]>([
+  ['hello', [
+    {
+      id: 3, plugin: 'hello', point: 'tool.before', verdict: 'deny',
+      micros: 812, ms: 0.81, at: new Date(Date.now() - 8_000).toISOString(),
+      sessionId: 'welcome', tool: 'write_file',
+      note: '写文件前先停下：这个工具会改工作区，演示里一律拦',
+      payloadKeys: ['arguments', 'hook', 'sessionId', 'tool'], payloadBytes: 96,
+    },
+    {
+      id: 2, plugin: 'hello', point: 'tool.after', verdict: 'allow',
+      micros: 240, ms: 0.24, at: new Date(Date.now() - 8_400).toISOString(),
+      sessionId: 'welcome', tool: 'time_now',
+      note: null,
+      payloadKeys: ['hook', 'result', 'sessionId', 'tool'], payloadBytes: 210,
+    },
+    {
+      id: 1, plugin: 'hello', point: 'turn.after', verdict: 'timeout',
+      micros: 5_000_000, ms: 5000, at: new Date(Date.now() - 96_000).toISOString(),
+      sessionId: 'architecture', tool: null,
+      note: '钩子 5s 内没有返回，宿主放弃等待并按放行继续',
+      payloadKeys: ['hook', 'sessionId', 'transcript'], payloadBytes: 4_812,
+    },
+  ]],
+]);
+
+/**
+ * 按天台账的演示数据：`hello` 最近三天（旧的在前）。
+ *
+ * 日期按「今天往回数」算，所以哪天打开界面都能看到「昨天」——这正是这块的意义：
+ * 重启之后趋势还在。数字往下走成今天那行，和内存台账对得上。
+ */
+const pluginStatsHistoryRows: PluginStatsDaily[] = (() => {
+  const dayAt = (offset: number) => new Date(Date.now() - offset * 86_400_000);
+  const row = (
+    offset: number,
+    calls: number, failures: number, hookRuns: number, hookDenials: number, timeouts: number,
+    avgMs: number, maxMs: number, lastError: string | null,
+  ): PluginStatsDaily => ({
+    pluginId: 'hello',
+    day: dayAt(offset).toISOString().slice(0, 10),
+    calls, failures, hookRuns, hookDenials, timeouts, avgMs, maxMs, lastError,
+    updatedAt: dayAt(offset).toISOString(),
+  });
+  return [
+    row(2, 12, 2, 40, 1, 1, 14.2, 312.5, '钩子 tool.before 超时（5 s），已按原参数放行'),
+    row(1, 31, 1, 96, 2, 0, 11.08, 180.4, '插件调用了没声明的工具 kv.get'),
+    row(0, 42, 3, 128, 4, 1, 12.35, 340.5, '钩子 tool.before 返回的不是 JSON 对象，已按原参数放行'),
+  ];
+})();
 
 /** 找插件 + 取它的日志（`find` 不存在就抛「找不到插件」，与后端 404 对齐）。 */
 function pluginLogsOf(id: string): PluginLogEntry[] {
@@ -898,6 +954,21 @@ export const mock = {
     }
     return { counts };
   },
+  /** 最近 N 次钩子回调：新的在前，`point` 省略 = 全部，`limit` 与后端同口径夹到 1–200。 */
+  hookLog: (id: string, point?: string, limit = 50): HookCallList => ({
+    plugin: id,
+    items: clone((hookLogStore.get(id) ?? [])
+      .filter(entry => !point || entry.point === point)
+      .sort((left, right) => right.id - left.id)
+      .slice(0, Math.min(Math.max(Math.trunc(limit), 1), 200))),
+    capacity: 500,
+  }),
+  /** 清空是幂等的：本来就没有记录也回 `cleared: 0`（后端不校验插件是否存在）。 */
+  clearHookLog: (id: string): HookCallCleared => {
+    const cleared = (hookLogStore.get(id) ?? []).length;
+    hookLogStore.delete(id);
+    return { id, cleared };
+  },
   /** 运行时台账：没有记录的插件不出现（与后端一致）。 */
   pluginStats: (): PluginStatsList => ({
     plugins: [...pluginStatsStore.values()].sort((left, right) => left.id.localeCompare(right.id)),
@@ -906,6 +977,16 @@ export const mock = {
   resetPluginStats: (id: string): PluginStatsReset => {
     pluginStatsStore.delete(id);
     return { ok: true, id };
+  },
+  /** 按天台账：窗口按后端口径夹在 1..90 天；`plugin` 省略等于全部插件。 */
+  pluginStatsHistory: (days = 14, plugin?: string): PluginStatsHistory => {
+    const window = Math.min(90, Math.max(1, Math.trunc(days) || 1));
+    const from = new Date(Date.now() - (window - 1) * 86_400_000).toISOString().slice(0, 10);
+    const rows = pluginStatsHistoryRows
+      .filter(row => row.day >= from && (!plugin || row.pluginId === plugin))
+      .sort((left, right) =>
+        left.day.localeCompare(right.day) || left.pluginId.localeCompare(right.pluginId));
+    return { days: window, rows };
   },
   pluginGraph: (): PluginGraph => mockPluginGraph(),
   installOrder: () => {

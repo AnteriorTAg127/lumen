@@ -603,3 +603,138 @@
   .runtime-ledger-error { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; }
   .runtime-ledger-actions { flex: none; margin-left: auto; }
 }
+
+/* ---- 钩子调用记录（HookCallLog） ----
+   一张紧凑表：时间 / 钩子点 / 结果 / 耗时 / 会话 / 工具 / 触发的键 / 说明。
+   结局用颜色分级：allow 灰、deny 橙、error 与 timeout 红——一眼扫过去先看见要处理的那几行。 */
+.hook-log { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--soft-line); }
+.hook-log-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.hook-log-head h3 { margin: 0; font-size: 12.5px; font-weight: 620; color: var(--heading-muted); }
+.hook-log-head p { margin: 3px 0 0; color: var(--dim); font-size: 11px; line-height: 1.6; }
+.hook-log-actions { display: flex; flex: none; gap: 6px; }
+.hook-log-empty {
+  margin: 10px 0 0; padding: 14px 12px; border: 1px dashed var(--line); border-radius: var(--radius);
+  color: var(--dim); font-size: 11.5px; text-align: center;
+}
+.hook-log-table { display: grid; gap: 0; margin: 10px 0 0; }
+.hook-log-row {
+  display: grid;
+  grid-template-columns: 74px 132px 50px 70px 74px minmax(0, .6fr) minmax(0, 1.05fr) minmax(0, 1.5fr);
+  gap: 8px; align-items: center;
+  padding: 5px 2px; border-top: 1px solid var(--soft-line);
+  font-size: 12px; font-variant-numeric: tabular-nums;
+}
+.hook-log-row:first-child { border-top: 0; }
+/* 出问题的那两行整行提亮一点红：不是告警，只是让「这次没跑成」自己跳出来。 */
+.hook-log-row[data-verdict='error'], .hook-log-row[data-verdict='timeout'] {
+  background: color-mix(in srgb, var(--danger) 5%, transparent);
+}
+.hook-log-header {
+  border-top: 0; padding-bottom: 4px;
+  color: var(--dim); font-size: 10.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase;
+}
+.hook-log-header > span:nth-child(n+3):nth-child(-n+5) { text-align: right; }
+.hook-log-time { color: var(--dim); font-family: var(--mono); font-size: 11px; }
+/* 钩子点：中文名给眼睛，原始名给复制（贴进清单或 issue 时直接可用）。 */
+.hook-log-point { display: flex; align-items: center; gap: 5px; min-width: 0; color: var(--body); white-space: nowrap; }
+.hook-log-point code {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  color: var(--dim); font-family: var(--mono); font-size: 10.5px;
+}
+.hook-log-verdict { text-align: right; font-size: 11px; font-weight: 600; }
+.hook-log-verdict.is-allow { color: var(--muted); }
+.hook-log-verdict.is-deny { color: var(--indigo); }
+.hook-log-verdict.is-error, .hook-log-verdict.is-timeout { color: var(--danger); }
+.hook-log-ms { text-align: right; color: var(--body); }
+.hook-log-session, .hook-log-tool { min-width: 0; color: var(--muted); }
+.hook-log-session code, .hook-log-tool code {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--heading-muted); font-family: var(--mono); font-size: 11px;
+}
+/* 触发的键：一排键名 + 灰色的字节数；放不下就省略，全量在 title 里。 */
+.hook-log-keys {
+  display: flex; align-items: baseline; gap: 5px; min-width: 0;
+  color: var(--body); font-family: var(--mono); font-size: 11px;
+}
+.hook-log-keys > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hook-log-keys small { flex: none; color: var(--dim); font-size: 10px; }
+.hook-log-note {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--body); font-size: 11.5px;
+}
+.hook-log-note.is-empty { color: var(--dim); }
+/* 窄屏：表头藏掉，一行摊成两张小卡片——第一行是「什么时候、哪个钩子、什么结局、多久」，
+   第二行是会话 / 工具 / 键 / 说明；离开表头后每列自带小标签。 */
+@media (max-width: 900px) {
+  .hook-log-head { flex-direction: column; }
+  .hook-log-actions { align-self: flex-end; }
+  .hook-log-header { display: none; }
+  .hook-log-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 8px 2px; }
+  .hook-log-point { flex: 1 1 100%; }
+  .hook-log-verdict { text-align: left; }
+  .hook-log-keys, .hook-log-note { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; }
+  .hook-log-keys > :first-child { white-space: normal; }
+}
+
+/* ── 按天台账（StatsHistory）：重启后还在的趋势表 ─────────────────────────── */
+.stats-history-ranges { display: flex; gap: 6px; flex: none; }
+.stats-history-chip {
+  border: 1px solid var(--line); border-radius: 999px; background: var(--field);
+  color: var(--muted); padding: 1px 10px; font: inherit; font-size: 11px; cursor: pointer;
+  transition: color .12s, border-color .12s, background .12s;
+}
+.stats-history-chip:hover { color: var(--heading-muted); border-color: var(--soft-line); }
+.stats-history-chip.is-on {
+  color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.stats-history-table { display: flex; flex-direction: column; }
+.stats-history-row {
+  display: grid; grid-template-columns: minmax(0, 1.3fr) repeat(5, 54px) 72px 72px minmax(0, 1.6fr);
+  gap: 8px; align-items: baseline; padding: 5px 2px;
+  border-top: 1px solid var(--soft-line); font-size: 11.5px;
+}
+.stats-history-row.is-bad { background: color-mix(in srgb, var(--danger) 5%, transparent); }
+.stats-history-head {
+  border-top: 0; padding-bottom: 4px; color: var(--dim);
+  font-size: 10.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase;
+}
+.stats-history-head > span:nth-child(n+2):nth-child(-n+8) { text-align: right; }
+.stats-history-day {
+  display: flex; align-items: baseline; gap: 8px; margin-top: 7px; padding: 2px;
+  color: var(--heading-muted); font-family: var(--mono); font-size: 11px;
+}
+.stats-history-day-label { display: inline-flex; align-items: center; gap: 4px; }
+.stats-history-day-total { color: var(--dim); font-family: inherit; font-size: 10.5px; }
+.stats-history-plugin {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--heading-muted); font-family: var(--mono); font-size: 11.5px;
+}
+.stats-history-num { text-align: right; color: var(--body); }
+.stats-history-num.is-dim { color: var(--muted); }
+.stats-history-num.is-warn { color: var(--indigo); font-weight: 600; }
+.stats-history-num.is-bad { color: var(--danger); font-weight: 620; }
+.stats-history-error {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--body); font-size: 11.5px;
+}
+.stats-history-off { color: var(--dim); }
+.stats-history-foot { margin: 9px 0 0; color: var(--dim); font-size: 11px; line-height: 1.65; }
+.stats-history-link { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; color: var(--muted); text-decoration: none; }
+.stats-history-link:hover { color: var(--accent); }
+/* 窄屏：表头藏掉，行里每列带 `data-label`；日期标题与错误原文各占一整行。 */
+@media (max-width: 900px) {
+  .stats-history-head { display: none; }
+  .stats-history-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 8px 2px; }
+  .stats-history-plugin { flex: 1 1 100%; }
+  .stats-history-num { text-align: left; }
+  .stats-history-num::before { content: attr(data-label) ' '; color: var(--dim); font-size: 10.5px; font-weight: 500; }
+  .stats-history-error { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; }
+  .stats-history-ranges { flex-wrap: wrap; }
+}
+
+/* 按天台账：标题里的插件名不该跟主标题一样重，用弱化色压住。 */
+.stats-history-who {
+  color: var(--text-dim);
+  font-weight: 500;
+}

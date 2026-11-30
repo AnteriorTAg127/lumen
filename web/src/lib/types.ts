@@ -299,6 +299,39 @@ export interface PluginStatsList { plugins: PluginStats[] }
 export interface PluginStatsReset { ok: boolean; id: string }
 
 /**
+ * 插件台账的**按天**一行：`GET /api/plugins/stats/history`。
+ *
+ * 和 `PluginStats` 的分工：`PluginStats` 是宿主内存里的「这个进程」，重启清零；
+ * 这一行来自落库的 `plugin_stats_daily`（宿主每 60 秒把内存增量按 UTC 日期累加），
+ * 所以重启之后还看得到。按天粒度没有 `lastCallAt`，`lastError` 保留当天最近一次。
+ * `avgMs` 的分母是 `calls + hookRuns`，和内存台账同口径。
+ */
+export interface PluginStatsDaily {
+  pluginId: string;
+  /** UTC 日期，`YYYY-MM-DD`。 */
+  day: string;
+  calls: number;
+  failures: number;
+  hookRuns: number;
+  hookDenials: number;
+  timeouts: number;
+  /** 平均一次调用/钩子的耗时（毫秒，两位小数）。 */
+  avgMs: number;
+  /** 当天最慢一次的耗时（毫秒，两位小数）。 */
+  maxMs: number;
+  lastError: string | null;
+  /** 最后一次落库时间（RFC3339）。 */
+  updatedAt: IsoUtc;
+}
+
+/** `GET /api/plugins/stats/history`：`days` 是夹取之后**实际生效**的窗口。 */
+export interface PluginStatsHistory {
+  days: number;
+  /** 按 `day` 升序、同天按 `pluginId` 升序。 */
+  rows: PluginStatsDaily[];
+}
+
+/**
  * 统一审批日志的一行：`GET /api/audit`。
  *
  * `kind='tool'` 是工具调用的审批决定（`allow` / `deny` / `always`），
@@ -673,6 +706,52 @@ export interface PluginHookCall {
 export interface PluginHookCallsView {
   sessionId: string;
   calls: PluginHookCall[];
+}
+
+/** 一次钩子回调的结局：放行 / 插件主动拒绝 / 出错 / 撞上宿主 5 s 超时。 */
+export type HookCallVerdict = 'allow' | 'deny' | 'error' | 'timeout';
+
+/**
+ * `GET /api/plugins/{id}/hook-log` 里的一条记录：**只描述形状，不含载荷内容**。
+ *
+ * 载荷里有用户文本、工具参数和结果预览，所以宿主只留「交出去的顶层键」与字节数；
+ * 想知道具体内容，去插件自己的日志（`GET /api/plugins/{id}/logs`）里找它写下来的东西。
+ */
+export interface HookCallEntry {
+  /** 进程内自增序号：越大越新，也是倒序排列的依据。 */
+  id: number;
+  plugin: string;
+  /** 钩子点：`tool.before` / `tool.after` / `turn.before` / `turn.after`。 */
+  point: string;
+  verdict: HookCallVerdict;
+  /** 这次回调的耗时（微秒）。 */
+  micros: number;
+  /** `micros` 的毫秒换算，后端顺手给的，免得前端到处除 1000。 */
+  ms: number;
+  at: IsoUtc;
+  /** 载荷里带的会话 id（没有就是 null）。 */
+  sessionId: string | null;
+  /** 载荷里带的工具名；回合钩子通常为 null。 */
+  tool: string | null;
+  /** `deny` 的理由，或 `error` / `timeout` 的错误摘要；各截 200 字符。 */
+  note: string | null;
+  /** 裁剪后真正交给插件的 payload 顶层键，排序去重。 */
+  payloadKeys: string[];
+  /** 上面那个 payload 的 JSON 字节数。 */
+  payloadBytes: number;
+}
+
+/** 最近 N 次回调，新的在前；`capacity` 是环形缓冲上限（500）。 */
+export interface HookCallList {
+  plugin: string;
+  items: HookCallEntry[];
+  capacity: number;
+}
+
+/** 清空结果：幂等，本来没有记录也回 `cleared: 0`。 */
+export interface HookCallCleared {
+  id: string;
+  cleared: number;
 }
 
 export interface PluginBundlePlugin {

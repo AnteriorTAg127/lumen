@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsList, PluginStatsReset,
+  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
   Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -326,6 +326,31 @@ export const api = {
   resetPluginStats: (id: string) => via(
     () => post<PluginStatsReset>(`/plugins/${segment(id)}/stats/reset`, {}),
     () => mock.resetPluginStats(id),
+  ),
+  /** 台账按天历史：`days` 默认两周，后端夹在 1..90；`plugin` 省略表示全部。 */
+  pluginStatsHistory: (days = 14, plugin?: string) => via(
+    () => get<PluginStatsHistory>(`/plugins/stats/history${query({ days, plugin })}`),
+    () => mock.pluginStatsHistory(days, plugin),
+  ),
+  /** 单个插件的按天历史：路径里的 id 生效。 */
+  pluginStatsHistoryOf: (id: string, days = 14) => via(
+    () => get<PluginStatsHistory>(`/plugins/${segment(id)}/stats/history${query({ days })}`),
+    () => mock.pluginStatsHistory(days, id),
+  ),
+  /**
+   * 最近 N 次钩子回调的逐条证据（新的在前）；`point` 省略 = 全部钩子点。
+   *
+   * 只返回形状：交出去的顶层键名与字节数，不含载荷内容——载荷里有用户文本与工具参数。
+   * 数据只在宿主进程内存里（环形缓冲 500 条），重启清零。
+   */
+  hookLog: (id: string, point?: string, limit = 50) => via(
+    () => get<HookCallList>(`/plugins/${segment(id)}/hook-log?limit=${Math.trunc(limit)}${point ? `&point=${encodeURIComponent(point)}` : ''}`),
+    () => mock.hookLog(id, point, limit),
+  ),
+  /** 清空一个插件的钩子记录；幂等，本来没有记录也回 `cleared: 0`。 */
+  clearHookLog: (id: string) => via(
+    () => del<HookCallCleared>(`/plugins/${segment(id)}/hook-log`),
+    () => mock.clearHookLog(id),
   ),
   exportPlugins: (secrets = false) => via(() => get<PluginBundle>(`/plugins/export${secrets ? '?secrets=true' : ''}`), () => mock.exportPlugins(secrets)),
   importPlugins: (bundle: PluginBundle, dryRun = false) => via(() => post<PluginImportReport>('/plugins/import', { bundle, dryRun }), () => mock.importPlugins(bundle, dryRun)),

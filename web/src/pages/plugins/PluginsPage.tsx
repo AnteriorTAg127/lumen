@@ -19,13 +19,15 @@ import {
 } from '../../components/settings/PluginsSettings';
 import { DeleteConfirmation, errorMessage, useSettingsAction, useSettingsResource } from '../../components/settings/common';
 import { api } from '../../lib/api';
-import type { MarketIndex, PendingPageAction, PluginGrants, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo, PluginStats } from '../../lib/types';
+import type { MarketIndex, PendingPageAction, PluginGrants, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo, PluginStats, PluginStatsHistory } from '../../lib/types';
 import { CapabilityGrants } from './CapabilityGrants';
 import { HookPayloadPanel, PAYLOAD_SOURCE_LABEL, useHookPayload } from './HookPayload';
 import { DependencyGraph } from './DependencyGraph';
 import { PermissionAudit } from './PermissionAudit';
 import { PluginLogs } from './PluginLogs';
 import { RuntimeLedger } from './RuntimeLedger';
+import { StatsHistory } from './StatsHistory';
+import { HookCallLog } from './HookCallLog';
 import './plugins.css';
 
 /** 市场索引只在用户读过仓库时才有：本地存过地址就拿一份，用不上就安静地不显示徽标。 */
@@ -77,6 +79,10 @@ export function PluginsPage(): JSX.Element {
   /** 运行时台账只活在宿主内存里：插件清单变动（扫描/启停/卸载）后重取，读不到就当没有记录。 */
   const [stats, setStats] = useState<PluginStats[]>([]);
   const [statsLoading, setStatsLoading] = useState(false);
+  /** 按天台账（落库那份）：趋势问题，跟当前进程的累计值不是一回事。 */
+  const [historyDays, setHistoryDays] = useState(14);
+  const [history, setHistory] = useState<PluginStatsHistory | undefined>();
+  const [historyLoading, setHistoryLoading] = useState(false);
   const filePicker = useRef<HTMLInputElement>(null);
 
   // 选中项跟着数据走：优先 URL 的 ?plugin=（审计页的跳转靠它），
@@ -108,6 +114,18 @@ export function PluginsPage(): JSX.Element {
       .finally(() => { if (alive) setStatsLoading(false); });
     return () => { alive = false; };
   }, [data]);
+
+  // 按天台账跟着「选中的插件 + 窗口 + 清单变动」走：换插件就换那份趋势，读不到就当没落过库。
+  useEffect(() => {
+    if (!selectedId) { setHistory(undefined); return; }
+    let alive = true;
+    setHistoryLoading(true);
+    api.pluginStatsHistory(historyDays, selectedId)
+      .then(view => { if (alive) setHistory(view); })
+      .catch(() => { if (alive) setHistory(undefined); })
+      .finally(() => { if (alive) setHistoryLoading(false); });
+    return () => { alive = false; };
+  }, [selectedId, historyDays, graphToken]);
 
   // 市场徽标是锦上添花：读不到索引就当作没有仓库，不弹错、不挡页面。
   useEffect(() => {
@@ -264,6 +282,8 @@ export function PluginsPage(): JSX.Element {
           <PermissionAudit plugins={plugins} selectedId={selected.id}/>
         </>}
         <RuntimeLedger stats={stats} loading={statsLoading} onReset={resetStats}/>
+        {selected && <StatsHistory rows={history?.rows ?? []} days={history?.days ?? historyDays}
+          loading={historyLoading} pluginName={selected.name} onDaysChange={setHistoryDays}/>}
       </div>
     </div>
 
@@ -426,6 +446,8 @@ function PluginDetail({ plugin, versions, busy, grants, onGrant, onToggle, onRem
         </div>}
         {trialError && <p className="error-label" role="alert">{trialError}</p>}
       </>}
+      {/* 声明面之外再给一份运行时证据：试跑是「我让它跑」，这里是「它真被跑过」。 */}
+      <HookCallLog pluginId={plugin.id}/>
     </section>
 
     <section className="plugins-block">
