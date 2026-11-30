@@ -124,6 +124,9 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 | 0.34.0 | `v0.34.0-w11` | 审批日志 `approval_events`（v9）：工具审批三态 + 插件授权合成一本只读账本（保留 5000 条、无删改接口、旧 `plugin_grant_events` 保持权威）、`GET /api/audit`（kind/action/subject/sessionId）+ `lumen audit` + `/audit` 页；签名信任轮换 `plugins.retiredKeys`（退役密钥放过旧包但打标，`active` 为空仍不强制） |
 | 0.35.0 | `v0.35.0-x12` | 插件钩子副作用透明化（`description`/`kind`/`reads`/`writes`，lint 只警告、老索引字节不变）；审批日志聚合视图（`by_subject`/`by_day` 补 0/`totals`、`/api/audit/summary`、`lumen audit --summary`、`/audit` 页 KPI + 14 天 SVG + 按对象表格）；新增 `scripts/target-budget.sh` 构建目录守卫（超预算按固定顺序回收，`target/release` 永不删） |
 | 0.36.0 | `v0.36.0-y13` | 钩子试跑可重放真实载荷（`--payload` / `--from-audit` / `--from-session`，预览脱敏、绝不执行工具也不写审计；审批记录开始带参数摘要）；审批日志加时间范围（`since`，`since` 优先于 `days`）、`GET /api/audit/export?format=json|csv`（BOM + CRLF + `x-lumen-truncated`）与交叉跳转（插件 → `/plugins?plugin=`、工具 → `/?session=`）；e2e 22 页 191 项 |
+| 0.37.0 | `v0.37.0-z14` | 配置项类型 4 → 9（`text/int/float/json/file`，各有上限与目录内校验）；审批记录带会话标题（`LEFT JOIN`，不加外键）+ 结构化 `metaView` + `GET /api/audit/page` 游标分页；e2e 覆盖**远程市场**（本地 `http.server`）；534 tests / 295 smoke / 198 e2e（23 页） |
+| 0.38.0 | `v0.38.0-a15` | 兼容 AstrBot 的 `dict`/`list`（`json` 受限别名，保留原名）+ 11 种 kind；`lumen audit --cursor/--all/--total` 与「摘要/会话」两列（复用存储层分页）；e2e 加 `/plugins` 窄屏 390×844（无横向溢出、两栏堆叠）；549 tests / 299 smoke / 206 e2e（24 页） |
+| 0.39.0 | `v0.39.0-b16` | 市场安装先算依赖闭包：`GET /market/plan` + `withDependencies` 按拓扑序逐个装（远程逐包摘要校验）、`plugin install --with-deps --dry-run`、市场面板「需要先安装依赖」确认层；配置历史逐键差异（`diff_versions` / `/history/{file}/diff` / `plugin config-history --diff` / 设置页差异表）；568 tests / 307 smoke / 206 e2e |
 
 **现在真正还差的（诚实清单）**
 
