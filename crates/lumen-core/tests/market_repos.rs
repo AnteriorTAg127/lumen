@@ -43,7 +43,7 @@ fn normalized_market_repos_filters_dedupes_and_keeps_order() {
 
 #[test]
 fn normalized_market_repos_keeps_at_most_twelve_in_order() {
-    let repos: Vec<String> = (0..15).map(|index| local_repo(index)).collect();
+    let repos: Vec<String> = (0..15).map(local_repo).collect();
     let refs: Vec<&str> = repos.iter().map(String::as_str).collect();
     let normalized = settings(&refs).normalized_market_repos();
 
