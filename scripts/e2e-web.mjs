@@ -1217,19 +1217,20 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const panel = document.querySelector('.plugin-market');
       add('插件市场面板渲染（含「插件市场」字样）', !!panel && text().includes('插件市场'),
         panel ? '' : '没有 .plugin-market');
-      const input = panel && panel.querySelector('input[aria-label="插件仓库地址"]');
-      if (input && repo && !flags.filled) {
-        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-        setValue.call(input, repo);
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        flags.filled = true;
-      }
-      add('仓库地址输入框写入了执行器传入的路径', !!input && input.value === repo,
-        input ? (input.value || '（空）') : '没有找到输入框');
+      // 0.41 起市场面板是「仓库选择器 + 收藏」：地址从 ?marketRepo= 进来会作为「临时地址」自动读一次索引，
+      // 不再有输入框，所以这里断言选择器回显 + 条目自己出现；万一没自动读，兜底点一次「读取索引」。
+      const picker = panel && panel.querySelector('.plugin-market-repo-current');
+      const pickerText = picker ? (picker.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+      const repoName = repo.split('/').filter(Boolean).pop() || repo;
+      add('仓库选择器回显执行器传入的地址（临时地址或收藏名）',
+        !!picker && (pickerText.includes('临时地址') || pickerText.includes(repoName)),
+        pickerText || '没有找到 .plugin-market-repo-current');
       const items = [...document.querySelectorAll('.plugin-market-list li')];
       const loadButton = panel && [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('读取索引'));
-      // 受控输入的 state 要等上一轮输入事件落地，所以「填地址」与「点读取索引」拆成两次轮询。
-      if (flags.filled && !items.length && loadButton && !loadButton.disabled) loadButton.click();
+      if (!items.length && loadButton && !loadButton.disabled && !flags.reloadClicked) {
+        flags.reloadClicked = true;
+        loadButton.click();
+      }
       const names = items.map(node => (node.querySelector('strong')?.textContent || '').trim());
       // 播种阶段往仓库里放了 7 个插件：hello / future / depdemo / kit / depbad / nope / webtool。
       add('「读取索引」后列出七条市场条目', items.length === 7, names.join(' / ') || '没有条目');
@@ -1324,8 +1325,27 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const panel = document.querySelector('.plugin-market');
       add('升级页的插件市场面板渲染', !!panel);
       if (!panel) return { checks };
-      const input = panel.querySelector('input[aria-label="插件仓库地址"]');
-      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      // 0.41 起切换插件源走「+ 添加仓库」弹窗（真实的用户路径），不再有常驻输入框。
+      const addRepo = (url, slot, done) => {
+        if (!url || done) return;
+        const key = 'add_' + slot;
+        const dialog = [...document.querySelectorAll('[role=dialog]')]
+          .find(node => (node.querySelector('h2')?.textContent || '').includes('添加插件源'));
+        if (!dialog) {
+          const addBtn = [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('添加仓库'));
+          if (addBtn && !flags[key + 'Open']) { flags[key + 'Open'] = true; addBtn.click(); }
+          return;
+        }
+        const box = dialog.querySelector('input[type=text]');
+        if (box && box.value !== url) {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setter.call(box, url);
+          box.dispatchEvent(new Event('input', { bubbles: true }));
+          return;
+        }
+        const confirm = [...dialog.querySelectorAll('button')].find(node => (node.textContent || '').trim() === '添加');
+        if (confirm && !confirm.disabled) { confirm.click(); flags[key + 'Done'] = true; }
+      };
       const help = () => (panel.querySelector('.settings-help')?.textContent || '');
       const notice = () => (panel.querySelector('[role=status]')?.textContent || '').trim();
       const alertText = () => (panel.querySelector('[role=alert]')?.textContent || '').trim();
@@ -1334,10 +1354,6 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const mainButton = () => { const item = hello(); return item && [...item.querySelectorAll('button')][0]; };
       const label = () => (mainButton() ? (mainButton().textContent || '').trim() : '');
       const loadButton = [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('读取索引'));
-      const refill = (value) => {
-        setValue.call(input, value);
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      };
       // 受控输入要等输入事件落地，所以读索引按 1.2 秒节流重试，直到面板头部的仓库名换过来。
       const reload = (slot, fresh) => {
         if (fresh || !loadButton || loadButton.disabled) return;
@@ -1348,10 +1364,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
 
       // —— ① 基础仓库：装 0.1.0 作为升级起点（面板地址从上一页的 localStorage 继承）
       const baseLoaded = help().includes('e2e-market') && !help().includes('upgrade');
-      if (input && repo && !flags.filled && !baseLoaded) {
-        refill(repo);
-        flags.filled = true;
-      }
+      addRepo(repo, 'base', baseLoaded);
       reload('baseReload', baseLoaded);
       if (baseLoaded && !memory.installed && label() === '安装') mainButton().click();
       if (!memory.installed && (notice().includes('已安装') || label() === '重新安装')) {
@@ -1361,11 +1374,9 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         memory.installed || (alertText() || (label() ? '当前按钮「' + label() + '」' : '还没有市场条目')));
 
       // —— ② 切到升级仓库（hello 版本抬了一档）
-      if (memory.installed && upgradeRepo && !flags.swapped) {
-        refill(upgradeRepo);
-        flags.swapped = true;
-      }
       const upgradedLoaded = help().includes('e2e-market-upgrade');
+      if (memory.installed && upgradeRepo && !flags.swapped) addRepo(upgradeRepo, 'upgrade', upgradedLoaded);
+      if (upgradedLoaded) flags.swapped = true;
       if (flags.swapped) reload('upgradeReload', upgradedLoaded);
 
       // —— ③ 有更新时主按钮文案「升级到 x.y.z」
@@ -1442,13 +1453,8 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('插件市场面板渲染', !!panel, panel ? '' : '没有 .plugin-market');
       if (!panel) return { checks };
 
-      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      const input = panel.querySelector('input[aria-label="插件仓库地址"]');
-      if (input && repo && !flags.filled) {
-        setValue.call(input, repo);
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        flags.filled = true;
-      }
+      // 0.41 起地址来自 ?marketRepo=，面板挂载就自动读一次索引，不再需要填输入框。
+      flags.filled = true;
       const items = () => [...panel.querySelectorAll('.plugin-market-list li')];
       const loadButton = [...panel.querySelectorAll('button')].find(node => clean(node).includes('读取索引'));
       // 受控输入要等 state 落地：填地址与点「读取索引」分两轮，列表空且按钮可点才点。
@@ -1562,13 +1568,6 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       if (!panel) return { checks };
       const memory = window.__e2eSignature
         || (window.__e2eSignature = { noTrust: null, trusted: null, foreign: null, cleared: null, patched: {} });
-      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      const input = panel.querySelector('input[aria-label="插件仓库地址"]');
-      // 受控输入：只在值不一样时写，避免每轮把 React 的 state 顶回去。
-      if (input && repo && input.value !== repo) {
-        setValue.call(input, repo);
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      }
       const help = () => (panel.querySelector('.settings-help')?.textContent || '');
       const capsule = () => {
         const node = panel.querySelector('.plugin-market-signature');
@@ -1719,12 +1718,6 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       if (!panel) return { checks };
       const memory = window.__e2eDeps || (window.__e2eDeps = { order: '', installed: '', flags: {} });
       const flags = memory.flags;
-      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      const input = panel.querySelector('input[aria-label="插件仓库地址"]');
-      if (input && repo && input.value !== repo) {
-        setValue.call(input, repo);
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      }
       const help = () => (panel.querySelector('.settings-help')?.textContent || '');
       const loaded = () => help().includes('7 个插件');
       const loadButton = [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('读取索引'));
@@ -2148,17 +2141,17 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       if (tab && !tab.classList.contains('selected')) tab.click();
       const panel = document.querySelector('.plugin-market');
       add('插件市场面板渲染', !!panel && text().includes('插件市场'));
-      const input = panel && panel.querySelector('input[aria-label="插件仓库地址"]');
-      if (input && repo && !flags.filled) {
-        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-        setValue.call(input, repo);
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        flags.filled = true;
-      }
-      add('仓库地址框写着 http 地址而不是本地目录', !!input && input.value === repo, input ? input.value : '没有输入框');
+      // 0.41 起市场面板是仓库选择器：http 地址从 ?marketRepo= 进来会显示成「临时地址」并自动读索引。
+      const picker = panel && panel.querySelector('.plugin-market-repo-current');
+      const pickerText = picker ? (picker.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+      add('仓库选择器显示 http 地址（临时地址）', !!picker && (pickerText.includes('临时地址') || pickerText.includes('http')),
+        pickerText || '没有找到仓库选择器');
       const items = [...document.querySelectorAll('.plugin-market-list li')];
       const loadButton = panel && [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('读取索引'));
-      if (flags.filled && !items.length && loadButton && !loadButton.disabled) loadButton.click();
+      if (!items.length && loadButton && !loadButton.disabled && !flags.reloadClicked) {
+        flags.reloadClicked = true;
+        loadButton.click();
+      }
       const names = items.map(node => (node.querySelector('strong')?.textContent || '').trim());
       add('远程「读取索引」后列出七条条目', items.length === 7, names.join(' / ') || '没有条目');
       const hello = items.find(node => /Hello/.test(node.querySelector('strong')?.textContent || ''));

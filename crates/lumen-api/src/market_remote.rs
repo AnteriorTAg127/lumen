@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use lumen_plugins::manifest::PluginManifest;
 use lumen_plugins::registry::{sha256_hex, RegistryEntry, RegistryIndex};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::{ApiError, ApiResult};
@@ -184,5 +185,88 @@ pub fn compatible(entry: &RegistryEntry) -> bool {
     match entry.min_lumen.as_deref() {
         Some(min) => lumen_plugins::registry::meets_min_lumen(env!("CARGO_PKG_VERSION"), min),
         None => true,
+    }
+}
+
+/// 单个收藏仓库的探测结果（`GET /api/plugins/market/repos` 的条目）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketRepoProbe {
+    /// 收藏时保存的原始地址（已规范化：trim、绝对路径或 http(s)）。
+    pub url: String,
+    /// `remote` 或 `local`，供前端选图标/文案。
+    pub kind: String,
+    /// 索引里的仓库名；索引读不到时退化为地址末段，保证下拉框总有可显示的名字。
+    pub name: String,
+    /// 索引是否真的读到了。
+    pub reachable: bool,
+    /// 索引里的插件数量；不可达时为 0。
+    pub plugins: usize,
+    /// 不可达原因（一句话）；可达时为 `null`。
+    pub error: Option<String>,
+}
+
+/// 探测一个仓库的索引。失败不返回 Err，而是落成 `reachable:false` + `error`。
+pub async fn probe_repo(repo: &str) -> MarketRepoProbe {
+    let repo = repo.trim();
+    let remote = is_remote(repo);
+    let mut probe = MarketRepoProbe {
+        url: repo.to_string(),
+        kind: if remote { "remote" } else { "local" }.to_string(),
+        name: fallback_repo_name(repo),
+        reachable: false,
+        plugins: 0,
+        error: None,
+    };
+
+    let loaded = if remote {
+        fetch_index(repo).await.map(|(_, index)| index)
+    } else {
+        RegistryIndex::load(Path::new(repo)).map_err(ApiError::from)
+    };
+
+    match loaded {
+        Ok(index) => {
+            if !index.name.trim().is_empty() {
+                probe.name = index.name.trim().to_string();
+            }
+            probe.plugins = index.plugins.len();
+            probe.reachable = true;
+        }
+        Err(err) => probe.error = Some(format!("读取仓库索引失败：{}", err.err)),
+    }
+    probe
+}
+
+/// 并发探测多个仓库（最多 4 个并发），结果顺序与输入一致。
+pub async fn probe_repos(repos: &[String]) -> Vec<MarketRepoProbe> {
+    use futures_util::stream::StreamExt;
+
+    futures_util::stream::iter(repos.iter().cloned())
+        .map(|repo| async move { probe_repo(&repo).await })
+        .buffered(4)
+        .collect()
+        .await
+}
+
+/// 索引读不到时的仓库显示名：本地取目录名，远程取 URL 末段。
+fn fallback_repo_name(repo: &str) -> String {
+    if is_remote(repo) {
+        let without_fragment = repo.split(['?', '#']).next().unwrap_or(repo);
+        without_fragment
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(repo)
+            .to_string()
+    } else {
+        let trimmed = repo.trim_end_matches('/');
+        Path::new(trimmed)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(trimmed)
+            .to_string()
     }
 }

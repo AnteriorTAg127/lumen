@@ -631,6 +631,20 @@ composer 的补全很克制：输入框以 `/` 开头且**还没打空格**时�
 本机版本高于仓库一律 400 不降级。安装、升级、卸载成功后都自动重读一次索引，卸载入口就在市场条目上，
 面板不再需要手点「读取索引」。
 
+### 多仓库收藏
+
+设置项 `plugins.marketRepos` 保存收藏的插件源（`http(s)://…` 或 `/` 开头的绝对路径），
+PATCH `/api/settings` 时与 `trustedKeys` 一起深合并，落库前按「去空白、去重、保序、最多 12 条、
+只收远程地址或绝对路径」规范化，非法项直接丢弃而不是整份请求失败。市场面板顶部是仓库下拉：
+每项显示名称与插件数，不可达的源带红点，原因挂在 `title` 上；右侧「+ 添加仓库」只改收藏，
+「移除」二次确认且不动已装插件。选中后自动读索引，`localStorage['lumen.market.repo']` 继续记上次选择，
+新地址可以临时读取一次但不自动收藏。
+
+`GET /api/plugins/market/repos` 逐个探测（远程 `fetch_index` 自带 20 秒超时，最多 4 个并发），
+返回 `{repos:[{url,kind,name,reachable,plugins,error}]}`；单个源坏了只是 `reachable:false` 加一句
+`error`，不影响其它源。CLI 同一套规则：`lumen plugin market repos` 列收藏与可达性，
+`lumen plugin market add <url>` / `remove <url>` 写回设置。
+
 ## 四之一、四步闭环
 
 ```

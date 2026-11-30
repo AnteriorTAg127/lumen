@@ -736,6 +736,13 @@ pub fn routes() -> Vec<Route> {
         ),
         (
             "GET",
+            "/api/plugins/market/repos",
+            "plugins",
+            "列出收藏的插件仓库（最多 4 个并发探测可达性，单个失败不影响其它）",
+            false,
+        ),
+        (
+            "GET",
             "/api/plugins/market/plan",
             "plugins",
             "算一次带依赖安装的计划：会装谁、谁已满足、谁挡住（挡路也返回 200，原因在 blocked 里）",

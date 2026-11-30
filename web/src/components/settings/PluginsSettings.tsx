@@ -2,7 +2,7 @@ import { Download, FolderSearch, RefreshCw, Trash2, Upload } from 'lucide-react'
 import type { CSSProperties } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { InstallOrderResult, Json, MarketEntry, MarketIndex, MarketPlan, MarketSignature, PluginConfigDiff, PluginConfigField, PluginConfigKind, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import type { InstallOrderResult, Json, MarketEntry, MarketIndex, MarketPlan, MarketRepo, MarketSignature, PluginConfigDiff, PluginConfigField, PluginConfigKind, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
 import { HookPayloadPanel, PAYLOAD_SOURCE_LABEL, useHookPayload } from '../../pages/plugins/HookPayload';
 import PluginConflictsPanel from './PluginConflictsPanel';
 import { ConfigDiffTable } from './ConfigDiffTable';
@@ -366,21 +366,108 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const [depPrompt, setDepPrompt] = useState<{ entry: MarketEntry; plan: MarketPlan }>();
   const [plan, setPlan] = useState<InstallOrderResult>();
   const remove = useSettingsAction();
+  /** 收藏的插件源：进面板时探测一次，坏源也留在下拉里，只是标红。 */
+  const [repos, setRepos] = useState<MarketRepo[]>([]);
+  const [reposLoading, setReposLoading] = useState(true);
+  const [reposError, setReposError] = useState('');
+  const [addOpen, setAddOpen] = useState(false);
+  const [addUrl, setAddUrl] = useState('');
+  const [addError, setAddError] = useState('');
+  const [addBusy, setAddBusy] = useState(false);
+  const [removeRepo, setRemoveRepo] = useState<MarketRepo>();
+  const removeRepoAction = useSettingsAction();
+  const picker = useRef<HTMLDetailsElement>(null);
+  const booted = useRef(false);
   // 仓库级签名状态：enforced 表示设置里填了信任公钥，此时未通过就不能装
   const signature = index?.signature;
   const untrusted = Boolean(signature?.enforced && !(signature.trusted && signature.verified));
+  const selectedRepo = repos.find(item => item.url === repo);
 
-  /** quiet = 安装/升级/卸载后的自动重读：不刷新提示行，也不因空仓库弹错。 */
-  const load = async (quiet = false) => {
-    const target = repo.trim();
-    if (!target) { if (!quiet) setError('先填仓库地址（本地目录或 http(s) 索引地址）'); return; }
+  /** 真正读索引；`quiet` 用于安装后的自动重读，不刷提示行。 */
+  const readIndex = async (target: string, quiet = false) => {
+    const value = target.trim();
+    if (!value) { if (!quiet) setError('先选一个插件源，或点「+ 添加仓库」'); return; }
     setLoading(true); if (!quiet) { setError(''); setNotice(''); }
     try {
-      localStorage.setItem(storageKey, target);
-      setIndex(await api.marketIndex(target));
+      localStorage.setItem(storageKey, value);
+      setIndex(await api.marketIndex(value));
       setPlan(undefined);
     } catch (cause) { setError(errorMessage(cause)); setIndex(undefined); }
     finally { setLoading(false); }
+  };
+
+  const load = async (quiet = false) => readIndex(repo, quiet);
+
+  const selectRepo = (url: string) => {
+    if (picker.current) picker.current.open = false;
+    setRepo(url);
+    void readIndex(url);
+  };
+
+  /** 首次进面板：先拿收藏列表，再选「上次用的源」；上次是临时地址也读一次，但不自动收藏。 */
+  useEffect(() => {
+    if (booted.current) return;
+    booted.current = true;
+    void (async () => {
+      setReposLoading(true);
+      try {
+        const list = await api.marketRepos();
+        setRepos(list.repos);
+        const wanted = new URLSearchParams(location.search).get('marketRepo')?.trim() ?? '';
+        if (wanted) localStorage.setItem(storageKey, wanted);
+        const saved = wanted || localStorage.getItem(storageKey)?.trim() || '';
+        const target = saved || list.repos[0]?.url || '';
+        if (target) { setRepo(target); await readIndex(target); }
+      } catch (cause) {
+        setReposError(errorMessage(cause));
+        const saved = localStorage.getItem(storageKey)?.trim() ?? '';
+        if (saved) { setRepo(saved); await readIndex(saved); }
+      } finally { setReposLoading(false); }
+    })();
+    // 只在挂载时跑一次；之后的刷新由用户操作触发
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const repoAddressValid = (url: string) => /^https?:\/\/\S+$/i.test(url) || (url.startsWith('/') && url.length > 1);
+
+  const addRepository = async () => {
+    const url = addUrl.trim();
+    if (!repoAddressValid(url)) { setAddError('地址要写成 http(s)://…，或以 / 开头的绝对路径'); return; }
+    if (repos.some(item => item.url === url)) { setAddError('这个插件源已经在收藏里'); return; }
+    setAddBusy(true); setAddError('');
+    try {
+      const next = [...repos.map(item => item.url), url];
+      const saved = await api.updateSettings({ plugins: { marketRepos: next } });
+      const stored = saved.plugins?.marketRepos ?? next;
+      // 后端会去空白/去重/丢弃非法值；没留下说明被规范化掉了
+      if (!stored.includes(url)) throw new Error('保存后这个地址没有进入收藏（最多 12 个，且必须是 http(s):// 或绝对路径）');
+      const list = await api.marketRepos();
+      setRepos(list.repos);
+      setAddOpen(false); setAddUrl('');
+      setRepo(url);
+      setNotice(`已添加插件源 ${url}`);
+      await readIndex(url, true);
+    } catch (cause) { setAddError(errorMessage(cause)); }
+    finally { setAddBusy(false); }
+  };
+
+  const removeRepository = async () => {
+    if (!removeRepo) return '';
+    const target = removeRepo.url;
+    const next = repos.filter(item => item.url !== target).map(item => item.url);
+    const saved = await api.updateSettings({ plugins: { marketRepos: next } });
+    const stored = saved.plugins?.marketRepos ?? next;
+    const list = await api.marketRepos();
+    setRepos(list.repos);
+    if (repo === target) {
+      const fallback = stored[0] ?? '';
+      setRepo(fallback);
+      if (fallback) await readIndex(fallback, true);
+      else { setIndex(undefined); localStorage.removeItem(storageKey); }
+    }
+    const text = `已从收藏移除 ${removeRepo.name}；已安装的插件不受影响`;
+    setNotice(text);
+    return text;
   };
 
   /** 装之前先看顺序：仓库里的依赖关系由后端拓扑排序算，缺谁也会列出来。 */
@@ -439,10 +526,49 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
     <div className="plugin-market-head">
       <div>
         <strong>插件市场</strong>
-        <small>读仓库的 <code>index.json</code>：先校验 wasm 摘要与最低版本，再安装。可以是本地目录，也可以是 http(s) 地址（索引与插件文件都从网上取）。索引用 <code>lumen plugin index &lt;dir&gt;</code> 生成。</small>
+        <small>收藏多个插件源（相当于 AstrBot 的「插件源」）：下拉选一个就自动读它的 <code>index.json</code>，先校验 wasm 摘要与最低版本，再安装。源可以是本地目录，也可以是 http(s) 地址；索引用 <code>lumen plugin index &lt;dir&gt;</code> 生成。</small>
       </div>
-      <div className="settings-toolbar">
-        <input type="text" value={repo} placeholder="本地目录 /data/plugin-repo，或 https://example.com/plugins" onChange={event => setRepo(event.target.value)} aria-label="插件仓库地址"/>
+      <div className="settings-toolbar plugin-market-toolbar">
+        <details className="plugin-market-repo-picker" ref={picker}>
+          <summary aria-label="选择插件源">
+            <span className="plugin-market-repo-current">
+              {selectedRepo
+                ? <>
+                    <span className={`plugin-market-dot${selectedRepo.reachable ? '' : ' is-bad'}`} aria-hidden="true" title={selectedRepo.reachable ? '索引可读' : selectedRepo.error ?? '不可达'}/>
+                    <span>{selectedRepo.name}</span>
+                    <small>{selectedRepo.plugins} 个插件</small>
+                  </>
+                : repo
+                  ? <>
+                      <span className="plugin-market-dot is-temp" aria-hidden="true"/>
+                      <code>{repo}</code>
+                      <small>临时地址</small>
+                    </>
+                  : <span>{reposLoading ? '读取收藏…' : '选择插件源'}</span>}
+            </span>
+          </summary>
+          <div className="plugin-market-repo-menu" role="listbox" aria-label="收藏的插件源">
+            {reposError && <div className="plugin-market-repo-error" role="alert">读取收藏失败：{reposError}</div>}
+            {reposLoading && repos.length === 0 && <div className="plugin-market-repo-empty">正在读取收藏…</div>}
+            {!reposLoading && repos.length === 0 && !reposError && <div className="plugin-market-repo-empty">还没有收藏的插件源，点右侧「+ 添加仓库」。</div>}
+            {repo && !selectedRepo && <div className="plugin-market-repo-option is-temporary" role="option" aria-selected="true" title="临时地址：只读取一次，不会自动收藏">
+              <span className="plugin-market-dot is-temp" aria-hidden="true"/>
+              <span className="plugin-market-repo-name"><code>{repo}</code></span>
+              <small>临时地址 · 未收藏</small>
+            </div>}
+            {repos.map(item => <button type="button" role="option" aria-selected={item.url === repo} key={item.url}
+              className={`plugin-market-repo-option${item.url === repo ? ' is-active' : ''}`}
+              title={item.reachable ? item.url : `不可达：${item.error ?? '原因未知'}`}
+              onClick={() => selectRepo(item.url)}>
+              <span className={`plugin-market-dot${item.reachable ? '' : ' is-bad'}`} aria-hidden="true"/>
+              <span className="plugin-market-repo-name">{item.name}</span>
+              <small>{item.plugins} 个插件</small>
+              {!item.reachable && <small className="plugin-market-repo-error">{item.error ?? '不可达'}</small>}
+            </button>)}
+          </div>
+        </details>
+        <button type="button" className="button secondary" onClick={() => { setAddUrl(''); setAddError(''); setAddOpen(true); }}>+ 添加仓库</button>
+        {selectedRepo && <button type="button" className="button secondary" onClick={() => { removeRepoAction.clear(); setRemoveRepo(selectedRepo); }}>移除</button>}
         <button type="button" className="button secondary" disabled={loading} onClick={() => void load()}>{loading ? '读取中…' : '读取索引'}</button>
         <button type="button" className="button secondary" disabled={loading || !repo.trim()} onClick={() => void previewOrder()}>预览安装顺序</button>
       </div>
@@ -561,6 +687,25 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
           }}>继续安装（含依赖）</button>
       </div>
     </Modal>}
+    {addOpen && <Modal title="添加插件源" onClose={() => { if (!addBusy) setAddOpen(false); }}>
+      <p className="settings-modal-copy">
+        收藏一个插件源：本地目录（里面要有 <code>index.json</code>）或 http(s) 索引地址。最多 12 个；添加后自动读取，不会安装任何东西。
+      </p>
+      <label className="field">
+        <span>仓库地址</span>
+        <input type="text" autoFocus value={addUrl} placeholder="本地目录 /data/plugin-repo，或 https://example.com/plugins/index.json"
+          onChange={event => setAddUrl(event.target.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); void addRepository(); } }}/>
+      </label>
+      {addError && <div className="error-label settings-feedback" role="alert">{addError}</div>}
+      <div className="form-actions">
+        <button type="button" className="button secondary" disabled={addBusy} onClick={() => setAddOpen(false)}>取消</button>
+        <button type="button" className="button primary" disabled={addBusy || !addUrl.trim()} onClick={() => void addRepository()}>{addBusy ? '保存中…' : '添加'}</button>
+      </div>
+    </Modal>}
+    {removeRepo && <DeleteConfirmation title="移除收藏仓库"
+      description={`只从收藏里移除「${removeRepo.name}」，已安装的插件不受影响。地址：${removeRepo.url}。`}
+      action={removeRepoAction} onClose={() => setRemoveRepo(undefined)} onConfirm={removeRepository}/>}
   </section>;
 }
 

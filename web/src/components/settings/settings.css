@@ -158,6 +158,28 @@
 .plugin-market-head { display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: flex-start; }
 .plugin-market-head small { display: block; color: var(--text-muted); font-size: 11.5px; margin-top: 3px; }
 .plugin-market-head input { min-width: 260px; padding: 6px 9px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); font-size: 12.5px; }
+/* 多仓库收藏：下拉里每个源带可达性圆点，坏源把原因挂在标题上 */
+.plugin-market-toolbar { align-items: center; }
+.plugin-market-repo-picker { position: relative; }
+.plugin-market-repo-picker > summary { list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 230px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); color: var(--text); cursor: pointer; font-size: 12.5px; }
+.plugin-market-repo-picker > summary::-webkit-details-marker { display: none; }
+.plugin-market-repo-picker > summary::after { content: '▾'; color: var(--text-muted); font-size: 11px; }
+.plugin-market-repo-picker[open] > summary { border-color: var(--accent); }
+.plugin-market-repo-current { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.plugin-market-repo-current > span:not(.plugin-market-dot) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plugin-market-repo-current small { margin: 0; white-space: nowrap; }
+.plugin-market-repo-current code { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plugin-market-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green, #56b685); flex: 0 0 auto; }
+.plugin-market-dot.is-bad { background: var(--danger, #e4798b); box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger, #e4798b) 22%, transparent); }
+.plugin-market-dot.is-temp { background: var(--text-muted); }
+.plugin-market-repo-menu { position: absolute; z-index: 20; top: calc(100% + 4px); left: 0; width: min(370px, 82vw); max-height: 320px; overflow: auto; display: grid; gap: 2px; padding: 5px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); box-shadow: 0 14px 34px rgb(0 0 0 / .35); }
+.plugin-market-repo-option { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; gap: 6px; align-items: center; width: 100%; padding: 6px 7px; border: 0; border-radius: 6px; background: transparent; color: var(--text); text-align: left; cursor: pointer; font: inherit; font-size: 12.5px; }
+.plugin-market-repo-option:hover, .plugin-market-repo-option.is-active { background: var(--surface-2); }
+.plugin-market-repo-option.is-temporary { cursor: default; }
+.plugin-market-repo-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plugin-market-repo-option small { margin: 0; white-space: nowrap; }
+.plugin-market-repo-error { grid-column: 2 / -1; color: var(--danger, #e4798b); font-size: 11px; line-height: 1.35; }
+.plugin-market-repo-empty { padding: 8px; color: var(--text-muted); font-size: 11.5px; }
 .plugin-market-list { display: grid; gap: 8px; list-style: none; margin: 0; padding: 0; }
 .plugin-market-list li { display: flex; gap: 10px; justify-content: space-between; align-items: center; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; }
 .plugin-market-list li.is-installed { opacity: .78; }

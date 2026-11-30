@@ -84,6 +84,9 @@ async fn patch_settings(
         .collect();
     next.plugins.trusted_keys = active;
     next.plugins.retired_keys = retired;
+    // 收藏仓库同样以规范化后的值回写：非法地址与重复项不进入持久化配置。
+    let market_repos = next.plugins.normalized_market_repos();
+    next.plugins.market_repos = market_repos;
 
     state.store.save_app_settings(next.clone()).await.api()?;
     // 代理是全局出网设置，存完立刻生效（不必重启服务）。

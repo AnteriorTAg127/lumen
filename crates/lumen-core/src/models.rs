@@ -1265,6 +1265,8 @@ pub struct PluginSettings {
     pub trusted_keys: Vec<String>,
     /// 已退役密钥：只用于放过旧包，命中时提示重签。缺省为空（老配置照旧）。
     pub retired_keys: Vec<String>,
+    /// 收藏的插件仓库：`http(s)://…` 或绝对路径；顺序即界面展示顺序。
+    pub market_repos: Vec<String>,
 }
 
 impl PluginSettings {
@@ -1282,6 +1284,35 @@ impl PluginSettings {
     pub fn enforces_signature(&self) -> bool {
         !self.normalized_keys().is_empty()
     }
+
+    /// 归一化后的收藏仓库：去空白、丢弃非法地址、去重保序，最多 12 条。
+    ///
+    /// 合法地址只有两种：`http(s)://` 开头的远程仓库，或以 `/` 开头的绝对路径。
+    /// 相对路径、空串与其它协议一律丢弃；重复地址保留第一次出现的位置。
+    pub fn normalized_market_repos(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.market_repos
+            .iter()
+            .map(|repo| repo.trim())
+            .filter(|repo| is_market_repo(repo))
+            .filter(|repo| seen.insert(*repo))
+            .take(MAX_MARKET_REPOS)
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// 收藏仓库上限：再多下拉框就不好用了，也让设置体积可控。
+const MAX_MARKET_REPOS: usize = 12;
+
+/// 是否是合法的仓库地址：`http(s)://…` 或 `/` 开头的绝对路径。
+fn is_market_repo(repo: &str) -> bool {
+    let lower = repo.to_ascii_lowercase();
+    let remote = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .is_some_and(|rest| !rest.trim().is_empty());
+    remote || (repo.starts_with('/') && repo.len() > 1)
 }
 
 fn normalize_public_keys(keys: &[String]) -> Vec<String> {
