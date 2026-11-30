@@ -30,6 +30,12 @@ pub const MAX_VERSIONS: usize = 20;
 /// 历史文件名的最大长度（时间 20 + 短横 + 6 hex + `.json`，留足余量）。
 const MAX_FILE_NAME_LEN: usize = 64;
 
+/// 差异对比里代表「本机当前配置」的那个名字（`?against=current`、`--against current`）。
+pub const CURRENT_LABEL: &str = "current";
+
+/// 对外展示的密钥掩码。
+const SECRET_MASK: &str = "••••";
+
 /// 历史版本的一行：什么时候存的、文件名、当时的键、相对上一版变了哪些键。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +48,35 @@ pub struct ConfigVersion {
     pub keys: Vec<String>,
     /// 与上一版（更旧的那份）相比值有变化的键；首版是全部键。
     pub changed: Vec<String>,
+}
+
+/// 一个键在两版之间的变化：`before` / `after` 为 `None` 表示那一版没有这个键。
+///
+/// `before` 取较旧的一侧、`after` 取较新的一侧（按保存时间），所以「新增的键」
+/// `before` 是 `None`、「删除的键」`after` 是 `None`。密钥键的取值一律是 `••••`。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FieldChange {
+    /// 配置键名。
+    pub key: String,
+    /// 较旧那一版的取值；`None` = 当时没有这个键。
+    pub before: Option<Value>,
+    /// 较新那一版的取值；`None` = 现在没有这个键。
+    pub after: Option<Value>,
+    /// 清单里 `secret = true`：两侧的取值都已掩码成 `••••`。
+    pub secret: bool,
+}
+
+/// 两版配置的逐键差异：`changes` 只放变了的键，`unchanged` 只放没变的键名。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VersionDiff {
+    /// 本次对比的主体：文件对文件时是较新的那份快照，与当前配置比时是那份快照。
+    pub file: String,
+    /// 对照方：另一份快照文件名，或 `current`（本机当前配置）。
+    pub other: String,
+    /// 变了的键，按 key 字典序。
+    pub changes: Vec<FieldChange>,
+    /// 两侧都有、取值相同的键名，按字典序。
+    pub unchanged: Vec<String>,
 }
 
 /// 历史目录：`<data>/plugin-config/history/<plugin-id>`。
@@ -92,6 +127,56 @@ pub fn read_version(data_dir: &Path, plugin_id: &str, file: &str) -> Result<Valu
     let (saved_at, values) = parse_snapshot(&text)
         .ok_or_else(|| Error::bad_request(format!("历史版本 `{file}` 内容不可解析")))?;
     Ok(json!({ "savedAt": saved_at, "values": values }))
+}
+
+/// 两份快照逐键对比，方向 `older` → `newer`：`before` 取 `older`、`after` 取 `newer`。
+///
+/// 返回里 `file` 是较新的那份、`other` 是较旧的那份。哪些键算密钥从
+/// `<data>/plugins/<id>/plugin.toml` 的 `secret = true` 推断；清单读不到时全部按键
+/// 掩码 —— 宁可整页都是 `••••`，也不把明文摊到终端或日志里。
+pub fn diff_versions(
+    data_dir: &Path,
+    plugin_id: &str,
+    older: &str,
+    newer: &str,
+) -> Result<VersionDiff> {
+    let secrets = manifest_secret_keys(data_dir, plugin_id);
+    diff_snapshots(data_dir, plugin_id, older, newer, secrets.as_deref())
+}
+
+/// [`diff_versions`] 的显式密钥版：调用方已经持有清单时用它，不依赖插件目录约定。
+pub fn diff_versions_with_secrets(
+    data_dir: &Path,
+    plugin_id: &str,
+    older: &str,
+    newer: &str,
+    secret_keys: &[String],
+) -> Result<VersionDiff> {
+    diff_snapshots(data_dir, plugin_id, older, newer, Some(secret_keys))
+}
+
+/// 一份快照与本机当前配置对比：`file` 是那份快照、`other` 固定为 [`CURRENT_LABEL`]。
+///
+/// 当前配置由调用方传入（`manifest::load_values` 的结果），库不替调用方猜插件目录。
+pub fn diff_against_current(
+    data_dir: &Path,
+    plugin_id: &str,
+    file: &str,
+    current: &Value,
+) -> Result<VersionDiff> {
+    let secrets = manifest_secret_keys(data_dir, plugin_id);
+    diff_snapshot_current(data_dir, plugin_id, file, current, secrets.as_deref())
+}
+
+/// [`diff_against_current`] 的显式密钥版。
+pub fn diff_against_current_with_secrets(
+    data_dir: &Path,
+    plugin_id: &str,
+    file: &str,
+    current: &Value,
+    secret_keys: &[String],
+) -> Result<VersionDiff> {
+    diff_snapshot_current(data_dir, plugin_id, file, current, Some(secret_keys))
 }
 
 /// 导出某个插件的配置历史，旧 → 新排列，最多 `limit` 条（不超过 [`MAX_VERSIONS`]）。
@@ -507,6 +592,156 @@ fn sorted_keys(values: &Value) -> Vec<String> {
         .unwrap_or_default();
     keys.sort();
     keys
+}
+
+/// diff 用到的文件名：只允许 `[A-Za-z0-9._-]`，且不能出现 `..`（挡路径穿越）。
+///
+/// 比私有校验 `is_version_file` 宽一点（不强制 `.json` 后缀）：名字合不合规由用户输入决定，
+/// 但「有没有这一版」交给后面的存在性检查给出具体的 `bad_request`。
+pub fn is_diff_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_FILE_NAME_LEN
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+/// 按文件名读一份快照的 `values`，顺带挡掉非法名与不存在的版本。
+fn read_snapshot_values(data_dir: &Path, plugin_id: &str, file: &str) -> Result<Value> {
+    let file = file.trim();
+    if !is_plain_plugin_id(plugin_id) {
+        return Err(Error::bad_request(format!("非法的插件 id `{plugin_id}`")));
+    }
+    if !is_diff_file_name(file) {
+        return Err(Error::bad_request(format!("非法的历史版本文件名 `{file}`")));
+    }
+    let path = history_dir(data_dir, plugin_id).join(file);
+    if !path.is_file() {
+        return Err(Error::bad_request(format!(
+            "插件 `{plugin_id}` 没有历史版本 `{file}`"
+        )));
+    }
+    let text = std::fs::read_to_string(&path)?;
+    let (_, values) = parse_snapshot(&text)
+        .ok_or_else(|| Error::bad_request(format!("历史版本 `{file}` 内容不可解析")))?;
+    Ok(values)
+}
+
+fn diff_snapshots(
+    data_dir: &Path,
+    plugin_id: &str,
+    older: &str,
+    newer: &str,
+    secret_keys: Option<&[String]>,
+) -> Result<VersionDiff> {
+    let before = read_snapshot_values(data_dir, plugin_id, older)?;
+    let after = read_snapshot_values(data_dir, plugin_id, newer)?;
+    Ok(diff_maps(
+        &before,
+        &after,
+        newer.trim(),
+        older.trim(),
+        secret_keys,
+    ))
+}
+
+fn diff_snapshot_current(
+    data_dir: &Path,
+    plugin_id: &str,
+    file: &str,
+    current: &Value,
+    secret_keys: Option<&[String]>,
+) -> Result<VersionDiff> {
+    let before = read_snapshot_values(data_dir, plugin_id, file)?;
+    if !current.is_object() {
+        return Err(Error::bad_request("当前配置必须是 JSON 对象"));
+    }
+    Ok(diff_maps(
+        &before,
+        current,
+        file.trim(),
+        CURRENT_LABEL,
+        secret_keys,
+    ))
+}
+
+/// 逐键对比两份配置：`before_map` 是较旧的一侧、`after_map` 是较新的一侧。
+///
+/// `secret_keys` 为 `None` 表示「不知道哪些键是密钥」——此时所有取值都掩码。
+fn diff_maps(
+    before: &Value,
+    after: &Value,
+    file: &str,
+    other: &str,
+    secret_keys: Option<&[String]>,
+) -> VersionDiff {
+    let before_map: Map<String, Value> = before.as_object().cloned().unwrap_or_default();
+    let after_map: Map<String, Value> = after.as_object().cloned().unwrap_or_default();
+    let mut keys = sorted_keys(before);
+    for key in sorted_keys(after) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys.sort();
+
+    let mut changes = Vec::new();
+    let mut unchanged = Vec::new();
+    for key in keys {
+        let old = before_map.get(&key);
+        let new = after_map.get(&key);
+        if old == new {
+            unchanged.push(key);
+            continue;
+        }
+        let secret = match secret_keys {
+            Some(secret_keys) => secret_keys.contains(&key),
+            None => true,
+        };
+        changes.push(FieldChange {
+            key,
+            before: old.map(|value| diff_value(value, secret)),
+            after: new.map(|value| diff_value(value, secret)),
+            secret,
+        });
+    }
+
+    VersionDiff {
+        file: file.to_string(),
+        other: other.to_string(),
+        changes,
+        unchanged,
+    }
+}
+
+fn diff_value(value: &Value, secret: bool) -> Value {
+    if secret {
+        json!(SECRET_MASK)
+    } else {
+        value.clone()
+    }
+}
+
+/// 从 `<data>/plugins/<id>/plugin.toml` 读出 `secret = true` 的键名；读不到返回 `None`。
+fn manifest_secret_keys(data_dir: &Path, plugin_id: &str) -> Option<Vec<String>> {
+    if !is_plain_plugin_id(plugin_id) {
+        return None;
+    }
+    match PluginManifest::from_dir(&data_dir.join("plugins").join(plugin_id)) {
+        Ok(manifest) => Some(
+            manifest
+                .config
+                .iter()
+                .filter(|field| field.secret)
+                .map(|field| field.key.clone())
+                .collect(),
+        ),
+        Err(err) => {
+            tracing::warn!(plugin = plugin_id, %err, "读不到插件清单，配置差异里的所有取值都按密钥掩码");
+            None
+        }
+    }
 }
 
 fn diff_keys(newer: &Value, older: &Value) -> Vec<String> {

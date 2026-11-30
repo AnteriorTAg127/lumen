@@ -140,4 +140,4 @@ composer 的补全条件没变：以 `/` 开头且还没打空格时才浮出下
 - `scripts/smoke.sh`：`GET /api/commands` 带 `args`、带参数指令把入参写进助手消息、
   少参数回用法行。
 
-实测见 `docs/features/plugin-management.md` 的四之八节与本轮交付说明。
+实测见 `docs/features/plugin-management.md` 的四之十节与本轮交付说明。

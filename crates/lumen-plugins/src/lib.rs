@@ -88,8 +88,10 @@ pub mod registry;
 
 pub use abi::{HOST_ERR, HOST_NEED_CAPACITY, MAX_RESULT_BYTES};
 pub use config_history::{
-    export_versions, export_versions_with_secrets, import_versions, list_versions, read_version,
-    rollback, ConfigVersion, MAX_VERSIONS,
+    diff_against_current, diff_against_current_with_secrets, diff_versions,
+    diff_versions_with_secrets, export_versions, export_versions_with_secrets, import_versions,
+    is_diff_file_name, list_versions, read_version, rollback, ConfigVersion, FieldChange,
+    VersionDiff, CURRENT_LABEL, MAX_VERSIONS,
 };
 pub use grants::{
     blocked_message, declared_known, declared_of, default_granted, is_risky, DefaultGrants,
