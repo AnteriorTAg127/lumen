@@ -146,6 +146,7 @@ BUDGET_GIB=24 scripts/target-budget.sh  # 临时改线
 - **排他权在 unix 上是 `flock(2)`**：打开 `lumen.lock` 后打一把 `LOCK_EX | LOCK_NB`。非阻塞是必须的——启动路径上不能挂住等人。`create_new` 退化成「这个文件是不是我刚建的」探针，只用来决定首次启动时要不要等内容落盘，不再是抢锁手段。
 - 顺序是「先拿 `flock`，再读内容、判活、覆盖/接管」。能走到「读出来是一条陈旧记录」这一步，锁一定在自己手里，写不写由自己说了算——原来那条「两个进程都读到陈旧、各自覆盖、最后一个写的赢、两个都起来」的死角就堵在这里。
 - 拿不到 `flock` 但内容看着陈旧（空文件、半截 JSON、pid 已死）→ 说明另一个进程正在接管这把锁：读 10 次 × 30ms 再看，仍拿不到就按 Busy 退出（退出码 3），**全程不写文件**。
+- 非 unix 没有 `flock`，`Contended` 只表示「文件已经存在」，所以判陈旧的接管走「删掉 → `create_new`」：两个进程同时判陈旧时只有一个能重建成功，另一个回到等待。这条路径是 `kill -9` 之后 Windows 还能起来的唯一保证。
 - 心跳复用台账 flush 的 60 秒循环（`spawn_stats_flush` 里顺手 `touch`），不额外起定时器。unix 上心跳是**原地覆写持锁 fd**（一次 `pwrite`，`heartbeatAt` 定宽所以长度不变），读者看到的是完整旧行或完整新行，锁文件在持锁期间始终可 `cat`；非 unix 仍写临时文件再 `rename`。
 - 退出走 `Drop`：正常返回、panic 展开、SIGINT/SIGTERM 的优雅关闭都会经过，**先删锁文件、再关 fd**（关 fd 才真的放 `flock`）。顺序反过来会出问题：先放锁再删，另一个进程立刻 `flock` 成功，紧接着文件被 unlink，它锁住的就成了一个没有名字的旧 inode，第三个进程建新文件又能拿到锁——两个都起来。反方向是安全的，因为接管方拿到锁之后还会复核 inode（`st_dev` + `st_ino` 与路径当前指向的一致），不一致就重开、重试。`kill -9` 时内核自动放锁，锁文件内容留着，由下一次启动判活接管。
 
@@ -153,7 +154,7 @@ BUDGET_GIB=24 scripts/target-budget.sh  # 临时改线
 
 | 环节 | unix | 非 unix（Windows） |
 | --- | --- | --- |
-| 谁保证排他 | `flock(LOCK_EX \| LOCK_NB)` 钉在 `lumen.lock` 的 inode 上 | `OpenOptions::create_new(true)` 抢创建 |
+| 谁保证排他 | `flock(LOCK_EX \| LOCK_NB)` 钉在 `lumen.lock` 的 inode 上 | `OpenOptions::create_new(true)` 抢创建；判陈旧时「删掉再 `create_new`」接管 |
 | 判活（决定「接管还是报忙」） | `/proc/<pid>` 是否存在；没有 `/proc` 的 unix（macOS）退回心跳 | `heartbeatAt` 是否在 5 分钟内 |
 | `kill -9` 之后 | 内核放锁；锁文件残留，下次启动看 pid 判陈旧 | 没有对等物，只能等心跳超时（默认 5 分钟） |
 | 心跳落盘 | 原地覆写持锁 fd（长度不变） | 临时文件 + `rename` |
@@ -180,7 +181,7 @@ JSON 解析失败、字段缺失、pid 为 0 都按陈旧锁处理；本次 `cre
 
 已知边界：
 
-- **Windows 上仍是窄竞态**：`create_new` 只有一个能成功，但从建成空文件到 JSON 写完之间有微秒级窗口，另一个进程此时 `create_new` 失败、读到的内容可能不完整；靠「pid 二次校验」也缓解不了——Windows 上没有可靠的 pid 存活查询，判活只能看心跳。要对称解决得用命名互斥体（`CreateMutexW`）或 `LockFileEx`，这次没做，也没假装做了。
+- **Windows 上仍是窄竞态**：`create_new` 只有一个能成功，但从建成空文件到 JSON 写完之间有微秒级窗口，另一个进程此时 `create_new` 失败、读到的内容可能不完整；判陈旧的接管要「删掉再建」，两个进程同时判陈旧时都可能删掉重建（单测 `concurrent_acquire_only_one_wins` 因此只钉在 unix 上）。靠「pid 二次校验」也缓解不了——Windows 上没有可靠的 pid 存活查询，判活只能看心跳。要对称解决得用命名互斥体（`CreateMutexW`）或 `LockFileEx`，这次没做，也没假装做了。
 - unix 上 `flock` 的语义是「同一个打开文件描述」：同一进程内两次 `acquire` 也互斥（单测就靠这一点断言「第二个得到 Busy」）。`std` 打开的 `File` 带 `O_CLOEXEC`，`Command` 拉起的子进程不继承这把锁；但自己 `fork()` 且不 `exec` 的子进程会继承同一个打开文件描述，父退出后锁还捏在子进程手里——不会双开，只是后来者会看到 Busy 而不是接管。
 - 「陈旧」的判据仍是 PID 和心跳，天然有 TOCTOU：读完 pid 到覆盖之间对方可能刚起或刚死。它不再影响正确性（覆盖只发生在持锁状态下），只影响体验——极端情况（对方接管很慢、或接管方被 `SIGSTOP` 卡住）会让本该接管的一方多等 10 × 30ms 后报 Busy，退出码 3，重跑一次就好。
 - pid 复用仍会误判：unix 上只看 `/proc/<pid>` 在不在，pid 被别的进程复用时会把陈旧锁当活锁。容器里 `/proc` 是各自命名空间，跨容器看不到对方 pid（各自的 `--data-dir` 本来就该分开）。

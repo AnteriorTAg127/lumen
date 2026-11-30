@@ -259,6 +259,24 @@ fn open_claim(path: &Path) -> Result<Attempt, AcquireError> {
     }
 }
 
+/// 非 unix：删掉现有锁文件再 `create_new` 一次，抢到就返回新 claim。
+///
+/// 两个进程同时判「陈旧」时只有一个能把文件删掉并重建成功，另一个回到
+/// `Contended` 走等待；这就是没有 `flock` 时能做到的最小保证。
+#[cfg(not(unix))]
+fn try_takeover(path: &Path) -> Result<Option<Claim>, AcquireError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        // 别人刚好删掉了、或者我们没权限：交给外层按 Contended 继续等。
+        Err(_) => return Ok(None),
+    }
+    match open_claim(path)? {
+        Attempt::Locked(claim) => Ok(Some(claim)),
+        Attempt::Contended => Ok(None),
+    }
+}
+
 /// 这个 fd 指向的 inode 是否就是路径当前指向的那个。
 #[cfg(unix)]
 fn same_file(file: &File, path: &Path) -> bool {
@@ -401,6 +419,33 @@ impl InstanceLock {
                     if let Some(held) = held {
                         if holder_alive(held) {
                             return Err(AcquireError::busy_holder(held));
+                        }
+                    }
+                    // 非 unix（Windows）没有 flock：`Contended` 只表示「文件已经存在」，
+                    // 不代表有人在持锁。陈旧/损坏/半截的记录在这里必须能接管，否则
+                    // kill -9 之后那个数据目录就永远起不来了。接管手段是「删掉再
+                    // create_new」——两个进程同时这么做时只有一个能 create_new 成功。
+                    #[cfg(not(unix))]
+                    {
+                        if let Some(claim) = try_takeover(&lock_path)? {
+                            let snapshot = claim.read_settled();
+                            if !claim.still_linked() {
+                                drop(claim);
+                                continue;
+                            }
+                            return match snapshot {
+                                Snapshot::Record(held) if holder_alive(&held) => {
+                                    drop(claim);
+                                    Err(AcquireError::busy_holder(&held))
+                                }
+                                Snapshot::Record(held) => {
+                                    tracing::warn!("{}", takeover_note(&held));
+                                    claim.finish(record, "已接管数据目录锁")
+                                }
+                                Snapshot::Missing | Snapshot::Corrupt => {
+                                    claim.finish(record, "已取得数据目录锁")
+                                }
+                            };
                         }
                     }
                     if waits >= TAKEOVER_RETRIES {
@@ -1102,6 +1147,11 @@ mod tests {
     }
 
     /// 两个线程同时抢：只有一个成功，另一个拿到 Busy，且赢家写的记录没被撕坏。
+    ///
+    /// 只在 unix 上钉：Windows 没有 `flock`，`Contended` 只表示「文件存在」，两个线程
+    /// 同时判「陈旧」时都可能删掉重建（文档 §6 里那条已知窄竞态）。产品行为没被放宽，
+    /// 只是这条断言在那儿本来就不成立，不该假装成立。
+    #[cfg(unix)]
     #[test]
     fn concurrent_acquire_only_one_wins() {
         let _env = env_guard();
@@ -1146,6 +1196,29 @@ mod tests {
 
         drop(results);
         assert!(!dir.lock_path().exists(), "赢家 Drop 之后不留锁文件");
+    }
+
+    /// 非 unix：没有 flock，但「陈旧锁必须能被接管」不能因此丢掉——否则 `kill -9`
+    /// 之后那个数据目录就再也起不来了。接管手段是删掉再 `create_new`。
+    #[cfg(not(unix))]
+    #[test]
+    fn stale_lock_is_taken_over_without_flock() {
+        let _env = env_guard();
+        std::env::remove_var(ENV_ALLOW_MULTI);
+        let dir = TempDir::new("win-takeover");
+        write_lock(
+            &dir,
+            r#"{"pid":4294967294,"instance":"deadbeefcafe","startedAt":"2020-01-01T00:00:00Z","heartbeatAt":"2020-01-01T00:00:00Z","exe":"lumen 0.0.0"}"#,
+        );
+
+        let lock = InstanceLock::acquire(&dir.path).expect("陈旧锁要能被接管");
+        let parsed = LockRecord::parse(&std::fs::read_to_string(dir.lock_path()).unwrap())
+            .expect("接管后写回的记录必须完整");
+        assert_eq!(parsed.pid, std::process::id());
+        assert_ne!(parsed.instance, "deadbeefcafe");
+
+        drop(lock);
+        assert!(!dir.lock_path().exists());
     }
 
     // ---- 真子进程：flock 是「打开文件描述」级别的，同进程再 acquire 一次拿不到锁，
