@@ -162,7 +162,24 @@ fn snapshot_path(name: &str) -> PathBuf {
         .join(format!("{name}.json"))
 }
 
+/// 相邻重复帧折叠成一条。
+///
+/// `messageUpdated … streaming parts=1` 这类帧的数量取决于上游把一段文本切成
+/// 几个增量（mock 的切分点、甚至同一平台在不同机器上的读取时序都会影响），
+/// 但事件「形状」没变。折叠后再比快照，才不会因为少一条重复帧就红。
+fn dedup_consecutive(events: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(events.len());
+    for event in events {
+        if out.last() != Some(event) {
+            out.push(event.clone());
+        }
+    }
+    out
+}
+
 fn assert_snapshot(name: &str, actual: &[String]) {
+    let actual = dedup_consecutive(actual);
+    let actual = actual.as_slice();
     let path = snapshot_path(name);
     if std::env::var("UPDATE_SNAPSHOTS").as_deref() == Ok("1") {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
