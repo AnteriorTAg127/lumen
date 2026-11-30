@@ -852,7 +852,9 @@ pub fn report_busy(busy: &Busy, data_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Barrier, MutexGuard};
+    #[cfg(unix)]
+    use std::sync::Barrier;
+    use std::sync::MutexGuard;
 
     /// 环境变量是进程级的，测试之间必须串行，别依赖 `set_var` 的并发安全性。
     static ENV_LOCK: Mutex<()> = Mutex::new(());
