@@ -21,8 +21,8 @@
 | `cargo clippy --all-targets -D warnings` | 允许失败 | **必须通过** |
 | `cargo test --workspace` | 必须通过 | 必须通过（基线 617 用例） |
 | `tsc --noEmit` | 只在本机跑 | CI 独立 job，**必须通过** |
-| `scripts/smoke.sh` | 只在本机跑 | CI 独立 job（354 项断言），**必须通过** |
-| `scripts/e2e-web.sh` | 只在本机跑（需 chromium） | 真实浏览器（CDP + headless Chromium）断言 28 页（独立插件页 `/plugins` 与其依赖关系图、插件页的页面动作桥（iframe 内点按钮 → 宿主代调只读工具）、插件页的加载警告、聊天页 `/`、`/skills`、`/models`、`/traces`、`/audit`、`/stats`、`/knowledge` 与设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / 远程插件市场（http 地址） / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于 / 插件页窄屏（390×844） / 技能页窄屏（390×844） / 插件页运行时证据（台账 · 按天台账 · 钩子调用记录））共 234 项并截图，不进 CI |
+| `scripts/smoke.sh` | 只在本机跑 | CI 独立 job（360 项断言），**必须通过** |
+| `scripts/e2e-web.sh` | 只在本机跑（需 chromium） | 真实浏览器（CDP + headless Chromium）断言 28 页（独立插件页 `/plugins` 与其依赖关系图、插件页的页面动作桥（iframe 内点按钮 → 宿主代调只读工具）、插件页的加载警告、聊天页 `/`、`/skills`、`/models`、`/traces`、`/audit`、`/stats`、`/knowledge` 与设置页的提供商 / 人设 / 通用 / 插件 / 插件页面桥 / 插件市场 / 插件市场升级 / 插件市场能力徽标与网络确认层 / 远程插件市场（http 地址） / 插件市场签名 / 插件市场依赖 / 插件依赖详情 / Prompt 模板 / 关于 / 插件页窄屏（390×844） / 技能页窄屏（390×844） / 插件页运行时证据（台账 · 按天台账 · 钩子调用记录））共 236 项并截图，不进 CI |
 | wasm 插件构建 | 允许失败 | **必须通过** |
 | 覆盖率 | 无 | 生成 `lcov`，报告进 PR summary（阈值暂不强制） |
 | 基准 | 无 | 每次 push 跑一次轻量基准，产物可下载（不比较阈值） |
@@ -92,7 +92,7 @@
 - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
 - `cargo test --workspace` 全绿，含事件快照；
 - `pnpm exec tsc --noEmit` 与 `pnpm build` 通过；
-- `scripts/smoke.sh` 通过（≥ 354 项）；
+- `scripts/smoke.sh` 通过（≥ 360 项）；
 - 新克隆先跑一次 `git config core.hooksPath .githooks`，否则 `pre-commit` 的密钥扫描不会执行；
 - `scripts/bench.sh` 能产出表格，`docs/bench.md` 入库；
 - CI 六个 job 全绿（其中 `bench` 与 `coverage` 允许慢，但不允许红）。
@@ -131,3 +131,44 @@ BUDGET_GIB=24 scripts/target-budget.sh  # 临时改线
 - 为什么第一刀是 `build/<pkg>/out` 而不是 `incremental`：集成测试的可执行文件是**整份复制**（单个 455 MB），删了只让对应测试目标重编；`incremental` 删了会让接下来每次编译都退回全量，代价更大。脚本里 `find` 只匹配 `*/lumen-*/out/*`，不会碰第三方构建脚本的输出（`wasmi`、`lopdf` 那些 ffi/rlib 在别的路径下）。
 
 任何时候都不在 `pnpm build` 进行中跑 Rust 测试——`rust-embed` 会在编译期抓到空 `web/dist`，`tests::index_is_embedded` 会红。
+
+## 6. 数据目录独占
+
+同一个 `--data-dir` 只允许一个宿主进程。这不是防 SQLite 写坏（WAL 兜得住），而是防三件只活在进程内存里的东西错位：插件运行时台账被两个 flush 循环各记一遍、「页面动作待确认令牌」两边各看各的、插件目录扫描互相覆盖 `index.json`。所以 `lumen` 在 `AppConfig::resolve` 之后、`Store::open` 之前先抢 `<data-dir>/lumen.lock`。
+
+锁文件是一个小 JSON（单行，键按字母序输出）：
+
+```json
+{"exe":"lumen 0.48.0","heartbeatAt":"2026-12-01T01:02:45.113Z","instance":"9f3c1a70b2d4","pid":1234,"startedAt":"2026-12-01T00:57:45.120Z"}
+```
+
+- `pid`：持有者进程号；`instance`：随机 12 位 hex，用来区分 pid 复用；`startedAt` / `heartbeatAt`：RFC3339；`exe`：二进制版本。
+- 抢占用 `OpenOptions::create_new(true)`：两个进程同时启动只有一个能建成文件。
+- 心跳复用台账 flush 的 60 秒循环（`spawn_stats_flush` 里顺手 `touch`），不额外起定时器；心跳写临时文件再 `rename`，读者不会看到半截 JSON。
+- 退出走 `Drop`：正常返回、panic 展开、SIGINT/SIGTERM 的优雅关闭都会经过，删掉自己那份锁；`kill -9` 只能靠下一次启动的陈旧检测。
+
+判活规则：
+
+| 平台 | 判据 | 结论 |
+| --- | --- | --- |
+| unix（有 `/proc`） | `/proc/<pid>` 是否存在 | 在 → 活着；不在 → 陈旧 |
+| 非 unix（Windows） | `heartbeatAt` 是否在 5 分钟内 | 在 → 活着；超时 → 陈旧 |
+
+JSON 解析失败、字段缺失、pid 为 0 都按陈旧锁处理。接管时打一行「接管了 pid 1234 留下的陈旧锁（心跳停在 …）」。
+
+已经有一个活着的宿主时，第二个进程打印三行并以退出码 **3** 退出：
+
+```text
+数据目录已有宿主在跑（pid 1234，启动于 …，最后心跳 …）
+数据目录：/home/…/.local/share/lumen
+确实要并行跑（比如只读排查），设 LUMEN_ALLOW_MULTI=1 再启动——但两个进程会各自记账，台账数字会偏大。
+```
+
+`LUMEN_ALLOW_MULTI=1`（也接受 `true` / `yes` / `on`）时第二个进程不退出：打一行 warn，自己的锁另存为 `lumen.lock.<pid>`，退出时只删这一份，主锁留给原来的宿主。
+
+已知边界：
+
+- unix 上只看 pid 是否存在，pid 被别的进程复用时会把陈旧锁误判成活锁；容器里 `/proc` 是各自命名空间，跨容器看不到对方的 pid。没有 `/proc` 的 unix（macOS）退回心跳判定。
+- 非 unix 靠心跳，`LUMEN_STATS_FLUSH_SECS=0` 关掉 flush 时就没有心跳了，5 分钟后会被下一个进程当成陈旧锁；Windows 上不建议关 flush。
+- 两个进程同时 `create_new` 只有一个成功；从建成空文件到 JSON 写完之间有微秒级窗口，读者会重试 10×20ms 才判「内容不完整」，正常写盘远快于这个预算。
+- 没有用 `flock`：它不能告诉我们「谁在跑、心跳停在哪」，Windows 也没有对等物；代价是 `kill -9` 之后的清理靠下一次启动。
