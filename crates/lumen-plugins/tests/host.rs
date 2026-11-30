@@ -462,7 +462,7 @@ async fn log_host_call_persists_a_row() {
     .expect("写 plugin.toml");
     let info = env.host.install(&dir).await.expect("安装日志探针");
     assert_eq!(info.status, "loaded", "last_error={:?}", info.last_error);
-    assert!(env.store.plugin_log_counts().await.unwrap().is_empty());
+    assert!(env.store.plugin_log_counts(None).await.unwrap().is_empty());
 
     let value = env
         .host
@@ -474,14 +474,18 @@ async fn log_host_call_persists_a_row() {
         .expect("插件应该成功");
     assert_eq!(value, json!({ "ok": true }));
 
-    let rows = env.store.list_plugin_logs("probe", 10).await.unwrap();
+    let rows = env.store.list_plugin_logs("probe", 10, None).await.unwrap();
     assert_eq!(rows.len(), 1, "一次 log 调用落一行");
     assert_eq!(rows[0].plugin_id, "probe");
     assert_eq!(rows[0].level, "warn", "等级写入时归一");
     assert_eq!(rows[0].message, "kv 写入被拒");
     assert!(rows[0].session_id.is_none(), "宿主还没接回合，不该编造 id");
     assert_eq!(
-        env.store.plugin_log_counts().await.unwrap().get("probe"),
+        env.store
+            .plugin_log_counts(None)
+            .await
+            .unwrap()
+            .get("probe"),
         Some(&1)
     );
 
@@ -494,7 +498,7 @@ async fn log_host_call_persists_a_row() {
             json!({ "level": "fatal", "message": long }),
         )
         .expect("插件应该成功");
-    let rows = env.store.list_plugin_logs("probe", 10).await.unwrap();
+    let rows = env.store.list_plugin_logs("probe", 10, None).await.unwrap();
     assert_eq!(rows[0].level, "info", "只认四个等级，其余归 info");
     assert_eq!(rows[0].message.chars().count(), 2000);
 }
@@ -528,7 +532,7 @@ async fn call_tool_in_attributes_logs_to_the_session() {
             Some("s_demo"),
         )
         .expect("带会话的调用应该成功");
-    let rows = env.store.list_plugin_logs("probe", 10).await.unwrap();
+    let rows = env.store.list_plugin_logs("probe", 10, None).await.unwrap();
     let with_session = rows
         .iter()
         .find(|row| row.message == "会话里的调用")
@@ -546,7 +550,7 @@ async fn call_tool_in_attributes_logs_to_the_session() {
             json!({ "level": "info", "message": "没有会话的调用" }),
         )
         .expect("普通调用应该成功");
-    let rows = env.store.list_plugin_logs("probe", 10).await.unwrap();
+    let rows = env.store.list_plugin_logs("probe", 10, None).await.unwrap();
     let without = rows
         .iter()
         .find(|row| row.message == "没有会话的调用")
@@ -556,7 +560,12 @@ async fn call_tool_in_attributes_logs_to_the_session() {
         "call_tool 没有会话，必须写 NULL"
     );
     assert_eq!(
-        env.store.plugin_log_sessions("probe").await.unwrap().len(),
+        env.store
+            .plugin_log_sessions("probe", 20, None)
+            .await
+            .unwrap()
+            .sessions
+            .len(),
         1
     );
 
@@ -568,9 +577,14 @@ async fn call_tool_in_attributes_logs_to_the_session() {
             json!({ "level": "info", "message": "第三次调用" }),
         )
         .expect("第三次调用应该成功");
-    let sessions = env.store.plugin_log_sessions("probe").await.unwrap();
-    assert_eq!(sessions[0].id, "s_demo");
-    assert_eq!(sessions[0].count, 1, "后两次调用不该复用 s_demo");
+    let sessions = env
+        .store
+        .plugin_log_sessions("probe", 20, None)
+        .await
+        .unwrap()
+        .sessions;
+    assert_eq!(sessions[0].session_id, "s_demo");
+    assert_eq!(sessions[0].total, 1, "后两次调用不该复用 s_demo");
 }
 
 // ---------------------------------------------------------------------------

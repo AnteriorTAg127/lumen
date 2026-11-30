@@ -696,7 +696,7 @@ pub fn routes() -> Vec<Route> {
             "GET",
             "/api/plugins/{id}/logs",
             "plugins",
-            "插件最近的运行日志（新的在前，limit 默认 200、上限 500，total 是全量条数）",
+            "插件最近的运行日志（新的在前，limit 默认 200、上限 500，可按会话与 since 筛，total 是筛后全量条数）",
             false,
         ),
         (
@@ -710,14 +710,14 @@ pub fn routes() -> Vec<Route> {
             "GET",
             "/api/plugins/{id}/logs/sessions",
             "plugins",
-            "按会话汇总某个插件的日志（warn/error 计数与首末时间，未归属回合在 orphan）",
+            "按会话汇总某个插件的日志（可带 since；warn/error 计数与首末时间；未归属回合单独聚合在 orphan，不占会话名额）",
             false,
         ),
         (
             "GET",
             "/api/plugins/log-counts",
             "plugins",
-            "全部插件的日志条数（没有日志的插件不出现）",
+            "全部插件的日志条数（可按 sessionId 与 since 筛，没有日志的插件不出现）",
             false,
         ),
         (
@@ -767,6 +767,13 @@ pub fn routes() -> Vec<Route> {
             "/api/plugins/market/install",
             "plugins",
             "按仓库索引校验后安装插件",
+            false,
+        ),
+        (
+            "POST",
+            "/api/plugins/market/upgrade-all",
+            "plugins",
+            "一键升级已装且仓库有更新的插件：按依赖拓扑序逐个装，单个失败不中断；dryRun 只算不装",
             false,
         ),
         (

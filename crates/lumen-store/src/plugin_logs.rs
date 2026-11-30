@@ -34,10 +34,10 @@ pub const PLUGIN_LOG_PAGE_MAX: i64 = 500;
 /// 应当保持原样）。
 pub const PLUGIN_LOG_MESSAGE_MAX: usize = 2000;
 
-/// [`Store::plugin_log_session_summaries`] 单次最多返回的会话数。
+/// [`Store::plugin_log_sessions`] 单次最多返回的会话数。
 pub const PLUGIN_LOG_SESSION_LIMIT_MAX: i64 = 50;
 
-/// [`Store::plugin_log_session_summaries`] 的默认会话数（页面下拉一屏够用）。
+/// [`Store::plugin_log_sessions`] 的默认会话数（页面下拉一屏够用）。
 pub const PLUGIN_LOG_SESSION_LIMIT: i64 = 20;
 
 /// 未归属回合的显示名。`session_id` 用空串表示，页面据此把这一组当成「没有回合」。
@@ -87,8 +87,9 @@ impl PluginLogEntry {
     }
 }
 
-/// 一个插件日志里出现过的会话（给页面下拉/CLI 表头用）。
+/// 一个插件日志里出现过的会话（`GET /api/plugins/{id}/logs` 的 `sessions` 字段用）。
 ///
+/// 由 [`Store::plugin_log_sessions`] 的汇总映射而来：`count` 就是该会话的 `total`。
 /// `title` 取自 `sessions.title`；会话已被删除或标题为空时回落到 id 前 12 个字符，
 /// 所以前端拿到的永远是可直接显示的非空字符串。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -115,6 +116,29 @@ pub struct PluginLogSessionSummary {
     pub error: i64,
     pub first_at: String,
     pub last_at: String,
+}
+
+/// 「未归属回合」那一组：加载期钩子、`session_id IS NULL` 的历史日志，以及空串会话。
+///
+/// 它永远单独聚合、单独返回，不占 `sessions` 的 `limit` 名额，所以会话再多也不会把
+/// 这一组截掉；`total` / `warn` / `error` 都是该插件（当前时间范围内）的全量。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginLogOrphan {
+    pub total: i64,
+    pub warn: i64,
+    pub error: i64,
+}
+
+/// [`Store::plugin_log_sessions`] 的返回值：会话汇总（受 `limit` 限制）+ 未归属回合。
+///
+/// 「未归属回合」不是一个会话，所以不参与 `sessions` 的排序和截断；页面把
+/// `sessions` 填进下拉、把 `orphan` 单独画成一行提示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginLogSessions {
+    pub sessions: Vec<PluginLogSessionSummary>,
+    pub orphan: PluginLogOrphan,
 }
 
 /// 把插件给的等级收敛成四个之一：`debug` / `info` / `warn` / `error`。
@@ -173,39 +197,46 @@ impl Store {
     ///
     /// `limit` 夹到 `1..=`[`PLUGIN_LOG_PAGE_MAX`]：请求 0 或负数时给 1，
     /// 请求 10000 时给 500——上限是为了别让一次点击把整个插件历史塞进响应。
+    /// `since` 给了就只取 `at >= since` 的行（[`normalize_log_since`] 归一成 UTC 毫秒）。
     pub async fn list_plugin_logs(
         &self,
         plugin_id: &str,
         limit: i64,
+        since: Option<&str>,
     ) -> Result<Vec<PluginLogEntry>> {
-        self.list_plugin_logs_by_session(plugin_id, None, limit)
+        self.list_plugin_logs_by_session(plugin_id, None, limit, since)
             .await
     }
 
     /// 同 [`list_plugin_logs`](Self::list_plugin_logs)，但只取某个会话写的日志。
     ///
     /// `session_id` 为 `None` / 空白时等价于不筛（`(?2 IS NULL OR …)` 一个 SQL 覆盖
-    /// 两种情形，不复制查询）。`limit` 同样夹到 `1..=`[`PLUGIN_LOG_PAGE_MAX`]。
+    /// 两种情形，不复制查询）。`limit` 同样夹到 `1..=`[`PLUGIN_LOG_PAGE_MAX`]；
+    /// `since` 与不筛会话同时生效。
     pub async fn list_plugin_logs_by_session(
         &self,
         plugin_id: &str,
         session_id: Option<&str>,
         limit: i64,
+        since: Option<&str>,
     ) -> Result<Vec<PluginLogEntry>> {
         let plugin_id = plugin_id.to_string();
         let session_id = normalize_session(session_id).map(str::to_string);
+        let since = since.and_then(normalize_log_since);
         let limit = limit.clamp(1, PLUGIN_LOG_PAGE_MAX);
         self.call(move |conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT id, plugin_id, level, message, at, session_id
                      FROM plugin_logs
-                     WHERE plugin_id = ?1 AND (?2 IS NULL OR session_id = ?2)
-                     ORDER BY at DESC, id DESC LIMIT ?3",
+                     WHERE plugin_id = ?1
+                       AND (?2 IS NULL OR session_id = ?2)
+                       AND (?3 IS NULL OR at >= ?3)
+                     ORDER BY at DESC, id DESC LIMIT ?4",
                 )
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map(params![plugin_id, session_id, limit], row_to_entry)
+                .query_map(params![plugin_id, session_id, since, limit], row_to_entry)
                 .map_err(db_err)?;
             let mut out = Vec::new();
             for row in rows {
@@ -217,8 +248,9 @@ impl Store {
     }
 
     /// 某插件一共有多少条日志（不受 `limit` 影响，给响应里的 `total` 用）。
-    pub async fn count_plugin_logs(&self, plugin_id: &str) -> Result<i64> {
-        self.count_plugin_logs_by_session(plugin_id, None).await
+    pub async fn count_plugin_logs(&self, plugin_id: &str, since: Option<&str>) -> Result<i64> {
+        self.count_plugin_logs_by_session(plugin_id, None, since)
+            .await
     }
 
     /// 同 [`count_plugin_logs`](Self::count_plugin_logs)，但只数某个会话。
@@ -226,14 +258,18 @@ impl Store {
         &self,
         plugin_id: &str,
         session_id: Option<&str>,
+        since: Option<&str>,
     ) -> Result<i64> {
         let plugin_id = plugin_id.to_string();
         let session_id = normalize_session(session_id).map(str::to_string);
+        let since = since.and_then(normalize_log_since);
         self.call(move |conn| {
             conn.query_row(
                 "SELECT COUNT(*) FROM plugin_logs
-                 WHERE plugin_id = ?1 AND (?2 IS NULL OR session_id = ?2)",
-                params![plugin_id, session_id],
+                 WHERE plugin_id = ?1
+                   AND (?2 IS NULL OR session_id = ?2)
+                   AND (?3 IS NULL OR at >= ?3)",
+                params![plugin_id, session_id, since],
                 |row| row.get(0),
             )
             .map_err(db_err)
@@ -241,71 +277,33 @@ impl Store {
         .await
     }
 
-    /// 该插件日志里出现过的会话，按最近一条日志排序，最多 20 条。
+    /// 按会话汇总该插件的日志，并把「未归属回合」单独返回。
     ///
-    /// `LEFT JOIN sessions` 取标题：会话删除后日志还在（没有外键），标题为 `NULL`
-    /// 时回落到 id 前 12 位。`session_id IS NULL` 的加载期日志不算会话。
-    pub async fn plugin_log_sessions(&self, plugin_id: &str) -> Result<Vec<PluginLogSession>> {
-        let plugin_id = plugin_id.to_string();
-        self.call(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT l.session_id, s.title, COUNT(*) AS count
-                     FROM plugin_logs l
-                     LEFT JOIN sessions s ON s.id = l.session_id
-                     WHERE l.plugin_id = ?1
-                       AND l.session_id IS NOT NULL AND l.session_id <> ''
-                     GROUP BY l.session_id
-                     ORDER BY MAX(l.at) DESC, l.session_id ASC
-                     LIMIT 20",
-                )
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map(params![plugin_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                })
-                .map_err(db_err)?;
-            let mut out = Vec::new();
-            for row in rows {
-                let (id, title, count) = row.map_err(db_err)?;
-                out.push(PluginLogSession {
-                    title: session_title(title.as_deref(), &id),
-                    id,
-                    count,
-                });
-            }
-            Ok(out)
-        })
-        .await
-    }
-
-    /// 按会话汇总该插件的日志：总数、`warn`/`error` 条数、最早/最近时间。
+    /// 两条聚合，互不影响：
+    /// - `sessions`：`GROUP BY l.session_id` + `LEFT JOIN sessions` 取标题，按最近一条
+    ///   日志倒序，最多 `limit` 条（`<= 0` 用 [`PLUGIN_LOG_SESSION_LIMIT`]，夹到
+    ///   [`PLUGIN_LOG_SESSION_LIMIT_MAX`]）；`session_id` 为 `NULL`/空串的行不参与。
+    /// - `orphan`：`session_id` 为 `NULL` 或空串的一组，单独 `COUNT`/`SUM`，**不占
+    ///   `sessions` 的名额**，所以会话再多也不会把它截掉，计数始终是全量。
     ///
-    /// 一条 SQL 完成：`GROUP BY COALESCE(session_id, '')` + `LEFT JOIN sessions`
-    /// 拿标题。`session_id` 为 `NULL` 或空串的日志合成「未归属回合」一组，排在
-    /// 最后，`session_id` 用空串返回；`title` 回落到 id 前 12 个字符，和
-    /// [`Store::plugin_log_sessions`] 一致。`limit` 夹到 1..=[`PLUGIN_LOG_SESSION_LIMIT_MAX`]，
-    /// 缺省用 [`PLUGIN_LOG_SESSION_LIMIT`]。
-    pub async fn plugin_log_session_summaries(
+    /// `since` 同时收窄两组（RFC3339，见 [`normalize_log_since`]）。
+    pub async fn plugin_log_sessions(
         &self,
         plugin_id: &str,
         limit: i64,
-    ) -> Result<Vec<PluginLogSessionSummary>> {
+        since: Option<&str>,
+    ) -> Result<PluginLogSessions> {
         let plugin_id = plugin_id.to_string();
         let limit = if limit <= 0 {
             PLUGIN_LOG_SESSION_LIMIT
         } else {
             limit.min(PLUGIN_LOG_SESSION_LIMIT_MAX)
         };
+        let since = since.and_then(normalize_log_since);
         self.call(move |conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT COALESCE(l.session_id, '') AS sid,
-                            s.title,
+                    "SELECT l.session_id, s.title,
                             COUNT(*) AS total,
                             SUM(CASE WHEN l.level = 'warn' THEN 1 ELSE 0 END) AS warn,
                             SUM(CASE WHEN l.level = 'error' THEN 1 ELSE 0 END) AS error,
@@ -314,21 +312,19 @@ impl Store {
                      FROM plugin_logs l
                      LEFT JOIN sessions s ON s.id = l.session_id
                      WHERE l.plugin_id = ?1
-                     GROUP BY sid
-                     ORDER BY (sid = '') ASC, MAX(l.at) DESC, sid ASC
-                     LIMIT ?2",
+                       AND l.session_id IS NOT NULL AND l.session_id <> ''
+                       AND (?2 IS NULL OR l.at >= ?2)
+                     GROUP BY l.session_id
+                     ORDER BY MAX(l.at) DESC, l.session_id ASC
+                     LIMIT ?3",
                 )
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map(params![plugin_id, limit], |row| {
+                .query_map(params![plugin_id, since, limit], |row| {
                     let session_id: String = row.get(0)?;
                     let title: Option<String> = row.get(1)?;
                     Ok(PluginLogSessionSummary {
-                        title: if session_id.is_empty() {
-                            PLUGIN_LOG_ORPHAN_TITLE.to_string()
-                        } else {
-                            session_title(title.as_deref(), &session_id)
-                        },
+                        title: session_title(title.as_deref(), &session_id),
                         session_id,
                         total: row.get(2)?,
                         warn: row.get(3)?,
@@ -338,11 +334,36 @@ impl Store {
                     })
                 })
                 .map_err(db_err)?;
-            let mut out = Vec::new();
+            let mut sessions = Vec::new();
             for row in rows {
-                out.push(row.map_err(db_err)?);
+                sessions.push(row.map_err(db_err)?);
             }
-            Ok(out)
+
+            // 未归属回合：单独 COUNT/SUM，不参与上面的 LIMIT。
+            let (total, warn, error) = conn
+                .query_row(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(CASE WHEN level = 'warn' THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN level = 'error' THEN 1 ELSE 0 END), 0)
+                     FROM plugin_logs
+                     WHERE plugin_id = ?1
+                       AND (session_id IS NULL OR session_id = '')
+                       AND (?2 IS NULL OR at >= ?2)",
+                    params![plugin_id, since],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .map_err(db_err)?;
+
+            Ok(PluginLogSessions {
+                sessions,
+                orphan: PluginLogOrphan { total, warn, error },
+            })
         })
         .await
     }
@@ -408,26 +429,29 @@ impl Store {
     ///
     /// 给 `GET /api/plugins/log-counts` 用：页面只要一条汇总查询就能在每个插件卡
     /// 上标出「有 3 条警告」，不必逐个插件请求。
-    pub async fn plugin_log_counts(&self) -> Result<BTreeMap<String, usize>> {
-        self.plugin_log_counts_by_session(None).await
+    pub async fn plugin_log_counts(&self, since: Option<&str>) -> Result<BTreeMap<String, usize>> {
+        self.plugin_log_counts_by_session(None, since).await
     }
 
     /// 同 [`plugin_log_counts`](Self::plugin_log_counts)，但只数某个会话写的日志。
     pub async fn plugin_log_counts_by_session(
         &self,
         session_id: Option<&str>,
+        since: Option<&str>,
     ) -> Result<BTreeMap<String, usize>> {
         let session_id = normalize_session(session_id).map(str::to_string);
+        let since = since.and_then(normalize_log_since);
         self.call(move |conn| {
             let mut stmt = conn
                 .prepare(
                     "SELECT plugin_id, COUNT(*) FROM plugin_logs
                      WHERE (?1 IS NULL OR session_id = ?1)
+                       AND (?2 IS NULL OR at >= ?2)
                      GROUP BY plugin_id",
                 )
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map(params![session_id], |row| {
+                .query_map(params![session_id, since], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                 })
                 .map_err(db_err)?;
@@ -443,6 +467,18 @@ impl Store {
         })
         .await
     }
+}
+
+/// 时间范围参数归一：只接受严格 RFC3339（`time::parse_iso`），归一成
+/// `2026-11-30T02:52:32.880Z` 这种定长 UTC 毫秒串，随后 SQL 里直接 `at >= ?` 做
+/// 字符串比较就是正确的时间比较。空白/非法输入返回 `None`（由调用方决定是 400 还是
+/// 当作「不筛」）。
+pub fn normalize_log_since(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    time::parse_iso(value).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 
 /// 会话筛选参数归一：`None` / 空白 → `None`（不筛），其余去掉首尾空白。

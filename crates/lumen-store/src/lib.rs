@@ -59,9 +59,9 @@ pub use db::Store;
 pub use lumen_core::models::cost::*;
 pub use memory::MemoryFilter;
 pub use plugin_logs::{
-    PluginLogEntry, PluginLogSession, PluginLogSessionSummary, PLUGIN_LOG_MESSAGE_MAX,
-    PLUGIN_LOG_ORPHAN_TITLE, PLUGIN_LOG_PAGE_MAX, PLUGIN_LOG_RETAIN, PLUGIN_LOG_SESSION_LIMIT,
-    PLUGIN_LOG_SESSION_LIMIT_MAX,
+    normalize_log_since, PluginLogEntry, PluginLogOrphan, PluginLogSession,
+    PluginLogSessionSummary, PluginLogSessions, PLUGIN_LOG_MESSAGE_MAX, PLUGIN_LOG_ORPHAN_TITLE,
+    PLUGIN_LOG_PAGE_MAX, PLUGIN_LOG_RETAIN, PLUGIN_LOG_SESSION_LIMIT, PLUGIN_LOG_SESSION_LIMIT_MAX,
 };
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use sessions::{auto_title, SessionFilter};

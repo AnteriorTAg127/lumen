@@ -330,3 +330,88 @@ async fn unknown_plugin_is_404_for_list_and_clear() {
     let (status, body) = send(&app, "DELETE", "/api/plugins/nope/logs").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
+
+#[tokio::test]
+async fn logs_since_param_filters_and_validates() {
+    let (_dir, _store, app) = fixture_with_store().await;
+
+    // 合法 since：只留 08:01 之后的两条，total 同步收窄。
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/api/plugins/demo/logs?since=2026-11-30T08:01:00.000Z",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 2, "{body}");
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{body}");
+    assert_eq!(entries[0]["message"], "请求超时", "新的在前: {body}");
+    assert_eq!(entries[1]["message"], "kv 写入被拒");
+
+    // 带时区偏移的等价写法，归一成 UTC 后结果一样。
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/api/plugins/demo/logs?since=2026-11-30T16:01:00%2B08:00",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 2, "{body}");
+
+    // 未来时间：空列表 + total=0，不是 400。
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/api/plugins/demo/logs?since=2999-01-01T00:00:00.000Z",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 0, "{body}");
+    assert!(body["entries"].as_array().unwrap().is_empty());
+
+    // log-counts 也吃 since：08:01:30 之后只有 08:02 那条 error。
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/api/plugins/log-counts?since=2026-11-30T08:01:30.000Z",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["counts"]["demo"], 1, "{body}");
+    assert!(body["counts"].get("other").is_none(), "{body}");
+
+    // counts 与 sessionId 同时给：范围外/无会话的组合直接是空对象，不是 400。
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/api/plugins/log-counts?since=2026-11-30T08:01:30.000Z&sessionId=s_demo",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["counts"].as_object().unwrap().len(), 0, "{body}");
+
+    // /logs/sessions：since 收窄范围，orphan 仍单独返回全量计数。
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/api/plugins/demo/logs/sessions?since=2026-11-30T08:01:30.000Z",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["sessions"].as_array().unwrap().is_empty(), "{body}");
+    assert_eq!(body["orphan"]["total"], 1, "{body}");
+    assert_eq!(body["orphan"]["error"], 1, "{body}");
+
+    // 非法 since 一律 400，错误体与 audit 的 since 一致（只收严格 RFC3339）。
+    for uri in [
+        "/api/plugins/demo/logs?since=yesterday",
+        "/api/plugins/log-counts?since=2026-11-30",
+        "/api/plugins/demo/logs/sessions?since=not-a-time",
+    ] {
+        let (status, body) = send(&app, "GET", uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}");
+        assert_eq!(body["error"], "since 需要 RFC3339 时间", "{uri} {body}");
+        assert_eq!(body["code"], "bad_request", "{uri} {body}");
+    }
+}

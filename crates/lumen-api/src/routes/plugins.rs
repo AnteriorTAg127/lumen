@@ -1,5 +1,6 @@
 //! 插件管理：列表、详情、扫描、安装、启停、卸载、重载。
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
@@ -14,8 +15,8 @@ use lumen_plugins::config_history;
 use lumen_plugins::registry::{RegistryEntry, SignatureVerdict};
 use lumen_plugins::HookEntry;
 use lumen_plugins::HookPoint;
-use lumen_store::PLUGIN_LOG_SESSION_LIMIT;
-use serde::Deserialize;
+use lumen_store::{normalize_log_since, PluginLogSession, PLUGIN_LOG_SESSION_LIMIT};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{ApiError, ApiResult, IntoApi};
@@ -82,6 +83,7 @@ pub fn router() -> Router<Arc<AppState>> {
         // 装之前先算账：这次会装谁、谁已经满足、谁挡住（挡路也返回 200，好显示原因）
         .route("/plugins/market/plan", get(market_plan))
         .route("/plugins/market/install", post(market_install))
+        .route("/plugins/market/upgrade-all", post(market_upgrade_all))
         // 改了啥：和上一版 / 任意一版 / 本机当前配置逐键对比
         .route(
             "/plugins/{id}/config/history/{file}/diff",
@@ -303,6 +305,16 @@ pub struct PluginLogQuery {
     pub limit: Option<i64>,
     /// 只看某个回合写的日志；空串与省略等价（不筛）。
     pub session_id: Option<String>,
+    /// 只看这个时间之后的日志（RFC3339，如 `2026-11-30T00:00:00.000Z`）。
+    pub since: Option<String>,
+}
+
+/// `GET /api/plugins/{id}/logs/sessions` 的查询参数。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginLogSessionsQuery {
+    /// 只统计这个时间之后的日志（RFC3339）；省略即全部时间。
+    pub since: Option<String>,
 }
 
 /// `GET /api/plugins/log-counts` 的查询参数。
@@ -311,6 +323,8 @@ pub struct PluginLogQuery {
 pub struct PluginLogCountsQuery {
     /// 只数某个回合写的日志；空串与省略等价（不筛）。
     pub session_id: Option<String>,
+    /// 只数这个时间之后的日志（RFC3339）。
+    pub since: Option<String>,
 }
 
 /// 会话筛选参数归一：空白视为没传，避免 `?sessionId=` 把「全部」筛成 0 条。
@@ -318,13 +332,26 @@ fn log_session(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|id| !id.is_empty())
 }
 
-/// `GET /api/plugins/{id}/logs`：最近的插件日志（新的在前）+ 该插件总条数 + 会话汇总。
+/// 时间范围参数归一：空白视为没传；非 RFC3339 → 400。
+///
+/// `at` 存的是 `2026-11-30T02:52:32.880Z` 这种定长 UTC 毫秒串，归一后 SQL 直接做
+/// 字符串比较即可（和 `audit.rs` 的 `since` 同一个解析入口）。
+fn log_since(raw: Option<String>) -> ApiResult<Option<String>> {
+    match util::non_empty(raw) {
+        Some(raw) => normalize_log_since(&raw)
+            .map(Some)
+            .ok_or_else(|| ApiError::bad_request("since 需要 RFC3339 时间")),
+        None => Ok(None),
+    }
+}
+
+/// `GET /api/plugins/{id}/logs`：最近的插件日志（新的在前）+ 当前筛选下的总条数 + 会话汇总。
 ///
 /// 返回 `{id, entries:[{id, pluginId, level, message, at, sessionId}], total, sessions}`。
-/// `total` 是**当前筛选下**的条数（不带 `sessionId` 时即全量），不受 `limit` 影响，
-/// 页面才能显示「已显示 200 / 共 4213 条」。`sessions` 始终是该插件日志里出现过的
-/// 全部会话（最多 20 条，新 → 旧），不受当前筛选影响——下拉选项不能因为选中某一项
-/// 就只剩一项。插件不存在时 404——空列表会被误读成「它从来没打过日志」。
+/// `total` 是**当前筛选下**的条数（`sessionId` + `since` 都算），不受 `limit` 影响，
+/// 页面才能显示「已显示 200 / 共 4213 条」。`sessions` 是该插件在 `since` 范围内
+/// 出现过的全部会话（最多 20 条，新 → 旧），不受当前 `sessionId` 影响——下拉选项不能
+/// 因为选中某一项就只剩一项。插件不存在时 404——空列表会被误读成「它从来没打过日志」。
 async fn plugin_logs(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -333,17 +360,31 @@ async fn plugin_logs(
     let _ = plugins_bridge::get(&state.plugins, &id).await.api()?;
     let limit = query.limit.unwrap_or(PLUGIN_LOG_LIMIT);
     let session = log_session(query.session_id.as_deref());
+    let since = log_since(query.since)?;
     let entries = state
         .store
-        .list_plugin_logs_by_session(&id, session, limit)
+        .list_plugin_logs_by_session(&id, session, limit, since.as_deref())
         .await
         .api()?;
     let total = state
         .store
-        .count_plugin_logs_by_session(&id, session)
+        .count_plugin_logs_by_session(&id, session, since.as_deref())
         .await
         .api()?;
-    let sessions = state.store.plugin_log_sessions(&id).await.api()?;
+    let summaries = state
+        .store
+        .plugin_log_sessions(&id, PLUGIN_LOG_SESSION_LIMIT, since.as_deref())
+        .await
+        .api()?;
+    let sessions: Vec<PluginLogSession> = summaries
+        .sessions
+        .into_iter()
+        .map(|row| PluginLogSession {
+            id: row.session_id,
+            title: row.title,
+            count: row.total,
+        })
+        .collect();
     Ok(Json(json!({
         "id": id,
         "entries": entries,
@@ -352,40 +393,30 @@ async fn plugin_logs(
     })))
 }
 
-/// `GET /api/plugins/{id}/logs/sessions`：按会话汇总该插件的日志。
+/// `GET /api/plugins/{id}/logs/sessions?since=`：按会话汇总该插件的日志。
 ///
 /// 返回 `{id, sessions:[{sessionId, title, total, warn, error, firstAt, lastAt}], orphan}`
 /// ——`sessions` 按最近一条日志倒序，最多 20 个；`session_id` 缺失的历史日志与
-/// 加载期钩子的日志归到 `orphan`（`{total, warn, error}`），不占 `sessions` 的位置。
-/// `title` 优先取会话标题，会话已删除或没标题时回落 id 前 12 个字符；未归属回合
-/// 的标题固定为 `(未归属回合)`。插件不存在时 404，和 `/logs` 一致。
+/// 加载期钩子的日志归到 `orphan`（`{total, warn, error}`），**单独聚合、不占
+/// `sessions` 的名额**，所以会话再多也不会把它截掉。`since` 同时收窄两组。
+/// `title` 优先取会话标题，会话已删除或没标题时回落 id 前 12 个字符。插件不存在时
+/// 404，和 `/logs` 一致。
 async fn plugin_log_sessions(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(query): Query<PluginLogSessionsQuery>,
 ) -> ApiResult<Json<Value>> {
     let _ = plugins_bridge::get(&state.plugins, &id).await.api()?;
+    let since = log_since(query.since)?;
     let rows = state
         .store
-        .plugin_log_session_summaries(&id, PLUGIN_LOG_SESSION_LIMIT)
+        .plugin_log_sessions(&id, PLUGIN_LOG_SESSION_LIMIT, since.as_deref())
         .await
         .api()?;
-    let mut sessions = Vec::new();
-    let mut orphan = json!({ "total": 0, "warn": 0, "error": 0 });
-    for row in rows {
-        if row.session_id.is_empty() {
-            orphan = json!({
-                "total": row.total,
-                "warn": row.warn,
-                "error": row.error,
-            });
-        } else {
-            sessions.push(row);
-        }
-    }
     Ok(Json(json!({
         "id": id,
-        "sessions": sessions,
-        "orphan": orphan,
+        "sessions": rows.sessions,
+        "orphan": rows.orphan,
     })))
 }
 
@@ -401,19 +432,24 @@ async fn clear_plugin_logs(
     Ok(Json(json!({ "id": id, "removed": removed })))
 }
 
-/// `GET /api/plugins/log-counts`：`{counts: {pluginId: n}}`，没有日志的插件不出现。
+/// `GET /api/plugins/log-counts?sessionId=&since=`：`{counts: {pluginId: n}}`，没有日志
+/// 的插件不出现。
 ///
 /// 列表页用一次请求就能在每个插件卡上标出「有 3 条日志」，不必逐个插件再查。
-/// 带 `sessionId` 时只数该回合写的日志（徽标随会话筛选一起变）。
+/// 带 `sessionId` 时只数该回合写的日志（徽标随会话筛选一起变）；`since` 同理。
 async fn plugin_log_counts(
     State(state): State<Arc<AppState>>,
     Query(query): Query<PluginLogCountsQuery>,
 ) -> ApiResult<Json<Value>> {
     let session = log_session(query.session_id.as_deref());
+    let since = log_since(query.since)?;
     let counts = if session.is_some() {
-        state.store.plugin_log_counts_by_session(session).await
+        state
+            .store
+            .plugin_log_counts_by_session(session, since.as_deref())
+            .await
     } else {
-        state.store.plugin_log_counts().await
+        state.store.plugin_log_counts(since.as_deref()).await
     }
     .api()?;
     Ok(Json(json!({ "counts": counts })))
@@ -1547,19 +1583,304 @@ async fn market_install(
         &entry.version,
         body.upgrade,
     )?;
-    let (dir, temporary) = source
-        .stage(entry, body.allow_hash_mismatch.unwrap_or(false), &signature)
-        .await?;
-    let result = plugins_bridge::install(&state.plugins, &dir).await;
+    let plugin = install_entry(
+        &state.plugins,
+        &source,
+        entry,
+        body.allow_hash_mismatch.unwrap_or(false),
+        &signature,
+    )
+    .await?;
+    Ok(Json(install_payload(plugin, upgraded_from, &signature)))
+}
+
+/// 一键升级的请求体：`POST /api/plugins/market/upgrade-all`。
+///
+/// 只认一个仓库（远程或本地），`dryRun` 只算不装，`allowHashMismatch` 透传给取包环节。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MarketUpgradeAllBody {
+    repo: String,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    allow_hash_mismatch: bool,
+}
+
+/// 一条升级结果；成功与失败都在 `upgraded` 里，靠 `ok` 区分。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradeItem {
+    pub id: String,
+    pub ok: bool,
+    pub from_version: Option<String>,
+    pub to_version: String,
+    pub error: Option<String>,
+}
+
+/// 一个没升级的条目 + 具体理由（签名不可信 / 需要更高 Lumen / 不降级 / 依赖挡住…）。
+#[derive(Debug, Serialize)]
+pub struct UpgradeSkip {
+    pub id: String,
+    pub reason: String,
+}
+
+/// 一键升级的计数：`candidates` 是通过初筛的条目数，`upgraded + failed` 是真正动过手的。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradeSummary {
+    pub candidates: usize,
+    pub upgraded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+}
+
+/// 一键升级的结果（HTTP 与 CLI `--json` 共用同一份形状）。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradeAllReport {
+    pub repo: String,
+    pub dry_run: bool,
+    pub upgraded: Vec<UpgradeItem>,
+    pub skipped: Vec<UpgradeSkip>,
+    pub summary: UpgradeSummary,
+}
+
+/// 一键升级所有「本机装了、仓库里版本更高」的插件。
+///
+/// - 候选筛选：已安装、仓库版本更高、`minLumen` 满足、仓库签名通过信任策略；
+///   本机版本更高算「不降级」，和签名/版本需求不满足一样进 `skipped`（带人话理由）。
+/// - 排序：复用 [`lumen_plugins::registry::plan_install_report`] 的拓扑序——把候选都当成
+///   「未装」跑一遍计划，被依赖的自然排在前面；依赖挡住或需要顺带装新插件的候选直接跳过。
+/// - 执行：单个失败**不中断**，收集成 `{id, ok, fromVersion, toVersion, error}`；
+///   `dry_run=true` 只算不装（`upgraded` 里列的是「会升到哪个版本」）。
+pub async fn upgrade_all(
+    host: &lumen_plugins::PluginHost,
+    repo: &str,
+    dry_run: bool,
+    allow_hash_mismatch: bool,
+    trusted: &[String],
+    retired: &[String],
+) -> ApiResult<UpgradeAllReport> {
+    let (resolved, index) = if crate::market_remote::is_remote(repo) {
+        let (base, index) = crate::market_remote::fetch_index(repo).await?;
+        (base, index)
+    } else {
+        let index = lumen_plugins::registry::RegistryIndex::load(FsPath::new(repo)).api()?;
+        (repo.to_string(), index)
+    };
+    let source = if crate::market_remote::is_remote(&resolved) {
+        MarketSource::Remote(resolved.clone())
+    } else {
+        MarketSource::Local(PathBuf::from(&resolved))
+    };
+    let signature = lumen_plugins::registry::signature_verdict(&index, trusted, retired);
+    let installed = plugins_bridge::list(host).await.api()?;
+    let table: BTreeMap<String, String> = installed
+        .iter()
+        .map(|plugin| (plugin.id.clone(), plugin.version.clone()))
+        .collect();
+
+    let mut skipped: Vec<UpgradeSkip> = Vec::new();
+    let mut candidates: Vec<String> = Vec::new();
+    for entry in &index.plugins {
+        let Some(current) = table.get(&entry.id) else {
+            continue;
+        };
+        match lumen_plugins::registry::compare_versions(current, &entry.version) {
+            Some(Ordering::Less) => {}
+            Some(Ordering::Greater) => {
+                skipped.push(UpgradeSkip {
+                    id: entry.id.clone(),
+                    reason: format!("本机版本更新（{current} > {}），不降级", entry.version),
+                });
+                continue;
+            }
+            // 同版本：没有可升级的东西，既不算候选也不算跳过
+            _ => continue,
+        }
+        if let Some(min) = entry.min_lumen.as_deref() {
+            if !lumen_plugins::registry::meets_min_lumen(crate::VERSION, min) {
+                skipped.push(UpgradeSkip {
+                    id: entry.id.clone(),
+                    reason: format!("需要 Lumen ≥ {min}（当前 {}）", crate::VERSION),
+                });
+                continue;
+            }
+        }
+        if !signature.allows_install() {
+            skipped.push(UpgradeSkip {
+                id: entry.id.clone(),
+                reason: signature_skip_reason(&signature),
+            });
+            continue;
+        }
+        candidates.push(entry.id.clone());
+    }
+    let candidate_count = candidates.len();
+
+    // 依赖拓扑序：候选都当成「未装」，plan_install 才会把它们排进 order（被依赖的在前）。
+    let candidate_set: BTreeSet<String> = candidates.iter().cloned().collect();
+    let mut planning = table.clone();
+    for id in &candidates {
+        planning.remove(id);
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut skipped_ids: BTreeSet<String> = BTreeSet::new();
+    for id in &candidates {
+        match lumen_plugins::registry::plan_install_report(&index, &planning, id) {
+            Ok(plan) => {
+                if let Some(reason) = plan.blocked_reason(&planning) {
+                    skipped.push(UpgradeSkip {
+                        id: id.clone(),
+                        reason,
+                    });
+                    skipped_ids.insert(id.clone());
+                    continue;
+                }
+                let extra: Vec<String> = plan
+                    .order
+                    .iter()
+                    .filter(|other| *other != id && !candidate_set.contains(other.as_str()))
+                    .cloned()
+                    .collect();
+                if !extra.is_empty() {
+                    skipped.push(UpgradeSkip {
+                        id: id.clone(),
+                        reason: format!(
+                            "需要先安装依赖 {}（一键升级只升已装的，不装新插件）",
+                            extra.join("、")
+                        ),
+                    });
+                    skipped_ids.insert(id.clone());
+                    continue;
+                }
+                for other in plan.order {
+                    if candidate_set.contains(&other) && !order.contains(&other) {
+                        order.push(other);
+                    }
+                }
+            }
+            Err(err) => {
+                skipped.push(UpgradeSkip {
+                    id: id.clone(),
+                    reason: format!("依赖排不出顺序：{err}"),
+                });
+                skipped_ids.insert(id.clone());
+            }
+        }
+    }
+    // 兜底：理论上计划会把每个候选都排进来，漏网的按索引顺序补上，别让它们悄悄消失
+    for id in &candidates {
+        if !skipped_ids.contains(id) && !order.contains(id) {
+            order.push(id.clone());
+        }
+    }
+    order.retain(|id| !skipped_ids.contains(id));
+
+    let mut upgraded: Vec<UpgradeItem> = Vec::new();
+    for id in &order {
+        let entry = index.entry(id).api()?;
+        let from_version = table.get(id).cloned();
+        if dry_run {
+            upgraded.push(UpgradeItem {
+                id: id.clone(),
+                ok: true,
+                from_version,
+                to_version: entry.version.clone(),
+                error: None,
+            });
+            continue;
+        }
+        match install_entry(host, &source, entry, allow_hash_mismatch, &signature).await {
+            Ok(plugin) => upgraded.push(UpgradeItem {
+                id: plugin.id.clone(),
+                ok: true,
+                from_version,
+                to_version: plugin.version.clone(),
+                error: None,
+            }),
+            Err(err) => upgraded.push(UpgradeItem {
+                id: id.clone(),
+                ok: false,
+                from_version,
+                to_version: entry.version.clone(),
+                error: Some(err.message()),
+            }),
+        }
+    }
+    let ok_count = upgraded.iter().filter(|item| item.ok).count();
+    let summary = UpgradeSummary {
+        candidates: candidate_count,
+        upgraded: ok_count,
+        skipped: skipped.len(),
+        failed: upgraded.len() - ok_count,
+    };
+    Ok(UpgradeAllReport {
+        repo: resolved,
+        dry_run,
+        upgraded,
+        skipped,
+        summary,
+    })
+}
+
+/// `POST /api/plugins/market/upgrade-all`：一键升级（`dryRun` 只算不装）。
+async fn market_upgrade_all(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<MarketUpgradeAllBody>,
+) -> ApiResult<Json<Value>> {
+    let raw = body.repo.trim().to_string();
+    if raw.is_empty() {
+        return Err(ApiError::bad_request("repo 不能为空"));
+    }
+    // 本地仓库走和安装一样的解析（相对路径按 data_dir 算），远程原样交给取索引
+    let repo = if crate::market_remote::is_remote(&raw) {
+        raw
+    } else {
+        market_repo(&state, Some(raw.as_str()))?
+            .to_string_lossy()
+            .into_owned()
+    };
+    let (trusted, retired) = trust_lists(&state).await;
+    let report = upgrade_all(
+        &state.plugins,
+        &repo,
+        body.dry_run,
+        body.allow_hash_mismatch,
+        &trusted,
+        &retired,
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(report).api()?))
+}
+
+/// 取包 → 交给宿主 → 清理临时目录；单条安装、带依赖安装、一键升级都走这里。
+async fn install_entry(
+    host: &lumen_plugins::PluginHost,
+    source: &MarketSource,
+    entry: &RegistryEntry,
+    allow_hash_mismatch: bool,
+    signature: &SignatureVerdict,
+) -> ApiResult<PluginInfo> {
+    let (dir, temporary) = source.stage(entry, allow_hash_mismatch, signature).await?;
+    let result = plugins_bridge::install(host, &dir).await;
     // 远程包是临时目录，装完（成功或失败）都要清理；本地仓库目录不能删
     if temporary {
         crate::market_remote::cleanup(&dir);
     }
-    Ok(Json(install_payload(
-        result.api()?,
-        upgraded_from,
-        &signature,
-    )))
+    result.api()
+}
+
+/// 仓库签名不过信任策略时，每个候选条目的跳过理由。
+fn signature_skip_reason(signature: &SignatureVerdict) -> String {
+    if !signature.signed {
+        return "签名不可信：仓库索引没有签名，而本机要求强制校验，不自动升级".to_string();
+    }
+    match signature.trust_key_prefix() {
+        Some(prefix) => format!("签名不可信（keyId {prefix}…），不自动升级"),
+        None => "签名不可信，不自动升级".to_string(),
+    }
 }
 
 /// 安装计划查询：这次会装谁、谁已经满足、谁挡住。
@@ -1754,31 +2075,22 @@ async fn install_tree(
     for (position, id) in plan.order.iter().enumerate() {
         let entry = index.entry(id).api()?;
         check_min_lumen(entry)?;
-        let staged = source.stage(entry, allow_hash_mismatch, signature).await;
-        let (dir, temporary) = match staged {
-            Ok(staged) => staged,
-            Err(err) => return Err(tree_failure(position, total, id, &done, err)),
-        };
-        let result = plugins_bridge::install(&state.plugins, &dir).await;
-        if temporary {
-            crate::market_remote::cleanup(&dir);
-        }
-        match result {
+        match install_entry(
+            &state.plugins,
+            source,
+            entry,
+            allow_hash_mismatch,
+            signature,
+        )
+        .await
+        {
             Ok(plugin) => {
                 done.push(plugin.id.clone());
                 if plugin.id == target {
                     installed_plugin = Some(plugin);
                 }
             }
-            Err(err) => {
-                return Err(tree_failure(
-                    position,
-                    total,
-                    id,
-                    &done,
-                    ApiError::from(err),
-                ))
-            }
+            Err(err) => return Err(tree_failure(position, total, id, &done, err)),
         }
     }
     let plugin = installed_plugin

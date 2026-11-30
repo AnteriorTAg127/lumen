@@ -179,6 +179,9 @@ pub enum PluginAction {
         /// 只看这一轮会话写的日志（会话 id，按宿主记录原样匹配）
         #[arg(long, value_name = "ID")]
         session: Option<String>,
+        /// 只看这个时间之后的日志（RFC3339，例如 `2026-11-30T00:00:00.000Z`）
+        #[arg(long, value_name = "RFC3339")]
+        since: Option<String>,
     },
     /// 导出插件状态（启用与否 + 配置）到 bundle 文件；`-` 表示打印到标准输出
     Export {
@@ -249,6 +252,18 @@ pub enum MarketAction {
     Add { url: String },
     /// 从收藏里移除一个仓库（只改收藏，不动已装插件）
     Remove { url: String },
+    /// 一键升级：把这个仓库里版本更高的已装插件逐个升级
+    #[command(name = "upgrade")]
+    Upgrade {
+        /// 仓库地址（http(s):// 或本地目录），相对路径按当前目录解析
+        repo: String,
+        /// 只算不装：列出「会升到哪个版本」
+        #[arg(long)]
+        dry_run: bool,
+        /// 输出与 `POST /api/plugins/market/upgrade-all` 同形的 JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `lumen plugin sync ...` 的动作。
@@ -1300,9 +1315,18 @@ async fn run_logs(
     clear: bool,
     json: bool,
     session: Option<&str>,
+    since: Option<&str>,
 ) -> std::result::Result<(), String> {
     // 空串/空白视为「不筛」，与 HTTP 的 `?sessionId=` 口径一致。
     let session = session.map(str::trim).filter(|id| !id.is_empty());
+    // 时间范围只收 RFC3339，归一成 UTC 毫秒串；非法输入直接报错，别静默当成全量。
+    let since = match since.map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(raw) => Some(
+            lumen_store::normalize_log_since(raw)
+                .ok_or_else(|| format!("since 需要 RFC3339 时间：{raw}"))?,
+        ),
+        None => None,
+    };
     if clear {
         let removed = store
             .clear_plugin_logs(id)
@@ -1323,18 +1347,27 @@ async fn run_logs(
     }
 
     let entries = store
-        .list_plugin_logs_by_session(id, session, limit)
+        .list_plugin_logs_by_session(id, session, limit, since.as_deref())
         .await
         .map_err(|e| e.to_string())?;
     let total = store
-        .count_plugin_logs_by_session(id, session)
+        .count_plugin_logs_by_session(id, session, since.as_deref())
         .await
         .map_err(|e| e.to_string())?;
-    // 会话列：标题优先，没有标题/会话已删就回落到 id 前 12 位。
-    let sessions = store
-        .plugin_log_sessions(id)
+    // 会话列：标题优先，没有标题/会话已删就回落到 id 前 12 位。未归属回合不进下拉，
+    // 这里只看 `sessions`（orphan 在 CLI 里显示为 `-`）。
+    let sessions: Vec<lumen_store::PluginLogSession> = store
+        .plugin_log_sessions(id, lumen_store::PLUGIN_LOG_SESSION_LIMIT, since.as_deref())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .sessions
+        .into_iter()
+        .map(|row| lumen_store::PluginLogSession {
+            id: row.session_id,
+            title: row.title,
+            count: row.total,
+        })
+        .collect();
     if json {
         let value = serde_json::json!({
             "id": id,
@@ -1349,6 +1382,10 @@ async fn run_logs(
         return Ok(());
     }
     if entries.is_empty() {
+        if since.is_some() {
+            println!("· {} 在这个时间范围内没有日志", id);
+            return Ok(());
+        }
         // 空有两种原因：还没打过日志，或者插件已经卸了。分清楚，别让人白等。
         let installed = store.get_plugin(id).await.is_ok();
         println!(
@@ -1371,6 +1408,9 @@ async fn run_logs(
     if let Some(session) = session {
         let short: String = session.chars().take(12).collect();
         println!("会话筛选：{short}（完整 id：{session}）");
+    }
+    if let Some(since) = since.as_deref() {
+        println!("时间范围：{since} 之后");
     }
     println!(
         "{:<26} {:<12} {:<6} 插件：消息",
@@ -1589,6 +1629,7 @@ async fn run_set_grant(
 /// `PATCH /api/settings` 的规则完全一致（去空白、去重、最多 12、只收绝对路径或 http(s)）。
 async fn run_market(
     store: &lumen_store::Store,
+    host: &PluginHost,
     action: MarketAction,
 ) -> std::result::Result<(), String> {
     let mut settings = store.app_settings().await.map_err(|e| e.to_string())?;
@@ -1736,7 +1777,84 @@ async fn run_market(
             println!("✓ 已移除收藏：{repo}（已装插件不受影响）");
             Ok(())
         }
+        MarketAction::Upgrade {
+            repo,
+            dry_run,
+            json,
+        } => run_market_upgrade(host, &repo, dry_run, json, &settings).await,
     }
+}
+
+/// 一键升级的实际动作：解析仓库地址 → 调 API 层同一份引擎 → 打印清单 / JSON。
+///
+/// 引擎在 `lumen_api::routes::plugins::upgrade_all`，和 HTTP 端点共用一份代码，
+/// 因此跳过理由、排序、失败不中断的语义两边完全一致。
+async fn run_market_upgrade(
+    host: &PluginHost,
+    repo: &str,
+    dry_run: bool,
+    json: bool,
+    settings: &lumen_core::models::AppSettings,
+) -> std::result::Result<(), String> {
+    let resolved = if lumen_api::market_remote::is_remote(repo) {
+        repo.to_string()
+    } else {
+        let path = PathBuf::from(repo);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("拿不到当前目录：{e}"))?
+                .join(path)
+        };
+        path.to_string_lossy().into_owned()
+    };
+    let report = lumen_api::routes::plugins::upgrade_all(
+        host,
+        &resolved,
+        dry_run,
+        false,
+        &settings.plugins.normalized_keys(),
+        &settings.plugins.normalized_retired_keys(),
+    )
+    .await
+    .map_err(|err| err.message())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let summary = &report.summary;
+    if dry_run {
+        println!(
+            "可升级 {} 个插件（dry-run，一个都没装）：",
+            summary.candidates
+        );
+    } else {
+        println!(
+            "升级完成：成功 {} 个，失败 {} 个，跳过 {} 个（候选 {}）",
+            summary.upgraded, summary.failed, summary.skipped, summary.candidates
+        );
+    }
+    for item in &report.upgraded {
+        let from = item.from_version.as_deref().unwrap_or("未装");
+        if item.ok {
+            println!("  ✓ {} {from} → {}", item.id, item.to_version);
+        } else {
+            println!(
+                "  ✗ {} {from} → {}：{}",
+                item.id,
+                item.to_version,
+                item.error.as_deref().unwrap_or("未知错误")
+            );
+        }
+    }
+    for item in &report.skipped {
+        println!("  · {} 跳过：{}", item.id, item.reason);
+    }
+    Ok(())
 }
 
 /// 单个地址的规范化：复用 `PluginSettings` 的规则，非法时给出可操作的提示。
@@ -2250,14 +2368,26 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             println!("提示：真正的实例化检查发生在安装/重载时（宿主会用 wasmi 校验导入导出）");
             Ok(())
         }
-        PluginAction::Market { action } => run_market(&market_store, action).await,
+        PluginAction::Market { action } => run_market(&market_store, &host, action).await,
         PluginAction::Logs {
             id,
             limit,
             clear,
             json,
             session,
-        } => run_logs(&log_store, &id, limit, clear, json, session.as_deref()).await,
+            since,
+        } => {
+            run_logs(
+                &log_store,
+                &id,
+                limit,
+                clear,
+                json,
+                session.as_deref(),
+                since.as_deref(),
+            )
+            .await
+        }
         PluginAction::Export { path, secrets } => {
             let plugins = host.list().await.map_err(|e| e.to_string())?;
             let bundle = lumen_plugins::bundle::export(&host, &plugins, secrets)
