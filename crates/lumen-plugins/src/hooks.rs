@@ -387,22 +387,34 @@ impl Default for HookOutcome {
 /// `PluginHost` 由 server/main 构造，注入 `ToolRegistry` 后只剩 `dyn DynamicTools` 这一层，
 /// 而 agent 回合（`lumen-agent/src/turn.rs`）只拿得到 `AgentService`。为了不动那两个 crate 的
 /// 结构，宿主在构造时登记一个弱引用：钩子调用方用它拿回 `Arc<PluginHost>`（没有则视为未装插件，
-/// 钩子空转）。服务器进程里只构造一个宿主；测试各自构造，谁最后建谁生效，但测试都显式传 host。
-static CURRENT_HOST: Mutex<Option<Weak<PluginHost>>> = Mutex::new(None);
+/// 钩子空转）。服务器进程里只构造一个宿主，于是「最近登记的那个」就是它。
+///
+/// 测试会在同一个进程里并行构造多个宿主，**不能**断言「current_host() 就是我」——那样等于
+/// 要求测试串行。需要断言登记本身时用 [`registered_hosts`]，判断「我在不在名单里」。
+static HOSTS: Mutex<Vec<Weak<PluginHost>>> = Mutex::new(Vec::new());
 
-/// 记下当前宿主（`PluginHost::new` 调用）。
+/// 记下宿主（`PluginHost::new` 调用）。顺带清掉已经销毁的那些，别让名单无限长。
 pub(crate) fn register_host(host: &Arc<PluginHost>) {
-    if let Ok(mut slot) = CURRENT_HOST.lock() {
-        *slot = Some(Arc::downgrade(host));
+    if let Ok(mut slots) = HOSTS.lock() {
+        slots.retain(|slot| slot.strong_count() > 0);
+        slots.push(Arc::downgrade(host));
     }
 }
 
 /// 取回当前宿主；宿主已销毁或本进程还没有宿主时返回 `None`。
 pub fn current_host() -> Option<Arc<PluginHost>> {
-    CURRENT_HOST
+    registered_hosts().pop()
+}
+
+/// 还活着的所有宿主（按登记顺序）。生产进程里只有一个，测试用来断言登记成功。
+pub fn registered_hosts() -> Vec<Arc<PluginHost>> {
+    HOSTS
         .lock()
-        .ok()
-        .and_then(|slot| slot.as_ref().and_then(Weak::upgrade))
+        .map(|mut slots| {
+            slots.retain(|slot| slot.strong_count() > 0);
+            slots.iter().filter_map(Weak::upgrade).collect()
+        })
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------

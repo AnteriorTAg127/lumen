@@ -23,8 +23,9 @@ use lumen_core::config::AppConfig;
 use lumen_plugins::hooks::{after_payload, before_payload};
 use lumen_plugins::manifest::PluginManifest;
 use lumen_plugins::{
-    collect_turn_notes, current_host, run_tool_after, run_tool_before, run_turn_after,
-    turn_after_payload, turn_before_payload, PluginHost, MAX_NOTE_CHARS, MAX_TURN_NOTES,
+    collect_turn_notes, current_host, registered_hosts, run_tool_after, run_tool_before,
+    run_turn_after, turn_after_payload, turn_before_payload, PluginHost, MAX_NOTE_CHARS,
+    MAX_TURN_NOTES,
 };
 use lumen_store::Store;
 
@@ -422,18 +423,19 @@ fn manifest_accepts_all_four_hooks() {
 // 宿主登记
 // ---------------------------------------------------------------------------
 
-/// 这几个用例都盯着进程唯一的 `current_host()`：并行建宿主会互相顶掉，
-/// 于是给它们一把锁，串行执行。
-static HOST_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 #[tokio::test]
 async fn new_host_is_reachable_for_turn_side_hooks() {
-    let _guard = HOST_SLOT.lock().await;
     let env = TestEnv::new("current");
-    let current = current_host().expect("PluginHost::new 会登记当前宿主");
+    // 并行测试会各自建宿主，所以只断言「我在登记名单里」，不假定自己是最后一个。
+    let hosts = registered_hosts();
     assert!(
-        Arc::ptr_eq(&current, &env.host),
-        "刚构造的宿主应当就是 current_host()"
+        hosts.iter().any(|host| Arc::ptr_eq(host, &env.host)),
+        "PluginHost::new 应当把宿主登记进名单（当前有 {} 个）",
+        hosts.len()
+    );
+    assert!(
+        current_host().is_some(),
+        "至少有宿主时 current_host() 不该是 None"
     );
     assert!(Path::new(env.host.plugins_dir()).exists());
 }

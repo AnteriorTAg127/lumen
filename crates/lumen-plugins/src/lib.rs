@@ -99,9 +99,9 @@ pub use grants::{
     GrantResolver, GrantView, DEFAULT_CAPABILITIES, RISKY_CAPABILITIES,
 };
 pub use hooks::{
-    collect_turn_notes, current_host, run_tool_after, run_tool_before, run_turn_after,
-    turn_after_payload, turn_before_payload, HookOutcome, HookPoint, ALWAYS_READS, HOOK_FIELDS,
-    HOOK_KINDS, HOOK_TIMEOUT, MAX_NOTE_CHARS, MAX_TURN_NOTES,
+    collect_turn_notes, current_host, registered_hosts, run_tool_after, run_tool_before,
+    run_turn_after, turn_after_payload, turn_before_payload, HookOutcome, HookPoint, ALWAYS_READS,
+    HOOK_FIELDS, HOOK_KINDS, HOOK_TIMEOUT, MAX_NOTE_CHARS, MAX_TURN_NOTES,
 };
 pub use host::{is_plugin_tool, usage_line, CommandOutcome, CommandSpec, PluginHost};
 pub use lint::{lint_dir, LintIssue, LintLevel, LintReport};
