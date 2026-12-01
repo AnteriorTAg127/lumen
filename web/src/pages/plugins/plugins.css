@@ -775,3 +775,9 @@
   font-size: 12px;
   opacity: .85;
 }
+
+.plugins-crash-args {
+  flex: 1 1 100%;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}

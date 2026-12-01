@@ -1051,6 +1051,9 @@ async fn trap_reports_which_kind_of_failure() {
     let info = env.host.get("trapdemo").await.expect("插件记录还在");
     let crash = info.last_crash.expect("trap 之后应当留下崩溃记录");
     assert_eq!(crash.kind, "trap");
+    // 「哪一次调用挂了」也要留下：只说「插件坏了」用户没法自查。
+    assert_eq!(crash.op, "boom", "崩溃记录没写是哪个操作");
+    assert!(crash.args_preview.is_some(), "崩溃记录没留参数摘要");
     assert!(
         crash.detail.contains("unreachable"),
         "崩溃记录没写清原因：{}",

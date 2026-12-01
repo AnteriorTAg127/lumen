@@ -1431,9 +1431,11 @@ impl HostInner {
                             panic = %detail,
                             "插件调用把宿主线程 panic 了，实例已标记为不可用"
                         );
-                        task_plugin.mark_broken(format!(
-                            "在 `{op_name}` 里 panic：{detail}（重载插件后恢复）"
-                        ));
+                        task_plugin.mark_broken(
+                            format!("在 `{op_name}` 里 panic：{detail}（重载插件后恢复）"),
+                            &op_name,
+                            Some(&thread_args),
+                        );
                         Err(Error::tool(format!(
                             "插件 `{}` 执行 `{op_name}` 时宿主线程 panic：{detail}",
                             task_plugin.info.id

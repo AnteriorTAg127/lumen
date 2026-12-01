@@ -1081,8 +1081,13 @@ pub struct PluginCrash {
     pub at: String,
     /// `trap`（wasm 指令级失败）或 `panic`（宿主线程 panic）。
     pub kind: String,
+    /// 出问题的那次调用是什么操作：工具名、`lumen_alloc` 或钩子点。
+    pub op: String,
     /// 人话说明，可能含 `file:line`。
     pub detail: String,
+    /// 当时传进来的参数摘要（脱敏后截断）。只留摘要：它要能出现在界面与报告里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

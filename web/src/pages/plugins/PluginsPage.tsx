@@ -485,8 +485,9 @@ function PluginDetail({ plugin, plugins, versions, busy, grants, stats, lumenVer
         panic 会把实例停用。所以把「什么时候、哪一种、挂在哪」摆出来，别只留一行英文。 */}
     {plugin.lastCrash && <p className="plugins-crash" role="status">
       <strong>{plugin.lastCrash.kind === 'panic' ? '上次把宿主弄挂了' : '上次调用踩到 trap'}</strong>
-      <span> · {new Date(plugin.lastCrash.at).toLocaleString()}</span>
+      <span> · <code>{plugin.lastCrash.op}</code> · {new Date(plugin.lastCrash.at).toLocaleString()}</span>
       <code>{plugin.lastCrash.detail}</code>
+      {plugin.lastCrash.argsPreview && <code className="plugins-crash-args">参数：{plugin.lastCrash.argsPreview}</code>}
     </p>}
 
     {/* 加载警告：插件照样能用，但声明面和宿主真实能力对不上，装的人有权先知道。 */}

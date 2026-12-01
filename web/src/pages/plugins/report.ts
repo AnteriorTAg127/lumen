@@ -306,8 +306,9 @@ function pluginReportSections(input: PluginReportInput, heading: SectionHeading)
       '',
       `${heading} 最近一次崩溃`,
       '',
-      `- ${kind} · ${plugin.lastCrash.at}`,
+      `- ${kind} · \`${plugin.lastCrash.op}\` · ${plugin.lastCrash.at}`,
       `- ${oneLine(plugin.lastCrash.detail)}`,
+      ...(plugin.lastCrash.argsPreview ? [`- 参数：\`${oneLine(plugin.lastCrash.argsPreview)}\``] : []),
     );
   }
 

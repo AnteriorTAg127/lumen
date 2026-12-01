@@ -213,17 +213,19 @@ impl LoadedPlugin {
         self.last_failure.lock().clone()
     }
 
-    fn note_failure(&self, kind: &str, detail: String) {
+    fn note_failure(&self, kind: &str, op: &str, detail: String, args: Option<&Value>) {
         *self.last_failure.lock() = Some(lumen_core::models::PluginCrash {
             at: lumen_core::time::now_iso(),
             kind: kind.to_string(),
+            op: op.to_string(),
             detail,
+            args_preview: args.map(summarize_args),
         });
     }
 
     /// 记下 panic 的说明并把这个实例标成不可用（宿主侧 `invoke_on_thread` 调用）。
-    pub(crate) fn mark_broken(&self, detail: String) {
-        self.note_failure("panic", detail.clone());
+    pub(crate) fn mark_broken(&self, detail: String, op: &str, args: Option<&Value>) {
+        self.note_failure("panic", op, detail.clone(), args);
         *self.broken_detail.lock() = Some(detail);
         self.broken
             .store(true, std::sync::atomic::Ordering::Release);
@@ -304,7 +306,7 @@ impl LoadedPlugin {
                 &mut instance.store,
                 (op_ptr, op.len() as i32, args_ptr, args_bytes.len() as i32),
             )
-            .map_err(|e| self.exec_error(tool, e))?;
+            .map_err(|e| self.exec_error(tool, Some(args), e))?;
 
         let packed = packed as u64;
         let ptr = (packed >> 32) as u32 as usize;
@@ -357,7 +359,7 @@ impl LoadedPlugin {
         let ptr = instance
             .alloc
             .call(&mut instance.store, len)
-            .map_err(|e| self.exec_error("lumen_alloc", e))?;
+            .map_err(|e| self.exec_error("lumen_alloc", None, e))?;
         if ptr < 0 {
             return Err(Error::tool(format!(
                 "插件 `{}` 的 `lumen_alloc({len})` 返回非法指针 {ptr}（guest 内存不足？）",
@@ -384,7 +386,7 @@ impl LoadedPlugin {
     /// 插件 `unreachable`（Rust 里 `panic!`/`abort` 编译出来的那条）会被报成
     /// 「执行失败」且看不出是自己主动挂的，越界写内存也一样。现在按
     /// [`wasmi::Error::as_trap_code`] 分类，trap 码一并留在文案里，方便按码查。
-    fn exec_error(&self, tool: &str, err: wasmi::Error) -> Error {
+    fn exec_error(&self, tool: &str, args: Option<&Value>, err: wasmi::Error) -> Error {
         let text = err.to_string();
         let trap = err.as_trap_code();
         let hint = trap_hint(trap);
@@ -398,10 +400,75 @@ impl LoadedPlugin {
         );
         if trap.is_some() {
             // 只记 trap：普通 Err（插件返回 `{"error": …}`）是它在正常工作。
-            self.note_failure("trap", message.clone());
+            self.note_failure("trap", tool, message.clone(), args);
         }
         Error::tool(message)
     }
+}
+
+/// 参数摘要：给界面和报告看的一行，脱敏后截断。
+///
+/// 崩溃记录会出现在插件页、状态报告，甚至被用户直接转发给别人，所以这里按
+/// 键名抹掉明显的秘密（`api_key` / `token` / `authorization` …），再按值前缀
+/// 抹掉 `sk-` / `ghp_` 这类令牌，最后按**字符**截到 200（不是字节，免得多字节
+/// 字符被切半）。
+fn summarize_args(args: &Value) -> String {
+    fn scrubbed(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (key, value) in map {
+                    let lowered = key.to_ascii_lowercase();
+                    let secret_key = [
+                        "key",
+                        "token",
+                        "secret",
+                        "password",
+                        "credential",
+                        "authorization",
+                        "cookie",
+                        "signature",
+                    ]
+                    .iter()
+                    .any(|needle| lowered.contains(needle));
+                    out.insert(
+                        key.clone(),
+                        if secret_key {
+                            Value::String("••••".to_string())
+                        } else {
+                            scrubbed(value)
+                        },
+                    );
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => Value::Array(items.iter().map(scrubbed).collect()),
+            Value::String(text) => {
+                let lowered = text.to_ascii_lowercase();
+                if ["sk-", "sk_live_", "ghp_", "gho_", "xoxb-"]
+                    .iter()
+                    .any(|prefix| lowered.starts_with(prefix))
+                {
+                    Value::String("••••".to_string())
+                } else {
+                    value.clone()
+                }
+            }
+            other => other.clone(),
+        }
+    }
+
+    let compact = scrubbed(args).to_string();
+    summarize_text(&compact, 200)
+}
+
+/// 按字符截断并补「…（共 N 字符）」。
+fn summarize_text(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(limit).collect();
+    format!("{head}…（共 {} 字符）", text.chars().count())
 }
 
 /// trap 码 → 一句人话（空串 = 不是 trap，按普通错误报）。
@@ -548,5 +615,36 @@ mod trap_tests {
     #[test]
     fn non_trap_errors_have_no_hint() {
         assert_eq!(trap_hint(None), "");
+    }
+}
+
+#[cfg(test)]
+mod summarize_tests {
+    use super::{summarize_args, summarize_text};
+    use serde_json::json;
+
+    #[test]
+    fn args_preview_redacts_secret_keys_and_tokens() {
+        let args = json!({
+            "path": "notes/a.md",
+            "api_key": "whatever",
+            "nested": {"Authorization": "Bearer abc", "count": 3},
+            "plain": "sk-live-abcdef123456",
+        });
+        let text = summarize_args(&args);
+        assert!(text.contains("notes/a.md"), "{text}");
+        assert!(text.contains("••••"), "{text}");
+        assert!(!text.contains("whatever"), "{text}");
+        assert!(!text.contains("Bearer abc"), "{text}");
+        assert!(!text.contains("sk-live-abcdef123456"), "{text}");
+        assert!(text.contains("\"count\":3"), "{text}");
+    }
+
+    #[test]
+    fn long_args_are_cut_by_characters_not_bytes() {
+        let text = summarize_text(&"中".repeat(260), 200);
+        assert!(text.starts_with(&"中".repeat(200)), "{text}");
+        assert!(text.ends_with("共 260 字符）"), "{text}");
+        assert_eq!(summarize_text(&"中".repeat(200), 200).chars().count(), 200);
     }
 }

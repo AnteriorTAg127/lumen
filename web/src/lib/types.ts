@@ -160,7 +160,7 @@ export interface PluginInfo {
    *
    * 只在内存里：重载插件或重启进程就清空——旧崩溃不该在修好之后还挂在清单上。
    */
-  lastCrash?: { at: string; kind: 'trap' | 'panic'; detail: string };
+  lastCrash?: { at: string; kind: 'trap' | 'panic'; op: string; detail: string; argsPreview?: string };
 }
 
 /**
@@ -1185,6 +1185,40 @@ export interface DiscoverModelsResult { providerId: string | null; count: number
 /** 拉取模型列表的请求体：可覆盖基址与密钥，便于「还没保存」时先看清单。 */
 export interface DiscoverModelsInput { kind?: ProviderKind; name?: string; baseUrl?: string; apiKey?: string }
 export interface ApprovalResult { ok: boolean; resolved: boolean; id: string; decision: ApprovalDecision; note: string | null }
+
+/**
+ * 收件箱里的一条：工具审批或插件页面动作。
+ *
+ * 两种来源原本在两个页面各自排队，这里统一成一行——`source` 决定按钮该往哪发，
+ * 但界面不用自己拼端点：`resolve` 里就是后端算好的「方法 + 路径」。
+ */
+export interface InboxItem {
+  source: 'tool' | 'page';
+  /** 工具审批是 `ApprovalRequest.id`；页面动作是一次性确认号。 */
+  id: string;
+  /** 工具审批：`工具名 · reason`；页面动作：`插件页面动作：{page}`。 */
+  title: string;
+  /** `工具名` 或 `插件:工具`。 */
+  subject: string;
+  sessionId: string | null;
+  /** 会话被删掉或本来就没带，就回 null。 */
+  sessionTitle: string | null;
+  createdAt: IsoUtc;
+  /** 页面动作才有寿命；工具审批没有到期时间，是 null。 */
+  expiresAt: IsoUtc | null;
+  /** 距离作废还有多久（毫秒）；null 表示不自动过期。 */
+  remainingMs: number | null;
+  /** 参数摘要：已脱敏、最多 200 字符（密钥是 `••••`）。 */
+  detail: string;
+  /** `POST /api/...`，两种来源各是各的端点；工具审批靠 body 的 `decision` 区分。 */
+  resolve: { confirm: string; deny: string };
+}
+
+/** `GET /api/approvals/inbox`：按 `createdAt` 升序，`counts` 按来源分开数。 */
+export interface InboxResponse {
+  items: InboxItem[];
+  counts: { tool: number; page: number };
+}
 export interface MessageDeletion { ok: boolean; deleted: number; fromSeq: number }
 export interface CancelResult { ok: boolean; cancelled: boolean }
 
