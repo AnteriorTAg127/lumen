@@ -7,6 +7,7 @@ pub mod chat;
 pub mod context;
 pub mod devices;
 pub mod diagnostics;
+pub mod doctor;
 pub mod files;
 pub mod health;
 pub mod knowledge;
@@ -44,6 +45,7 @@ pub fn protected_router() -> Router<Arc<AppState>> {
     Router::new()
         .merge(health::meta_router())
         .merge(diagnostics::router())
+        .merge(doctor::router())
         .merge(providers::router())
         .merge(personas::router())
         .merge(sessions::router())

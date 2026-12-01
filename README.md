@@ -101,13 +101,14 @@ sdk/ 插件 SDK（wasm32）   web/ React SPA   plugins/ 示例插件 crate   des
 | 命令 | 作用 |
 | --- | --- |
 | `scripts/dev.sh` | 缺 `web/dist` 时先构建前端，然后 `cargo run -p lumen-server`；`--no-web` 跳过前端 |
-| `scripts/smoke.sh` | 临时数据目录起真二进制，跑 **363 项**端到端断言（`BIN=… PORT=… bash scripts/smoke.sh`） |
-| `scripts/e2e-web.sh` | 真浏览器 e2e：headless Chromium 走 **35 页 / 330 项** DOM 断言，需本机 chromium（`CHROME_BIN` 可指定），默认不联网 |
+| `scripts/smoke.sh` | 临时数据目录起真二进制，跑 **364 项**端到端断言（`BIN=… PORT=… bash scripts/smoke.sh`） |
+| `scripts/e2e-web.sh` | 真浏览器 e2e：headless Chromium 走 **35 页 / 331 项** DOM 断言，需本机 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/build-plugins.sh [name]` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`，中间产物收在 `target/plugins-wasm/` 再按清单拷回 |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
 | `scripts/target-budget.sh` | 构建目录守卫：报告 `target/` 分项体积，`--enforce` 按预算回收（`target/release` 永不删） |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、会话列表、检索、RSS，产出 Markdown 表到 `docs/bench.md` |
 | `lumen plugin …` | 插件 `list` / `install` / `verify` / `index` / `deps` / `graph` / `logs` / `grant`，与服务同一张表，不启服务也能用 |
+| `lumen doctor [--json]` | 体检：十项检查一次问清「现在为什么不对劲」，与服务端 `GET /api/doctor` 同一份报告；没有 fail 退出 0，可进 CI |
 | `cargo test --workspace` | 质量门禁：**637 passed**（CI 七个 job 全绿）；另有 `fmt --check`、`clippy -D warnings`、`tsc --noEmit`、openapi **210 ops / 171 paths** |
 | `git config core.hooksPath .githooks` | 每个新克隆都要跑一次：启用提交前的高熵字符串扫描（`scripts/check-secrets.sh`） |
 

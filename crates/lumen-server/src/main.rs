@@ -24,6 +24,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tracing_subscriber::EnvFilter;
 
 mod audit_cli;
+mod doctor_cli;
 mod instance;
 mod pair_cli;
 mod plugin_cli;
@@ -102,6 +103,8 @@ enum Command {
     },
     /// 审批日志：工具审批与插件授权合在一起的只读账本
     Audit(audit_cli::AuditCli),
+    /// 体检：十项检查一次问清「现在为什么不对劲」（只读，不启服务）
+    Doctor(doctor_cli::DoctorCli),
 }
 
 fn main() -> ExitCode {
@@ -125,6 +128,10 @@ fn main() -> ExitCode {
         Some(Command::Audit(args)) => {
             let data_dir = cli.data_dir.clone();
             return ExitCode::from(audit_cli::run(args, data_dir) as u8);
+        }
+        Some(Command::Doctor(args)) => {
+            let data_dir = cli.data_dir.clone();
+            return ExitCode::from(doctor_cli::run(args, data_dir) as u8);
         }
         Some(Command::Serve) | None => {}
     }

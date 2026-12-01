@@ -2852,6 +2852,59 @@ interface AttemptRecord extends Timestamped {
 | `POST /api/maintenance/purge` | 200 | `{"traces":0,"inflight":0,"health":0}` |
 | `POST /api/maintenance/recover` | 200 | `{"traces":0,"inflight":0,"health":0}` |
 
+## 体检（Doctor）
+
+`GET /api/doctor` 需要令牌，只读。它不是「实例整体怎么样」的另一个版本（那是 `GET /api/diagnostics`：体积大、逐项脱敏的诊断包），而是回答**「现在为什么不对劲」**：固定十项检查，每项一句结论 + 一条可复制的 hint。CLI 的 `lumen doctor [--json]` 打的是**同一个函数产出的同一份报告**（`crates/lumen-api/src/routes/doctor.rs::report`），所以页面上看到什么、命令行就打印什么。
+
+```json
+{"checks":[{"id":"data-dir","level":"ok","title":"数据目录可写","detail":"写入并删除探针文件成功","hint":"数据目录可写，不用做什么。","facts":{"dir":"…","exists":true,"removed":true}}],"summary":{"ok":9,"warn":1,"fail":0},"generatedAt":"2026-12-01T04:01:27Z","version":"0.55.0"}
+```
+
+`summary` 三项相加恒等于 `checks.len()`；`checks` 顺序固定为下表顺序，`id` 是契约（可以按 id 做断言、做前端折叠），`title/detail/hint` 是给人看的，允许改文案。
+
+### 等级语义（写死的三条）
+
+| level | 含义 | 例子 |
+| --- | --- | --- |
+| `fail` | 现在就坏了，用户已经在受损 | 数据目录写不进；`PRAGMA user_version` 与程序 `SCHEMA_VERSION` 不符；有插件加载 panic |
+| `warn` | 能用，但有坑 | 插件申请了 `http` 却未授权；WAL 涨到几百 MB；没做过备份；代理配了但没生效 |
+| `ok` | 没事 | 探针写入成功、锁心跳新鲜、库版本自洽 |
+
+**不许**把 warn 当 fail 用（用户没在受损），也**不许**为了页面好看把 warn 压成 ok（坑还在）。
+
+### 十项检查
+
+| id | 结论来自 | `facts` 关键字段 |
+| --- | --- | --- |
+| `data-dir` | 往 `<dataDir>` 写 `.doctor-<pid>-<nanos>.tmp` 再删掉 | `dir`,`exists`,`removed` |
+| `instance-lock` | 解析 `<dataDir>/lumen.lock`：pid 是不是本进程 / 进程是否还在 / 心跳是否 <5 分钟 | `holderPid`,`holderAlive`,`heldByThisProcess`,`heartbeatAt`,`heartbeatAgeSecs` |
+| `database` | `PRAGMA user_version` 对 `SCHEMA_VERSION`、`PRAGMA quick_check`、WAL 体积 | `schemaVersion`,`expectedSchemaVersion`,`quickCheck`,`walBytes` |
+| `plugins` | 库里那份 `plugins.status`（**不重扫**）：`blocked` / `error` / `last_crash` / 缺依赖，每类最多列 5 条 | `installed`,`loaded`,`blocked[]`,`error[]`,`disabled[]`,`crashes[]`,`missingDependencies[]` |
+| `plugin-grants` | 清单声明了 `http` 但库里没有任何授权记录（读 `list_grants`，不触发自动授权） | `httpRequested`,`httpGranted[]`,`httpPending[]` |
+| `providers` | 启用中的 chat 提供商、空 `apiKey`、`http://` 明文 baseURL、默认 id 是否真存在 | `providers`,`chatProviders`,`missingApiKey[]`,`insecureBaseUrl[]`,`defaultProviderId`,`defaultProviderUsable` |
+| `network` | 只报配置：`usesProxy`、显式代理、环境变量代理（**不探网**） | `proxy`,`usesProxy`,`envProxy`,`description` |
+| `disk` | `dataDir` / `lumen.db` / `workspace/` 的体积（>2 GiB 给 warn），**不量 `target/`** | `dataDirBytes`,`databaseBytes`,`workspaceBytes` |
+| `backup` | `<dataDir>/exports/` 下的 bundle，最近一份是否 ≤7 天 | `exports`,`bundles`,`latest`,`latestAgeDays` |
+| `upgrade` | `plugins.autoUpgrade`：开着 + `trustRequired` + 没有任何信任公钥 = 这个策略装不了任何东西 | `enabled`,`channel`,`trustRequired`,`trustedKeys` |
+
+### 它刻意不做的事
+
+- **不做出网探测**：`network` 只报配置，要真连通性走 `POST /api/network/test`（hint 直接指过去）。doctor 是给人贴进工单的，不能因为一条代理挂了就卡十秒。
+- **不扫描插件目录**：扫描会改写 `plugins.status`，体检不该改被体检的东西；状态取库里的现值（`blocked`/`error` 仍是扫描时的结论）。
+- **不改存储层**：只有 `PRAGMA` 与现成的 `Store` 方法（`app_settings` / `list_plugins` / `list_grants` / `call`）。读授权用 `list_grants` 而不是 `grant_view`——后者会顺手写授权记录。
+- 唯一的写操作是 `data-dir` 的探针文件（写完立刻删）——「可写」只能这么验，它也是唯一一项必须落到磁盘上的检查。
+- 不包含：`/api/network/test` 式的连通性探测、日志尾部、正在跑的任务列表、用量与计费、插件市场可达性。这些各自有专门的入口，塞进体检会让它从「一眼看结论」变成「再读一份诊断包」。
+
+### CLI
+
+```bash
+lumen doctor          # 人读表：[ok]/[warn]/[fail] + 标题 + detail，warn/fail 下面缩进打 hint
+lumen doctor --json   # 原始 JSON，与 GET /api/doctor 逐字段一致
+lumen --data-dir /tmp/lumen-check doctor   # 体检别的数据目录（与服务同规则解析）
+```
+
+退出码：`0` = 没有 fail（有 warn 也算过，便于放进 CI/健康脚本）；`1` = 至少一项 fail，或体检本身跑不起来。CLI 与端点同源，唯一区别是 CLI 会先按设置摆一次出网客户端（`lumen_llm::net::configure`），否则 `network` 项看到的永远是默认直连。
+
 ## 运行诊断（Diagnostics）
 
 `GET /api/diagnostics` 需要令牌。一次返回"这台实例现在怎么样"，同时**也是一份可交付的诊断包**：前端「审批日志」页的「导出诊断包」按钮就是把它原样存成 `lumen-diagnostics-<日期>.json` 交给维护者。体积统计会遍历数据目录，别高频轮询（≥30 秒或手动触发）。
