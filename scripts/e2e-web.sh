@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走三十四个页面做 DOM 断言。
+# Lumen 真实浏览器端到端：临时实例 + 种子数据 + headless Chromium 走三十六个页面做 DOM 断言。
 #
 # 用法：
 #   bash scripts/e2e-web.sh
@@ -791,7 +791,7 @@ CMD_SID=$(curl -fsS -X POST "$BASE/sessions" -H 'content-type: application/json'
 printf '\n\033[1m播种：通过 %d 项，失败 %d 项\033[0m\n' "$PASS" "$FAIL"
 
 # ---------- 浏览器 ----------
-say "真实浏览器：三十四个页面"
+say "真实浏览器：三十六个页面"
 CHROME_ARGS=(--base "$BASE_URL" --out "$OUT" --market-repo "$MARKET_REPO" --market-url "$MARKET_URL"
   --trusted-key "$MARKET_PUB" --foreign-key "$FOREIGN_PUB" --cmd-session "$CMD_SID"
   --page-plugin pagedemo --warn-plugin warndemo)

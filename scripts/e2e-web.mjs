@@ -427,7 +427,7 @@ async function clickWithScript(cdp, script) {
   return { ok: true, spot };
 }
 
-// ---------- 三十四个页面的断言 ----------
+// ---------- 三十六个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
 // 需要 CDP 事件（下载、文件选择器）或真实交互的页面另带 after({ cdp, downloads })，返回额外断言。
 
@@ -1081,6 +1081,40 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       }
       return checks;
     },
+  },
+  {
+    // 跨插件日志聚合：四张计数卡 + 按插件 tally + 合并表；空态也要能看清「是被筛挡住了还是真没有」。
+    key: 'logs-page',
+    path: '/logs',
+    title: '插件日志 · 跨插件聚合',
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      add('侧栏有「插件日志」且当前页高亮',
+        [...document.querySelectorAll('.side-link')].some(node => clean(node).includes('插件日志') && node.getAttribute('aria-current') === 'page'));
+      const cards = [...document.querySelectorAll('.logs-cards .logs-card')];
+      add('四张级别计数卡都在', cards.length === 4, 'cards=' + cards.length);
+      if (cards.length === 4) {
+        const labels = cards.map(clean).join('|');
+        add('计数卡覆盖 debug/info/warn/error', ['debug', 'info', 'warn', 'error'].every(word => labels.toLowerCase().includes(word)), labels.slice(0, 90));
+      }
+      // 等级与时间都是同一排 chip（中间有 .logs-chip-sep 分隔），不是 <select>：
+      // 5 档阈值（全部级别 / ≥debug / ≥info / ≥warn / 仅 error）+ 4 档时间窗。
+      const chips = [...document.querySelectorAll('.logs-filters .logs-chip')];
+      const chipText = chips.map(clean).join('|');
+      add('聚合页有等级阈值 chip 五档',
+        ['全部级别', '≥ debug', '≥ info', '≥ warn', '仅 error'].every(word => chipText.includes(word)),
+        chipText.slice(0, 120));
+      add('聚合页有时间范围 chip 四档',
+        ['1 小时', '24 小时', '7 天'].every(word => chipText.includes(word)) && chips.length >= 8,
+        'chips=' + chips.length);
+      const table = document.querySelector('.logs-table');
+      const empty = document.querySelector('.logs-empty');
+      add('要么给表要么给明确空态', !!table || !!empty, table ? 'table' : (empty ? clean(empty).slice(0, 60) : 'neither'));
+      return { checks };
+    })()`,
   },
   {
     // 运行时证据：台账（内存累计 + 按天留存）与钩子调用记录。这三块都是 0.46/0.47 新增的，
