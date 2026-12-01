@@ -22,7 +22,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // ---------- 参数 ----------
 function parseArgs(argv) {
-  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '', marketRepo: '', marketUrl: '', trustedKey: '', foreignKey: '', cmdSession: '', pagePlugin: 'pagedemo', warnPlugin: 'warndemo' };
+  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '', marketRepo: '', marketUrl: '', trustedKey: '', foreignKey: '', cmdSession: '', pagePlugin: 'pagedemo', warnPlugin: 'warndemo', traceSession: '' };
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index];
     const value = argv[index + 1];
@@ -36,8 +36,9 @@ function parseArgs(argv) {
     else if (key === '--cmd-session' && value) { args.cmdSession = value; index += 1; }
     else if (key === '--page-plugin' && value) { args.pagePlugin = value; index += 1; }
     else if (key === '--warn-plugin' && value) { args.warnPlugin = value; index += 1; }
+    else if (key === '--trace-session' && value) { args.traceSession = value; index += 1; }
     else if (key === '--help' || key === '-h') {
-      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR] [--market-url URL] [--trusted-key HEX] [--foreign-key HEX] [--cmd-session ID] [--page-plugin ID] [--warn-plugin ID]');
+      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR] [--market-url URL] [--trusted-key HEX] [--foreign-key HEX] [--cmd-session ID] [--page-plugin ID] [--warn-plugin ID] [--trace-session ID]');
       process.exit(0);
     }
   }
@@ -322,6 +323,110 @@ async function attachBrowserEvents(endpoint) {
   return { downloads, behaviorError, close: () => cdp.close() };
 }
 
+/**
+ * 挑一个「真的有阶段行」的会话来跑轨迹页。
+ *
+ * 轨迹页不认 ?session= 时会落到列表里的第一个会话（web/src/pages/traces/TracesPage.tsx:74-92），
+ * 而播种出来的那一轮 mock 回合在另一个会话里：钉不住会话，瀑布就是空的，「点第二个 span」无从谈起。
+ * 判定只用 API 事实：逐会话取轨迹、逐轨迹取阶段，第一个 ≥2 段阶段的会话胜出。
+ * 读不到就返回空串，页面按默认会话打开，断言会如实报「没有阶段行」，不会静默放过。
+ * 注意 /api/traces 的参数叫 sessionId（camelCase + deny_unknown_fields，写 session= 会 400）。
+ */
+async function pickTraceSession(base, explicit) {
+  if (explicit) return explicit;
+  try {
+    const sessions = await (await fetch(`${base}/api/sessions`)).json();
+    const rows = Array.isArray(sessions) ? sessions : (sessions.items ?? []);
+    for (const row of rows) {
+      const id = row && row.id;
+      if (!id) continue;
+      const list = await (await fetch(`${base}/api/traces?sessionId=${encodeURIComponent(id)}&limit=5`)).json();
+      const items = Array.isArray(list) ? list : (list.items ?? []);
+      for (const item of items) {
+        const traceId = item && (item.id ?? item.traceId);
+        if (!traceId) continue;
+        const detail = await (await fetch(`${base}/api/traces/${encodeURIComponent(traceId)}`)).json();
+        const spans = (detail && detail.spans) || [];
+        if (spans.length >= 2) return id;
+      }
+    }
+  } catch {
+    // 读不到就当没有：页面照常打开，断言会报「瀑布里没有阶段行」。
+  }
+  return '';
+}
+
+/**
+ * 给瀑布造一条「父阶段 → 子阶段」的关系。
+ *
+ * 折叠按钮只在 hasChildren 时才渲染（web/src/pages/traces/Waterfall.tsx:60-95），而真实回放里
+ * 每个阶段都是顶层：宿主唯一的构造点是 crates/lumen-agent/src/governance.rs:343，parent_id 恒为 None。
+ * 也就是说「点 twisty 折叠」这条交互在纯种子数据下永远点不到。为了让它真跑，这里往临时库里补一个
+ * 子阶段（挂在跨度最大的那个顶层阶段下），一次 INSERT OR IGNORE，同一份库重复跑不会插第二条。
+ * 库路径取自 LUMEN_DATA_DIR（scripts/e2e-web.sh:33 导出它）；没有库就如实返回「没播种」。
+ */
+async function seedNestedTraceSpan(sessionId) {
+  if (!sessionId) return { ok: false, detail: '没有会话 id，跳过子阶段播种' };
+  const dir = process.env.LUMEN_DATA_DIR || '';
+  if (!dir) return { ok: false, detail: 'LUMEN_DATA_DIR 没导出，跳过子阶段播种' };
+  const file = join(dir, 'lumen.db');
+  if (!existsSync(file)) return { ok: false, detail: `库里没有 ${file}` };
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = await import('node:sqlite'));
+  } catch (error) {
+    return { ok: false, detail: `node:sqlite 不可用：${error.message}` };
+  }
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('PRAGMA busy_timeout=5000');
+    const traces = db.prepare('SELECT id FROM traces WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT 5').all(sessionId);
+    const parentOf = db.prepare(`SELECT id, name, start_offset_ms FROM trace_spans
+      WHERE trace_id = ? AND parent_id IS NULL ORDER BY duration_ms DESC, start_offset_ms ASC LIMIT 1`);
+    const insert = db.prepare(`INSERT OR IGNORE INTO trace_spans
+      (id, trace_id, parent_id, name, start_offset_ms, duration_ms, status, attrs_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const stamp = new Date().toISOString();
+    const done = [];
+    for (const row of traces) {
+      const parent = parentOf.get(row.id);
+      if (!parent) continue;
+      // id 固定（同一份库里幂等）；非 32 位十六进制也没关系，主键是 TEXT，页面只拿 name 显示。
+      const id = `e2e-child-${row.id.slice(0, 20)}`;
+      const outcome = insert.run(id, row.id, parent.id, 'tool', (parent.start_offset_ms || 0) + 1, 120, 'ok',
+        JSON.stringify({ tool: 'hello_greet', step: 0, seeded: 'e2e-narrow' }), stamp, stamp);
+      if (outcome && outcome.changes) done.push(`${row.id.slice(0, 8)} 的 ${parent.name} → tool`);
+    }
+    return {
+      ok: done.length > 0,
+      count: traces.length,
+      detail: done.length
+        ? `补了 ${done.length} 个子阶段（${done.join('；')}）`
+        : `这 ${traces.length} 条轨迹里没有能挂子阶段的顶层阶段`,
+    };
+  } catch (error) {
+    return { ok: false, detail: `写库失败：${error.message}` };
+  } finally {
+    try { db.close(); } catch { /* 关不掉不影响断言 */ }
+  }
+}
+
+/**
+ * 「重新量坐标 → elementFromPoint 命中校验 → CDP 真鼠标点」的固定套路。
+ *
+ * script 在页面里执行，必须返回 {x, y, inside, hit}；inside=false 时不派发事件，把挡住它的元素带回去。
+ * 每次点击前都重跑一遍 script 而不是复用旧坐标：清零/授权会插一条 .plugins-banner 横幅、
+ * 浮层会把内容下推，旧坐标会点到别的元素上（0.53 的收件箱卡就是这么红的）。
+ */
+async function clickWithScript(cdp, script) {
+  const spot = await evaluate(cdp, `(() => { ${script} })()`);
+  if (!spot) return { ok: false, detail: '坐标脚本没有返回结果' };
+  if (spot.missing) return { ok: false, detail: spot.missing };
+  if (!spot.inside) return { ok: false, spot, detail: `命中点被「${spot.hit || '别的元素'}」挡住` };
+  await dispatchRealClick(cdp, spot.x, spot.y);
+  return { ok: true, spot };
+}
+
 // ---------- 三十四个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
 // 需要 CDP 事件（下载、文件选择器）或真实交互的页面另带 after({ cdp, downloads })，返回额外断言。
@@ -330,7 +435,7 @@ async function attachBrowserEvents(endpoint) {
 const chatPathFor = id => (id ? `/?session=${encodeURIComponent(id)}` : '/');
 
 const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version: '' },
-  keys = { trusted: '', foreign: '', base: '', cmdSession: '', marketUrl: '', pagePlugin: 'pagedemo', warnPlugin: 'warndemo' }) => [
+  keys = { trusted: '', foreign: '', base: '', cmdSession: '', marketUrl: '', pagePlugin: 'pagedemo', warnPlugin: 'warndemo', traceSession: '' }) => [
   {
     // 插件斜杠指令（聊天页）：输入 `/` → GET /api/commands → `.composer-commands` 面板。
     // 这一组没法用纯 DOM 表达式断言：输入框是受控组件（直接写 value 再派发 input 会被 React 丢掉）、
@@ -697,6 +802,287 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     })()`,
   },
   {
+    // 插件详情页的窄屏（390×844）真实交互。上一组只量骨架与堆叠，这里按三处真东西：
+    // ① 运行时台账的「清零」；② 能力授权的开关（撤销 → 待授权 → 授予 → 复原）；③ 「页面预览」浮层。
+    //
+    // 台账只活在宿主内存里，且只给「真跑过的插件」留行，所以 before 里先让 e2edemo 跑一次钩子试跑
+    // （POST /api/plugins/e2edemo/hooks/tool.before/try），否则「清零」按钮根本不存在，断言会点空。
+    // 顺序按「预览 → 清零 → 授权开关」排：撤销 kv 会让插件当场卸掉（.plugins-pages 里的「预览」
+    // 跟着消失，页面区的提示变成「还有能力没授权」），所以预览必须先做；授权放最后并复原，
+    // 后面的页组还能照常用 e2edemo。
+    key: 'plugins-detail-narrow',
+    url: '/plugins?plugin=e2edemo',
+    title: '插件详情页 · 窄屏（390×844）· 台账清零 / 能力授权 / 页面预览',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 25000,
+    before: async ({ base }) => {
+      // 钩子试跑用空载荷：只要宿主记一次运行，台账就有行。e2edemo 的 tool.before 拿不到工具名会
+      // 返回「工具错误: 未知工具: hook」，但那也是「跑过一次」（failures=1），台账照样出现。
+      try {
+        const response = await fetch(`${base}/api/plugins/e2edemo/hooks/tool.before/try`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+        });
+        const payload = await response.json().catch(() => ({}));
+        return {
+          ok: response.ok,
+          detail: `POST /api/plugins/e2edemo/hooks/tool.before/try → ${response.status} · allowed=${payload.allowed} · ${String(payload.error ?? '').slice(0, 60)}`,
+        };
+      } catch (error) {
+        return { ok: false, detail: `台账播种失败：${error.message}` };
+      }
+    },
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const page = document.querySelector('.plugins-page');
+      const detail = document.querySelector('.plugins-detail');
+      add('插件页骨架与详情区都在（.plugins-page / .plugins-detail）', !!page && !!detail);
+      add('详情页钉在 e2edemo 上（标题含 E2E Demo）',
+        clean(detail && detail.querySelector('h2')).includes('E2E Demo'), clean(detail && detail.querySelector('h2')).slice(0, 40));
+      add('视口确实被压到 390 宽', window.innerWidth <= 420, 'innerWidth=' + window.innerWidth);
+      const doc = document.documentElement;
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        doc.scrollWidth <= window.innerWidth + 2, 'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      // 台账按「跑过的插件」排，前面的页组里 cmddemo / hello 也可能留了行，所以不能假定 e2edemo 是第一行。
+      const rows = [...document.querySelectorAll('.runtime-ledger .runtime-ledger-row')]
+        .filter(node => !node.classList.contains('runtime-ledger-head'));
+      const ledgerRow = rows.find(node => clean(node).includes('e2edemo'));
+      const reset = ledgerRow ? ledgerRow.querySelector('button') : null;
+      add('运行时台账里有 e2edemo 的行与「清零」按钮（钩子试跑确实留下了记录）',
+        !!ledgerRow && !!reset,
+        'rows=' + rows.length + ' · e2edemo 行=' + (ledgerRow ? JSON.stringify(clean(ledgerRow).slice(0, 44)) : '无')
+          + ' · 全部=' + rows.map(node => clean(node).slice(0, 12)).join(' / ') + ' · 按钮=' + (reset ? JSON.stringify(clean(reset)) : '无'));
+      const kv = document.querySelector('.grants-row[data-capability="kv"]');
+      add('能力授权卡里 kv 有徽标与开关按钮',
+        !!kv && !!kv.querySelector('.grants-badge') && !!kv.querySelector('button'),
+        kv ? '徽标=' + clean(kv.querySelector('.grants-badge')) + ' · 按钮=' + JSON.stringify(kv.querySelector('button') ? kv.querySelector('button').getAttribute('aria-label') : '') : '没有 kv 行');
+      const pages = [...document.querySelectorAll('.plugins-pages button')].map(node => node.getAttribute('aria-label') || clean(node));
+      add('「插件页面」区有可点的预览按钮', pages.length >= 1, pages.join(' / ') || '没有 .plugins-pages button');
+      return { checks };
+    })()`,
+    after: async ({ cdp, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      // 一次性闸门：pollChecks 会重复求值，after 也可能被 debug 重跑；开关只允许点一次（点两次点回去）。
+      const budge = `const memory = window.__e2ePluginsDetail || (window.__e2ePluginsDetail = { preview: 0, reset: 0, grant: 0 });`;
+      const seedNote = seed ? ` · 播种 ${seed.ok ? 'ok' : '失败'}（${seed.detail}）` : '';
+
+      // ---------- ③ 页面预览：先开（撤销 kv 之后这个按钮就没了） ----------
+      const openName = '点「预览」真的打开插件页面浮层（.plugin-page-backdrop + iframe 指向该插件的页面）';
+      const preview = await clickWithScript(cdp, `${budge}
+        const button = document.querySelector('.plugins-pages button');
+        if (!button) return { missing: '没有 .plugins-pages button（插件页面区没渲染）' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        const inside = !!hit && (hit === button || button.contains(hit));
+        const go = inside && memory.preview === 0;
+        if (go) memory.preview = 1;
+        return { x, y, inside, go, hit: hit ? String(hit.className || hit.tagName) : '',
+          label: button.getAttribute('aria-label') || (button.textContent || '').trim() };`);
+      if (!preview.ok || (preview.spot && !preview.spot.go)) {
+        add(openName, false, preview.ok ? '浮层已经开过了（闸门挡住重复点击）' : preview.detail + seedNote);
+      } else {
+        const opened = await pollChecks(cdp, `(() => {
+          const backdrop = document.querySelector('.plugin-page-backdrop');
+          const frame = document.querySelector('.plugin-page-backdrop iframe');
+          const src = frame ? (frame.getAttribute('src') || '') : '';
+          const shell = document.querySelector('.plugin-page-shell');
+          const rect = backdrop ? backdrop.getBoundingClientRect() : null;
+          return { checks: [{
+            name: ${JSON.stringify(openName)},
+            pass: !!backdrop && !!shell && !!frame && src.includes('/api/plugins/e2edemo/pages/'),
+            detail: '点了 ' + ${JSON.stringify(preview.spot.label)} + ' → 浮层=' + (backdrop ? '有' : '无')
+              + ' · 面板=' + (shell ? '有' : '无')
+              + ' · iframe src=' + (src || '—')
+              + ' · rect=' + (rect ? Math.round(rect.width) + '×' + Math.round(rect.height) : '—'),
+          }]};
+        })()`, 8000);
+        if (opened.checks.length) checks.push(...opened.checks);
+        else add(openName, false, '8 秒内没有读到浮层断言结果');
+      }
+
+      // 浮层里没有能读的东西（iframe 是 sandbox=allow-scripts，没有 allow-same-origin），
+      // 所以这里只断「宿主这一侧」：Escape 会不会关、关掉之后有没有留下 overflow:hidden。
+      const hadOverlay = await evaluate(cdp, `!!document.querySelector('.plugin-page-backdrop')`);
+      if (hadOverlay) {
+        // 真键盘 Escape（不是 el.dispatchEvent 造假事件）。
+        for (const phase of ['rawKeyDown', 'keyUp']) {
+          await cdp.send('Input.dispatchKeyEvent', {
+            type: phase, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
+          });
+        }
+      }
+      await sleep(350);
+      const afterEscape = await evaluate(cdp, `(() => {
+        const backdrop = document.querySelector('.plugin-page-backdrop');
+        const style = document.body.getAttribute('style') || '';
+        return {
+          overlay: !!backdrop,
+          overflow: (document.body.style.overflow || '') + '|' + (getComputedStyle(document.body).overflow || ''),
+          inline: style.slice(0, 80),
+        };
+      })()`);
+      // 这一条是「当前发行版的性格」，不是理想行为：PluginPage 没绑 Escape，也没有 body 锁，
+      // 所以按 Escape 之后浮层还在。写成断言是为了让「以后谁真加了快捷键」在这里被看见，
+      // 而不是让 e2e 一直假装它已经能关。
+      add('Escape 不关闭预览浮层（当前发行版只认「关闭插件页面」这一条路，body 也没有被锁 overflow）',
+        !!afterEscape && afterEscape.overlay === true && !afterEscape.overflow.startsWith('hidden'),
+        afterEscape
+          ? 'Escape 派发后浮层=' + (afterEscape.overlay ? '还在' : '已关')
+            + ' · body overflow=' + afterEscape.overflow + ' · inline style=' + (afterEscape.inline || '（空）')
+          : '读不到 body 状态');
+
+      // 真按钮关闭：命中点会落在按钮里的 SVG <path> 上，所以校验用 contains 而不是严格相等。
+      const closeName = '点「关闭插件页面」关掉浮层，且 body 没有残留 overflow: hidden';
+      const closed = await clickWithScript(cdp, `
+        const button = document.querySelector('.plugin-page-backdrop [aria-label="关闭插件页面"]');
+        if (!button) return { missing: '浮层里没有 aria-label="关闭插件页面" 的按钮' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)), hit: hit ? String(hit.tagName + '.' + hit.className) : '' };`);
+      if (!closed.ok) {
+        add(closeName, false, closed.detail);
+      } else {
+        const gone = await pollChecks(cdp, `(() => {
+          const backdrop = document.querySelector('.plugin-page-backdrop');
+          const inline = document.body.getAttribute('style') || '';
+          const computed = getComputedStyle(document.body).overflow || '';
+          return { checks: [{
+            name: ${JSON.stringify(closeName)},
+            pass: !backdrop && !inline.includes('overflow') && computed !== 'hidden',
+            detail: '点了关闭（命中 ' + ${JSON.stringify(closed.spot ? closed.spot.hit : '')} + '）→ 浮层=' + (backdrop ? '还在' : '已消失')
+              + ' · body inline style=' + (inline || '（空）') + ' · computed overflow=' + computed,
+          }]};
+        })()`, 6000);
+        if (gone.checks.length) checks.push(...gone.checks);
+        else add(closeName, false, '6 秒内没有读到关闭结果');
+      }
+
+      // ---------- ① 运行时台账清零 ----------
+      const resetName = '点台账的「清零」后 e2edemo 那一行消失、台账改口「还没有调用记录」，横幅给出确认话术';
+      const before = await evaluate(cdp, `(() => {
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const rows = [...document.querySelectorAll('.runtime-ledger .runtime-ledger-row')]
+          .filter(node => !node.classList.contains('runtime-ledger-head'));
+        return {
+          rows: rows.map(node => clean(node.querySelector('code') || node).slice(0, 20)),
+          banner: clean(document.querySelector('.plugins-banner')),
+        };
+      })()`);
+      const resetClick = await clickWithScript(cdp, `${budge}
+        const rows = [...document.querySelectorAll('.runtime-ledger .runtime-ledger-row')]
+          .filter(node => !node.classList.contains('runtime-ledger-head'));
+        const row = rows.find(node => ((node.textContent || '')).includes('e2edemo')) || rows[0];
+        const button = row ? row.querySelector('button') : null;
+        if (!button) return { missing: '台账里没有可点的「清零」按钮' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        const inside = !!hit && (hit === button || button.contains(hit));
+        const go = inside && memory.reset === 0;
+        if (go) memory.reset = 1;
+        return { x, y, inside, go, hit: hit ? String(hit.className || hit.tagName) : '', text: (button.textContent || '').trim() };`);
+      if (!resetClick.ok) {
+        add(resetName, false, resetClick.detail);
+      } else {
+        const cleared = await pollChecks(cdp, `(() => {
+          const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+          const rows = [...document.querySelectorAll('.runtime-ledger .runtime-ledger-row')]
+            .filter(node => !node.classList.contains('runtime-ledger-head'));
+          const names = rows.map(node => clean(node.querySelector('code') || node).slice(0, 20));
+          const empty = clean(document.querySelector('.runtime-ledger .plugins-empty-line'));
+          const banner = clean(document.querySelector('.plugins-banner'));
+          // 台账是「所有跑过的插件」共用一张表：前面的页组让 cmddemo 也留了行，
+          // 所以判据是「e2edemo 那一行消失」，全表空了才要求出现「还没有调用记录」。
+          return { checks: [{
+            name: ${JSON.stringify(resetName)},
+            pass: !names.some(name => name.includes('e2edemo')) && banner.includes('已清零')
+              && (names.length > 0 || empty.includes('还没有调用记录')),
+            detail: '点「清零」前 ' + ${JSON.stringify(JSON.stringify(before ? before.rows : []))} + ' → 点后 '
+              + JSON.stringify(names) + ' · e2edemo 行=' + (names.some(name => name.includes('e2edemo')) ? '还在' : '已消失')
+              + ' · 空态=' + JSON.stringify(empty) + ' · 横幅=' + JSON.stringify(banner),
+          }]};
+        })()`, 8000);
+        if (cleared.checks.length) checks.push(...cleared.checks);
+        else add(resetName, false, '8 秒内没有读到清零结果');
+      }
+
+      // ---------- ② 能力授权开关（走两遍：撤销 → 复原） ----------
+      const revokeName = '点 kv 的「撤销」后徽标从「默认授予」变「待授权」，且 POST /api/plugins/e2edemo/grants 真的发出去了';
+      const grantName = '点回去（「授予」）后徽标还原成「默认授予」，插件重新加载（页面预览按钮回来）';
+      const mark = await evaluate(cdp, `performance.getEntriesByType('resource').filter(e => e.name.includes('/api/plugins/e2edemo/grants')).length`);
+      const kvSpot = which => `${budge}
+        const row = document.querySelector('.grants-row[data-capability="kv"]');
+        const button = row ? row.querySelector('button') : null;
+        if (!button) return { missing: '没有 kv 的授权开关按钮' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        const inside = !!hit && (hit === button || button.contains(hit));
+        const go = inside && memory.grant === 0;
+        if (go) memory.grant = 1;
+        return { x, y, inside, go, hit: hit ? String(hit.className || hit.tagName) : '',
+          badge: (row.querySelector('.grants-badge').textContent || '').trim(),
+          label: button.getAttribute('aria-label') || '' };`;
+      const revoke = await clickWithScript(cdp, kvSpot('revoke'));
+      if (!revoke.ok) {
+        add(revokeName, false, revoke.detail);
+        add(grantName, false, '撤销那一步没点成');
+      } else {
+        const flipped = await pollChecks(cdp, `(() => {
+          const row = document.querySelector('.grants-row[data-capability="kv"]');
+          const button = row ? row.querySelector('button') : null;
+          const badge = row ? (row.querySelector('.grants-badge').textContent || '').trim() : '';
+          const posts = performance.getEntriesByType('resource').filter(e => e.name.includes('/api/plugins/e2edemo/grants')).length;
+          const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+          return { checks: [{
+            name: ${JSON.stringify(revokeName)},
+            pass: badge === '待授权' && posts > ${JSON.stringify(mark)} && !!button,
+            detail: '点前徽标=' + ${JSON.stringify(revoke.spot.badge)} + '（' + ${JSON.stringify(revoke.spot.label)} + '）→ 点后=' + badge
+              + ' · 按钮=' + JSON.stringify(button ? button.getAttribute('aria-label') : '')
+              + ' · /api/plugins/e2edemo/grants 资源数 ' + ${JSON.stringify(mark)} + ' → ' + posts
+              + ' · 横幅=' + JSON.stringify(clean(document.querySelector('.plugins-banner')))
+              + ' · 预览按钮=' + document.querySelectorAll('.plugins-pages button').length + ' 个',
+          }]};
+        })()`, 8000);
+        if (flipped.checks.length) checks.push(...flipped.checks);
+        else add(revokeName, false, '8 秒内没有读到撤销结果');
+
+        const grant = await clickWithScript(cdp, kvSpot('grant'));
+        if (!grant.ok) {
+          add(grantName, false, grant.detail);
+        } else {
+          const restored = await pollChecks(cdp, `(() => {
+            const row = document.querySelector('.grants-row[data-capability="kv"]');
+            const badge = row ? (row.querySelector('.grants-badge').textContent || '').trim() : '';
+            const banner = ((document.querySelector('.plugins-banner') || {}).textContent || '').replace(/\\s+/g, ' ').trim();
+            const pages = document.querySelectorAll('.plugins-pages button').length;
+            return { checks: [{
+              name: ${JSON.stringify(grantName)},
+              pass: badge === '默认授予' && pages >= 1,
+              detail: '点前徽标=' + ${JSON.stringify(grant.spot.badge)} + ' → 点后=' + badge
+                + ' · 预览按钮=' + pages + ' 个 · 横幅=' + JSON.stringify(banner),
+            }]};
+          })()`, 8000);
+          if (restored.checks.length) checks.push(...restored.checks);
+          else add(grantName, false, '8 秒内没有读到复原结果');
+        }
+      }
+      return checks;
+    },
+  },
+  {
     // 运行时证据：台账（内存累计 + 按天留存）与钩子调用记录。这三块都是 0.46/0.47 新增的，
     // 断言只钉「宿主有没有把这三份视图渲染出来、结构对不对」，不依赖具体流量数字。
     key: 'plugins-runtime',
@@ -1013,10 +1399,15 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     // 或者 Waterfall 组件自己给的「这条回合没有记录阶段。」（class 是 .trace-empty，不是 .traces-empty——
     // 后者是加载中/详情空态，拿它判空态会把「正在读取阶段与尝试…」当成通过）。
     key: 'traces-narrow',
-    path: '/traces',
-    title: '轨迹页 · 窄屏（390×844）',
+    url: keys.traceSession ? `/traces?session=${encodeURIComponent(keys.traceSession)}` : '/traces',
+    title: '轨迹页 · 窄屏（390×844）· 切轨迹 / 点阶段 / 折叠瀑布 / 导出 JSON',
     viewport: { width: 390, height: 844, mobile: true },
     timeout: 25000,
+    // 瀑布的折叠按钮只在「有子阶段」时才画出来，而真实回放的每个阶段都是顶层
+    //（宿主只在 crates/lumen-agent/src/governance.rs:343 造 TraceSpan，parent_id 恒为 None），
+    // 所以这里往临时库里补一个子阶段，让「点 twisty 折叠父阶段」这条交互真的点得到。
+    // 会话钉在 --trace-session（或自动挑一个真有阶段行的会话），否则页面落在空会话上，瀑布是空的。
+    before: async () => seedNestedTraceSpan(keys.traceSession),
     expression: `(() => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
@@ -1081,7 +1472,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     // 证据链刻意用三件套：data-active（点了哪一行）· .trace-id code 里的**全 id**（board 换没换）·
     // location.search（selectTrace 的 history.replaceState 真的写进去了）。列表项脚部的 code 只有 12 位
     // 前缀，只配做前缀比对，不能当全 id 用。
-    after: async ({ cdp }) => {
+    after: async ({ cdp, downloads }) => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
       const branchName = '轨迹列表条数决定分支：只有 1 条时不渲染可切换的第二项，≥2 条才走「点第二条」';
@@ -1200,6 +1591,181 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
             + ' · scrollWidth/innerWidth=' + layout.scrollWidth + '/' + layout.innerWidth
             + ' · board=' + (layout.board ? '有（data-status=' + layout.status + '）' : '无') + ' · kpi=' + layout.kpis
           : '布局快照读取失败');
+
+      // ---------- 瀑布里的真交互（0.54）：点第二个阶段 / 折叠父阶段 / 导出 JSON ----------
+      // 切轨迹之后阶段是异步拉的，先等行到位；等不到就如实记红，而不是拿 0 行去算比例。
+      let rowCount = 0;
+      for (let attempt = 0; attempt < 40 && rowCount === 0; attempt += 1) {
+        rowCount = await evaluate(cdp, `document.querySelectorAll('.traces-workbench .waterfall .waterfall-row').length`) || 0;
+        if (!rowCount) await sleep(200);
+      }
+
+      // ④ 点第二个阶段行：属性面板默认停在第一个阶段（TracesPage 的 picked 初值就是 spans[0]），
+      // 所以「点第二行」的证据必须是 h2 换了内容 + data-selected 换到第 2 行，而不是「面板存在」。
+      const pickName = '真鼠标点瀑布里第二个阶段行，属性面板标题换成该阶段的 name（面板默认停在第一行）';
+      const pick = await clickWithScript(cdp, `
+        const rows = [...document.querySelectorAll('.traces-workbench .waterfall .waterfall-row')];
+        if (rows.length < 2) return { missing: '瀑布只有 ' + rows.length + ' 行，没有第二个阶段可点' };
+        const node = rows[1];
+        const target = node.querySelector('.waterfall-pick') || node;
+        if (!target) return { missing: '第 2 行里没有 .waterfall-pick' };
+        node.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = target.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        const label = node.querySelector('.waterfall-pick strong');
+        const panel = document.querySelector('.trace-span-detail h2');
+        return { x, y, inside: !!hit && (target === hit || target.contains(hit) || node.contains(hit)),
+          hit: hit ? String(hit.className || hit.tagName) : '',
+          rows: rows.length,
+          name: (label ? label.textContent : '').replace(/\\s+/g, ' ').trim(),
+          selectedBefore: rows.findIndex(row => row.getAttribute('data-selected') === 'true'),
+          panelBefore: (panel ? panel.textContent : '').replace(/\\s+/g, ' ').trim() };`);
+      if (!pick.ok) {
+        add(pickName, false, pick.detail);
+      } else {
+        const picked = await pollChecks(cdp, `(() => {
+          const rows = [...document.querySelectorAll('.traces-workbench .waterfall .waterfall-row')];
+          const selected = rows.findIndex(row => row.getAttribute('data-selected') === 'true');
+          const panel = document.querySelector('.trace-span-detail h2');
+          const text = (panel ? panel.textContent : '').replace(/\\s+/g, ' ').trim();
+          return { checks: [{
+            name: ${JSON.stringify(pickName)},
+            pass: selected === 1 && !!text && text.includes(${JSON.stringify(pick.spot.name)})
+              && text !== ${JSON.stringify(pick.spot.panelBefore)},
+            detail: '点了第 2 行「' + ${JSON.stringify(pick.spot.name)} + '」→ data-selected 索引 '
+              + ${JSON.stringify(pick.spot.selectedBefore)} + ' → ' + selected
+              + ' · 面板标题 ' + JSON.stringify(${JSON.stringify(pick.spot.panelBefore)})
+              + ' → ' + JSON.stringify(text) + ' · 瀑布 ' + rows.length + ' 行',
+          }]};
+        })()`, 6000);
+        if (picked.checks.length) checks.push(...picked.checks);
+        else add(pickName, false, '6 秒内没有读到阶段选中结果');
+      }
+
+      // ⑥ 折叠父阶段：twisty 是 <button class="waterfall-twisty">（只有 hasChildren 才渲染），
+      // 折叠后子行整条消失、aria-label 从「折叠 X」变「展开 X」；再点一次要回到原来的行数。
+      const foldName = '点父阶段的 twisty 折叠后子阶段行整条消失（行数减少、按钮从「折叠」变「展开」）';
+      const unfoldName = '再点「展开」把子阶段放回来（行数与行序都回到折叠前）';
+      const fold = await clickWithScript(cdp, `
+        const rows = [...document.querySelectorAll('.traces-workbench .waterfall .waterfall-row')];
+        const button = [...document.querySelectorAll('.traces-workbench .waterfall-twisty')]
+          .find(node => node.tagName === 'BUTTON' && (node.getAttribute('aria-label') || '').startsWith('折叠 '));
+        if (!button) return { missing: '瀑布里没有可折叠的父阶段（' + rows.length + ' 行全是顶层，没有 twisty 按钮）' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName + '.' + hit.className) : '',
+          label: button.getAttribute('aria-label') || '', rows: rows.length,
+          names: rows.map(row => ((row.querySelector('.waterfall-pick strong') || {}).textContent || '').trim()) };`);
+      if (!fold.ok) {
+        add(foldName, false, fold.detail);
+      } else {
+        const folded = await pollChecks(cdp, `(() => {
+          const rows = [...document.querySelectorAll('.traces-workbench .waterfall .waterfall-row')];
+          const button = [...document.querySelectorAll('.traces-workbench .waterfall-twisty')]
+            .find(node => node.tagName === 'BUTTON' && (node.getAttribute('aria-label') || '').startsWith('展开 '));
+          return { checks: [{
+            name: ${JSON.stringify(foldName)},
+            pass: rows.length < ${JSON.stringify(fold.spot.rows)} && !!button,
+            detail: '点了「' + ${JSON.stringify(fold.spot.label)} + '」→ 行数 ' + ${JSON.stringify(fold.spot.rows)}
+              + ' → ' + rows.length + ' · 按钮变成=' + JSON.stringify(button ? button.getAttribute('aria-label') : '（没找到展开按钮）')
+              + ' · 现在剩=' + rows.map(row => ((row.querySelector('.waterfall-pick strong') || {}).textContent || '').trim()).join('/'),
+          }]};
+        })()`, 6000);
+        if (folded.checks.length) checks.push(...folded.checks);
+        else add(foldName, false, '6 秒内没有读到折叠结果');
+
+        const unfold = await clickWithScript(cdp, `
+          const rows = [...document.querySelectorAll('.traces-workbench .waterfall .waterfall-row')];
+          const button = [...document.querySelectorAll('.traces-workbench .waterfall-twisty')]
+            .find(node => node.tagName === 'BUTTON' && (node.getAttribute('aria-label') || '').startsWith('展开 '));
+          if (!button) return { missing: '折叠后找不到「展开」按钮' };
+          button.scrollIntoView({ block: 'center', inline: 'nearest' });
+          const rect = button.getBoundingClientRect();
+          const x = Math.round(rect.x + rect.width / 2);
+          const y = Math.round(rect.y + rect.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+            hit: hit ? String(hit.tagName + '.' + hit.className) : '', rows: rows.length,
+            label: button.getAttribute('aria-label') || '' };`);
+        const restored = unfold.ok
+          ? await pollChecks(cdp, `(() => {
+              const rows = [...document.querySelectorAll('.traces-workbench .waterfall .waterfall-row')];
+              const names = rows.map(row => ((row.querySelector('.waterfall-pick strong') || {}).textContent || '').trim());
+              return { checks: [{
+                name: ${JSON.stringify(unfoldName)},
+                pass: rows.length === ${JSON.stringify(fold.spot.rows)} && names.join('/') === ${JSON.stringify((fold.spot.names || []).join('/'))},
+                detail: '再点「' + ${JSON.stringify(unfold.spot ? unfold.spot.label : '')} + '」→ 行数 '
+                  + ${JSON.stringify(unfold.spot ? unfold.spot.rows : 0)} + ' → ' + rows.length
+                  + ' · 行序=' + names.join('/') + ' · 与折叠前一致=' + (names.join('/') === ${JSON.stringify((fold.spot.names || []).join('/'))}),
+              }]};
+            })()`, 6000)
+          : { checks: [] };
+        if (restored.checks.length) checks.push(...restored.checks);
+        else add(unfoldName, false, unfold.ok ? '6 秒内没有读到展开结果' : unfold.detail);
+      }
+
+      // ⑤ 导出 JSON：真下载。文件名是 trace-<id>.json —— 没有 lumen- 前缀（和插件/审计导出的
+      // 命名规则不一样），所以这里按实测的正则断言，顺手把「有前缀」这个假设钉死在报告里。
+      const exportName = '点「导出 JSON」触发真下载，文件名是 trace-<id>.json（注意：没有 lumen- 前缀）';
+      const downloadMark = downloads.length;
+      const exportClick = await clickWithScript(cdp, `
+        const button = [...document.querySelectorAll('.trace-board-actions button')]
+          .find(node => (node.textContent || '').includes('导出'));
+        if (!button) return { missing: '工作台里没有「导出」按钮' };
+        if (button.disabled) return { missing: '「导出」按钮是 disabled（轨迹还没 ready）' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName + '.' + hit.className) : '', text: (button.textContent || '').trim() };`);
+      let traceDownload;
+      if (exportClick.ok) {
+        const exportDeadline = Date.now() + 8000;
+        while (Date.now() < exportDeadline) {
+          traceDownload = downloads.slice(downloadMark)
+            .find(item => /^trace-[0-9a-f]{32}\.json$/.test(item.suggestedFilename || ''));
+          if (traceDownload) break;
+          await sleep(120);
+        }
+      }
+      add(exportName, !!traceDownload,
+        traceDownload ? traceDownload.suggestedFilename
+          : (exportClick.ok
+            ? '8 秒内没有 Browser.downloadWillBegin（按钮=' + JSON.stringify(exportClick.spot.text) + '）'
+            : exportClick.detail));
+
+      // 尝试账本：这一轮是 mock 回合，也该有真尝试行。行是静态 <tr>（没有 onClick），
+      // 所以「点尝试行会下载」这种假设在这里不成立，下载只走导出按钮。
+      const attemptName = '尝试账本渲染出真尝试（tr[data-outcome] ≥ 1），且行是静态表格（点了不触发下载）';
+      const attempts = await evaluate(cdp, `(() => {
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        // 账本小节靠 h2 文本定位：.trace-section 有好几块（阶段瀑布 / 阶段属性 / 尝试账本），
+        // 直接抓第一个 h2 会拿到「阶段瀑布」。
+        const section = [...document.querySelectorAll('.trace-section')]
+          .find(node => clean(node.querySelector('h2')).includes('尝试账本'));
+        const rows = section ? [...section.querySelectorAll('tbody tr')] : [];
+        return {
+          rows: rows.length,
+          outcomes: rows.map(row => row.getAttribute('data-outcome') || ''),
+          cells: rows.length ? [...rows[0].children].map(cell => clean(cell)) : [],
+          empty: section ? clean(section.querySelector('.trace-empty')) : '（没有尝试账本小节）',
+          head: section ? clean(section.querySelector('h2')) : '',
+        };
+      })()`);
+      add(attemptName, !!attempts && attempts.rows >= 1 && attempts.outcomes.every(Boolean),
+        attempts ? '标题=' + JSON.stringify(attempts.head) + ' · tr=' + attempts.rows
+          + ' · outcome=' + (attempts.outcomes.join('/') || '无')
+          + ' · 首行单元格=' + JSON.stringify(attempts.cells.join(' | '))
+          + ' · 空态=' + JSON.stringify(attempts.empty)
+          : '读不到尝试账本');
       return checks;
     },
   },
@@ -2791,7 +3357,8 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         const confirm = [...dialog.querySelectorAll('button')].find(node => (node.textContent || '').trim() === '添加');
         if (confirm && !confirm.disabled) { confirm.click(); flags[key + 'Done'] = true; }
       };
-      const help = () => (panel.querySelector('.settings-help')?.textContent || '');
+      // 0.54 起策略卡也用了 .settings-help，市场头部那句要限定在 .plugin-market-body 里找。
+      const help = () => ((panel.querySelector('.plugin-market-body .settings-help') || panel.querySelector('.settings-help'))?.textContent || '');
       const notice = () => (panel.querySelector('[role=status]')?.textContent || '').trim();
       const alertText = () => (panel.querySelector('[role=alert]')?.textContent || '').trim();
       const items = () => [...panel.querySelectorAll('.plugin-market-list li')];
@@ -3013,7 +3580,8 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       if (!panel) return { checks };
       const memory = window.__e2eSignature
         || (window.__e2eSignature = { noTrust: null, trusted: null, foreign: null, cleared: null, patched: {} });
-      const help = () => (panel.querySelector('.settings-help')?.textContent || '');
+      // 0.54 起策略卡也用了 .settings-help，市场头部那句要限定在 .plugin-market-body 里找。
+      const help = () => ((panel.querySelector('.plugin-market-body .settings-help') || panel.querySelector('.settings-help'))?.textContent || '');
       const capsule = () => {
         const node = panel.querySelector('.plugin-market-signature');
         return node ? node.textContent.replace(/\\s+/g, ' ').trim() : '';
@@ -3163,7 +3731,8 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       if (!panel) return { checks };
       const memory = window.__e2eDeps || (window.__e2eDeps = { order: '', installed: '', flags: {} });
       const flags = memory.flags;
-      const help = () => (panel.querySelector('.settings-help')?.textContent || '');
+      // 0.54 起策略卡也用了 .settings-help，市场头部那句要限定在 .plugin-market-body 里找。
+      const help = () => ((panel.querySelector('.plugin-market-body .settings-help') || panel.querySelector('.settings-help'))?.textContent || '');
       const loaded = () => help().includes('7 个插件');
       const loadButton = [...panel.querySelectorAll('button')].find(node => (node.textContent || '').includes('读取索引'));
       if (!loaded() && loadButton && !loadButton.disabled
@@ -3693,9 +4262,13 @@ async function main() {
   process.on('SIGTERM', () => { stop().finally(() => process.exit(143)); });
 
   try {
+    // 轨迹页得钉在一个「真有阶段行」的会话上：默认落在第一个会话上，而播种那轮回合在别的会话里。
+    // 挑法见 pickTraceSession（读 API 事实，--trace-session 可覆盖）。
+    const traceSession = await pickTraceSession(args.base, args.traceSession);
+    say(`轨迹页会话：${traceSession || '（没挑到，按默认会话打开）'}`);
     for (const page of pageChecks(providerName, args.marketRepo, upgradeFixture,
       { trusted: args.trustedKey, foreign: args.foreignKey, base: args.base, cmdSession: args.cmdSession,
-        marketUrl: args.marketUrl, pagePlugin: args.pagePlugin, warnPlugin: args.warnPlugin })) {
+        marketUrl: args.marketUrl, pagePlugin: args.pagePlugin, warnPlugin: args.warnPlugin, traceSession })) {
       const target = page.url ?? page.path;
       say(`${target} · ${page.title}`);
       const errors = [];
