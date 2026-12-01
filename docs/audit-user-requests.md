@@ -378,3 +378,27 @@ Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 | 市场定期检查（默认关闭，0–168 小时），只算建议不安装 | 「每天看一眼有没有更新」是需求，但自动装是另一个决定 | 快照只在内存、`/upgrade-plan/last` 只读；改设置 60 秒内生效；doctor 的 `upgrade` 项带上次检查 |
 | 崩溃记录带调用栈（前 8 帧） | 只有一行「index out of bounds」无从下手 | `capture_stack()` 裁掉 panicking/backtrace 帧；`panic_records_a_short_stack` 断言有本帧、≤8 帧、取过一次即清 |
 | e2e 新增 4 条（等级五档、四个时间 chip、无崩溃不出栈） | 控件在但选项缺，聊天里看不出来 | 348 项 / 35 页 |
+
+## 二十九、0.59.0 的复核：最初 13 条需求逐条对着实现点一遍
+
+用户要求「回去看看我每一个输入是什么，以及你是否已经做完了」。这一节不是叙述，而是把 m00001 的 13 条基础需求
+各自对着**真实运行中的实例（7787，0.58.0）**点一遍，附可复现命令。
+
+| # | 需求 | 证据（对着 7787 实测） | 状态 |
+| --- | --- | --- | --- |
+| 1 | 提供商更换 | `GET /api/providers` → 2 个（`mock`、`open_ai`）；`PATCH /api/settings` 改默认 provider/model；会话级 `providerId/modelId` 覆盖 | 完成 |
+| 2 | 工具调用 | `GET /api/tools` → 38 个（内置 + 插件 + MCP/远程动态源）；两阶段写文件、审批三态 | 完成 |
+| 3 | 记忆 | `GET /api/memory` → 19 条；自动抽取按 4 轮/空闲 5 分钟/折叠触发；`upsert_memory_by_content` 合并（Dice ≥ 0.85） | 完成 |
+| 4 | 时间感知 | `GET /api/sessions/{id}/system-prompt` 含时间说明 6405 字符；`<runtime_state>` 每轮注入最后一条用户消息 | 完成 |
+| 5 | Token 速度 | `GET /api/stats?days=7` → `avgTokensPerSec 153.34` | 完成 |
+| 6 | 消费 Token | 同上：`promptTokens 803305 / completionTokens` 见 `byModel`；`costUsd` 与预算告警 | 完成 |
+| 7 | 缓存 Token 查看 + 命中率 | 同上：`cachedTokens 635392`、`cacheHitRate 0.791`；另有 `lifetime` 累计 | 完成 |
+| 8 | 人设 | `GET /api/personas` → 2 个；可在对话页切换并落库 | 完成 |
+| 9 | billion-context 式上下文管理 | `GET /api/sessions/{id}/context` → `tokens.total 5268 / 0.53%`、`autoCompact {threshold 0.72, keepRecent 12}`；`POST /api/sessions/{id}/compact`、`/context/decompress`、`/context/search`、`/blocks` | 完成 |
+| 10 | 会话管理 | `GET /api/sessions` → 8 个；标题/归档/置顶/删除/导出（inbox 与 bundles 见 API.md） | 完成 |
+| 11 | 插件加载（一切皆插件，wasm） | `GET /api/plugins` → `hello loaded 2 tools`；页面动作 `POST /api/plugins/hello/pages/overview/actions/hello_greet` 实测返回 `你好，世界！` | 完成 |
+| 12 | 一套代码跨平台 | `target/x86_64-pc-windows-gnu/release/lumen.exe` 48,008,192 B（`PE32+ x86-64`）；CI 的 windows job 每次真跑 clippy 与测试 | 完成 |
+| 13 | 前端好看、简洁、大气 | `/plugins`、`/models`、`/traces`、`/logs`（0.59）等页面；e2e 覆盖 35 页（含三档窄屏） | 完成 |
+
+结论：13 条全部落地并有真实证据，没有一条停在「设计稿」。仍未做的是**加值项**（不是原始需求的缩减）：
+Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址）、`scope=always` 对页面动作只忽略 + warn。
