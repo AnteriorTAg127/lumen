@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.54.0-q31`，`cargo test --workspace` 721 passed、smoke 363 项、e2e 330 项（35 页），
+版本基线：`v0.54.0-q31`，`cargo test --workspace` 729 passed、smoke 364 项、e2e 331 项（35 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -341,3 +341,12 @@ Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 | 依赖被挡住时下游标 `blocked` 而不是 `skip` | 它本来就该升，只此刻升不了；标 skip 会让人以为不用管 | `blocked_dependency_cascades_to_downstream` |
 | 收件箱加 `?source=tool\|page`，非法值 400 | 非法参数回 200 里塞 error 是假成功 | `approvals_inbox.rs` 7 例 |
 | 窄屏 e2e 从「可见」到「点得通」：预览浮层、台账清零、授权撤销/授予、瀑布选行/折叠、导出 JSON | 「元素在」不等于「能用」，390 像素下最容易坏的是按钮点了没反应 | 330 项两遍全绿；负向验证只红一条 |
+
+## 二十五、0.55.0 的复核：只剩一个入口，另加一份体检
+
+| 这轮做了什么 | 为什么不这么做 | 证据 |
+| --- | --- | --- |
+| `GET /api/approvals` 不再是裸数组，改成与收件箱同构的信封 + `deprecated`/`replacement` | 两套读接口会长期分叉：一边加了倒计时、一边没有，客户端按哪个写都是猜 | `legacy_list_returns_inbox_envelope` 等 3 例；smoke 断言 `deprecated=true` |
+| 工具项在 `?include=request` 时多带原始 `ApprovalRequest` | 审批弹窗靠 `preview.diff` 渲染两阶段写入的 diff，3 秒轮询整表替换会把 diff 静默降级成裸 JSON | `include_request_is_opt_in_and_detail_stays_redacted` |
+| `GET /api/doctor` + `lumen doctor [--json]`：十项检查（数据目录/实例锁/数据库/插件/授权/提供商/出网/磁盘/备份/自动升级） | 「这东西现在为什么不对劲」不该靠翻四五个端点拼；每项必须有 hint，没有可操作建议的项不加 | 真实数据目录实测 `ok 9 · warn 1 · fail 0`；5 例测试含「库版本被抬高 → database=fail」「目录不可写 → data-dir=fail」 |
+| doctor 不做：出网探测、插件重扫、备份执行、深度修复、自动授权 | 体检不该卡十秒、不该改被体检的东西、不该替用户做决定 | `docs/API.md` 的 Doctor 一节写明边界 |
