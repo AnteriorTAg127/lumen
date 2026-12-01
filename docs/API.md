@@ -3250,7 +3250,7 @@ lumen device revoke dev_xxx --yes
 | --- | --- | --- |
 | `GET` | `/api/approvals/inbox?source=tool\|page` | 待确认收件箱：两类合起来，`detail` 已脱敏（密钥/令牌 → `••••`）并截 200 字符；`source` 只返回对应来源（非法值 400），响应里的 `counts` 跟着过滤走；**只读**（不顺手清过期项） |
 | `POST` | `/api/approvals/resolve` | 唯一裁决入口，按 `id` 前缀分流（`pa_` → 页面动作，其余 → 工具审批） |
-| `GET` | `/api/approvals` | 工具审批的裸列表（旧端点，保留） |
+| ~~`GET`~~ | ~~`/api/approvals`~~ | **0.56.0 已删除**，现在回 404；请用 `GET /api/approvals/inbox` |
 | `POST` | `/api/approvals/{id}` | 工具审批裁决（旧端点，保留；内部走同一段逻辑） |
 | `POST` | `/api/plugins/{id}/pages/{name}/actions/{tool}/confirm` | 页面动作确认（旧端点，保留） |
 | `POST` | `/api/plugins/page-actions/{id}/cancel` | 页面动作取消（旧端点，保留） |

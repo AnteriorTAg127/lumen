@@ -344,7 +344,7 @@ export default async function (input) {
 - `web/src/pages/ChatPage.tsx:226` 保持聊天和检查器的挂载关系；在 `web/src/components/Inspector.tsx:10` 加「编排」tab，复用键盘 tab 导航。任务板在 `web/src/components/teams/TaskBoard.tsx`，显示四列、依赖链、归属与冲突徽章；空态「建第一个任务」。409 保留未提交内容，加载最新版本并提示重新确认，不静默覆盖。
 - `web/src/components/teams/TeammateTree.tsx` 按 `parentId` 显示子树、模型、审批模式与状态，展开后复用 `MessageView` 和工具日志展示；只读，不把子代理帧送进对话的 `ChatController`。运行详细页 `web/src/pages/RunPage.tsx` 展示事件流、结果、轮次、预算、断线提示、停止和信箱；空态「启动子代理或运行工作流」。
 - `web/src/pages/SchedulesPage.tsx` 放工作流编辑器和计划列表，时区必填并显示下一次 UTC 和本地时间、暂停/恢复及上次运行链接；空态先创建工作流。工作流语法错误与 DST 规则显示在表单旁；无可用目标会话时禁用创建。
-- 复用 `web/src/components/inspector/shared.tsx:13` 的 `useResource` 和 `web/src/components/inspector/shared.tsx:35` 的对话框；加载/重试复用 `Skeleton`、`Notice`。`web/src/lib/types.ts:151` 的联合只增变体，`web/src/lib/api.ts` 添加受保护 GET SSE fetch，可在过期订阅时中止 fetch，但不取消任务。`web/src/App.tsx:45` 复用现有审批对话框，用 `rootSessionId ?? sessionId` 定位并标注子代理；在 `web/src/App.tsx:104` 合并现有聊天队列和 `/api/approvals` 返回的编排审批，以 ID 去重。编排审批隐藏「始终允许」，旧对话继续单回合。
+- 复用 `web/src/components/inspector/shared.tsx:13` 的 `useResource` 和 `web/src/components/inspector/shared.tsx:35` 的对话框；加载/重试复用 `Skeleton`、`Notice`。`web/src/lib/types.ts:151` 的联合只增变体，`web/src/lib/api.ts` 添加受保护 GET SSE fetch，可在过期订阅时中止 fetch，但不取消任务。`web/src/App.tsx:45` 复用现有审批对话框，用 `rootSessionId ?? sessionId` 定位并标注子代理；在 `web/src/App.tsx:104` 合并现有聊天队列和 `GET /api/approvals/inbox` 返回的编排审批，以 ID 去重。编排审批隐藏「始终允许」，旧对话继续单回合。
 
 ## 9. 配置与开关
 

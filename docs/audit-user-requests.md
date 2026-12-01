@@ -330,7 +330,7 @@ Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 门禁：`cargo test --workspace` **709 passed**、release smoke **363/363**、release e2e **311/311（34 页）**、clippy/fmt/tsc/build 全绿、openapi **216 ops / 176 paths**。
 
-仍未做：`GET /api/approvals` 与收件箱仍是两套读接口（一个裸列表、一个统一形状）；墓碑上限 512 条，极端刷屏时过期会退化成 404；`scope=always` 对页面动作只是忽略 + warn，没有强校验。
+已收口：`GET /api/approvals` 在 0.56.0 删除，读待确认只剩 `GET /api/approvals/inbox`（旧路径回 404，smoke 与 e2e 都用真请求断言）。仍未做：墓碑上限 512 条，极端刷屏时过期会退化成 404；`scope=always` 对页面动作只是忽略 + warn，没有强校验。
 
 ## 二十四、0.54.0 的复核：自动升级只出建议
 
