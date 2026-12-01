@@ -854,6 +854,20 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         (
+            "GET",
+            "/api/plugins/market/upgrade-plan",
+            "plugins",
+            "按自动升级策略给出建议：每条是 upgrade / skip / blocked 与原因，不落盘",
+            false,
+        ),
+        (
+            "POST",
+            "/api/plugins/market/upgrade-plan/apply",
+            "plugins",
+            "执行升级计划：只装计划里的 upgrade 条目，dryRun 只算不装",
+            false,
+        ),
+        (
             "POST",
             "/api/plugins/reload",
             "plugins",

@@ -1297,6 +1297,96 @@ pub struct PluginSettings {
     pub retired_keys: Vec<String>,
     /// 收藏的插件仓库：`http(s)://…` 或绝对路径；顺序即界面展示顺序。
     pub market_repos: Vec<String>,
+    /// 自动升级策略：只出建议，落盘前一定有人确认。
+    pub auto_upgrade: AutoUpgrade,
+}
+
+/// 自动升级策略（`plugins.autoUpgrade`）。
+///
+/// 三件套：总开关、通道（补丁 / 次版本）、是否只装可信签名。
+///
+/// **策略只做建议**：`GET /api/plugins/market/upgrade-plan` 只算出一份建议清单，
+/// 真正安装要走 `upgrade-plan/apply`（界面上是一个确认层），CLI 同理
+/// （`lumen plugin market plan` 只看，`auto --apply` 才动手）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AutoUpgrade {
+    /// 总开关。关掉后其余字段照旧留着，下次打开不用重填。
+    pub enabled: bool,
+    /// 通道：`patch`（只升补丁号）或 `minor`（次版本也升）。
+    ///
+    /// 反序列化时只认这两个值，别的（含空串）一律回落 `patch`；
+    /// `PATCH /api/settings` 另有一道 400，让写错在保存时就被人看见。
+    #[serde(
+        default = "default_upgrade_channel",
+        deserialize_with = "deserialize_upgrade_channel"
+    )]
+    pub channel: String,
+    /// 只装可信签名：仓库签名不是 `active` 时，计划里每条更新都 blocked。
+    pub trust_required: bool,
+}
+
+/// 自动升级通道的合法取值。
+pub const UPGRADE_CHANNELS: [&str; 2] = ["patch", "minor"];
+
+/// 只升补丁号（默认通道）。
+pub const UPGRADE_CHANNEL_PATCH: &str = "patch";
+
+/// 次版本也升。
+pub const UPGRADE_CHANNEL_MINOR: &str = "minor";
+
+fn default_upgrade_channel() -> String {
+    UPGRADE_CHANNEL_PATCH.to_string()
+}
+
+/// 反序列化通道：非法值静默回落 `patch`（老配置里塞过别的字也照常能读）。
+fn deserialize_upgrade_channel<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw
+        .as_deref()
+        .filter(|value| AutoUpgrade::channel_is_valid(value))
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_else(default_upgrade_channel))
+}
+
+impl Default for AutoUpgrade {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            channel: default_upgrade_channel(),
+            trust_required: true,
+        }
+    }
+}
+
+impl AutoUpgrade {
+    /// 通道写法是否合法（去空白、忽略大小写）。
+    pub fn channel_is_valid(raw: &str) -> bool {
+        UPGRADE_CHANNELS
+            .iter()
+            .any(|channel| raw.trim().eq_ignore_ascii_case(channel))
+    }
+
+    /// 归一化后的通道：只会有 `patch` / `minor` 两种。
+    pub fn normalized_channel(&self) -> &'static str {
+        if self
+            .channel
+            .trim()
+            .eq_ignore_ascii_case(UPGRADE_CHANNEL_MINOR)
+        {
+            UPGRADE_CHANNEL_MINOR
+        } else {
+            UPGRADE_CHANNEL_PATCH
+        }
+    }
+
+    /// 是否把次版本也算进可升级范围。
+    pub fn allows_minor(&self) -> bool {
+        self.normalized_channel() == UPGRADE_CHANNEL_MINOR
+    }
 }
 
 impl PluginSettings {

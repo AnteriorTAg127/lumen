@@ -33,7 +33,9 @@ export const initialSettings: AppSettings = {
   compactKeepRecent: 12, memoryEnabled: true, memoryAutoExtract: false, memoryExtractEvery: 4, memoryMinImportance: 0.45, timeAwareness: true, timezone: 'Asia/Shanghai', maxTurnSteps: 12,
   workspaceRoot: null, theme: 'dark', language: 'zh-CN', telemetry: false, showReasoning: true,
   // 演示模式预置一个本地插件源，市场面板的下拉框一打开就有东西可选。
-  plugins: { trustedKeys: [], retiredKeys: [], marketRepos: ['/demo/plugin-repo'] },
+  plugins: { trustedKeys: [], retiredKeys: [], marketRepos: ['/demo/plugin-repo'],
+    // 自动升级默认关着：策略只是建议，打开后按钮才变「按策略预览」。
+    autoUpgrade: { enabled: false, channel: 'patch', trustRequired: true } },
   capabilities: {
     decision: null, image: { providerId: 'prov_minimax', modelId: 'MiniMax-H3-Image' },
     audio: { providerId: 'prov_minimax', modelId: 'speech-2.8-hd' }, music: { providerId: 'prov_minimax', modelId: 'music-3.0' },

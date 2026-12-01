@@ -2,7 +2,7 @@ import { Download, FolderSearch, RefreshCw, ShieldCheck, Trash2, Upload } from '
 import type { CSSProperties } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { InstallOrderResult, Json, MarketEntry, MarketHealth, MarketIndex, MarketPlan, MarketRepo, MarketSignature, MarketUpgradeReport, PluginConfigDiff, PluginConfigField, PluginConfigKind, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import type { AutoUpgradeSettings, InstallOrderResult, Json, MarketEntry, MarketHealth, MarketIndex, MarketPlan, MarketRepo, MarketSignature, MarketUpgradeReport, UpgradeChannel, UpgradePlan, UpgradePlanApplyReport, PluginConfigDiff, PluginConfigField, PluginConfigKind, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
 import { HookPayloadPanel, PAYLOAD_SOURCE_LABEL, useHookPayload } from '../../pages/plugins/HookPayload';
 import PluginConflictsPanel from './PluginConflictsPanel';
 import { ConfigDiffTable } from './ConfigDiffTable';
@@ -356,6 +356,9 @@ function MarketCapabilities({ entry }: { entry: MarketEntry }) {
   </>;
 }
 
+/** 自动升级默认策略：关着、只升补丁、要求可信签名（与后端 `AutoUpgrade::default()` 一致）。 */
+const DEFAULT_POLICY: AutoUpgradeSettings = { enabled: false, channel: 'patch', trustRequired: true };
+
 export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const storageKey = 'lumen.market.repo';
   const [repo, setRepo] = useState(() => localStorage.getItem(storageKey) ?? '');
@@ -392,6 +395,16 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const [upgradeBusy, setUpgradeBusy] = useState<{ current: number; total: number }>();
   const [upgradeReport, setUpgradeReport] = useState<MarketUpgradeReport>();
   const [upgradeError, setUpgradeError] = useState('');
+  /** 自动升级策略三件套：只决定「计划里哪些能升」，装不装由确认层那一下决定。 */
+  const [policy, setPolicy] = useState<AutoUpgradeSettings>(DEFAULT_POLICY);
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [policyError, setPolicyError] = useState('');
+  const [policyNotice, setPolicyNotice] = useState('');
+  /** 策略预览：plan 是后端算的（不落盘），applyReport 是确认执行后的结果。 */
+  const [policyPlan, setPolicyPlan] = useState<UpgradePlan>();
+  const [policyPlanBusy, setPolicyPlanBusy] = useState(false);
+  const [applyReport, setApplyReport] = useState<UpgradePlanApplyReport>();
+  const [applyError, setApplyError] = useState('');
   // 仓库级签名状态：enforced 表示设置里填了信任公钥，此时未通过就不能装
   const signature = index?.signature;
   const untrusted = Boolean(signature?.enforced && !(signature.trusted && signature.verified));
@@ -546,6 +559,47 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
     return text;
   };
 
+  /** 进面板顺带把策略读出来：开关状态决定「全部升级」按钮长什么样。 */
+  useEffect(() => {
+    void api.settings()
+      .then(settings => setPolicy(settings.plugins?.autoUpgrade ?? DEFAULT_POLICY))
+      .catch(cause => setPolicyError(errorMessage(cause)));
+  }, []);
+
+  /** 保存策略：只写设置，一个插件都不装。 */
+  const savePolicy = async (next: AutoUpgradeSettings) => {
+    setPolicyBusy(true); setPolicyError(''); setPolicyNotice('');
+    try {
+      const saved = await api.updateSettings({ plugins: { autoUpgrade: next } });
+      const stored = saved.plugins?.autoUpgrade ?? next;
+      setPolicy(stored);
+      setPolicyNotice(`策略已保存 · ${stored.enabled ? '按策略出建议' : '关着，只手动升级'} · 通道${stored.channel === 'minor' ? '次版本' : '补丁'}${stored.trustRequired ? ' · 只装可信签名' : ''}`);
+    } catch (cause) { setPolicyError(errorMessage(cause)); }
+    finally { setPolicyBusy(false); }
+  };
+
+  /** 按策略算计划：只出建议，装不装交给确认层里那一下。 */
+  const previewPolicyPlan = async () => {
+    setPolicyError(''); setPolicyNotice(''); setApplyError(''); setApplyReport(undefined);
+    setPolicyPlanBusy(true);
+    try { setPolicyPlan(await api.marketUpgradePlan(repo.trim() || undefined)); }
+    catch (cause) { setPolicyPlan(undefined); setPolicyError(errorMessage(cause)); }
+    finally { setPolicyPlanBusy(false); }
+  };
+
+  /** 确认层里点「执行」：只装计划里 action=upgrade 的条目，装完刷新索引与本机列表。 */
+  const runPolicyPlan = async () => {
+    if (!policyPlan) return;
+    setApplyError(''); setPolicyPlanBusy(true);
+    try {
+      const report = await api.marketUpgradePlanApply(policyPlan.repo.trim() || repo.trim());
+      setApplyReport(report);
+      onInstalled();
+      await load(true);
+    } catch (cause) { setApplyError(errorMessage(cause)); }
+    finally { setPolicyPlanBusy(false); }
+  };
+
   /**
    * 一键升级：确认层的数据就来自当前索引（不额外打请求），确认后才调后端。
    * 后端一个请求按依赖序装完、单个失败不中断；进度只能给到「正在升级 1/N」，
@@ -617,14 +671,48 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
         </button>
         <button type="button" className="button secondary" disabled={loading} onClick={() => void load()}>{loading ? '读取中…' : '读取索引'}</button>
         <button type="button" className="button secondary" disabled={loading || !repo.trim()} onClick={() => void previewOrder()}>预览安装顺序</button>
-        {updatable.length > 0 && <button type="button" className="button primary"
-          disabled={loading || untrusted || installing !== '' || upgradeBusy !== undefined}
-          title={untrusted ? signature?.detail ?? '仓库签名未通过信任策略' : `按依赖顺序把这 ${updatable.length} 个插件升到仓库版本`}
-          onClick={() => { setUpgradeError(''); setUpgradeReport(undefined); setUpgradePrompt(updatable); }}>
-          <RefreshCw size={14}/> 全部升级 ({updatable.length})
-        </button>}
+        {policy.enabled
+          ? <button type="button" className="button primary"
+              disabled={loading || policyPlanBusy || installing !== '' || !repo.trim()}
+              title="按当前策略算一份计划：先看绿色会装什么，点确认才落盘"
+              onClick={() => void previewPolicyPlan()}>
+              <RefreshCw size={14}/> {policyPlanBusy ? '正在规划…' : '按策略预览'}
+            </button>
+          : updatable.length > 0 && <button type="button" className="button primary"
+              disabled={loading || untrusted || installing !== '' || upgradeBusy !== undefined}
+              title={untrusted ? signature?.detail ?? '仓库签名未通过信任策略' : `按依赖顺序把这 ${updatable.length} 个插件升到仓库版本`}
+              onClick={() => { setUpgradeError(''); setUpgradeReport(undefined); setUpgradePrompt(updatable); }}>
+              <RefreshCw size={14}/> 全部升级 ({updatable.length})
+            </button>}
       </div>
     </div>
+    {/* 策略区：只决定「计划里能升什么」。开关打开后「全部升级」变成「按策略预览」，装之前一定过确认层。 */}
+    <div className="plugin-market-policy">
+      <label className="plugin-market-policy-switch" title="打开后按钮变「按策略预览」：先看计划，再决定装不装">
+        <input type="checkbox" checked={policy.enabled} disabled={policyBusy}
+          onChange={event => void savePolicy({ ...policy, enabled: event.target.checked })}/>
+        <span>按策略升级</span>
+      </label>
+      <label className="plugin-market-policy-field">
+        <span>通道</span>
+        <select value={policy.channel} disabled={policyBusy}
+          onChange={event => void savePolicy({ ...policy, channel: event.target.value as UpgradeChannel })}>
+          <option value="patch">补丁 · 0.1.x</option>
+          <option value="minor">次版本 · 0.x.0</option>
+        </select>
+      </label>
+      <label className="plugin-market-policy-field" title="只装通过信任校验的签名：未签名或旧密钥的源整片挡住">
+        <input type="checkbox" checked={policy.trustRequired} disabled={policyBusy}
+          onChange={event => void savePolicy({ ...policy, trustRequired: event.target.checked })}/>
+        <span>只装可信签名</span>
+      </label>
+      <small className="settings-help">
+        策略只做建议：major 永远不升，跳过和挡住的都写明理由，落盘前一定过确认层。
+      </small>
+      {policyBusy && <small className="settings-help">保存中…</small>}
+    </div>
+    {policyError && <div className="error-label settings-feedback" role="alert">策略保存失败：{policyError}</div>}
+    {policyNotice && <div className="settings-status settings-feedback" role="status">{policyNotice}</div>}
     {error && <div className="error-label settings-feedback" role="alert">{error}</div>}
     {notice && <div className="settings-status settings-feedback" role="status">{notice}</div>}
     {healthError && <div className="error-label settings-feedback" role="alert">巡检失败：{healthError}</div>}
@@ -727,6 +815,46 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
         })}
       </ul>
     </div>}
+    {policyPlan && <Modal title="按策略升级" onClose={() => { if (!policyPlanBusy) { setPolicyPlan(undefined); setApplyError(''); } }}>
+      <p className="settings-modal-copy">
+        通道{policyPlan.channel === 'minor' ? '次版本' : '补丁'} · 共 {policyPlan.items.length} 项：可升 {policyPlan.upgradable} 个，挡住 {policyPlan.blocked} 个。
+        绿色按依赖顺序装，灰色跳过，橙色挡住（理由写在后面）。看到这里为止，一个字节都还没落盘。
+      </p>
+      <ul className="plugin-market-plan-list">
+        {policyPlan.items.map(item => <li key={item.id} className={`is-${item.action}`}>
+          <span className="plugin-market-plan-mark" aria-hidden="true">{item.action === 'upgrade' ? '↑' : item.action === 'blocked' ? '✗' : '·'}</span>
+          <code>{item.id}</code>
+          <small>{item.installedVersion === item.availableVersion ? `v${item.availableVersion}` : `v${item.installedVersion} → v${item.availableVersion}`}</small>
+          <span className="plugin-market-plan-reason">{item.reason}</span>
+        </li>)}
+      </ul>
+      {applyError && <div className="error-label settings-feedback" role="alert">执行失败：{applyError}</div>}
+      {applyReport && <div className="plugin-market-upgrade-result">
+        <p className="settings-help">
+          执行完成：装上 {applyReport.applied.length} 项 · 失败 {applyReport.failed.length} 项 · 没动 {applyReport.skipped} 项
+        </p>
+        <ul className="plugin-market-upgrade-list">
+          {applyReport.applied.map(item => <li key={item.id} className="is-ok">
+            <span className="plugin-market-upgrade-mark" aria-hidden="true">✓</span>
+            <code>{item.id}</code>
+            <small>v{item.from} → v{item.to}</small>
+          </li>)}
+          {applyReport.failed.map(item => <li key={item.id} className="is-failed">
+            <span className="plugin-market-upgrade-mark" aria-hidden="true">✗</span>
+            <code>{item.id}</code>
+            <span className="plugin-market-upgrade-reason">{item.error}</span>
+          </li>)}
+        </ul>
+      </div>}
+      <div className="form-actions">
+        <button type="button" className="button secondary" disabled={policyPlanBusy}
+          onClick={() => { setPolicyPlan(undefined); setApplyError(''); }}>关闭</button>
+        <button type="button" className="button primary" disabled={policyPlanBusy || policyPlan.upgradable === 0}
+          onClick={() => void runPolicyPlan()}>
+          {policyPlanBusy ? '正在执行…' : `执行（${policyPlan.upgradable} 项）`}
+        </button>
+      </div>
+    </Modal>}
     {upgradePrompt && <Modal title="全部升级" onClose={() => setUpgradePrompt(undefined)}>
       <p className="settings-modal-copy">
         这些插件会升到仓库里的版本，按依赖顺序逐个装；单个失败不会中断其它，装完自动刷新索引。

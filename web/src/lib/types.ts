@@ -1039,6 +1039,61 @@ export interface MarketUpgradeReport {
   summary: MarketUpgradeSummary;
 }
 
+/** 自动升级通道：`patch` 只吃补丁号，`minor` 也吃次版本；major 永远不吃。 */
+export type UpgradeChannel = 'patch' | 'minor';
+
+/**
+ * 自动升级策略（`AppSettings.plugins.autoUpgrade`）。
+ * 它只决定「计划里哪些能升」，真正落盘永远要人点确认——策略只做建议。
+ */
+export interface AutoUpgradeSettings {
+  enabled: boolean;
+  channel: UpgradeChannel;
+  /** 只装通过信任校验的签名：打开后未签名/不可信的源整片 blocked。 */
+  trustRequired: boolean;
+}
+
+export type UpgradePlanAction = 'upgrade' | 'skip' | 'blocked';
+
+/** 计划里的一条：`action` 决定确认层里的颜色与分组。 */
+export interface UpgradePlanItem {
+  id: string;
+  installedVersion: string;
+  availableVersion: string;
+  action: UpgradePlanAction;
+  /** 中文理由：补丁版本 / 超出通道（minor） / 未签名，策略要求可信 / 依赖缺失：x … */
+  reason: string;
+}
+
+/** `GET /api/plugins/market/upgrade-plan`：只出建议，一个字节都不装。 */
+export interface UpgradePlan {
+  repo: string;
+  channel: UpgradeChannel;
+  enabled: boolean;
+  items: UpgradePlanItem[];
+  upgradable: number;
+  blocked: number;
+}
+
+export interface UpgradeAppliedItem {
+  id: string;
+  from: string;
+  to: string;
+}
+
+export interface UpgradeFailedItem {
+  id: string;
+  error: string;
+}
+
+/** `POST /api/plugins/market/upgrade-plan/apply`：只装计划里 `action === 'upgrade'` 的条目。 */
+export interface UpgradePlanApplyReport {
+  applied: UpgradeAppliedItem[];
+  failed: UpgradeFailedItem[];
+  /** 计划里 skip + blocked 的条数（一个字都没动的那些）。 */
+  skipped: number;
+}
+
 export interface PluginConfigSaved {
   id: string;
   values: Record<string, unknown>;
@@ -1122,6 +1177,8 @@ export interface PluginSettings {
   retiredKeys?: string[];
   /** 收藏的插件源：`http(s)://…` 或绝对路径；顺序即下拉框顺序。 */
   marketRepos?: string[];
+  /** 自动升级策略：只做建议，落盘要人点确认。 */
+  autoUpgrade?: AutoUpgradeSettings;
 }
 export interface MessageHit {
   messageId: string; sessionId: string; sessionTitle: string; seq: number; role: string;

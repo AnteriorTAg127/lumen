@@ -107,6 +107,12 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/plugins/market/plan", get(market_plan))
         .route("/plugins/market/install", post(market_install))
         .route("/plugins/market/upgrade-all", post(market_upgrade_all))
+        // 自动升级策略只做建议：先看计划（绿=升 / 灰=跳 / 橙=挡），再按计划执行
+        .route("/plugins/market/upgrade-plan", get(market_upgrade_plan))
+        .route(
+            "/plugins/market/upgrade-plan/apply",
+            post(market_upgrade_plan_apply),
+        )
         // 改了啥：和上一版 / 任意一版 / 本机当前配置逐键对比
         .route(
             "/plugins/{id}/config/history/{file}/diff",
@@ -2317,6 +2323,77 @@ pub struct UpgradeAllReport {
     pub summary: UpgradeSummary,
 }
 
+/// 候选条目的依赖拓扑序：被依赖的排在前面。
+///
+/// 排序复用 [`lumen_plugins::registry::plan_install_report`]——把候选都当成「未装」跑一遍计划，
+/// 被依赖的自然排前面；计划挡路（缺依赖 / 版本不满足）或需要顺带装新插件的候选直接进
+/// 返回的 skip 列表。一键升级与「按策略执行」共用这一份，两个入口的安装顺序不会各走一套。
+fn order_candidates(
+    index: &lumen_plugins::registry::RegistryIndex,
+    table: &BTreeMap<String, String>,
+    candidates: &[String],
+) -> (Vec<String>, Vec<UpgradeSkip>) {
+    let candidate_set: BTreeSet<String> = candidates.iter().cloned().collect();
+    let mut planning = table.clone();
+    for id in candidates {
+        planning.remove(id);
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut skipped: Vec<UpgradeSkip> = Vec::new();
+    let mut skipped_ids: BTreeSet<String> = BTreeSet::new();
+    for id in candidates {
+        match lumen_plugins::registry::plan_install_report(index, &planning, id) {
+            Ok(plan) => {
+                if let Some(reason) = plan.blocked_reason(&planning) {
+                    skipped.push(UpgradeSkip {
+                        id: id.clone(),
+                        reason,
+                    });
+                    skipped_ids.insert(id.clone());
+                    continue;
+                }
+                let extra: Vec<String> = plan
+                    .order
+                    .iter()
+                    .filter(|other| *other != id && !candidate_set.contains(other.as_str()))
+                    .cloned()
+                    .collect();
+                if !extra.is_empty() {
+                    skipped.push(UpgradeSkip {
+                        id: id.clone(),
+                        reason: format!(
+                            "需要先安装依赖 {}（一键升级只升已装的，不装新插件）",
+                            extra.join("、")
+                        ),
+                    });
+                    skipped_ids.insert(id.clone());
+                    continue;
+                }
+                for other in plan.order {
+                    if candidate_set.contains(&other) && !order.contains(&other) {
+                        order.push(other);
+                    }
+                }
+            }
+            Err(err) => {
+                skipped.push(UpgradeSkip {
+                    id: id.clone(),
+                    reason: format!("依赖排不出顺序：{err}"),
+                });
+                skipped_ids.insert(id.clone());
+            }
+        }
+    }
+    // 兜底：理论上计划会把每个候选都排进来，漏网的按索引顺序补上，别让它们悄悄消失
+    for id in candidates {
+        if !skipped_ids.contains(id) && !order.contains(id) {
+            order.push(id.clone());
+        }
+    }
+    order.retain(|id| !skipped_ids.contains(id));
+    (order, skipped)
+}
+
 /// 一键升级所有「本机装了、仓库里版本更高」的插件。
 ///
 /// - 候选筛选：已安装、仓库版本更高、`minLumen` 满足、仓库签名通过信任策略；
@@ -2390,64 +2467,9 @@ pub async fn upgrade_all(
     }
     let candidate_count = candidates.len();
 
-    // 依赖拓扑序：候选都当成「未装」，plan_install 才会把它们排进 order（被依赖的在前）。
-    let candidate_set: BTreeSet<String> = candidates.iter().cloned().collect();
-    let mut planning = table.clone();
-    for id in &candidates {
-        planning.remove(id);
-    }
-    let mut order: Vec<String> = Vec::new();
-    let mut skipped_ids: BTreeSet<String> = BTreeSet::new();
-    for id in &candidates {
-        match lumen_plugins::registry::plan_install_report(&index, &planning, id) {
-            Ok(plan) => {
-                if let Some(reason) = plan.blocked_reason(&planning) {
-                    skipped.push(UpgradeSkip {
-                        id: id.clone(),
-                        reason,
-                    });
-                    skipped_ids.insert(id.clone());
-                    continue;
-                }
-                let extra: Vec<String> = plan
-                    .order
-                    .iter()
-                    .filter(|other| *other != id && !candidate_set.contains(other.as_str()))
-                    .cloned()
-                    .collect();
-                if !extra.is_empty() {
-                    skipped.push(UpgradeSkip {
-                        id: id.clone(),
-                        reason: format!(
-                            "需要先安装依赖 {}（一键升级只升已装的，不装新插件）",
-                            extra.join("、")
-                        ),
-                    });
-                    skipped_ids.insert(id.clone());
-                    continue;
-                }
-                for other in plan.order {
-                    if candidate_set.contains(&other) && !order.contains(&other) {
-                        order.push(other);
-                    }
-                }
-            }
-            Err(err) => {
-                skipped.push(UpgradeSkip {
-                    id: id.clone(),
-                    reason: format!("依赖排不出顺序：{err}"),
-                });
-                skipped_ids.insert(id.clone());
-            }
-        }
-    }
-    // 兜底：理论上计划会把每个候选都排进来，漏网的按索引顺序补上，别让它们悄悄消失
-    for id in &candidates {
-        if !skipped_ids.contains(id) && !order.contains(id) {
-            order.push(id.clone());
-        }
-    }
-    order.retain(|id| !skipped_ids.contains(id));
+    // 依赖拓扑序与「按策略执行」共用一份实现（见 `order_candidates`）
+    let (order, ordering_skips) = order_candidates(&index, &table, &candidates);
+    skipped.extend(ordering_skips);
 
     let mut upgraded: Vec<UpgradeItem> = Vec::new();
     for id in &order {
@@ -2524,6 +2546,473 @@ async fn market_upgrade_all(
     )
     .await?;
     Ok(Json(serde_json::to_value(report).api()?))
+}
+
+// ---------------------------------------------------------------------------
+// 自动升级策略：只做建议，落盘要人点
+// ---------------------------------------------------------------------------
+
+/// 单条建议的 `action` 取值：会升 / 不升 / 被挡住。
+const PLAN_UPGRADE: &str = "upgrade";
+const PLAN_SKIP: &str = "skip";
+const PLAN_BLOCKED: &str = "blocked";
+
+/// 版本差落在哪一档：补丁号、次版本、主版本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionDrift {
+    Patch,
+    Minor,
+    Major,
+}
+
+/// 一条升级建议：`action` 是 `upgrade` / `skip` / `blocked`，`reason` 直接给人看。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradePlanItem {
+    pub id: String,
+    pub installed_version: String,
+    pub available_version: String,
+    pub action: String,
+    pub reason: String,
+}
+
+/// 按策略算出来的一份建议清单（`GET /api/plugins/market/upgrade-plan`）。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradePlanReport {
+    pub repo: String,
+    pub channel: String,
+    /// 策略总开关。关着也照算清单——「预览」本身就是关着的时候最常用的动作。
+    pub enabled: bool,
+    pub items: Vec<UpgradePlanItem>,
+    pub upgradable: usize,
+    pub blocked: usize,
+}
+
+/// 真正装上去的一条：`from` → `to`。
+#[derive(Debug, Serialize)]
+pub struct UpgradeApplied {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// 装失败的一条：失败不中断，错误原文照抄给界面 / CLI。
+#[derive(Debug, Serialize)]
+pub struct UpgradeFailed {
+    pub id: String,
+    pub error: String,
+}
+
+/// 按策略执行的结果（`POST /api/plugins/market/upgrade-plan/apply`）。
+#[derive(Debug, Serialize)]
+pub struct UpgradePlanApplyReport {
+    pub applied: Vec<UpgradeApplied>,
+    pub failed: Vec<UpgradeFailed>,
+    /// 计划里没动的条目数（skip + blocked，含执行时才发现排不出顺序的）。
+    pub skipped: usize,
+}
+
+/// 建议清单 + 执行时还要用的现场（索引、已经验过签的来源、本机版本表）。
+struct PreparedPlan {
+    report: UpgradePlanReport,
+    index: lumen_plugins::registry::RegistryIndex,
+    source: MarketSource,
+    signature: SignatureVerdict,
+    table: BTreeMap<String, String>,
+}
+
+/// `GET /api/plugins/market/upgrade-plan` 的查询参数。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MarketUpgradePlanQuery {
+    #[serde(default)]
+    repo: Option<String>,
+}
+
+/// `POST /api/plugins/market/upgrade-plan/apply` 的请求体：`dryRun` 只算不装。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MarketUpgradePlanApplyBody {
+    repo: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// `GET /api/plugins/market/upgrade-plan`：按 `plugins.autoUpgrade` 出建议，一个字节都不装。
+async fn market_upgrade_plan(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MarketUpgradePlanQuery>,
+) -> ApiResult<Json<Value>> {
+    let repo = resolve_plan_repo(&state, query.repo.as_deref()).await?;
+    let settings = state.store.app_settings().await.api()?;
+    let report = upgrade_plan(
+        &state.plugins,
+        &repo,
+        &settings.plugins.auto_upgrade,
+        &settings.plugins.normalized_keys(),
+        &settings.plugins.normalized_retired_keys(),
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(report).api()?))
+}
+
+/// `POST /api/plugins/market/upgrade-plan/apply`：只装计划里 `upgrade` 的那些。
+async fn market_upgrade_plan_apply(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<MarketUpgradePlanApplyBody>,
+) -> ApiResult<Json<Value>> {
+    let raw = body.repo.trim().to_string();
+    if raw.is_empty() {
+        return Err(ApiError::bad_request("repo 不能为空"));
+    }
+    let repo = resolve_plan_repo(&state, Some(raw.as_str())).await?;
+    let settings = state.store.app_settings().await.api()?;
+    let report = apply_upgrade_plan(
+        &state.plugins,
+        &repo,
+        &settings.plugins.auto_upgrade,
+        &settings.plugins.normalized_keys(),
+        &settings.plugins.normalized_retired_keys(),
+        body.dry_run,
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(report).api()?))
+}
+
+/// 计划用哪个仓库：显式给的优先，没给就回落设置里的第一个收藏仓库。
+async fn resolve_plan_repo(state: &AppState, raw: Option<&str>) -> ApiResult<String> {
+    let raw = raw.unwrap_or_default().trim().to_string();
+    let raw = if raw.is_empty() {
+        let settings = state.store.app_settings().await.api()?;
+        settings
+            .plugins
+            .normalized_market_repos()
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "还没有收藏插件仓库：用 `lumen plugin market add <url>` 加一个，或带上 repo 参数",
+                )
+            })?
+    } else {
+        raw
+    };
+    if crate::market_remote::is_remote(&raw) {
+        return Ok(raw);
+    }
+    // 本地仓库走和安装一样的解析（相对路径按 data_dir 算）
+    Ok(market_repo(state, Some(raw.as_str()))?
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// 出建议清单（HTTP `upgrade-plan` 与 CLI `market plan` 共用同一份实现）。
+pub async fn upgrade_plan(
+    host: &lumen_plugins::PluginHost,
+    repo: &str,
+    policy: &lumen_core::models::AutoUpgrade,
+    trusted: &[String],
+    retired: &[String],
+) -> ApiResult<UpgradePlanReport> {
+    Ok(prepare_upgrade_plan(host, repo, policy, trusted, retired)
+        .await?
+        .report)
+}
+
+/// 按策略执行：只装计划里 `upgrade` 的条目，顺序、失败语义与一键升级一致。
+pub async fn apply_upgrade_plan(
+    host: &lumen_plugins::PluginHost,
+    repo: &str,
+    policy: &lumen_core::models::AutoUpgrade,
+    trusted: &[String],
+    retired: &[String],
+    dry_run: bool,
+) -> ApiResult<UpgradePlanApplyReport> {
+    let prepared = prepare_upgrade_plan(host, repo, policy, trusted, retired).await?;
+    let targets: Vec<String> = prepared
+        .report
+        .items
+        .iter()
+        .filter(|item| item.action == PLAN_UPGRADE)
+        .map(|item| item.id.clone())
+        .collect();
+    let mut skipped = prepared
+        .report
+        .items
+        .iter()
+        .filter(|item| item.action != PLAN_UPGRADE)
+        .count();
+    // 排序复用一键升级那一份；执行时才发现排不出顺序的，也算「没动」
+    let (order, ordering_skips) = order_candidates(&prepared.index, &prepared.table, &targets);
+    skipped += ordering_skips.len();
+
+    let mut applied: Vec<UpgradeApplied> = Vec::new();
+    let mut failed: Vec<UpgradeFailed> = Vec::new();
+    for id in &order {
+        let entry = prepared.index.entry(id).api()?;
+        let from = prepared
+            .table
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| entry.version.clone());
+        if dry_run {
+            applied.push(UpgradeApplied {
+                id: id.clone(),
+                from,
+                to: entry.version.clone(),
+            });
+            continue;
+        }
+        match install_entry(host, &prepared.source, entry, false, &prepared.signature).await {
+            Ok(plugin) => applied.push(UpgradeApplied {
+                id: plugin.id.clone(),
+                from,
+                to: plugin.version.clone(),
+            }),
+            // 单个失败不中断：下面的条目照装，错误原文进 failed
+            Err(err) => failed.push(UpgradeFailed {
+                id: id.clone(),
+                error: err.message(),
+            }),
+        }
+    }
+    Ok(UpgradePlanApplyReport {
+        applied,
+        failed,
+        skipped,
+    })
+}
+
+/// 算建议清单：读索引 → 判签名 → 逐条按「最新 / 通道 / 可信 / 依赖」下定论。
+///
+/// 判定顺序是契约的一部分：`hasUpdate` 假 → 通道不覆盖 → 策略要求可信签名却没达标 →
+/// 依赖不满足 → 才轮到 `upgrade`。依赖被挡住时，下游也一律 blocked（reason 指到具体依赖）。
+async fn prepare_upgrade_plan(
+    host: &lumen_plugins::PluginHost,
+    repo: &str,
+    policy: &lumen_core::models::AutoUpgrade,
+    trusted: &[String],
+    retired: &[String],
+) -> ApiResult<PreparedPlan> {
+    let (resolved, index) = if crate::market_remote::is_remote(repo) {
+        let (base, index) = crate::market_remote::fetch_index(repo).await?;
+        (base, index)
+    } else {
+        let index = lumen_plugins::registry::RegistryIndex::load(FsPath::new(repo)).api()?;
+        (repo.to_string(), index)
+    };
+    let source = if crate::market_remote::is_remote(&resolved) {
+        MarketSource::Remote(resolved.clone())
+    } else {
+        MarketSource::Local(PathBuf::from(&resolved))
+    };
+    let signature = lumen_plugins::registry::signature_verdict(&index, trusted, retired);
+    // 签名是仓库级的：策略要求可信时，整个源只有 `active` 一档能过
+    let trust_gate = if policy.trust_required {
+        trust_block_reason(&signature)
+    } else {
+        None
+    };
+    let table = installed_version_table(host).await?;
+    let allows_minor = policy.allows_minor();
+
+    let mut items: Vec<UpgradePlanItem> = Vec::new();
+    for entry in &index.plugins {
+        // 只对「本机装了」的条目出建议：没装的不叫升级，叫安装
+        let Some(current) = table.get(&entry.id) else {
+            continue;
+        };
+        let (_, has_update) = upgrade_state(Some(current.as_str()), &entry.version);
+        let drift = version_drift(current, &entry.version);
+        let (action, reason) = if !has_update {
+            (PLAN_SKIP, "已是最新".to_string())
+        } else if let Some(reason) = channel_skip_reason(drift, allows_minor) {
+            (PLAN_SKIP, reason)
+        } else if let Some(reason) = trust_gate.clone() {
+            (PLAN_BLOCKED, reason)
+        } else if let Some(reason) = dependency_block_reason(entry, &table) {
+            (PLAN_BLOCKED, reason)
+        } else if !compatible_with_current_lumen(entry) {
+            // 契约之外的一道路障：装上去也起不来，干脆别给绿灯
+            (PLAN_SKIP, min_lumen_skip_reason(entry))
+        } else {
+            (PLAN_UPGRADE, drift_reason(drift))
+        };
+        items.push(UpgradePlanItem {
+            id: entry.id.clone(),
+            installed_version: current.clone(),
+            available_version: entry.version.clone(),
+            action: action.to_string(),
+            reason,
+        });
+    }
+
+    // 依赖被挡住 → 下游也 blocked。多迭代几轮，把一层层的传导算干净。
+    for _ in 0..items.len().max(1) {
+        let blocked: BTreeSet<String> = items
+            .iter()
+            .filter(|item| item.action == PLAN_BLOCKED)
+            .map(|item| item.id.clone())
+            .collect();
+        let mut changed = false;
+        for item in items.iter_mut() {
+            if item.action != PLAN_UPGRADE {
+                continue;
+            }
+            let Ok(entry) = index.entry(&item.id) else {
+                continue;
+            };
+            let hit: Vec<String> = entry
+                .dependencies
+                .keys()
+                .filter(|dep| blocked.contains(dep.as_str()))
+                .cloned()
+                .collect();
+            if hit.is_empty() {
+                continue;
+            }
+            item.action = PLAN_BLOCKED.to_string();
+            item.reason = format!("需要先升依赖 {}", hit.join("、"));
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let upgradable = items
+        .iter()
+        .filter(|item| item.action == PLAN_UPGRADE)
+        .count();
+    let blocked = items
+        .iter()
+        .filter(|item| item.action == PLAN_BLOCKED)
+        .count();
+    let report = UpgradePlanReport {
+        repo: resolved,
+        channel: policy.normalized_channel().to_string(),
+        enabled: policy.enabled,
+        items,
+        upgradable,
+        blocked,
+    };
+    Ok(PreparedPlan {
+        report,
+        index,
+        source,
+        signature,
+        table,
+    })
+}
+
+/// 本机已装版本表（CLI 没有 `AppState`，所以从宿主直接取）。
+async fn installed_version_table(
+    host: &lumen_plugins::PluginHost,
+) -> ApiResult<BTreeMap<String, String>> {
+    let installed = plugins_bridge::list(host).await.api()?;
+    Ok(installed
+        .iter()
+        .map(|plugin| (plugin.id.clone(), plugin.version.clone()))
+        .collect())
+}
+
+/// 版本差落在哪一档：只读 major / minor 两位数字。
+///
+/// 大小比较一律交给 [`lumen_plugins::registry::compare_versions`]（`hasUpdate` 已经用过），
+/// 这里只回答「差了几档」，不承担任何排序判断。
+fn version_drift(installed: &str, available: &str) -> Option<VersionDrift> {
+    let (installed_major, installed_minor) = major_minor(installed)?;
+    let (available_major, available_minor) = major_minor(available)?;
+    Some(if installed_major != available_major {
+        VersionDrift::Major
+    } else if installed_minor != available_minor {
+        VersionDrift::Minor
+    } else {
+        VersionDrift::Patch
+    })
+}
+
+/// 取版本号前两段数字（`2.1.0-beta` → `(2, 1)`）。
+fn major_minor(version: &str) -> Option<(u64, u64)> {
+    let mut parts = version.trim().split('.');
+    let major = numeric_prefix(parts.next()?)?;
+    let minor = numeric_prefix(parts.next().unwrap_or("0"))?;
+    Some((major, minor))
+}
+
+/// 数字前缀（`3-beta` → `3`）；没有数字就是 `None`。
+fn numeric_prefix(raw: &str) -> Option<u64> {
+    let digits: String = raw.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// 通道之外的版本差一律 skip：major 永远不自动升，patch 通道连 minor 都不碰。
+fn channel_skip_reason(drift: Option<VersionDrift>, allows_minor: bool) -> Option<String> {
+    match drift {
+        Some(VersionDrift::Major) => Some("超出通道（major）".to_string()),
+        Some(VersionDrift::Minor) if !allows_minor => Some("超出通道（minor）".to_string()),
+        Some(_) => None,
+        None => Some("版本号无法比较，跳过".to_string()),
+    }
+}
+
+/// `upgrade` 的理由：补丁版本 / 次版本。
+fn drift_reason(drift: Option<VersionDrift>) -> String {
+    match drift {
+        Some(VersionDrift::Minor) => "次版本".to_string(),
+        _ => "补丁版本".to_string(),
+    }
+}
+
+/// 策略要求可信签名时的挡路理由；签名达标的源返回 `None`。
+fn trust_block_reason(signature: &SignatureVerdict) -> Option<String> {
+    match signature.trust_slug() {
+        // 只有 active（当前密钥验过）算达标：退役密钥虽可装，但策略要的是「可信」
+        "active" => None,
+        "retired" => Some("签名来自已退役密钥，策略要求可信".to_string()),
+        "unsigned" => Some("未签名，策略要求可信".to_string()),
+        _ => Some("签名不可信，策略要求可信".to_string()),
+    }
+}
+
+/// 依赖不满足（本机没装，或版本达不到约束）时的挡路理由，指到具体依赖 id。
+fn dependency_block_reason(
+    entry: &RegistryEntry,
+    table: &BTreeMap<String, String>,
+) -> Option<String> {
+    let missing: Vec<String> = entry
+        .dependencies
+        .iter()
+        .filter(|(key, constraint)| {
+            table
+                .get(key.as_str())
+                .map(|version| lumen_plugins::registry::satisfies(version, constraint))
+                != Some(true)
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!("依赖缺失：{}", missing.join("、")))
+}
+
+/// 条目要求的 Lumen 版本本机够不够。
+fn compatible_with_current_lumen(entry: &RegistryEntry) -> bool {
+    entry
+        .min_lumen
+        .as_deref()
+        .map(|min| lumen_plugins::registry::meets_min_lumen(crate::VERSION, min))
+        .unwrap_or(true)
+}
+
+/// 「本机 Lumen 太低」的跳过理由，措辞与一键升级保持一致。
+fn min_lumen_skip_reason(entry: &RegistryEntry) -> String {
+    match entry.min_lumen.as_deref() {
+        Some(min) => format!("需要 Lumen ≥ {min}（当前 {}）", crate::VERSION),
+        None => "需要更高的 Lumen".to_string(),
+    }
 }
 
 /// 取包 → 交给宿主 → 清理临时目录；单条安装、带依赖安装、一键升级都走这里。

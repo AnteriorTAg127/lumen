@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
+  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, UpgradePlan, UpgradePlanApplyReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
   Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -286,6 +286,16 @@ export const api = {
   marketUpgradeAll: (repo: string, dryRun = false, allowHashMismatch = false) => via(
     () => post<MarketUpgradeReport>('/plugins/market/upgrade-all', { repo, dryRun, allowHashMismatch }),
     () => mock.marketUpgradeAll(repo, dryRun),
+  ),
+  /** 按策略算一份升级计划：只出建议，不装任何东西（`action` = upgrade / skip / blocked）。 */
+  marketUpgradePlan: (repo?: string) => via(
+    () => get<UpgradePlan>(`/plugins/market/upgrade-plan${repo?.trim() ? `?repo=${encodeURIComponent(repo.trim())}` : ''}`),
+    () => mock.marketUpgradePlan(repo),
+  ),
+  /** 执行策略计划：只装计划里 `upgrade` 的条目，按依赖序、单个失败不中断；`dryRun` 只算不装。 */
+  marketUpgradePlanApply: (repo: string, dryRun = false) => via(
+    () => post<UpgradePlanApplyReport>('/plugins/market/upgrade-plan/apply', { repo, dryRun }),
+    () => mock.marketUpgradePlanApply(repo, dryRun),
   ),
   /** 预览安装顺序：不传 repo 就看本机这批已装插件怎么排。 */
   installOrder: (repo?: string) => via(

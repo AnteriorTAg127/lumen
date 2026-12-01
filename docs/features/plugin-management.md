@@ -942,3 +942,90 @@ plugin.toml [[config]]  →  GET/PUT /api/plugins/{id}/config  →  设置页表
 
 失败类型同时进运行时台账的 `lastError`（见「运行时台账」一节），所以插件页能直接看到
 「最近一次是 trap 还是超时」。
+
+## 四之十五、自动升级：策略只做建议，落盘要人点
+
+AstrBot 的插件管理有一条很值得抄的规矩：**策略归策略，落盘前一定给人确认**。这一节把那条规矩
+落成三件事——一份设置、一份计划、一次带确认的执行，任何一步都不会偷偷装东西。
+
+### 策略：`plugins.autoUpgrade`
+
+```jsonc
+{ "plugins": { "autoUpgrade": { "enabled": false, "channel": "patch", "trustRequired": true } } }
+```
+
+| 字段 | 取值 | 说明 |
+| --- | --- | --- |
+| `enabled` | bool，默认 `false` | 只影响界面默认动作：关着时按钮还是「全部升级」，打开后变「按策略预览」 |
+| `channel` | `"patch"` / `"minor"`，默认 `"patch"` | `patch` 只吃 `0.1.0 → 0.1.x`；`minor` 也吃 `0.1.0 → 0.x.0`。**major 永远不吃** |
+| `trustRequired` | bool，默认 `true` | 打开时未签名 / 不可信的源整片挡住 |
+
+`channel` 只认这两个值：反序列化时其它值回落 `patch`（老配置文件不至于读不出来），但
+`PATCH /api/settings` 收到别的值直接 400「自动升级通道只支持 patch / minor，收到：major」——
+不让人以为写进去了。`enabled=false` 时另外两个字段照旧保留，关开关不等于丢配置。
+
+判定顺序（`GET /api/plugins/market/upgrade-plan` 就是按这个顺序出结论的）：
+
+| 顺序 | 条件 | `action` | `reason` |
+| --- | --- | --- | --- |
+| 1 | `hasUpdate` 为假 | `skip` | `已是最新` |
+| 2 | major 变了，或 `channel=patch` 且 minor 变了 | `skip` | `超出通道（major）` / `超出通道（minor）` |
+| 3 | `trustRequired` 且 `trust != active` | `blocked` | `未签名，策略要求可信` / `签名不可信，策略要求可信` / `签名来自已退役密钥，策略要求可信` |
+| 4 | `missingDependencies` 非空 | `blocked` | `依赖缺失：base-tools`（多个用「、」连接） |
+| 5 | `minLumen` 高于当前宿主 | `skip` | `需要 Lumen ≥ 99.0.0（当前 0.53.0）` |
+| 6 | 依赖自己在计划里被挡住了 | `blocked` | `需要先升依赖 base` |
+
+第 6 条是固定的不动点迭代（不是一遍扫描）：依赖被挡住时**下游跟着 `blocked`**，而不是算 `skip`——
+它本来该升，只是现在升不了，说成 skip 会让人以为「没必要升」。版本比较用现成的
+`lumen_plugins::registry::compare_versions`，只额外读 major/minor 两段数字判通道。
+
+### 计划：只看不装
+
+```
+GET /api/plugins/market/upgrade-plan?repo=<本地目录或 http(s) 索引>
+```
+
+```json
+{
+  "repo": "/tmp/lumen-auto-upgrade-demo/repo",
+  "channel": "patch",
+  "enabled": true,
+  "items": [
+    { "id": "hello", "installedVersion": "0.1.0", "availableVersion": "0.1.1",
+      "action": "upgrade", "reason": "补丁版本" },
+    { "id": "needy", "installedVersion": "0.1.0", "availableVersion": "0.1.1",
+      "action": "blocked", "reason": "依赖缺失：base-tools" }
+  ],
+  "upgradable": 1,
+  "blocked": 1
+}
+```
+
+只对本机**已装**的条目出建议（没装属于安装，不属于升级）。`repo` 不传就看设置里收藏的第一个源，
+一个收藏都没有 → 400「还没有收藏插件仓库…」。这个端点不 `stage`、不下载、不写盘——它只读索引与本机版本表。
+
+### 执行：只有 `upgrade` 那几条会进安装器
+
+```
+POST /api/plugins/market/upgrade-plan/apply
+{ "repo": "/tmp/lumen-auto-upgrade-demo/repo", "dryRun": false }
+→ { "applied": [{"id":"hello","from":"0.1.0","to":"0.1.1"}], "failed": [], "skipped": 1 }
+```
+
+`skipped` 是计划里 skip + blocked 的条数（一个字都没动的那些）。顺序复用 `upgrade-all` 的依赖拓扑序
+（同一个 `order_candidates`），单个失败只进 `failed`，后面的照装。`dryRun:true` 走完全同一套判定，
+但不进安装器——`applied` 里照列 `from`/`to`，磁盘上的 `plugin.toml` 一个字节都不变。
+
+### CLI 与界面
+
+```
+lumen plugin market plan <repo> [--json]              # 表格：↑ 可升 · · 跳过 · ✗ 挡住 + 末尾计数
+lumen plugin market auto [<repo>] [--apply] [--dry-run]
+```
+
+`auto` 不带 `<repo>` 时读设置里的收藏列表（空则报「收藏里还没有插件仓库…」）；策略关着时额外打一行
+「策略是关着的，这次只出建议」；`--apply` 才真装，`--apply --dry-run` 按 dry-run 处理（宁可少装）。
+
+设置页市场面板里，策略三件套（开关 / 通道下拉 / 只装可信签名）与「全部升级」同区：开关打开后按钮
+变成「按策略预览」，点开是确认层——绿=会装、灰=跳过、橙=挡住（后面跟 reason），底部「执行（N 项）」，
+执行完就地列出 applied / failed，不用再看第二次弹窗。

@@ -277,6 +277,27 @@ pub enum MarketAction {
         #[arg(long)]
         json: bool,
     },
+    /// 按自动升级策略出建议清单：绿=升、灰=跳、橙=挡，一个字节都不装
+    #[command(name = "plan")]
+    Plan {
+        /// 仓库地址（http(s):// 或本地目录），相对路径按当前目录解析
+        repo: String,
+        /// 输出与 `GET /api/plugins/market/upgrade-plan` 同形的 JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// 按设置里的策略跑一遍：默认只预览，`--apply` 才真的装
+    #[command(name = "auto")]
+    Auto {
+        /// 仓库地址；不给就用设置里收藏的仓库（逐个跑）
+        repo: Option<String>,
+        /// 真的装上去（不给就是预览）
+        #[arg(long)]
+        apply: bool,
+        /// 只算不装；和 `--apply` 同时给时以「不装」为准
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// `lumen plugin sync ...` 的动作。
@@ -1859,6 +1880,12 @@ async fn run_market(
             dry_run,
             json,
         } => run_market_upgrade(host, &repo, dry_run, json, &settings).await,
+        MarketAction::Plan { repo, json } => run_market_plan(host, &repo, json, &settings).await,
+        MarketAction::Auto {
+            repo,
+            apply,
+            dry_run,
+        } => run_market_auto(host, repo.as_deref(), apply, dry_run, &settings).await,
     }
 }
 
@@ -1873,19 +1900,7 @@ async fn run_market_upgrade(
     json: bool,
     settings: &lumen_core::models::AppSettings,
 ) -> std::result::Result<(), String> {
-    let resolved = if lumen_api::market_remote::is_remote(repo) {
-        repo.to_string()
-    } else {
-        let path = PathBuf::from(repo);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir()
-                .map_err(|e| format!("拿不到当前目录：{e}"))?
-                .join(path)
-        };
-        path.to_string_lossy().into_owned()
-    };
+    let resolved = resolve_market_repo(repo)?;
     let report = lumen_api::routes::plugins::upgrade_all(
         host,
         &resolved,
@@ -1930,6 +1945,164 @@ async fn run_market_upgrade(
     }
     for item in &report.skipped {
         println!("  · {} 跳过：{}", item.id, item.reason);
+    }
+    Ok(())
+}
+
+/// 仓库地址归一化：远程原样，本地相对路径按当前目录解析成绝对路径。
+fn resolve_market_repo(repo: &str) -> std::result::Result<String, String> {
+    if lumen_api::market_remote::is_remote(repo) {
+        return Ok(repo.to_string());
+    }
+    let path = PathBuf::from(repo);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("拿不到当前目录：{e}"))?
+            .join(path)
+    };
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// `market plan`：按策略出建议清单，一个字节都不装。
+async fn run_market_plan(
+    host: &PluginHost,
+    repo: &str,
+    json: bool,
+    settings: &lumen_core::models::AppSettings,
+) -> std::result::Result<(), String> {
+    let resolved = resolve_market_repo(repo)?;
+    let report = lumen_api::routes::plugins::upgrade_plan(
+        host,
+        &resolved,
+        &settings.plugins.auto_upgrade,
+        &settings.plugins.normalized_keys(),
+        &settings.plugins.normalized_retired_keys(),
+    )
+    .await
+    .map_err(|err| err.message())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    print_upgrade_plan(&report);
+    Ok(())
+}
+
+/// 计划清单的表格形态：`↑` 升、`·` 跳、`✗` 挡，右边跟一句人话理由。
+fn print_upgrade_plan(report: &lumen_api::routes::plugins::UpgradePlanReport) {
+    println!(
+        "计划：{}（通道 {} · 策略{}）",
+        report.repo,
+        report.channel,
+        if report.enabled {
+            "已启用"
+        } else {
+            "未启用，只出建议"
+        }
+    );
+    if report.items.is_empty() {
+        println!("  本机没装这个仓库里的插件，没什么可计划的");
+        return;
+    }
+    for item in &report.items {
+        let mark = match item.action.as_str() {
+            "upgrade" => "↑",
+            "blocked" => "✗",
+            _ => "·",
+        };
+        println!(
+            "  {mark} {:<16} {} → {}  {}",
+            item.id, item.installed_version, item.available_version, item.reason
+        );
+    }
+    let skipped = report
+        .items
+        .len()
+        .saturating_sub(report.upgradable + report.blocked);
+    println!(
+        "  共 {} 项：可升 {} · 挡住 {} · 跳过 {}",
+        report.items.len(),
+        report.upgradable,
+        report.blocked,
+        skipped
+    );
+}
+
+/// `market auto`：读设置里的策略与收藏仓库，预览（默认）或 `--apply` 落地。
+async fn run_market_auto(
+    host: &PluginHost,
+    repo: Option<&str>,
+    apply: bool,
+    dry_run: bool,
+    settings: &lumen_core::models::AppSettings,
+) -> std::result::Result<(), String> {
+    let policy = &settings.plugins.auto_upgrade;
+    let targets: Vec<String> = match repo {
+        Some(raw) => vec![resolve_market_repo(raw)?],
+        None => {
+            let saved = settings.plugins.normalized_market_repos();
+            if saved.is_empty() {
+                return Err(
+                    "收藏里还没有插件仓库：先用 `lumen plugin market add <url>` 加一个，\
+                     或者直接 `lumen plugin market auto <repo>`"
+                        .to_string(),
+                );
+            }
+            saved
+                .iter()
+                .map(|item| resolve_market_repo(item))
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        }
+    };
+    if !policy.enabled {
+        println!("· 策略是关着的（设置里 plugins.autoUpgrade.enabled=false），这次只出建议");
+    }
+    if apply && dry_run {
+        println!("· 同时给了 --apply 和 --dry-run：按 dry-run 处理，一个都不装");
+    }
+    // 显式的 `--apply` 是人在点头，所以策略关着也照装；只是先把话说清楚
+    let really_apply = apply && !dry_run;
+    for target in &targets {
+        let trusted = settings.plugins.normalized_keys();
+        let retired = settings.plugins.normalized_retired_keys();
+        if really_apply {
+            let report = lumen_api::routes::plugins::apply_upgrade_plan(
+                host, target, policy, &trusted, &retired, false,
+            )
+            .await
+            .map_err(|err| err.message())?;
+            println!("升级完成：{target}");
+            for item in &report.applied {
+                println!("  ✓ {} {} → {}", item.id, item.from, item.to);
+            }
+            for item in &report.failed {
+                println!("  ✗ {} 没装上：{}", item.id, item.error);
+            }
+            println!(
+                "  共 {} 项：装上 {} · 失败 {} · 没动 {}",
+                report.applied.len() + report.failed.len() + report.skipped,
+                report.applied.len(),
+                report.failed.len(),
+                report.skipped
+            );
+            continue;
+        }
+        let plan =
+            lumen_api::routes::plugins::upgrade_plan(host, target, policy, &trusted, &retired)
+                .await
+                .map_err(|err| err.message())?;
+        print_upgrade_plan(&plan);
+        if plan.upgradable > 0 {
+            println!(
+                "  确认无误就 `lumen plugin market auto {} --apply`（{} 项会装）",
+                target, plan.upgradable
+            );
+        }
     }
     Ok(())
 }

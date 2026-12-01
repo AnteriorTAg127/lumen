@@ -1,7 +1,30 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+
+/** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
+const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
+  const parts = (value: string) => value.split('.').map(part => Number.parseInt(part.replace(/\D.*$/, ''), 10) || 0);
+  const from = parts(installed);
+  const to = parts(available);
+  if (to[0] !== from[0]) return 'major';
+  if (to[1] !== from[1]) return 'minor';
+  if (to[2] !== from[2]) return 'patch';
+  return null;
+};
+
+/** 插件设置深合并：`plugins` 一层 + `autoUpgrade` 再一层（只改通道时别把开关冲掉）。 */
+const mergePluginSettings = (current: AppSettings['plugins'], patch: NonNullable<AppSettings['plugins']>) => {
+  const merged: NonNullable<AppSettings['plugins']> = { ...(current ?? {}), ...patch };
+  if (patch.autoUpgrade) {
+    const fallback = { enabled: false, channel: 'patch' as const, trustRequired: true };
+    merged.autoUpgrade = { ...(current?.autoUpgrade ?? fallback), ...patch.autoUpgrade };
+  } else if (current?.autoUpgrade) {
+    merged.autoUpgrade = current.autoUpgrade;
+  }
+  return merged;
+};
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
@@ -826,7 +849,7 @@ export const mock = {
     db.settings = {
       ...db.settings,
       ...patch,
-      plugins: patch.plugins ? { ...(db.settings.plugins ?? {}), ...patch.plugins } : db.settings.plugins,
+      plugins: patch.plugins ? mergePluginSettings(db.settings.plugins, patch.plugins) : db.settings.plugins,
     };
     persist('settings', db.settings); return clone(db.settings);
   },
@@ -1128,6 +1151,65 @@ export const mock = {
       upgraded.push({ id: entry.id, ok: true, fromVersion, toVersion: entry.version, error: null });
     }
     return { repo: market.repo, dryRun, upgraded, skipped, summary: { candidates: upgraded.length, upgraded: upgraded.length, skipped: skipped.length, failed: 0 } };
+  },
+  /** 按策略算一份计划：判定顺序与后端一致（最新 → 通道 → 签名 → 依赖 → 可升），最后把 blocked 传给下游。 */
+  marketUpgradePlan: (repo?: string): UpgradePlan => {
+    const target = repo?.trim() || (db.settings.plugins?.marketRepos ?? [])[0]?.trim() || '';
+    if (!target) throw new Error('还没有收藏插件仓库：先加一个插件源，或者带上 repo 参数');
+    const market = mock.marketIndex(target);
+    const policy = db.settings.plugins?.autoUpgrade ?? { enabled: false, channel: 'patch' as const, trustRequired: true };
+    const trust = market.signature?.trust ?? 'unverified';
+    const items: UpgradePlanItem[] = [];
+    for (const entry of market.plugins) {
+      const installed = entry.installedVersion;
+      if (!entry.installed || !installed) continue;
+      const drift = entry.hasUpdate ? driftOf(installed, entry.version) : null;
+      const push = (action: UpgradePlanItem['action'], reason: string) => items.push({
+        id: entry.id, installedVersion: installed, availableVersion: entry.version, action, reason,
+      });
+      if (!drift) { push('skip', '已是最新'); continue; }
+      if (drift === 'major') { push('skip', '超出通道（major）'); continue; }
+      if (drift === 'minor' && policy.channel === 'patch') { push('skip', '超出通道（minor）'); continue; }
+      if (policy.trustRequired && trust !== 'active') { push('blocked', '未签名，策略要求可信'); continue; }
+      if ((entry.missingDependencies ?? []).length > 0) { push('blocked', `依赖缺失：${entry.missingDependencies!.join('、')}`); continue; }
+      if (!entry.compatible) { push('skip', `需要 Lumen ≥ ${entry.minLumen ?? '?'}（当前 ${market.currentVersion}）`); continue; }
+      push('upgrade', drift === 'patch' ? '补丁版本' : '次版本');
+    }
+    const blockedIds = new Set(items.filter(item => item.action === 'blocked').map(item => item.id));
+    const deps = new Map(market.plugins.map(entry => [entry.id, Object.keys(entry.dependencies ?? {})]));
+    // 依赖被挡住的条目不能先装：一轮轮往下传，直到没有变化（计划条目有限，必然收敛）。
+    for (let pass = 0; pass < items.length + 1; pass += 1) {
+      let changed = false;
+      for (const item of items) {
+        if (item.action !== 'upgrade') continue;
+        const blocked = (deps.get(item.id) ?? []).filter(dep => blockedIds.has(dep));
+        if (blocked.length === 0) continue;
+        item.action = 'blocked';
+        item.reason = `需要先升依赖 ${blocked.join('、')}`;
+        blockedIds.add(item.id);
+        changed = true;
+      }
+      if (!changed) break;
+    }
+    return {
+      repo: market.repo, channel: policy.channel, enabled: policy.enabled, items,
+      upgradable: items.filter(item => item.action === 'upgrade').length,
+      blocked: items.filter(item => item.action === 'blocked').length,
+    };
+  },
+  /** 执行计划：只装 `upgrade` 的条目（mock 里就是推演示插件的版本号）。 */
+  marketUpgradePlanApply: (repo: string, dryRun = false): UpgradePlanApplyReport => {
+    const plan = mock.marketUpgradePlan(repo);
+    const applied: UpgradeAppliedItem[] = [];
+    const failed: UpgradeFailedItem[] = [];
+    const planned = plan.items.filter(item => item.action === 'upgrade');
+    for (const item of planned) {
+      const row = db.plugins.find(entry => entry.id === item.id);
+      if (!row) { failed.push({ id: item.id, error: '本机没有这个插件' }); continue; }
+      if (!dryRun) { Object.assign(row, { version: item.availableVersion, updatedAt: date() }); persist('plugins', db.plugins); }
+      applied.push({ id: item.id, from: item.installedVersion, to: item.availableVersion });
+    }
+    return { applied, failed, skipped: plan.items.length - planned.length };
   },
   exportPlugins: async (secrets = false) => ({
     format: 'lumen-plugins/1',

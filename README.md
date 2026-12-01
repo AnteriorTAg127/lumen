@@ -64,6 +64,11 @@ pnpm --dir web dev                         # 终端 B：前端热更新，Vite �
 | 出网代理 | 所有出网走同一个客户端：`http/https/socks5(h)`、`noProxy` 名单、直连互斥，保存即生效 | [Network](docs/API.md#出网与代理network) |
 | 跨平台 | Linux（glibc / musl）与 Windows（MSVC）各一个可执行文件，前端内嵌；可选 Tauri 桌面壳 | [构建](docs/BUILD.md) |
 
+### 插件市场与自动升级
+
+- 市场按依赖拓扑序装、单个失败不中断；源可以是本地目录也可以是 `http(s)` 索引，先验仓库签名与 wasm 摘要，再验 `minLumen`。
+- `plugins.autoUpgrade`（通道 patch/minor、只装可信签名）只是策略：`lumen plugin market plan <repo>` 出建议、`lumen plugin market auto <repo> --apply` 才落盘，界面上也要点一次确认。
+
 ### 插件页面
 
 插件页面在 `sandbox="allow-scripts"` 的 iframe 里运行，只能读五个只读数据键；要执行工具得走页面动作。只读工具直接返回结果，会改动机器的工具必须先由**宿主界面**弹出确认层——授权在宿主界面，不在插件页面里，iframe 自己说「已确认」不算数。令牌一次性、120 秒过期，确认与取消都写审批账本。
@@ -97,7 +102,7 @@ sdk/ 插件 SDK（wasm32）   web/ React SPA   plugins/ 示例插件 crate   des
 | --- | --- |
 | `scripts/dev.sh` | 缺 `web/dist` 时先构建前端，然后 `cargo run -p lumen-server`；`--no-web` 跳过前端 |
 | `scripts/smoke.sh` | 临时数据目录起真二进制，跑 **363 项**端到端断言（`BIN=… PORT=… bash scripts/smoke.sh`） |
-| `scripts/e2e-web.sh` | 真浏览器 e2e：headless Chromium 走 **34 页 / 311 项** DOM 断言，需本机 chromium（`CHROME_BIN` 可指定），默认不联网 |
+| `scripts/e2e-web.sh` | 真浏览器 e2e：headless Chromium 走 **35 页 / 330 项** DOM 断言，需本机 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/build-plugins.sh [name]` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`，中间产物收在 `target/plugins-wasm/` 再按清单拷回 |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
 | `scripts/target-budget.sh` | 构建目录守卫：报告 `target/` 分项体积，`--enforce` 按预算回收（`target/release` 永不删） |

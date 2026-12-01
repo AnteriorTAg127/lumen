@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
-use lumen_core::models::AppSettings;
+use lumen_core::models::{AppSettings, AutoUpgrade};
 use serde_json::Value;
 
 use crate::error::{ApiError, ApiResult, IntoApi};
@@ -34,6 +34,26 @@ async fn patch_settings(
     let current = state.store.app_settings().await.api()?;
     let mut merged = serde_json::to_value(&current).map_err(ApiError::from)?;
     merge(&mut merged, Value::Object(patch));
+
+    // 自动升级通道只收 `patch` / `minor`：反序列化会静默回落 patch，但保存这一道
+    // 要让写错的人当场看见，而不是存进去之后发现「怎么没升次版本」。
+    if let Some(channel) = merged
+        .get("plugins")
+        .and_then(|plugins| plugins.get("autoUpgrade"))
+        .and_then(|auto| auto.get("channel"))
+    {
+        let ok = match channel {
+            Value::String(raw) => AutoUpgrade::channel_is_valid(raw),
+            // null 等同于「没填」，走默认通道
+            Value::Null => true,
+            _ => false,
+        };
+        if !ok {
+            return Err(ApiError::bad_request(format!(
+                "自动升级通道只支持 patch / minor，收到：{channel}"
+            )));
+        }
+    }
 
     let next: AppSettings = serde_json::from_value(merged)
         .map_err(|err| ApiError::bad_request(format!("设置字段不合法：{err}")))?;
@@ -87,6 +107,8 @@ async fn patch_settings(
     // 收藏仓库同样以规范化后的值回写：非法地址与重复项不进入持久化配置。
     let market_repos = next.plugins.normalized_market_repos();
     next.plugins.market_repos = market_repos;
+    // 通道回写归一化值：大小写与空白不进库，读出来永远是 patch / minor。
+    next.plugins.auto_upgrade.channel = next.plugins.auto_upgrade.normalized_channel().to_string();
 
     state.store.save_app_settings(next.clone()).await.api()?;
     // 代理是全局出网设置，存完立刻生效（不必重启服务）。

@@ -220,6 +220,28 @@
 .plugin-market-upgrade-list li.is-skipped { color: var(--text-muted); }
 .plugin-market-upgrade-reason { flex-basis: 100%; font-size: 11.5px; line-height: 1.35; }
 .plugin-market-upgrade-result .settings-toolbar { margin: 0; }
+/* 自动升级策略区：三件套 + 一句「策略只做建议」的说明 */
+.plugin-market-policy { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-2); }
+.plugin-market-policy-switch, .plugin-market-policy-field { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text); white-space: nowrap; }
+.plugin-market-policy-switch { font-weight: 600; }
+.plugin-market-policy-field > span { color: var(--text-muted); font-size: 11.5px; }
+.plugin-market-policy input[type='checkbox'] { width: 14px; height: 14px; accent-color: var(--accent); }
+.plugin-market-policy select { padding: 4px 7px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface); color: var(--text); font-size: 12.5px; }
+.plugin-market-policy .settings-help { flex-basis: 100%; margin: 0; }
+/* 策略计划：绿=会装，灰=跳过，橙=挡住（reason 一律单独一行） */
+.plugin-market-plan-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.plugin-market-plan-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; font-size: 12.5px; color: var(--text-muted); }
+.plugin-market-plan-list code { padding: 1px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); }
+.plugin-market-plan-list small { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.plugin-market-plan-mark { width: 12px; text-align: center; font-weight: 700; }
+.plugin-market-plan-reason { flex-basis: 100%; font-size: 11.5px; line-height: 1.35; }
+.plugin-market-plan-list li.is-upgrade { border-color: color-mix(in srgb, var(--green, #4fbf7f) 45%, var(--line)); }
+.plugin-market-plan-list li.is-upgrade .plugin-market-plan-mark { color: var(--green, #4fbf7f); }
+.plugin-market-plan-list li.is-skip { opacity: .72; }
+.plugin-market-plan-list li.is-blocked { border-color: color-mix(in srgb, var(--warning, #e0a94f) 55%, var(--line)); color: var(--warning, #e0a94f); }
+.plugin-market-plan-list li.is-blocked code { color: var(--text); }
+.plugin-market-plan-list li.is-blocked .plugin-market-plan-mark { color: var(--warning, #e0a94f); }
+
 /* 源健康巡检：一次看清所有收藏源（可达 / 签名 / 新鲜度），一行一个源 */
 .plugin-market-health { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
 .plugin-market-health-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
