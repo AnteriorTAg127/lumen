@@ -3132,6 +3132,61 @@ lumen device revoke dev_xxx --yes
 
 `pair join` 会在本机登记对端设备并保存共享密钥；`--base-url` 用于告诉对端怎么回连你（默认按 `--host/--port` 或 `LUMEN_PORT` 推断）。
 
+## 待确认与裁决（Approvals）
+
+系统里有两类「等你点头」的动作：**工具审批**（回合里要执行危险工具）和**插件页面动作**（页面上点了会改机器的按钮）。它们共用一张表和**一个裁决入口**。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/approvals/inbox` | 待确认收件箱：两类合起来，`detail` 已脱敏（密钥/令牌 → `••••`）并截 200 字符；**只读**（不顺手清过期项） |
+| `POST` | `/api/approvals/resolve` | 唯一裁决入口，按 `id` 前缀分流（`pa_` → 页面动作，其余 → 工具审批） |
+| `GET` | `/api/approvals` | 工具审批的裸列表（旧端点，保留） |
+| `POST` | `/api/approvals/{id}` | 工具审批裁决（旧端点，保留；内部走同一段逻辑） |
+| `POST` | `/api/plugins/{id}/pages/{name}/actions/{tool}/confirm` | 页面动作确认（旧端点，保留） |
+| `POST` | `/api/plugins/page-actions/{id}/cancel` | 页面动作取消（旧端点，保留） |
+
+收件箱响应：
+
+```json
+{
+  "counts": { "tool": 1, "page": 0 },
+  "items": [{
+    "source": "tool",
+    "id": "18b2e4a0f9c3475f8c6d5c2a1b0e9f8d",
+    "title": "工具审批：shell",
+    "subject": "shell",
+    "sessionId": "s_…",
+    "sessionTitle": "看看磁盘",
+    "createdAt": "2026-12-01T01:20:11.004Z",
+    "expiresAt": "2026-12-01T01:30:11.004Z",
+    "remainingMs": 597042,
+    "detail": "{\"cmd\":\"df -h\"}",
+    "resolve": {
+      "allow": { "method": "POST", "path": "/api/approvals/resolve", "body": { "id": "18b2…", "decision": "allow" } },
+      "deny":  { "method": "POST", "path": "/api/approvals/resolve", "body": { "id": "18b2…", "decision": "deny" } }
+    }
+  }]
+}
+```
+
+裁决请求：
+
+```jsonc
+POST /api/approvals/resolve
+{ "id": "pa_915b…", "decision": "allow", "scope": "once" }   // scope 可选：once（默认）| always（只对工具审批有意义）
+```
+
+| 状态 | 响应 | 什么时候 |
+| --- | --- | --- |
+| 200 | `{"id","source":"tool|page","decision":"allow|deny","state":"resolved"}` | 正常裁决 |
+| 400 | `{"error":"未知的 decision：maybe（可选 allow / deny）","code":"bad_request"}` | `decision` 不是 allow/deny |
+| 404 | `{"error":"待确认 … 不存在或已处理（一次性令牌可能已经用掉了）","code":"not_found"}` | id 不存在、已裁决、或被动停止收走 |
+| 410 | `{"error":"这条待确认已经过期，请让发起方重试","code":"gone"}` | 过期（页面动作 TTL 120 秒；工具审批默认 600 秒，`LUMEN_APPROVAL_TTL_SECS` 可改） |
+
+**过期语义**：过期项不再出现在收件箱里，但后端留 5 分钟「墓碑」（最多 512 条），好让裁决回 410 而不是 404——「过期」和「没这条」对用户是两件事。`scope=always` 对页面动作没有意义，后端按 `once` 处理并记一条 warn（不是报错：通用前端可能无脑带上这个字段）。
+
+**待确认的三个状态码别混**：`400` 是旧的页面动作 confirm 自己的「令牌没用/用过了」，`410` 是统一入口的「过期/已裁决」，`404` 是「没有这个号」。前端统一口径：`400`/`410` 都当「这条失效了」处理。
+
 ## 出网与代理（Network）
 
 所有出网请求共用一个客户端，配置存在 `settings.network`。

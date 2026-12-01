@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.52.0-n29`，`cargo test --workspace` 692 passed、smoke 360 项、e2e 309 项（34 页），
+版本基线：`v0.53.0-p30`，`cargo test --workspace` 709 passed、smoke 363 项、e2e 311 项（34 页），
 Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 
 ## 一、初始目标（m00001）
@@ -318,3 +318,16 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 门禁：`cargo test --workspace` **692 passed**、release smoke **360/360**、release e2e **309/309（34 页）**、clippy/fmt/tsc/build 全绿、openapi **215 ops / 175 paths**。
 
 仍未做：页面动作并入工具审批的**同一条 resolve 路径**（现在只是同一张表、两个端点）；工具审批的到期时间；`PluginsPage` 之外的窄屏交互只覆盖这三页。
+
+## 二十三、0.53.0 的复核：裁决只有一条路，过期是明确的一件事
+
+| 你提过的点 | 状态 | 落地与证据 |
+| --- | --- | --- |
+| 「页面动作和工具审批能不能走同一个裁决入口」 | 已交付 | `POST /api/approvals/resolve` 是唯一入口：`pa_` 前缀走页面动作、其余走 `ApprovalHub`；旧的 `POST /api/approvals/{id}`、`.../confirm`、`/page-actions/{id}/cancel` 三条全部保留（内部同一段逻辑）。`crates/lumen-api/tests/approval_resolve.rs` 8 例、`crates/lumen-agent/tests/approvals.rs` 5 例 |
+| 「工具审批什么时候过期」 | 已交付（默认 10 分钟） | `ApprovalHub` 记 `expires_at`，默认 600 秒、`LUMEN_APPROVAL_TTL_SECS` 可改；`pending()` 过滤过期、过期项留 5 分钟墓碑（≤512 条）以便裁决回 **410** 而不是 404；`LUMEN_APPROVAL_TTL_SECS=1` 实测 1.5 秒后 410，同一 id 走旧端点也是 410 |
+| 「收件箱里得过期时间要说清」 | 已交付 | 两类条目都带 `expiresAt`/`remainingMs`；前端每行按秒递减（`剩 1:59` / `剩 42 秒` / `不自动过期`），归零后行变灰、按钮禁用、文案「已过期，请让发起方重试」，下一次轮询消失；410/404/409 各有行内文案 |
+| 「窄屏点得通要稳定」 | 已修（偶发红） | 收件箱卡异步出现会把列表下推，`scrollIntoView` 后坐标会 stale——e2e 改成「重新量 → 点 → 确认 `aria-pressed` 真翻了，最多三次」，不再靠一次点击赌运气 |
+
+门禁：`cargo test --workspace` **709 passed**、release smoke **363/363**、release e2e **311/311（34 页）**、clippy/fmt/tsc/build 全绿、openapi **216 ops / 176 paths**。
+
+仍未做：`GET /api/approvals` 与收件箱仍是两套读接口（一个裸列表、一个统一形状）；墓碑上限 512 条，极端刷屏时过期会退化成 404；`scope=always` 对页面动作只是忽略 + warn，没有强校验。
