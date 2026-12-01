@@ -11,6 +11,7 @@ use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use chrono::{SecondsFormat, Utc};
 use lumen_core::models::PluginInfo;
 use lumen_plugins::config_history;
 use lumen_plugins::registry::{RegistryEntry, SignatureVerdict};
@@ -1338,6 +1339,48 @@ fn lock_pending() -> std::sync::MutexGuard<'static, HashMap<String, PendingPageA
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 待确认页面动作的只读快照，给宿主账本（`GET /api/plugins/page-actions/pending`）
+/// 与统一收件箱（`GET /api/approvals/inbox`）共用。
+///
+/// 每项都算好 `remainingMs`（过期项为 0）以及 `createdAt` / `expiresAt`（按 `created`
+/// 反推的墙钟时间）；按 `created` 升序，最老的在最前面。**不删除过期项**：GET 不改状态，
+/// 清理只发生在发令牌（容量满时）与 confirm / cancel 两条路径上。
+pub(crate) fn page_actions_snapshot() -> Vec<Value> {
+    let now = Instant::now();
+    let wall = Utc::now();
+    let mut rows: Vec<(Instant, Value)> = {
+        let pending = lock_pending();
+        pending
+            .iter()
+            .map(|(id, item)| {
+                let age_ms = now.saturating_duration_since(item.created).as_millis() as u64;
+                let remaining_ms = PAGE_APPROVAL_TTL_MS.saturating_sub(age_ms);
+                let created_at = wall - chrono::Duration::milliseconds(age_ms as i64);
+                let expires_at =
+                    created_at + chrono::Duration::milliseconds(PAGE_APPROVAL_TTL_MS as i64);
+                (
+                    item.created,
+                    json!({
+                        "id": id,
+                        "plugin": item.plugin,
+                        "page": item.page,
+                        "tool": item.tool,
+                        "sessionId": item.session,
+                        "args": item.args,
+                        "ageMs": age_ms,
+                        // 常量 0：过期项留在列表里，但不会再显示负数倒计时。
+                        "remainingMs": if item.expired { 0 } else { remaining_ms },
+                        "createdAt": created_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+                        "expiresAt": expires_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+                    }),
+                )
+            })
+            .collect()
+    };
+    rows.sort_by_key(|(created, _)| *created);
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
 /// 只给集成测试用：把指定令牌标成已过期，确认接口应回 410。只动这一条，避免影响并行测试。
 #[doc(hidden)]
 pub fn expire_page_approval_for_test(approval_id: &str) -> bool {
@@ -1596,36 +1639,26 @@ struct PageActionCancelBody {
 /// 纯只读：**不清过期项**。清理只发生在发令牌（容量满了才清）与 confirm / cancel 两条路径上，
 /// 这样界面能看见「这条已经过期、等它自己消失」，也不会因为刷新一下列表就改变谁的 410。
 async fn list_pending_page_actions() -> Json<Value> {
-    let now = Instant::now();
     // 按 created 升序：最老的在最前面，界面据此先催最该处理的那条。
-    let mut rows: Vec<(Instant, Value)> = {
-        let pending = lock_pending();
-        pending
-            .iter()
-            .map(|(id, item)| {
-                let age_ms = now.saturating_duration_since(item.created).as_millis() as u64;
-                let remaining_ms = PAGE_APPROVAL_TTL_MS.saturating_sub(age_ms);
-                (
-                    item.created,
-                    json!({
-                        "id": id,
-                        "plugin": item.plugin,
-                        "page": item.page,
-                        "tool": item.tool,
-                        "sessionId": item.session,
-                        "ageMs": age_ms,
-                        // 常量 0：过期项留在列表里，但不会再显示负数倒计时。
-                        "remainingMs": if item.expired { 0 } else { remaining_ms },
-                    }),
-                )
+    // 快照已经算好 remainingMs；这里只挑出账本对外的字段，快照里的 args 不外露。
+    let items: Vec<Value> = page_actions_snapshot()
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row["id"],
+                "plugin": row["plugin"],
+                "page": row["page"],
+                "tool": row["tool"],
+                "sessionId": row["sessionId"],
+                "ageMs": row["ageMs"],
+                "remainingMs": row["remainingMs"],
             })
-            .collect()
-    };
-    rows.sort_by_key(|(created, _)| *created);
+        })
+        .collect();
     Json(json!({
         "ttlMs": PAGE_APPROVAL_TTL_MS,
         "max": PAGE_APPROVAL_MAX,
-        "items": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+        "items": items,
     }))
 }
 

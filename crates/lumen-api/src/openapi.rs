@@ -987,6 +987,13 @@ pub fn routes() -> Vec<Route> {
         ("GET", "/api/approvals", "approvals", "待审批请求", false),
         (
             "GET",
+            "/api/approvals/inbox",
+            "approvals",
+            "待确认收件箱：工具审批 + 插件页面动作，统一形状（detail 已脱敏）",
+            false,
+        ),
+        (
+            "GET",
             "/api/audit",
             "approvals",
             "统一审批日志（工具审批 + 插件授权，倒序，只读）",

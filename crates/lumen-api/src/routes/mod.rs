@@ -1,6 +1,7 @@
 //! 路由装配：把各业务模块的 `Router` 合并成一个 `/api` 子路由。
 
 pub mod approvals;
+pub mod approvals_inbox;
 pub mod audit;
 pub mod chat;
 pub mod context;
@@ -61,6 +62,7 @@ pub fn protected_router() -> Router<Arc<AppState>> {
         .merge(skills::router())
         .merge(search::router())
         .merge(approvals::router())
+        .merge(approvals_inbox::router())
         .merge(audit::router())
         .merge(files::router())
         .merge(teams::router())
