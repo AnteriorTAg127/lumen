@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.54.0-q31`，`cargo test --workspace` 733 passed、smoke 365 项、e2e 344 项（35 页），
+版本基线：`v0.59.0-v36`，`cargo test --workspace` 759 passed、smoke 379 项、e2e 355 项（36 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -377,7 +377,7 @@ Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 | 插件日志按级别阈值 + 时间窗过滤，`beforeId` 游标「加载更早」 | 排障时要「只看最近 10 分钟的 warn」，之前只能按会话筛 | store 6 例 + api 2 例；`levels` 统计全量、`total` 忽略游标，smoke 三项 |
 | 市场定期检查（默认关闭，0–168 小时），只算建议不安装 | 「每天看一眼有没有更新」是需求，但自动装是另一个决定 | 快照只在内存、`/upgrade-plan/last` 只读；改设置 60 秒内生效；doctor 的 `upgrade` 项带上次检查 |
 | 崩溃记录带调用栈（前 8 帧） | 只有一行「index out of bounds」无从下手 | `capture_stack()` 裁掉 panicking/backtrace 帧；`panic_records_a_short_stack` 断言有本帧、≤8 帧、取过一次即清 |
-| e2e 新增 4 条（等级五档、四个时间 chip、无崩溃不出栈） | 控件在但选项缺，聊天里看不出来 | 348 项 / 35 页 |
+| e2e 新增 4 条（等级五档、四个时间 chip、无崩溃不出栈） | 控件在但选项缺，聊天里看不出来 | 348 项 / 35 页（0.59 起 355 项 / 36 页） |
 
 ## 二十九、0.59.0 的复核：最初 13 条需求逐条对着实现点一遍
 
@@ -398,7 +398,19 @@ Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 | 10 | 会话管理 | `GET /api/sessions` → 8 个；标题/归档/置顶/删除/导出（inbox 与 bundles 见 API.md） | 完成 |
 | 11 | 插件加载（一切皆插件，wasm） | `GET /api/plugins` → `hello loaded 2 tools`；页面动作 `POST /api/plugins/hello/pages/overview/actions/hello_greet` 实测返回 `你好，世界！` | 完成 |
 | 12 | 一套代码跨平台 | `target/x86_64-pc-windows-gnu/release/lumen.exe` 48,008,192 B（`PE32+ x86-64`）；CI 的 windows job 每次真跑 clippy 与测试 | 完成 |
-| 13 | 前端好看、简洁、大气 | `/plugins`、`/models`、`/traces`、`/logs`（0.59）等页面；e2e 覆盖 35 页（含三档窄屏） | 完成 |
+| 13 | 前端好看、简洁、大气 | `/plugins`、`/models`、`/traces`、`/logs`（0.59）等页面；e2e 覆盖 36 页（含三档窄屏） | 完成 |
 
 结论：13 条全部落地并有真实证据，没有一条停在「设计稿」。仍未做的是**加值项**（不是原始需求的缩减）：
 Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址）、`scope=always` 对页面动作只忽略 + warn。
+
+## 三十、0.59.0 的复核（跨插件日志 + 远程体检）
+
+| 事 | 证据 | 结论 |
+| --- | --- | --- |
+| 跨插件日志聚合 | `/api/plugins/logs` 返回 `items/levels/plugins/hasMore`；实测 4 条跨插件样本里 `alpha`/`beta` 同毫秒两条按 `id` 降序、`beta` 因 `error` 在 tally 里排第一 | 完成 |
+| 三个查询口径不混 | `plugins` tally 吃时间窗+阈值+集合；`levels` 不吃阈值；明细吃全部并走游标 | 完成（四条口径各钉一个单测） |
+| 聚合页 `/logs` | e2e 六条断言（侧栏高亮、四张计数卡、等级五档 chip、时间四档 chip、表或空态、无 console 错误） | 完成 |
+| `doctor --remote` | `来源：http://127.0.0.1:7787（远程宿主）`、401/连不上/非 200/非报告四种文案、与 `--fix` 互斥退出码 2、smoke 两项 | 完成 |
+| 不做的事 | 服务端全文搜索、给聚合页返回 `total`、未知插件 404、远程 `--fix`（要写被独占的数据目录） | 记为设计边界 |
+
+基线：`cargo test --workspace` **759 passed**、release smoke **379 项**、release e2e **355 项 / 36 页**、openapi **220 ops / 180 paths**。

@@ -1134,8 +1134,31 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `GET /api/plugins/{id}/logs/sessions?since=` | 按会话汇总该插件的日志（页面下拉与「只看异常」用） | `since` 可选（严格 RFC3339），同时收窄会话组与 orphan 组；非法 `since` 是 400 | `{id, sessions:[{sessionId, title, total, warn, error, firstAt, lastAt}], orphan:{total, warn, error}}`；`sessions` 按最近活跃倒序、最多 20 个；`title` 优先取会话标题，缺失时回落 id 前 12 位；`session_id` 为 `NULL`/空串的日志归到 `orphan`——**单独 `COUNT`/`SUM`，不占 `sessions` 的 20 个名额**，所以会话再多 orphan 也是全量 | 400 `bad_request`（`since` 非 RFC3339）、404 `not_found` |
 | `DELETE /api/plugins/{id}/logs` | 清空该插件的日志 | — | `{id, removed}`；日志不是账本，删了不补写（没有按会话删的入口） | 404 `not_found` |
 | `GET /api/plugins/log-counts?sessionId=&since=` | 全部插件的日志条数，可按会话与时间范围筛 | `sessionId` 可选，空串/空白等于不筛；`since` 可选（严格 RFC3339）；两者可同时给 | `{counts:{pluginId:n}}`；没有日志（或该会话/该时间范围内没有日志）的插件不出现；非法 `since` 是 400 `{"error":"since 需要 RFC3339 时间","code":"bad_request"}` | 400 `bad_request` |
+| `GET /api/plugins/logs?level=&since=&until=&plugin=&beforeId=&limit=` | **跨插件**的同一时间窗：一个页面看全部插件最近的 warn/error（新 → 旧） | `level`/`since`/`until`/`beforeId`/`limit` 与单插件版**逐字同义**（同一个阈值级别校验、同一套 RFC3339 归一与「since 不能晚于 until」、同样 `limit+1` 判 `hasMore`、同样游标不存在时返回空页）；多一个 `plugin`：逗号分隔的插件 id（`plugin=a,b`），逐项 trim、丢空串、去重保序、最多取 64 个，**空串/全空白等于不筛**（`plugin=` 与不带一样是全量），未知 id 不报错、只是筛不出东西；静态 `/plugins/logs` 与 `/plugins/{id}/logs` 不冲突 | `{items:[{id, pluginId, level, message, at, sessionId}], levels:{debug,info,warn,error}, plugins:[{id, total, warn, error}], hasMore, since, until}`；**故意没有 `total`**——当前筛选下的条数就是 `levels` 里 ≥ 阈值那几级的和，客户端自己加（多返回一个数就多一处会和 `levels` 对不上的地方）；`levels` 吃时间窗与 `plugin` 集合、**不吃 `level` 阈值**（否则切到「≥ warn」时 debug/info 两张卡永远是 0，看不出这个窗口里到底有没有）；`plugins` 是每插件 tally，**吃时间窗 + 阈值 + `plugin` 集合**、忽略 `beforeId`/`limit`（读起来就是「在这个筛选下谁在刷错」），按 `error` → `warn` → `total` → `id` 倒序，选着 `warn` 时 `total` 只数 `warn/error`，`plugin=` 过滤后这一条只剩选中的插件；`hasMore` 只指「还有更早的行」 | 400 `bad_request`（`level` 不在四级内、`since`/`until` 非 RFC3339、`since > until`），文案与单插件版一字不差；**未知插件不 404**（聚合视图不该因为一个已卸的插件整页失败） |
 
 日志的 `at` 是宿主写入时的 UTC 毫秒串（`2026-11-30T08:01:02.123Z`，定长 24 字符），`since`/`until` 也被归一成同一形状，所以 SQL 里直接做**字符串**比较就等价于时间比较；这是一条硬前提——改写入格式（带偏移、去掉毫秒）必须同时改存储层的比较。翻页用 `beforeId` 游标而不是 `offset`：同一毫秒的多条日志靠 `(at DESC, id DESC)` 里的 `id` 决胜，所以「加载更早」既不重复也不丢行。
+
+跨插件的游标与单插件版同一个语义：`(at, id)` 是全序，`id` 全局唯一、不按插件分段，所以翻页可以跨插件边界——同毫秒的两条（不同插件各一条）也靠 `id` 决胜，既不重复也不丢行；`beforeId` 对应的行已被 2000 条裁剪掉时给空页，不会悄悄回退到第一页。`GET /api/plugins/logs?level=warn&plugin=logdemo,hello` 的响应：
+
+```json
+{
+  "items": [
+    { "id": "01j9z…k2", "pluginId": "logdemo", "level": "warn", "message": "冒烟日志：kv 写入被拒", "at": "2026-11-30T08:01:02.123Z", "sessionId": "01j9z…ab" },
+    { "id": "01j9z…j7", "pluginId": "hello", "level": "error", "message": "工具调用失败：timeout", "at": "2026-11-30T08:00:58.004Z", "sessionId": null }
+  ],
+  "levels": { "debug": 0, "info": 6, "warn": 1, "error": 1 },
+  "plugins": [
+    { "id": "hello", "total": 1, "warn": 0, "error": 1 },
+    { "id": "logdemo", "total": 1, "warn": 1, "error": 0 }
+  ],
+  "hasMore": false,
+  "since": null,
+  "until": null
+}
+```
+
+`levels` 里 `info: 6` 说明这个窗口还有 6 条 info 被 `level=warn` 挡住了（卡片照常显示它们的条数）；`plugins` 按「谁在刷错」排序，`hello` 在前是因为它的 `error` 数。
+
 
 `blocked` 的插件仍然在 `GET /api/plugins` 里（`status: "blocked"`、`lastError` 是「需要授权：…」），但 `GET /api/plugins/{id}/pages` 与页面 HTML 返回 409 `conflict`（插件在，只是没授权），工具、指令、钩子都不注册。风险能力目前只有 `http`；`kv`/`log`/`time` 默认授予。等价 CLI 是 `lumen plugin grants|grant|revoke`，设计见 [`docs/features/plugin-capability-grants.md`](features/plugin-capability-grants.md)。
 
@@ -2910,9 +2933,76 @@ lumen doctor --json             # 原始 JSON，与 GET /api/doctor 逐字段一
 lumen doctor --fix              # 顺手做三件安全动作（见下），报告追加一段「修复」
 lumen doctor --fix --dry-run    # 只说会做什么，一个字节都不改
 lumen --data-dir /tmp/lumen-check doctor   # 体检别的数据目录（与服务同规则解析）
+lumen doctor --remote http://127.0.0.1:7787 --token …   # 读正在跑的宿主（见下）
+```
+
+人读表头两行标的是**这一份报告从哪来**：
+
+```text
+Lumen 0.58.0 体检 · 10 项检查
+来源：/home/me/.lumen（本机）
 ```
 
 退出码：`0` = 没有 fail 检查**且**没有 `failed` 的修复（有 warn / `skipped` 也算过，便于放进 CI/健康脚本）；`1` = 至少一项 fail、至少一条修复 `failed`，或体检本身跑不起来。CLI 与端点同源，唯一区别是 CLI 会先按设置摆一次出网客户端（`lumen_llm::net::configure`），否则 `network` 项看到的永远是默认直连。
+
+### 远程读取（`--remote`）
+
+`lumen doctor --remote <url>` 不打本机库，改成 `GET <url>/api/doctor`，用**同一个渲染函数**打印（本地与远程共用 `crates/lumen-server/src/doctor_cli.rs::render` / `render_json`，所以两边的表逐字一致）。
+
+它存在的理由只有一条：`upgrade` 项末尾那句「上次定期检查」是 **serve 进程内存里的快照**（对应 `GET /api/plugins/market/upgrade-plan/last`），另起一个进程开同一个库永远看不到它——「CLI 里那次检查永远是空」就是这么来的。远程读的是**正在跑的那个宿主**，所以看得见。
+
+```bash
+lumen doctor --remote http://127.0.0.1:7787                     # 服务端没设令牌
+LUMEN_TOKEN=… lumen doctor --remote http://127.0.0.1:7787       # 令牌走环境变量
+lumen doctor --remote http://127.0.0.1:7787 --token … --json    # 脚本要 JSON
+lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 时按 http:// 补
+```
+
+- **令牌**：`--token` > `LUMEN_TOKEN`（与 serve 同一个变量名）。服务端 `token` 为空时不需要给。
+- **地址**：末尾 `/` 去掉后拼 `/api/doctor`；缺 scheme 补 `http://`。
+- **不碰本机**：不解数据目录、不开库、不写任何文件（`--data-dir` 在这条路上不起作用）；也不读本机的出网设置，`HTTP(S)_PROXY` 仍会按 reqwest 的默认行为生效。
+- **来源行**：人读表第二行换成 `来源：http://127.0.0.1:7787（远程宿主） · 远端版本 0.59.0`；本机模式是 `来源：<dataDir>（本机）`。
+- **`--json`**：打的是服务端那份，字段与 `GET /api/doctor` 一致（不含 `fixes`）。
+- **超时**：连接 3 秒、整体 10 秒。doctor 是「随叫随到」的那一层，不能因为对面卡住就挂在那儿。
+- **退出码**：仍按报告里的 `fail` 算（远程没有修复，所以只看 `fail`）。
+
+#### `--fix` 为什么不能远程
+
+`--remote --fix` 直接退出码 **2**，一句话：`--fix 只支持本地数据目录：诊断包可以远程读，修必须在本机`。三条理由都是硬的：
+
+1. 修复要写**那个**数据目录，而它正被远程那个进程独占（`instance-lock`），并且可能在另一台机器上——本机没有那份数据可修；
+2. `GET /api/doctor` 本来就只读，端点不提供修复（`/api/doctor?fix=1` 不是这层的东西，`--fix` 一直是 CLI 的本地行为）；
+3. 一条命令同时「读远程」和「修本机」，人一定会以为什么都修好了。要修就在那台机器上跑 `lumen doctor --fix`。
+
+#### 401 怎么处理
+
+| 现象 | 原因 | 怎么办 |
+| --- | --- | --- |
+| `✗ 401：http://…/api/doctor 拒绝了这次访问（令牌缺失或不对）——用 --token 或 LUMEN_TOKEN 给一个` | 服务端设了 `LUMEN_TOKEN` 而你没给；或者给了但对不上 | `--token <token>`，或先 `export LUMEN_TOKEN=<token>`（`lumen --token <token> doctor --remote …` 也认） |
+
+服务端没设令牌时不会 401（除 `/api/health` 外全部放行），所以「`curl /api/health` 通、远程 doctor 401」基本就是令牌问题。别把令牌写进 shell history 的常驻别名里——`LUMEN_TOKEN` 是给这种情况准备的。
+
+#### 四种失败，四条文案（退出码都是 1）
+
+| 现场 | 文案（`✗` 之后） |
+| --- | --- |
+| 连不上 | `连不上 <url>：error sending request …（Connection refused (os error 111)）——先确认那边的宿主在跑（curl <url>/api/health）` |
+| 401 | `401：<url>/api/doctor 拒绝了这次访问（令牌缺失或不对）——用 --token 或 LUMEN_TOKEN 给一个` |
+| 别的非 200 | `<url>/api/doctor 返回 HTTP 500（不是 200）：{"error":"…"}`（响应体压成一行、截到 160 字） |
+| 200 但不是报告 | `<url>/api/doctor 返回 200，但内容不是体检报告：不是合法 JSON：…——本机版本 0.59.0，要是那边更新过就一起升级` |
+
+`reqwest` 的 `Display` 只有一句「error sending request」，真正的 `Connection refused` / DNS 错误在 `source` 链上——CLI 把整条链拼进第一行，否则「连不上」等于没说。
+
+#### 读到的是「那个进程的状态」，不是「那台机器的状态」
+
+远程报告里的每一项都带着**读取那一刻、那个进程**的视角，跨进程对比出现差异不是 bug：
+
+- `instance-lock` 的「本进程持锁」指**远程宿主**，不是你手里这条 CLI；
+- `plugins` 是远程宿主内存里加载的那份（`plugins_bridge::list`），刚装的插件可能还没被它扫描到；
+- `upgrade` 的定期检查快照只有 serve 进程有，本机模式读不到，这正是 `--remote` 的存在理由；
+- `summary` 由 CLI 从 `checks` **现算**，不信远端那份 `summary`——这样「合计」与「逐项」在任何时刻都自洽。
+
+所以「本机跑一次 warn、远程跑一次 ok」通常不是矛盾，而是两个时间点／两个进程；`来源：` 那行就是为了让人一眼知道手里这份是谁的。
 
 ### `--fix`：只做三件安全动作
 

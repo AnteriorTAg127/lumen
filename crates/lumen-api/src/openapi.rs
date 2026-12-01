@@ -736,6 +736,13 @@ pub fn routes() -> Vec<Route> {
         ),
         (
             "GET",
+            "/api/plugins/logs",
+            "plugins",
+            "跨插件日志聚合：级别阈值 + 时间窗 + plugin=a,b，返回 items/levels/plugins/hasMore（(at,id) 游标）",
+            false,
+        ),
+        (
+            "GET",
             "/api/plugins/log-counts",
             "plugins",
             "全部插件的日志条数（可按 sessionId 与 since 筛，没有日志的插件不出现）",

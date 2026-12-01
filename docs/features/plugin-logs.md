@@ -314,6 +314,129 @@ hello 的日志（显示 1 / 共 1 条，新 → 旧）
 `web/src/pages/plugins/PluginLogs.tsx`、`web/src/pages/plugins/plugins.css`、
 `web/src/lib/{types,api,mock}.ts`。
 
+## 跨插件聚合
+
+前面几节都是**一个插件**的视角。真排查的时候顺序往往相反：先看出「这会儿谁在刷错」，
+再点进那只插件。逐页点开 `{id}/logs` 既慢，又把「谁先谁后」这个最有用的信息丢掉了——
+两个插件的日志摆在两个面板里，看不出它们是不是同一个回合里前后脚报的。
+
+所以加一个**跨插件**的查询口径：同一张表、同一个时间窗，所有插件的行按 `(at, id)` 排成一条轴。
+
+### 接口
+
+`GET /api/plugins/logs?level=&since=&until=&plugin=a,b&beforeId=&limit=`
+
+- `level`/`since`/`until`/`beforeId`/`limit` 复用单插件版的**同一个**归一与校验函数
+  （`log_level` / `log_bound` / `log_query_plan`），所以非法级别的 400 文案、`since > until`
+  的顺序检查、`limit` 夹到 1–500 且 SQL 里取 `limit+1` 判 `hasMore`，三处都与 `{id}/logs` 逐字一致；
+- `plugin` 是新增的那一个参数：逗号分隔（`plugin=logdemo,hello`），逐项 trim、丢空串、去重保序、
+  最多取 64 个；**空串与「没传」等价**（`plugin=` 不会被当成「筛一个叫空字符串的插件」）；
+  未知 id 不报错，只是筛不出行——聚合视图不该因为一个已卸载的插件整页 404；
+- 响应是 `{items, levels, plugins:[{id,total,warn,error}], hasMore, since, until}`。
+  **没有 `total`**：当前筛选下的条数就是 `levels` 里 ≥ 阈值那几级的和，客户端加起来即可；
+  多返回一个 `total` 就多一处会和 `levels` 对不上的地方。
+
+### 三条查询，三种口径（这是最容易搞错的地方）
+
+存储层是三个方法，各自吃不同的条件（`crates/lumen-store/src/plugin_logs.rs` 里注释了一张表）：
+
+| 方法 | 产出 | 时间窗 | 等级阈值 | `plugins` 集合 | 游标 / `limit` |
+| --- | --- | --- | --- | --- | --- |
+| `list_aggregate_logs` | `Vec<AggregateLogEntry>` | 吃 | 吃 | 吃 | 吃 |
+| `aggregate_log_plugins` | `Vec<PluginLogTally>` | 吃 | **吃** | 吃 | 忽略 |
+| `aggregate_log_levels` | `PluginLogLevelCounts` | 吃 | **不吃** | 吃 | 忽略 |
+
+两条不显眼但要紧的决定：
+
+- **`levels` 不吃阈值**。页面顶部那四张卡（debug/info/warn/error）来自它。如果它也吃阈值，
+  切到「≥ warn」时 debug/info 两张卡就会永远是 0，人立刻会误判「这个窗口里没有 info」；
+  不吃阈值，四张卡才一直是「这个时间窗里各有多少条」，同时它们也就成了「再放宽一级能多出几条」的提示。
+  这和单插件版 `plugin_log_levels` 的语义是一致的（那边同样忽略 `min_level`）。
+- **`plugins` 吃阈值**。它回答的是「**在这个筛选下**谁在刷错」，所以选着 `≥ warn` 时
+  `total` 只数 `warn + error`；否则一条 300 条 info 的插件会排在只报 2 条 error 的插件前面，
+  正好把要看的东西挤下去。它按 `error` → `warn` → `total` → `id` 倒序，`id` 兜底保证顺序稳定
+  （否则同分的插件每次刷新都可能换位置）。
+  同理它吃**同一个时间窗**：「近 1 小时谁在刷错」和「全部时间谁刷得最多」是两张完全不同的榜，
+  混口径的 tally 会立刻误导人——这是这个切片里我认为最容易写错的一处。
+- `levels` 与 `plugins` 都不吃 `beforeId`/`limit`：它们是「整个筛选窗口的汇总」，
+  跟着分页翻会变成「前 200 条的汇总」，那不是汇总。
+
+### 游标在跨插件时的语义
+
+翻页仍是 `beforeId` 游标，语义与单插件版一致：`(at, id)` 是全序，`at` 相同时靠 `id` 决胜。
+
+跨插件时唯一值得注意的是**边界落在插件之间**：同一毫秒里 `alpha` 与 `beta` 各写了一条，
+这两条在同一个 `(at, id)` 序上紧邻，翻页可能把这一对切到两页里——这不是 bug，是游标本来就该有的行为
+（单插件版同样会把同毫秒的两条切开）。真正要守的两条：
+
+1. 首页与「加载更早」用**同一个** `since`。`since` 由前端在切筛选时算一次、之后沿用，
+   否则翻着翻着下界往前滑，页与页之间会出现缝隙或重复；
+2. 拼接时按 `id` 去重。游标本身不会给重复行，但「游标所在行刚被 2000 条裁剪掉」这种边界下，
+   子查询给 `NULL` → 空页（不回退第一页），前端保留旧行时仍值得一层去重兜底。
+
+`id` 是全局唯一的（`lumen_core::new_id()`），不按插件分段，所以游标可以跨插件边界使用；
+反过来如果哪天把它改成「插件内自增」，这个接口的翻页会立刻出错——这是它最脆的一处依赖。
+
+### 页面
+
+`/logs`（`web/src/pages/plugins/LogsPage.tsx`）就是这张聚合轴的界面：
+
+- 顶部四张计数卡（`.logs-card`）来自 `levels`，点一张卡片把阈值切到那一级（再点一次回到全部级别）；
+- 「按插件」（`.logs-plugin-pill`）来自 `plugins`，一行就是一只插件：`名字 + total + warn n + error n`，
+  点一行把 `plugin` 过滤加上，右侧出现「取消只看」。用了插件过滤后这一条只剩选中的插件——
+  这是刻意的：想看别的插件先取消，而不是在「已过滤的榜」里找；
+- 下方是合并表（时间 / 插件 / 级别 / 消息 / 会话），级别阈值与时间范围（1 小时 / 24 小时 / 7 天 / 全部）
+  各有 chip，底部「加载更早」按 `beforeId` 追加；
+- 状态写在 URL 里（`?level=&range=&plugin=`，默认值不落键），用 `history.replaceState` 写回——
+  刷新、收藏、贴给别人都能还原同一个视图，但切筛选不会在浏览器里堆出一串历史；`popstate` 时从 URL 反读；
+- 空态分开说话：窗口里有日志但被筛掉 → 「没有符合条件的日志」+ 一句「这些都被当前筛选挡住了」+ 「清掉筛选」；
+  窗口里本来就没有 → 「这个时间窗里所有插件都还没写过日志」。只留白会让人以为页面坏了。
+
+### 为什么不做「服务端全文搜索」
+
+`plugin_logs` 每插件最多留 2000 条，但插件数量一多，总量仍然是十几万行级别；给它加 `LIKE '%x%'`
+在 SQLite 上就是全表扫，还得处理 FTS5 的分词（中文不分词就只能按字切，索引反而更大）。
+而真正要回答的问题不需要它：
+
+- 「谁在刷错」用 `levels` + `plugins` 两张聚合就够了，它们都是**分组计数**，代价与行数同阶；
+- 「具体是哪一条」有插件 id、级别、时间窗三个维度，收窄到几百行之后在**浏览器里**过滤一条消息串
+  是完全够用的；
+- 日志是**易失、按插件裁剪**的数据，不是账本，为它维护一份 FTS 索引（还要跟着裁剪同步删除）
+  换来的只是「搜索框能少打几个字」。
+
+所以这个切片只做「结构化筛选 + 聚合」，不做全文搜索；真需要跨日志的模糊搜索，
+那应该是把日志接进既有的事件/知识检索链路，而不是给这张表单独长一套索引。
+
+### 存储与测试
+
+```rust
+pub struct AggregateLogFilter {
+    pub min_level: Option<LogLevel>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub plugins: Option<Vec<String>>,   // None 或空 = 全部插件
+    pub limit: i64,
+    pub before_id: Option<String>,
+}
+
+impl Store {
+    pub async fn list_aggregate_logs(&self, filter: &AggregateLogFilter) -> Result<Vec<AggregateLogEntry>>;
+    pub async fn aggregate_log_plugins(&self, filter: &AggregateLogFilter) -> Result<Vec<PluginLogTally>>;
+    pub async fn aggregate_log_levels(&self, filter: &AggregateLogFilter) -> Result<PluginLogLevelCounts>;
+}
+```
+
+`plugins` 用 `plugin_id IN (SELECT value FROM json_each(?))` 绑定（一份 JSON 数组参数，
+不用为每个 id 拼一个占位符），`?` 为 `NULL` 时条件整体放空——所以三条 SQL 都是**静态字面量**，
+没有字符串拼装。
+
+单测（都在 `#[cfg(test)]` 里，`tests/` 目录不动）：store 侧
+`aggregate_merges_plugins_in_one_at_id_order`（跨插件合并、同毫秒两条都在、逐页拼接与一次取完一致）、
+`plugins_filter_narrows_the_set_and_empty_means_all`、`tally_counts_warn_and_error_and_levels_ignore_the_threshold`；
+api 侧 `aggregate_reuses_the_same_level_and_window_errors`、`aggregate_plugin_csv_is_split_deduped_and_empty_means_all`。
+冒烟在 `scripts/smoke.sh` 的「插件日志」段，`logdemo` 被清空**之前**验三项：聚合端点的默认形状、
+`plugin=logdemo` 生效、非法级别 400 且文案点名可选值。
+
 ## 6. 测试与冒烟
 
 - `crates/lumen-store/tests/plugin_logs.rs`：写入与读取顺序、`limit` 夹取、每插件 2000 上限裁剪、
