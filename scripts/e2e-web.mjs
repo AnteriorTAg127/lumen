@@ -1139,6 +1139,8 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     // 运行时证据：台账（内存累计 + 按天留存）与钩子调用记录。这三块都是 0.46/0.47 新增的，
     // 断言只钉「宿主有没有把这三份视图渲染出来、结构对不对」，不依赖具体流量数字。
     key: 'plugins-runtime',
+    // 单插件日志卡的搜索框（0.61）：与聚合页同一套交互，但 URL 键是 ?logSearch=，
+    // 因为插件详情页会把整个 query 原样带给别的 tab，共用 ?q= 会互相覆盖。
     url: `/plugins?plugin=${keys.pagePlugin}`,
     title: '插件页 · 运行时证据（台账 / 按天台账 / 钩子调用记录）',
     timeout: 25000,
@@ -1184,6 +1186,22 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const rangeKeys = rangeGroup ? [...rangeGroup.querySelectorAll('button')].map(node => clean(node)) : [];
       add('日志有四个时间范围 chip',
         !!rangeGroup && rangeKeys.length === 4, rangeKeys.join('/'));
+      // 单插件日志卡的搜索框（0.61）：真写一次，URL 键必须是 ?logSearch=。
+      const cardSearch = document.querySelector('input[aria-label="按消息内容搜索插件日志"]');
+      add('单插件日志卡有搜索框', !!cardSearch, cardSearch ? 'placeholder=' + cardSearch.placeholder : 'missing');
+      if (cardSearch) {
+        window.__e2ePluginLogSearch = window.__e2ePluginLogSearch || { typed: false };
+        const state = window.__e2ePluginLogSearch;
+        if (!state.typed && !location.search.includes('logSearch=')) {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setter.call(cardSearch, 'kv');
+          cardSearch.dispatchEvent(new Event('input', { bubbles: true }));
+          state.typed = true;
+        }
+        add('插件日志搜索词进地址栏（防抖后 ?logSearch=kv）',
+          location.search.includes('logSearch=kv'), 'search=' + location.search.slice(0, 70));
+        add('插件日志搜索框非空时有清空按钮', !!document.querySelector('button[aria-label="清空搜索"]'));
+      }
       // 崩溃记录里的调用栈：没有崩溃时不该凭空出现一个空的 details。
       const crashStack = document.querySelector('.plugins-crash-stack');
       const crashBlock = document.querySelector('.plugins-crash');
