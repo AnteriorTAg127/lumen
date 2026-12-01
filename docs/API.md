@@ -1130,11 +1130,11 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
 | --- | --- | --- | --- | --- |
-| `GET /api/plugins/{id}/logs?sessionId=&level=&since=&until=&limit=&beforeId=` | 最近的运行日志（新 → 旧），可按触发它的回合、等级阈值与时间窗筛，并往前翻页 | `limit` 缺省 200，任何值都夹到 1–500（SQL 里取 `limit+1` 判 `hasMore`）；`sessionId` 可选，空串/空白等于不筛；`level` 可选，**只收** `debug`/`info`/`warn`/`error`，语义是**阈值**（≥ 该级别，所以 `warn` 同时回 `warn` 与 `error`），其它值 → 400「未知的日志级别：x（可选 debug / info / warn / error）」；`since`/`until` 可选（严格 RFC3339，如 `2026-11-30T00:00:00.000Z`，带时区偏移的会归一成 UTC 毫秒），闭区间 `since <= at <= until`，非法输入 → 400「since 需要 RFC3339 时间」/「until 需要 RFC3339 时间」，`since > until` → 400「since 不能晚于 until」；`beforeId` 可选，取「更早一页」——传上一页最后一条的 `id`，游标不存在时返回空页（不回退到第一页） | `{id, items:[{id, pluginId, level, message, at, sessionId}], entries, total, levels:{debug,info,warn,error}, since, until, hasMore, sessions:[{id, title, count}]}`；`items` 与 `entries` 是同一份（后者留给老客户端）；`total` 是**当前筛选**下的条数；`levels` 是该插件**全量**四级计数，`GROUP BY level` 单独跑、不受任何筛选影响（页面用它标「≥ warn（3）」这种「能筛出多少」，`total` 才是「现在显示多少」）；`since`/`until` 回显归一后的实际值（没传为 `null`）；`hasMore` 表示还有更早的行；`level` 只会是四级之一（写入时归一），`message` 最多 2000 字符，`sessionId` 是宿主记录的触发回合（加载期等无回合路径为 `null`，插件自带的 `session_id` 不采信）；`sessions` 是该插件在 `since` 范围内出现过的会话（`LEFT JOIN sessions` 取标题，无标题回落 id 前 12 位，按最近活跃倒序，最多 20 条，不受 `sessionId` 影响） | 400 `bad_request`（`level` 不在四级内、`since`/`until` 非 RFC3339、`since > until`）、404 `not_found` |
+| `GET /api/plugins/{id}/logs?sessionId=&level=&since=&until=&limit=&beforeId=&search=` | 最近的运行日志（新 → 旧），可按触发它的回合、等级阈值、时间窗与**消息内容**筛，并往前翻页 | `limit` 缺省 200，任何值都夹到 1–500（SQL 里取 `limit+1` 判 `hasMore`）；`sessionId` 可选，空串/空白等于不筛；`level` 可选，**只收** `debug`/`info`/`warn`/`error`，语义是**阈值**（≥ 该级别，所以 `warn` 同时回 `warn` 与 `error`），其它值 → 400「未知的日志级别：x（可选 debug / info / warn / error）」；`since`/`until` 可选（严格 RFC3339，如 `2026-11-30T00:00:00.000Z`，带时区偏移的会归一成 UTC 毫秒），闭区间 `since <= at <= until`，非法输入 → 400「since 需要 RFC3339 时间」/「until 需要 RFC3339 时间」，`since > until` → 400「since 不能晚于 until」；`beforeId` 可选，取「更早一页」——传上一页最后一条的 `id`，游标不存在时返回空页（不回退到第一页）；`search` 可选，按**消息内容**做子串匹配：**大小写不敏感**（`KV` 与 `kv` 命中同一批；SQLite `LIKE` 的 ASCII 折叠，中文本身没有大小写），输入里的 `%`、`_`、`\` 一律**按字面**匹配（服务端转义后配 `ESCAPE '\'`，所以 `search=%25` 找的是「消息里真的有个百分号」，不是通配符），**空串/纯空白等于不过滤**，两侧空白会被 trim，超过 200 字符**只截断到前 200 个字符而不报错**（用响应里的 `searchTruncated` 告知）；与 `sessionId`/`level`/时间窗/`beforeId` 是 AND 关系 | `{id, items:[{id, pluginId, level, message, at, sessionId}], entries, total, levels:{debug,info,warn,error}, since, until, hasMore, search, searchTruncated, sessions:[{id, title, count}]}`；`items` 与 `entries` 是同一份（后者留给老客户端）；`total` 是**当前筛选**下的条数；`levels` 是该插件**全量**四级计数，`GROUP BY level` 单独跑、不受任何筛选影响（页面用它标「≥ warn（3）」这种「能筛出多少」，`total` 才是「现在显示多少」）；`since`/`until` 回显归一后的实际值（没传为 `null`）；`hasMore` 表示还有更早的行；`search` 回显归一后（trim + 截断）真正生效的词，没传为 `null`；`searchTruncated` 为 `true` 表示原词超过 200 字被截过；**`total` 吃 `search`**（它回答的是「当前筛选下多少条」，翻页时不能退化成全量），而 `levels` 依旧不受任何筛选影响；`level` 只会是四级之一（写入时归一），`message` 最多 2000 字符，`sessionId` 是宿主记录的触发回合（加载期等无回合路径为 `null`，插件自带的 `session_id` 不采信）；`sessions` 是该插件在 `since` 范围内出现过的会话（`LEFT JOIN sessions` 取标题，无标题回落 id 前 12 位，按最近活跃倒序，最多 20 条，不受 `sessionId` 影响） | 400 `bad_request`（`level` 不在四级内、`since`/`until` 非 RFC3339、`since > until`）、404 `not_found` |
 | `GET /api/plugins/{id}/logs/sessions?since=` | 按会话汇总该插件的日志（页面下拉与「只看异常」用） | `since` 可选（严格 RFC3339），同时收窄会话组与 orphan 组；非法 `since` 是 400 | `{id, sessions:[{sessionId, title, total, warn, error, firstAt, lastAt}], orphan:{total, warn, error}}`；`sessions` 按最近活跃倒序、最多 20 个；`title` 优先取会话标题，缺失时回落 id 前 12 位；`session_id` 为 `NULL`/空串的日志归到 `orphan`——**单独 `COUNT`/`SUM`，不占 `sessions` 的 20 个名额**，所以会话再多 orphan 也是全量 | 400 `bad_request`（`since` 非 RFC3339）、404 `not_found` |
 | `DELETE /api/plugins/{id}/logs` | 清空该插件的日志 | — | `{id, removed}`；日志不是账本，删了不补写（没有按会话删的入口） | 404 `not_found` |
 | `GET /api/plugins/log-counts?sessionId=&since=` | 全部插件的日志条数，可按会话与时间范围筛 | `sessionId` 可选，空串/空白等于不筛；`since` 可选（严格 RFC3339）；两者可同时给 | `{counts:{pluginId:n}}`；没有日志（或该会话/该时间范围内没有日志）的插件不出现；非法 `since` 是 400 `{"error":"since 需要 RFC3339 时间","code":"bad_request"}` | 400 `bad_request` |
-| `GET /api/plugins/logs?level=&since=&until=&plugin=&beforeId=&limit=` | **跨插件**的同一时间窗：一个页面看全部插件最近的 warn/error（新 → 旧） | `level`/`since`/`until`/`beforeId`/`limit` 与单插件版**逐字同义**（同一个阈值级别校验、同一套 RFC3339 归一与「since 不能晚于 until」、同样 `limit+1` 判 `hasMore`、同样游标不存在时返回空页）；多一个 `plugin`：逗号分隔的插件 id（`plugin=a,b`），逐项 trim、丢空串、去重保序、最多取 64 个，**空串/全空白等于不筛**（`plugin=` 与不带一样是全量），未知 id 不报错、只是筛不出东西；静态 `/plugins/logs` 与 `/plugins/{id}/logs` 不冲突 | `{items:[{id, pluginId, level, message, at, sessionId}], levels:{debug,info,warn,error}, plugins:[{id, total, warn, error}], hasMore, since, until}`；**故意没有 `total`**——当前筛选下的条数就是 `levels` 里 ≥ 阈值那几级的和，客户端自己加（多返回一个数就多一处会和 `levels` 对不上的地方）；`levels` 吃时间窗与 `plugin` 集合、**不吃 `level` 阈值**（否则切到「≥ warn」时 debug/info 两张卡永远是 0，看不出这个窗口里到底有没有）；`plugins` 是每插件 tally，**吃时间窗 + 阈值 + `plugin` 集合**、忽略 `beforeId`/`limit`（读起来就是「在这个筛选下谁在刷错」），按 `error` → `warn` → `total` → `id` 倒序，选着 `warn` 时 `total` 只数 `warn/error`，`plugin=` 过滤后这一条只剩选中的插件；`hasMore` 只指「还有更早的行」 | 400 `bad_request`（`level` 不在四级内、`since`/`until` 非 RFC3339、`since > until`），文案与单插件版一字不差；**未知插件不 404**（聚合视图不该因为一个已卸的插件整页失败） |
+| `GET /api/plugins/logs?level=&since=&until=&plugin=&beforeId=&limit=&search=` | **跨插件**的同一时间窗：一个页面看全部插件最近的 warn/error（新 → 旧） | `level`/`since`/`until`/`beforeId`/`limit`/`search` 与单插件版**逐字同义**（同一个阈值级别校验、同一套 RFC3339 归一与「since 不能晚于 until」、同样 `limit+1` 判 `hasMore`、同样游标不存在时返回空页；`search` 同样是大小写不敏感的子串、`%`/`_` 按字面、空串等于不过滤、trim 后按 200 字符截断并由 `searchTruncated` 告知）；多一个 `plugin`：逗号分隔的插件 id（`plugin=a,b`），逐项 trim、丢空串、去重保序、最多取 64 个，**空串/全空白等于不筛**（`plugin=` 与不带一样是全量），未知 id 不报错、只是筛不出东西；静态 `/plugins/logs` 与 `/plugins/{id}/logs` 不冲突 | `{items:[{id, pluginId, level, message, at, sessionId}], levels:{debug,info,warn,error}, plugins:[{id, total, warn, error}], hasMore, since, until, search, searchTruncated}`；**故意没有 `total`**——当前筛选下的条数就是 `levels` 里 ≥ 阈值那几级的和，客户端自己加（多返回一个数就多一处会和 `levels` 对不上的地方）；`levels` 吃时间窗与 `plugin` 集合、**既不吃 `level` 阈值也不吃 `search`**（否则切到「≥ warn」时 debug/info 两张卡永远是 0，看不出这个窗口里到底有没有）；`plugins` 是每插件 tally，**吃时间窗 + 阈值 + `plugin` 集合 + `search`**（否则「命中 2 条」下面会列着 12 条的插件合计）、忽略 `beforeId`/`limit`（读起来就是「在这个筛选下谁在刷错」），按 `error` → `warn` → `total` → `id` 倒序，选着 `warn` 时 `total` 只数 `warn/error`，`plugin=` 过滤后这一条只剩选中的插件；`hasMore` 只指「还有更早的行」 | 400 `bad_request`（`level` 不在四级内、`since`/`until` 非 RFC3339、`since > until`），文案与单插件版一字不差；**未知插件不 404**（聚合视图不该因为一个已卸的插件整页失败） |
 
 日志的 `at` 是宿主写入时的 UTC 毫秒串（`2026-11-30T08:01:02.123Z`，定长 24 字符），`since`/`until` 也被归一成同一形状，所以 SQL 里直接做**字符串**比较就等价于时间比较；这是一条硬前提——改写入格式（带偏移、去掉毫秒）必须同时改存储层的比较。翻页用 `beforeId` 游标而不是 `offset`：同一毫秒的多条日志靠 `(at DESC, id DESC)` 里的 `id` 决胜，所以「加载更早」既不重复也不丢行。
 
@@ -2944,6 +2944,58 @@ Lumen 0.58.0 体检 · 10 项检查
 ```
 
 退出码：`0` = 没有 fail 检查**且**没有 `failed` 的修复（有 warn / `skipped` 也算过，便于放进 CI/健康脚本）；`1` = 至少一项 fail、至少一条修复 `failed`，或体检本身跑不起来。CLI 与端点同源，唯一区别是 CLI 会先按设置摆一次出网客户端（`lumen_llm::net::configure`），否则 `network` 项看到的永远是默认直连。
+
+### 监视模式（`--watch`）
+
+`lumen doctor --watch` 把体检从「跑一次」变成「一直看着」：每 `--interval` 秒（默认 **30**，范围 **5–3600**，越界退出码 2）重新采集一次**同一份报告**（本地仍走 `doctor::report`，远程仍走 `GET /api/doctor`），把这一轮与上一轮逐项比较 `checks[]` 的 `(level, title, detail)`，**只打印变化**。比较按 `id` 配对——`id` 是契约，`title` / `detail` 是文案。
+
+```bash
+lumen doctor --watch                          # 每 30 秒一轮，Ctrl-C 停
+lumen doctor --watch --interval 5             # 5 秒一轮（下限；再短就是在打宿主）
+lumen doctor --watch --watch-count 2          # 跑满 2 轮就退出（CI / 冒烟用）
+lumen doctor --remote http://127.0.0.1:7787 --watch   # 看远程宿主的变化
+LUMEN_TOKEN=… lumen doctor --remote http://127.0.0.1:7787 --watch --interval 60
+```
+
+**首轮**是整张表（与不带 `--watch` 逐字相同，含 `来源：` 那行），末尾多一行说明：
+
+```text
+Lumen 0.59.0 体检 · 10 项检查
+来源：/home/me/.lumen（本机）
+
+[ok]   数据目录可写 — 写入并删除探针文件成功
+[warn] 插件自动升级 — 每 6 小时自动检查（上次 2026-12-01T08:00:00Z）
+        → 启用自动检查前先确认信任公钥
+
+合计：ok 9 · warn 1 · fail 0（能用，1 处要处理）
+之后只打印变化（每 30 秒；Ctrl-C 停）
+```
+
+**之后每一轮**只打「这一轮与上一轮不一样的地方」：
+
+| 现场 | 输出 |
+| --- | --- |
+| 没有任何变化 | `… 12:30:05 无变化（ok 9 · warn 1）`（fail 为 0 时省掉那一段） |
+| 等级变好（`fail → warn → ok`） | `↑ 插件自动升级：上次检查失败 → 每 6 小时自动检查（上次 …）` |
+| 等级变差 | `↓ 数据库：quick_check 通过 → quick_check 报错` |
+| 同级别但说明变了 | `± 实例锁：心跳 3 秒前 → 心跳 8 秒前`（心跳/体积这类每秒都在动的值就会出现这一行） |
+| 多了一项 | `+ [warn] 备份：没做过备份` |
+| 少了一项 | `- [ok] 磁盘：没有了（上一轮：1 GiB）` |
+
+有变化时最后一行一定是合计：`合计：ok 8 · warn 1 · fail 1（现在就坏了：1 项要修）`。
+
+四条硬规矩：
+
+1. **出现 `fail` 不会停**：只把退出码记成 1（沿用单轮的 `exit_code`），循环继续跑到 `--watch-count` 用完或 Ctrl-C。停在第一处 fail 上，等于把「后来恢复了」这件事永远藏在屏幕外。
+2. **退出码取最坏值**：监视期间任何一轮有 `fail`（或单轮跑不起来），最终退出码就是 1；全都没事才是 0。参数本身冲突仍是 2，且在碰数据目录之前返回。
+3. **非 TTY 友好**：不做 ANSI 光标移动、不清屏、不原地刷新，每轮只用 `println!` 追加一两行，每轮结束 `flush` 一次——`| tee doctor.log`、`| grep 变化`、CI 日志里都能读。`--watch` 因此**与 `--json` 互斥**（退出码 2）：`--watch 与 --json 互斥：watch 只支持人读输出…`。要结构化数据就自己轮询 `lumen doctor --json`。
+4. **只读**：`--watch` 与 `--fix`（以及只配 `--fix` 的 `--dry-run`）互斥（退出码 2）。每一轮都修一遍没有意义，而且 `--fix` 的报告本来就不重跑检查。
+
+单轮失败（库打不开、远程连不上、401）也不中止：打一行 `✗ …`，下一轮接着看；**同一句错误连续出现**时压成一行 `… 12:30:05 仍然失败（同一原因）`，免得管道里每 30 秒刷同样三行。`--watch-count` 与 `--interval` 单独出现（没有 `--watch`）也是退出码 2——静默忽略比报错更难查。
+
+`--watch-count 0`（默认）是无限；`>0` 跑满 n 轮正常退出，给冒烟与 CI 用。Ctrl-C 走默认 SIGINT（进程当场退出，退出码由 shell 报 130），doctor 不自己装信号处理。
+
+**头一两轮常会出现 `±`**：每一轮都要开一次库才跑检查，SQLite 会顺手做一次 WAL checkpoint，于是 `数据库` / `磁盘占用` 两项的 `detail`（`库 … KiB，WAL …`）会在前两轮抖一次，之后稳定。`实例锁` 的 `心跳 N 秒前` 也是每轮都在变的量——这三项出现 `±` 是正常的，不是噪声没滤掉（滤掉就等于瞒着用户）。要「安静」的监视就等它稳定，或者用 `--interval 300` 这种长间隔。
 
 ### 远程读取（`--remote`）
 

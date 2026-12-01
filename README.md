@@ -101,14 +101,15 @@ sdk/ 插件 SDK（wasm32）   web/ React SPA   plugins/ 示例插件 crate   des
 | 命令 | 作用 |
 | --- | --- |
 | `scripts/dev.sh` | 缺 `web/dist` 时先构建前端，然后 `cargo run -p lumen-server`；`--no-web` 跳过前端 |
-| `scripts/smoke.sh` | 临时数据目录起真二进制，跑 **379 项**端到端断言（`BIN=… PORT=… bash scripts/smoke.sh`） |
-| `scripts/e2e-web.sh` | 真浏览器 e2e：headless Chromium 走 **36 页 / 355 项** DOM 断言，需本机 chromium（`CHROME_BIN` 可指定），默认不联网 |
+| `scripts/smoke.sh` | 临时数据目录起真二进制，跑 **388 项**端到端断言（`BIN=… PORT=… bash scripts/smoke.sh`） |
+| `scripts/e2e-web.sh` | 真浏览器 e2e：headless Chromium 走 **36 页 / 358 项** DOM 断言，需本机 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/build-plugins.sh [name]` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`，中间产物收在 `target/plugins-wasm/` 再按清单拷回 |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
 | `scripts/target-budget.sh` | 构建目录守卫：报告 `target/` 分项体积，`--enforce` 按预算回收（`target/release` 永不删） |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、会话列表、检索、RSS，产出 Markdown 表到 `docs/bench.md` |
 | `lumen plugin …` | 插件 `list` / `install` / `verify` / `index` / `deps` / `graph` / `logs` / `grant`，与服务同一张表，不启服务也能用 |
 | `lumen doctor [--json] [--fix [--dry-run]]` | 体检：十项检查一次问清「现在为什么不对劲」，与服务端 `GET /api/doctor` 同一份报告；没有 fail 退出 0，可进 CI。`--fix` 只做三件安全动作（建 `exports/`、清超龄 `.tmp`、修剪 90 天前的台账），做完不重跑检查；`--dry-run` 一个字节都不改 |
+| `lumen doctor --remote http://127.0.0.1:7787 --watch` | 周期性体检：每 `--interval` 秒（默认 30，5–3600）重跑同一份报告，**只打印变化**（首轮整表 + 一行「之后只打印变化」，之后无变化一行 `… 12:30:05 无变化（ok 9 · warn 1）`，有变化 `↑/↓/± 标题：旧 → 新`）；`--watch-count n` 跑 n 轮退出（0 = 无限，给 CI），出现 fail 只把退出码变成 1、**循环不停**（Ctrl-C 才停）；只打一次性行、不动光标，管道里也读得懂；与 `--json` / `--fix` 互斥（退出码 2） |
 | `lumen doctor --remote http://127.0.0.1:7787` | 读**正在跑的那个宿主**（`GET /api/doctor`，令牌用 `--token` 或 `LUMEN_TOKEN`）：不打本机库，所以能看见只有 serve 进程才知道的东西（`upgrade` 项的「上次定期检查」）。渲染与本地逐字一致，顶部多一行 `来源：…（远程宿主）`；`--remote` 与 `--fix` 互斥（退出码 2） |
 | `cargo test --workspace` | 质量门禁：**637 passed**（CI 七个 job 全绿）；另有 `fmt --check`、`clippy -D warnings`、`tsc --noEmit`、openapi **210 ops / 171 paths** |
 | `git config core.hooksPath .githooks` | 每个新克隆都要跑一次：启用提交前的高熵字符串扫描（`scripts/check-secrets.sh`） |

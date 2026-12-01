@@ -178,16 +178,38 @@ impl Store {
 - `prune_plugin_logs(keep)` 是给运维/测试用的**全局**裁剪：按插件逐个删到最近 `keep` 条，返回删掉的行数；
   `keep <= 0` 表示清空全部。日常写入不需要它——单插件的 2000 上限由写入事务自己维持；
 - `plugin_log_counts` 一次 `GROUP BY plugin_id` 给出每个插件的条数，列表页不用逐个插件再查。
+- 两个 filter 结构（`PluginLogFilter` / `AggregateLogFilter`）都有一个 `search: Option<String>`，
+  归一在存储层入口做，HTTP 与 CLI 只负责把原始串递进来：
+
+  ```rust
+  /// 搜索词上限（字符数，不是字节数）：超过就截断，不报错。
+  pub const PLUGIN_LOG_SEARCH_MAX: usize = 200;
+
+  /// 归一后的搜索词 + 「原词被截过」标记，直接决定响应里的 `search` / `searchTruncated`。
+  pub struct LogSearch {
+      pub search: Option<String>,
+      pub truncated: bool,
+  }
+
+  /// trim → 空白等于不筛 → 按 `char` 截到 200；记下是否截过。
+  pub fn normalize_log_search(raw: Option<&str>) -> LogSearch;
+
+  /// `raw` → `%raw%`，并把 `\`、`%`、`_` 转义（单遍扫描，不会二次转义）。
+  pub fn like_pattern(raw: &str) -> String;
+  ```
+
+  SQL 侧就是 `AND (?N IS NULL OR message LIKE ?N ESCAPE '\\')`，绑的是 `like_pattern()` 的产物——
+  占位符仍然静态，没有拼字符串。
 
 ## 5. HTTP / CLI / 前端
 
 | 面 | 入口 | 说明 |
 | --- | --- | --- |
-| 查询 | `GET /api/plugins/{id}/logs?sessionId=&level=&since=&until=&limit=&beforeId=` | `{id, items, entries, total, levels, since, until, hasMore, sessions}`；`items` 与 `entries` 是同一份（旧键保留给老客户端）；`limit` 默认 200、夹到 1–500；`total` 是**当前筛选**下的总量；`sessionId` 空串等于不筛；`level` 是阈值（`debug`/`info`/`warn`/`error`，只收这四个，其余 400）；`since`/`until` 是 RFC3339 闭区间，`since > until` 是 400；`beforeId` 取「更早一页」；`levels` 是**全量**四级计数（不受任何筛选影响）；`sessions` 是该插件在 `since` 范围内出现过的会话（最多 20 条），不受 `sessionId` 影响 |
+| 查询 | `GET /api/plugins/{id}/logs?sessionId=&level=&since=&until=&limit=&beforeId=&search=` | `{id, items, entries, total, levels, since, until, hasMore, search, searchTruncated, sessions}`；`items` 与 `entries` 是同一份（旧键保留给老客户端）；`limit` 默认 200、夹到 1–500；`total` 是**当前筛选**下的总量；`sessionId` 空串等于不筛；`level` 是阈值（`debug`/`info`/`warn`/`error`，只收这四个，其余 400）；`since`/`until` 是 RFC3339 闭区间，`since > until` 是 400；`beforeId` 取「更早一页」；`search` 按消息内容子串匹配（大小写不敏感、`%`/`_` 按字面、空白等于不筛、trim 后超 200 字符只截断并在 `searchTruncated` 里标明），与其它筛选是 AND；`levels` 是**全量**四级计数（不受任何筛选影响）；`sessions` 是该插件在 `since` 范围内出现过的会话（最多 20 条），不受 `sessionId` 影响 |
 | 清空 | `DELETE /api/plugins/{id}/logs` | `{id, removed}`；删了不补写（没有按会话删的入口） |
 | 会话汇总 | `GET /api/plugins/{id}/logs/sessions?since=` | `{id, sessions:[...], orphan:{total, warn, error}}`；`sessions` 按最近活跃倒序、最多 20 个；未归属回合（`session_id` 为 `NULL`/空串）**单独聚合**进 `orphan`，不占会话位、不被 `LIMIT` 截断；`since` 同时收窄两组 |
 | 汇总 | `GET /api/plugins/log-counts?sessionId=&since=` | `{counts:{pluginId:n}}`，没有日志的插件不出现；带 `sessionId` 时只数该会话，带 `since` 时只数该时间之后 |
-| 终端 | `lumen plugin logs <id> [--limit N] [--json] [--clear] [--session ID] [--level LEVEL] [--since RFC3339] [--until RFC3339] [--before-id ID]` | 与接口同一份数据；`--session` 只读那一轮，`--level` 是阈值（≥ 该级别），`--since`/`--until` 夹时间窗，`--before-id` 往前翻页；参数校验与接口同文案（`--clear` 不被非法时间串挡住）；`--clear` 清空并打印条数 |
+| 终端 | `lumen plugin logs <id> [--limit N] [--json] [--clear] [--session ID] [--level LEVEL] [--since RFC3339] [--until RFC3339] [--before-id ID] [--grep TEXT]` | 与接口同一份数据；`--session` 只读那一轮，`--level` 是阈值（≥ 该级别），`--since`/`--until` 夹时间窗，`--before-id` 往前翻页；`--grep` 与 HTTP 的 `search` 是同一条路径（同一份归一 + 转义，`--json` 里同样回显 `search`/`searchTruncated`）；参数校验与接口同文案（`--clear` 不被非法时间串挡住）；`--clear` 清空并打印条数 |
 | 页面 | 插件详情 →「日志」卡（`web/src/pages/plugins/PluginLogs.tsx`） | **级别下拉**（全部级别 / ≥ debug / ≥ info / ≥ warn / error，括号里是全量计数，点选走服务端）+ 会话下拉（值来自 `/logs/sessions`）+「全部会话 / 只看异常」范围 chip + **时间范围 chip**（全部时间 / 近 1 小时 / 近 24 小时 / 近 7 天）+「加载更早」（`beforeId` 游标，**追加**而不是替换）；级别与时间窗写进地址栏 `?logLevel=&logRange=`（刷新/分享还原同一视图）；选中会话后卡头出现「打开会话 / 看这轮的轨迹 / 复制会话 id」；每行末尾显示会话标题（截到 18 字符，`title` 挂 `标题 · 完整 id`；无标题回落 id 前 12 位，加载期显示 `-`） |
 
 字段形状见 [`docs/API.md`](../API.md) 的「插件运行日志」表。CLI 输出形如：
@@ -340,11 +362,11 @@ hello 的日志（显示 1 / 共 1 条，新 → 旧）
 
 存储层是三个方法，各自吃不同的条件（`crates/lumen-store/src/plugin_logs.rs` 里注释了一张表）：
 
-| 方法 | 产出 | 时间窗 | 等级阈值 | `plugins` 集合 | 游标 / `limit` |
-| --- | --- | --- | --- | --- | --- |
-| `list_aggregate_logs` | `Vec<AggregateLogEntry>` | 吃 | 吃 | 吃 | 吃 |
-| `aggregate_log_plugins` | `Vec<PluginLogTally>` | 吃 | **吃** | 吃 | 忽略 |
-| `aggregate_log_levels` | `PluginLogLevelCounts` | 吃 | **不吃** | 吃 | 忽略 |
+| 方法 | 产出 | 时间窗 | 等级阈值 | `plugins` 集合 | `search` | 游标 / `limit` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `list_aggregate_logs` | `Vec<AggregateLogEntry>` | 吃 | 吃 | 吃 | 吃 | 吃 |
+| `aggregate_log_plugins` | `Vec<PluginLogTally>` | 吃 | **吃** | 吃 | **吃** | 忽略 |
+| `aggregate_log_levels` | `PluginLogLevelCounts` | 吃 | **不吃** | 吃 | **不吃** | 忽略 |
 
 两条不显眼但要紧的决定：
 
@@ -360,6 +382,11 @@ hello 的日志（显示 1 / 共 1 条，新 → 旧）
   混口径的 tally 会立刻误导人——这是这个切片里我认为最容易写错的一处。
 - `levels` 与 `plugins` 都不吃 `beforeId`/`limit`：它们是「整个筛选窗口的汇总」，
   跟着分页翻会变成「前 200 条的汇总」，那不是汇总。
+- **`search` 的口径与 `level` 相反：`plugins` 吃、`levels` 不吃。** `plugins` 回答的是「**在这个筛选下**
+  谁在刷错」，搜索框打了 `timeout` 之后还按全量列 12 条合计，榜和下面的表就对不上了；
+  `levels` 是「这个时间窗里各有多少条」的地基，一旦跟着搜索词走，四张卡会在打字时不停跳成
+  `1 / 0 / 0 / 0`，而人恰恰需要「放宽到全部级别还有多少条」这个参照。所以卡片的说明里也写清了：
+  卡片不跟着搜索词走。
 
 ### 游标在跨插件时的语义
 
@@ -392,20 +419,12 @@ hello 的日志（显示 1 / 共 1 条，新 → 旧）
 - 空态分开说话：窗口里有日志但被筛掉 → 「没有符合条件的日志」+ 一句「这些都被当前筛选挡住了」+ 「清掉筛选」；
   窗口里本来就没有 → 「这个时间窗里所有插件都还没写过日志」。只留白会让人以为页面坏了。
 
-### 为什么不做「服务端全文搜索」
+### 为什么是 `LIKE` 而不是 FTS5
 
-`plugin_logs` 每插件最多留 2000 条，但插件数量一多，总量仍然是十几万行级别；给它加 `LIKE '%x%'`
-在 SQLite 上就是全表扫，还得处理 FTS5 的分词（中文不分词就只能按字切，索引反而更大）。
-而真正要回答的问题不需要它：
-
-- 「谁在刷错」用 `levels` + `plugins` 两张聚合就够了，它们都是**分组计数**，代价与行数同阶；
-- 「具体是哪一条」有插件 id、级别、时间窗三个维度，收窄到几百行之后在**浏览器里**过滤一条消息串
-  是完全够用的；
-- 日志是**易失、按插件裁剪**的数据，不是账本，为它维护一份 FTS 索引（还要跟着裁剪同步删除）
-  换来的只是「搜索框能少打几个字」。
-
-所以这个切片只做「结构化筛选 + 聚合」，不做全文搜索；真需要跨日志的模糊搜索，
-那应该是把日志接进既有的事件/知识检索链路，而不是给这张表单独长一套索引。
+早期这一节写的是「不做服务端模糊搜索」，理由是「十几万行全表扫 + 中文分词」。真做下去之后
+前半句被实测推翻了（见下面「[按内容搜索](#按内容搜索)」里的毫秒数），后半句仍然成立，
+所以结论从「不做」改成了「做，但只做 `LIKE`」：搜索词走 `message LIKE '%x%' ESCAPE '\'`，
+**不建 FTS5 表**。为什么不建，那一节里有完整的账。
 
 ### 存储与测试
 
@@ -436,6 +455,100 @@ impl Store {
 api 侧 `aggregate_reuses_the_same_level_and_window_errors`、`aggregate_plugin_csv_is_split_deduped_and_empty_means_all`。
 冒烟在 `scripts/smoke.sh` 的「插件日志」段，`logdemo` 被清空**之前**验三项：聚合端点的默认形状、
 `plugin=logdemo` 生效、非法级别 400 且文案点名可选值。
+
+## 按内容搜索
+
+结构化筛选回答「谁、哪一级、什么时候」，回答不了「那条把 64KB 上限撞破的日志里到底写了什么」。
+所以 `/logs` 与 `{id}/logs` 都多了一个 `search`，CLI 上是 `--grep`：一个**按消息内容**的子串过滤，
+和级别、时间窗、会话、插件集合是 AND 关系。
+
+### 口径
+
+- **子串，不是分词**：`search=kv 写入` 命中 `错误：kv 写入被拒`。匹配对象只有 `message` 一列，
+  不看插件名、不看会话标题。
+- **大小写不敏感**（ASCII）：`KV` 与 `kv` 命中同一批。这不是我们加的 `LOWER()`，而是 SQLite `LIKE`
+  自带的 ASCII 折叠——好处是不用为搜索付出索引/函数调用，代价是它只折叠 ASCII，
+  中文、日文、土耳其语 `İ` 都不折叠。日志里真正会需要「忽略大小写」的只有英文标识符与
+  `ERROR`/`Error` 这种写法，所以够用；真要 Unicode 折叠，得换成 `LOWER(message) LIKE ...`，
+  那等于放弃以后给 `message` 建任何索引的可能。
+- **`%`、`_`、`\` 按字面**：用户输入永远当「文本」而不是「模式」。`search=%` 找的是「消息里真的
+  有个百分号」，不是「任何消息」。实现上是 `like_pattern()` 单遍扫描转义三个字符，再交给
+  `... LIKE ?N ESCAPE '\'`——占位符仍是静态的，SQL 里没有一个字节来自用户输入。
+  这条不是洁癖：日志里 `50%`、`kv_read_ms`、Windows 路径 `C:\temp` 都是常见文本，
+  不转义的话「搜 `50%` 会返回全部日志」这种坑会一路滑到线上。
+- **空串 / 纯空白 = 不过滤**：`search=` 与不传 `search` 完全等价（不留一个「匹配空串」的行为，
+  否则每条日志都命中，`total` 变成 `levels` 的和，页面看不出区别但语义已经错了）。
+  两侧空白先 trim：`search=  kv ` 与 `search=kv` 同义。
+- **上限 200 个字符（`PLUGIN_LOG_SEARCH_MAX`），超了截断而不报错**：搜索框里粘一整段
+  stack trace 是常态，为此回 400 只会让人以为接口坏了。截断后响应里 `search` 回显**真正生效**的
+  那 200 字，`searchTruncated: true` 告诉页面「你看到的不是全部词」。CLI 同样在标题下打一行
+  `内容筛选：…（已截断到 200 字符）`。
+- **`search` 与其它筛选 AND**，翻页时跟着 `beforeId` 一起走：第 2 页必须用同一个搜索词，
+  否则页与页之间会出现重复或缝隙——和 `since` 是同一条理由。
+
+### 谁吃 `search`、谁不吃（和 `level` 一样不对称）
+
+| 方法 | 吃 `search` 吗 | 为什么 |
+| --- | --- | --- |
+| `list_plugin_logs_filtered` / `list_aggregate_logs` | 吃 | 明细表本身 |
+| `count_plugin_logs_filtered`（单插件 `total`） | 吃 | `total` 回答「当前筛选下多少条」，不吃搜索词就会在翻页时突然涨回去 |
+| `aggregate_log_plugins`（聚合 `plugins` 榜） | 吃 | 榜要回答「**在这个筛选下**谁在刷错」，不吃的话「命中 2 条」下面会列着 12 条的插件合计 |
+| `aggregate_log_levels`（四张等级卡） | **不吃** | 卡片是「这个时间窗里各有多少条」的地基；跟着搜索词走会在打字时跳成 `1/0/0/0`，人需要的是「放宽到全部级别还有多少」这个参照 |
+| `plugin_log_levels`（单插件 `levels`） | **不吃** | 同上，它与阈值一起被忽略，页面才能标「≥ warn（3）」 |
+
+页面在搜索框下面写了一行小字说明这件事（「上面四张卡不跟着搜索词走」），
+不然「搜完发现 info 卡还是 27」会被当成 bug。
+
+### 为什么不用 FTS5
+
+`LIKE '%x%'` 在 SQLite 上确实是全表扫描，前导通配符用不上索引。但把账算在三件具体的事上，
+FTS5 依然不划算：
+
+1. **词表要维护**。FTS5 默认 `unicode61` 分词器对中文是按「连续汉字串」切，`kv写入被拒` 会被切成
+   一个词，搜 `写入` 一条都搜不到；要用 `trigram` 才能做子串匹配，那等于把原文再存三份。
+   要真做好，得自建词表 + 分词器（`simple`/`icu`），而这份词表要跟着插件的日志文案变化维护——
+   日志文案是插件的自由文本，今天加一句中文、明天加一句带下划线的标识符，词表永远追不上。
+2. **写放大**。日志是**热写**路径：每插件 2000 条上限，满了就删最旧、写最新（`insert_plugin_log`
+   在一个事务里做）。加一张 FTS5 表意味着每次插入多一次索引写、每次裁剪多一次索引删，
+   而这张表的写入频率比仓库里任何业务表都高（插件每打一行日志就写一次）。用 2000 条/插件的
+   上限去换热写路径上的一次额外 B-tree 更新，方向反了。
+3. **实测：单插件亚毫秒，聚合几十毫秒**。在这个仓库的机器上（`cargo test --release`，`like_scan_timing`，
+   一只插件塞满 2000 条、62 只陪跑凑出 128000 行的聚合最坏情况，每项跑 10 次取最快）：
+
+   | 查询 | 行数 | 最快一次 |
+   | --- | --- | --- |
+   | 单插件明细 `list_plugin_logs_filtered`（一只插件塞满上限） | 2000 | **0.93 ms** |
+   | 单插件 `total`（`count_plugin_logs_filtered`） | 2000 | 0.84 ms |
+   | 聚合明细，全时间窗（最坏情况） | 128000 | **76.6 ms** |
+   | 聚合 `plugins` 榜（`aggregate_log_plugins`） | 128000 | 50.4 ms |
+   | 聚合明细，近 3 天 | ≈13700 | 31.2 ms |
+   | 聚合明细，近 1 天（页面默认窗口） | ≈4570 | **18.1 ms** |
+
+   结论要分开念，别拿第一行去替第二行背书：
+
+   - **单插件**（`/plugins/{id}/logs?search=`、CLI `--grep`）是亚毫秒，扫描面被
+     「一只插件最多 2000 条」硬钉死，无论仓库里有多少插件都不会变慢——这是最常走的那条路；
+   - **聚合**（`/logs?search=`）是**十几到几十毫秒**，不是几毫秒。128000 行全时间窗 76.6 ms、
+     默认的近 1 天窗 18.1 ms；`plugins` 榜是另一次扫描（50.4 ms），聚合端点里三次查询
+     （明细 / `levels` / `plugins`）目前是**串行** `await` 的，所以最坏情况是三者相加。
+     这条比单插件贵一个数量级，原因是它没有
+     `plugin_id` 上的等值前缀，只能顺着 `at` 索引倒着走、边走边 `LIKE`，命中率低时要一直在走。
+   - 这笔钱在这个页面上是值得的：聚合页是**人主动打开、主动打字**的界面，250ms 防抖之后
+     每次查询预算本来就是「一次网络往返 + 一次渲染」的量级，76ms 落在预算内；
+     而真拿 FTS5 换这 76ms，付的是热写路径上的索引写、一张跟着裁剪同步删除的影子表、
+     一套中文分不开的词表。**如果哪天聚合搜索真的成了瓶颈**（比如日志不再按插件裁剪、
+     或者插件数上到几百），该换的是 FTS5 的 `trigram` 分词器（它是为子串匹配设计的，
+     不是 `unicode61`），而不是现在先把复杂度买进来。
+
+### 接口与页面
+
+- `GET /api/plugins/{id}/logs?...&search=` 与 `GET /api/plugins/logs?...&search=`，两者共用
+  `normalize_log_search()` 与 `like_pattern()`，响应都回显 `search` / `searchTruncated`；
+- CLI：`lumen plugin logs <id> --grep <text>`（追加在 `--before-id` 之后，`--grep` 缺省等于不筛）；
+- 页面：`/logs` 的筛选行最左边一个搜索框（`aria-label="按消息内容搜索"`），
+  **250ms 防抖**（`SEARCH_DEBOUNCE`），输入落进地址栏 `?q=`（`history.replaceState`，不堆历史），
+  与 `?level=&range=&plugin=` 共存、`popstate` 时一起还原；右侧清空按钮同时清掉输入框与生效词；
+  搜索态下空态文案会点名「`「q」`」并把「清掉筛选」一起清空。
 
 ## 6. 测试与冒烟
 
@@ -471,6 +584,25 @@ api 侧 `aggregate_reuses_the_same_level_and_window_errors`、`aggregate_plugin_
   store 侧 `level_ordering_and_parsing`、`min_level_is_a_threshold_and_levels_ignore_the_filter`、
   `since_and_until_bound_the_window_inclusively`、`before_id_paging_neither_duplicates_nor_skips`；
   api 侧 `unknown_level_is_400_and_names_the_choices`、`non_rfc3339_bounds_are_400_and_the_window_must_be_ordered`。
+- 搜索的测试（同两个 `#[cfg(test)]` 模块）：
+  - `like_pattern_escapes_wildcards`：`50%` → `%50\%%`、`a_b` → `%a\_b%`、`c:\temp` → `%c:\\temp%`，
+    空串 → `%%`；顺带盯 `normalize_log_search` 的 trim / 空白 / 200 字截断（按 `char` 数，不是字节）；
+  - `search_escapes_wildcards_and_ignores_ascii_case`：库里有 `5000 requests` / `50% off` / `axb` /
+    `a_b` / `Timeout 连接超时` / `TIMEOUT 再一次`，搜 `50%` 只回 `50% off`、搜 `a_b` 只回 `a_b`、
+    搜 `timeout` 回两条、`"  超时  "` 回一条、空白回全部——**转义与大小写不敏感是同一条测试钉住的**；
+  - `search_stacks_with_level_and_time_window`：搜索 + `≥ warn` + 时间窗三条 AND，
+    `total` 与明细一起变，而 `plugin_log_levels` 的全量计数保持 4 条不变；
+  - `aggregate_search_is_the_same_set_as_per_plugin_search`：同一批数据走「聚合一次」与
+    「逐插件各查一次再并起来」，两边的 id 集合必须相等（这条是防「聚合少一个 `plugin_id` 前缀
+    就多扫/少扫」的回归），并且 `aggregate_log_plugins` 吃 `search`、`aggregate_log_levels` 不吃；
+  - api 侧 `search_is_trimmed_truncated_and_never_400`：trim 后两路一致、201 字截到 200 且
+    `searchTruncated: true`、正好 200 字不算截断、`search` 与非法 `level` 同时出现仍报那条级别 400；
+  - `like_scan_timing`（`#[ignore]`）：就是上面那张表的出数脚本，`cargo test -p lumen-store --release
+    like_scan_timing -- --ignored --nocapture` 才会跑，常规测试不受它拖累。
+- 冒烟在「插件日志」段、`DELETE` 之前加五项：`?search=KV`（大小写不敏感 + `search` 回显 +
+  `searchTruncated: false` + `levels` 仍是全量）、`?search=%25`（`%` 按字面：`total == 0`）、
+  聚合 `?search=` 只回匹配行且大小写等价、聚合 `plugins` 榜跟着搜索词收窄而 `levels` 与不带
+  `search` 时逐字相同、`--grep 'kv 写入'` 命中 1 行而 `--grep '没有这段文字'` 一行不命中。
 
 ## 7. 已知边界
 
@@ -488,3 +620,9 @@ api 侧 `aggregate_reuses_the_same_level_and_window_errors`、`aggregate_plugin_
   这些行只在「全部会话」下出现；
 - **清空不可撤销**：日志不是账本，删掉不补写——所以界面走二次确认，接口本身不做软删；
 - **清空不按会话收窄**：`DELETE` 删的是整个插件的日志；界面上选中会话时确认框会明确提示这一点。
+- **单插件的日志卡还没有搜索框**：接口（`?search=`）与 CLI（`--grep`）都通了，但
+  `web/src/pages/plugins/PluginLogs.tsx` 这一轮不在改动范围内，所以插件详情页的「日志」卡
+  只有级别/会话/时间三个筛选。聚合页 `/logs` 已经有搜索框（这轮的重点是它）。
+  下一步要补的是把同一个 250ms 防抖搜索框搬进 `PluginLogs.tsx`，顺手把 `?logSearch=` 加进它的 URL 状态；
+- **搜索是 ASCII 折叠**：`LIKE` 只折叠 ASCII 的大小写，`Ä`/`ä`、`İ`/`i` 不折叠，中文没有大小写问题；
+  要 Unicode 折叠就得换成 `LOWER(message) LIKE LOWER(?)`，代价是再也用不上任何索引。
