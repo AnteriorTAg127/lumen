@@ -453,18 +453,6 @@
   display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px;
   margin-left: 4px; padding-left: 8px; border-left: 1px dashed var(--line);
 }
-.plugin-logs-chip {
-  display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 0 9px;
-  border: 1px dashed var(--line); border-radius: 999px; background: transparent;
-  color: var(--muted); font-size: 11.5px; font-weight: 520;
-}
-.plugin-logs-chip:hover { color: var(--text); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); }
-.plugin-logs-chip[data-active='true'] {
-  border-style: solid;
-  border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
-  background: color-mix(in srgb, var(--accent) 11%, var(--surface));
-  color: var(--accent);
-}
 .plugin-logs-links {
   display: inline-flex; flex-wrap: wrap; align-items: center; gap: 9px;
   margin-left: 4px; font-size: 11px; font-weight: 500; letter-spacing: 0;
@@ -857,19 +845,28 @@
 
 .logs-table-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; }
 .logs-filters { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.logs-chip {
-  display: inline-flex; align-items: center; min-height: 26px; padding: 0 9px;
+/* 级别 / 时间 chip：聚合页 `.logs-chip`、插件卡 `.plugin-logs-chip` 两套类名都要留着
+   （e2e 各按自己的类名找），外观共用这一份——原来两边各抄了一遍，只有字体一处差异。
+   `gap` 给插件卡的计数 span 用；聚合页的 chip 没有子元素，量不到差别。 */
+.logs-chip, .plugin-logs-chip {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 0 9px;
   border: 1px dashed var(--line); border-radius: 999px; background: transparent;
-  color: var(--muted); font: 500 11.5px/1 var(--sans); cursor: pointer;
+  color: var(--muted); cursor: pointer;
 }
-.logs-chip:hover { color: var(--text); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); }
-.logs-chip[data-active='true'] {
+.logs-chip { font: 500 11.5px/1 var(--sans); }
+.plugin-logs-chip { font-size: 11.5px; font-weight: 520; }
+.logs-chip:hover, .plugin-logs-chip:hover {
+  color: var(--text); border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+}
+.logs-chip[data-active='true'], .plugin-logs-chip[data-active='true'] {
   border-style: solid;
   border-color: color-mix(in srgb, var(--accent) 48%, var(--line));
   background: color-mix(in srgb, var(--accent) 11%, var(--surface));
   color: var(--accent);
 }
 .logs-chip-sep { width: 1px; height: 18px; margin: 0 2px; background: var(--line); }
+/* `LogFilters` 的 `extra` 槽位：下一轮的「导出」按钮塞这里，和筛选 chip 同一行对齐。 */
+.log-filters-extra { display: inline-flex; align-items: center; gap: 6px; margin-left: 2px; }
 .logs-table-meta { margin-left: auto; color: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums; }
 .logs-refresh { display: inline-flex; align-items: center; gap: 5px; }
 
@@ -907,4 +904,17 @@
   .logs-table th:nth-child(1) { width: 96px; }
   .logs-table th:nth-child(2) { width: 108px; }
   .logs-table th:nth-child(5) { width: 76px; }
+}
+
+/* 导出按钮组：塞在筛选条最右侧（`LogFilters` 的 `extra` 槽）。
+   390 宽下会换行到第二行——它属于「动作」而不是「筛选」，换行比压缩 chip 更清楚。 */
+.log-filters-extra {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.logs-export {
+  white-space: nowrap;
 }

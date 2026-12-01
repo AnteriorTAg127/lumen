@@ -20,31 +20,29 @@
  * - 「加载更早」用上一页最后一条的 id 当游标（`(at, id)` 全序，跨插件也成立），
  *   而不是按时间戳猜——同一毫秒里不同插件的两条靠 id 决胜负。
  */
-import { CircleAlert, RefreshCw, ScrollText, Search, X } from 'lucide-react';
+import { CircleAlert, Download, RefreshCw, ScrollText, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { errorMessage } from '../../components/settings/common';
-import { api } from '../../lib/api';
+import { aggregateLogsExportUrl, api } from '../../lib/api';
 import type {
   AggregateLogEntry,
   AggregateLogPage,
   PluginLogLevel,
 } from '../../lib/types';
+import { LogFilters, logSince } from './LogFilters';
+import type { LogFilterOption, LogLevelChoice, LogTimeRange } from './LogFilters';
 import './plugins.css';
 
 /** 一页多少条：和单插件面板一致，表格滚一屏刚好。 */
+// 与后端 `EXPORT_ROW_LIMIT` 对齐；只用于提示文案，真正的上限由服务端夹。
+const EXPORT_HINT = 5000;
 const LIMIT = 200;
-
-/** 搜索框防抖：250ms。够快（打字停顿即出结果）又够慢（不会一个字一次请求）。 */
-const SEARCH_DEBOUNCE = 250;
 
 /** 等级名次：算「≥ 某级别」的合计用，顺序与后端 `LogLevel::rank` 一致。 */
 const LEVEL_RANK: Record<PluginLogLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 };
 const LEVELS = ['debug', 'info', 'warn', 'error'] as const;
 
-type LevelChoice = 'all' | PluginLogLevel;
-type TimeRange = 'all' | '1h' | '24h' | '7d';
-
-const LEVEL_CHOICES: { key: LevelChoice; label: string }[] = [
+const LEVEL_CHOICES: readonly LogFilterOption<LogLevelChoice>[] = [
   { key: 'all', label: '全部级别' },
   { key: 'debug', label: '≥ debug' },
   { key: 'info', label: '≥ info' },
@@ -52,33 +50,30 @@ const LEVEL_CHOICES: { key: LevelChoice; label: string }[] = [
   { key: 'error', label: '仅 error' },
 ];
 
-/** 时间范围：`hours` 为 `null` 表示不设下界（「全部」）。 */
-const RANGES: { key: TimeRange; label: string; hours: number | null }[] = [
-  { key: '1h', label: '1 小时', hours: 1 },
-  { key: '24h', label: '24 小时', hours: 24 },
-  { key: '7d', label: '7 天', hours: 24 * 7 },
-  { key: 'all', label: '全部', hours: null },
+/**
+ * 时间范围的文案与顺序（`1 小时 → 24 小时 → 7 天 → 全部`，与插件卡那边的顺序不同，
+ * 先照现状保留）；「全部」= 不设下界，具体小时数由 `LogFilters` 的 `LOG_RANGE_HOURS` 提供。
+ */
+const RANGES: readonly LogFilterOption<LogTimeRange>[] = [
+  { key: '1h', label: '1 小时' },
+  { key: '24h', label: '24 小时' },
+  { key: '7d', label: '7 天' },
+  { key: 'all', label: '全部' },
 ];
-
-function sinceFor(range: TimeRange): string | undefined {
-  const hours = RANGES.find(row => row.key === range)?.hours;
-  // `toISOString()` 就是 `2026-11-30T02:52:32.880Z` 这种定长 UTC 毫秒串，后端要的正是它。
-  return hours ? new Date(Date.now() - hours * 3_600_000).toISOString() : undefined;
-}
 
 /** URL 是唯一的状态源：三个键各自一个读函数，非法值一律回落到默认（不报错、不留白）。 */
 function search(): URLSearchParams {
   return new URLSearchParams(window.location.search);
 }
 
-function levelFromUrl(): LevelChoice {
+function levelFromUrl(): LogLevelChoice {
   const raw = search().get('level')?.trim().toLowerCase();
   return raw && (LEVELS as readonly string[]).includes(raw) ? (raw as PluginLogLevel) : 'all';
 }
 
-function rangeFromUrl(): TimeRange {
+function rangeFromUrl(): LogTimeRange {
   const raw = search().get('range')?.trim();
-  return RANGES.some(row => row.key === raw) ? (raw as TimeRange) : 'all';
+  return RANGES.some(row => row.key === raw) ? (raw as LogTimeRange) : 'all';
 }
 
 function pluginFromUrl(): string | null {
@@ -91,7 +86,7 @@ function searchFromUrl(): string {
 }
 
 /** 写回 URL：只动这四个键，其余参数原样保留；默认值不落键，URL 才短。 */
-function syncUrl(level: LevelChoice, range: TimeRange, plugin: string | null, q: string): void {
+function syncUrl(level: LogLevelChoice, range: LogTimeRange, plugin: string | null, q: string): void {
   const next = search();
   if (level === 'all') next.delete('level');
   else next.set('level', level);
@@ -125,8 +120,8 @@ function shortSession(sessionId: string | null): string {
 }
 
 export function LogsPage(): JSX.Element {
-  const [level, setLevel] = useState<LevelChoice>(levelFromUrl);
-  const [range, setRange] = useState<TimeRange>(rangeFromUrl);
+  const [level, setLevel] = useState<LogLevelChoice>(levelFromUrl);
+  const [range, setRange] = useState<LogTimeRange>(rangeFromUrl);
   const [plugin, setPlugin] = useState<string | null>(pluginFromUrl);
   // `typed` 是输入框里当下这串字，`q` 是防抖之后真正发出去的那个词——两者分开，
   // 打字时输入框才不会被「等一会儿才更新」的请求状态拖住。
@@ -135,7 +130,7 @@ export function LogsPage(): JSX.Element {
   const [page, setPage] = useState<AggregateLogPage>();
   const [rows, setRows] = useState<AggregateLogEntry[]>([]);
   // 第一页取数时把 `since` 定死，后面翻页沿用同一个下界——否则翻着翻着窗口会往前滑。
-  const [since, setSince] = useState<string | undefined>(() => sinceFor(rangeFromUrl()));
+  const [since, setSince] = useState<string | undefined>(() => logSince(rangeFromUrl()));
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [reloading, setReloading] = useState(0);
@@ -145,18 +140,10 @@ export function LogsPage(): JSX.Element {
   const [olderHasMore, setOlderHasMore] = useState(false);
   const [olderError, setOlderError] = useState('');
 
-  // 250ms 防抖：`typed` 停下来才把它变成 `q`（撞上 `q` 就不重复设，免得空转一轮请求）。
-  useEffect(() => {
-    const next = typed.trim();
-    if (next === q) return;
-    const timer = window.setTimeout(() => setQ(next), SEARCH_DEBOUNCE);
-    return () => window.clearTimeout(timer);
-  }, [q, typed]);
-
   // 四个筛选条件一变就重取第一页；同时把状态写回 URL（刷新/前进后退都能恢复）。
   useEffect(() => {
     let active = true;
-    const window = sinceFor(range);
+    const window = logSince(range);
     setSince(window);
     setPage(undefined);
     setRows([]);
@@ -333,60 +320,49 @@ export function LogsPage(): JSX.Element {
 
         <section className="page-card logs-table-card">
           <header className="logs-table-head">
-            <div className="logs-filters" role="group" aria-label="日志筛选">
-              <div className="plugins-search" style={{ width: 190 }} role="search">
-                <Search size={13} aria-hidden="true" />
-                <input
-                  type="search"
-                  value={typed}
-                  placeholder="搜索消息内容"
-                  aria-label="按消息内容搜索"
-                  onChange={event => setTyped(event.target.value)}
-                  onKeyDown={event => {
-                    // 回车跳过防抖：明确要立刻看结果的人不该再等 250ms。
-                    if (event.key === 'Enter') setQ(typed.trim());
-                  }}
-                />
-                {typed ? (
-                  <button
-                    type="button"
-                    className="logs-clear"
-                    aria-label="清空搜索"
-                    title="清空搜索"
-                    onClick={() => {
-                      // 清空不走防抖：按钮是明确动作，等 250ms 会让人以为没生效。
-                      setTyped('');
-                      setQ('');
-                    }}
-                  >
-                    <X size={12} />
-                  </button>
-                ) : null}
-              </div>
-              {LEVEL_CHOICES.map(choice => (
-                <button
-                  key={choice.key}
-                  type="button"
-                  className="logs-chip"
-                  data-active={level === choice.key}
-                  onClick={() => setLevel(choice.key)}
-                >
-                  {choice.label}
-                </button>
-              ))}
-              <span className="logs-chip-sep" aria-hidden="true" />
-              {RANGES.map(row => (
-                <button
-                  key={row.key}
-                  type="button"
-                  className="logs-chip"
-                  data-active={range === row.key}
-                  onClick={() => setRange(row.key)}
-                >
-                  {row.label}
-                </button>
-              ))}
-            </div>
+            <LogFilters
+              level={level}
+              onLevel={setLevel}
+              levelOptions={LEVEL_CHOICES}
+              range={range}
+              onRange={setRange}
+              rangeOptions={RANGES}
+              search={q}
+              onSearch={setQ}
+              draft={typed}
+              onDraft={setTyped}
+              searchLabel="按消息内容搜索"
+              searchPlaceholder="搜索消息内容"
+              searchStyle={{ width: 190 }}
+              extra={
+                // 导出的是「当前筛选」的最新一屏（上限 5000 行），不接翻页游标：
+                // 文件一旦落地，续传这件事就再也说不清了。
+                <div className="log-filters-extra" role="group" aria-label="导出">
+                  {(['csv', 'json'] as const).map(format => (
+                    <button
+                      key={format}
+                      type="button"
+                      className="button secondary logs-export"
+                      data-format={format}
+                      title={`把当前筛选下最多 ${EXPORT_HINT} 条日志导出为 ${format.toUpperCase()}`}
+                      onClick={() =>
+                        window.location.assign(
+                          aggregateLogsExportUrl(format, {
+                            level: level === 'all' ? undefined : level,
+                            since: logSince(range),
+                            plugins: plugin ? [plugin] : undefined,
+                            search: q || undefined,
+                          }),
+                        )
+                      }
+                    >
+                      <Download size={13} aria-hidden="true" />
+                      导出 {format.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+              }
+            />
             <span className="logs-table-meta">
               {loading ? '正在读取…' : hitNote}
               {truncated ? '（搜索词超过 200 字，只按前 200 字匹配）' : ''}

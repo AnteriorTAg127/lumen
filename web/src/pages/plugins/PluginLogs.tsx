@@ -25,28 +25,26 @@
  * 明细与 `total` 吃——否则搜一个没命中的词，下拉数字会一起归零，「真没日志」与
  * 「都被筛掉了」就分不开了。
  */
-import { RefreshCw, Search, Trash2, X } from 'lucide-react';
+import { RefreshCw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   DeleteConfirmation, errorMessage, useSettingsAction, useSettingsResource,
 } from '../../components/settings/common';
 import { api } from '../../lib/api';
 import type {
-  PluginLogEntry, PluginLogLevel, PluginLogSessionSummary,
+  PluginLogEntry, PluginLogSessionSummary,
 } from '../../lib/types';
+import { LogLevelSelect, LogRangeChips, LogSearchBox, logSince } from './LogFilters';
+import type { LogFilterOption, LogLevelChoice, LogTimeRange } from './LogFilters';
 
 /** 一页最多显示 200 行：后端上限 500，这里按「够看清最近出了什么事」取值。 */
 const LOG_LIMIT = 200;
-
-/** 搜索框防抖：和聚合页同一个 250ms——打字停顿即出结果，又不会一个字一次请求。 */
-const SEARCH_DEBOUNCE = 250;
 
 /**
  * 级别下拉的取值：`all` 不筛，其余都是**阈值**（「≥ 该级别」）。
  * `error` 的阈值等于只留 error，所以它同时是「只要错误」那一档。
  */
-type LevelChoice = 'all' | PluginLogLevel;
-const LEVELS: { key: LevelChoice; label: string }[] = [
+const LEVELS: readonly LogFilterOption<LogLevelChoice>[] = [
   { key: 'all', label: '全部级别' },
   { key: 'debug', label: '≥ debug' },
   { key: 'info', label: '≥ info' },
@@ -58,34 +56,30 @@ const LEVELS: { key: LevelChoice; label: string }[] = [
 type SessionScope = 'all' | 'abnormal';
 const isAbnormal = (session: PluginLogSessionSummary) => session.warn + session.error > 0;
 
-/** 时间范围：`hours` 为 undefined 表示不筛。 */
-type TimeRange = 'all' | '1h' | '24h' | '7d';
-const TIME_RANGES: { key: TimeRange; label: string; hours?: number }[] = [
-  { key: 'all', label: '全部时间' },
-  { key: '1h', label: '近 1 小时', hours: 1 },
-  { key: '24h', label: '近 24 小时', hours: 24 },
-  { key: '7d', label: '近 7 天', hours: 24 * 7 },
+/**
+ * 时间范围：文案、顺序、`title` 都照插件卡现状（「全部」在最前，与聚合页相反）；
+ * 具体小时数由 `LogFilters` 的 `LOG_RANGE_HOURS` 提供。
+ */
+const TIME_RANGES: readonly LogFilterOption<LogTimeRange>[] = [
+  { key: 'all', label: '全部时间', title: '不按时间筛选' },
+  { key: '1h', label: '近 1 小时', title: '只看最近 1 小时的日志' },
+  { key: '24h', label: '近 24 小时', title: '只看最近 24 小时的日志' },
+  { key: '7d', label: '近 7 天', title: '只看最近 168 小时的日志' },
 ];
 
 const LEVEL_KEYS = LEVELS.map(item => item.key);
 const RANGE_KEYS = TIME_RANGES.map(item => item.key);
 
-/** 时间 chip → 接口的 `since`（RFC3339 UTC 毫秒串）；「全部时间」不传。 */
-function sinceFor(range: TimeRange): string | undefined {
-  const hours = TIME_RANGES.find(item => item.key === range)?.hours;
-  return hours ? new Date(Date.now() - hours * 3_600_000).toISOString() : undefined;
-}
-
 /** 地址栏里的等级（非法/缺省一律 `all`，别让一条坏链接把页面搞空）。 */
-function levelFromUrl(): LevelChoice {
+function levelFromUrl(): LogLevelChoice {
   const raw = new URLSearchParams(location.search).get('logLevel');
-  return LEVEL_KEYS.includes(raw as LevelChoice) ? raw as LevelChoice : 'all';
+  return LEVEL_KEYS.includes(raw as LogLevelChoice) ? raw as LogLevelChoice : 'all';
 }
 
 /** 地址栏里的时间窗（同上）。 */
-function rangeFromUrl(): TimeRange {
+function rangeFromUrl(): LogTimeRange {
   const raw = new URLSearchParams(location.search).get('logRange');
-  return RANGE_KEYS.includes(raw as TimeRange) ? raw as TimeRange : 'all';
+  return RANGE_KEYS.includes(raw as LogTimeRange) ? raw as LogTimeRange : 'all';
 }
 
 /** 地址栏里的搜索词：`?logSearch=`（与聚合页的 `?q=` 同义，键名分开免得两页互相覆盖）。 */
@@ -97,7 +91,7 @@ function searchFromUrl(): string {
  * 把等级、时间窗与搜索词写回地址栏：`replaceState` 不重挂页面，只让「刷新 / 复制链接」能
  * 还原同一个视图。其它查询参数（比如 `PluginsPage` 自己的 `?plugin=`）原样保留。
  */
-function syncUrl(level: LevelChoice, range: TimeRange, q: string) {
+function syncUrl(level: LogLevelChoice, range: LogTimeRange, q: string) {
   const search = new URLSearchParams(location.search);
   if (level === 'all') search.delete('logLevel'); else search.set('logLevel', level);
   if (range === 'all') search.delete('logRange'); else search.set('logRange', range);
@@ -177,21 +171,14 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
     setQ('');
   }
   // 等级、时间窗、搜索词从地址栏起步：分享出去的链接能直接落到同一个视图。
-  const [level, setLevel] = useState<LevelChoice>(levelFromUrl);
-  const [timeRange, setTimeRange] = useState<TimeRange>(rangeFromUrl);
-  // 250ms 防抖：`typed` 停下来才变成 `q`（撞上 `q` 就不重设，免得空转一轮请求）。
-  useEffect(() => {
-    const next = typed.trim();
-    if (next === q) return;
-    const timer = window.setTimeout(() => setQ(next), SEARCH_DEBOUNCE);
-    return () => window.clearTimeout(timer);
-  }, [q, typed]);
+  const [level, setLevel] = useState<LogLevelChoice>(levelFromUrl);
+  const [timeRange, setLogTimeRange] = useState<LogTimeRange>(rangeFromUrl);
   useEffect(() => { syncUrl(level, timeRange, q); }, [level, q, timeRange]);
   // 浏览器前进/后退时页面不重挂，手动把三个可分享参数追回来。
   useEffect(() => {
     const restore = () => {
       setLevel(levelFromUrl());
-      setTimeRange(rangeFromUrl());
+      setLogTimeRange(rangeFromUrl());
       setTyped(searchFromUrl());
       setQ(searchFromUrl());
     };
@@ -201,7 +188,7 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
 
   // 明细与汇总一起取：一个是当前筛选下的第一页，一个是（同一时间范围内）全部会话的汇总。
   const load = useCallback(async () => {
-    const since = sinceFor(timeRange);
+    const since = logSince(timeRange);
     const [page, summaries] = await Promise.all([
       api.pluginLogs(pluginId, LOG_LIMIT, {
         sessionId: session || undefined,
@@ -262,7 +249,7 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
 
   /** 级别下拉里每一项的数字：由**全量** `levels` 算，和当前筛选取值无关。 */
   const levelCounts = data?.page.levels;
-  const countFor = (choice: LevelChoice): number => {
+  const countFor = (choice: LogLevelChoice): number => {
     if (!levelCounts) return 0;
     const all = levelCounts.debug + levelCounts.info + levelCounts.warn + levelCounts.error;
     switch (choice) {
@@ -288,12 +275,12 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
     const nextVisible = next === 'abnormal' ? summaries.filter(isAbnormal) : summaries;
     if (session && !nextVisible.some(item => item.sessionId === session)) setSession('');
   };
-  const chooseRange = (next: TimeRange) => {
-    setTimeRange(next);
+  const chooseRange = (next: LogTimeRange) => {
+    setLogTimeRange(next);
     // 换了时间窗，上一轮选中的会话可能已经不在范围内：回到「全部会话」，别让下拉悬空。
     setSession('');
   };
-  const chooseLevel = (next: LevelChoice) => {
+  const chooseLevel = (next: LogLevelChoice) => {
     setLevel(next);
   };
   const copySessionId = async (id: string) => {
@@ -310,7 +297,7 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
       const next = await api.pluginLogs(pluginId, LOG_LIMIT, {
         sessionId: session || undefined,
         level: level === 'all' ? undefined : level,
-        since: sinceFor(timeRange),
+        since: logSince(timeRange),
         beforeId: cursor,
         // 翻页必须带同一个搜索词，否则第 2 页会混进不命中的行（和 `since` 同一条理由）。
         search: q || undefined,
@@ -349,35 +336,15 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
     </p>
 
     <div className="plugin-logs-head">
-      <div className="plugins-search plugin-logs-search" role="search">
-        <Search size={13} aria-hidden="true" />
-        <input
-          type="search"
-          value={typed}
-          placeholder="搜索消息内容"
-          aria-label="按消息内容搜索插件日志"
-          onChange={event => setTyped(event.target.value)}
-          onKeyDown={event => {
-            // 回车跳过防抖：明确要立刻看结果的人不该再等 250ms。
-            if (event.key === 'Enter') setQ(typed.trim());
-          }}
-        />
-        {typed ? (
-          <button
-            type="button"
-            className="logs-clear"
-            aria-label="清空搜索"
-            title="清空搜索"
-            onClick={() => {
-              // 清空不走防抖：按钮是明确动作，等 250ms 会让人以为没生效。
-              setTyped('');
-              setQ('');
-            }}
-          >
-            <X size={12} />
-          </button>
-        ) : null}
-      </div>
+      <LogSearchBox
+        className="plugin-logs-search"
+        value={typed}
+        onValue={setTyped}
+        committed={q}
+        onSubmit={setQ}
+        label="按消息内容搜索插件日志"
+        placeholder="搜索消息内容"
+      />
       <div className="plugin-logs-sessions">
         <label className="plugin-logs-session-pick">
           <span>会话</span>
@@ -389,15 +356,14 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
             </option>)}
           </select>
         </label>
-        <label className="plugin-logs-session-pick">
-          <span>级别</span>
-          <select value={level} aria-label="按等级筛选日志（阈值：≥ 该级别）"
-            onChange={event => chooseLevel(event.target.value as LevelChoice)}>
-            {LEVELS.map(item => <option key={item.key} value={item.key}>
-              {item.label}（{countFor(item.key)}）
-            </option>)}
-          </select>
-        </label>
+        <LogLevelSelect
+          level={level}
+          onLevel={chooseLevel}
+          options={LEVELS}
+          label="按等级筛选日志（阈值：≥ 该级别）"
+          fieldLabel="级别"
+          count={countFor}
+        />
         <div className="plugin-logs-chips" role="group" aria-label="会话范围">
           <button type="button" className="plugin-logs-chip"
             data-active={scope === 'all' ? 'true' : undefined}
@@ -411,15 +377,16 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
             只看异常<span className="plugin-logs-count">{abnormalCount}</span>
           </button>
         </div>
-        <div className="plugin-logs-time-chips" role="group" aria-label="时间范围">
-          {TIME_RANGES.map(item => <button key={item.key} type="button" className="plugin-logs-chip"
-            title={item.hours ? `只看最近 ${item.hours} 小时的日志` : '不按时间筛选'}
-            data-active={timeRange === item.key ? 'true' : undefined}
-            aria-pressed={timeRange === item.key}
-            onClick={() => chooseRange(item.key)}>
-            {item.label}
-          </button>)}
-        </div>
+        <LogRangeChips
+          range={timeRange}
+          onRange={chooseRange}
+          options={TIME_RANGES}
+          chipClassName="plugin-logs-chip"
+          groupClassName="plugin-logs-time-chips"
+          groupLabel="时间范围"
+          pressed
+          dataActive="when-active"
+        />
       </div>
       <div className="plugin-logs-actions">
         <button type="button" className="plugins-button is-tiny" disabled={!data} onClick={retry}>

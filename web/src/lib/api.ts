@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, ScheduledCheckReport, UpgradePlan, UpgradePlanApplyReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogLevelCounts, PluginLogList, PluginLogOptions, PluginLogPage, PluginLogSessionsView, PluginLogTally, AggregateLogEntry, AggregateLogOptions, AggregateLogPage, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
+  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, ScheduledCheckReport, UpgradePlan, UpgradePlanApplyReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogLevelCounts, PluginLogList, PluginLogOptions, PluginLogPage, PluginLogSessionsView, PluginLogTally, AggregateLogEntry, AggregateLogOptions, AggregateLogPage, LogExportFormat, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
   Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -685,6 +685,34 @@ export const api = {
   toggleSkill: (name: string, enabled: boolean) => patch<SkillToggleResult>(`/skills/${segment(name)}`, { enabled }),
   deleteSkill: (name: string) => del<SkillDeleted>(`/skills/${segment(name)}`),
 };
+
+/**
+ * 插件日志导出的地址（`GET /api/plugins/logs/export`）：**只拼 URL，不发请求**。
+ *
+ * 导出走的是浏览器的下载通道（响应带 `content-disposition: attachment`），所以调用方
+ * 拿到字符串之后应该 `window.location.assign(url)`、或者塞进 `<a href download>`——
+ * 用 `fetch` 反而要先把几千行读进内存再拼 `Blob`，白白多一次拷贝，还丢掉浏览器的
+ * 「另存为」与断点续传。
+ *
+ * 筛选口径与 [`api.aggregateLogs`] 完全一样（后端是同一个校验函数），差别只有三点：
+ * - `format`：`csv`（后端缺省）或 `json`，其它值后端 400；
+ * - `beforeId` **不参与**：导出的是「当前筛选下最新的一批」快照，不是可续传的分片，
+ *   后端会忽略它（传了也不报错）——所以把地址栏里现有的筛选条件原样带过来是安全的；
+ * - `limit` 是「这次最多导多少行」，上限 5000，只会往下夹；被截断时后端在响应头
+ *   `x-lumen-truncated: 1` 里说明「还有更多」，这个函数不管响应，也就看不到它。
+ */
+export function aggregateLogsExportUrl(format: LogExportFormat, options: AggregateLogOptions = {}): string {
+  return `${base}/plugins/logs/export${query({
+    format,
+    level: options.level,
+    since: options.since,
+    until: options.until,
+    // 空集合不拼参数：后端把「没这一项」和「空串」都当成不筛。
+    plugin: options.plugins?.length ? options.plugins.join(',') : undefined,
+    limit: options.limit,
+    search: options.search,
+  })}`;
+}
 
 // Shared transport for the lazily loaded governance features.
 export { query as costQuery, json as costRequest };

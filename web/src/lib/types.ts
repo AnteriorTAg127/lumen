@@ -387,6 +387,14 @@ export interface AggregateLogOptions {
 }
 
 /**
+ * 插件日志导出的格式：`csv`（Excel 直接开）或 `json`（连筛选条件一起留档）。
+ *
+ * 单独给个名字是因为页面要把用户选的格式存进 state、再传给
+ * `aggregateLogsExportUrl()`；两处各写一个 `'csv' | 'json'` 是两份真相。
+ */
+export type LogExportFormat = 'csv' | 'json';
+
+/**
  * 插件运行时台账的一行：`GET /api/plugins/stats`。
  *
  * 和日志不是一回事：日志是**插件自己写的**（落库、重启还在），台账是**宿主数出来的**
