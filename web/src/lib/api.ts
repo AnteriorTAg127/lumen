@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, ScheduledCheckReport, UpgradePlan, UpgradePlanApplyReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogLevelCounts, PluginLogList, PluginLogOptions, PluginLogPage, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
+  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, ScheduledCheckReport, UpgradePlan, UpgradePlanApplyReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogLevelCounts, PluginLogList, PluginLogOptions, PluginLogPage, PluginLogSessionsView, PluginLogTally, AggregateLogEntry, AggregateLogOptions, AggregateLogPage, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
   Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -182,6 +182,61 @@ function normalizeInboxCall(call: InboxCall | string, legacyBody: Record<string,
     : { method: 'POST', path: first, body: legacyBody };
 }
 
+/** 等级名次：demo 模式算「≥ 某级别」用，顺序与后端 `LogLevel::rank` 一致。 */
+const LOG_RANK: Record<'debug' | 'info' | 'warn' | 'error', number> = { debug: 0, info: 1, warn: 2, error: 3 };
+
+/**
+ * demo 模式的聚合页：把每个演示插件的日志拼起来，再按与后端**同一套口径**筛选、
+ * 排序、分页——演示数据小，直接在内存里做比在 mock 里造四个新接口划算。
+ *
+ * 三块数据的口径必须跟后端一致，否则演示态会「看起来像 bug」：
+ * `levels` 不吃 `level`（只吃时间窗与插件集合）、`plugins` 吃全部但忽略游标与分页。
+ */
+function demoAggregatePage(options: AggregateLogOptions): AggregateLogPage {
+  const scoped = options.plugins?.length ? options.plugins : mock.plugins().map(plugin => plugin.id);
+  const rows: AggregateLogEntry[] = [];
+  for (const id of scoped) {
+    try {
+      rows.push(...mock.pluginLogs(id, 500, undefined, options.since).entries);
+    } catch {
+      // 演示数据里没有这个插件（例如刚卸载）：按「没有日志」处理，和后端一样不报 404。
+    }
+  }
+  const until = options.until;
+  const within = until ? rows.filter(entry => entry.at <= until) : rows;
+  const threshold = options.level ? LOG_RANK[options.level] : 0;
+  const matched = within.filter(entry => LOG_RANK[entry.level] >= threshold);
+  // `(at, id)` 全序，新的在前——和 SQL 里的 `ORDER BY at DESC, id DESC` 同一个键。
+  const sorted = [...matched].sort((left, right) => (left.at === right.at
+    ? (left.id < right.id ? 1 : -1)
+    : (left.at < right.at ? 1 : -1)));
+  const cursor = options.beforeId ? matched.find(entry => entry.id === options.beforeId) : undefined;
+  const after = cursor
+    ? sorted.filter(entry => entry.at < cursor.at || (entry.at === cursor.at && entry.id < cursor.id))
+    : sorted;
+  const limit = Math.max(1, Math.min(500, Math.trunc(options.limit ?? 200) || 200));
+  const levels: PluginLogLevelCounts = { debug: 0, info: 0, warn: 0, error: 0 };
+  for (const entry of within) levels[entry.level] += 1;
+  const tally = new Map<string, PluginLogTally>();
+  for (const entry of matched) {
+    const row = tally.get(entry.pluginId) ?? { id: entry.pluginId, total: 0, warn: 0, error: 0 };
+    row.total += 1;
+    if (entry.level === 'warn') row.warn += 1;
+    if (entry.level === 'error') row.error += 1;
+    tally.set(entry.pluginId, row);
+  }
+  const plugins = [...tally.values()].sort((left, right) => right.error - left.error
+    || right.warn - left.warn || right.total - left.total || left.id.localeCompare(right.id));
+  return {
+    items: after.slice(0, limit),
+    levels,
+    plugins,
+    since: options.since ?? null,
+    until: options.until ?? null,
+    hasMore: after.length > limit,
+  };
+}
+
 /**
  * demo 模式的补形：`mock.pluginLogs` 只会给「最近一页」，没有筛选与游标，
  * 这里把它的旧形状补成 `PluginLogPage`，页面与报告只认一种形状。
@@ -348,6 +403,25 @@ export const api = {
       options.until ? `&until=${encodeURIComponent(options.until)}` : ''}${
       options.beforeId ? `&beforeId=${encodeURIComponent(options.beforeId)}` : ''}`),
     () => demoLogPage(mock.pluginLogs(id, limit, options.sessionId, options.since)),
+  ),
+  /**
+   * 跨插件日志：一个页面看全部插件的 warn/error，不用逐个插件点开。
+   *
+   * 三块数据的口径不同（见 [`AggregateLogPage`]）：`items` 是这一页明细，`levels` 是
+   * 时间窗内、**不受 `level` 影响**的四级计数，`plugins` 是当前筛选下每插件的
+   * `{total, warn, error}`（忽略游标与分页）。`plugins` 为空数组等于「全部插件」。
+   */
+  aggregateLogs: (options: AggregateLogOptions = {}) => via(
+    () => get<AggregateLogPage>(`/plugins/logs${query({
+      level: options.level,
+      since: options.since,
+      until: options.until,
+      // 空集合不拼参数：后端把「没这一项」和「空串」都当成不筛。
+      plugin: options.plugins?.length ? options.plugins.join(',') : undefined,
+      beforeId: options.beforeId,
+      limit: options.limit,
+    })}`),
+    () => demoAggregatePage(options),
   ),
   /** 清空该插件的日志；删了不补写，所以界面上要二次确认。 */
   clearPluginLogs: (id: string) => via(() => del<PluginLogCleared>(`/plugins/${segment(id)}/logs`), () => mock.clearPluginLogs(id)),

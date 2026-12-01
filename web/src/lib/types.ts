@@ -312,6 +312,68 @@ export interface PluginLogCleared { id: string; removed: number }
 export interface PluginLogCounts { counts: Record<string, number> }
 
 /**
+ * 跨插件聚合视图的一行：`GET /api/plugins/logs` 的 `items`。
+ *
+ * 字段和 [`PluginLogEntry`] 一模一样——同一张表、同一套写入归一，差别只在查询条件
+ * （那边绑一个插件，这边绑一个插件集合）。单独起个名字是为了让 review 一眼看出
+ * 「这行来自聚合页还是单插件面板」：两个端点的行形状相同，混用时编译器帮不上忙。
+ */
+export type AggregateLogEntry = PluginLogEntry;
+
+/**
+ * 一个插件在当前筛选下的计数：聚合页「按插件」那条（一个插件一行）。
+ *
+ * `total` 里含着 `warn` 与 `error`（不是「其它」）；数组按「谁在刷错」排：
+ * `error` 降序 → `warn` 降序 → `total` 降序 → 插件 id 升序。
+ * 没有日志的插件不出现（不是全 0 行）。
+ */
+export interface PluginLogTally {
+  id: string;
+  total: number;
+  warn: number;
+  error: number;
+}
+
+/**
+ * `GET /api/plugins/logs`：一个页面看全部插件的日志。
+ *
+ * 三块数据的口径**故意不同**，别拿其中一个去校验另一个：
+ * - `items`：本页明细（新的在前，`(at, id)` 全序），受 `level`/时间窗/`plugins`/
+ *   `beforeId`/`limit` 全部约束；
+ * - `levels`：当前时间窗 + 插件集合下的四级计数，**不吃 `level`**——四张卡要能显示
+ *   被阈值挡掉的那两级，否则切到「≥ warn」时 debug/info 永远是 0；
+ * - `plugins`：每个插件的 `{total, warn, error}`，**吃**时间窗 + `level` + 插件集合，
+ *   但**忽略** `beforeId`/`limit`（它是整个筛选的汇总，不是这一页）。
+ *
+ * 响应里没有 `total`：`levels` 的四级之和就是当前窗口里的总条数（再叠 `level` 阈值
+ * 时用「≥ 该级别」的和），多给一个 `total` 就是第二份真相。
+ */
+export interface AggregateLogPage {
+  items: AggregateLogEntry[];
+  levels: PluginLogLevelCounts;
+  plugins: PluginLogTally[];
+  since: IsoUtc | null;
+  until: IsoUtc | null;
+  hasMore: boolean;
+}
+
+/**
+ * 跨插件日志的筛选条件：拼进 `GET /api/plugins/logs` 的查询串。
+ *
+ * `level` 是**阈值**（`warn` = `warn` + `error`），`since`/`until` 是闭区间，
+ * `plugins` 是插件集合（**空数组等于全部插件**，不是「一个都不要」），
+ * `beforeId` 是「只看比这条更早的」游标（上一页最后一条的 id）。
+ */
+export interface AggregateLogOptions {
+  level?: PluginLogLevel;
+  since?: string;
+  until?: string;
+  plugins?: string[];
+  beforeId?: string;
+  limit?: number;
+}
+
+/**
  * 插件运行时台账的一行：`GET /api/plugins/stats`。
  *
  * 和日志不是一回事：日志是**插件自己写的**（落库、重启还在），台账是**宿主数出来的**
