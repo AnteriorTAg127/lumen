@@ -18,7 +18,8 @@ use lumen_plugins::registry::{RegistryEntry, SignatureVerdict};
 use lumen_plugins::HookEntry;
 use lumen_plugins::HookPoint;
 use lumen_store::plugin_logs::{
-    AggregateLogFilter, LogLevel, PluginLogFilter, AGGREGATE_PLUGIN_MAX,
+    normalize_log_search, AggregateLogFilter, LogLevel, LogSearch, PluginLogFilter,
+    AGGREGATE_PLUGIN_MAX,
 };
 use lumen_store::{
     normalize_log_since, PluginLogSession, PLUGIN_LOG_PAGE_MAX, PLUGIN_LOG_SESSION_LIMIT,
@@ -381,6 +382,10 @@ pub struct PluginLogQuery {
     pub since: Option<String>,
     /// 只看这个时间**之前**的日志（RFC3339）；和 `since` 一起用就是闭区间。
     pub until: Option<String>,
+    /// 只保留消息里包含这段文字的日志：大小写不敏感，`%` / `_` 按**字面**匹配
+    /// （不是通配符），首尾空白忽略，空串等于不筛，超长按字符截断（看
+    /// `searchTruncated`）。
+    pub search: Option<String>,
     /// 等级阈值，只认 `debug` / `info` / `warn` / `error`；其它值 400。
     /// 语义是「≥ 该级别」（`warn` = `warn` + `error`）。
     pub level: Option<String>,
@@ -445,12 +450,21 @@ fn log_level(raw: Option<&str>) -> ApiResult<Option<LogLevel>> {
     }
 }
 
+/// 搜索词参数归一：trim、空白等于不搜、超长按字符截断。两条 `/logs` 路由**共用**
+/// 这一个入口（它只是存储层 [`normalize_log_search`] 的别名），所以同一个词在单插件
+/// 和聚合视图里命中同一批行，`400` 的口径也一致：**搜索词永远不报错**，超长只截断。
+fn log_search(raw: Option<&str>) -> LogSearch {
+    normalize_log_search(raw)
+}
+
 /// 一次 `/logs` 请求解析出来的东西：存储层的过滤器 + 真正回给客户端的每页条数。
 struct LogQueryPlan {
     filter: PluginLogFilter,
     /// 页大小（夹到 `1..=PLUGIN_LOG_PAGE_MAX`）。`filter.limit` 比它多 1，
     /// 多出来的那一行只用来判断 `hasMore`。
     page: i64,
+    /// 归一后的搜索词，原样回显给客户端（`search` / `searchTruncated`）。
+    search: LogSearch,
 }
 
 /// 查询串 → 过滤器。所有参数校验都在这里，非法值一律 400（纯函数，方便直接测）。
@@ -467,6 +481,7 @@ fn log_query_plan(id: &str, query: &PluginLogQuery) -> ApiResult<LogQueryPlan> {
             return Err(ApiError::bad_request("since 不能晚于 until"));
         }
     }
+    let search = log_search(query.search.as_deref());
     Ok(LogQueryPlan {
         filter: PluginLogFilter {
             plugin_id: id.to_string(),
@@ -474,11 +489,13 @@ fn log_query_plan(id: &str, query: &PluginLogQuery) -> ApiResult<LogQueryPlan> {
             min_level: log_level(query.level.as_deref())?,
             since,
             until,
+            search: search.search.clone(),
             // 多取一条：`hasMore` = 「回来的行数 > page」，省掉一条额外的 EXISTS 查询。
             limit: page + 1,
             before_id: log_session(query.before_id.as_deref()).map(str::to_string),
         },
         page,
+        search,
     })
 }
 
@@ -501,6 +518,9 @@ pub struct AggregateLogQuery {
     /// 插件集合，逗号分隔（`?plugin=alpha,beta`）。空串、空白项、重复项都被忽略，
     /// **一项不剩就等于不筛**（全部插件）——`?plugin=` 不该把页面筛成 0 条。
     pub plugin: Option<String>,
+    /// 只保留消息里包含这段文字的日志；口径与单插件版**完全一致**（同一个
+    /// [`log_search`]：大小写不敏感、`%`/`_` 按字面、空串不筛、超长截断）。
+    pub search: Option<String>,
     /// 游标：上一页最后一条的 id，翻「更早的一页」。空串与省略等价（第一页）。
     pub before_id: Option<String>,
     pub limit: Option<i64>,
@@ -541,6 +561,8 @@ struct AggregateLogPlan {
     /// 页大小（夹到 `1..=PLUGIN_LOG_PAGE_MAX`）；`filter.limit` 比它多 1，
     /// 多出来的那一行只用来判断 `hasMore`。
     page: i64,
+    /// 归一后的搜索词，原样回显（`search` / `searchTruncated`）。
+    search: LogSearch,
 }
 
 /// 查询串 → 聚合过滤器。校验规则与单插件版**完全复用**（[`log_bound`] / [`log_level`]）：
@@ -558,32 +580,40 @@ fn aggregate_log_plan(query: &AggregateLogQuery) -> ApiResult<AggregateLogPlan> 
             return Err(ApiError::bad_request("since 不能晚于 until"));
         }
     }
+    let search = log_search(query.search.as_deref());
     Ok(AggregateLogPlan {
         filter: AggregateLogFilter {
             min_level: log_level(query.level.as_deref())?,
             since,
             until,
             plugins: log_plugin_list(query.plugin.as_deref()),
+            search: search.search.clone(),
             // 多取一条：`hasMore` = 「回来的行数 > page」。
             limit: page + 1,
             before_id: log_session(query.before_id.as_deref()).map(str::to_string),
         },
         page,
+        search,
     })
 }
 
-/// `GET /api/plugins/logs?level=&since=&until=&plugin=a,b&beforeId=&limit=`：
+/// `GET /api/plugins/logs?level=&since=&until=&plugin=a,b&search=&beforeId=&limit=`：
 /// **跨插件**的日志视图（新的在前）。
 ///
-/// 返回 `{items, levels, plugins:[{id, total, warn, error}], hasMore, since, until}`：
+/// 返回 `{items, levels, plugins:[{id, total, warn, error}], hasMore, since, until,
+/// search, searchTruncated}`：
 /// - `items` 是本页明细，每项 `{id, pluginId, level, message, at, sessionId}`；
-/// - `levels` 是**当前时间窗 + 插件集合**下的四级全量计数，**不吃 `level`**——
-///   页面顶上那四张卡切到「≥ warn」时仍要显示这个窗口里各有多少条，否则 debug/info
-///   永远是 0，卡片就成了摆设；
-/// - `plugins` 是每个插件的 `{total, warn, error}`，**吃**时间窗 + 等级阈值 + 插件集合
-///   （「哪个插件在刷错」必须在当前筛选下回答，不然它和下面的明细对不上），按
-///   `error DESC, warn DESC, total DESC` 排；`beforeId`/`limit` 不影响它；
+/// - `levels` 是**当前时间窗 + 插件集合**下的四级全量计数，**不吃 `level`、也不吃
+///   `search`**——页面顶上那四张卡切到「≥ warn」或搜一个词时仍要显示这个窗口里各有
+///   多少条，否则 debug/info 永远是 0、搜索没命中时四张卡全变 0，用户就分不清
+///   「真没日志」和「都被筛掉了」；
+/// - `plugins` 是每个插件的 `{total, warn, error}`，**吃**时间窗、等级阈值、插件集合与
+///   `search`（「哪个插件在刷错」必须在当前筛选下回答，不然 tally 的 total 和下面的明细
+///   对不上），按 `error DESC, warn DESC, total DESC` 排；`beforeId`/`limit` 不影响它；
 /// - `since`/`until` 回显归一后的时间串（没传就是 `null`），前端据此确认窗口；
+/// - `search` 回显**归一后**（trim + 截断）的搜索词，没搜就是 `null`；
+///   `searchTruncated` 是 `true` 表示原词超过 200 字符被截过——搜索不因此报错，但
+///   客户端要能看出「我搜的词跟你实际用的不是同一个」；
 /// - `hasMore` 表示这个筛选下还有更早的行。
 ///
 /// 这里**没有** `total`：单插件版有它是因为页面要写「共 N 条」，而聚合页的 N 就是
@@ -614,20 +644,25 @@ async fn aggregate_logs(
         "hasMore": has_more,
         "since": plan.filter.since,
         "until": plan.filter.until,
+        "search": plan.search.search,
+        "searchTruncated": plan.search.truncated,
     })))
 }
 
 /// `GET /api/plugins/{id}/logs`：最近的插件日志（新的在前）+ 当前筛选下的总条数
 /// + 全量等级计数 + 会话汇总。
 ///
-/// 返回 `{id, items, entries, total, levels, since, until, hasMore, sessions}`：
+/// 返回 `{id, items, entries, total, levels, since, until, hasMore, sessions,
+/// search, searchTruncated}`：
 /// - `items` 是本页明细（新 → 旧），`entries` 是同内容的旧字段名（web 端与
 ///   `scripts/e2e-web.mjs` 读的都是它，两个名字指向同一个数组，不算两份数据）；
-/// - `total` 是**当前筛选下**的条数（`sessionId` + `level` + `since`/`until` 都算），
-///   **不含** `beforeId`/`limit`——翻页时它必须不动；
+/// - `total` 是**当前筛选下**的条数（`sessionId` + `level` + `since`/`until` +
+///   `search` 都算），**不含** `beforeId`/`limit`——翻页时它必须不动；
 /// - `levels` 是该插件**全量**的四级计数，不受任何筛选影响（见存储层
 ///   `PluginLogLevelCounts` 的注释：下拉里的「≥ warn（12）」不能自己也被筛过）；
 /// - `since`/`until` 回显归一后的时间串（没传就是 `null`），前端据此确认窗口；
+/// - `search` 回显归一后（trim + 截断到 200 字符）的搜索词，没搜就是 `null`；
+///   `searchTruncated` 为 `true` 时说明原词被截断了（**不报错**，但要能看见）；
 /// - `hasMore` 表示在这个筛选下还有更早的行，页面据此决定「加载更早」是否可点。
 ///
 /// `sessions` 仍只受 `since` 影响（不受当前 `sessionId`/`level` 影响）——下拉选项
@@ -677,6 +712,8 @@ async fn plugin_logs(
         "until": plan.filter.until,
         "hasMore": has_more,
         "sessions": sessions,
+        "search": plan.search.search,
+        "searchTruncated": plan.search.truncated,
     })))
 }
 
@@ -3993,6 +4030,7 @@ mod scheduled_check_tests {
 #[cfg(test)]
 mod log_filter_tests {
     use super::*;
+    use lumen_store::plugin_logs::PLUGIN_LOG_SEARCH_MAX;
 
     /// 期待 400 的用例统一从这里取错误，顺手断言状态码。
     fn bad(query: PluginLogQuery) -> ApiError {
@@ -4073,6 +4111,7 @@ mod log_filter_tests {
                 before_id: Some(" ab12 ".into()),
                 limit: Some(0),
                 level: None,
+                search: None,
             },
         )
         .expect("合法查询");
@@ -4199,6 +4238,93 @@ mod log_filter_tests {
         assert_eq!(
             got[AGGREGATE_PLUGIN_MAX - 1],
             format!("p{}", AGGREGATE_PLUGIN_MAX - 1)
+        );
+    }
+
+    #[test]
+    fn search_is_trimmed_truncated_and_never_400() {
+        // 两条路由共用同一个归一：同一个词、同一批字段名。
+        let single = log_query_plan(
+            "demo",
+            &PluginLogQuery {
+                search: Some("  kv flush  ".into()),
+                ..Default::default()
+            },
+        )
+        .expect("");
+        assert_eq!(single.filter.search.as_deref(), Some("kv flush"));
+        assert_eq!(single.search.search.as_deref(), Some("kv flush"));
+        assert!(!single.search.truncated);
+
+        let aggregate = aggregate_log_plan(&AggregateLogQuery {
+            search: Some("  kv flush  ".into()),
+            ..Default::default()
+        })
+        .expect("");
+        assert_eq!(aggregate.filter.search, single.filter.search);
+
+        // 空白 = 不搜（和 `?level=` / `?sessionId=` 一个口径）。
+        let blank = log_query_plan(
+            "demo",
+            &PluginLogQuery {
+                search: Some("   ".into()),
+                ..Default::default()
+            },
+        )
+        .expect("");
+        assert_eq!(blank.filter.search, None);
+        assert_eq!(blank.search.search, None);
+        assert!(!blank.search.truncated);
+
+        // 超长：**不报错**，按字符截到 200，但把「截过」这件事回显出去。
+        let long = "错".repeat(PLUGIN_LOG_SEARCH_MAX + 1);
+        let plan = log_query_plan(
+            "demo",
+            &PluginLogQuery {
+                search: Some(long.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("搜索词超长不是 400");
+        let search = plan.filter.search.expect("");
+        assert_eq!(search.chars().count(), PLUGIN_LOG_SEARCH_MAX);
+        assert!(plan.search.truncated, "searchTruncated 必须是 true");
+        assert_eq!(plan.search.search.as_deref(), Some(search.as_str()));
+
+        // 正好 200 不算截断（边界只越界一次）。
+        let exact = "错".repeat(PLUGIN_LOG_SEARCH_MAX);
+        let plan = log_query_plan(
+            "demo",
+            &PluginLogQuery {
+                search: Some(exact),
+                ..Default::default()
+            },
+        )
+        .expect("");
+        assert!(!plan.search.truncated);
+
+        // 搜索不吃其它参数的校验口径：非法的 level / since 照旧 400。
+        let err = bad(PluginLogQuery {
+            search: Some("x".into()),
+            level: Some("verbose".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            err.message(),
+            "未知的日志级别：verbose（可选 debug / info / warn / error）"
+        );
+
+        // 聚合侧：search 只落到 filter，不会顺带把 plugins 解释坏。
+        let plan = aggregate_log_plan(&AggregateLogQuery {
+            search: Some("timeout".into()),
+            plugin: Some("alpha,beta".into()),
+            ..Default::default()
+        })
+        .expect("");
+        assert_eq!(plan.filter.search.as_deref(), Some("timeout"));
+        assert_eq!(
+            plan.filter.plugins,
+            Some(vec!["alpha".to_string(), "beta".to_string()])
         );
     }
 }

@@ -192,6 +192,10 @@ pub enum PluginAction {
         /// 游标：只显示比这一条更早的日志（上一页最后一条的 id，`--json` 输出里能拿到）
         #[arg(long = "before-id", value_name = "ID")]
         before_id: Option<String>,
+        /// 只显示消息里包含这段文字的日志（大小写不敏感；`%` / `_` 按字面匹配，
+        /// 不是通配符；超过 200 字符会截断并在输出里提示）
+        #[arg(long, value_name = "TEXT")]
+        grep: Option<String>,
     },
     /// 插件运行时台账：调用 / 失败 / 钩子 / 超时 / 耗时 / 最近错误
     ///
@@ -1432,6 +1436,8 @@ struct LogsQuery<'a> {
     until: Option<&'a str>,
     /// 游标：只显示比这一条更早的日志。
     before_id: Option<&'a str>,
+    /// 消息内容的子串（大小写不敏感，`%`/`_` 按字面）；空 = 不搜。
+    grep: Option<&'a str>,
 }
 
 /// CLI 里「空白 = 没传」的统一口径（和 HTTP 的 `non_empty` 一致）。
@@ -1454,8 +1460,10 @@ fn log_bound(raw: Option<&str>, name: &str) -> std::result::Result<Option<String
 ///
 /// 筛选口径和 `GET /api/plugins/{id}/logs` **完全一致**：同一份
 /// [`lumen_store::plugin_logs::PluginLogFilter`]、同一条 SQL，所以终端里 `--level warn`
-/// 看到的行和页面上「≥ warn」看到的行是同一批。五个筛选可以任意叠加；参数写错就在
-/// 终端报错，而不是静默退回全量。
+/// 看到的行和页面上「≥ warn」看到的行是同一批，`--grep` 命中的行也和 `?search=` 同一批
+/// （同一份 [`lumen_store::plugin_logs::like_pattern`]）。六个筛选可以任意叠加；参数写错
+/// 就在终端报错，而不是静默退回全量——**除了 `--grep`**：搜索词超长只截断（并打印一行
+/// 「已截断」），因为搜索框里粘错东西不该让命令失败。
 ///
 /// 日志是插件调 `host_call("log")` 时宿主落库的，不依赖插件此刻还装着——
 /// 卸载之后仍然能查到最后一次运行说过什么，所以这里不校验插件是否存在。
@@ -1504,6 +1512,8 @@ async fn run_logs(
     // 时间范围只收 RFC3339，归一成定长 UTC 毫秒串（存储层的字符串比较靠这个前提）。
     let since = log_bound(query.since, "since")?;
     let until = log_bound(query.until, "until")?;
+    // 搜索词和 HTTP 走同一个归一：trim、空白等于不搜、超长按字符截断（不报错）。
+    let search = lumen_store::plugin_logs::normalize_log_search(query.grep);
     if let (Some(since), Some(until)) = (since.as_deref(), until.as_deref()) {
         if since > until {
             return Err("since 不能晚于 until".to_string());
@@ -1517,6 +1527,7 @@ async fn run_logs(
         min_level: level,
         since: since.clone(),
         until: until.clone(),
+        search: search.search.clone(),
         // 多取一条：`has_more` 靠「回来的行数 > page」判断。
         limit: page + 1,
         before_id: before_id.map(str::to_string),
@@ -1562,6 +1573,8 @@ async fn run_logs(
             "until": until,
             "hasMore": has_more,
             "sessions": sessions,
+            "search": search.search,
+            "searchTruncated": search.truncated,
         });
         println!(
             "{}",
@@ -1574,6 +1587,7 @@ async fn run_logs(
             || level.is_some()
             || since.is_some()
             || until.is_some()
+            || search.search.is_some()
             || before_id.is_some();
         if filtered {
             println!("· {} 在当前筛选下没有日志", id);
@@ -1617,6 +1631,13 @@ async fn run_logs(
         (Some(since), None) => println!("时间范围：{since} 之后"),
         (None, Some(until)) => println!("时间范围：{until} 之前"),
         (None, None) => {}
+    }
+    if let Some(pattern) = search.search.as_deref() {
+        if search.truncated {
+            println!("内容筛选：{pattern}（已截断到 200 字符）");
+        } else {
+            println!("内容筛选：{pattern}");
+        }
     }
     println!(
         "{:<26} {:<12} {:<6} 插件：消息",
@@ -2853,6 +2874,7 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             until,
             level,
             before_id,
+            grep,
         } => {
             run_logs(
                 &log_store,
@@ -2864,6 +2886,7 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
                     since: since.as_deref(),
                     until: until.as_deref(),
                     before_id: before_id.as_deref(),
+                    grep: grep.as_deref(),
                 },
                 clear,
                 json,

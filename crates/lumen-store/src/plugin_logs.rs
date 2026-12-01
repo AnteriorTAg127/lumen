@@ -37,6 +37,15 @@ pub const PLUGIN_LOG_PAGE_MAX: i64 = 500;
 /// 应当保持原样）。
 pub const PLUGIN_LOG_MESSAGE_MAX: usize = 2000;
 
+/// 搜索词的字符数上限：超出的部分直接截掉（**不报错**），截断与否由
+/// [`normalize_log_search`] 一并告诉调用方，好让 HTTP / CLI 在原样回显搜索词时
+/// 标一个「已截断」。
+///
+/// 200 是个经验值：正常人的排错关键词是「某个错误码」「某个函数名」，两百字已经
+/// 远超；再长基本是误把整段堆栈粘进了搜索框，而 `LIKE '%…%'` 的成本还跟模式长度
+/// 线性相关（见 `docs/features/plugin-logs.md` 里的实测）。
+pub const PLUGIN_LOG_SEARCH_MAX: usize = 200;
+
 /// [`Store::plugin_log_sessions`] 单次最多返回的会话数。
 pub const PLUGIN_LOG_SESSION_LIMIT_MAX: i64 = 50;
 
@@ -172,6 +181,8 @@ impl PluginLogLevelCounts {
 /// - `session_id`：`None` / 空白 = 不筛会话；
 /// - `min_level`：**「≥ 该级别」**，`Some(Warn)` 等价于只看 `warn` + `error`；
 /// - `since` / `until`：RFC3339，两端都含（`at >= since`、`at <= until`）；
+/// - `search`：消息内容的子串（大小写不敏感，`%` / `_` 按**字面**匹配）。`None` /
+///   空白 = 不搜索；超过 [`PLUGIN_LOG_SEARCH_MAX`] 的尾巴在入口截掉；
 /// - `limit`：夹到 `1..=`[`PLUGIN_LOG_FETCH_MAX`]；
 /// - `before_id`：游标，「只要这一条**更早**的」。它比较的是 `(at, id)` 这个二元组，
 ///   不是单纯的 id 大小——同毫秒的多条日志靠 `id DESC` 决胜负，游标沿用同一把尺子，
@@ -183,12 +194,13 @@ pub struct PluginLogFilter {
     pub min_level: Option<LogLevel>,
     pub since: Option<String>,
     pub until: Option<String>,
+    pub search: Option<String>,
     pub limit: i64,
     pub before_id: Option<String>,
 }
 
 impl PluginLogFilter {
-    /// 某插件的默认筛选：不限会话、不限等级、不限时间、第一页从最新开始。
+    /// 某插件的默认筛选：不限会话、不限等级、不限时间、不搜索、第一页从最新开始。
     pub fn for_plugin(plugin_id: impl Into<String>) -> Self {
         Self {
             plugin_id: plugin_id.into(),
@@ -196,6 +208,7 @@ impl PluginLogFilter {
             min_level: None,
             since: None,
             until: None,
+            search: None,
             limit: PLUGIN_LOG_PAGE_MAX,
             before_id: None,
         }
@@ -206,7 +219,15 @@ impl PluginLogFilter {
         self.min_level.map(LogLevel::rank)
     }
 
-    /// 入口归一：空白字符串一律视为没传，时间归一成定长 UTC 毫秒串，`limit` 夹取。
+    /// 绑进 SQL 的 `LIKE` 模式（`?6`）：`None` 表示不搜索。
+    ///
+    /// 模式已经在 [`normalized`](Self::normalized) 里归一过，这里只加 `%…%` 并转义。
+    fn search_pattern(&self) -> Option<String> {
+        self.search.as_deref().map(like_pattern)
+    }
+
+    /// 入口归一：空白字符串一律视为没传，时间归一成定长 UTC 毫秒串，`limit` 夹取，
+    /// 搜索词 trim + 按字符截到 [`PLUGIN_LOG_SEARCH_MAX`]。
     ///
     /// 时间串如果**不是** RFC3339 会被 [`normalize_log_since`] 丢成 `None`（等于不筛）——
     /// 这是有意的宽容：存储层不做参数校验，`400` 由 HTTP / CLI 层给；直接调存储层的
@@ -215,6 +236,7 @@ impl PluginLogFilter {
         self.session_id = normalize_session(self.session_id.as_deref()).map(str::to_string);
         self.since = self.since.as_deref().and_then(normalize_log_since);
         self.until = self.until.as_deref().and_then(normalize_log_since);
+        self.search = normalize_log_search(self.search.as_deref()).search;
         self.before_id = normalize_session(self.before_id.as_deref()).map(str::to_string);
         self.limit = self.limit.clamp(1, PLUGIN_LOG_FETCH_MAX);
         self
@@ -222,7 +244,7 @@ impl PluginLogFilter {
 }
 
 /// [`Store::list_plugin_logs_filtered`] 与 [`Store::count_plugin_logs_filtered`] 共用的
-/// WHERE 主体（`?1`..`?5`）：插件、会话、时间下界、时间上界、等级阈值。
+/// WHERE 主体（`?1`..`?6`）：插件、会话、时间下界、时间上界、等级阈值、消息搜索。
 ///
 /// 每个条件都是 `(?n IS NULL OR …)`，等于让**一条** SQL 同时覆盖「筛」与「不筛」。
 ///
@@ -237,6 +259,12 @@ impl PluginLogFilter {
 /// 等级阈值用 `CASE` 而不是 `level IN (…)` 列表：名次只有一处定义（[`LogLevel::rank`]
 /// 的 SQL 版），新增等级不会漏改；`ELSE 1` 把历史脏值当 `info`，和 [`normalize_level`]
 /// 的口径一致。
+///
+/// 消息搜索是 `message LIKE ?6 ESCAPE '\'`，模式由 [`like_pattern`] 生成：两侧包 `%`，
+/// 用户输入里的 `\` / `%` / `_` 全部反斜杠转义，于是「`50%`」只匹配字面含 `50%` 的
+/// 消息，不会退化成「以 50 开头」。`LIKE` 在 SQLite 里对 ASCII **默认就是大小写
+/// 不敏感**（`case_sensitive_like` 没开），中文没有大小写，所以这条 SQL 不需要
+/// `LOWER()` 之类的包装。不用 FTS5 的理由见 `docs/features/plugin-logs.md`。
 const FILTER_WHERE: &str = "plugin_id = ?1
            AND (?2 IS NULL OR session_id = ?2)
            AND (?3 IS NULL OR at >= ?3)
@@ -248,14 +276,16 @@ const FILTER_WHERE: &str = "plugin_id = ?1
                     WHEN 'warn' THEN 2
                     WHEN 'error' THEN 3
                     ELSE 1
-                END >= ?5)";
+                END >= ?5)
+           AND (?6 IS NULL OR message LIKE ?6 ESCAPE '\\')";
 
-/// 跨插件聚合（[`AggregateLogFilter`]）共用的 WHERE 主体（`?1`..`?4`）：时间下界、
-/// 时间上界、等级阈值、插件集合。
+/// 跨插件聚合（[`AggregateLogFilter`]）共用的 WHERE 主体（`?1`..`?5`）：时间下界、
+/// 时间上界、等级阈值、插件集合、消息搜索。
 ///
 /// 和 [`FILTER_WHERE`] 的区别只有两点：**没有** `plugin_id = ?1` 这个硬绑定，插件
-/// 换成可选的集合；等级阈值因此从 `?5` 前移到 `?3`。时间比较走字符串的前提见
-/// [`FILTER_WHERE`] 的注释（`at` 与入参都是归一过的定长 UTC 毫秒串），这里一模一样。
+/// 换成可选的集合；等级阈值与搜索因此各前移一位（`?3` / `?5`）。时间比较走字符串的
+/// 前提见 [`FILTER_WHERE`] 的注释（`at` 与入参都是归一过的定长 UTC 毫秒串），这里
+/// 一模一样。
 ///
 /// 插件集合用 `IN (SELECT value FROM json_each(?4))` 而不是拼 `?N, ?N+1, …`：
 /// 占位符数量不必随插件个数膨胀，一条 SQL 同时覆盖「一个插件」「三个插件」「全部插件」
@@ -271,14 +301,20 @@ const AGGREGATE_WHERE: &str = "(?1 IS NULL OR at >= ?1)
                     WHEN 'error' THEN 3
                     ELSE 1
                 END >= ?3)
-           AND (?4 IS NULL OR plugin_id IN (SELECT value FROM json_each(?4)))";
+           AND (?4 IS NULL OR plugin_id IN (SELECT value FROM json_each(?4)))
+           AND (?5 IS NULL OR message LIKE ?5 ESCAPE '\\')";
 
 /// [`Store::aggregate_log_levels`] 的 WHERE 主体（`?1`..`?3`）：时间下界、时间上界、
-/// 插件集合——**故意没有**等级阈值。
+/// 插件集合——**故意没有**等级阈值，也**故意没有**消息搜索。
 ///
 /// 四级计数是给页面顶上那四张卡的：切到「≥ warn」时 `debug` / `info` 两张卡必须还能
 /// 显示这个窗口里有多少条，否则它们永远是 0，卡片就成了摆设。所以这里只跟时间窗和
 /// 插件集合走，不吃 [`AggregateLogFilter::min_level`]。
+///
+/// 搜索同理：四张卡回答的是「这个窗口里有多少条」，不是「有多少条命中关键词」。如果
+/// 它跟着搜索走，搜索没命中时四张卡全变 0，页面就只能说「没有日志」——但真相是
+/// 「有 4213 条日志，只是都被当前的搜索挡住了」，那才是用户需要看到的结论。所以
+/// 空状态的判断（`levels` 有数 vs 明细为空）继续成立。
 const AGGREGATE_SCOPE_WHERE: &str = "(?1 IS NULL OR at >= ?1)
            AND (?2 IS NULL OR at <= ?2)
            AND (?3 IS NULL OR plugin_id IN (SELECT value FROM json_each(?3)))";
@@ -297,6 +333,8 @@ pub const AGGREGATE_PLUGIN_MAX: usize = 64;
 /// - `min_level`：**「≥ 该级别」**，`Some(Warn)` 等价于只看 `warn` + `error`；
 /// - `since` / `until`：RFC3339，两端都含（`at >= since`、`at <= until`）；
 /// - `plugins`：`None` / 空 / 全空白 = **全部插件**（不是「一个都不要」）；
+/// - `search`：消息内容的子串，口径与 [`PluginLogFilter::search`] 完全一致（同一份
+///   [`like_pattern`]，所以两个入口的命中集合一定相同）；
 /// - `limit`：夹到 `1..=`[`PLUGIN_LOG_FETCH_MAX`]；
 /// - `before_id`：游标，「只要这一条**更早**的」，比较的是 `(at, id)` 二元组。
 ///
@@ -309,18 +347,20 @@ pub struct AggregateLogFilter {
     pub since: Option<String>,
     pub until: Option<String>,
     pub plugins: Option<Vec<String>>,
+    pub search: Option<String>,
     pub limit: i64,
     pub before_id: Option<String>,
 }
 
 impl AggregateLogFilter {
-    /// 全部插件、不限等级、不限时间、第一页从最新开始。
+    /// 全部插件、不限等级、不限时间、不搜索、第一页从最新开始。
     pub fn all() -> Self {
         Self {
             min_level: None,
             since: None,
             until: None,
             plugins: None,
+            search: None,
             limit: PLUGIN_LOG_PAGE_MAX,
             before_id: None,
         }
@@ -329,6 +369,11 @@ impl AggregateLogFilter {
     /// SQL 里的等级阈值（`?3`）：`None` 表示不筛。
     pub fn min_rank(&self) -> Option<i64> {
         self.min_level.map(LogLevel::rank)
+    }
+
+    /// 绑进 SQL 的 `LIKE` 模式（`?5`）：`None` 表示不搜索。
+    fn search_pattern(&self) -> Option<String> {
+        self.search.as_deref().map(like_pattern)
     }
 
     /// 归一后的插件集合：去首尾空白、丢空串、按首次出现去重（保序），最多
@@ -351,10 +396,12 @@ impl AggregateLogFilter {
         out
     }
 
-    /// 入口归一：时间归一成定长 UTC 毫秒串、游标去空白、`limit` 夹取、插件集合去重。
+    /// 入口归一：时间归一成定长 UTC 毫秒串、搜索词 trim + 截断、游标去空白、`limit`
+    /// 夹取、插件集合去重。
     fn normalized(mut self) -> Self {
         self.since = self.since.as_deref().and_then(normalize_log_since);
         self.until = self.until.as_deref().and_then(normalize_log_since);
+        self.search = normalize_log_search(self.search.as_deref()).search;
         self.before_id = normalize_session(self.before_id.as_deref()).map(str::to_string);
         self.limit = self.limit.clamp(1, PLUGIN_LOG_FETCH_MAX);
         let ids = self.plugin_ids();
@@ -653,8 +700,8 @@ impl Store {
     /// 游标（`before_id`）的语义是「只要比这一条更早的」，比较的是 `(at, id)`：
     ///
     /// ```sql
-    /// at <  (SELECT at FROM plugin_logs WHERE id = ?6)
-    /// OR (at = (SELECT at FROM plugin_logs WHERE id = ?6) AND id < ?6)
+    /// at <  (SELECT at FROM plugin_logs WHERE id = ?7)
+    /// OR (at = (SELECT at FROM plugin_logs WHERE id = ?7) AND id < ?7)
     /// ```
     ///
     /// 展开成这样而不是 `(at, id) < (…)` 行值比较，是因为 `CASE`/子查询在 SQLite 上
@@ -670,17 +717,18 @@ impl Store {
         filter: &PluginLogFilter,
     ) -> Result<Vec<PluginLogEntry>> {
         let filter = filter.clone().normalized();
+        let search = filter.search_pattern();
         self.call(move |conn| {
             let sql = format!(
                 "SELECT id, plugin_id, level, message, at, session_id
                  FROM plugin_logs
                  WHERE {FILTER_WHERE}
-                   AND (?6 IS NULL
-                        OR at < (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?6)
-                        OR (at = (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?6)
-                            AND id < ?6))
+                   AND (?7 IS NULL
+                        OR at < (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?7)
+                        OR (at = (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?7)
+                            AND id < ?7))
                  ORDER BY at DESC, id DESC
-                 LIMIT ?7"
+                 LIMIT ?8"
             );
             let mut stmt = conn.prepare(&sql).map_err(db_err)?;
             let rows = stmt
@@ -691,6 +739,7 @@ impl Store {
                         filter.since,
                         filter.until,
                         filter.min_rank(),
+                        search,
                         filter.before_id,
                         filter.limit,
                     ],
@@ -710,8 +759,10 @@ impl Store {
     ///
     /// **忽略 `before_id` 与 `limit`**：`total` 回答的是「这个筛选下一共多少条」，
     /// 翻页时它必须是个不动的数，否则「已显示 200 / 共 4213 条」会随着每次翻页缩水。
+    /// **吃 `search`**：它跟的是同一个筛选，翻页时不能变成「全部日志的条数」。
     pub async fn count_plugin_logs_filtered(&self, filter: &PluginLogFilter) -> Result<i64> {
         let filter = filter.clone().normalized();
+        let search = filter.search_pattern();
         self.call(move |conn| {
             let sql = format!("SELECT COUNT(*) FROM plugin_logs WHERE {FILTER_WHERE}");
             conn.query_row(
@@ -722,6 +773,7 @@ impl Store {
                     filter.since,
                     filter.until,
                     filter.min_rank(),
+                    search,
                 ],
                 |row| row.get(0),
             )
@@ -952,20 +1004,25 @@ impl Store {
     // 三个方法吃同一个 [`AggregateLogFilter`]、共用 [`AGGREGATE_WHERE`]，但**各自
     // 忽略的东西不同**，这是刻意的：
     //
-    // | 方法                  | 时间窗 | 等级阈值 | 插件集合 | 游标/limit |
-    // |-----------------------|--------|----------|----------|------------|
-    // | `list_aggregate_logs` | 吃     | 吃       | 吃       | 吃         |
-    // | `aggregate_log_plugins` | 吃   | 吃       | 吃       | **忽略**   |
-    // | `aggregate_log_levels` | 吃     | **忽略** | 吃       | **忽略**   |
+    // | 方法                    | 时间窗 | 等级阈值 | 插件集合 | 搜索 | 游标/limit |
+    // |-------------------------|--------|----------|----------|------|------------|
+    // | `list_aggregate_logs`   | 吃     | 吃       | 吃       | 吃   | 吃         |
+    // | `aggregate_log_plugins` | 吃     | 吃       | 吃       | 吃   | **忽略**   |
+    // | `aggregate_log_levels`  | 吃     | **忽略** | 吃       | **忽略** | **忽略** |
     //
     // `plugins` 这份 tally 答的是「当前这个筛选下，谁在刷错」——如果它不吃等级阈值，
-    // 选着「≥ warn」却看到某插件 total 里混着 debug，表格和下面的明细就对不上。
-    // 反过来 `levels` 是四张计数卡，必须忽略阈值，否则切到 warn 时 debug/info 永远是 0。
+    // 选着「≥ warn」却看到某插件 total 里混着 debug，表格和下面的明细就对不上；搜索
+    // 同理，tally 的 total 必须和明细行数对得上，否则「命中 3 条」下面却列着 12 条。
+    // 反过来 `levels` 是四张计数卡，必须忽略阈值与搜索，否则切到 warn 或搜个不存在的
+    // 词时 debug/info 永远是 0，空状态也就说不清「没日志」还是「都被筛掉了」。
 
     /// 跨插件取一页日志，新的在前（`ORDER BY at DESC, id DESC`）。
     ///
     /// 每个筛选维度都是 `(?n IS NULL OR …)`，所以「筛」与「不筛」共用**一条** SQL，
     /// 不存在两份会走偏的实现（时间比较的前提见 [`FILTER_WHERE`] 的注释）。
+    ///
+    /// 搜索 `search` 与单插件版共用 [`like_pattern`]（同一份转义、同一个 `ESCAPE '\'`），
+    /// 所以「聚合页搜到的行」与「逐插件搜到的行」是同一个集合，前端切页不需要换口径。
     ///
     /// 游标语义与 [`Store::list_plugin_logs_filtered`] 完全一致：只要比 `(at, id)` 更早
     /// 的行。跨插件时子查询按主键取 `at`，仍然最多一行；**游标 id 已被 2000 条上限裁掉**
@@ -980,17 +1037,18 @@ impl Store {
     ) -> Result<Vec<AggregateLogEntry>> {
         let filter = filter.clone().normalized();
         let plugins = filter.plugins_json();
+        let search = filter.search_pattern();
         self.call(move |conn| {
             let sql = format!(
                 "SELECT id, plugin_id, level, message, at, session_id
                  FROM plugin_logs
                  WHERE {AGGREGATE_WHERE}
-                   AND (?5 IS NULL
-                        OR at < (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?5)
-                        OR (at = (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?5)
-                            AND id < ?5))
+                   AND (?6 IS NULL
+                        OR at < (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?6)
+                        OR (at = (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?6)
+                            AND id < ?6))
                  ORDER BY at DESC, id DESC
-                 LIMIT ?6"
+                 LIMIT ?7"
             );
             let mut stmt = conn.prepare(&sql).map_err(db_err)?;
             let rows = stmt
@@ -1000,6 +1058,7 @@ impl Store {
                         filter.until,
                         filter.min_rank(),
                         plugins,
+                        search,
                         filter.before_id,
                         filter.limit,
                     ],
@@ -1029,6 +1088,7 @@ impl Store {
     ) -> Result<Vec<PluginLogTally>> {
         let filter = filter.clone().normalized();
         let plugins = filter.plugins_json();
+        let search = filter.search_pattern();
         self.call(move |conn| {
             let sql = format!(
                 "SELECT plugin_id,
@@ -1043,7 +1103,13 @@ impl Store {
             let mut stmt = conn.prepare(&sql).map_err(db_err)?;
             let rows = stmt
                 .query_map(
-                    params![filter.since, filter.until, filter.min_rank(), plugins],
+                    params![
+                        filter.since,
+                        filter.until,
+                        filter.min_rank(),
+                        plugins,
+                        search
+                    ],
                     |row| {
                         Ok(PluginLogTally {
                             plugin_id: row.get(0)?,
@@ -1113,6 +1179,70 @@ pub fn normalize_log_since(value: &str) -> Option<String> {
 /// 会话筛选参数归一：`None` / 空白 → `None`（不筛），其余去掉首尾空白。
 fn normalize_session(session_id: Option<&str>) -> Option<&str> {
     session_id.map(str::trim).filter(|id| !id.is_empty())
+}
+
+/// [`normalize_log_search`] 的返回值：进 SQL 的搜索词（`None` 表示不搜索）+ 是否被
+/// [`PLUGIN_LOG_SEARCH_MAX`] 截过。
+///
+/// 截断**不报错**（用户粘了一大段堆栈不该换来一个 400），但必须能被客户端看见——
+/// 否则「我明明搜的是整段，怎么结果对不上」会变成一个查不出来的谜。HTTP 把它摊平成
+/// 响应里的 `search` / `searchTruncated` 两个字段。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogSearch {
+    pub search: Option<String>,
+    pub truncated: bool,
+}
+
+/// 搜索词归一：trim → 空白/缺失当「不搜」→ 按**字符**截到 [`PLUGIN_LOG_SEARCH_MAX`]。
+///
+/// 按字符而不是按字节截：`&s[..200]` 会在一半的位置切碎中文（一个汉字三字节），
+/// 直接 panic；`chars().take(200)` 不会。
+pub fn normalize_log_search(raw: Option<&str>) -> LogSearch {
+    let Some(raw) = raw else {
+        return LogSearch::default();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return LogSearch::default();
+    }
+    let mut search = String::with_capacity(trimmed.len().min(PLUGIN_LOG_SEARCH_MAX * 3));
+    let mut truncated = false;
+    for (index, ch) in trimmed.chars().enumerate() {
+        if index >= PLUGIN_LOG_SEARCH_MAX {
+            truncated = true;
+            break;
+        }
+        search.push(ch);
+    }
+    LogSearch {
+        search: Some(search),
+        truncated,
+    }
+}
+
+/// 把一个**已归一**的搜索词变成 `LIKE` 模式：两侧包 `%`，并把用户输入里的 `\`、`%`、
+/// `_` 全部用 `\` 转义（配合 SQL 里的 `ESCAPE '\'`）。
+///
+/// 不转义的话，搜「`50%`」会变成 `%50%%`——`%` 是通配符，于是 `5000` 也命中；搜
+/// 「`a_b`」会把 `axb` 一起捞进来。转义之后 `50%` 只匹配字面含 `50%` 的消息，`a_b`
+/// 只匹配字面含 `a_b` 的消息。
+///
+/// **顺序无关**：这里逐字符遍历、遇到三个特殊字符就先补 `\` 再补原字符，所以不会出现
+/// 「先转义 `%` 再转义 `\`、把刚补的 `\` 又转义一遍」的经典双重转义错误。
+pub fn like_pattern(raw: &str) -> String {
+    let mut pattern = String::with_capacity(raw.len() + 2);
+    pattern.push('%');
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                pattern.push('\\');
+                pattern.push(ch);
+            }
+            _ => pattern.push(ch),
+        }
+    }
+    pattern.push('%');
+    pattern
 }
 
 /// 会话显示名：标题优先；标题缺失/为空时用 id 前 12 个字符（按字符，不切坏中文）。
@@ -1821,5 +1951,377 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    // ---- 按消息内容搜索 ------------------------------------------------------
+
+    #[test]
+    fn like_pattern_escapes_wildcards() {
+        // 两侧包 `%`，中间的 `\` / `%` / `_` 逐个转义：`50%` 只能是字面量，
+        // 不能退化成「以 50 开头」，否则 `5000` 会一起命中。
+        assert_eq!(like_pattern("50%"), r"%50\%%");
+        assert_eq!(like_pattern("a_b"), r"%a\_b%");
+        assert_eq!(like_pattern(r"c:\temp"), r"%c:\\temp%");
+        assert_eq!(like_pattern("超时"), "%超时%");
+        // 空串不该出现在这里（归一那步已经把它变成 `None`），但即使出现也只是一个 `%%`。
+        assert_eq!(like_pattern(""), "%%");
+
+        // 归一：trim、空白 → 不搜、按字符截到上限。
+        assert_eq!(normalize_log_search(None), LogSearch::default());
+        assert_eq!(normalize_log_search(Some("   ")), LogSearch::default());
+        assert_eq!(
+            normalize_log_search(Some("  超时  ")),
+            LogSearch {
+                search: Some("超时".into()),
+                truncated: false,
+            }
+        );
+        let long = "中".repeat(PLUGIN_LOG_SEARCH_MAX + 5);
+        let cut = normalize_log_search(Some(&long));
+        assert_eq!(
+            cut.search.as_deref().map(|s| s.chars().count()),
+            Some(PLUGIN_LOG_SEARCH_MAX),
+            "按字符截断，不能把汉字切成两半"
+        );
+        assert!(cut.truncated, "截断必须能被告知，否则前端不知道词被改过");
+        assert!(!normalize_log_search(Some(&"a".repeat(PLUGIN_LOG_SEARCH_MAX))).truncated);
+    }
+
+    #[tokio::test]
+    async fn search_escapes_wildcards_and_ignores_ascii_case() {
+        let temp = TempStore::new();
+        seed(
+            &temp.store,
+            &[
+                ("info", "5000 requests", "2026-11-30T08:00:00.000Z"),
+                ("info", "50% off", "2026-11-30T08:01:00.000Z"),
+                ("info", "axb", "2026-11-30T08:02:00.000Z"),
+                ("info", "a_b", "2026-11-30T08:03:00.000Z"),
+                ("info", "Timeout 连接超时", "2026-11-30T08:04:00.000Z"),
+                ("info", "TIMEOUT 再一次", "2026-11-30T08:05:00.000Z"),
+            ],
+        )
+        .await;
+
+        let mut filter = PluginLogFilter::for_plugin("demo");
+        filter.search = Some("50%".into());
+        let rows = temp.store.list_plugin_logs_filtered(&filter).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.message.as_str()).collect::<Vec<_>>(),
+            ["50% off"],
+            "`%` 必须按字面匹配，不然 5000 也会被捞进来"
+        );
+
+        filter.search = Some("a_b".into());
+        assert_eq!(
+            temp.store
+                .list_plugin_logs_filtered(&filter)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.message.as_str())
+                .collect::<Vec<_>>(),
+            ["a_b"],
+            "`_` 必须按字面匹配，不然 axb 也会被捞进来"
+        );
+
+        // 大小写不敏感（ASCII；SQLite 的 LIKE 默认如此）。中文没有大小写，按子串。
+        filter.search = Some("timeout".into());
+        assert_eq!(
+            temp.store
+                .list_plugin_logs_filtered(&filter)
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "Timeout / TIMEOUT 都算命中"
+        );
+        filter.search = Some("  超时  ".into());
+        assert_eq!(
+            temp.store
+                .list_plugin_logs_filtered(&filter)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "搜索词会 trim；中文按子串匹配"
+        );
+
+        // 空白 = 不搜索，行为必须和 `None` 一模一样。
+        filter.search = Some("   ".into());
+        assert_eq!(
+            temp.store
+                .list_plugin_logs_filtered(&filter)
+                .await
+                .unwrap()
+                .len(),
+            6
+        );
+    }
+
+    #[tokio::test]
+    async fn search_stacks_with_level_and_time_window() {
+        let temp = TempStore::new();
+        seed(
+            &temp.store,
+            &[
+                ("debug", "retry 1", "2026-11-30T07:00:00.000Z"),
+                ("warn", "retry 2", "2026-11-30T08:00:00.000Z"),
+                ("error", "retry 3", "2026-11-30T09:00:00.000Z"),
+                ("error", "别的错误", "2026-11-30T09:30:00.000Z"),
+            ],
+        )
+        .await;
+
+        let filter = PluginLogFilter {
+            search: Some("retry".into()),
+            min_level: Some(LogLevel::Warn),
+            since: Some("2026-11-30T08:00:00.000Z".into()),
+            until: Some("2026-11-30T09:00:00.000Z".into()),
+            ..PluginLogFilter::for_plugin("demo")
+        };
+        let rows = temp.store.list_plugin_logs_filtered(&filter).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.message.as_str()).collect::<Vec<_>>(),
+            ["retry 3", "retry 2"],
+            "搜索和等级阈值、时间窗是 AND 关系"
+        );
+        assert_eq!(
+            temp.store
+                .count_plugin_logs_filtered(&filter)
+                .await
+                .unwrap(),
+            2,
+            "total 也吃 search，翻页时不能退化成全部日志的条数"
+        );
+
+        // 没命中：明细为空，但四张卡不吃 search（单插件版本来就与筛选无关）。
+        let missed = PluginLogFilter {
+            search: Some("根本没有这个词".into()),
+            ..PluginLogFilter::for_plugin("demo")
+        };
+        assert!(temp
+            .store
+            .list_plugin_logs_filtered(&missed)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            temp.store
+                .count_plugin_logs_filtered(&missed)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            temp.store.plugin_log_levels("demo").await.unwrap().total(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn aggregate_search_is_the_same_set_as_per_plugin_search() {
+        let temp = TempStore::new();
+        seed_for(
+            &temp.store,
+            "alpha",
+            &[
+                ("info", "kv flush ok", "2026-11-30T08:00:00.000Z"),
+                ("error", "kv flush failed", "2026-11-30T08:01:00.000Z"),
+                ("info", "别的", "2026-11-30T08:02:00.000Z"),
+            ],
+        )
+        .await;
+        seed_for(
+            &temp.store,
+            "beta",
+            &[
+                ("info", "KV flush 另一个插件", "2026-11-30T08:03:00.000Z"),
+                ("warn", "无关", "2026-11-30T08:04:00.000Z"),
+            ],
+        )
+        .await;
+
+        // 聚合搜索：只回匹配行，且和单插件搜索的并集逐条相同。
+        let aggregate = AggregateLogFilter {
+            search: Some("kv flush".into()),
+            ..AggregateLogFilter::all()
+        };
+        let merged = temp.store.list_aggregate_logs(&aggregate).await.unwrap();
+        assert_eq!(
+            merged
+                .iter()
+                .map(|row| (row.plugin_id.as_str(), row.message.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("beta", "KV flush 另一个插件"),
+                ("alpha", "kv flush failed"),
+                ("alpha", "kv flush ok"),
+            ],
+            "大小写不敏感（KV 命中 kv），只回命中行，仍是新到旧"
+        );
+
+        let mut single = Vec::new();
+        for plugin in ["alpha", "beta"] {
+            let filter = PluginLogFilter {
+                search: Some("kv flush".into()),
+                ..PluginLogFilter::for_plugin(plugin)
+            };
+            single.extend(temp.store.list_plugin_logs_filtered(&filter).await.unwrap());
+        }
+        let mut merged_ids: Vec<&str> = merged.iter().map(|r| r.id.as_str()).collect();
+        let mut single_ids: Vec<&str> = single.iter().map(|r| r.id.as_str()).collect();
+        merged_ids.sort_unstable();
+        single_ids.sort_unstable();
+        assert_eq!(
+            merged_ids, single_ids,
+            "聚合与单插件必须命中同一批行（同一份 LIKE 模式）"
+        );
+
+        // tally 吃 search（表格的 total 要与明细对得上）…
+        let tally = temp.store.aggregate_log_plugins(&aggregate).await.unwrap();
+        assert_eq!(
+            tally
+                .iter()
+                .map(|t| (t.plugin_id.as_str(), t.total))
+                .collect::<Vec<_>>(),
+            [("alpha", 2), ("beta", 1)]
+        );
+        // …四张卡不吃 search：搜索没命中时，卡上仍然是这个窗口里的真实条数。
+        assert_eq!(
+            temp.store
+                .aggregate_log_levels(&aggregate)
+                .await
+                .unwrap()
+                .total(),
+            5,
+            "levels 只跟时间窗和插件集合走"
+        );
+        assert_eq!(
+            temp.store
+                .aggregate_log_levels(&AggregateLogFilter {
+                    search: Some("根本没有".into()),
+                    ..AggregateLogFilter::all()
+                })
+                .await
+                .unwrap()
+                .total(),
+            5,
+            "搜不到东西也不能把卡片清成 0，否则空状态会骗人"
+        );
+    }
+
+    /// 手工跑的对照实验：`--ignored` 才跑，用来给文档里的「真实毫秒数」出数。
+    ///
+    /// `cargo test -p lumen-store --release like_scan_timing -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "手工基准：打印 LIKE 扫描耗时，不参与常规测试"]
+    async fn like_scan_timing() {
+        let temp = TempStore::new();
+        let store = &temp.store;
+        // 一只插件写满 2000 条（就是上限），再来 63 只，凑出聚合页最坏的扫描面。
+        // `at` 摊在 28 天里，好让「带 since 的聚合」和「全量聚合」是两个量级。
+        let start = std::time::Instant::now();
+        for plugin in 0..64 {
+            let id = if plugin == 0 {
+                "demo".to_string()
+            } else {
+                format!("p{plugin}")
+            };
+            for index in 0..PLUGIN_LOG_RETAIN {
+                let message = if index % 97 == 0 {
+                    format!("kv 写入被拒 #{index}")
+                } else {
+                    format!("冒烟日志：开始探测 #{index}")
+                };
+                let day = 1 + (index % 28);
+                let at = format!(
+                    "2026-11-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+                    index % 24,
+                    index % 60,
+                    index % 60,
+                    index % 1000
+                );
+                store
+                    .insert_plugin_log(PluginLogEntry::new(&id, "info", &message).at(&at))
+                    .await
+                    .unwrap();
+            }
+        }
+        println!(
+            "写入 {} 行耗时 {:?}",
+            64 * PLUGIN_LOG_RETAIN,
+            start.elapsed()
+        );
+
+        let single = PluginLogFilter {
+            search: Some("kv 写入".into()),
+            ..PluginLogFilter::for_plugin("demo")
+        };
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..10 {
+            let t = std::time::Instant::now();
+            let page = store.list_plugin_logs_filtered(&single).await.unwrap();
+            best = best.min(t.elapsed());
+            assert!(!page.is_empty());
+        }
+        println!("单插件明细 LIKE（2000 行）：{best:?}");
+
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..10 {
+            let t = std::time::Instant::now();
+            let total = store.count_plugin_logs_filtered(&single).await.unwrap();
+            best = best.min(t.elapsed());
+            assert!(total > 0);
+        }
+        println!("单插件 COUNT + LIKE（2000 行）：{best:?}");
+
+        let all = AggregateLogFilter {
+            search: Some("kv 写入".into()),
+            ..AggregateLogFilter::all()
+        };
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..10 {
+            let t = std::time::Instant::now();
+            let page = store.list_aggregate_logs(&all).await.unwrap();
+            best = best.min(t.elapsed());
+            assert!(!page.is_empty());
+        }
+        println!("聚合明细 LIKE（128000 行、全时间窗）：{best:?}");
+
+        let windowed = AggregateLogFilter {
+            since: Some("2026-11-26T00:00:00.000Z".into()),
+            ..all.clone()
+        };
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..10 {
+            let t = std::time::Instant::now();
+            let page = store.list_aggregate_logs(&windowed).await.unwrap();
+            best = best.min(t.elapsed());
+            assert!(!page.is_empty());
+        }
+        println!("聚合明细 LIKE（128000 行、近 3 天）：{best:?}");
+
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..10 {
+            let t = std::time::Instant::now();
+            let tally = store.aggregate_log_plugins(&all).await.unwrap();
+            best = best.min(t.elapsed());
+            assert!(!tally.is_empty());
+        }
+        println!("聚合 tally + LIKE（128000 行）：{best:?}");
+
+        let day = AggregateLogFilter {
+            since: Some("2026-11-28T00:00:00.000Z".into()),
+            ..all
+        };
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..10 {
+            let t = std::time::Instant::now();
+            let page = store.list_aggregate_logs(&day).await.unwrap();
+            best = best.min(t.elapsed());
+            assert!(!page.is_empty());
+        }
+        println!("聚合明细 LIKE（128000 行、近 1 天）：{best:?}");
     }
 }
