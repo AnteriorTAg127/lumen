@@ -88,6 +88,12 @@ kbd { padding: 2px 4px; color: var(--dim); background: var(--field); border: 1px
 .conversation-bar .conversation-options { flex-shrink: 0; }
 .section-index { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; color: var(--violet); background: color-mix(in srgb,var(--violet),var(--field) 88%); }
 .convo-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 审批同步模式：一行小字，只用来区分「事件推送」与「轮询兜底」。 */
+.approval-sync { flex: none; font-size: 11px; letter-spacing: 0.02em; padding: 1px 6px; border-radius: 999px; border: 1px solid transparent; }
+.approval-sync[data-mode="stream"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 38%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.approval-sync[data-mode="poll"] { color: var(--warn, #d8a13a); border-color: color-mix(in srgb, var(--warn, #d8a13a) 38%, transparent); }
+.approval-sync[data-mode="idle"] { color: var(--text-dim); border-color: var(--line); }
 .chat-flow { min-height: 0; flex: 1; overflow: auto; }
 .empty-flow { display: flex; flex-direction: column; justify-content: safe center; }
 .empty-flow .message-stack:empty { display: none; }

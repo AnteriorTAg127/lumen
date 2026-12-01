@@ -10,9 +10,16 @@ import { formatBytes, MAX_IMAGES_PER_MESSAGE, readImageFile, type LoadedImage } 
 import { useShortcuts } from '../lib/shortcuts';
 import { canRecognize, recognize, type SpeechHandle } from '../lib/speech';
 import type { AppSettings, ApprovalMode, ChatBody, ContentPartInput, Message, ModelRow, Persona, PluginCommandInfo, Session } from '../lib/types';
-import { errorText, type ChatController, type LiveTool, type TurnDiagnostic } from '../store/useChat';
+import { errorText, type ApprovalsSync, type ChatController, type LiveTool, type TurnDiagnostic } from '../store/useChat';
 
 const modes: { id: ApprovalMode; name: string }[] = [{ id: 'auto', name: '自动' }, { id: 'ask', name: '询问审批' }, { id: 'read_only', name: '只读' }];
+/** 审批队列现在靠什么同步：一行小字，够看清是事件驱动还是轮询兜底。 */
+const syncLabel: Record<ApprovalsSync, string> = { stream: '· 审批事件推送', poll: '· 审批轮询兜底', idle: '· 审批空闲' };
+const syncTitle: Record<ApprovalsSync, string> = {
+  stream: 'SSE 事件驱动：审批的新增与移除由流推送，10 秒轮询只对一遍 id',
+  poll: '没有事件通道：只剩每 10 秒一次的 id 兜底（收件箱为空时不起定时请求）',
+  idle: '没有待确认的审批，也没有进行中的回合：不轮询',
+};
 const imageBudget = 20 * 1024 * 1024;
 const modeOf = (): ApprovalMode => { const saved = localStorage.getItem('lumen_approval_mode'); return modes.find(m => m.id === saved)?.id ?? 'auto'; };
 export const modelKey = (providerId: string, modelId: string) => JSON.stringify([providerId, modelId]);
@@ -370,7 +377,7 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
       onDragOver={event => { if (!event.dataTransfer.types.includes('Files')) return; event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; if (!dragging) setDragging(true); }}
       onDragLeave={event => { const next = event.relatedTarget; if (next instanceof Node && event.currentTarget.contains(next)) return; setDragging(false); }}
       onDrop={event => { event.preventDefault(); setDragging(false); void attachFiles(Array.from(event.dataTransfer.files)); }}>
-      <div className="conversation-bar"><div><span className="section-index"><Layers3 size={15}/></span><strong>对话</strong><span className="muted convo-slash">/</span><span className="muted convo-title">{session?.title ?? '新对话'}</span></div><div className="conversation-options">
+      <div className="conversation-bar"><div><span className="section-index"><Layers3 size={15}/></span><strong>对话</strong><span className="muted convo-slash">/</span><span className="muted convo-title">{session?.title ?? '新对话'}</span><span className="muted approval-sync" data-mode={chat.approvalsSync} title={syncTitle[chat.approvalsSync]}>{syncLabel[chat.approvalsSync]}</span></div><div className="conversation-options">
         <label className="select-control persona-top"><select aria-label="人设" value={personaId} disabled={pending} onChange={event => { if (writingSelection.current) return; setPersonaOverride(event.target.value); setError(''); void persist({ personaId: event.target.value }); }}>
           {!persona && <option value={personaId}>默认人设</option>}{personas.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select><ChevronDown size={12}/></label>
         <button className="icon-button inspect-toggle" onClick={() => onRight(!right)} title={right ? '收起检查器' : '打开检查器'} aria-expanded={right}><PanelRight size={17}/></button>

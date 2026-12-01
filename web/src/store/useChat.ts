@@ -110,6 +110,38 @@ export function foldChatEvent(state: ChatState, event: ChatEvent, owners: Set<st
 
 type Operation = { controller: AbortController; owners: Set<string>; started: boolean; cancelRequested: boolean; cancelSent: boolean; terminal: boolean };
 
+/**
+ * 审批同步模式：
+ * - `stream`：有回合 SSE 通道开着，新增/移除/字段都由事件推送，轮询只是补 id 的兜底；
+ * - `poll`：没有事件通道了（回合已结束或别处发起的审批），只剩 10 秒一次的 id 兜底；
+ * - `idle`：本地没有待确认、也没有事件通道，不轮询。
+ */
+export type ApprovalsSync = 'stream' | 'poll' | 'idle';
+
+/** 轮询兜底间隔。SSE 已经是「新增/内容」唯一来源，10 秒只为对一遍 id。 */
+const APPROVAL_POLL_MS = 10_000;
+
+/** 超过这个时长的待确认视为过期（后端 TTL 600 秒，读侧留一半余量防陈旧快照）。 */
+const APPROVAL_MAX_AGE_MS = 300_000;
+
+/**
+ * 合并同 id 的审批：本地那条（通常来自 SSE，字段最全）优先，`incoming` 只补本地缺的字段。
+ * 只补缺不覆盖，所以轮询回来的一份「少了 `preview`」的快照不会把 diff 降级成裸 JSON；
+ * 反过来 SSE 少了 `preview`，下一轮轮询会把 `preview`/`arguments` 填进来。
+ * 没有可填的字段时返回原对象，保持引用不变——正在输入的确认框不会被每秒重建。
+ */
+function fillApprovalGaps(local: ApprovalRequest, incoming: ApprovalRequest): ApprovalRequest {
+  const merged: Record<string, unknown> = { ...local };
+  let changed = false;
+  for (const key of Object.keys(incoming) as (keyof ApprovalRequest)[]) {
+    if (incoming[key] === undefined || incoming[key] === null) continue;
+    if (merged[key] !== undefined && merged[key] !== null) continue;
+    merged[key] = incoming[key];
+    changed = true;
+  }
+  return changed ? (merged as unknown as ApprovalRequest) : local;
+}
+
 export function useChat(sessionId: string | undefined, onSession: (value: Session) => void, authRevision: number) {
   const [states, setStates] = useState<Record<string, ChatState>>({});
   const stateRef = useRef(states);
@@ -119,9 +151,11 @@ export function useChat(sessionId: string | undefined, onSession: (value: Sessio
   const contextReads = useRef(new Map<string, number>());
   const mounted = useRef(true);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [openStreams, setOpenStreams] = useState(0);
+  const streamCount = useRef(0);
   const ignoredApprovals = useRef(new Map<string, number>());
   const currentApprovals = useRef<ApprovalRequest[]>([]);
-  const approvalsRead = useRef(0);
+  const approvalsPoll = useRef(0);
   const apply = useCallback((id: string, next: (state: ChatState) => ChatState) => {
     if (!mounted.current) return;
     const current = stateRef.current;
@@ -133,21 +167,62 @@ export function useChat(sessionId: string | undefined, onSession: (value: Sessio
     currentApprovals.current = update(currentApprovals.current);
     setApprovals(currentApprovals.current);
   }, []);
-  const refreshApprovals = useCallback(async () => {
-    const request = ++approvalsRead.current;
-    try {
-      const items = await api.approvals();
-      if (request !== approvalsRead.current) return;
-      const stamp = Date.now();
-      for (const [id, expiry] of ignoredApprovals.current) if (stamp > expiry) ignoredApprovals.current.delete(id);
-      updateApprovals(() => items.filter(item => !ignoredApprovals.current.has(item.id) && (Number.isNaN(Date.parse(item.createdAt)) || stamp - Date.parse(item.createdAt) <= 300_000)));
-    } catch { /* Keep any request already surfaced by SSE. */ }
+  /**
+   * 轮询兜底：只对一遍 id。
+   *
+   * 1. 本地有、服务端没有 → 清掉（已裁决 / 过期 / 在别处撤销）；
+   * 2. 服务端有、本地没有 → 用这次拿到的完整 request 补进来；
+   * 3. 两边都有 → 保留本地那份（SSE 推的），只补它缺的字段。
+   *
+   * 拉取途中才由 SSE 推进来的新条目不在 `known` 里，快照没看见它们也不能删。
+   */
+  const syncApprovals = useCallback(async () => {
+    const ticket = ++approvalsPoll.current;
+    const known = new Set(currentApprovals.current.map(item => item.id));
+    let items: ApprovalRequest[];
+    try { items = await api.approvals(); }
+    catch { return; }  // 断流/后端忙：SSE 已经给了什么就留什么，别把本地清空。
+    if (ticket !== approvalsPoll.current) return;  // 只认最新一次拉取，旧快照不许回滚
+    const stamp = Date.now();
+    for (const [id, expiry] of ignoredApprovals.current) if (stamp > expiry) ignoredApprovals.current.delete(id);
+    const inbox = new Map<string, ApprovalRequest>();
+    for (const item of items) {
+      if (ignoredApprovals.current.has(item.id)) continue;
+      const created = Date.parse(item.createdAt);
+      if (!Number.isNaN(created) && stamp - created > APPROVAL_MAX_AGE_MS) continue;
+      inbox.set(item.id, item);
+    }
+    updateApprovals(current => {
+      const next: ApprovalRequest[] = [];
+      let changed = false;
+      for (const local of current) {
+        const remote = inbox.get(local.id);
+        if (!remote) {
+          // 拉取前就在本地的旧条目：服务端确实没有它了，清掉。
+          if (known.has(local.id)) { changed = true; continue; }
+          // 快照发出之后才推来的：快照不算数，留着。
+          next.push(local);
+          continue;
+        }
+        inbox.delete(local.id);
+        const merged = fillApprovalGaps(local, remote);
+        if (merged !== local) changed = true;
+        next.push(merged);
+      }
+      for (const remote of inbox.values()) { next.push(remote); changed = true; }
+      return changed || next.length !== current.length ? next : current;
+    });
   }, [updateApprovals]);
   const hideApproval = useCallback((id: string) => {
-    approvalsRead.current++;
+    // 墓碑：隐藏后 6 分钟内的轮询结果不许把它再补回来（裁决 POST 与收件箱之间有时间差）。
     ignoredApprovals.current.set(id, Date.now() + 360_000);
     updateApprovals(items => items.filter(item => item.id !== id));
   }, [updateApprovals]);
+  /** 打开/关闭一路回合 SSE 时记一笔，`approvalsSync` 与「要不要轮询」都看它。 */
+  const markStream = useCallback((delta: number) => {
+    streamCount.current = Math.max(0, streamCount.current + delta);
+    if (mounted.current) setOpenStreams(streamCount.current);
+  }, []);
   const refreshContext = useCallback(async (id: string) => {
     const version = (contextReads.current.get(id) ?? 0) + 1;
     contextReads.current.set(id, version);
@@ -178,10 +253,17 @@ export function useChat(sessionId: string | undefined, onSession: (value: Sessio
     return () => { mounted.current = false; operations.current.forEach(op => op.controller.abort()); operations.current.clear(); };
   }, []);
   useEffect(() => {
-    void refreshApprovals();
-    const timer = setInterval(() => { if (!document.hidden || operations.current.size) void refreshApprovals(); }, 3_000);
+    // 进页面先核一次 id：刷新后把还在等确认的那几条恢复出来（这是唯一允许「整表拉」的时刻）。
+    void syncApprovals();
+    const timer = setInterval(() => {
+      // 没有待确认、也没有开着的回合流 = 没人可能在等确认：不发请求。
+      // 回合流开着时保留这 10 秒一跳，专门补 SSE 丢事件的 id（否则丢了就再也补不回来）。
+      if (!currentApprovals.current.length && !streamCount.current) return;
+      if (document.hidden && !streamCount.current) return;
+      void syncApprovals();
+    }, APPROVAL_POLL_MS);
     return () => clearInterval(timer);
-  }, [authRevision, refreshApprovals]);
+  }, [authRevision, syncApprovals]);
   useEffect(() => {
     if (!sessionId) return;
     void reload(sessionId);
@@ -206,18 +288,20 @@ export function useChat(sessionId: string | undefined, onSession: (value: Sessio
     try {
       const result = await api.cancel(id);
       if (!operation && !result.cancelled) void reload(id, false);
-      void refreshApprovals();
+      void syncApprovals();
     } catch (error) {
       if (operation) { operation.cancelSent = false; operation.cancelRequested = false; }
       apply(id, s => ({ ...s, stopping: false, failure: `停止请求未完成：${errorText(error)}` }));
     }
-  }, [apply, refreshApprovals, reload]);
+  }, [apply, syncApprovals, reload]);
 
   const run = useCallback(async (id: string, body: ChatBody, regenerate = false) => {
     const current = stateRef.current[id];
     if (operations.current.has(id) || mutations.current.has(id) || current?.loading || current?.streaming || current?.recovering || current?.error) return false;
     const operation: Operation = { controller: new AbortController(), owners: new Set(), started: false, cancelRequested: false, cancelSent: false, terminal: false };
     operations.current.set(id, operation);
+    // 这一路 SSE 就是从此刻起「审批新增/内容」的来源。
+    markStream(1);
     apply(id, s => ({ ...s, ownTurn: true, streaming: true, stopping: false, failure: '', regenerateId: undefined, lastStatus: undefined, activeTraceId: undefined, queuePosition: undefined, diagnostics: [] }));
     let watchdog: ReturnType<typeof setTimeout>;
     const watch = () => { clearTimeout(watchdog); watchdog = setTimeout(() => operation.controller.abort('stream timeout'), 90_000); };
@@ -237,8 +321,11 @@ export function useChat(sessionId: string | undefined, onSession: (value: Sessio
         const owners = new Set(operation.owners);
         if (event.type === 'sessionUpdated') onSession(event.session);
         if (event.type === 'approvalRequired') {
-          approvalsRead.current++;
-          updateApprovals(items => [...items.filter(item => item.id !== event.request.id), event.request]);
+          // 事件是新增/内容的来源：同 id 已经在本地就只补缺字段，绝不用新的一份顶掉第一次的完整 request。
+          const request = event.request;
+          updateApprovals(items => items.some(item => item.id === request.id)
+            ? items.map(item => (item.id === request.id ? fillApprovalGaps(item, request) : item))
+            : [...items, request]);
         }
         if (event.type === 'approvalResolved') hideApproval(event.approvalId);
         if (event.type === 'contextUpdated' || event.type === 'blockCreated') void refreshContext(id);
@@ -260,6 +347,7 @@ export function useChat(sessionId: string | undefined, onSession: (value: Sessio
       }));
     } finally {
       clearTimeout(watchdog!);
+      markStream(-1);
       if (mounted.current) {
         if (operation.terminal) {
           for (const claim of currentApprovals.current) if (claim.sessionId === id) hideApproval(claim.id);
@@ -274,14 +362,14 @@ export function useChat(sessionId: string | undefined, onSession: (value: Sessio
           } catch (error) { apply(id, s => ({ ...s, recovering: true, error: errorText(error) })); }
           void refreshContext(id);
           void api.session(id).then(onSession).catch(() => undefined);
-          void refreshApprovals();
+          void syncApprovals();
         }
         operations.current.delete(id);
         apply(id, s => ({ ...s, ownTurn: false, queuePosition: undefined, streaming: knownRejection && !conflict ? false : s.streaming, stopping: s.recovering || s.streaming ? s.stopping : false }));
       }
     }
     return !knownRejection;
-  }, [apply, cancel, hideApproval, onSession, refreshApprovals, refreshContext, refreshMessages, updateApprovals]);
+  }, [apply, cancel, hideApproval, markStream, onSession, syncApprovals, refreshContext, refreshMessages, updateApprovals]);
 
   const remove = useCallback(async (id: string, messageId: string) => {
     if (operations.current.has(id) || mutations.current.has(id) || stateRef.current[id]?.streaming || stateRef.current[id]?.recovering) return;
@@ -301,7 +389,11 @@ export function useChat(sessionId: string | undefined, onSession: (value: Sessio
     apply(id, s => ({ ...s, context }));
   };
   const state = (sessionId && states[sessionId]) || (sessionId ? { ...empty, loading: true } : empty);
-  return { ...state, approvals, hideApproval, refreshApprovals, run, remove, reload, refreshMessages, setContext, stop: (id: string) => cancel(id, operations.current.get(id), true),
+  // 派生而不是另存一份 state：通道开着就是事件驱动，只剩本地待确认就是轮询兜底，都没有就是空闲。
+  const approvalsSync: ApprovalsSync = openStreams > 0 ? 'stream' : approvals.length ? 'poll' : 'idle';
+  return { ...state, approvals, approvalsSync, hideApproval, syncApprovals,
+    // 旧名字留着（App 的 onResolved、停止流程都按它调用），语义已经是「对一遍 id」而不是整表替换。
+    refreshApprovals: syncApprovals, run, remove, reload, refreshMessages, setContext, stop: (id: string) => cancel(id, operations.current.get(id), true),
     isBusy: (id: string) => operations.current.has(id) || mutations.current.has(id) || !!stateRef.current[id]?.streaming || !!stateRef.current[id]?.recovering,
   };
 }

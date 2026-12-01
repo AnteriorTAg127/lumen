@@ -4248,6 +4248,179 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       return { checks };
     })()`,
   },
+  {
+    // 0.57.0：审批队列改成「SSE 事件优先、轮询只补 id」。这组证据只能从时间窗里拿：
+    // `approvalRequired` 推送插入后，4 秒内不许出现 /api/approvals/inbox 请求
+    // （旧的 3 秒整表轮询会把本地条目顶掉、diff 静默降级成裸 JSON）；
+    // 10 秒兜底那一次允许发生，但本地条目（含 diff 关键文本）必须原样留着。
+    // 交互仍靠 CDP 真键鼠：审批模式是受控 select，输入框也是受控组件。
+    key: 'approval-stream-first',
+    path: chatPathFor(keys.cmdSession),
+    title: '聊天页 · 审批 SSE 事件优先（轮询只补 id）',
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const area = document.querySelector('textarea[aria-label="输入消息"]');
+      const mode = document.querySelector('select[aria-label="审批模式"]');
+      const sync = document.querySelector('.approval-sync');
+      add('聊天页就绪：输入框与审批模式选择器都在',
+        !!area && !area.disabled && !!mode && !document.querySelector('.approval-diff-modal'),
+        (area ? (area.disabled ? 'textarea 被禁用' : 'textarea 可用') : '没有 textarea[aria-label=输入消息]')
+        + ' · ' + (mode ? '审批模式可选' : '没有审批模式选择器')
+        + ' · 弹窗' + (document.querySelector('.approval-diff-modal') ? '还在（上一页没收尾）' : '干净'));
+      add('顶部审批同步指示是 stream / poll / idle 三态之一',
+        !!sync && ['stream', 'poll', 'idle'].includes(sync.getAttribute('data-mode') || ''),
+        sync ? (sync.textContent || '').trim() + ' · data-mode=' + sync.getAttribute('data-mode') : '没有 .approval-sync');
+      return { checks };
+    })()`,
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass, detail: detail === undefined ? '' : detail });
+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+      // 网络侧只数一条 URL：轮询兜底拉收件箱。3 秒轮询与 10 秒兜底的差别全在这个时间轴上。
+      const inboxAt = [];
+      await cdp.send('Network.enable');
+      cdp.on('Network.requestWillBeSent', params => {
+        if ((params.request?.url || '').includes('/api/approvals/inbox')) inboxAt.push(Date.now());
+      });
+
+      const setMode = await evaluate(cdp, `(() => {
+        const select = document.querySelector('select[aria-label="审批模式"]');
+        if (!select) return '';
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        setter.call(select, 'ask');
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        return select.value;
+      })()`);
+      add('把审批模式切到「询问审批」', setMode === 'ask', `select=${setMode || '没有选择器'}`);
+
+      // 像用户一样敲：聚焦 → 全选 → 退格 → 插入文本（受控组件不吃直接写 value）。
+      const prompt = '写个文件 notes/e2e-approval.md 审批 diff 演示 0.57.0';
+      const focused = await evaluate(cdp, `(() => {
+        const area = document.querySelector('textarea[aria-label="输入消息"]');
+        if (!area) return false;
+        area.focus();
+        area.select();
+        return document.activeElement === area;
+      })()`);
+      if (focused) {
+        for (const phase of ['rawKeyDown', 'keyUp']) {
+          await cdp.send('Input.dispatchKeyEvent', {
+            type: phase, key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8,
+          });
+        }
+        await cdp.send('Input.insertText', { text: prompt });
+      }
+      const typed = await evaluate(cdp,
+        "(() => { const area = document.querySelector('textarea[aria-label=\"输入消息\"]'); return area ? area.value : ''; })()");
+
+      // 弹窗快照：有 .approval-diff 就是 preview 渲染（两阶段写入的 diff），只有 .field pre 就是裸 JSON 降级。
+      const dialog = () => evaluate(cdp, `(() => {
+        const diff = document.querySelector('.approval-diff .file-diff-code');
+        const sync = document.querySelector('.approval-sync');
+        return {
+          open: !!document.querySelector('.approval-diff-modal'),
+          hasDiff: !!diff,
+          text: (diff ? diff.textContent || '' : '').replace(/\\s+/g, ' ').trim().slice(0, 240),
+          bareJson: !diff && !!document.querySelector('.field pre'),
+          sync: sync ? sync.getAttribute('data-mode') || '' : '',
+          hint: sync ? (sync.textContent || '').trim() : '',
+        };
+      })()`);
+
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', unmodifiedText: '\r',
+        windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+      });
+      await cdp.send('Input.dispatchKeyEvent', {
+        type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+      });
+
+      let appeared;
+      const waitDialog = async ms => {
+        const deadline = Date.now() + ms;
+        while (Date.now() < deadline) {
+          appeared = await dialog();
+          if (appeared.open && appeared.hasDiff) return appeared;
+          await sleep(150);
+        }
+        return appeared;
+      };
+      const opened = await waitDialog(20000);
+      add('回车触发 shell/写入类工具：approvalRequired 推送后弹窗带着 preview diff 出现（不是裸 JSON）',
+        typed === prompt && !!opened?.open && !!opened?.hasDiff && !opened?.bareJson
+        && (opened?.text || '').includes('Mock 写入演示'),
+        `输入框=${JSON.stringify(typed)} · 弹窗=${opened?.open ? '在' : '没出现'}`
+        + ` · diff=${opened?.hasDiff ? '有' : '缺失'} · 裸JSON=${opened?.bareJson ? '是' : '否'}`
+        + ` · 正文=${JSON.stringify((opened?.text || '').slice(0, 120))}`);
+      add('顶部指示随事件切到「审批事件推送」（stream）',
+        opened?.sync === 'stream' && (opened?.hint || '').includes('推送'),
+        `data-mode=${opened?.sync || '缺失'} · ${opened?.hint || '没有小字'}`);
+      if (!opened?.open) {
+        return checks;
+      }
+
+      // 时间窗一：弹窗出现后的头 4 秒。旧实现每 3 秒整表替换一次，这里必须一次都没有。
+      inboxAt.length = 0;
+      const windowStart = Date.now();
+      await sleep(4000);
+      const early = inboxAt.filter(at => at - windowStart <= 4200).length;
+      const atFour = await dialog();
+      add('弹窗出现后 4 秒内没有任何 /api/approvals/inbox 请求（3 秒整表轮询已停）',
+        early === 0, `4 秒窗口内 ${early} 次请求`);
+      add('4 秒后 diff 关键文本仍在：本地条目没有被轮询重置',
+        !!atFour?.hasDiff && (atFour?.text || '').includes('Mock 写入演示') && !atFour?.bareJson,
+        `diff=${atFour?.hasDiff ? '有' : '丢了'} · 裸JSON=${atFour?.bareJson ? '是' : '否'}`
+        + ` · 正文=${JSON.stringify((atFour?.text || '').slice(0, 120))}`);
+
+      // 时间窗二：等 10 秒兜底那一次（只对 id）。它必须发生，而且不许改动本地条目。
+      const waitPoll = Date.now() + 18000;
+      while (Date.now() < waitPoll && inboxAt.length === 0) await sleep(250);
+      const latency = inboxAt.length ? Math.round((inboxAt[0] - windowStart) / 100) / 10 : -1;
+      add('10 秒兜底轮询确实发生过（不再是 3 秒节奏）',
+        inboxAt.length > 0 && latency > 5,
+        inboxAt.length ? `${inboxAt.length} 次 · 首次在弹窗出现后 ${latency}s` : '18 秒内一次都没有（兜底没跑）');
+      const afterPoll = await dialog();
+      add('兜底轮询之后本地条目原样保留：diff 文本与 stream 指示都没变',
+        !!afterPoll?.hasDiff && (afterPoll?.text || '').includes('Mock 写入演示')
+        && afterPoll?.sync === 'stream' && !afterPoll?.bareJson,
+        `data-mode=${afterPoll?.sync || '缺失'} · diff=${afterPoll?.hasDiff ? '有' : '丢了'}`
+        + ` · 正文=${JSON.stringify((afterPoll?.text || '').slice(0, 120))}`);
+
+      // 收尾：拒绝掉这条待确认，回合结束后指示回到 idle（没有待确认就不轮询）。
+      const denied = await evaluate(cdp, `(() => {
+        const button = [...document.querySelectorAll('.modal-actions button')]
+          .find(node => (node.textContent || '').includes('拒绝'));
+        if (!button) return false;
+        button.click();
+        return true;
+      })()`);
+      let closed = false;
+      const until = Date.now() + 15000;
+      while (Date.now() < until) {
+        closed = await evaluate(cdp, "!document.querySelector('.approval-diff-modal')") === true;
+        if (closed) break;
+        await sleep(150);
+      }
+      add('点「拒绝」收尾：弹窗消失，不留待确认挡后续页面', denied && closed,
+        `拒绝按钮=${denied ? '点到' : '没找到'} · 弹窗=${closed ? '已关闭' : '还在'}`);
+      let idle = '';
+      const idleUntil = Date.now() + 20000;
+      while (Date.now() < idleUntil) {
+        idle = await evaluate(cdp,
+          "(() => { const node = document.querySelector('.approval-sync'); return node ? node.getAttribute('data-mode') || '' : ''; })()") || '';
+        if (idle === 'idle') break;
+        await sleep(200);
+      }
+      add('回合结束、收件箱清空后指示回到 idle（空闲时不轮询）',
+        idle === 'idle' || idle === 'poll',
+        `data-mode=${idle || '缺失'}（idle=不轮询；poll=还有别处待确认）`);
+
+      return checks;
+    },
+  },
 ];
 
 // ---------- 主流程 ----------
