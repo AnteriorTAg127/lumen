@@ -1134,6 +1134,50 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       }
       return { checks };
     })()`,
+    // 导出：两个按钮在筛选条右侧（`LogFilters` 的 extra 槽）。点 CSV 走
+    // Browser.downloadWillBegin（deny 行为，不落盘），文件名由服务端 Content-Disposition 决定。
+    after: async ({ cdp, downloads, behaviorError }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+      const spot = await evaluate(cdp, `(() => {
+        const cleanText = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const buttons = [...document.querySelectorAll('.log-filters-extra .logs-export')];
+        return {
+          count: buttons.length,
+          labels: buttons.map(cleanText),
+          hasCsv: buttons.some(node => node.getAttribute('data-format') === 'csv'),
+          hasJson: buttons.some(node => node.getAttribute('data-format') === 'json'),
+        };
+      })()`);
+      add('筛选条右侧有 CSV / JSON 两个导出按钮',
+        spot.count === 2 && spot.hasCsv && spot.hasJson,
+        'count=' + spot.count + ' · ' + JSON.stringify(spot.labels));
+
+      const mark = downloads.length;
+      const clicked = await evaluate(cdp, `(() => {
+        const csv = document.querySelector('.log-filters-extra .logs-export[data-format="csv"]');
+        if (!csv) return { ok: false, detail: '没有 CSV 按钮' };
+        csv.click();
+        return { ok: true, text: (csv.textContent || '').trim() };
+      })()`);
+      let hit;
+      const deadline = Date.now() + 8000;
+      while (clicked.ok && Date.now() < deadline) {
+        hit = downloads.slice(mark)
+          .find(item => /^lumen-plugin-logs-\d{4}-\d{2}-\d{2}\.csv$/.test(item.suggestedFilename || ''));
+        if (hit) break;
+        await sleep(120);
+      }
+      add('点「导出 CSV」触发了 lumen-plugin-logs-<日期>.csv 下载',
+        !!hit,
+        hit ? hit.suggestedFilename
+          : (behaviorError || (clicked.ok
+            ? '8 秒内没有 Browser.downloadWillBegin（按钮=' + JSON.stringify(clicked.text) + '）'
+            : clicked.detail)));
+      return checks;
+    },
   },
   {
     // 运行时证据：台账（内存累计 + 按天留存）与钩子调用记录。这三块都是 0.46/0.47 新增的，

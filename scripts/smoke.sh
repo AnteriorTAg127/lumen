@@ -718,6 +718,37 @@ AGG_BAD=$(curl -sS -o "$DATA_DIR/aggregate-level-invalid.json" -w '%{http_code}'
   "${AUTH[@]}" "$BASE/plugins/logs?level=verbose")
 check "$AGG_BAD/$(json 'd["error"]' <"$DATA_DIR/aggregate-level-invalid.json")" \
   "400/未知的日志级别：verbose（可选 debug / info / warn / error）" "聚合端点的非法 level 也是 400 并点名可选值"
+# 导出留档（同样在 DELETE 之前做——导出读的是同一张表）：
+# 1) 缺省 CSV：`content-type` 是 text/csv，正文以 UTF-8 BOM 开头（没有 BOM，Excel 会按本地代码页读，中文全乱码）；
+# 2) 表头固定五列（列序就是契约，页面与文档都按这个顺序）；
+# 3) `format=json` 是「数据」不是「视图」：有 exportedAt/count/hasMore/items，**没有** levels/plugins tally；
+# 4) 非法 format 复用 400，`code` 是 bad_request。
+# CSV 正文不能用 `json()` 读（那个 helper 只喂 JSON），所以直接 `curl -s` 落盘看字节。
+EXPORT_HEADERS="$DATA_DIR/plugin-logs-export.headers"
+EXPORT_CSV="$DATA_DIR/plugin-logs-export.csv"
+curl -fsS "${AUTH[@]}" -D "$EXPORT_HEADERS" -o "$EXPORT_CSV" "$BASE/plugins/logs/export"
+check "$(python3 -c '
+import sys
+body = open(sys.argv[1], "rb").read()
+head = open(sys.argv[2], "r", encoding="utf-8", errors="replace").read().lower()
+ok = "content-type: text/csv" in head and "charset=utf-8" in head and body.startswith(b"\xef\xbb\xbf")
+print("ok" if ok else f"head={head!r} body={body[:12]!r}")
+' "$EXPORT_CSV" "$EXPORT_HEADERS")" \
+  "ok" "导出默认 CSV：content-type 含 text/csv，正文首字节是 UTF-8 BOM"
+check "$(python3 -c '
+import sys
+raw = open(sys.argv[1], "rb").read()
+# 按 CRLF 切第一行，再按 utf-8-sig 解码（顺带吃掉 BOM）。
+print(raw.split(b"\r\n", 1)[0].decode("utf-8-sig"))
+' "$EXPORT_CSV")" \
+  "at,plugin,level,session,message" "CSV 第一行是固定表头 at,plugin,level,session,message"
+EXPORT_JSON=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logs/export?format=json")
+check "$(echo "$EXPORT_JSON" | json 'isinstance(d["exportedAt"], str) and d["exportedAt"].endswith("Z") and d["count"] == len(d["items"]) and d["count"] >= 1 and d["hasMore"] in (True, False) and set(d["filters"]) == {"level","since","until","plugin","search"} and all(set(i) == {"id","pluginId","level","message","at","sessionId"} for i in d["items"]) and "levels" not in d and "plugins" not in d')" \
+  "True" "导出 format=json：exportedAt/count/hasMore/items，且不带 levels/plugins 视图"
+EXPORT_BAD=$(curl -sS -o "$DATA_DIR/export-format-invalid.json" -w '%{http_code}' \
+  "${AUTH[@]}" "$BASE/plugins/logs/export?format=xml")
+check "$EXPORT_BAD/$(json 'd["code"]' <"$DATA_DIR/export-format-invalid.json")" \
+  "400/bad_request" "导出的非法 format 返回 400 且 code 是 bad_request"
 # 按内容搜索（同样在 DELETE 之前做——搜的是同一张表）：
 # 1) 单插件 `?search=` 只回命中行、`total` 吃搜索、`levels` 不吃（四张卡仍是全量）；
 # 2) 大小写不敏感（`KV` 与 `kv` 同一批），`%` / `_` 按字面匹配（`search=%25` 一条都不该命中，
