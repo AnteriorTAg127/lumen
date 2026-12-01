@@ -993,6 +993,13 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         (
+            "POST",
+            "/api/approvals/resolve",
+            "approvals",
+            "唯一的裁决入口：按 id 前缀分流（pa_ 为页面动作），过期返回 410",
+            false,
+        ),
+        (
             "GET",
             "/api/audit",
             "approvals",

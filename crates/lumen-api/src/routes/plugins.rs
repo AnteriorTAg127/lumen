@@ -1339,6 +1339,49 @@ fn lock_pending() -> std::sync::MutexGuard<'static, HashMap<String, PendingPageA
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 页面动作一次性令牌的 id 前缀（`ids::prefixed("pa")` → `pa_<uuid>`）。
+pub(crate) const PAGE_ACTION_PREFIX: &str = "pa_";
+
+/// 判断一个待确认 id 是不是页面动作：统一裁决端点靠前缀分流，不去查两张表。
+pub(crate) fn is_page_action_id(approval_id: &str) -> bool {
+    approval_id.starts_with(PAGE_ACTION_PREFIX)
+}
+
+/// 已经被**统一 resolve 端点**吃掉的令牌（值是一次性用的时刻）。
+///
+/// 只为了区分两种「令牌不在了」：没发过（旧 confirm 回 400，本仓既有测试钉着）与
+/// 「统一端点已经裁决过了」（旧 confirm 回 410，与契约一致）。
+const RESOLVED_MARK_TTL: Duration = Duration::from_secs(300);
+const RESOLVED_MARK_MAX: usize = 256;
+
+fn resolved_marks() -> &'static Mutex<HashMap<String, Instant>> {
+    static MARKS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    MARKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 记一笔「这个令牌已被统一端点用掉」，顺手清掉过老的标记。
+pub(crate) fn mark_resolved(approval_id: &str) {
+    let now = Instant::now();
+    let mut marks = resolved_marks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    marks.retain(|_, at| now.saturating_duration_since(*at) < RESOLVED_MARK_TTL);
+    if marks.len() >= RESOLVED_MARK_MAX {
+        marks.clear();
+    }
+    marks.insert(approval_id.to_string(), now);
+}
+
+/// 取走（并消费）一条标记：同一次「已裁决」只报一次 410。
+pub(crate) fn take_resolved_mark(approval_id: &str) -> bool {
+    let now = Instant::now();
+    let mut marks = resolved_marks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    marks.retain(|_, at| now.saturating_duration_since(*at) < RESOLVED_MARK_TTL);
+    marks.remove(approval_id).is_some()
+}
+
 /// 待确认页面动作的只读快照，给宿主账本（`GET /api/plugins/page-actions/pending`）
 /// 与统一收件箱（`GET /api/approvals/inbox`）共用。
 ///
@@ -1542,10 +1585,140 @@ async fn call_page_action(
     Ok(Json(page_action_payload(&id, &name, &tool, output)).into_response())
 }
 
-/// 确认（或取消）一个待执行的页面动作。
+/// 页面动作的裁决方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageDecision<'a> {
+    /// 允许：把一次性令牌换成一次真正执行。
+    Allow,
+    /// 拒绝：令牌作废。`cancel_note` 有值时按「撤回」口径写审计（撤回端点用），
+    /// 没有值时按「用户取消」写（confirm 的 `approve=false` 与统一 resolve 的 deny）。
+    Deny { cancel_note: Option<&'a str> },
+}
+
+/// 统一裁决页面动作时的失败原因；各调用方自己映射成 404 / 410 / 400 / 500。
+#[derive(Debug)]
+pub(crate) enum PageResolveError {
+    /// 令牌不存在：没发过、已经用过、已经撤回，或者过期后被清掉了。
+    NotFound,
+    /// 令牌存在但已过期（→ 410 Gone）。
+    Expired,
+    /// 旧 `/confirm` 路径：令牌与路径里的插件/页面/工具不匹配（→ 400）。
+    Mismatch,
+    /// 令牌合法，但执行工具本身失败。
+    Api(ApiError),
+}
+
+/// 裁决成功后的结果：允许（带工具输出）或拒绝。
+pub(crate) enum PageResolved {
+    Allowed(Value),
+    Denied,
+}
+
+/// 谁在裁决：决定「令牌用掉之后旧 confirm 端点怎么回」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageOrigin {
+    /// 旧 confirm 端点：令牌用掉后再来是 400（本仓既有测试钉着）。
+    Confirm,
+    /// 旧 cancel 端点：同上。
+    Cancel,
+    /// 统一 `POST /api/approvals/resolve`：令牌用掉后再来是 410，「这条已经裁决过」。
+    Unified,
+}
+
+/// 页面动作的**唯一**裁决实现：旧 confirm 端点、旧 cancel 端点、统一
+/// `POST /api/approvals/resolve` 都走这里，保证三处语义一致。
 ///
 /// 令牌一次性：先摘掉再校验，无论执行成功、失败、过期还是归属不匹配都不会留下第二次机会。
-/// `approve=false` 只写 `deny` 审计；`approve=true` 执行工具并写 `allow` 审计。
+/// `expect` 只给旧的 `/confirm` 路径用——它要求令牌与路径里的插件/页面/工具三者一致。
+pub(crate) async fn resolve_page_action(
+    state: &Arc<AppState>,
+    approval_id: &str,
+    decision: PageDecision<'_>,
+    expect: Option<(&str, &str, &str)>,
+    origin: PageOrigin,
+) -> Result<PageResolved, PageResolveError> {
+    let pending = {
+        let mut guard = lock_pending();
+        let Some(item) = guard.remove(approval_id) else {
+            return Err(PageResolveError::NotFound);
+        };
+        if item.expired || item.created.elapsed() > PAGE_APPROVAL_TTL {
+            return Err(PageResolveError::Expired);
+        }
+        if let Some((id, name, tool)) = expect {
+            if item.plugin != id || item.page != name || item.tool != tool {
+                return Err(PageResolveError::Mismatch);
+            }
+        }
+        item
+    };
+
+    // 统一端点裁决过的令牌留一笔标记：旧 confirm 端点此时回 410「已裁决」，
+    // 而不是 400「根本没这个令牌」。旧的 confirm / cancel 路径不留标记（保持 400 语义）。
+    if origin == PageOrigin::Unified {
+        mark_resolved(approval_id);
+    }
+
+    if let PageDecision::Deny { cancel_note } = decision {
+        match cancel_note {
+            Some(note) => {
+                record_page_action_cancel_audit(state, approval_id, &pending, Some(note)).await
+            }
+            None => {
+                record_page_action_audit(
+                    state,
+                    &pending.plugin,
+                    &pending.page,
+                    &pending.tool,
+                    "deny",
+                    Some(approval_id),
+                    pending.session.as_deref(),
+                )
+                .await
+            }
+        }
+        return Ok(PageResolved::Denied);
+    }
+
+    let plugins = Arc::clone(&state.plugins);
+    let (task_id, task_page, task_tool) = (
+        pending.plugin.clone(),
+        pending.page.clone(),
+        pending.tool.clone(),
+    );
+    let task_session = pending.session.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        plugins.call_page_action_confirmed(
+            &task_id,
+            &task_page,
+            &task_tool,
+            pending.args,
+            task_session.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| {
+        PageResolveError::Api(ApiError::internal(format!("插件页面动作线程失败：{err}")))
+    })?
+    .api()
+    .map_err(PageResolveError::Api)?;
+
+    let payload = page_action_payload(&pending.plugin, &pending.page, &pending.tool, output);
+    let session = pending.session.as_deref();
+    record_page_action_audit(
+        state,
+        &pending.plugin,
+        &pending.page,
+        &pending.tool,
+        "allow",
+        Some(approval_id),
+        session,
+    )
+    .await;
+    Ok(PageResolved::Allowed(payload))
+}
+
+/// 确认（或取消）一个待执行的页面动作（旧端点，语义与统一 resolve 一致）。
 async fn confirm_page_action(
     State(state): State<Arc<AppState>>,
     Path((id, name, tool)): Path<(String, String, String)>,
@@ -1564,65 +1737,44 @@ async fn confirm_page_action(
         .approve
         .ok_or_else(|| ApiError::bad_request("approve 不能为空"))?;
 
-    let pending = {
-        let mut guard = lock_pending();
-        let Some(item) = guard.remove(&approval_id) else {
-            return Err(ApiError::bad_request("确认令牌不存在或已被使用"));
-        };
-        if item.expired || item.created.elapsed() > PAGE_APPROVAL_TTL {
-            return Ok((
-                StatusCode::GONE,
-                Json(json!({ "error": "确认已过期，请重新触发", "code": "gone" })),
-            )
-                .into_response());
-        }
-        if item.plugin != id || item.page != name || item.tool != tool {
-            return Err(ApiError::bad_request("确认令牌与插件/页面/工具不匹配"));
-        }
-        item
+    let decision = if approve {
+        PageDecision::Allow
+    } else {
+        PageDecision::Deny { cancel_note: None }
     };
-
-    if !approve {
-        record_page_action_audit(
-            &state,
-            &id,
-            &name,
-            &tool,
-            "deny",
-            Some(&approval_id),
-            pending.session.as_deref(),
-        )
-        .await;
-        return Ok(Json(json!({ "ok": false, "cancelled": true })).into_response());
-    }
-
-    let plugins = Arc::clone(&state.plugins);
-    let (task_id, task_page, task_tool) = (id.clone(), name.clone(), tool.clone());
-    let task_session = pending.session.clone();
-    let output = tokio::task::spawn_blocking(move || {
-        plugins.call_page_action_confirmed(
-            &task_id,
-            &task_page,
-            &task_tool,
-            pending.args,
-            task_session.as_deref(),
-        )
-    })
-    .await
-    .map_err(|err| ApiError::internal(format!("插件页面动作线程失败：{err}")))?
-    .api()?;
-
-    record_page_action_audit(
+    match resolve_page_action(
         &state,
-        &id,
-        &name,
-        &tool,
-        "allow",
-        Some(&approval_id),
-        pending.session.as_deref(),
+        &approval_id,
+        decision,
+        Some((&id, &name, &tool)),
+        PageOrigin::Confirm,
     )
-    .await;
-    Ok(Json(page_action_payload(&id, &name, &tool, output)).into_response())
+    .await
+    {
+        Ok(PageResolved::Allowed(payload)) => Ok(Json(payload).into_response()),
+        Ok(PageResolved::Denied) => {
+            Ok(Json(json!({ "ok": false, "cancelled": true })).into_response())
+        }
+        // 已经被统一 resolve 端点用掉的令牌：回 410，让旧客户端知道「这条已经裁决过」。
+        Err(PageResolveError::NotFound) if take_resolved_mark(&approval_id) => Ok((
+            StatusCode::GONE,
+            Json(json!({
+                "error": "这条待确认已经裁决过，令牌已作废",
+                "code": "gone",
+            })),
+        )
+            .into_response()),
+        Err(PageResolveError::NotFound) => Err(ApiError::bad_request("确认令牌不存在或已被使用")),
+        Err(PageResolveError::Expired) => Ok((
+            StatusCode::GONE,
+            Json(json!({ "error": "确认已过期，请重新触发", "code": "gone" })),
+        )
+            .into_response()),
+        Err(PageResolveError::Mismatch) => {
+            Err(ApiError::bad_request("确认令牌与插件/页面/工具不匹配"))
+        }
+        Err(PageResolveError::Api(err)) => Err(err),
+    }
 }
 
 /// `POST /api/plugins/page-actions/{id}/cancel` 的请求体。
@@ -1678,32 +1830,31 @@ async fn cancel_page_action(
         .map(|note| note.trim().to_string())
         .filter(|note| !note.is_empty());
 
-    let cancelled = {
-        let mut pending = lock_pending();
-        let Some(item) = pending.remove(&approval_id) else {
-            return Err(ApiError::not_found("确认号不存在或已处理"));
-        };
-        if item.expired || item.created.elapsed() > PAGE_APPROVAL_TTL {
-            return Ok((
-                StatusCode::GONE,
-                Json(json!({
-                    "error": "确认号已过期",
-                    "code": "gone",
-                    "detail": null,
-                })),
-            )
-                .into_response());
-        }
-        item
+    let decision = PageDecision::Deny {
+        cancel_note: note.as_deref(),
     };
-
-    record_page_action_cancel_audit(&state, &approval_id, &cancelled, note.as_deref()).await;
-    Ok(Json(json!({
-        "ok": true,
-        "id": approval_id,
-        "cancelled": true,
-    }))
-    .into_response())
+    match resolve_page_action(&state, &approval_id, decision, None, PageOrigin::Cancel).await {
+        Ok(PageResolved::Denied) => Ok(Json(json!({
+            "ok": true,
+            "id": approval_id,
+            "cancelled": true,
+        }))
+        .into_response()),
+        // 撤回端点不上执行路径，这里理论上到不了；到了就按内部错误如实说。
+        Ok(PageResolved::Allowed(payload)) => Ok(Json(payload).into_response()),
+        Err(PageResolveError::NotFound) => Err(ApiError::not_found("确认号不存在或已处理")),
+        Err(PageResolveError::Expired) => Ok((
+            StatusCode::GONE,
+            Json(json!({
+                "error": "确认号已过期",
+                "code": "gone",
+                "detail": null,
+            })),
+        )
+            .into_response()),
+        Err(PageResolveError::Mismatch) => Err(ApiError::bad_request("确认号与动作不匹配")),
+        Err(PageResolveError::Api(err)) => Err(err),
+    }
 }
 
 /// 撤回的审计：`kind=tool`、`action=deny`，`meta` 里带 `approvalId`，

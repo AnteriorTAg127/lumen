@@ -1,8 +1,11 @@
 //! 待确认收件箱：把工具审批与插件页面动作合成一张「正在等我决定」的清单。
 //!
-//! 两个来源各自保留原有的决策端点（工具审批 `POST /api/approvals/{id}`、页面动作
-//! 的 confirm / cancel），这里只做只读汇总：不清过期项、不改任何待办状态，
-//! 每项都带 `resolve.confirm` / `resolve.deny`，宿主界面照着发请求即可。
+//! 0.53.0 起两个来源共用一条裁决端点 `POST /api/approvals/resolve`：每项的
+//! `resolve.allow` / `resolve.deny` 直接给出 method + path + body，宿主界面照抄即可，
+//! 不用再记「工具审批走 `/api/approvals/{id}`、页面动作走 confirm / cancel」。
+//!
+//! 这里只做只读汇总：不删任何待办状态。已经过期的不再出现在 `items` 里（`counts` 同步不数），
+//! 因为对过期项发 resolve 只会拿到 410，摆出来是噪音。
 
 use std::sync::Arc;
 
@@ -10,11 +13,15 @@ use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use lumen_core::models::ApprovalRequest;
 use serde_json::{json, Map, Value};
+
+use lumen_agent::approvals::PendingApproval;
 
 use crate::routes::plugins::page_actions_snapshot;
 use crate::state::AppState;
+
+/// 两个来源共用的裁决端点（相对 API 根）。
+const RESOLVE_PATH: &str = "/api/approvals/resolve";
 
 pub fn router() -> Router<Arc<AppState>> {
     // 静态段优先于 `approvals::router()` 里的 `/approvals/{id}`，两者可以共存。
@@ -49,14 +56,21 @@ async fn inbox(State(state): State<Arc<AppState>>) -> Json<Value> {
     let mut page_count = 0usize;
 
     for pending in state.agent.approvals.pending() {
+        // `pending()` 已经不返回过期项；这里再挡一次，避免 TTL 竞态漏出一条死项。
+        if is_expired(pending.expires_at.as_deref()) {
+            continue;
+        }
         tool_count += 1;
-        let request = pending.request;
-        let created_at = parse_stamp(&request.created_at);
-        let session_title = session_title(&state, &request.session_id).await;
-        rows.push((created_at, tool_item(request, session_title)));
+        let session_title = session_title(&state, &pending.request.session_id).await;
+        let created_at = parse_stamp(&pending.request.created_at);
+        rows.push((created_at, tool_item(pending, session_title)));
     }
 
     for row in page_actions_snapshot() {
+        // 快照保留过期项给账本看；收件箱只列还能裁决的，`remainingMs == 0` 就是过期。
+        if row["remainingMs"].as_u64() == Some(0) {
+            continue;
+        }
         page_count += 1;
         let created_at = row["createdAt"]
             .as_str()
@@ -77,8 +91,9 @@ async fn inbox(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-/// 工具审批：`id` 就是 `ApprovalRequest.id`，允许/拒绝是同一端点、不同 `decision`。
-fn tool_item(request: ApprovalRequest, session_title: Option<String>) -> Value {
+/// 工具审批：`id` 就是 `ApprovalRequest.id`，裁决走统一 resolve 端点。
+fn tool_item(pending: PendingApproval, session_title: Option<String>) -> Value {
+    let request = pending.request;
     let mut title = request.tool.clone();
     if let Some(reason) = request
         .reason
@@ -90,7 +105,7 @@ fn tool_item(request: ApprovalRequest, session_title: Option<String>) -> Value {
         title.push_str(reason);
     }
     let id = request.id;
-    let endpoint = format!("POST /api/approvals/{id}");
+    let (expires_at, remaining_ms) = expiry_fields(pending.expires_at.as_deref());
     json!({
         "source": "tool",
         "id": id,
@@ -99,14 +114,14 @@ fn tool_item(request: ApprovalRequest, session_title: Option<String>) -> Value {
         "sessionId": request.session_id,
         "sessionTitle": session_title,
         "createdAt": request.created_at,
-        "expiresAt": Value::Null,
-        "remainingMs": Value::Null,
+        "expiresAt": expires_at,
+        "remainingMs": remaining_ms,
         "detail": summarize(&request.arguments),
-        "resolve": { "confirm": endpoint.clone(), "deny": endpoint },
+        "resolve": resolve_actions(&id),
     })
 }
 
-/// 页面动作：`id` 是确认号，`subject` 是 `插件:工具`，确认/撤回分别走各自端点。
+/// 页面动作：`id` 是确认号，`subject` 是 `插件:工具`，同样走统一 resolve 端点。
 fn page_item(row: &Value, session_title: Option<String>) -> Value {
     let id = row["id"].as_str().unwrap_or_default();
     let plugin = row["plugin"].as_str().unwrap_or_default();
@@ -123,11 +138,50 @@ fn page_item(row: &Value, session_title: Option<String>) -> Value {
         "expiresAt": row["expiresAt"],
         "remainingMs": row["remainingMs"],
         "detail": summarize(&row["args"]),
-        "resolve": {
-            "confirm": format!("POST /api/plugins/{plugin}/pages/{page}/actions/{tool}/confirm"),
-            "deny": format!("POST /api/plugins/page-actions/{id}/cancel"),
+        "resolve": resolve_actions(id),
+    })
+}
+
+/// 统一裁决的两个动作：宿主界面照抄 `method` / `path` / `body` 就能发。
+fn resolve_actions(id: &str) -> Value {
+    json!({
+        "allow": {
+            "method": "POST",
+            "path": RESOLVE_PATH,
+            "body": { "id": id, "decision": "allow" },
+        },
+        "deny": {
+            "method": "POST",
+            "path": RESOLVE_PATH,
+            "body": { "id": id, "decision": "deny" },
         },
     })
+}
+
+/// 把 `expires_at` 换成 `(原样时间戳, 剩余毫秒)`；缺失就都回 `null`，不编造时间。
+fn expiry_fields(expires_at: Option<&str>) -> (Value, Value) {
+    let Some(raw) = expires_at.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return (Value::Null, Value::Null);
+    };
+    match DateTime::parse_from_rfc3339(raw) {
+        Ok(at) => {
+            let remaining = (at.with_timezone(&Utc) - Utc::now()).num_milliseconds();
+            // 负数说明刚好越过 TTL：按 0 报，不当成负数倒计时。
+            (json!(raw), json!(remaining.max(0)))
+        }
+        Err(_) => (json!(raw), Value::Null),
+    }
+}
+
+/// 已经越过 `expires_at` 的审批不再进收件箱。
+fn is_expired(expires_at: Option<&str>) -> bool {
+    let Some(raw) = expires_at.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return false;
+    };
+    match DateTime::parse_from_rfc3339(raw) {
+        Ok(at) => at.with_timezone(&Utc) <= Utc::now(),
+        Err(_) => false,
+    }
 }
 
 /// 会话标题只用于展示：会话不存在（比如历史审批指向已删除的会话）就回 `None`，不报错。

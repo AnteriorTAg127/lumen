@@ -1,7 +1,10 @@
 //! 待确认收件箱（`GET /api/approvals/inbox`）：
 //!
 //! - 把工具审批与插件页面动作合成一张表，`counts` 分开数；
-//! - 页面动作项的 `resolve.confirm` 指向现有的 confirm 端点，`resolve.deny` 指向 cancel；
+//! - 两个来源的 `resolve.allow` / `resolve.deny` 都指向统一的 `POST /api/approvals/resolve`，
+//!   `body` 里直接带好 `id` 与 `decision`；
+//! - 工具审批也有 `expiresAt` / `remainingMs`（0.53 起工具审批带 TTL）；
+//! - 已过期的不进 `items`（对过期项发 resolve 只会拿到 410）；
 //! - `detail` 先脱敏再截断：`apiKey` / `Authorization` 这类键与 `sk-` 前缀的值都不外露；
 //! - 纯只读：连查两次不改令牌表，也不清过期项。
 //!
@@ -228,14 +231,24 @@ async fn page_action_points_at_confirm_and_cancel() {
     assert_eq!(item["sessionId"], "sess-inbox", "{item}");
     // 会话不存在时如实回 null，不 500。
     assert_eq!(item["sessionTitle"], Value::Null, "{item}");
+    assert_eq!(item["resolve"]["allow"]["method"], "POST", "{item}");
     assert_eq!(
-        item["resolve"]["confirm"],
-        "POST /api/plugins/inboxpage/pages/main/actions/inboxpage_write/confirm",
+        item["resolve"]["allow"]["path"], "/api/approvals/resolve",
         "{item}"
     );
     assert_eq!(
-        item["resolve"]["deny"],
-        json!(format!("POST /api/plugins/page-actions/{id}/cancel")),
+        item["resolve"]["allow"]["body"],
+        json!({ "id": id, "decision": "allow" }),
+        "{item}"
+    );
+    assert_eq!(item["resolve"]["deny"]["method"], "POST", "{item}");
+    assert_eq!(
+        item["resolve"]["deny"]["path"], "/api/approvals/resolve",
+        "{item}"
+    );
+    assert_eq!(
+        item["resolve"]["deny"]["body"],
+        json!({ "id": id, "decision": "deny" }),
         "{item}"
     );
     assert!(
@@ -295,12 +308,21 @@ async fn tool_detail_is_redacted() {
     assert_eq!(item["id"], "ap-inbox-secret", "{item}");
     assert_eq!(item["subject"], "write_file", "{item}");
     assert_eq!(item["title"], "write_file · 需要写文件", "{item}");
+    assert_eq!(item["resolve"]["allow"]["method"], "POST", "{item}");
     assert_eq!(
-        item["resolve"]["confirm"], "POST /api/approvals/ap-inbox-secret",
+        item["resolve"]["allow"]["path"], "/api/approvals/resolve",
         "{item}"
     );
-    assert_eq!(item["expiresAt"], Value::Null, "{item}");
-    assert_eq!(item["remainingMs"], Value::Null, "{item}");
+    assert_eq!(
+        item["resolve"]["allow"]["body"],
+        json!({ "id": "ap-inbox-secret", "decision": "allow" }),
+        "{item}"
+    );
+    assert_eq!(
+        item["resolve"]["deny"]["body"],
+        json!({ "id": "ap-inbox-secret", "decision": "deny" }),
+        "{item}"
+    );
 
     let detail = item["detail"].as_str().expect("detail 是字符串");
     assert!(detail.contains("••••"), "命中的键必须被遮掉：{detail}");
@@ -344,4 +366,86 @@ async fn items_are_sorted_by_created_at() {
         .collect();
     assert_eq!(ids, ["ap-older", "ap-newer"], "最老的在前：{view}");
     assert_eq!(view["counts"], json!({ "tool": 2, "page": 0 }), "{view}");
+}
+
+// ---------------------------------------------------------------------------
+// 工具审批的到期时间与 resolve 载荷（0.53 契约）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tool_item_exposes_expiry_and_resolve_payload() {
+    let _guard = locked().await;
+    let (_dir, app, approvals) = fixture("inboxexpiry").await;
+    clear_page_actions(&app).await;
+
+    let _rx = approvals.register(tool_approval(
+        "ap-inbox-expiry",
+        "write_file",
+        json!({ "path": "notes.md" }),
+        "2026-12-01T00:00:00.000Z",
+    ));
+
+    let view = inbox(&app).await;
+    let items = view["items"].as_array().expect("items 必须是数组");
+    let item = items
+        .iter()
+        .find(|item| item["id"] == json!("ap-inbox-expiry"))
+        .unwrap_or_else(|| panic!("工具审批必须出现在收件箱里：{view}"));
+
+    let expires_at = item["expiresAt"]
+        .as_str()
+        .unwrap_or_else(|| panic!("source=tool 的 expiresAt 必须有值：{item}"));
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(expires_at).is_ok(),
+        "expiresAt 必须是 RFC3339：{expires_at}"
+    );
+    let remaining = item["remainingMs"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("source=tool 的 remainingMs 必须有值：{item}"));
+    assert!(
+        remaining > 0 && remaining <= 600_000,
+        "默认 TTL 600 秒内的剩余毫秒应当在 (0, 600000]：{remaining}"
+    );
+
+    assert_eq!(item["resolve"]["allow"]["method"], "POST", "{item}");
+    assert_eq!(
+        item["resolve"]["allow"]["path"], "/api/approvals/resolve",
+        "{item}"
+    );
+    assert_eq!(
+        item["resolve"]["allow"]["body"]["decision"], "allow",
+        "{item}"
+    );
+    assert_eq!(
+        item["resolve"]["allow"]["body"]["id"], "ap-inbox-expiry",
+        "{item}"
+    );
+    assert_eq!(
+        item["resolve"]["deny"]["body"]["decision"], "deny",
+        "{item}"
+    );
+}
+
+#[tokio::test]
+async fn resolved_tool_approval_disappears_from_inbox() {
+    let _guard = locked().await;
+    let (_dir, app, approvals) = fixture("inboxgone").await;
+    clear_page_actions(&app).await;
+
+    let rx = approvals.register(tool_approval(
+        "ap-inbox-gone",
+        "write_file",
+        json!({}),
+        "2026-12-01T00:00:00.000Z",
+    ));
+    assert_eq!(inbox(&app).await["counts"], json!({ "tool": 1, "page": 0 }));
+
+    // 裁决掉之后就该从收件箱消失（过期项同理：`pending()` 不返回，这里再按 expiresAt 挡一次）。
+    assert!(approvals.resolve("ap-inbox-gone", lumen_core::models::ApprovalDecision::Deny));
+    assert_eq!(
+        lumen_agent::approvals::ApprovalHub::wait(rx, std::time::Duration::from_millis(50)).await,
+        lumen_core::models::ApprovalDecision::Deny
+    );
+    let view = inbox(&app).await;
+    assert_eq!(view["counts"], json!({ "tool": 0, "page": 0 }), "{view}");
 }
