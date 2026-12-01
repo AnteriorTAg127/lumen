@@ -191,6 +191,25 @@ if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
     | json 'isinstance(d.get("items"), list) and len(d["items"]) == 0')" \
     "True" "令牌消耗完后账本 items 为空（GET 不伪造条目）"
 
+  # 0.53.0：唯一裁决入口。按 id 前缀分流：pa_ → 页面动作，其余 → 工具审批。
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter" \
+    -H 'content-type: application/json' -d '{"args":{}}' >"$DATA_DIR/unified-202.json"
+  UNIFIED_AID=$(json 'd["approvalId"]' <"$DATA_DIR/unified-202.json")
+  check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/approvals/resolve" \
+    -H 'content-type: application/json' -d "{\"id\":\"$UNIFIED_AID\",\"decision\":\"allow\"}" \
+    | json 'd.get("state") == "resolved" and d.get("source") == "page" and d.get("decision") == "allow"')" \
+    "True" "统一裁决入口可裁决页面动作（200 resolved/page）"
+  UNIFIED_404=$(curl -sS -o "$DATA_DIR/unified-404.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/approvals/resolve" \
+    -H 'content-type: application/json' -d '{"id":"pa_smoke_unknown","decision":"allow"}')
+  check "$UNIFIED_404/$(json 'd.get("code") == "not_found"' <"$DATA_DIR/unified-404.json")" \
+    "404/True" "统一裁决入口对未知号返回 404 not_found"
+  UNIFIED_400=$(curl -sS -o "$DATA_DIR/unified-400.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/approvals/resolve" \
+    -H 'content-type: application/json' -d '{"id":"pa_smoke_unknown","decision":"maybe"}')
+  check "$UNIFIED_400/$(json '"decision" in str(d.get("error", ""))' <"$DATA_DIR/unified-400.json")" \
+    "400/True" "统一裁决入口拒绝非法 decision（400）"
+
   # 会话归属：mock 回合里调 hello_greet（插件内部 host_call("log")），
   # 这些行必须记到触发它的那一轮会话上，而不是恒为 NULL。
   LOG_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \

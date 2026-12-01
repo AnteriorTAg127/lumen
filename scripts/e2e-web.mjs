@@ -1276,11 +1276,28 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           + ' · 错误条=' + (error ? JSON.stringify(error.slice(0, 60)) : '无'));
       return { checks };
     })()`,
+    // 收件箱要一条真的待确认页面动作：导航前用 API 播种（pagedemo 是 e2e-web.sh 已经在磁盘上放好的
+    // 插件副本，hello_counter 在它的 confirm 名单里），返回 202 拿一次性确认号。不改 e2e-web.sh。
+    before: async ({ base }) => {
+      const response = await fetch(`${base}/api/plugins/pagedemo/pages/overview/actions/hello_counter`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ args: {} }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      return {
+        ok: response.status === 202 && !!payload.approvalId,
+        status: response.status,
+        approvalId: payload.approvalId ?? '',
+        expiresInSec: payload.expiresInSec ?? null,
+        detail: JSON.stringify(payload).slice(0, 160),
+      };
+    },
     // 交互部分（真鼠标）：导出菜单开 → JSON / CSV 两项都在视口内 → 点空白处（实测这页没有 outside-click
     // 监听，菜单不会自己收，所以收起只认「再点触发按钮」这条真路径，空白点击的结果如实写进 detail）→
     // 再真点一个非「全部」的范围 chip（since 必须被重写成新值）→ 再真点「只看被拒绝」，since 仍在
-    // （0.51.0 那个「旧闭包把 since 抹掉」的 bug，就在这里一直钉住）。
-    after: async ({ cdp }) => {
+    // （0.51.0 那个「旧闭包把 since 抹掉」的 bug，就在这里一直钉住）→ 待确认卡的「剩 …」与拒绝后消失。
+    after: async ({ cdp, seed }) => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
       const openName = '真鼠标点「导出」→ .audit-export-menu 展开（role=menu · JSON / CSV 两项都在 DOM 里且 elementFromPoint 命中自己 · aria-expanded=true · 右边缘不出视口）';
@@ -1511,9 +1528,27 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       } else if (!deny.inside) {
         add(denyName, false, '「只看被拒绝」命中点被别的元素挡住（' + deny.hit + '），没有派发鼠标事件');
       } else {
-        if (deny.first) {
-          await dispatchRealClick(cdp, deny.x, deny.y);
-          await evaluate(cdp, `(() => { const m = window.__e2eAuditMenu || (window.__e2eAuditMenu = {}); m.denyClicked = true; return { ok: true }; })()`);
+        // 收件箱卡是异步拉的，出现时会把列表整体下推；量完坐标再点就可能点到别处
+        // （2026-12-01 CI 前的偶发红就是这么来的：坐标 stale，点了没反应）。
+        // 所以每次都重新量、点完确认 aria-pressed 真的翻了；最多试三次。
+        const readPressed = () => evaluate(cdp, `(() => { const n = document.querySelector('.audit-chip-deny'); return n ? n.getAttribute('aria-pressed') : null; })()`);
+        const pressedBefore = await readPressed();
+        let pressedNow = pressedBefore;
+        for (let attempt = 0; attempt < 3 && pressedNow === pressedBefore; attempt += 1) {
+          const target = await evaluate(cdp, `(() => {
+            const node = document.querySelector('.audit-chip-deny');
+            if (!node) return { missing: '没有 .audit-chip-deny' };
+            node.scrollIntoView({ block: 'center', inline: 'nearest' });
+            const rect = node.getBoundingClientRect();
+            const x = Math.round(rect.x + rect.width / 2);
+            const y = Math.round(rect.y + rect.height / 2);
+            const hit = document.elementFromPoint(x, y);
+            return { x, y, inside: !!hit && (hit === node || node.contains(hit)), hit: hit ? String(hit.className || hit.tagName) : '' };
+          })()`);
+          if (!target || target.missing || !target.inside) { await sleep(250); continue; }
+          await dispatchRealClick(cdp, target.x, target.y);
+          await sleep(300);
+          pressedNow = await readPressed();
         }
         const toggled = await pollChecks(cdp, `(() => {
           const node = document.querySelector('.audit-chip-deny');
@@ -1523,15 +1558,85 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           return { checks: [{
             name: ${JSON.stringify(denyName)},
             pass: !!since && since === ${JSON.stringify(deny.before)} && !!head
-              && pressed === ${JSON.stringify(deny.expected)},
+              && pressed !== ${JSON.stringify(pressedBefore)} && pressed === ${JSON.stringify(pressedNow)},
             detail: '点前 since=' + (${JSON.stringify(deny.before)} || '（空）') + ' · 点后 since=' + (since || '（空）')
-              + ' · aria-pressed ' + ${JSON.stringify(deny.pressed)} + '→' + pressed
+              + ' · aria-pressed ' + ${JSON.stringify(pressedBefore)} + '→' + pressed
               + ' · 列表头=' + JSON.stringify(head.slice(0, 44))
               + ' · search=' + (location.search || '（空）'),
           }]};
         })()`, 6000);
         if (toggled.checks.length) checks.push(...toggled.checks);
         else add(denyName, false, '6 秒内没有读到「只看被拒绝」断言结果');
+      }
+
+      // —— 待确认收件箱（0.53.0）：播种的页面动作要出现，倒计时位要写「剩 …」而不是原始毫秒；
+      // 点「拒绝」之后这一行要消失、计数回 0。倒计时用本地 tick，15 秒轮询只补事实，所以这里
+      // 只等 DOM 事实，不给它额外时间。
+      const inboxName = '待确认卡出现播种的页面动作，且倒计时位写「剩 …」（不是原始毫秒）';
+      const inboxDenyName = '真鼠标点「拒绝」→ 该行消失、页面动作计数回到 0';
+      const inbox = await pollChecks(cdp, `(() => {
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const row = document.querySelector('.audit-inbox-row[data-source="page"]');
+        const left = row ? row.querySelector('.audit-inbox-left') : null;
+        const text = clean(left);
+        const title = row ? clean(row.querySelector('.audit-inbox-name')) : '';
+        const pill = document.querySelector('.audit-inbox-pill[data-source="page"] b');
+        const counts = [...document.querySelectorAll('.audit-inbox-pill')].map(clean).join(' / ');
+        return { checks: [{
+          name: ${JSON.stringify(inboxName)},
+          pass: !!row && !!left && /^(剩 \\d|不自动过期)/.test(text)
+            && left.getAttribute('data-expired') !== 'true'
+            && !!row.querySelector('.audit-inbox-deny') && !row.querySelector('.audit-inbox-deny').disabled,
+          detail: '行=' + (row ? '有（' + JSON.stringify(title) + '）' : '无')
+            + ' · 倒计时=' + JSON.stringify(text || '（空）')
+            + ' · expired=' + (left ? left.getAttribute('data-expired') : '无')
+            + ' · 计数=' + (counts || '无')
+            + ${JSON.stringify(` · 播种=${JSON.stringify(seed ? { status: seed.status, approvalId: seed.approvalId, expiresInSec: seed.expiresInSec, ok: seed.ok } : null)}`)},
+        }]};
+      })()`, 12000);
+      if (inbox.checks.length) checks.push(...inbox.checks);
+      else add(inboxName, false, '12 秒内没有读到收件箱断言结果');
+
+      const denyTarget = await evaluate(cdp, `(() => {
+        const row = document.querySelector('.audit-inbox-row[data-source="page"]');
+        if (!row) return { missing: '没有页面动作行可点' };
+        const button = row.querySelector('.audit-inbox-deny');
+        if (!button) return { missing: '页面动作行里没有「拒绝」按钮' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return {
+          x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          disabled: button.disabled, label: ((button.textContent || '') + '').replace(/\\s+/g, ' ').trim(),
+          hit: hit ? String(hit.className || hit.tagName) : '',
+        };
+      })()`);
+      if (!denyTarget || denyTarget.missing) {
+        add(inboxDenyName, false, (denyTarget && denyTarget.missing) || '读不到「拒绝」按钮');
+      } else if (!denyTarget.inside) {
+        add(inboxDenyName, false, '「拒绝」命中点被别的元素挡住（' + denyTarget.hit + '），没有派发鼠标事件');
+      } else if (denyTarget.disabled) {
+        add(inboxDenyName, false, '「拒绝」按钮是 disabled（' + denyTarget.label + '），没法点');
+      } else {
+        await dispatchRealClick(cdp, denyTarget.x, denyTarget.y);
+        const gone = await pollChecks(cdp, `(() => {
+          const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+          const row = document.querySelector('.audit-inbox-row[data-source="page"]');
+          const pill = document.querySelector('.audit-inbox-pill[data-source="page"] b');
+          const error = clean(document.querySelector('.audit-inbox-error'));
+          return { checks: [{
+            name: ${JSON.stringify(inboxDenyName)},
+            pass: !row && clean(pill) === '0' && !error,
+            detail: '页面动作行=' + (row ? '还在' : '已消失')
+              + ' · 页面动作计数=' + (clean(pill) || '无')
+              + ' · 错误条=' + (error ? JSON.stringify(error.slice(0, 50)) : '无')
+              + ' · 点了=' + ${JSON.stringify(`${denyTarget.x},${denyTarget.y}`)},
+          }]};
+        })()`, 12000);
+        if (gone.checks.length) checks.push(...gone.checks);
+        else add(inboxDenyName, false, '12 秒内没有读到「拒绝后消失」断言结果');
       }
       return checks;
     },
@@ -3596,6 +3701,16 @@ async function main() {
       const errors = [];
       const seen = new Set();
       const record = line => { if (!seen.has(line)) { seen.add(line); errors.push(line); } };
+      // 页面组可以先播种（当前案：审计页收件箱要一条真的待确认页面动作）。
+      // 播种放在导航前：收件箱首次加载就能看见它，不用等 15 秒轮询。
+      let seed;
+      if (typeof page.before === 'function') {
+        try {
+          seed = await page.before({ base: args.base });
+        } catch (error) {
+          seed = { ok: false, detail: `播种失败：${error.message}` };
+        }
+      }
       const { cdp, targetId } = await openPage(browser.port, `${args.base}${target}`);
       try {
         cdp.on('Runtime.exceptionThrown', params => {
@@ -3637,6 +3752,7 @@ async function main() {
               cdp,
               downloads: browserEvents.downloads,
               behaviorError: browserEvents.behaviorError,
+              seed,
             });
             for (const check of extra) checks.push(check);
           } catch (error) {
