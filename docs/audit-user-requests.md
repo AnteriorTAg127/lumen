@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.51.0-n28`，`cargo test --workspace` 686 passed、smoke 360 项、e2e 297 项（34 页），
+版本基线：`v0.52.0-n29`，`cargo test --workspace` 692 passed、smoke 360 项、e2e 309 项（34 页），
 Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 
 ## 一、初始目标（m00001）
@@ -304,3 +304,17 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 **顺手修的真 bug**（子代理跑窄屏断言时发现）：`/audit` 的 `toggleDenyOnly` 用渲染闭包里的旧 `since` 调 `syncUrl`，先点「最近 1 小时」再点「只看被拒绝」，第二次 `replaceState` 会把地址栏的 `since` 抹掉——分享出去的链接就丢了时间范围。
 
 仍未做：页面动作并入统一审批中心（现在仍是页面自己的确认条 + 待确认横幅）；Windows 上锁的窄竞态；`/plugins` 之外的窄屏只覆盖到「骨架 + 关键控件可见」，没做到交互全覆盖。
+
+## 二十二、0.52.0 的复核：待确认收在一处，窄屏从「看得见」到「点得通」
+
+| 你提过的点 | 状态 | 落地与证据 |
+| --- | --- | --- |
+| 「页面动作的确认和工具审批能不能在一起看」 | 已交付（收件箱） | `GET /api/approvals/inbox` 把 `ApprovalHub` 的工具审批与插件页面动作待确认合成一张表（统一 `source/title/subject/sessionTitle/remainingMs/detail/resolve`），`detail` 先脱敏再截 200；审计页顶部「待确认」卡，两个计数胶囊 + 每行「允许 / 拒绝」直接打各自的 resolve 端点；GET 只读（不顺手清过期项，否则「过期」没法回 410） |
+| 「工具审批什么时候过期」 | 事实：不过期 | `ApprovalHub` 不记到期时间，所以 `source=tool` 的 `expiresAt/remainingMs` 是 `null`，界面显示「不自动过期」；页面动作是 120 秒 TTL，过了留在列表里 `remainingMs=0`。这条如实写进文档，没有假装统一 |
+| 「崩溃记录只知道坏了，不知道当时在干什么」 | 已交付 | `PluginCrash` 增 `op`（哪个工具 / `lumen_alloc` / 钩子点）与 `argsPreview`（键名命中 key/token/secret/authorization… → `••••`，值以 `sk-`/`ghp_` 开头 → `••••`，按**字符**截 200）；插件页红条与状态报告都显示 |
+| 「窄屏别只断言骨架在」 | 已交付 | `/knowledge` 真点「上传」开弹窗、`Escape` 关、向量面板控件 rect 都在视口内；`/audit` 真点导出开菜单、点空白收起、点范围 chip 后地址栏 `since` 仍在（0.51.0 那个旧闭包 bug 的回归钉）；`/traces` 点第二条换 `?trace=` |
+| 「发现了 bug 就修，别拿断言钉住」 | 已交付 | 导出菜单原来 `absolute; right:0; min-width:214px`，390 宽下左溢出 90px、文字被切；修法是 `≤620px` 改 `left:0; right:auto` 并 `max-width: calc(100vw - 24px)`，顺带给菜单补「点空白 / Escape 收起」。e2e 那条从「钉住溢出」改成「完全在视口内」 |
+
+门禁：`cargo test --workspace` **692 passed**、release smoke **360/360**、release e2e **309/309（34 页）**、clippy/fmt/tsc/build 全绿、openapi **215 ops / 175 paths**。
+
+仍未做：页面动作并入工具审批的**同一条 resolve 路径**（现在只是同一张表、两个端点）；工具审批的到期时间；`PluginsPage` 之外的窄屏交互只覆盖这三页。
