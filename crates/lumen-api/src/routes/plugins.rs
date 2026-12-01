@@ -17,7 +17,9 @@ use lumen_plugins::config_history;
 use lumen_plugins::registry::{RegistryEntry, SignatureVerdict};
 use lumen_plugins::HookEntry;
 use lumen_plugins::HookPoint;
-use lumen_store::plugin_logs::{LogLevel, PluginLogFilter};
+use lumen_store::plugin_logs::{
+    AggregateLogFilter, LogLevel, PluginLogFilter, AGGREGATE_PLUGIN_MAX,
+};
 use lumen_store::{
     normalize_log_since, PluginLogSession, PLUGIN_LOG_PAGE_MAX, PLUGIN_LOG_SESSION_LIMIT,
 };
@@ -63,6 +65,8 @@ pub fn router() -> Router<Arc<AppState>> {
         // 会话维度的汇总：页面下拉与「只看异常」一次取完
         .route("/plugins/{id}/logs/sessions", get(plugin_log_sessions))
         .route("/plugins/log-counts", get(plugin_log_counts))
+        // 跨插件聚合：一个页面看全部插件的 warn/error，静态段排在 `{id}` 之前只为好读
+        .route("/plugins/logs", get(aggregate_logs))
         .route("/plugins/{id}", get(get_plugin).delete(remove_plugin))
         .route("/plugins/{id}/enabled", post(set_enabled))
         .route(
@@ -476,6 +480,141 @@ fn log_query_plan(id: &str, query: &PluginLogQuery) -> ApiResult<LogQueryPlan> {
         },
         page,
     })
+}
+
+/// `GET /api/plugins/logs` 的查询参数：和单插件版同一套，只把 `sessionId` 换成
+/// 逗号分隔的 `plugin`。
+///
+/// 没有 `sessionId` 是**故意**的：这个页面的问题是「谁在刷错」，按会话切是单插件
+/// 视角的事（那边有下拉，还能拿到会话标题）；聚合页再叠一层会话筛选，反而会把
+/// 「同一时刻多个插件互相影响」这条线索切断。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AggregateLogQuery {
+    /// 等级阈值，只认 `debug` / `info` / `warn` / `error`；其它值 400。
+    /// 语义是「≥ 该级别」（`warn` = `warn` + `error`）。
+    pub level: Option<String>,
+    /// 只看这个时间之后的日志（RFC3339，如 `2026-11-30T00:00:00.000Z`）。
+    pub since: Option<String>,
+    /// 只看这个时间**之前**的日志（RFC3339）；和 `since` 一起用就是闭区间。
+    pub until: Option<String>,
+    /// 插件集合，逗号分隔（`?plugin=alpha,beta`）。空串、空白项、重复项都被忽略，
+    /// **一项不剩就等于不筛**（全部插件）——`?plugin=` 不该把页面筛成 0 条。
+    pub plugin: Option<String>,
+    /// 游标：上一页最后一条的 id，翻「更早的一页」。空串与省略等价（第一页）。
+    pub before_id: Option<String>,
+    pub limit: Option<i64>,
+}
+
+/// 逗号分隔的插件集合：去空白、丢空项、按首次出现去重，最多
+/// [`AGGREGATE_PLUGIN_MAX`] 个。
+///
+/// 超上限**不报错**、只截断：列表型参数多到离谱时，静默截断比 400 更能保住页面——
+/// 界面上点出来的插件最多十几个，手写 URL 写多了也只该看到「前 64 个」。
+/// 返回 `None` 表示不筛。
+fn log_plugin_list(raw: Option<&str>) -> Option<Vec<String>> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        let id = part.trim();
+        if id.is_empty() || out.iter().any(|seen| seen == id) {
+            continue;
+        }
+        out.push(id.to_string());
+        if out.len() >= AGGREGATE_PLUGIN_MAX {
+            break;
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// 一次 `/plugins/logs` 请求解析出来的东西：存储层的过滤器 + 每页条数。
+struct AggregateLogPlan {
+    filter: AggregateLogFilter,
+    /// 页大小（夹到 `1..=PLUGIN_LOG_PAGE_MAX`）；`filter.limit` 比它多 1，
+    /// 多出来的那一行只用来判断 `hasMore`。
+    page: i64,
+}
+
+/// 查询串 → 聚合过滤器。校验规则与单插件版**完全复用**（[`log_bound`] / [`log_level`]）：
+/// 同一个拼错的级别在哪个端点上都是同一句 400，不该有两套文案。
+fn aggregate_log_plan(query: &AggregateLogQuery) -> ApiResult<AggregateLogPlan> {
+    let page = query
+        .limit
+        .unwrap_or(PLUGIN_LOG_LIMIT)
+        .clamp(1, PLUGIN_LOG_PAGE_MAX);
+    let since = log_bound(query.since.clone(), "since")?;
+    let until = log_bound(query.until.clone(), "until")?;
+    // 两端都归一成定长 UTC 串了，字符串比较就是时间比较。
+    if let (Some(since), Some(until)) = (since.as_deref(), until.as_deref()) {
+        if since > until {
+            return Err(ApiError::bad_request("since 不能晚于 until"));
+        }
+    }
+    Ok(AggregateLogPlan {
+        filter: AggregateLogFilter {
+            min_level: log_level(query.level.as_deref())?,
+            since,
+            until,
+            plugins: log_plugin_list(query.plugin.as_deref()),
+            // 多取一条：`hasMore` = 「回来的行数 > page」。
+            limit: page + 1,
+            before_id: log_session(query.before_id.as_deref()).map(str::to_string),
+        },
+        page,
+    })
+}
+
+/// `GET /api/plugins/logs?level=&since=&until=&plugin=a,b&beforeId=&limit=`：
+/// **跨插件**的日志视图（新的在前）。
+///
+/// 返回 `{items, levels, plugins:[{id, total, warn, error}], hasMore, since, until}`：
+/// - `items` 是本页明细，每项 `{id, pluginId, level, message, at, sessionId}`；
+/// - `levels` 是**当前时间窗 + 插件集合**下的四级全量计数，**不吃 `level`**——
+///   页面顶上那四张卡切到「≥ warn」时仍要显示这个窗口里各有多少条，否则 debug/info
+///   永远是 0，卡片就成了摆设；
+/// - `plugins` 是每个插件的 `{total, warn, error}`，**吃**时间窗 + 等级阈值 + 插件集合
+///   （「哪个插件在刷错」必须在当前筛选下回答，不然它和下面的明细对不上），按
+///   `error DESC, warn DESC, total DESC` 排；`beforeId`/`limit` 不影响它；
+/// - `since`/`until` 回显归一后的时间串（没传就是 `null`），前端据此确认窗口；
+/// - `hasMore` 表示这个筛选下还有更早的行。
+///
+/// 这里**没有** `total`：单插件版有它是因为页面要写「共 N 条」，而聚合页的 N 就是
+/// `levels` 的四级之和（同一个窗口、同一批插件），再给一个 `total` 是第二份真相。
+/// 明细的条数仍然可数——把 `items` 长度和 `hasMore` 一起看就够了。
+///
+/// 插件不存在**不报 404**：这是一个跨插件视图，传一个已卸载插件的 id 进来，正确的回答
+/// 是「这个插件没有日志」（空 tally），而不是让整页 404。
+async fn aggregate_logs(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AggregateLogQuery>,
+) -> ApiResult<Json<Value>> {
+    let plan = aggregate_log_plan(&query)?;
+    let mut entries = state.store.list_aggregate_logs(&plan.filter).await.api()?;
+    // 存储层按 `plan.filter.limit`（page + 1）抓：多出来那一行只说明「还有更早的」。
+    let has_more = entries.len() as i64 > plan.page;
+    entries.truncate(plan.page as usize);
+    let levels = state.store.aggregate_log_levels(&plan.filter).await.api()?;
+    let plugins = state
+        .store
+        .aggregate_log_plugins(&plan.filter)
+        .await
+        .api()?;
+    Ok(Json(json!({
+        "items": entries,
+        "levels": levels,
+        "plugins": plugins,
+        "hasMore": has_more,
+        "since": plan.filter.since,
+        "until": plan.filter.until,
+    })))
 }
 
 /// `GET /api/plugins/{id}/logs`：最近的插件日志（新的在前）+ 当前筛选下的总条数
@@ -3958,5 +4097,108 @@ mod log_filter_tests {
         .expect("合法查询");
         assert_eq!(plan.page, PLUGIN_LOG_PAGE_MAX);
         assert_eq!(plan.filter.limit, PLUGIN_LOG_PAGE_MAX + 1);
+    }
+
+    /// 聚合端点复用同一套校验：拼错的级别在哪个端点上都是同一句 400。
+    fn bad_aggregate(query: AggregateLogQuery) -> ApiError {
+        let err = aggregate_log_plan(&query)
+            .err()
+            .expect("这个查询串应当被拒");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{}", err.message());
+        assert_eq!(err.code(), "bad_request");
+        err
+    }
+
+    #[test]
+    fn aggregate_reuses_the_same_level_and_window_errors() {
+        let err = bad_aggregate(AggregateLogQuery {
+            level: Some("verbose".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            err.message(),
+            "未知的日志级别：verbose（可选 debug / info / warn / error）",
+            "聚合端点的文案必须和单插件版一字不差"
+        );
+
+        let err = bad_aggregate(AggregateLogQuery {
+            since: Some("2026-11-30".into()),
+            ..Default::default()
+        });
+        assert_eq!(err.message(), "since 需要 RFC3339 时间");
+        let err = bad_aggregate(AggregateLogQuery {
+            until: Some("昨天".into()),
+            ..Default::default()
+        });
+        assert_eq!(err.message(), "until 需要 RFC3339 时间");
+        let err = bad_aggregate(AggregateLogQuery {
+            since: Some("2026-12-02T00:00:00Z".into()),
+            until: Some("2026-12-01T00:00:00Z".into()),
+            ..Default::default()
+        });
+        assert_eq!(err.message(), "since 不能晚于 until");
+
+        // 合法输入：时间和单插件版归一到同一形状，`limit` 夹取 + 多取一条。
+        let plan = aggregate_log_plan(&AggregateLogQuery {
+            since: Some("2026-11-30T17:00:00+08:00".into()),
+            level: Some(" WARN ".into()),
+            limit: Some(0),
+            ..Default::default()
+        })
+        .expect("合法查询");
+        assert_eq!(
+            plan.filter.since.as_deref(),
+            Some("2026-11-30T09:00:00.000Z")
+        );
+        assert_eq!(plan.filter.min_level, Some(LogLevel::Warn));
+        assert_eq!(plan.page, 1);
+        assert_eq!(plan.filter.limit, 2);
+
+        let plan = aggregate_log_plan(&AggregateLogQuery {
+            limit: Some(10_000),
+            ..Default::default()
+        })
+        .expect("合法查询");
+        assert_eq!(plan.page, PLUGIN_LOG_PAGE_MAX);
+        assert_eq!(plan.filter.limit, PLUGIN_LOG_PAGE_MAX + 1);
+    }
+
+    #[test]
+    fn aggregate_plugin_csv_is_split_deduped_and_empty_means_all() {
+        let plugins = |raw: Option<&str>| {
+            aggregate_log_plan(&AggregateLogQuery {
+                plugin: raw.map(str::to_string),
+                ..Default::default()
+            })
+            .expect("")
+            .filter
+            .plugins
+        };
+
+        // `plugin=a,b` 生效：逗号分隔、两侧空白吃掉、重复只留一次（保序）。
+        assert_eq!(
+            plugins(Some("alpha,beta")),
+            Some(vec!["alpha".to_string(), "beta".to_string()])
+        );
+        assert_eq!(
+            plugins(Some(" beta , alpha ,beta")),
+            Some(vec!["beta".to_string(), "alpha".to_string()])
+        );
+        // 空串 / 全空白 / 全是逗号 = 不筛（不是「一个都不要」）。
+        assert_eq!(plugins(None), None);
+        assert_eq!(plugins(Some("")), None);
+        assert_eq!(plugins(Some("   ")), None);
+        assert_eq!(plugins(Some(" , ,, ")), None);
+        // 上限之外只截断，不报错；`bench,` 这种尾巴不会被当成一个插件。
+        let many: Vec<String> = (0..(AGGREGATE_PLUGIN_MAX + 5))
+            .map(|i| format!("p{i}"))
+            .collect();
+        let got = plugins(Some(&format!("{},", many.join(",")))).unwrap();
+        assert_eq!(got.len(), AGGREGATE_PLUGIN_MAX);
+        assert_eq!(got[0], "p0");
+        assert_eq!(
+            got[AGGREGATE_PLUGIN_MAX - 1],
+            format!("p{}", AGGREGATE_PLUGIN_MAX - 1)
+        );
     }
 }

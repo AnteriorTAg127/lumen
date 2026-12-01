@@ -689,6 +689,35 @@ LOG_NARROW=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs?since=2000-01-01
 LOG_FUTURE=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs?since=2999-01-01T00:00:00.000Z" | json 'd["total"]')
 check "$(python3 -c 'import sys; w, n, f = map(int, sys.argv[1:4]); print("ok" if w >= 2 and n == 0 and f == 0 else f"wide={w} narrow={n} future={f}")' "$LOG_WIDE" "$LOG_NARROW" "$LOG_FUTURE")" \
   "ok" "since/until 时间窗在服务端生效（全包 ≥2，空窗 0，未来 0）"
+# 0.59 的跨插件聚合（同样在 DELETE 之前做——聚合读的就是这张表）：
+# 1) 默认形状：`items` / `levels` 四级键 / `plugins` tally 四键 / `hasMore`，且 `(at, id)` 严格降序；
+# 2) `plugin=logdemo` 生效：明细只剩它、tally 也只剩它，且 tally 吃阈值（`total == warn + error`）
+#    而 `levels` 不吃阈值（info 仍是全量）；`plugin=` 空串等同于不筛；
+# 3) 非法级别复用单插件版的 400 与文案。
+AGG_ALL=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logs")
+check "$(echo "$AGG_ALL" | json 'len(d["items"]) >= 1 and set(d["levels"]) == {"debug","info","warn","error"} and len(d["plugins"]) >= 1 and all(set(t) == {"id","total","warn","error"} for t in d["plugins"]) and d["hasMore"] in (True, False) and all(t["total"] >= t["warn"] + t["error"] for t in d["plugins"]) and all((x["at"], x["id"]) >= (y["at"], y["id"]) for x, y in zip(d["items"], d["items"][1:]))')" \
+  "True" "跨插件聚合端点：items/levels/plugins/hasMore 形状与 (at,id) 降序"
+AGG_ONE=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logs?plugin=logdemo&level=warn")
+AGG_EMPTY=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logs?plugin=")
+check "$(python3 -c '
+import json, sys
+one, allr, empty = map(json.loads, sys.argv[1:4])
+ok = (
+    len(one["items"]) >= 1
+    and all(e["pluginId"] == "logdemo" and e["level"] in ("warn", "error") for e in one["items"])
+    and [t["id"] for t in one["plugins"]] == ["logdemo"]
+    and one["plugins"][0]["warn"] >= 1
+    and one["plugins"][0]["total"] == one["plugins"][0]["warn"] + one["plugins"][0]["error"]
+    and one["levels"]["info"] >= 1
+    and [x["id"] for x in empty["items"]] == [x["id"] for x in allr["items"]]
+)
+print("ok" if ok else json.dumps({"one": one["items"][:2], "plugins": one["plugins"], "levels": one["levels"], "empty": len(empty["items"]), "all": len(allr["items"])}, ensure_ascii=False))
+' "$AGG_ONE" "$AGG_ALL" "$AGG_EMPTY")" \
+  "ok" "plugin=logdemo 只回该插件、tally 吃阈值而 levels 不吃、plugin= 空串等同不筛"
+AGG_BAD=$(curl -sS -o "$DATA_DIR/aggregate-level-invalid.json" -w '%{http_code}' \
+  "${AUTH[@]}" "$BASE/plugins/logs?level=verbose")
+check "$AGG_BAD/$(json 'd["error"]' <"$DATA_DIR/aggregate-level-invalid.json")" \
+  "400/未知的日志级别：verbose（可选 debug / info / warn / error）" "聚合端点的非法 level 也是 400 并点名可选值"
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/plugins/logdemo/logs" >/dev/null
 check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs" | json 'd["total"] == 0 and d["entries"] == []')" \
   "True" "清空后日志为空"
@@ -1664,6 +1693,18 @@ set +e
 ALL_LIMIT_STATUS=$?
 set -e
 check "$ALL_LIMIT_STATUS" "2" "CLI audit --all 与 --limit 互斥（退出码 2）"
+
+# 远程体检：doctor --remote 走 HTTP 读这个正在跑的宿主，渲染与本地共用同一个函数。
+say "远程体检"
+DOCTOR_ARGS=(--remote "http://127.0.0.1:$PORT")
+[[ -n "$TOKEN" ]] && DOCTOR_ARGS+=(--token "$TOKEN")
+DOCTOR_REMOTE=$("$BIN" doctor "${DOCTOR_ARGS[@]}" 2>&1) || true
+check "$(printf '%s' "$DOCTOR_REMOTE" | grep -c '来源：http://127.0.0.1:'"$PORT"'（远程宿主）')" "1" "CLI doctor --remote 输出指认来源（远程宿主）"
+set +e
+"$BIN" doctor --remote "http://127.0.0.1:$PORT" --fix >/dev/null 2>&1
+REMOTE_FIX_STATUS=$?
+set -e
+check "$REMOTE_FIX_STATUS" "2" "CLI doctor --remote 与 --fix 互斥（退出码 2）"
 
 
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 

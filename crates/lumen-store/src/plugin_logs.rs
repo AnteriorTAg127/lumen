@@ -250,6 +250,167 @@ const FILTER_WHERE: &str = "plugin_id = ?1
                     ELSE 1
                 END >= ?5)";
 
+/// 跨插件聚合（[`AggregateLogFilter`]）共用的 WHERE 主体（`?1`..`?4`）：时间下界、
+/// 时间上界、等级阈值、插件集合。
+///
+/// 和 [`FILTER_WHERE`] 的区别只有两点：**没有** `plugin_id = ?1` 这个硬绑定，插件
+/// 换成可选的集合；等级阈值因此从 `?5` 前移到 `?3`。时间比较走字符串的前提见
+/// [`FILTER_WHERE`] 的注释（`at` 与入参都是归一过的定长 UTC 毫秒串），这里一模一样。
+///
+/// 插件集合用 `IN (SELECT value FROM json_each(?4))` 而不是拼 `?N, ?N+1, …`：
+/// 占位符数量不必随插件个数膨胀，一条 SQL 同时覆盖「一个插件」「三个插件」「全部插件」
+/// 三种情形；`plugins` 传 `NULL` 时 `json_each(NULL)` 是空集，`?4 IS NULL` 先短路，
+/// 结果就是「不筛」。（同一个写法在 `knowledge.rs` 的 `RetrievalWhere::ids` 里已经在用。）
+const AGGREGATE_WHERE: &str = "(?1 IS NULL OR at >= ?1)
+           AND (?2 IS NULL OR at <= ?2)
+           AND (?3 IS NULL OR
+                CASE level
+                    WHEN 'debug' THEN 0
+                    WHEN 'info' THEN 1
+                    WHEN 'warn' THEN 2
+                    WHEN 'error' THEN 3
+                    ELSE 1
+                END >= ?3)
+           AND (?4 IS NULL OR plugin_id IN (SELECT value FROM json_each(?4)))";
+
+/// [`Store::aggregate_log_levels`] 的 WHERE 主体（`?1`..`?3`）：时间下界、时间上界、
+/// 插件集合——**故意没有**等级阈值。
+///
+/// 四级计数是给页面顶上那四张卡的：切到「≥ warn」时 `debug` / `info` 两张卡必须还能
+/// 显示这个窗口里有多少条，否则它们永远是 0，卡片就成了摆设。所以这里只跟时间窗和
+/// 插件集合走，不吃 [`AggregateLogFilter::min_level`]。
+const AGGREGATE_SCOPE_WHERE: &str = "(?1 IS NULL OR at >= ?1)
+           AND (?2 IS NULL OR at <= ?2)
+           AND (?3 IS NULL OR plugin_id IN (SELECT value FROM json_each(?3)))";
+
+/// [`AggregateLogFilter::plugins`] 最多认多少个插件。
+///
+/// 上限只为防呆：`plugins` 会整串塞进 `json_each`，而列表型参数通常来自 URL，几十个
+/// 插件够用了；超出的部分按传入顺序截断（去重后计数），免得一个人手写几千条把语句
+/// 撑成一次全表扫。
+pub const AGGREGATE_PLUGIN_MAX: usize = 64;
+
+/// 跨插件的筛选条件：和 [`PluginLogFilter`] 同语义，只是**不再绑定单个插件**，换成
+/// 可选的插件集合。
+///
+/// 字段语义：
+/// - `min_level`：**「≥ 该级别」**，`Some(Warn)` 等价于只看 `warn` + `error`；
+/// - `since` / `until`：RFC3339，两端都含（`at >= since`、`at <= until`）；
+/// - `plugins`：`None` / 空 / 全空白 = **全部插件**（不是「一个都不要」）；
+/// - `limit`：夹到 `1..=`[`PLUGIN_LOG_FETCH_MAX`]；
+/// - `before_id`：游标，「只要这一条**更早**的」，比较的是 `(at, id)` 二元组。
+///
+/// 游标跨插件时用的是**同一个** `(at, id)` 全序：`id` 由 [`lumen_core::new_id`] 生成，
+/// 全局唯一、不按插件分段，所以「上一页最后一条」可能属于插件 A，而下一页的第一条
+/// 属于插件 B——两个比较键（`at` 再 `id`）都不依赖插件，翻页仍然既不重复也不漏。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggregateLogFilter {
+    pub min_level: Option<LogLevel>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub plugins: Option<Vec<String>>,
+    pub limit: i64,
+    pub before_id: Option<String>,
+}
+
+impl AggregateLogFilter {
+    /// 全部插件、不限等级、不限时间、第一页从最新开始。
+    pub fn all() -> Self {
+        Self {
+            min_level: None,
+            since: None,
+            until: None,
+            plugins: None,
+            limit: PLUGIN_LOG_PAGE_MAX,
+            before_id: None,
+        }
+    }
+
+    /// SQL 里的等级阈值（`?3`）：`None` 表示不筛。
+    pub fn min_rank(&self) -> Option<i64> {
+        self.min_level.map(LogLevel::rank)
+    }
+
+    /// 归一后的插件集合：去首尾空白、丢空串、按首次出现去重（保序），最多
+    /// [`AGGREGATE_PLUGIN_MAX`] 个。
+    ///
+    /// 顺序保留是给调用方看的——SQL 里是 `IN`，不关心顺序；但「`?plugin=b,a` 记成
+    /// `[b, a]`」让日志、错误信息和测试的输出可预测。
+    pub fn plugin_ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in self.plugins.iter().flatten() {
+            let id = raw.trim();
+            if id.is_empty() || out.iter().any(|seen| seen == id) {
+                continue;
+            }
+            out.push(id.to_string());
+            if out.len() >= AGGREGATE_PLUGIN_MAX {
+                break;
+            }
+        }
+        out
+    }
+
+    /// 入口归一：时间归一成定长 UTC 毫秒串、游标去空白、`limit` 夹取、插件集合去重。
+    fn normalized(mut self) -> Self {
+        self.since = self.since.as_deref().and_then(normalize_log_since);
+        self.until = self.until.as_deref().and_then(normalize_log_since);
+        self.before_id = normalize_session(self.before_id.as_deref()).map(str::to_string);
+        self.limit = self.limit.clamp(1, PLUGIN_LOG_FETCH_MAX);
+        let ids = self.plugin_ids();
+        self.plugins = if ids.is_empty() { None } else { Some(ids) };
+        self
+    }
+
+    /// 绑进 SQL 的插件集合（`?4` / `?3`）：JSON 数组串，`None` 表示不筛。
+    fn plugins_json(&self) -> Option<String> {
+        self.plugins.as_ref().map(crate::db::json)
+    }
+}
+
+/// 跨插件视图里的一条日志：字段与 [`PluginLogEntry`] 一一对应。
+///
+/// 单独一个类型不是冗余：两者的**查询条件**不同（单插件 vs 插件集合），类型分开，
+/// 「把聚合过滤器传给 `list_plugin_logs_filtered`」这类错配在编译期就过不去。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AggregateLogEntry {
+    pub id: String,
+    pub plugin_id: String,
+    pub level: String,
+    pub message: String,
+    pub at: String,
+    pub session_id: Option<String>,
+}
+
+impl From<PluginLogEntry> for AggregateLogEntry {
+    fn from(entry: PluginLogEntry) -> Self {
+        Self {
+            id: entry.id,
+            plugin_id: entry.plugin_id,
+            level: entry.level,
+            message: entry.message,
+            at: entry.at,
+            session_id: entry.session_id,
+        }
+    }
+}
+
+/// 一个插件在当前筛选下的计数：总共多少条、其中多少 `warn`、多少 `error`。
+///
+/// 给 `GET /api/plugins/logs` 的 `plugins` 字段用——一眼看出「哪个插件在刷错」，
+/// 不用逐个插件点开。序列化成 `{id, total, warn, error}`（`pluginId` 在 JSON 里叫
+/// `id`，因为这个数组的每一项就是「一个插件的 tally」，上下文已经说明它是插件 id）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginLogTally {
+    #[serde(rename = "id")]
+    pub plugin_id: String,
+    pub total: i64,
+    pub warn: i64,
+    pub error: i64,
+}
+
 /// 一条插件日志。`id` 是 [`lumen_core::new_id`] 生成的十六进制串，`at` 是
 /// `time::now_iso()` 的 UTC 毫秒时间戳（按字符串排序即按时间排序）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -785,6 +946,156 @@ impl Store {
         })
         .await
     }
+
+    // ---- 跨插件聚合（`GET /api/plugins/logs`）--------------------------------
+    //
+    // 三个方法吃同一个 [`AggregateLogFilter`]、共用 [`AGGREGATE_WHERE`]，但**各自
+    // 忽略的东西不同**，这是刻意的：
+    //
+    // | 方法                  | 时间窗 | 等级阈值 | 插件集合 | 游标/limit |
+    // |-----------------------|--------|----------|----------|------------|
+    // | `list_aggregate_logs` | 吃     | 吃       | 吃       | 吃         |
+    // | `aggregate_log_plugins` | 吃   | 吃       | 吃       | **忽略**   |
+    // | `aggregate_log_levels` | 吃     | **忽略** | 吃       | **忽略**   |
+    //
+    // `plugins` 这份 tally 答的是「当前这个筛选下，谁在刷错」——如果它不吃等级阈值，
+    // 选着「≥ warn」却看到某插件 total 里混着 debug，表格和下面的明细就对不上。
+    // 反过来 `levels` 是四张计数卡，必须忽略阈值，否则切到 warn 时 debug/info 永远是 0。
+
+    /// 跨插件取一页日志，新的在前（`ORDER BY at DESC, id DESC`）。
+    ///
+    /// 每个筛选维度都是 `(?n IS NULL OR …)`，所以「筛」与「不筛」共用**一条** SQL，
+    /// 不存在两份会走偏的实现（时间比较的前提见 [`FILTER_WHERE`] 的注释）。
+    ///
+    /// 游标语义与 [`Store::list_plugin_logs_filtered`] 完全一致：只要比 `(at, id)` 更早
+    /// 的行。跨插件时子查询按主键取 `at`，仍然最多一行；**游标 id 已被 2000 条上限裁掉**
+    /// 时子查询给 `NULL`，两边比较都不成立 → 这一页是空的（宁可少给一页，也不回退成
+    /// 第一页把日志重复一遍）。
+    ///
+    /// `limit` 夹到 `1..=`[`PLUGIN_LOG_FETCH_MAX`]，返回条数可能比 `limit` 多一条——
+    /// 多的那条留给调用方判断 `hasMore`。
+    pub async fn list_aggregate_logs(
+        &self,
+        filter: &AggregateLogFilter,
+    ) -> Result<Vec<AggregateLogEntry>> {
+        let filter = filter.clone().normalized();
+        let plugins = filter.plugins_json();
+        self.call(move |conn| {
+            let sql = format!(
+                "SELECT id, plugin_id, level, message, at, session_id
+                 FROM plugin_logs
+                 WHERE {AGGREGATE_WHERE}
+                   AND (?5 IS NULL
+                        OR at < (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?5)
+                        OR (at = (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?5)
+                            AND id < ?5))
+                 ORDER BY at DESC, id DESC
+                 LIMIT ?6"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        filter.since,
+                        filter.until,
+                        filter.min_rank(),
+                        plugins,
+                        filter.before_id,
+                        filter.limit,
+                    ],
+                    row_to_aggregate_entry,
+                )
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 当前筛选下**每个插件**的 `{total, warn, error}`，给页面上的「按插件」条用。
+    ///
+    /// 吃时间窗（`since`/`until`）、等级阈值与插件集合，**忽略 `before_id` 与 `limit`**：
+    /// 它描述的是整个筛选，不是这一页。排序按「谁在刷错」——
+    /// `error DESC, warn DESC, total DESC, plugin_id ASC`（最后的 id 只是让同分顺序稳定）。
+    ///
+    /// 没有日志的插件不出现（`GROUP BY plugin_id` 的天然结果），调用方要用插件清单
+    /// 补齐顺序的话自己在外层做——存储层不猜哪些插件「应该」有日志。
+    pub async fn aggregate_log_plugins(
+        &self,
+        filter: &AggregateLogFilter,
+    ) -> Result<Vec<PluginLogTally>> {
+        let filter = filter.clone().normalized();
+        let plugins = filter.plugins_json();
+        self.call(move |conn| {
+            let sql = format!(
+                "SELECT plugin_id,
+                        COUNT(*) AS total,
+                        COALESCE(SUM(CASE WHEN level = 'warn' THEN 1 ELSE 0 END), 0) AS warn,
+                        COALESCE(SUM(CASE WHEN level = 'error' THEN 1 ELSE 0 END), 0) AS error
+                 FROM plugin_logs
+                 WHERE {AGGREGATE_WHERE}
+                 GROUP BY plugin_id
+                 ORDER BY error DESC, warn DESC, total DESC, plugin_id ASC"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let rows = stmt
+                .query_map(
+                    params![filter.since, filter.until, filter.min_rank(), plugins],
+                    |row| {
+                        Ok(PluginLogTally {
+                            plugin_id: row.get(0)?,
+                            total: row.get(1)?,
+                            warn: row.get(2)?,
+                            error: row.get(3)?,
+                        })
+                    },
+                )
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 当前**时间窗 + 插件集合**下的四级计数（`debug` / `info` / `warn` / `error`）。
+    ///
+    /// 与单插件版 [`Store::plugin_log_levels`] 的差别只在范围：那边是「该插件的全部
+    /// 日志、不受任何筛选影响」，这边跟着 `since`/`until`/`plugins` 走，但仍然
+    /// **忽略 `min_level`**（理由见 [`AGGREGATE_SCOPE_WHERE`]）——四张卡要能回答
+    /// 「这个窗口里各有多少条」，而不是「在我选的阈值之上各有多少条」。
+    pub async fn aggregate_log_levels(
+        &self,
+        filter: &AggregateLogFilter,
+    ) -> Result<PluginLogLevelCounts> {
+        let filter = filter.clone().normalized();
+        let plugins = filter.plugins_json();
+        self.call(move |conn| {
+            let sql = format!(
+                "SELECT level, COUNT(*) FROM plugin_logs
+                 WHERE {AGGREGATE_SCOPE_WHERE}
+                 GROUP BY level"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![filter.since, filter.until, plugins], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(db_err)?;
+            let mut counts = PluginLogLevelCounts::default();
+            for row in rows {
+                let (level, count) = row.map_err(db_err)?;
+                counts.add(&level, count);
+            }
+            Ok(counts)
+        })
+        .await
+    }
 }
 
 /// 时间范围参数归一：只接受严格 RFC3339（`time::parse_iso`），归一成
@@ -815,6 +1126,19 @@ fn session_title(title: Option<&str>, id: &str) -> String {
 
 fn row_to_entry(row: &Row<'_>) -> rusqlite::Result<PluginLogEntry> {
     Ok(PluginLogEntry {
+        id: row.get(0)?,
+        plugin_id: row.get(1)?,
+        level: row.get(2)?,
+        message: row.get(3)?,
+        at: row.get(4)?,
+        session_id: row.get(5)?,
+    })
+}
+
+/// 跨插件一页日志的行映射。列序与 [`Store::list_aggregate_logs`] 的 `SELECT` 对齐
+/// （`id, plugin_id, level, message, at, session_id`）。
+fn row_to_aggregate_entry(row: &Row<'_>) -> rusqlite::Result<AggregateLogEntry> {
+    Ok(AggregateLogEntry {
         id: row.get(0)?,
         plugin_id: row.get(1)?,
         level: row.get(2)?,
@@ -1169,5 +1493,333 @@ mod tests {
                 .len(),
             5
         );
+    }
+
+    /// 跨插件样本：插件 id 与 `at` 都由用例指定，好造出「同一毫秒、不同插件」的现场。
+    async fn seed_for(store: &Store, plugin_id: &str, rows: &[(&str, &str, &str)]) {
+        for (level, message, at) in rows {
+            store
+                .insert_plugin_log(PluginLogEntry::new(plugin_id, *level, *message).at(*at))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// 排序键 `(at, id)`：`ORDER BY at DESC, id DESC` 就是它的逆序。
+    fn order_of(rows: &[AggregateLogEntry]) -> Vec<(String, String)> {
+        rows.iter()
+            .map(|row| (row.at.clone(), row.id.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn aggregate_merges_plugins_in_one_at_id_order() {
+        let temp = TempStore::new();
+        seed_for(
+            &temp.store,
+            "alpha",
+            &[
+                ("warn", "alpha-七点", "2026-11-30T07:00:00.000Z"),
+                ("info", "alpha-九点", "2026-11-30T09:00:00.000Z"),
+                ("info", "alpha-十点", "2026-11-30T10:00:00.000Z"),
+            ],
+        )
+        .await;
+        seed_for(
+            &temp.store,
+            "beta",
+            &[
+                ("info", "beta-八点", "2026-11-30T08:00:00.000Z"),
+                ("error", "beta-九点", "2026-11-30T09:00:00.000Z"),
+            ],
+        )
+        .await;
+
+        let whole = temp
+            .store
+            .list_aggregate_logs(&AggregateLogFilter::all())
+            .await
+            .unwrap();
+        assert_eq!(whole.len(), 5, "两个插件的行必须合到同一页里");
+        assert!(whole.iter().any(|row| row.plugin_id == "alpha"));
+        assert!(whole.iter().any(|row| row.plugin_id == "beta"));
+
+        // 排序是 `(at, id)` 的全序：严格递减。09:00 那两条同毫秒但不同插件，
+        // 谁在前只由 id 决定，不看插件名——游标据此仍然只比这两个键。
+        let order = order_of(&whole);
+        for pair in order.windows(2) {
+            assert!(pair[0] > pair[1], "必须是 at DESC, id DESC：{pair:?}");
+        }
+        assert_eq!(
+            order[0].0, "2026-11-30T10:00:00.000Z",
+            "最新的一条排最前，与插件无关"
+        );
+        assert_eq!(
+            whole
+                .iter()
+                .filter(|row| row.at == "2026-11-30T09:00:00.000Z")
+                .count(),
+            2,
+            "同一毫秒的两条都在（一条 alpha 一条 beta）"
+        );
+
+        // 跨插件翻页：每页 2 条拼起来必须和一次取完**完全一致**——游标不吃插件边界。
+        let mut paged: Vec<AggregateLogEntry> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let filter = AggregateLogFilter {
+                limit: 2,
+                before_id: cursor.clone(),
+                ..AggregateLogFilter::all()
+            };
+            let page = temp.store.list_aggregate_logs(&filter).await.unwrap();
+            let Some(last) = page.last() else { break };
+            cursor = Some(last.id.clone());
+            paged.extend(page);
+        }
+        assert_eq!(order_of(&paged), order, "跨插件翻页既不重复也不漏");
+
+        // 游标指向一条已经不存在的行（被 2000 条上限裁掉）：空页，而不是退回第一页。
+        let gone = AggregateLogFilter {
+            before_id: Some("no-such-id".into()),
+            ..AggregateLogFilter::all()
+        };
+        assert!(temp
+            .store
+            .list_aggregate_logs(&gone)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn plugins_filter_narrows_the_set_and_empty_means_all() {
+        let temp = TempStore::new();
+        seed_for(
+            &temp.store,
+            "alpha",
+            &[
+                ("warn", "alpha-一", "2026-11-30T08:00:00.000Z"),
+                ("error", "alpha-二", "2026-11-30T09:00:00.000Z"),
+            ],
+        )
+        .await;
+        seed_for(
+            &temp.store,
+            "beta",
+            &[("info", "beta-一", "2026-11-30T10:00:00.000Z")],
+        )
+        .await;
+        seed_for(
+            &temp.store,
+            "gamma",
+            &[("debug", "gamma-一", "2026-11-30T11:00:00.000Z")],
+        )
+        .await;
+
+        let mut filter = AggregateLogFilter {
+            plugins: Some(vec![" alpha ".into(), "beta".into()]),
+            ..AggregateLogFilter::all()
+        };
+        let rows = temp.store.list_aggregate_logs(&filter).await.unwrap();
+        assert_eq!(rows.len(), 3, "只剩 alpha + beta 的行");
+        assert!(rows
+            .iter()
+            .all(|row| row.plugin_id == "alpha" || row.plugin_id == "beta"));
+
+        // 空白、空串、重复都被吃掉，保序去重（`?plugin=b,a` 记成 `[b, a]`）。
+        filter.plugins = Some(vec![
+            " alpha ".into(),
+            "".into(),
+            "   ".into(),
+            "alpha".into(),
+        ]);
+        assert_eq!(filter.plugin_ids(), ["alpha"]);
+        assert_eq!(
+            temp.store.list_aggregate_logs(&filter).await.unwrap().len(),
+            2
+        );
+
+        // 空集合不是「一个都不要」：`Some(vec![])` 与 `None` 都是「全部插件」。
+        filter.plugins = Some(Vec::new());
+        assert_eq!(
+            temp.store.list_aggregate_logs(&filter).await.unwrap().len(),
+            4
+        );
+        filter.plugins = None;
+        assert_eq!(
+            temp.store.list_aggregate_logs(&filter).await.unwrap().len(),
+            4
+        );
+
+        // 三个方法认同一个插件集合：tally 与 levels 也一起收窄。
+        filter.plugins = Some(vec!["gamma".into()]);
+        let tally = temp.store.aggregate_log_plugins(&filter).await.unwrap();
+        assert_eq!(tally.len(), 1);
+        assert_eq!(tally[0].plugin_id, "gamma");
+        assert_eq!(
+            temp.store
+                .aggregate_log_levels(&filter)
+                .await
+                .unwrap()
+                .debug,
+            1
+        );
+
+        // 只写了一个插件 id 时，JSON 里也是数组而不是裸串（`json_each` 的前提）。
+        filter.plugins = Some(vec!["alpha".into()]);
+        assert_eq!(
+            filter.clone().normalized().plugins_json().as_deref(),
+            Some(r#"["alpha"]"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn tally_counts_warn_and_error_and_levels_ignore_the_threshold() {
+        let temp = TempStore::new();
+        seed_for(
+            &temp.store,
+            "alpha",
+            &[
+                ("debug", "alpha-八点", "2026-11-30T08:00:00.000Z"),
+                ("info", "alpha-九点", "2026-11-30T09:00:00.000Z"),
+                ("warn", "alpha-十点", "2026-11-30T10:00:00.000Z"),
+                ("error", "alpha-十一点", "2026-11-30T11:00:00.000Z"),
+            ],
+        )
+        .await;
+        seed_for(
+            &temp.store,
+            "beta",
+            &[
+                ("warn", "beta-十点半", "2026-11-30T10:30:00.000Z"),
+                ("warn", "beta-十一点半", "2026-11-30T11:30:00.000Z"),
+            ],
+        )
+        .await;
+
+        // tally：每插件 {total, warn, error}，按「谁在刷错」排（error DESC, warn DESC,
+        // total DESC），同分才看插件 id。
+        let tally = temp
+            .store
+            .aggregate_log_plugins(&AggregateLogFilter::all())
+            .await
+            .unwrap();
+        assert_eq!(
+            tally,
+            vec![
+                PluginLogTally {
+                    plugin_id: "alpha".into(),
+                    total: 4,
+                    warn: 1,
+                    error: 1,
+                },
+                PluginLogTally {
+                    plugin_id: "beta".into(),
+                    total: 2,
+                    warn: 2,
+                    error: 0,
+                },
+            ]
+        );
+
+        // 等级阈值：tally **吃**（否则表格里的 warn/error 和下面的明细对不上），
+        // levels **不吃**（否则切到 warn 时 debug/info 两张卡永远是 0）。
+        let warn_only = AggregateLogFilter {
+            min_level: Some(LogLevel::Warn),
+            ..AggregateLogFilter::all()
+        };
+        let tally = temp.store.aggregate_log_plugins(&warn_only).await.unwrap();
+        assert_eq!(tally[0].total, 2, "alpha 的 ≥warn 只有 warn + error");
+        assert_eq!((tally[0].warn, tally[0].error), (1, 1));
+        assert_eq!(tally[1].total, 2);
+        let levels = temp.store.aggregate_log_levels(&warn_only).await.unwrap();
+        assert_eq!(
+            levels,
+            PluginLogLevelCounts {
+                debug: 1,
+                info: 1,
+                warn: 3,
+                error: 1,
+            },
+            "levels 忽略阈值：四张卡要能显示被阈值挡掉的那两级"
+        );
+        assert_eq!(levels.total(), 6);
+
+        // 时间窗：三个方法都吃（闭区间），`before_id`/`limit` 只影响明细那条查询。
+        let window = AggregateLogFilter {
+            since: Some("2026-11-30T10:00:00Z".into()),
+            min_level: None,
+            ..AggregateLogFilter::all()
+        };
+        let tally = temp.store.aggregate_log_plugins(&window).await.unwrap();
+        assert_eq!(
+            tally
+                .iter()
+                .map(|row| (row.plugin_id.as_str(), row.total))
+                .collect::<Vec<_>>(),
+            [("alpha", 2), ("beta", 2)],
+            "10:00 之后：alpha 的 warn + error、beta 的两条 warn"
+        );
+        assert_eq!(
+            temp.store
+                .aggregate_log_levels(&window)
+                .await
+                .unwrap()
+                .total(),
+            4
+        );
+        let page = AggregateLogFilter {
+            limit: 1,
+            ..window.clone()
+        };
+        let rows = temp.store.list_aggregate_logs(&page).await.unwrap();
+        assert_eq!(rows.len(), 1, "limit 只影响明细");
+        assert_eq!(
+            temp.store.aggregate_log_plugins(&page).await.unwrap().len(),
+            2,
+            "tally 忽略 limit：它是整个筛选的汇总，不是这一页"
+        );
+
+        // `limit` 夹到 `1..=PLUGIN_LOG_FETCH_MAX`，和单插件版一致。
+        let capped = AggregateLogFilter {
+            limit: 10_000,
+            ..AggregateLogFilter::all()
+        };
+        assert_eq!(
+            temp.store.list_aggregate_logs(&capped).await.unwrap().len(),
+            6
+        );
+        let zero = AggregateLogFilter {
+            limit: 0,
+            ..AggregateLogFilter::all()
+        };
+        assert_eq!(
+            temp.store.list_aggregate_logs(&zero).await.unwrap().len(),
+            1
+        );
+
+        // 空库：三块都是空的，不是错误。
+        let empty = TempStore::new();
+        assert!(empty
+            .store
+            .list_aggregate_logs(&AggregateLogFilter::all())
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            empty
+                .store
+                .aggregate_log_levels(&AggregateLogFilter::all())
+                .await
+                .unwrap(),
+            PluginLogLevelCounts::default()
+        );
+        assert!(empty
+            .store
+            .aggregate_log_plugins(&AggregateLogFilter::all())
+            .await
+            .unwrap()
+            .is_empty());
     }
 }
