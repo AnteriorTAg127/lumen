@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.62.0-y39`，`cargo test --workspace` 783 passed、smoke 396 项、e2e 363 项（36 页），
+版本基线：`v0.63.0-z40`，`cargo test --workspace` 794 passed、smoke 403 项、e2e 365 项（36 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -470,3 +470,12 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 | 页面按钮 | 筛选条右侧 `log-filters-extra` 槽里「导出 CSV / 导出 JSON」，走 `aggregateLogsExportUrl()` 直接下载，e2e 断文件名 |
 | 两页共用筛选器 | `web/src/pages/plugins/LogFilters.tsx`；两页类名 / `aria-label` / URL 键 / `data-active` 写法逐项保留 |
 | 我在子代理之外补的 | openapi 登记 + 计数（221 ops / 181 paths）、两条 e2e 下载断言、README/engineering/audit 计数、本节 |
+
+## 三十五、0.63.0 的复核
+
+| 这一轮做了什么 | 证据 |
+|---|---|
+| CLI 对等物 `lumen plugin logs-export` | 与 `logs <id>` 平级（跨插件导出的语义），参数 `--format/--out/--level/--since/--until/--plugin/--search/--limit`；打后端同一套筛选，CSV 与 HTTP 导出逐字对齐（BOM、表头、CRLF、RFC4180） |
+| 三种退出码分得清 | `0` 成功（含「截断但文件写全」）、`2` 参数写错、`1` 运行出错；截断提示只走 stderr，stdout 字节干净（`--out -` 可直接重定向） |
+| 插件详情页的日志卡也能导出 | 同一套 `.log-filters-extra` / `.logs-export` 类名与 `data-format`；URL 带 `plugin=<当前插件>`、不带会话与游标（后端本来就没有会话维度） |
+| 我补的 | 两条 e2e 断言（卡上有两个按钮、点 CSV 触发 `lumen-plugin-logs-<日期>.csv` 下载）、README/engineering/audit 计数、本节 |
