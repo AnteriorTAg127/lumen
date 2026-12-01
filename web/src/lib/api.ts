@@ -452,10 +452,10 @@ export const api = {
     () => mock.pluginHookCalls(sessionId, limit),
   ),
   /**
-   * 待确认的工具审批（**旧函数名保留**，实现已收口到收件箱）。
+   * 待确认的工具审批（**旧函数名保留**，实现读收件箱）。
    *
-   * 0.55.0 起 `GET /api/approvals` 只是收件箱信封的兼容壳，这里直接读
-   * `GET /api/approvals/inbox?source=tool`：待确认只剩这一个入口。
+   * 0.56.0 起旧的 `GET /api/approvals` 已删除，读待确认只剩
+   * `GET /api/approvals/inbox?source=tool` 这一条路。
    * 返回形状仍是 `ApprovalRequest[]`——聊天页的审批弹窗（`useChat` / `App`）
    * 靠 `preview` 与 `arguments` 渲染，所以带 `include=request` 让工具项多一份
    * 原始请求；收件箱默认响应只有脱敏后的 `detail`。

@@ -7,8 +7,8 @@
 //! - 已过期的不进 `items`（对过期项发 resolve 只会拿到 410）；
 //! - `detail` 先脱敏再截断：`apiKey` / `Authorization` 这类键与 `sk-` 前缀的值都不外露；
 //! - 纯只读：连查两次不改令牌表，也不清过期项；
-//! - 0.55.0 起旧的 `GET /api/approvals` 也收口到这里：返回同构信封（固定 `source=tool`）
-//!   + `deprecated` / `replacement` 两个迁移信号，`items` 与 `inbox?source=tool` 逐字段一致；
+//! - 0.56.0 删掉了旧的 `GET /api/approvals`（0.55.0 的收口壳）：它现在回 404，
+//!   收件箱是**唯一**读待确认的路径；
 //! - `?include=request` 才带原始 `ApprovalRequest`（聊天页审批弹窗要 `preview`），
 //!   默认响应仍然只有脱敏后的 `detail`。
 //!
@@ -497,85 +497,94 @@ async fn inbox_filters_by_source_and_rejects_unknown() {
 }
 
 // ---------------------------------------------------------------------------
-// 0.55.0：`GET /api/approvals` 收口到收件箱
+// 0.56.0：`GET /api/approvals` 已删除，读待确认只剩收件箱
 // ---------------------------------------------------------------------------
 
-/// 去掉每次都变的 `remainingMs` 与迁移信号，方便逐字段比较两份信封。
-fn stopped_clock(mut value: Value) -> Value {
-    if let Some(fields) = value.as_object_mut() {
-        fields.remove("deprecated");
-        fields.remove("replacement");
-        if let Some(items) = fields.get_mut("items").and_then(Value::as_array_mut) {
-            for item in items {
-                if let Some(item) = item.as_object_mut() {
-                    item.remove("remainingMs");
-                }
-            }
-        }
-    }
-    value
+/// 打旧读端点并断言它**真的没了**：404（不是 405 的「方法不对」）、body 是统一
+/// 错误对象 `code: "not_found"`；既不是收件箱信封，也不是空数组，更不再带
+/// `deprecated` / `replacement` 迁移信号。
+async fn assert_legacy_get_is_gone(app: &Router) {
+    let (status, body) = send(app, "GET", "/api/approvals", Value::Null).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "旧端点必须 404（不是 405，也不是空数组）：{body}"
+    );
+    assert_eq!(body["code"], "not_found", "404 走统一错误口径：{body}");
+    assert!(body.get("items").is_none(), "不能回退成收件箱信封：{body}");
+    assert!(
+        body.get("deprecated").is_none() && body.get("replacement").is_none(),
+        "迁移信号随端点一起删除：{body}"
+    );
 }
 
+/// 有挂起审批时旧端点也是 404：删的是读路径，不是「没数据才 404」。
+/// 同一批数据必须还能从收件箱读到——收件箱才是唯一读路径。
 #[tokio::test]
-async fn legacy_list_returns_inbox_envelope() {
+async fn legacy_get_is_404_while_pending_items_exist() {
     let _guard = locked().await;
-    let (dir, app, approvals) = fixture("legacylist").await;
+    let (dir, app, approvals) = fixture("legacy404").await;
     clear_page_actions(&app).await;
-    // 同时挂一条页面动作：它绝不能混进旧的工具审批列表。
-    let _page = issue(&app, "legacylist", None).await;
+    let page = issue(&app, "legacy404", None).await;
     let _rx = approvals.register(tool_approval(
-        "ap-legacy-list",
+        "ap-legacy-404",
         "write_file",
         json!({ "path": "notes.md" }),
         "2026-12-01T00:00:00.000Z",
     ));
 
-    let (status, legacy) = send(&app, "GET", "/api/approvals", Value::Null).await;
-    assert_eq!(status, StatusCode::OK, "{legacy}");
-    assert!(legacy.is_object(), "不再是裸数组：{legacy}");
-    assert_eq!(legacy["deprecated"], json!(true), "{legacy}");
-    assert_eq!(legacy["replacement"], "/api/approvals/inbox", "{legacy}");
-    assert_eq!(legacy["source"], "tool", "{legacy}");
-    assert_eq!(
-        legacy["counts"],
-        json!({ "tool": 1, "page": 0 }),
-        "页面动作不能混进来：{legacy}"
-    );
-    let items = legacy["items"].as_array().expect("items 必须是数组");
-    assert_eq!(items.len(), 1, "{legacy}");
-    assert_eq!(items[0]["source"], "tool", "{legacy}");
-    assert_eq!(items[0]["id"], "ap-legacy-list", "{legacy}");
-    assert_eq!(items[0]["subject"], "write_file", "{legacy}");
+    assert_legacy_get_is_gone(&app).await;
 
+    // 工具审批：旧的 GET 原本只给这一类，现在只有收件箱给。
     let (status, tool_only) =
         send(&app, "GET", "/api/approvals/inbox?source=tool", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{tool_only}");
-    assert_eq!(legacy["counts"], tool_only["counts"], "counts 必须一致");
-    assert_eq!(legacy["source"], tool_only["source"], "source 必须一致");
     assert_eq!(
-        stopped_clock(legacy),
-        stopped_clock(tool_only),
-        "items 必须与 inbox?source=tool 同构"
+        tool_only["counts"],
+        json!({ "tool": 1, "page": 0 }),
+        "{tool_only}"
+    );
+    assert_eq!(tool_only["source"], "tool", "{tool_only}");
+    let items = tool_only["items"].as_array().expect("items 必须是数组");
+    assert_eq!(items.len(), 1, "{tool_only}");
+    assert_eq!(items[0]["id"], "ap-legacy-404", "{tool_only}");
+    assert_eq!(items[0]["source"], "tool", "{tool_only}");
+    assert_eq!(items[0]["subject"], "write_file", "{tool_only}");
+
+    // 全量收件箱：页面动作也在里面，那是旧端点从来没有的一类。
+    let all = inbox(&app).await;
+    assert_eq!(all["counts"], json!({ "tool": 1, "page": 1 }), "{all}");
+    assert_eq!(all["source"], "all", "{all}");
+    let ids: Vec<&str> = all["items"]
+        .as_array()
+        .expect("items 必须是数组")
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"ap-legacy-404"), "{all}");
+    assert!(
+        ids.contains(&page.as_str()),
+        "页面动作 {page} 也要在收件箱里：{all}"
     );
 
     clear_page_actions(&app).await;
     drop(dir);
 }
 
+/// 空表时同样是 404：不是「回一个空信封」。
 #[tokio::test]
-async fn legacy_list_is_empty_envelope_when_nothing_pending() {
+async fn legacy_get_is_404_when_nothing_pending() {
     let _guard = locked().await;
-    let (dir, app, _hub) = fixture("legacyempty").await;
+    let (dir, app, _hub) = fixture("legacy404empty").await;
     clear_page_actions(&app).await;
 
-    let (status, body) = send(&app, "GET", "/api/approvals", Value::Null).await;
+    assert_legacy_get_is_gone(&app).await;
+
+    // 收件箱照旧 200 + 空表。
+    let (status, body) = send(&app, "GET", "/api/approvals/inbox?source=tool", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.is_object(), "空表也得是信封：{body}");
     assert_eq!(body["items"], json!([]), "{body}");
     assert_eq!(body["counts"], json!({ "tool": 0, "page": 0 }), "{body}");
-    assert_eq!(body["source"], "tool", "{body}");
-    assert_eq!(body["deprecated"], json!(true), "{body}");
-    assert_eq!(body["replacement"], "/api/approvals/inbox", "{body}");
 
     drop(dir);
 }

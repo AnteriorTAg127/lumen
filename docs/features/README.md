@@ -192,3 +192,4 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M61 | 0.53.0 | 待确认的**唯一裁决入口** `POST /api/approvals/resolve`（按 `pa_` 前缀分流页面动作与工具审批，200/400/404/410 四种状态，过期留 5 分钟墓碑）；工具审批补 TTL（默认 600 秒、`LUMEN_APPROVAL_TTL_SECS` 可改，过期项不进收件箱但裁决回 410）；收件箱两类的 `expiresAt`/`remainingMs` 都有值，前端倒计时按秒递减、过期行灰化禁用；`scripts/smoke.sh` 363 项、e2e 34 页 311 项 |
 | M62 | 0.54.0 | `v0.54.0-q31` | 自动升级策略（patch/minor 建议 + 计划预览 + dryRun）、收件箱按来源过滤、插件详情与轨迹页窄屏真交互 |
 | M63 | 0.55.0 | `v0.55.0-r32` | 待确认只留一个读入口（旧端点带 deprecated）、`lumen doctor` 十项体检 |
+| M64 | 0.56.0 | `v0.56.0-s33` | 删除旧 `GET /api/approvals`（读只留收件箱）、`lumen doctor --fix` 三件安全动作 |

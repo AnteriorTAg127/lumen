@@ -26,9 +26,6 @@ use crate::state::AppState;
 /// 两个来源共用的裁决端点（相对 API 根）。
 const RESOLVE_PATH: &str = "/api/approvals/resolve";
 
-/// 收件箱的对外地址（含 `/api` 前缀，给 `GET /api/approvals` 的 `replacement` 用）。
-pub(crate) const INBOX_PATH: &str = "/api/approvals/inbox";
-
 pub fn router() -> Router<Arc<AppState>> {
     // 静态段优先于 `approvals::router()` 里的 `/approvals/{id}`，两者可以共存。
     Router::new().route("/approvals/inbox", get(inbox))
@@ -100,9 +97,10 @@ async fn inbox(State(state): State<Arc<AppState>>, Query(query): Query<InboxQuer
     Json(envelope(&state, want, with_request).await).into_response()
 }
 
-/// 收件箱信封本体：`GET /api/approvals/inbox` 与 0.55.0 起收口进来的
-/// `GET /api/approvals`（固定 `want = Some("tool")`）共用同一条装配路径，
-/// 保证两边的 `items` / `counts` / `source` 逐字段一致。
+/// 收件箱信封本体：`GET /api/approvals/inbox` 唯一的装配路径。
+///
+/// 0.56.0 起旧的 `GET /api/approvals` 已删除，读待确认只剩这里；`want` 只来自
+/// `?source=` 查询参数，没有第二个调用方。
 pub(crate) async fn envelope(
     state: &Arc<AppState>,
     want: Option<&str>,

@@ -1005,7 +1005,6 @@ pub fn routes() -> Vec<Route> {
         ),
         ("GET", "/api/stats", "stats", "全局用量统计", false),
         ("GET", "/api/search", "search", "跨会话消息搜索", false),
-        ("GET", "/api/approvals", "approvals", "已废弃：返回与 /api/approvals/inbox?source=tool 同构的信封（只含工具审批），顶层带 deprecated/replacement", false),
         (
             "GET",
             "/api/approvals/inbox",

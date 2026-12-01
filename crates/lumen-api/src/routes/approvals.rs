@@ -1,8 +1,13 @@
-//! 审批：查询挂起的审批请求、提交决定。
+//! 审批：提交决定（读待确认已收口到收件箱）。
 //!
 //! 0.53.0 起两个来源（工具审批 / 插件页面动作）合并成**一条**裁决路径：
 //! `POST /api/approvals/resolve` 只看 id 前缀——`pa_` 开头是页面动作的一次性确认号，
 //! 其它是 [`ApprovalHub`] 里的工具审批。旧的 `POST /api/approvals/{id}` 保留，内部走同一段逻辑。
+//!
+//! 0.56.0 删掉了 `GET /api/approvals`（0.55.0 起它只是个返回
+//! 收件箱信封 + `deprecated` / `replacement` 的兼容壳）：读待确认只剩
+//! `GET /api/approvals/inbox`（见 [`crate::routes::approvals_inbox`]）。
+//! 这里不再注册任何 GET，旧路径由 `routes::api_not_found` 回 404——不是 405。
 //!
 //! 错误口径（统一端点）：
 //! - 未知 id → 404 `{error, code:"not_found"}`；
@@ -14,15 +19,14 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use axum::{Json, Router};
 use lumen_agent::approvals::ResolveOutcome;
 use lumen_core::models::ApprovalDecision;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::error::{ApiError, ApiResult};
-use crate::routes::approvals_inbox;
 use crate::routes::plugins::{
     is_page_action_id, resolve_page_action, PageDecision, PageOrigin, PageResolveError,
     PageResolved,
@@ -32,7 +36,9 @@ use crate::util;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/approvals", get(list_approvals))
+        // 0.56.0：`GET /api/approvals` 已删除，读待确认只剩
+        // `GET /api/approvals/inbox`（由 `approvals_inbox::router()` 注册）。
+        // 这里故意不注册这条路径——旧的 GET 落到 `routes::api_not_found`，回 404 而不是 405。
         // 静态段先注册：axum 0.8 的 matchit 静态段优先，`/approvals/resolve` 与
         // `/approvals/{id}` 可以共存；顺序仍然照「静态在前」写，免得后来人担心。
         .route("/approvals/resolve", post(resolve_unified))
@@ -118,28 +124,6 @@ pub struct ResolveBody {
     /// `once`（默认）或 `always`；`always` 等价旧的 `ApprovalDecision::AlwaysAllow`。
     #[serde(default)]
     pub scope: Option<String>,
-}
-
-/// `GET /api/approvals`：0.55.0 起只为兼容保留，不再是裸数组。
-///
-/// 返回的信封与收件箱同构，固定只看工具审批（等价
-/// `GET /api/approvals/inbox?source=tool`），`items[].source` 恒为 `tool`。
-/// 另加两个顶层迁移信号：
-/// - `deprecated: true`：这条路由已经收口，新代码别再读；
-/// - `replacement: "/api/approvals/inbox"`：该改去的地方。
-///
-/// 走 `approvals_inbox::envelope` 而不是自己拼一份，是为了让两边的
-/// `items` / `counts` / `source` 永远逐字段一致——收口后只有一个入口在装配。
-async fn list_approvals(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let mut envelope = approvals_inbox::envelope(&state, Some("tool"), false).await;
-    if let Some(fields) = envelope.as_object_mut() {
-        fields.insert("deprecated".to_string(), json!(true));
-        fields.insert(
-            "replacement".to_string(),
-            json!(approvals_inbox::INBOX_PATH),
-        );
-    }
-    Json(envelope)
 }
 
 /// `POST /api/approvals/resolve`：两个来源的唯一裁决入口。

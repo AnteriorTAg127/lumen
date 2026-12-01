@@ -12,9 +12,16 @@
 //!    也不为了好看把该报的坑吞成 `ok`。
 //! 3. **每项都有 `hint`**：一句话说清点哪、跑哪条命令。没有可操作建议的检查项不要加。
 //!
-//! 只读：唯一一次写是 `data-dir` 的探针文件（写完立刻删）。不做出网探测
+//! **默认只读**：唯一一次写是 `data-dir` 的探针文件（写完立刻删）。不做出网探测
 //! （`network` 只报配置，真探测在 `POST /api/network/test`），不遍历 `target/`
 //! （那是构建目录，不是运行数据）。
+//!
+//! `--fix` 是第三条路（见 [`apply_fixes`]）：**只做三件安全动作**——建
+//! `<data>/exports/`、清掉超过 1 小时的 `plugin-config/**/*.tmp`、用
+//! `prune_plugin_stats_daily(90)` 修剪按天台账。三个动作互相独立，一个失败只记一条
+//! `failed`，不影响另外两个。做完**不重跑检查**：报告里的十项仍是修复前那一刻的状态
+//! （否则看起来像「修好了」，而事实是下一轮体检才知道）。`--dry-run` 只报计划，
+//! 一个字节都不改。`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -68,6 +75,22 @@ const WAL_WARN_BYTES: u64 = 256 * 1024 * 1024;
 const BACKUP_MAX_AGE_DAYS: i64 = 7;
 /// 导出目录名：dataDir 下的 `exports/`。
 const EXPORTS_DIR: &str = "exports";
+/// 插件配置目录名：`--fix` 只清它下面的 `.tmp`。
+const PLUGIN_CONFIG_DIR: &str = "plugin-config";
+/// 临时文件后缀（原子写的残留）。
+const TMP_SUFFIX: &str = ".tmp";
+/// `.tmp` 超过这么久没被改过才算残留（1 小时）：正在写的不能删。
+const TMP_STALE_SECS: u64 = 60 * 60;
+/// 按天台账保留天数：与宿主那个 24 小时修剪循环用同一个常量（`main.rs` 的
+/// `STATS_RETAIN_DAYS`），不许在这边另写一个 90。
+const STATS_KEEP_DAYS: i64 = lumen_store::PLUGIN_STATS_RETAIN_DAYS;
+
+/// `--fix` 的动作 id，顺序即输出顺序。和 [`CHECK_IDS`] 一样是对外契约。
+pub const FIX_IDS: [&str; 3] = ["backup-dir", "tmp-cleanup", "prune-stats"];
+
+/// `--fix` 报告里那句必须写清的话：修完不重跑检查。
+pub const FIXES_NOTE: &str =
+    "修复在十项检查之后执行，且做完不重跑检查：上面十项仍是修复前那一刻的状态，下一轮体检才知道修好没有。";
 
 /// 检查项的等级。序列化成 `ok` / `warn` / `fail`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -134,6 +157,55 @@ pub struct Report {
     pub generated_at: String,
     /// 程序版本。
     pub version: &'static str,
+    /// `--fix` 做了/没做/做不成什么（[`FIX_IDS`] 顺序）。**不带 `--fix` 时不出现**。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixes: Option<Vec<Fix>>,
+    /// 一句话说清「修完不重跑检查」（见 [`FIXES_NOTE`]）。与 `fixes` 同进同出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixes_note: Option<&'static str>,
+}
+
+/// 一条修复动作的结果。三档，语义写死：
+///
+/// - `done` = 真的改了（建了目录 / 删了文件 / 删了行）；
+/// - `skipped` = 什么都不用做（已经满足、没有残留、`--dry-run` 只报计划）；
+/// - `failed` = 想做但没做成，`detail` 带系统原话。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FixLevel {
+    /// 做了，也做成了。
+    Done,
+    /// 不用做（或 `--dry-run` 下没做）。
+    Skipped,
+    /// 想做但失败。
+    Failed,
+}
+
+impl FixLevel {
+    /// 小写名字（CLI 的 `[done]` 与 JSON 里的 `level` 同一串字符）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FixLevel::Done => "done",
+            FixLevel::Skipped => "skipped",
+            FixLevel::Failed => "failed",
+        }
+    }
+}
+
+/// 一条修复动作。字段与 [`Check`] 同形（`facts` 也是对象），人读/脚本都不用换解析。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Fix {
+    /// 稳定 id，见 [`FIX_IDS`]。
+    pub id: &'static str,
+    /// 三档之一，见 [`FixLevel`]。
+    pub level: FixLevel,
+    /// 一句话标题（人话，不带具体值）。
+    pub title: &'static str,
+    /// 具体做了什么 / 为什么没做（带真实路径与条数）。
+    pub detail: String,
+    /// 机器可读的补充事实（路径、条数、`dryRun`）。
+    pub facts: Value,
 }
 
 /// 受保护路由：`/doctor` 需要令牌，且只读。
@@ -149,6 +221,32 @@ async fn doctor(State(state): State<Arc<AppState>>) -> ApiResult<Json<Report>> {
 
 /// 跑一遍十项检查。路由与 `lumen doctor` 都走这里，判定只有一份。
 pub async fn report(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -> Report {
+    finish(run_checks(store, config, plugins).await)
+}
+
+/// `lumen doctor --fix` 的报告：先跑十项检查（**修复前**那一刻的状态），再执行三类
+/// 安全动作，把结果挂到 `fixes` 上。检查**不会**在修复之后重跑——见 [`FIXES_NOTE`]。
+///
+/// `dry_run` 只报计划，一个字节都不改（三个动作在 dry-run 下都不可能返回 `done`）。
+pub async fn report_with_fixes(
+    store: &Store,
+    config: &AppConfig,
+    plugins: &[PluginInfo],
+    dry_run: bool,
+) -> Report {
+    let checks = run_checks(store, config, plugins).await;
+    let fixes = apply_fixes(store, config, dry_run).await;
+    let mut report = finish(checks);
+    debug_assert!(
+        fixes.iter().map(|item| item.id).eq(FIX_IDS),
+        "修复项顺序与 FIX_IDS 不一致"
+    );
+    report.fixes = Some(fixes);
+    report.fixes_note = Some(FIXES_NOTE);
+    report
+}
+
+async fn run_checks(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -> Vec<Check> {
     let settings = store.app_settings().await.map_err(|err| err.to_string());
     let providers = store.list_providers().await.map_err(|err| err.to_string());
     let http = http_grants(store, plugins).await;
@@ -169,7 +267,10 @@ pub async fn report(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -
         checks.iter().map(|item| item.id).eq(CHECK_IDS),
         "检查项顺序与 CHECK_IDS 不一致"
     );
+    checks
+}
 
+fn finish(checks: Vec<Check>) -> Report {
     let mut summary = Summary::default();
     for check in &checks {
         match check.level {
@@ -184,6 +285,8 @@ pub async fn report(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -
         summary,
         generated_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         version: VERSION,
+        fixes: None,
+        fixes_note: None,
     }
 }
 
@@ -1182,6 +1285,356 @@ fn upgrade_check(settings: &Result<AppSettings, String>) -> Check {
 }
 
 // ---------------------------------------------------------------------------
+// `--fix`：三件安全动作
+// ---------------------------------------------------------------------------
+//
+// 收进来的门槛只有一条：**不做这件事，下一轮体检一定会再说一次，而且不做不会更糟**。
+// 三件事都满足：建一个空目录、删本工具自己写废的临时文件、删自己按天攒的旧台账。
+// 都不是「修数据」，都不碰 `lumen.db` 的内容语义（台账是纯统计，删旧行不改变任何
+// 正在用的状态）；三件都不幂等地依赖彼此，任何一个失败都不影响另外两个。
+//
+// 刻意**不收**进来的（理由写在 `docs/API.md` 的 Doctor 一节，别再讨论一遍）：
+// - 清陈旧锁 `lumen.lock`：另一起宿主可能正在启动，删锁 = 两个宿主写同一个库；
+// - 重建索引 / `VACUUM`：这是对库的写放大操作，可能几分钟，且体检不该有这种耗时；
+// - 删 `workspace/` 里的旧文件：那是用户的数据，doctor 没有资格猜哪个能删；
+// - 迁移 / 改 `PRAGMA user_version`：库版本只有一个写入口（启动时的迁移）；
+// - 生成备份 / 跑 `tar`：备份要停服务或接受热备不一致，属于用户的决策，不是体检的。
+
+/// 依次执行三类动作。**互相独立**：一个失败只是多一条 `failed`，后面的照做。
+pub async fn apply_fixes(store: &Store, config: &AppConfig, dry_run: bool) -> Vec<Fix> {
+    vec![
+        fix_backup_dir(config, dry_run),
+        fix_tmp_cleanup(config, dry_run),
+        fix_prune_stats(store, dry_run).await,
+    ]
+}
+
+/// 1) `<data>/exports/` 不存在就建。**只建目录**：不生成空 tar，不建占位文件。
+fn fix_backup_dir(config: &AppConfig, dry_run: bool) -> Fix {
+    const ID: &str = "backup-dir";
+    const TITLE: &str = "创建备份目录";
+    let dir = config.data_dir.join(EXPORTS_DIR);
+    let path = dir.to_string_lossy().to_string();
+    let facts = |created: bool| {
+        json!({
+            "path": path,
+            "created": created,
+            "exists": dir.is_dir(),
+            "dryRun": dry_run,
+        })
+    };
+
+    if dir.is_dir() {
+        return fix(
+            ID,
+            FixLevel::Skipped,
+            TITLE,
+            format!("已存在 {path}，没动它"),
+            facts(false),
+        );
+    }
+
+    // 数据目录本身没有时不 `create_dir_all`：那会把 `--data-dir` 指错的整条路径也建出来。
+    if !config.data_dir.is_dir() {
+        let why = format!(
+            "数据目录不存在：{}，先解决 data-dir 项",
+            config.data_dir.display()
+        );
+        let level = if dry_run {
+            FixLevel::Skipped
+        } else {
+            FixLevel::Failed
+        };
+        let detail = if dry_run {
+            format!("dry-run：建不了——{why}")
+        } else {
+            why
+        };
+        return fix(ID, level, TITLE, detail, facts(false));
+    }
+
+    if dry_run {
+        return fix(
+            ID,
+            FixLevel::Skipped,
+            TITLE,
+            format!("dry-run：会创建 {path}（未执行）"),
+            json!({ "path": path, "created": false, "exists": false, "dryRun": true }),
+        );
+    }
+
+    match std::fs::create_dir(&dir) {
+        Ok(()) => fix(
+            ID,
+            FixLevel::Done,
+            TITLE,
+            format!("已创建 {path}"),
+            json!({ "path": path, "created": true, "exists": true, "dryRun": false }),
+        ),
+        Err(err) => fix(
+            ID,
+            FixLevel::Failed,
+            TITLE,
+            format!("建不了 {path}：{err}"),
+            json!({
+                "path": path,
+                "created": false,
+                "exists": false,
+                "dryRun": false,
+                "error": clip(&err.to_string()),
+            }),
+        ),
+    }
+}
+
+/// 2) 删 `<data>/plugin-config/` 下结尾 `.tmp`、且 mtime 超过 1 小时的文件。
+///
+/// 只认**普通文件**：符号链接、目录一律跳过（链接可能是用户自己搭的，跟出去就删错了）。
+/// 一分钟内改过的 `.tmp` 是正在写的那个，留着；时间读不出来也不碰。
+fn fix_tmp_cleanup(config: &AppConfig, dry_run: bool) -> Fix {
+    const ID: &str = "tmp-cleanup";
+    const TITLE: &str = "清理临时残留";
+    let root = config.data_dir.join(PLUGIN_CONFIG_DIR);
+    let dir = root.to_string_lossy().to_string();
+    let facts = |removed: u64, would: u64, kept: usize| {
+        json!({
+            "dir": dir,
+            "removed": removed,
+            "wouldRemove": would,
+            "kept": kept,
+            "dryRun": dry_run,
+        })
+    };
+
+    if !root.is_dir() {
+        return fix(
+            ID,
+            FixLevel::Skipped,
+            TITLE,
+            format!("没有 {dir}：没有临时文件可清"),
+            facts(0, 0, 0),
+        );
+    }
+
+    let mut stale: Vec<PathBuf> = Vec::new();
+    let mut kept = 0usize;
+    let mut seen = 0usize;
+    let mut stack = vec![root.clone()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                // `history/<id>/` 里的快照也在这个目录树里，一并看。
+                stack.push(path);
+                continue;
+            }
+            if !entry.file_name().to_string_lossy().ends_with(TMP_SUFFIX) {
+                continue;
+            }
+            seen += 1;
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|at| SystemTime::now().duration_since(at).ok());
+            match age {
+                Some(elapsed) if elapsed.as_secs() > TMP_STALE_SECS => stale.push(path),
+                // 太新（可能正在写）或 mtime 在未来：都不动。
+                _ => kept += 1,
+            }
+        }
+    }
+    stale.sort();
+
+    if dry_run {
+        let detail = if stale.is_empty() {
+            format!("dry-run：没有超过 1 小时的 .tmp（扫到 {seen} 个，{kept} 个还在写）")
+        } else {
+            format!(
+                "dry-run：会删除 {} 个超过 1 小时的 .tmp（扫到 {seen} 个，{kept} 个还在写的留着）；未执行",
+                stale.len()
+            )
+        };
+        return fix(
+            ID,
+            FixLevel::Skipped,
+            TITLE,
+            detail,
+            facts(0, stale.len() as u64, kept),
+        );
+    }
+
+    let mut removed = 0u64;
+    let mut errors: Vec<String> = Vec::new();
+    for path in &stale {
+        match std::fs::remove_file(path) {
+            Ok(()) => removed += 1,
+            Err(err) => errors.push(format!("{}：{err}", path.display())),
+        }
+    }
+
+    if !errors.is_empty() {
+        let listed = errors
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("；");
+        return fix(
+            ID,
+            FixLevel::Failed,
+            TITLE,
+            format!("删掉 {removed} 个，{} 个删不掉：{listed}", errors.len()),
+            json!({
+                "dir": dir,
+                "removed": removed,
+                "wouldRemove": 0,
+                "kept": kept,
+                "dryRun": false,
+                "errors": errors.iter().take(TOP_N).cloned().collect::<Vec<_>>(),
+            }),
+        );
+    }
+
+    if removed == 0 {
+        return fix(
+            ID,
+            FixLevel::Skipped,
+            TITLE,
+            format!("没有超过 1 小时的 .tmp（扫到 {seen} 个，{kept} 个还在写）"),
+            facts(0, 0, kept),
+        );
+    }
+
+    fix(
+        ID,
+        FixLevel::Done,
+        TITLE,
+        format!("已删除 {removed} 个超过 1 小时的 .tmp（{kept} 个还在写的没动）"),
+        facts(removed, 0, kept),
+    )
+}
+
+/// 3) 删 `plugin_stats_daily` 里 `day` 早于 90 天（UTC）的行，报删除条数。
+///
+/// 删只用现成的 [`Store::prune_plugin_stats_daily`]（`keep_days` 在里面夹到
+/// `1..=365`，与宿主那个 24 小时修剪循环同一套判定）；dry-run 只要一个条数，
+/// 用 `Store::call` 跑一条 `COUNT(*)`，判定条件与 prune 逐字对齐。
+async fn fix_prune_stats(store: &Store, dry_run: bool) -> Fix {
+    const ID: &str = "prune-stats";
+    const TITLE: &str = "修剪按天台账";
+    let keep = STATS_KEEP_DAYS;
+    let cutoff = stats_cutoff(keep);
+    let facts = |removed: u64, would: u64| {
+        json!({
+            "keepDays": keep,
+            "cutoff": cutoff,
+            "removed": removed,
+            "wouldRemove": would,
+            "dryRun": dry_run,
+        })
+    };
+
+    if dry_run {
+        return match stale_stats_rows(store, &cutoff).await {
+            Ok(0) => fix(
+                ID,
+                FixLevel::Skipped,
+                TITLE,
+                format!("dry-run：没有 day < {cutoff}（早于 {keep} 天）的台账行；未执行"),
+                facts(0, 0),
+            ),
+            Ok(would) => fix(
+                ID,
+                FixLevel::Skipped,
+                TITLE,
+                format!(
+                    "dry-run：会从 plugin_stats_daily 删掉 {would} 行（day < {cutoff}）；未执行"
+                ),
+                facts(0, would),
+            ),
+            Err(err) => fix(
+                ID,
+                FixLevel::Failed,
+                TITLE,
+                format!("dry-run 数不出过期台账：{err}"),
+                facts(0, 0),
+            ),
+        };
+    }
+
+    match store.prune_plugin_stats_daily(keep).await {
+        Ok(0) => fix(
+            ID,
+            FixLevel::Skipped,
+            TITLE,
+            format!("没有 day < {cutoff}（早于 {keep} 天）的台账行，没删东西"),
+            facts(0, 0),
+        ),
+        Ok(removed) => fix(
+            ID,
+            FixLevel::Done,
+            TITLE,
+            format!(
+                "已从 plugin_stats_daily 删除 {removed} 行（day < {cutoff}，保留最近 {keep} 天）"
+            ),
+            facts(removed, 0),
+        ),
+        Err(err) => fix(
+            ID,
+            FixLevel::Failed,
+            TITLE,
+            format!("修剪台账失败：{}", clip(&err.to_string())),
+            json!({
+                "keepDays": keep,
+                "cutoff": cutoff,
+                "removed": 0,
+                "wouldRemove": 0,
+                "dryRun": false,
+                "error": clip(&err.to_string()),
+            }),
+        ),
+    }
+}
+
+/// dry-run 用的条数：条件与 `prune_plugin_stats_daily` 的 `DELETE` 一字不差。
+async fn stale_stats_rows(store: &Store, cutoff: &str) -> Result<u64, String> {
+    let cutoff = cutoff.to_string();
+    store
+        .call(move |conn| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM plugin_stats_daily WHERE day < ?1",
+                    [&cutoff],
+                    |row| row.get(0),
+                )
+                .map_err(|err| lumen_core::Error::internal(format!("数过期台账失败：{err}")))?;
+            Ok(count.max(0) as u64)
+        })
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// `prune_plugin_stats_daily` 里的截止日，逐字对齐
+/// `crates/lumen-store/src/plugin_stats.rs` 的 `utc_day_before(keep_days - 1)`：
+/// `day` 是 UTC 的 `YYYY-MM-DD`，`day < cutoff` 就是「早于最近 `keep_days` 天」。
+/// （那边没把 `utc_day_before` 导出来，而这次不许改 `lumen-store`，就地算一遍。）
+fn stats_cutoff(keep_days: i64) -> String {
+    let days = (keep_days - 1).max(0);
+    (Utc::now() - chrono::Duration::days(days))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+// ---------------------------------------------------------------------------
 // 小工具
 // ---------------------------------------------------------------------------
 
@@ -1199,6 +1652,23 @@ fn check(
         title,
         detail,
         hint: hint.into(),
+        facts,
+    }
+}
+
+/// 一条修复结果的构造入口：字段与 [`check`] 一一对应，只是没有 `hint`。
+fn fix(
+    id: &'static str,
+    level: FixLevel,
+    title: &'static str,
+    detail: String,
+    facts: Value,
+) -> Fix {
+    Fix {
+        id,
+        level,
+        title,
+        detail,
         facts,
     }
 }

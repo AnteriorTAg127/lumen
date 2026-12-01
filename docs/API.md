@@ -1645,8 +1645,9 @@ fixture
 
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
 | --- | --- | --- | --- | --- |
-| `GET /api/approvals` | 当前进程中等待决定的审批 | — | `ApprovalRequest[]` | — |
-| `POST /api/approvals/{id}` | 提交审批决定 | `DecisionBody` | `{ok,resolved,id,decision,note}` | 400 `bad_request`：缺失或未知决定；404 `not_found`：不存在或已处理 |
+| `GET /api/approvals/inbox?source=tool` | 当前进程中等待决定的工具审批（**唯一读入口**；旧的 `GET /api/approvals` 已在 0.56.0 删除，现在回 404） | — | `{items,counts,source}` | 400 `bad_request`：`source` 非法 |
+| `POST /api/approvals/resolve` | 统一裁决（工具审批与插件页面动作） | `{id,decision,scope?}` | `{id,source,decision,state}` | 400 / 404 / 410（过期） |
+| `POST /api/approvals/{id}` | 提交审批决定（旧端点，仍可用） | `DecisionBody` | `{ok,resolved,id,decision,note}` | 400 `bad_request`：缺失或未知决定；404 `not_found`：不存在或已处理 |
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -2405,7 +2406,8 @@ interface ToolCallView {
 ### 4. 审批
 
 ```ts
-// 队列由 approvalRequired 填充，也可 GET /api/approvals 兜底轮询（建议 2s）
+// 队列由 approvalRequired 填充；兜底轮询用 GET /api/approvals/inbox?source=tool（建议 2s）
+// 旧的 GET /api/approvals 已在 0.56.0 删除，现在回 404。
 await api(`/api/approvals/${request.id}`, {
   method: "POST",
   body: JSON.stringify({ decision: "always_allow" }), // approve / deny / always_allow
@@ -2856,6 +2858,8 @@ interface AttemptRecord extends Timestamped {
 
 `GET /api/doctor` 需要令牌，只读。它不是「实例整体怎么样」的另一个版本（那是 `GET /api/diagnostics`：体积大、逐项脱敏的诊断包），而是回答**「现在为什么不对劲」**：固定十项检查，每项一句结论 + 一条可复制的 hint。CLI 的 `lumen doctor [--json]` 打的是**同一个函数产出的同一份报告**（`crates/lumen-api/src/routes/doctor.rs::report`），所以页面上看到什么、命令行就打印什么。
 
+CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同，只在顶层多一个 `fixes` 数组，列出**只做三件安全动作**的结果（建 `<dataDir>/exports/`、清超龄 `.tmp`、修剪 90 天前的按天台账，见下文）。**端点不提供修复**，`GET /api/doctor` 永远只读。
+
 ```json
 {"checks":[{"id":"data-dir","level":"ok","title":"数据目录可写","detail":"写入并删除探针文件成功","hint":"数据目录可写，不用做什么。","facts":{"dir":"…","exists":true,"removed":true}}],"summary":{"ok":9,"warn":1,"fail":0},"generatedAt":"2026-12-01T04:01:27Z","version":"0.55.0"}
 ```
@@ -2892,18 +2896,68 @@ interface AttemptRecord extends Timestamped {
 - **不做出网探测**：`network` 只报配置，要真连通性走 `POST /api/network/test`（hint 直接指过去）。doctor 是给人贴进工单的，不能因为一条代理挂了就卡十秒。
 - **不扫描插件目录**：扫描会改写 `plugins.status`，体检不该改被体检的东西；状态取库里的现值（`blocked`/`error` 仍是扫描时的结论）。
 - **不改存储层**：只有 `PRAGMA` 与现成的 `Store` 方法（`app_settings` / `list_plugins` / `list_grants` / `call`）。读授权用 `list_grants` 而不是 `grant_view`——后者会顺手写授权记录。
-- 唯一的写操作是 `data-dir` 的探针文件（写完立刻删）——「可写」只能这么验，它也是唯一一项必须落到磁盘上的检查。
+- 十项检查里唯一的写操作是 `data-dir` 的探针文件（写完立刻删）——「可写」只能这么验，它也是唯一一项必须落到磁盘上的检查。`--fix` 的写只发生在 CLI 那条路上（且只在 `--fix` 打开时）。
 - 不包含：`/api/network/test` 式的连通性探测、日志尾部、正在跑的任务列表、用量与计费、插件市场可达性。这些各自有专门的入口，塞进体检会让它从「一眼看结论」变成「再读一份诊断包」。
 
 ### CLI
 
 ```bash
-lumen doctor          # 人读表：[ok]/[warn]/[fail] + 标题 + detail，warn/fail 下面缩进打 hint
-lumen doctor --json   # 原始 JSON，与 GET /api/doctor 逐字段一致
+lumen doctor                    # 人读表：[ok]/[warn]/[fail] + 标题 + detail，warn/fail 下面缩进打 hint
+lumen doctor --json             # 原始 JSON，与 GET /api/doctor 逐字段一致
+lumen doctor --fix              # 顺手做三件安全动作（见下），报告追加一段「修复」
+lumen doctor --fix --dry-run    # 只说会做什么，一个字节都不改
 lumen --data-dir /tmp/lumen-check doctor   # 体检别的数据目录（与服务同规则解析）
 ```
 
-退出码：`0` = 没有 fail（有 warn 也算过，便于放进 CI/健康脚本）；`1` = 至少一项 fail，或体检本身跑不起来。CLI 与端点同源，唯一区别是 CLI 会先按设置摆一次出网客户端（`lumen_llm::net::configure`），否则 `network` 项看到的永远是默认直连。
+退出码：`0` = 没有 fail 检查**且**没有 `failed` 的修复（有 warn / `skipped` 也算过，便于放进 CI/健康脚本）；`1` = 至少一项 fail、至少一条修复 `failed`，或体检本身跑不起来。CLI 与端点同源，唯一区别是 CLI 会先按设置摆一次出网客户端（`lumen_llm::net::configure`），否则 `network` 项看到的永远是默认直连。
+
+### `--fix`：只做三件安全动作
+
+`lumen doctor --fix` 在跑完上面十项**之后**，执行**且仅执行**下表三件事。默认（不带 `--fix`）行为完全不变；`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
+
+| id | 动作 | 什么时候算 `done` | 边界（这些不碰） |
+| --- | --- | --- | --- |
+| `backup-dir` | `<dataDir>/exports/` 不存在就 `mkdir` | 目录这次真的被创建 | **只建目录**：不生成空 tar、不写占位文件；已经存在就 `skipped` |
+| `tmp-cleanup` | 删 `<dataDir>/plugin-config/` 下（含 `history/<id>/`）结尾 `.tmp` 且 mtime **超过 1 小时**的文件 | 至少删掉一个 | 不跟随符号链接、不删目录；1 小时内改过的一律留着（可能正在写）；mtime 读不出来也不动 |
+| `prune-stats` | `store.prune_plugin_stats_daily(90)`：删 `plugin_stats_daily` 里 `day < 今天-89 天`（UTC）的行 | 至少删掉一行 | 不改表结构、不 `VACUUM`、不碰别的时间列；`day` 的判定与宿主那个 24 小时修剪循环（`crates/lumen-server/src/main.rs` 的 `STATS_RETAIN_DAYS`）同源 |
+
+三条结果：`done` = 真的改了；`skipped` = 不用做（`--dry-run` 下「会做」也是 `skipped`，`detail` 以 `dry-run：` 开头）；`failed` = 想做但没做成，`detail` 带系统原话。三个动作**互相独立**：一个 `failed` 只多一条记录，另外两个照做。
+
+`--fix` 时 JSON 顶层多两个键（**不带 `--fix` 时连键都不出现**，脚本按「有就是修过」判断）：
+
+```json
+{"checks":[…],"summary":{"ok":9,"warn":1,"fail":0},"generatedAt":"2026-12-01T05:02:11Z","version":"0.56.0",
+ "fixes":[{"id":"backup-dir","level":"done","title":"创建备份目录","detail":"已创建 /home/me/.lumen/exports","facts":{"path":"/home/me/.lumen/exports","created":true,"exists":true,"dryRun":false}},
+          {"id":"tmp-cleanup","level":"skipped","title":"清理临时残留","detail":"没有超过 1 小时的 .tmp（扫到 1 个，1 个还在写）","facts":{"dir":"/home/me/.lumen/plugin-config","removed":0,"wouldRemove":0,"kept":1,"dryRun":false}},
+          {"id":"prune-stats","level":"done","title":"修剪按天台账","detail":"已从 plugin_stats_daily 删除 2 行（day < 2026-09-03，保留最近 90 天）","facts":{"keepDays":90,"cutoff":"2026-09-03","removed":2,"wouldRemove":0,"dryRun":false}}],
+ "fixesNote":"修复在十项检查之后执行，且做完不重跑检查：上面十项仍是修复前那一刻的状态，下一轮体检才知道修好没有。"}
+```
+
+人读模式在「合计」后面追加一段：
+
+```
+修复（--fix）：3 项
+  注：修复在十项检查之后执行，且做完不重跑检查：上面十项仍是修复前那一刻的状态，下一轮体检才知道修好没有。
+[done]    创建备份目录 — 已创建 /home/me/.lumen/exports
+[skipped] 清理临时残留 — 没有超过 1 小时的 .tmp（扫到 1 个，1 个还在写）
+[done]    修剪按天台账 — 已从 plugin_stats_daily 删除 2 行（day < 2026-09-03，保留最近 90 天）
+```
+
+**做完不重跑检查，这是刻意的**：顺序是「先跑十项 → 再修」，所以报告里的十项是修复**前**那一刻的状态——`backup` 项可能还在说「没有 exports/」，而 `fixes` 里已经是 `[done]`。重跑会让人以为「修好了、体检通过」，而事实是下一轮体检才知道。
+
+### 刻意不做进 `--fix` 的事
+
+| 动作 | 为什么不做 |
+| --- | --- |
+| 清陈旧锁 `lumen.lock` | 另一起宿主可能正在启动；删锁 = 两个宿主写同一个库。陈旧锁本来就由下次启动自动接管（`instance-lock` 项的 hint 也这么说），轮不到体检动手 |
+| 重建索引 / `ANALYZE` / `VACUUM` | 都是对库的写放大操作，可能跑几分钟；体检是「随叫随到」的那一层，不该有这种耗时和这种权限 |
+| 删 `workspace/` 里的旧文件 / 清 `target/` | 那是用户的文件。doctor 没有资格猜哪个能删——「大」不等于「没用」 |
+| 迁移库 / 改 `PRAGMA user_version` | 库结构只有一个写入口（启动时的迁移）；体检改版本号等于绕过迁移逻辑 |
+| 生成备份（跑 `tar`） | 备份要求「停服务或接受热备不一致」，是用户的决策，不是体检的副作用。`backup-dir` 只负责把目录建出来 |
+| 修 `providers` 的 apiKey / 代理 / 自动升级策略 | 都是用户的配置意图（可能故意留空、故意走明文内网）；体检只报，不替人做决定 |
+| 改插件授权（`plugin grant`） | 高风险能力的授权必须是人的动作；`--fix` 里放一个「顺手给 http」就是提权后门 |
+
+判断标准只有一条：**不做这件事，下一轮体检一定会再说一次，而且不做不会更糟，做了也不会替人做决定**。三件入选的动作都满足（空目录、本工具自己写废的 `.tmp`、自己按天攒的旧统计）。
 
 ## 运行诊断（Diagnostics）
 

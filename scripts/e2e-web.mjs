@@ -4025,19 +4025,33 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
       const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-      // ⓪ 0.55.0：GET /api/approvals 不再是裸数组，改成与收件箱同构的信封 + 迁移信号。
-      let legacy = null;
+      // ⓪ 0.56.0：GET /api/approvals 已删除——真打这个 URL 并断言 404，
+      // 读待确认只剩 GET /api/approvals/inbox。
+      let legacyStatus = 0;
+      let legacyBody = '';
       let legacyNote = '';
       try {
         const response = await fetch(`${keys.base}/api/approvals`);
-        legacy = await response.json();
-        if (!response.ok) legacyNote = `HTTP ${response.status}`;
+        legacyStatus = response.status;
+        legacyBody = (await response.text()).replace(/\s+/g, ' ').trim().slice(0, 80);
       } catch (error) { legacyNote = error.message; }
-      add('GET /api/approvals 返回收件箱信封并标记 deprecated',
-        !!legacy && !Array.isArray(legacy) && legacy.deprecated === true
-        && legacy.replacement === '/api/approvals/inbox'
-        && Array.isArray(legacy.items) && legacy.items.every(item => !!item && item.source === 'tool'),
-        legacyNote || `deprecated=${legacy && legacy.deprecated} replacement=${legacy && legacy.replacement} items=${legacy && legacy.items && legacy.items.length} counts=${JSON.stringify(legacy && legacy.counts)}`);
+      add('GET /api/approvals 已删除（404）', legacyStatus === 404,
+        legacyNote || `HTTP ${legacyStatus} · ${legacyBody}`);
+      let inboxStatus = 0;
+      let inboxCount = -1;
+      let inboxOnlyTool = false;
+      let inboxNote = '';
+      try {
+        const response = await fetch(`${keys.base}/api/approvals/inbox?source=tool`);
+        inboxStatus = response.status;
+        const envelope = await response.json();
+        inboxCount = Array.isArray(envelope.items) ? envelope.items.length : -1;
+        inboxOnlyTool = Array.isArray(envelope.items) && envelope.source === 'tool'
+          && envelope.items.every(item => !!item && item.source === 'tool');
+      } catch (error) { inboxNote = error.message; }
+      add('收件箱是唯一读路径（inbox?source=tool 200，items 只含 tool）',
+        inboxStatus === 200 && inboxOnlyTool,
+        inboxNote || `HTTP ${inboxStatus} · items=${inboxCount}`);
 
       // ① 点聚合表第一行：列表要被筛到该对象，chip 与 URL 都要跟上。
       const before = await evaluate(cdp, "document.querySelectorAll('.audit-list .audit-row').length");

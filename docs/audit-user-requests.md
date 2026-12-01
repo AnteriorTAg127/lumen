@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.54.0-q31`，`cargo test --workspace` 729 passed、smoke 364 项、e2e 331 项（35 页），
+版本基线：`v0.54.0-q31`，`cargo test --workspace` 733 passed、smoke 365 项、e2e 332 项（35 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -350,3 +350,13 @@ Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 | 工具项在 `?include=request` 时多带原始 `ApprovalRequest` | 审批弹窗靠 `preview.diff` 渲染两阶段写入的 diff，3 秒轮询整表替换会把 diff 静默降级成裸 JSON | `include_request_is_opt_in_and_detail_stays_redacted` |
 | `GET /api/doctor` + `lumen doctor [--json]`：十项检查（数据目录/实例锁/数据库/插件/授权/提供商/出网/磁盘/备份/自动升级） | 「这东西现在为什么不对劲」不该靠翻四五个端点拼；每项必须有 hint，没有可操作建议的项不加 | 真实数据目录实测 `ok 9 · warn 1 · fail 0`；5 例测试含「库版本被抬高 → database=fail」「目录不可写 → data-dir=fail」 |
 | doctor 不做：出网探测、插件重扫、备份执行、深度修复、自动授权 | 体检不该卡十秒、不该改被体检的东西、不该替用户做决定 | `docs/API.md` 的 Doctor 一节写明边界 |
+
+## 二十六、0.56.0 的复核：旧端点真的删了，体检可以动手了
+
+| 这轮做了什么 | 为什么不这么做 | 证据 |
+| --- | --- | --- |
+| 删除 `GET /api/approvals`（0.55.0 的兼容壳），现在回 404 而不是空数组 | 「反正还能返回旧形状」会一直有人照着写；删了才知道谁在依赖 | 实测 `404 {"code":"not_found"}`；对照 `DELETE /api/approvals/resolve` 仍是 405，证明是路径消失而非方法不对 |
+| 收件箱成唯一读入口，smoke/e2e 真发请求断言 404 与 200 | 只改文案等于没改 | smoke 365 项、e2e 332 项各一条 |
+| `lumen doctor --fix [--dry-run]`：建 `exports/`、清 >1 小时的 `.tmp`、修剪 90 天前的按天台账 | 体检只能做「不做也不会更糟、下一轮还会再说、做了不算替人决定」的事 | 4 个新测试；临时目录 dry-run 一字节未改、真跑后 `exports/` 为空目录 |
+| `--fix` 刻意不做：清陈旧锁、`VACUUM`/`ANALYZE`、删 workspace 旧文件、迁移库、跑 tar 备份、改配置、替人授权 | 这些都是「替人做决定」或「两个宿主同时写库」的开始 | `docs/API.md` Doctor 节「刻意不做进 --fix 的事」表 |
+| `--fix` 之后**不重跑检查** | 否则看起来像「修好了」，事实是下一轮体检才知道 | 人读输出固定带一行说明 |

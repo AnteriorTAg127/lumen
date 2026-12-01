@@ -1,23 +1,28 @@
 //! 体检的契约：十项都在、等级语义不被滥用、`--json` 的形状能贴给脚本。
 //!
 //! 全部只靠响应正文断言——用户拿到的就是这个 JSON，CLI 的 `--json` 原样打它。
+//!
+//! `--fix` 那截走的是 `report_with_fixes`（`GET /api/doctor` 永远不修东西），
+//! 钉三件事：只认三件安全动作、`--dry-run` 一个字节都不改、一个动作失败不牵连另外两个。
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::Router;
+use chrono::Utc;
 use serde_json::Value;
 use tower::ServiceExt;
 
 use lumen_agent::AgentService;
-use lumen_api::routes::doctor::CHECK_IDS;
+use lumen_api::routes::doctor::{self, FixLevel, CHECK_IDS, FIX_IDS};
 use lumen_api::AppState;
 use lumen_core::config::AppConfig;
 use lumen_core::ids;
 use lumen_mcp::McpManager;
-use lumen_store::Store;
+use lumen_store::{DailyStats, Store};
 use lumen_tools::ToolRegistry;
 
 const TOKEN: &str = "doctor-fixture";
@@ -233,6 +238,16 @@ async fn json_shape_is_stable() {
         + summary["warn"].as_u64().unwrap()
         + summary["fail"].as_u64().unwrap();
     assert_eq!(total, checks.len() as u64, "{summary}");
+
+    // 不带 `--fix`：`fixes` / `fixesNote` **连键都不出现**（脚本按「有就是修过」判断）。
+    assert!(
+        body.get("fixes").is_none(),
+        "没有 --fix 不该有 fixes：{body}"
+    );
+    assert!(
+        body.get("fixesNote").is_none(),
+        "没有 --fix 不该有 fixesNote：{body}"
+    );
 }
 
 /// Windows 没有 POSIX 权限位：只读目录得用 ACL，本测试只在 unix 上跑。
@@ -262,4 +277,239 @@ async fn unwritable_data_dir_is_a_fail() {
 
     // 恢复权限，TempDir 的 Drop 才删得掉这个目录。
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// `--fix`：只做三件安全动作
+// ---------------------------------------------------------------------------
+
+/// `--fix` 只需要 config + store（`report_with_fixes` 不经过 HTTP 层）。
+async fn fix_setup() -> (TempDir, AppConfig, Store) {
+    let dir = TempDir(std::env::temp_dir().join(format!("lumen-doctor-fix-{}", ids::new_id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let config = AppConfig::resolve(Some(dir.0.clone()), None).unwrap();
+    config.ensure_dirs().unwrap();
+    let store = Store::open(config.db_path()).unwrap();
+    (dir, config, store)
+}
+
+fn fix_by<'a>(report: &'a doctor::Report, id: &str) -> &'a doctor::Fix {
+    report
+        .fixes
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find(|item| item.id == id)
+        .unwrap_or_else(|| panic!("fixes 里没有 `{id}`：{:?}", report.fixes))
+}
+
+/// 把 mtime 拨到 `secs_ago` 秒之前：`--fix` 判「超过 1 小时」只认这个。
+fn age_file(path: &std::path::Path, secs_ago: u64) {
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(secs_ago))
+        .unwrap();
+}
+
+fn stats_row(day: &str) -> DailyStats {
+    DailyStats {
+        plugin_id: "demo".into(),
+        day: day.into(),
+        calls: 1,
+        failures: 0,
+        hook_runs: 0,
+        hook_denials: 0,
+        timeouts: 0,
+        total_micros: 0,
+        max_micros: 0,
+        last_error: None,
+        updated_at: String::new(),
+    }
+}
+
+/// `days` 天前的 UTC 日期（`YYYY-MM-DD`），与台账里 `day` 的写法一致。
+fn day_before(days: i64) -> String {
+    (Utc::now() - chrono::Duration::days(days))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// 建一个「该修」的数据目录：两个超龄 `.tmp`（一个在 `history/<id>/` 里）、
+/// 一个还在写的 `.tmp`、一个普通文件、一行 100 天前的台账、一行今天的台账。
+fn seed_plugin_config(config: &AppConfig) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let pc = config.data_dir.join("plugin-config");
+    let history = pc.join("history").join("demo");
+    std::fs::create_dir_all(&history).unwrap();
+    let stale_root = pc.join("config-a.tmp");
+    let stale_nested = history.join("snapshot-1.tmp");
+    let fresh = pc.join("config-b.tmp");
+    let plain = pc.join("config.json");
+    for path in [&stale_root, &stale_nested, &fresh, &plain] {
+        std::fs::write(path, b"x").unwrap();
+    }
+    age_file(&stale_root, 7200);
+    age_file(&stale_nested, 7200);
+    (stale_root, stale_nested, fresh, plain)
+}
+
+#[tokio::test]
+async fn fix_creates_exports_dir_without_files() {
+    let (_dir, config, store) = fix_setup().await;
+    let exports = config.data_dir.join("exports");
+    assert!(!exports.exists());
+
+    let report = doctor::report_with_fixes(&store, &config, &[], false).await;
+    let fixes = report.fixes.as_ref().expect("--fix 一定带 fixes");
+    let ids: Vec<&str> = fixes.iter().map(|item| item.id).collect();
+    assert_eq!(ids, FIX_IDS, "三个动作，顺序固定");
+    assert!(
+        report.fixes_note.unwrap().contains("不重跑检查"),
+        "报告必须写清「修完不重跑检查」"
+    );
+
+    let backup = fix_by(&report, "backup-dir");
+    assert_eq!(backup.level, FixLevel::Done, "{backup:?}");
+    assert_eq!(backup.facts["path"], exports.to_string_lossy().as_ref());
+    assert!(exports.is_dir());
+    assert_eq!(
+        std::fs::read_dir(&exports).unwrap().count(),
+        0,
+        "只建目录：不生成空 tar、不留占位文件"
+    );
+
+    // 检查是**修复前**跑的：`backup` 项仍然是「没有 exports/」的 warn，不许看起来像修好了。
+    let backup_check = report
+        .checks
+        .iter()
+        .find(|item| item.id == "backup")
+        .unwrap();
+    assert_eq!(
+        backup_check.level,
+        doctor::Level::Warn,
+        "修完不重跑检查：{backup_check:?}"
+    );
+
+    // 第二次：目录已经在了 → skipped，不重复建。
+    let again = doctor::report_with_fixes(&store, &config, &[], false).await;
+    assert_eq!(fix_by(&again, "backup-dir").level, FixLevel::Skipped);
+    assert_eq!(std::fs::read_dir(&exports).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn dry_run_reports_plan_and_touches_nothing() {
+    let (_dir, config, store) = fix_setup().await;
+    let (stale_root, stale_nested, fresh, plain) = seed_plugin_config(&config);
+    let exports = config.data_dir.join("exports");
+    store
+        .upsert_plugin_stats_daily(&stats_row(&day_before(100)))
+        .await
+        .unwrap();
+    store
+        .upsert_plugin_stats_daily(&stats_row(&day_before(0)))
+        .await
+        .unwrap();
+
+    let report = doctor::report_with_fixes(&store, &config, &[], true).await;
+    for item in report.fixes.as_ref().unwrap() {
+        assert_ne!(
+            item.level,
+            FixLevel::Done,
+            "dry-run 一个字节都不许改：{item:?}"
+        );
+        assert_ne!(
+            item.level,
+            FixLevel::Failed,
+            "dry-run 里没有「修失败」这回事：{item:?}"
+        );
+        assert_eq!(item.facts["dryRun"], true, "{item:?}");
+    }
+
+    let tmp = fix_by(&report, "tmp-cleanup");
+    assert_eq!(tmp.level, FixLevel::Skipped);
+    assert_eq!(
+        tmp.facts["wouldRemove"], 2,
+        "根目录与 history/ 各一个：{tmp:?}"
+    );
+    assert_eq!(tmp.facts["removed"], 0);
+    assert_eq!(tmp.facts["kept"], 1, "还在写的那一个不算残留：{tmp:?}");
+
+    let prune = fix_by(&report, "prune-stats");
+    assert_eq!(prune.level, FixLevel::Skipped);
+    assert_eq!(prune.facts["keepDays"], 90);
+    assert_eq!(prune.facts["wouldRemove"], 1);
+    assert_eq!(prune.facts["removed"], 0);
+
+    assert!(!exports.exists(), "dry-run 不许建 exports/");
+    for path in [&stale_root, &stale_nested, &fresh, &plain] {
+        assert!(path.exists(), "dry-run 不许删文件：{}", path.display());
+    }
+    assert_eq!(
+        store
+            .list_plugin_stats_daily(365, None)
+            .await
+            .unwrap()
+            .len(),
+        2,
+        "dry-run 不许删台账行"
+    );
+}
+
+#[tokio::test]
+async fn fix_removes_only_stale_tmp_and_prunes_old_rows() {
+    let (_dir, config, store) = fix_setup().await;
+    let (stale_root, stale_nested, fresh, plain) = seed_plugin_config(&config);
+    store
+        .upsert_plugin_stats_daily(&stats_row(&day_before(100)))
+        .await
+        .unwrap();
+    store
+        .upsert_plugin_stats_daily(&stats_row(&day_before(0)))
+        .await
+        .unwrap();
+
+    let report = doctor::report_with_fixes(&store, &config, &[], false).await;
+
+    let tmp = fix_by(&report, "tmp-cleanup");
+    assert_eq!(tmp.level, FixLevel::Done, "{tmp:?}");
+    assert_eq!(tmp.facts["removed"], 2);
+    assert!(!stale_root.exists(), "超过 1 小时的 .tmp 该删");
+    assert!(!stale_nested.exists(), "history/ 里的残留也在范围内");
+    assert!(fresh.exists(), "还在写的 .tmp 不能删");
+    assert!(plain.exists(), "只删 .tmp，别的东西一个都不碰");
+
+    let prune = fix_by(&report, "prune-stats");
+    assert_eq!(prune.level, FixLevel::Done, "{prune:?}");
+    assert_eq!(prune.facts["removed"], 1);
+    let rows = store.list_plugin_stats_daily(365, None).await.unwrap();
+    assert_eq!(rows.len(), 1, "只留最近 90 天：{rows:?}");
+    assert_eq!(rows[0].day, day_before(0));
+
+    // 三件事都做完了：再跑一次什么都不用做，报告仍是三条。
+    let again = doctor::report_with_fixes(&store, &config, &[], false).await;
+    assert_eq!(fix_by(&again, "tmp-cleanup").level, FixLevel::Skipped);
+    assert_eq!(fix_by(&again, "prune-stats").level, FixLevel::Skipped);
+    assert_eq!(fix_by(&again, "backup-dir").level, FixLevel::Skipped);
+}
+
+#[tokio::test]
+async fn one_failed_fix_does_not_stop_the_others() {
+    let (_dir, config, store) = fix_setup().await;
+    // exports 被一个同名普通文件占住：建目录必然失败。
+    std::fs::write(config.data_dir.join("exports"), b"not a dir").unwrap();
+    let stale = config.data_dir.join("plugin-config").join("stale.tmp");
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::write(&stale, b"x").unwrap();
+    age_file(&stale, 7200);
+
+    let report = doctor::report_with_fixes(&store, &config, &[], false).await;
+
+    let backup = fix_by(&report, "backup-dir");
+    assert_eq!(backup.level, FixLevel::Failed, "{backup:?}");
+    assert!(
+        !backup.facts["error"].as_str().unwrap().is_empty(),
+        "{backup:?}"
+    );
+    // 失败只报不中断：后面两个照做。
+    assert_eq!(fix_by(&report, "tmp-cleanup").level, FixLevel::Done);
+    assert!(!stale.exists());
+    assert_eq!(fix_by(&report, "prune-stats").level, FixLevel::Skipped);
 }

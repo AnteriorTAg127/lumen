@@ -61,7 +61,7 @@ struct Entry {
 
 #[derive(Default)]
 struct Inner {
-    /// 未过期的请求（给 `GET /api/approvals` 与统一裁决用）。
+    /// 未过期的请求（给收件箱 `GET /api/approvals/inbox` 与统一裁决用）。
     requests: HashMap<String, Entry>,
     /// 唤醒通道。
     channels: HashMap<String, oneshot::Sender<ApprovalDecision>>,

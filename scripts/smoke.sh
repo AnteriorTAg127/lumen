@@ -1034,9 +1034,14 @@ check "$("$BIN" plugin install hello --repo "http://127.0.0.1:$BAD_PORT" --data-
 
 # ---------- 审批 ----------
 say "工具审批（Ask / ReadOnly）"
-# 0.55.0：GET /approvals 不再是裸数组，而是与收件箱同构的信封 + 迁移信号。
-check "$(curl -fsS "${AUTH[@]}" "$BASE/approvals" | json 'not isinstance(d, list) and d.get("deprecated") is True and d.get("replacement") == "/api/approvals/inbox" and d.get("source") == "tool" and all(i.get("source") == "tool" for i in d.get("items", []))')" \
-  "True" "GET /approvals 收口到收件箱（deprecated=true，items[].source=tool）"
+# 0.56.0：GET /approvals 已删除（读待确认只剩收件箱）。旧路径必须**真的** 404——
+# 不是 405（路由还在、只是方法不对），也不是空数组。
+LEGACY_APPROVALS=$(curl -sS "${AUTH[@]}" -o "$DATA_DIR/legacy-approvals.json" -w '%{http_code}' "$BASE/approvals")
+check "$LEGACY_APPROVALS/$(json 'd.get("code") == "not_found" and "items" not in d and "deprecated" not in d' <"$DATA_DIR/legacy-approvals.json")" \
+  "404/True" "GET /approvals 已删除（404 not_found，不是 405 / 空数组）"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/approvals/inbox?source=tool" \
+  | json 'd.get("source") == "tool" and isinstance(d.get("items"), list) and all(i.get("source") == "tool" for i in d["items"])')" \
+  "True" "收件箱是唯一读路径（inbox?source=tool，items 只含工具审批）"
 APPROVE_SSE="$DATA_DIR/approve.sse"
 AID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' -d '{"title":"审批测试"}' | json 'd["id"]')
 curl -sS -N --max-time 40 "${AUTH[@]}" -X POST "$BASE/sessions/$AID/messages" -H 'content-type: application/json' \
@@ -1044,7 +1049,7 @@ curl -sS -N --max-time 40 "${AUTH[@]}" -X POST "$BASE/sessions/$AID/messages" -H
 CURL_PID=$!
 REQ_ID=""
 for _ in $(seq 1 50); do
-  REQ_ID=$(curl -fsS "${AUTH[@]}" "$BASE/approvals" | json '(d["items"][0]["id"] if d.get("items") else "")')
+  REQ_ID=$(curl -fsS "${AUTH[@]}" "$BASE/approvals/inbox?source=tool" | json '(d["items"][0]["id"] if d.get("items") else "")')
   [[ -n "$REQ_ID" ]] && break
   sleep 0.2
 done
@@ -1068,7 +1073,7 @@ curl -sS -N --max-time 40 "${AUTH[@]}" -X POST "$BASE/sessions/$WID/messages" -H
 CURL_PID=$!
 WREQ_ID=""
 for _ in $(seq 1 50); do
-  WREQ_ID=$(curl -fsS "${AUTH[@]}" "$BASE/approvals" | json '(d["items"][0]["id"] if d.get("items") else "")')
+  WREQ_ID=$(curl -fsS "${AUTH[@]}" "$BASE/approvals/inbox?source=tool" | json '(d["items"][0]["id"] if d.get("items") else "")')
   [[ -n "$WREQ_ID" ]] && break
   sleep 0.2
 done

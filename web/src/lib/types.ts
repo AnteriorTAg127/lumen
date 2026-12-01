@@ -1297,18 +1297,14 @@ export interface InboxItem {
 /**
  * `GET /api/approvals/inbox`：按 `createdAt` 升序，`counts` 按来源分开数。
  *
- * 0.55.0 起旧的 `GET /api/approvals` 也返回这个形状（固定 `source: 'tool'`），
- * 并额外带 `deprecated` / `replacement` 当迁移信号；新代码只读收件箱。
+ * 0.56.0 起这是读待确认的**唯一**入口：旧的 `GET /api/approvals`（0.55.0 的
+ * 兼容壳，曾带过 `deprecated` / `replacement` 迁移信号）已删除，现在回 404。
  */
 export interface InboxResponse {
   items: InboxItem[];
   counts: { tool: number; page: number };
   /** 请求的过滤来源；省略时后端按 `all` 处理。 */
   source?: 'all' | 'tool' | 'page';
-  /** 只有旧 `GET /api/approvals` 会给 `true`：别再用它读待确认。 */
-  deprecated?: boolean;
-  /** 旧端点建议的替代地址，目前恒为 `/api/approvals/inbox`。 */
-  replacement?: string;
 }
 export interface MessageDeletion { ok: boolean; deleted: number; fromSeq: number }
 export interface CancelResult { ok: boolean; cancelled: boolean }
