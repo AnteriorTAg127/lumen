@@ -25,12 +25,12 @@
  * 明细与 `total` 吃——否则搜一个没命中的词，下拉数字会一起归零，「真没日志」与
  * 「都被筛掉了」就分不开了。
  */
-import { RefreshCw, Trash2 } from 'lucide-react';
+import { Download, RefreshCw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   DeleteConfirmation, errorMessage, useSettingsAction, useSettingsResource,
 } from '../../components/settings/common';
-import { api } from '../../lib/api';
+import { aggregateLogsExportUrl, api } from '../../lib/api';
 import type {
   PluginLogEntry, PluginLogSessionSummary,
 } from '../../lib/types';
@@ -39,6 +39,12 @@ import type { LogFilterOption, LogLevelChoice, LogTimeRange } from './LogFilters
 
 /** 一页最多显示 200 行：后端上限 500，这里按「够看清最近出了什么事」取值。 */
 const LOG_LIMIT = 200;
+
+/**
+ * 导出上限：与后端 `EXPORT_ROW_LIMIT` 对齐，只用于按钮 `title` 里的提示——
+ * 真正的夹取在服务端（给多了往下夹，并带 `x-lumen-truncated: 1`）。
+ */
+const EXPORT_HINT = 5000;
 
 /**
  * 级别下拉的取值：`all` 不筛，其余都是**阈值**（「≥ 该级别」）。
@@ -387,6 +393,34 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
           pressed
           dataActive="when-active"
         />
+      </div>
+      {/* 导出：类名 / `data-format` / 文案与 `/logs` 页的按钮逐字一致（e2e 与用户看到的是
+          同一个东西）。导出走的是**聚合端点**，所以插件用 `plugin=` 收窄到当前这颗卡；
+          会话筛选后端没有对应项（`AggregateLogQuery` 只有 level/since/until/plugin/search），
+          只能不进 URL。 */}
+      <div className="log-filters-extra plugin-logs-export" role="group" aria-label="导出">
+        {(['csv', 'json'] as const).map(format => (
+          <button
+            key={format}
+            type="button"
+            className="button secondary logs-export"
+            data-format={format}
+            title={`导出当前筛选下的日志（最多 ${EXPORT_HINT} 行）`}
+            onClick={() =>
+              window.location.assign(
+                aggregateLogsExportUrl(format, {
+                  level: level === 'all' ? undefined : level,
+                  since: logSince(timeRange),
+                  plugins: [pluginId],
+                  search: q || undefined,
+                }),
+              )
+            }
+          >
+            <Download size={13} aria-hidden="true" />
+            导出 {format.toUpperCase()}
+          </button>
+        ))}
       </div>
       <div className="plugin-logs-actions">
         <button type="button" className="plugins-button is-tiny" disabled={!data} onClick={retry}>

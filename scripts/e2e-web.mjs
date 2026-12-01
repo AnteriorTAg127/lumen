@@ -1246,6 +1246,14 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           location.search.includes('logSearch=kv'), 'search=' + location.search.slice(0, 70));
         add('插件日志搜索框非空时有清空按钮', !!document.querySelector('button[aria-label="清空搜索"]'));
       }
+      // 单插件日志卡的导出（0.62）：与 /logs 页同一套类名与 data-format，
+      // 区别是 URL 里带 plugin=<当前插件>，且不带会话/游标。
+      const cardExport = [...document.querySelectorAll('.log-filters-extra.plugin-logs-export .logs-export')];
+      add('单插件日志卡有 CSV / JSON 两个导出按钮',
+        cardExport.length === 2
+          && cardExport.some(node => node.getAttribute('data-format') === 'csv')
+          && cardExport.some(node => node.getAttribute('data-format') === 'json'),
+        'count=' + cardExport.length + ' · ' + cardExport.map(clean).join('/'));
       // 崩溃记录里的调用栈：没有崩溃时不该凭空出现一个空的 details。
       const crashStack = document.querySelector('.plugins-crash-stack');
       const crashBlock = document.querySelector('.plugins-crash');
@@ -1253,6 +1261,35 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         crashBlock ? 'crash=' + clean(crashBlock).slice(0, 40) : 'clean');
       return { checks };
     })()`,
+    // 导出（插件卡）：点 CSV 走 Browser.downloadWillBegin。这里只断言「下载发生了、
+    // 文件名对」——筛选是否正确由后端单测与冒烟覆盖，e2e 不重复造一份 CSV 解析器。
+    after: async ({ cdp, downloads, behaviorError }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const mark = downloads.length;
+      const clicked = await evaluate(cdp, `(() => {
+        const csv = document.querySelector('.log-filters-extra.plugin-logs-export .logs-export[data-format="csv"]');
+        if (!csv) return { ok: false, detail: '没有插件卡的 CSV 按钮' };
+        csv.click();
+        return { ok: true, text: (csv.textContent || '').trim() };
+      })()`);
+      let hit;
+      const deadline = Date.now() + 8000;
+      while (clicked.ok && Date.now() < deadline) {
+        hit = downloads.slice(mark)
+          .find(item => /^lumen-plugin-logs-\d{4}-\d{2}-\d{2}\.csv$/.test(item.suggestedFilename || ''));
+        if (hit) break;
+        await sleep(120);
+      }
+      add('插件卡点「导出 CSV」也触发下载',
+        !!hit,
+        hit ? hit.suggestedFilename
+          : (behaviorError || (clicked.ok
+            ? '8 秒内没有 Browser.downloadWillBegin（按钮=' + JSON.stringify(clicked.text) + '）'
+            : clicked.detail)));
+      return checks;
+    },
   },
   {
     // 技能页窄屏：竖屏手机上左清单 + 右编辑器要让位成上下堆叠，且不能横向溢出。

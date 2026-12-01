@@ -467,6 +467,18 @@
   outline-offset: 2px; border-radius: 3px;
 }
 .plugin-logs-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+/* 插件卡里的导出按钮组：复用 `.log-filters-extra` / `.logs-export`（与 `/logs` 页同一套
+   类名），这里只在 `.plugin-logs-export` 命名空间下补布局——
+   - 桌面端挨着筛选，不再吃掉 `.log-filters-extra` 通用规则里的 `margin-left: auto`
+     （那条给聚合页的筛选条用；这条卡里最右是 `.plugin-logs-actions`），
+     所以选择器写成复合的，否则文件后面那条同权重规则会赢；
+   - 窄屏（≤620px）整组独占一行、两个按钮平分宽度，不挤压上面那排 chip，
+     `flex-wrap` 兜住更窄（比如 360px）时退化成上下两行。 */
+.log-filters-extra.plugin-logs-export { margin-left: 0; }
+@media (max-width: 620px) {
+  .log-filters-extra.plugin-logs-export { flex: 1 1 100%; flex-wrap: wrap; }
+  .log-filters-extra.plugin-logs-export .logs-export { flex: 1 1 auto; justify-content: center; min-width: 0; }
+}
 .plugin-logs-list {
   display: grid; gap: 0; margin: 0; padding: 0; list-style: none;
   max-height: 340px; overflow-y: auto;
