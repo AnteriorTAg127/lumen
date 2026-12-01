@@ -1135,6 +1135,7 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `DELETE /api/plugins/{id}/logs` | 清空该插件的日志 | — | `{id, removed}`；日志不是账本，删了不补写（没有按会话删的入口） | 404 `not_found` |
 | `GET /api/plugins/log-counts?sessionId=&since=` | 全部插件的日志条数，可按会话与时间范围筛 | `sessionId` 可选，空串/空白等于不筛；`since` 可选（严格 RFC3339）；两者可同时给 | `{counts:{pluginId:n}}`；没有日志（或该会话/该时间范围内没有日志）的插件不出现；非法 `since` 是 400 `{"error":"since 需要 RFC3339 时间","code":"bad_request"}` | 400 `bad_request` |
 | `GET /api/plugins/logs?level=&since=&until=&plugin=&beforeId=&limit=&search=` | **跨插件**的同一时间窗：一个页面看全部插件最近的 warn/error（新 → 旧） | `level`/`since`/`until`/`beforeId`/`limit`/`search` 与单插件版**逐字同义**（同一个阈值级别校验、同一套 RFC3339 归一与「since 不能晚于 until」、同样 `limit+1` 判 `hasMore`、同样游标不存在时返回空页；`search` 同样是大小写不敏感的子串、`%`/`_` 按字面、空串等于不过滤、trim 后按 200 字符截断并由 `searchTruncated` 告知）；多一个 `plugin`：逗号分隔的插件 id（`plugin=a,b`），逐项 trim、丢空串、去重保序、最多取 64 个，**空串/全空白等于不筛**（`plugin=` 与不带一样是全量），未知 id 不报错、只是筛不出东西；静态 `/plugins/logs` 与 `/plugins/{id}/logs` 不冲突 | `{items:[{id, pluginId, level, message, at, sessionId}], levels:{debug,info,warn,error}, plugins:[{id, total, warn, error}], hasMore, since, until, search, searchTruncated}`；**故意没有 `total`**——当前筛选下的条数就是 `levels` 里 ≥ 阈值那几级的和，客户端自己加（多返回一个数就多一处会和 `levels` 对不上的地方）；`levels` 吃时间窗与 `plugin` 集合、**既不吃 `level` 阈值也不吃 `search`**（否则切到「≥ warn」时 debug/info 两张卡永远是 0，看不出这个窗口里到底有没有）；`plugins` 是每插件 tally，**吃时间窗 + 阈值 + `plugin` 集合 + `search`**（否则「命中 2 条」下面会列着 12 条的插件合计）、忽略 `beforeId`/`limit`（读起来就是「在这个筛选下谁在刷错」），按 `error` → `warn` → `total` → `id` 倒序，选着 `warn` 时 `total` 只数 `warn/error`，`plugin=` 过滤后这一条只剩选中的插件；`hasMore` 只指「还有更早的行」 | 400 `bad_request`（`level` 不在四级内、`since`/`until` 非 RFC3339、`since > until`），文案与单插件版一字不差；**未知插件不 404**（聚合视图不该因为一个已卸的插件整页失败） |
+| `GET /api/plugins/logs/export?format=&level=&since=&until=&plugin=&search=&limit=` | 把**当前筛选下最新的一批**日志导成附件（留档：CSV 丢进 Excel，JSON 连筛选条件一起存） | `format` 只认 `csv`（缺省）与 `json`，首尾空白与大小写不敏感，其它值 400；`level`/`since`/`until`/`plugin`/`search` 与 `GET /api/plugins/logs` **逐字同义**（同一个校验函数、同一句 400）；`limit` **只能往小里给**，缺省与上限都是 5000（超过按 5000，非正数按 1）；`beforeId` **收下但不理**（导出是快照、不续传，传了也不报错）；**不带 `levels`/`plugins` tally** | `content-type` 是 `text/csv; charset=utf-8` 或 `application/json; charset=utf-8`，`content-disposition: attachment; filename="lumen-plugin-logs-<YYYY-MM-DD>.<csv\|json>"`（UTC 日期）；被截断时多一个 `x-lumen-truncated: 1`（没截断就没有这个头）。CSV：UTF-8 BOM + CRLF，表头 `at,plugin,level,session,message`，字段按 RFC4180 转义（双引号包裹 + `""`），`message` 里的换行原样保留，`sessionId` 为空时是空列。JSON：`{exportedAt, filters:{level,since,until,plugin,search}, count, hasMore, items:[…与列表 item 同形…]}` | 400 `bad_request`：`format` 不是 `csv`/`json`（文案「format 只能是 csv 或 json（缺省 csv）」），以及列表那套筛选错误（`level` 未知、`since`/`until` 非 RFC3339、`since > until`） |
 
 日志的 `at` 是宿主写入时的 UTC 毫秒串（`2026-11-30T08:01:02.123Z`，定长 24 字符），`since`/`until` 也被归一成同一形状，所以 SQL 里直接做**字符串**比较就等价于时间比较；这是一条硬前提——改写入格式（带偏移、去掉毫秒）必须同时改存储层的比较。翻页用 `beforeId` 游标而不是 `offset`：同一毫秒的多条日志靠 `(at DESC, id DESC)` 里的 `id` 决胜，所以「加载更早」既不重复也不丢行。
 
@@ -1159,6 +1160,28 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 
 `levels` 里 `info: 6` 说明这个窗口还有 6 条 info 被 `level=warn` 挡住了（卡片照常显示它们的条数）；`plugins` 按「谁在刷错」排序，`hello` 在前是因为它的 `error` 数。
 
+#### 插件日志导出
+
+`GET /api/plugins/logs/export` 与 `GET /api/plugins/logs` **共用同一套筛选**（同一个
+`aggregate_filter_parts`：`level` 阈值、`since`/`until` 归一与「不能倒序」、`plugin`
+集合、`search` 口径），差别只在交付方式——列表是给人翻的，导出是给人留档的：
+
+- **两种格式**：`format=csv`（缺省）或 `format=json`。CSV 是「丢进 Excel 排序/透视」的
+  形状（UTF-8 BOM + CRLF + RFC4180 转义，`message` 里的换行原样保留，不压成空格）；
+  JSON 是「连这份档案按什么条件导的都记下来」的形状（`exportedAt` + `filters` +
+  `count` + `hasMore` + `items`），`items` 与列表端点的 item 同形同序（新 → 旧）。
+- **上限 5000 行**：`limit` 只能往小里给（缺省与上限都是 5000，非正数按 1）。超过上限
+  时按 5000 行返回，并在响应头带 `x-lumen-truncated: 1` 说明「还有更多」；没被截断时
+  不带这个头——客户端只看头在不在，不用解析正文。上限常量在存储层
+  （`PLUGIN_LOG_EXPORT_MAX`），端点的 `EXPORT_ROW_LIMIT` 直接引用它，不另写一个字面量。
+- **不接 `beforeId`**：导出给的是「当前筛选下最新的一批」快照，不是可续传的分片。接了
+  游标，用户会以为下一个文件能接着上一个导，而页面的「加载更早」是另一套游标——两条
+  语义打架，迟早在档案里留个洞。传了也不报错（把列表页地址栏里的 `beforeId` 一起带
+  过来是常见路径，不该因此拿不到文件），服务端直接忽略。
+- **没有 `levels` / `plugins` tally**：那两块是「视图」，回答「这个窗口里谁在刷错」；
+  导出的是「数据」，一张 tally 表混进 CSV 只会多出几行不属于日志的东西。
+- 文件名用 UTC 日期（`lumen-plugin-logs-2026-11-30.csv`），与 `GET /api/audit/export`
+  的 `lumen-audit-<date>.<ext>` 是同一套写法。
 
 `blocked` 的插件仍然在 `GET /api/plugins` 里（`status: "blocked"`、`lastError` 是「需要授权：…」），但 `GET /api/plugins/{id}/pages` 与页面 HTML 返回 409 `conflict`（插件在，只是没授权），工具、指令、钩子都不注册。风险能力目前只有 `http`；`kv`/`log`/`time` 默认授予。等价 CLI 是 `lumen plugin grants|grant|revoke`，设计见 [`docs/features/plugin-capability-grants.md`](features/plugin-capability-grants.md)。
 

@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.61.0-x38`，`cargo test --workspace` 777 passed、smoke 392 项、e2e 361 项（36 页），
+版本基线：`v0.62.0-y39`，`cargo test --workspace` 783 passed、smoke 396 项、e2e 363 项（36 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -461,3 +461,12 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 
 **已知边界**：`--fail-only` 下「fail 变好」是静默的（它盯的是「现在有没有 fail」，不是「fail 什么时候好的」）；`Removed{level:Fail}` 也放行，因为 fail 计数确实变了。
 
+## 三十四、0.62.0 的复核
+
+| 这一轮做了什么 | 证据 |
+|---|---|
+| 日志导出（CSV / JSON） | `GET /api/plugins/logs/export`：CSV 带 UTF-8 BOM + CRLF + RFC4180 转义，首行表头 `at,plugin,level,session,message`；5000 行上限、超了带 `x-lumen-truncated: 1`；文件名 `lumen-plugin-logs-<UTC 日期>.csv` |
+| 导出不接游标 | `beforeId` 收下但不理（导出的是「当前筛选下最新的一批」），页面「加载更早」仍走列表端点 |
+| 页面按钮 | 筛选条右侧 `log-filters-extra` 槽里「导出 CSV / 导出 JSON」，走 `aggregateLogsExportUrl()` 直接下载，e2e 断文件名 |
+| 两页共用筛选器 | `web/src/pages/plugins/LogFilters.tsx`；两页类名 / `aria-label` / URL 键 / `data-active` 写法逐项保留 |
+| 我在子代理之外补的 | openapi 登记 + 计数（221 ops / 181 paths）、两条 e2e 下载断言、README/engineering/audit 计数、本节 |

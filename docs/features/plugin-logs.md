@@ -545,6 +545,7 @@ FTS5 依然不划算：
 - `GET /api/plugins/{id}/logs?...&search=` 与 `GET /api/plugins/logs?...&search=`，两者共用
   `normalize_log_search()` 与 `like_pattern()`，响应都回显 `search` / `searchTruncated`；
 - CLI：`lumen plugin logs <id> --grep <text>`（追加在 `--before-id` 之后，`--grep` 缺省等于不筛）；
+- `GET /api/plugins/logs/export?...&format=csv|json` 把**同一套筛选**的结果导成附件（CSV：UTF-8 BOM + CRLF + RFC4180 转义；JSON：带 `exportedAt`/`filters`/`count`/`hasMore`）；页面上的「导出」按钮还没接，接的时候只调前端纯函数 `aggregateLogsExportUrl(format, options)` 拿 URL，交给 `window.location.assign()` 或 `<a download>`——不在前端 `fetch` 再拼 `Blob`，那是白拷贝一遍；
 - 页面：两个搜索框，同一个 `SEARCH_DEBOUNCE`（250ms）与同一套交互：
   - 聚合页 `/logs` 的筛选行最左边（`aria-label="按消息内容搜索"`），输入落进地址栏 `?q=`
     （`history.replaceState`，不堆历史），与 `?level=&range=&plugin=` 共存、`popstate` 时一起还原；
@@ -602,10 +603,11 @@ FTS5 依然不划算：
     `searchTruncated: true`、正好 200 字不算截断、`search` 与非法 `level` 同时出现仍报那条级别 400；
   - `like_scan_timing`（`#[ignore]`）：就是上面那张表的出数脚本，`cargo test -p lumen-store --release
     like_scan_timing -- --ignored --nocapture` 才会跑，常规测试不受它拖累。
-- 冒烟在「插件日志」段、`DELETE` 之前加五项：`?search=KV`（大小写不敏感 + `search` 回显 +
+- 冒烟在「插件日志」段、`DELETE` 之前加九项：`?search=KV`（大小写不敏感 + `search` 回显 +
   `searchTruncated: false` + `levels` 仍是全量）、`?search=%25`（`%` 按字面：`total == 0`）、
   聚合 `?search=` 只回匹配行且大小写等价、聚合 `plugins` 榜跟着搜索词收窄而 `levels` 与不带
   `search` 时逐字相同、`--grep 'kv 写入'` 命中 1 行而 `--grep '没有这段文字'` 一行不命中。
+  另四项是导出：缺省 CSV 的 `content-type` 含 `text/csv` 且正文以 UTF-8 BOM 开头、CSV 第一行是 `at,plugin,level,session,message`、`?format=json` 有 `exportedAt`/`count`/`hasMore`/`items` 且**没有** `levels`/`plugins` 视图、`?format=xml` 是 400 且 `code == "bad_request"`。
 
 ## 7. 已知边界
 
@@ -623,9 +625,18 @@ FTS5 依然不划算：
   这些行只在「全部会话」下出现；
 - **清空不可撤销**：日志不是账本，删掉不补写——所以界面走二次确认，接口本身不做软删；
 - **清空不按会话收窄**：`DELETE` 删的是整个插件的日志；界面上选中会话时确认框会明确提示这一点。
+- **导出上限 5000 行、而且不续传**：`GET /api/plugins/logs/export` 一次最多给 5000 行（`limit` 只能往小里给，超过按 5000），被截断时响应头带 `x-lumen-truncated: 1`；它给的是「当前筛选下最新的一批」快照，**不接 `beforeId`**（传了忽略），所以导不出完整历史、也不和页面的「加载更早」共享游标——要更早的档案得把 `since`/`until` 窗口挪过去再导一次。
 - **单卡与聚合页共用同一套搜索口径**：两个搜索框（聚合页 `aria-label="按消息内容搜索"`、
   插件详情页 `aria-label="按消息内容搜索插件日志"`）打的是同一个 `normalize_log_search()`；
   `levels`（聚合页四张卡、单卡级别下拉里的数字）**不吃** `search`，明细与聚合 `plugins` 榜**吃**——
   所以搜不到东西时计数仍在原处，页面据此把「这插件真没写过日志」与「都被筛掉了」分开说。
 - **搜索是 ASCII 折叠**：`LIKE` 只折叠 ASCII 的大小写，`Ä`/`ä`、`İ`/`i` 不折叠，中文没有大小写问题；
   要 Unicode 折叠就得换成 `LOWER(message) LIKE LOWER(?)`，代价是再也用不上任何索引。
+
+## 0.62.0：两个页面共用一套筛选器，日志可导出
+
+- `web/src/pages/plugins/LogFilters.tsx` 把「级别 chip / 级别下拉 / 时间窗 chip / 搜索框」抽成零件 + 复合件，
+  `/logs` 用复合件（带 `extra` 槽），插件详情页日志卡按原顺序用零件拼。**两页的类名、`aria-label`、URL 键
+  （`?q=` 与 `?logSearch=`）、`data-active` 写法都按现状保留**——这是一次「看起来毫无变化」的重构。
+- 导出：`GET /api/plugins/logs/export?format=csv|json`（同一套筛选、上限 5000、`x-lumen-truncated`、不接
+  `beforeId`），页面按钮在筛选条右侧的 `log-filters-extra` 槽里，走 `aggregateLogsExportUrl()` 直接下载。
