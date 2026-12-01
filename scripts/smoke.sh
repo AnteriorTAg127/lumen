@@ -1755,6 +1755,21 @@ WATCH_JSON_STATUS=$?
 set -e
 check "$WATCH_JSON_STATUS" "2" "CLI doctor --watch 与 --json 互斥（退出码 2）"
 
+# 安静模式：--only-changes 不打印「无变化」（没事的时候一个字都不刷），首轮整表照旧。
+set +e
+DOCTOR_ONLY=$(LUMEN_DATA_DIR="$DATA_DIR" "$BIN" doctor --watch --only-changes --watch-count 2 --interval 5 --data-dir "$DATA_DIR" 2>&1)
+ONLY_STATUS=$?
+set -e
+check "$ONLY_STATUS" "0" "CLI doctor --watch --only-changes --watch-count 2 正常退出（退出码 0）"
+check "$(printf '%s' "$DOCTOR_ONLY" | grep -c '无变化' || true)" "0" "CLI doctor --watch --only-changes 不打印「无变化」"
+check "$(printf '%s' "$DOCTOR_ONLY" | grep -c '体检 · ')" "1" "CLI doctor --watch --only-changes 首轮仍是整表"
+# --fail-only 与 --json 互斥：退出码 2，且在碰数据目录之前返回。
+set +e
+"$BIN" doctor --fail-only --json >/dev/null 2>&1
+FAIL_ONLY_JSON_STATUS=$?
+set -e
+check "$FAIL_ONLY_JSON_STATUS" "2" "CLI doctor --fail-only 与 --json 互斥（退出码 2）"
+
 
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
 [[ "$FAIL" -eq 0 ]]

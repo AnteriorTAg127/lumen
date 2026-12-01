@@ -39,6 +39,21 @@
 //! - 有变化：逐项 `↑/↓/± 标题：旧 → 新`（`↑` 变好、`↓` 变差、`±` 同级别但说明变了），
 //!   新增/消失项用 `+`/`-`，最后一行合计（见 [`diff_reports`] / [`Line`]）。
 //!
+//! # 两个「安静」开关（只改输出）
+//!
+//! `tail -f`、定时抓取、CI 日志里最烦的是「没事」也要占一行。两个开关都**只改打印**，
+//! 不动退出码，也**不动首轮整表**（首轮永远是整张表，否则人不知道基线长什么样）：
+//!
+//! - `--only-changes`：不打印「无变化」那一行；只在变坏（[`Line::Worse`]）、新增
+//!   warn/fail、消失的 ok 项时出声。一整轮只有变好时压成一行 `↑ 12:30:05 变好：N 项`
+//!   （加 `--verbose` 才逐项列）。
+//! - `--fail-only`：只打 fail 相关——变差**到 fail**、fail 项的说明变化、新增 fail、
+//!   fail 项消失；其余（含任何 `Better`）一律吞掉。两个开关同时给时它更严
+//!   （[`Filter::of`] 只看 `fail_only`）。
+//!
+//! 判据是一个纯函数 [`should_print`]，与渲染分开：[`diff_reports`] 照旧算出全部差异，
+//! 打不打由它逐行裁——所以「安静」不会悄悄改掉差异本身（合计行、退出码都还是全量的）。
+//!
 //! 出现 `fail` **不会**打断循环：退出码在最后一轮按 [`exit_code`] 取最坏值，循环继续到
 //! `--watch-count <n>` 用完（默认 0 = 无限）或用户 Ctrl-C。全程只用一次性打印行：
 //! 不做光标移动、不清屏、不加颜色，终端里和管道里读到的是同一份字节（每轮结束 flush
@@ -96,6 +111,22 @@ pub struct DoctorCli {
     /// 跑满 N 轮就退出（0 = 一直跑；只在 --watch 时有意义，给测试与 CI 用）
     #[arg(long, value_name = "N", default_value_t = 0)]
     pub watch_count: u64,
+
+    /// 只在变坏时出声：不打印「无变化」，只在变差、新增 warn/fail、消失的 ok 项时打印
+    ///
+    /// 一整轮只有变好时压成一行「变好：N 项」（加 --verbose 才逐项）。只配 --watch 用。
+    #[arg(long)]
+    pub only_changes: bool,
+
+    /// 只打 fail 相关：变差到 fail、fail 项说明变化、新增/消失的 fail 项，其它一律吞掉
+    ///
+    /// 与 --only-changes 同时给时这个更严。只配 --watch 用。
+    #[arg(long)]
+    pub fail_only: bool,
+
+    /// 把「变好」逐项列出（默认只报一行合计；只在 --watch --only-changes 时有意义）
+    #[arg(long)]
+    pub verbose: bool,
 }
 
 /// 默认监视间隔（秒）。
@@ -212,19 +243,97 @@ fn token_of(args: &DoctorCli) -> Option<String> {
 // 监视：--watch / --interval / --watch-count
 // ---------------------------------------------------------------------------
 
-/// 监视参数：间隔 + 轮数（`rounds = None` 表示无限，直到 Ctrl-C）。
+/// 监视参数：间隔 + 轮数（`rounds = None` 表示无限，直到 Ctrl-C）+ 输出过滤。
 #[derive(Debug, Clone, Copy)]
 struct Watch {
     /// 两轮之间睡多久。
     interval: Duration,
     /// 跑满这么多轮就退出；`None` = 一直跑。
     rounds: Option<u64>,
+    /// 这一轮只打哪些行（`--only-changes` / `--fail-only`）。
+    filter: Filter,
+    /// `--verbose`：只在 [`Filter::Changes`] 下改变输出（把「变好」逐项列出）。
+    verbose: bool,
+}
+
+/// 「之后每一轮打什么」的档位。只影响打印，不影响 [`diff_reports`] 的结果与退出码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    /// 默认：无变化一行，有变化逐项。
+    All,
+    /// `--only-changes`：不打印「无变化」；只在变坏/新增 warn·fail/消失的 ok 项时出声。
+    Changes,
+    /// `--fail-only`：只打 fail 相关，其余一律吞掉（比 [`Filter::Changes`] 更严）。
+    FailOnly,
+}
+
+impl Filter {
+    /// 两个开关同时给时取更严的那个：`--fail-only` 说话。
+    fn of(args: &DoctorCli) -> Self {
+        if args.fail_only {
+            Self::FailOnly
+        } else if args.only_changes {
+            Self::Changes
+        } else {
+            Self::All
+        }
+    }
+
+    /// 首轮末尾那句说明里的主语。措辞随档位变——否则开了 `--only-changes` 的人
+    /// 看着后面几十轮一个字都没有，会以为程序卡住了。
+    fn banner(self, verbose: bool) -> &'static str {
+        match (self, verbose) {
+            (Self::All, _) => "之后只打印变化",
+            (Self::Changes, false) => "之后只在变坏时打印，变好只报一行合计",
+            (Self::Changes, true) => "之后只在变坏时打印，变好逐项列出",
+            (Self::FailOnly, _) => "之后只打 fail 相关",
+        }
+    }
+}
+
+/// 这一行在该档位下要不要打出来。**纯函数**：只看行本身，不看报告、不看时间、不看终端。
+///
+/// 三档的边界（与 `docs/API.md` 的语义表一一对应）：
+///
+/// - `All`：全打——不加这两个开关时，每一轮的字节与加开关之前逐字相同。
+/// - `Changes`：变坏全打；新增只放 warn/fail；消失只放 ok（少了一项 ok = 覆盖面缩水，
+///   多了一项 ok 没什么可担心的）；`Better` / `Changed` 都不打——整轮只有变好时由
+///   [`round_text`] 压成一行合计。
+/// - `FailOnly`：行的等级是 fail 才算数（变差到 fail、fail 项改说明、新增 fail、
+///   fail 项消失）。fail 变好（`Better`）是静默的——它盯的是「现在有没有 fail」，
+///   不是「fail 什么时候好的」。
+fn should_print(line: &Line, filter: Filter) -> bool {
+    match filter {
+        Filter::All => true,
+        Filter::Changes => match line {
+            Line::Worse(_) => true,
+            Line::Added { level, .. } => *level != Level::Ok,
+            Line::Removed { level, .. } => *level == Level::Ok,
+            Line::Better(_) | Line::Changed(_) => false,
+        },
+        Filter::FailOnly => match line {
+            Line::Worse(change) | Line::Changed(change) => change.level == Level::Fail,
+            Line::Added { level, .. } | Line::Removed { level, .. } => *level == Level::Fail,
+            Line::Better(_) => false,
+        },
+    }
 }
 
 /// 只决定「要不要看、怎么看法」。互斥与范围都在碰数据目录之前判掉（退出码 2）。
 fn watch_settings(args: &DoctorCli) -> Result<Option<Watch>, String> {
     if !args.watch {
-        // 这两个参数单独出现时没有任何作用：与其静默忽略，不如说清它们属于 --watch。
+        // 三个参数单独出现时没有任何作用：与其静默忽略，不如说清它们属于 --watch。
+        if args.only_changes || args.fail_only {
+            let name = quiet_flag(args);
+            if args.json {
+                return Err(format!(
+                    "{name} 与 --json 互斥：它只裁 --watch 的人读输出，JSON 里没有「无变化」那一行可省"
+                ));
+            }
+            return Err(format!(
+                "{name} 只配 --watch 用：没有 --watch 就只跑一轮，没有「之后」可过滤"
+            ));
+        }
         if args.watch_count > 0 {
             return Err("--watch-count 只配 --watch 用：没有 --watch 就只跑一轮".to_string());
         }
@@ -258,7 +367,18 @@ fn watch_settings(args: &DoctorCli) -> Result<Option<Watch>, String> {
     Ok(Some(Watch {
         interval: Duration::from_secs(args.interval),
         rounds: (args.watch_count > 0).then_some(args.watch_count),
+        filter: Filter::of(args),
+        verbose: args.verbose,
     }))
+}
+
+/// 报错文案要点名**用户真给了哪个**开关；两个都给就说全，别让人猜是哪个冲突了。
+fn quiet_flag(args: &DoctorCli) -> &'static str {
+    match (args.only_changes, args.fail_only) {
+        (true, true) => "--only-changes / --fail-only",
+        (_, true) => "--fail-only",
+        _ => "--only-changes",
+    }
 }
 
 /// 一轮的产物：报告 + 人读表 `来源：` 后面那半句。
@@ -277,7 +397,8 @@ fn collect(mode: &Mode, data_dir: &Option<PathBuf>) -> Result<(Report, String), 
     }
 }
 
-/// 监视循环：首轮整表，之后只打差异。返回期间见过的最坏退出码。
+/// 监视循环：首轮整表，之后只打差异（再按 `--only-changes` / `--fail-only` 过一遍）。
+/// 返回期间见过的最坏退出码——**过滤不参与**，再安静的一轮该 1 还是 1。
 ///
 /// 单轮失败（库打不开、远程连不上）**不中止**：打一行错误，下一轮接着看。
 /// 同一句错误连续出现只打一行，免得管道里每 30 秒刷一遍同样的三行。
@@ -293,16 +414,9 @@ fn run_watch(mode: &Mode, data_dir: Option<PathBuf>, watch: Watch) -> i32 {
             Ok((report, source)) => {
                 previous_error = None;
                 let text = match &previous {
-                    // 首轮：整表 + 一句「之后只打印变化」——后面每一轮都只有一两行。
-                    None => {
-                        let mut text = render(&report, &source);
-                        text.push_str(&format!(
-                            "之后只打印变化（每 {} 秒；Ctrl-C 停）\n",
-                            watch.interval.as_secs()
-                        ));
-                        text
-                    }
-                    Some(old) => round_text(old, &report),
+                    // 首轮：整表 + 一句「之后怎么打」——过滤开关在这里**不起作用**。
+                    None => opening_text(&report, &source, watch),
+                    Some(old) => round_text(old, &report, watch),
                 };
                 emit(&text);
                 code = code.max(exit_code(&report));
@@ -334,16 +448,75 @@ fn emit(text: &str) {
     let _ = std::io::Write::flush(&mut std::io::stdout());
 }
 
-/// 之后每一轮的人读文本：无变化一行，有变化逐项 + 合计。
-fn round_text(previous: &Report, next: &Report) -> String {
+/// 首轮：整张表 + 一句「之后怎么打」。**永远整表**——安静模式也不动这一轮，否则人
+/// 不知道基线长什么样（`--only-changes` 的第一轮要是也安静，屏幕上一个字都没有）。
+fn opening_text(report: &Report, source: &str, watch: Watch) -> String {
+    let mut text = render(report, source);
+    text.push_str(&format!(
+        "{}（每 {} 秒；Ctrl-C 停）\n",
+        watch.filter.banner(watch.verbose),
+        watch.interval.as_secs()
+    ));
+    text
+}
+
+/// 之后每一轮的人读文本：先按 [`should_print`] 裁掉这一档不看的行为，再决定用哪种说法。
+///
+/// 四种结局：
+///
+/// - 一行都没有 → 默认档打「无变化」，两个安静档**一个字都不打**；
+/// - 有够格的行 → 逐项 + 合计；
+/// - 没有够格的行、但整轮有变好（`--only-changes`）→ 压成一行 `↑ 12:30:05 变好：N 项`
+///   （`--verbose` 才逐项 + 合计）；
+/// - 其余（`--fail-only` 全被吞）→ 静默。
+fn round_text(previous: &Report, next: &Report, watch: Watch) -> String {
     let time = clock();
     let lines = diff_reports(previous, next);
-    let mut out = String::new();
     if lines.is_empty() {
-        out.push_str(&format!("… {} 无变化（{}）\n", time, counts(&next.summary)));
-        return out;
+        return match watch.filter {
+            Filter::All => format!("… {} 无变化（{}）\n", time, counts(&next.summary)),
+            Filter::Changes | Filter::FailOnly => String::new(),
+        };
     }
-    for line in &lines {
+    let shown: Vec<&Line> = lines
+        .iter()
+        .filter(|line| should_print(line, watch.filter))
+        .collect();
+    if shown.is_empty() {
+        return better_summary(&lines, &time, watch, next);
+    }
+    let mut out = String::new();
+    for line in shown {
+        out.push_str(&line.render());
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "合计：{}（{}）\n",
+        counts(&next.summary),
+        verdict(next)
+    ));
+    out
+}
+
+/// 一条都不用打、但整轮在变好时的那一行。只有 `--only-changes` 会说话：
+/// 否则「我修好了」这件事在屏幕上等于没发生；`--fail-only` 不管变好，静默。
+fn better_summary(lines: &[Line], time: &str, watch: Watch, next: &Report) -> String {
+    if watch.filter != Filter::Changes {
+        return String::new();
+    }
+    let better: Vec<&Line> = lines
+        .iter()
+        .filter(|line| matches!(line, Line::Better(_)))
+        .collect();
+    if better.is_empty() {
+        return String::new();
+    }
+    if !watch.verbose {
+        // 不逐项：一行就够，管道里也不刷屏。
+        return format!("↑ {} 变好：{} 项\n", time, better.len());
+    }
+    let mut out = String::new();
+    for line in better {
         out.push_str(&line.render());
         out.push('\n');
     }
@@ -410,6 +583,9 @@ struct Change {
     before_title: Option<String>,
     before: String,
     after: String,
+    /// **这一轮**（之后）的等级：`--fail-only` 靠它判「是不是 fail 相关」，
+    /// `--only-changes` 不看它（变坏全打）。
+    level: Level,
 }
 
 impl Line {
@@ -488,6 +664,7 @@ fn diff_reports(previous: &Report, next: &Report) -> Vec<Line> {
             before_title: (old.title != check.title).then(|| old.title.to_string()),
             before: old.detail.clone(),
             after: check.detail.clone(),
+            level: check.level,
         };
         let line = match rank(check.level).cmp(&rank(old.level)) {
             std::cmp::Ordering::Less => Line::Better(change),
@@ -1149,5 +1326,239 @@ mod tests {
         );
         assert_eq!(outcome.code, 0, "只有 warn 也算过");
         handle.join().expect("假服务器线程正常结束");
+    }
+
+    // -----------------------------------------------------------------------
+    // --only-changes / --fail-only：只改打印，不改差异、不改退出码、不改首轮
+    // -----------------------------------------------------------------------
+
+    /// 造一条 `↑/↓/±` 用的前后对照；`level` 是**这一轮**的等级。
+    fn change(title: &str, before: &str, after: &str, level: Level) -> Change {
+        Change {
+            title: title.to_string(),
+            before_title: None,
+            before: before.to_string(),
+            after: after.to_string(),
+            level,
+        }
+    }
+
+    /// 只关心「打不打」时，间隔与轮数随便给。
+    fn watch_with(filter: Filter, verbose: bool) -> Watch {
+        Watch {
+            interval: Duration::from_secs(5),
+            rounds: Some(1),
+            filter,
+            verbose,
+        }
+    }
+
+    #[test]
+    fn only_changes_keeps_regressions_and_new_warnings() {
+        let worse = Line::Worse(change(
+            "数据库",
+            "quick_check 通过",
+            "quick_check 报错",
+            Level::Fail,
+        ));
+        let added_warn = Line::Added {
+            level: Level::Warn,
+            title: "备份".to_string(),
+            detail: "没做过备份".to_string(),
+        };
+        let removed_ok = Line::Removed {
+            level: Level::Ok,
+            title: "磁盘".to_string(),
+            detail: "1 GiB".to_string(),
+        };
+        for line in [&worse, &added_warn, &removed_ok] {
+            assert!(
+                should_print(line, Filter::Changes),
+                "--only-changes 应当放过 {}",
+                line.render()
+            );
+        }
+
+        // 反方向一律安静：变好、同级别换说明、新增 ok、消失的 warn。
+        let better = Line::Better(change("备份", "没做过备份", "3 小时前的备份", Level::Ok));
+        let changed_ok = Line::Changed(change("实例锁", "心跳 3 秒前", "心跳 8 秒前", Level::Ok));
+        let added_ok = Line::Added {
+            level: Level::Ok,
+            title: "磁盘".to_string(),
+            detail: "1 GiB".to_string(),
+        };
+        let removed_warn = Line::Removed {
+            level: Level::Warn,
+            title: "备份".to_string(),
+            detail: "7 天前的".to_string(),
+        };
+        for line in [&better, &changed_ok, &added_ok, &removed_warn] {
+            assert!(
+                !should_print(line, Filter::Changes),
+                "--only-changes 不该打印 {}",
+                line.render()
+            );
+        }
+    }
+
+    #[test]
+    fn only_changes_silences_an_unchanged_round() {
+        let previous = report_of(vec![check("disk", "磁盘", Level::Ok, "1 GiB")]);
+        let next = report_of(vec![check("disk", "磁盘", Level::Ok, "1 GiB")]);
+
+        // 默认档还是那句「无变化」；安静档一个字都不打。
+        assert!(
+            round_text(&previous, &next, watch_with(Filter::All, false)).contains("无变化"),
+            "默认档应当照旧打无变化"
+        );
+        assert_eq!(
+            round_text(&previous, &next, watch_with(Filter::Changes, false)),
+            "",
+            "--only-changes 下无变化应当完全静默"
+        );
+        assert_eq!(
+            round_text(&previous, &next, watch_with(Filter::FailOnly, false)),
+            "",
+            "--fail-only 下无变化应当完全静默"
+        );
+    }
+
+    #[test]
+    fn only_changes_squeezes_an_all_better_round_into_one_line() {
+        let previous = report_of(vec![
+            check("backup", "备份", Level::Warn, "没做过备份"),
+            check("disk", "磁盘", Level::Warn, "剩余 3%"),
+        ]);
+        let next = report_of(vec![
+            check("backup", "备份", Level::Ok, "3 小时前的备份"),
+            check("disk", "磁盘", Level::Ok, "剩余 61%"),
+        ]);
+
+        // 两行都能被 `should_print` 否掉，于是这一轮只剩一行合计。
+        assert!(!should_print(
+            &diff_reports(&previous, &next)[0],
+            Filter::Changes
+        ));
+        let text = round_text(&previous, &next, watch_with(Filter::Changes, false));
+        assert!(text.starts_with("↑ "), "{text}");
+        assert!(text.ends_with(" 变好：2 项\n"), "{text}");
+        assert_eq!(text.lines().count(), 1, "合计那一行不许逐项：{text}");
+
+        // `--verbose` 才逐项：两行 `↑` + 合计。
+        let text = round_text(&previous, &next, watch_with(Filter::Changes, true));
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(
+            text.contains("↑ 备份：没做过备份 → 3 小时前的备份"),
+            "{text}"
+        );
+        assert!(text.contains("合计：ok 2 · warn 0（一切正常）"), "{text}");
+    }
+
+    #[test]
+    fn fail_only_keeps_only_fail_lines() {
+        let worse_to_fail = Line::Worse(change(
+            "数据库",
+            "quick_check 通过",
+            "quick_check 报错",
+            Level::Fail,
+        ));
+        let worse_to_warn = Line::Worse(change("备份", "3 小时前", "7 天前", Level::Warn));
+        let changed_fail = Line::Changed(change("数据库", "报错 A", "报错 B", Level::Fail));
+        let changed_ok = Line::Changed(change("实例锁", "心跳 3 秒前", "心跳 8 秒前", Level::Ok));
+        let better = Line::Better(change("数据库", "报错", "通过", Level::Ok));
+        let added_fail = Line::Added {
+            level: Level::Fail,
+            title: "数据库".to_string(),
+            detail: "打不开".to_string(),
+        };
+        let removed_fail = Line::Removed {
+            level: Level::Fail,
+            title: "数据库".to_string(),
+            detail: "打不开".to_string(),
+        };
+
+        for line in [&worse_to_fail, &changed_fail, &added_fail, &removed_fail] {
+            assert!(
+                should_print(line, Filter::FailOnly),
+                "--fail-only 应当放过 {}",
+                line.render()
+            );
+        }
+        for line in [&worse_to_warn, &changed_ok, &better] {
+            assert!(
+                !should_print(line, Filter::FailOnly),
+                "--fail-only 不该打印 {}",
+                line.render()
+            );
+        }
+        // 同一行在两档下的分歧：warn 级变差，`--only-changes` 报，`--fail-only` 吞。
+        assert!(should_print(&worse_to_warn, Filter::Changes));
+        assert!(!should_print(&worse_to_warn, Filter::FailOnly));
+    }
+
+    #[test]
+    fn both_flags_take_the_stricter_one() {
+        let args = parse(&["--watch", "--only-changes", "--fail-only"]);
+        assert_eq!(Filter::of(&args), Filter::FailOnly);
+        let watch = watch_settings(&args).unwrap().expect("应当进入监视");
+        assert_eq!(watch.filter, Filter::FailOnly);
+        assert!(!watch.verbose, "没给 --verbose 就不该逐项");
+
+        // 只给一个时各归各的。
+        assert_eq!(
+            Filter::of(&parse(&["--watch", "--only-changes"])),
+            Filter::Changes
+        );
+        assert_eq!(Filter::of(&parse(&["--watch"])), Filter::All);
+    }
+
+    #[test]
+    fn quiet_flags_need_watch_and_shy_of_json() {
+        // 没有 --watch 就没有「之后」可过滤：退出码 2，且在碰数据目录之前。
+        assert_eq!(run(parse(&["--only-changes"]), None), 2);
+        assert_eq!(run(parse(&["--fail-only"]), None), 2);
+        // 与 --json 互斥（哪怕没给 --watch，也要点名是哪个开关冲突了）。
+        for argv in [
+            vec!["--fail-only", "--json"],
+            vec!["--only-changes", "--json"],
+            vec!["--watch", "--fail-only", "--json"],
+        ] {
+            let message = watch_settings(&parse(&argv)).unwrap_err();
+            assert!(
+                message.contains("--json"),
+                "{argv:?} 的文案要点名 --json：{message}"
+            );
+            assert_eq!(run(parse(&argv), None), 2, "{argv:?} 应当退出码 2");
+        }
+        // 与 --fix 互斥沿用现有规则。
+        assert_eq!(run(parse(&["--watch", "--only-changes", "--fix"]), None), 2);
+        assert_eq!(
+            run(parse(&["--watch", "--fail-only", "--dry-run"]), None),
+            2
+        );
+    }
+
+    #[test]
+    fn first_round_is_always_the_full_table() {
+        let report = report_of(vec![check("disk", "磁盘", Level::Ok, "1 GiB")]);
+        for (filter, banner) in [
+            (Filter::Changes, "之后只在变坏时打印"),
+            (Filter::FailOnly, "之后只打 fail 相关"),
+            (Filter::All, "之后只打印变化"),
+        ] {
+            let text = opening_text(&report, "/tmp/data（本机）", watch_with(filter, false));
+            assert!(
+                text.contains("[ok]   磁盘 — 1 GiB"),
+                "{filter:?} 不该吞掉首轮的整表：{text}"
+            );
+            assert!(
+                text.contains("合计：ok 1 · warn 0 · fail 0"),
+                "{filter:?} 首轮合计要照旧：{text}"
+            );
+            assert!(
+                text.contains(banner) && text.contains("（每 5 秒；Ctrl-C 停）"),
+                "{filter:?} 的收尾句要说清之后怎么打：{text}"
+            );
+        }
     }
 }
