@@ -1,6 +1,7 @@
 //! 存储层端到端测试：会话 / 消息 / 上下文块 / 记忆 / 用量 / 待办 / 分支。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lumen_core::models::{
@@ -8,13 +9,24 @@ use lumen_core::models::{
 };
 use lumen_store::Store;
 
+/// 同一进程里的并行用例也会走到这里。Windows 的系统时钟粒度是 15 ms 级，
+/// 两次 `SystemTime::now()` 很容易拿到同一串纳秒值——目录一样、两个 Store 打同一份
+/// 数据库，第二个在 `PRAGMA journal_mode = WAL` 上直接吃 SQLITE_LOCKED
+/// （"database is locked"，忙等超时对它无效）。所以再串一个进程内自增号。
+static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+
 fn temp_db() -> (PathBuf, Store) {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir =
-        std::env::temp_dir().join(format!("lumen-store-test-{}-{}", std::process::id(), nanos));
+    let serial = NEXT_DB.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "lumen-store-test-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        serial
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("lumen.db");
     let store = Store::open(&db).expect("open store");
