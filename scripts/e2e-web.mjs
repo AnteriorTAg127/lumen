@@ -1075,12 +1075,139 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         'kpis=' + kpis.length + ' · 可见=' + visibleKpis.length);
       return { checks };
     })()`,
+    // 交互部分（真鼠标）：窄屏列表得真的能换轨迹才算「点得通」。种子只造了一轮，条数按实测走：
+    // ≥2 条 → 点第二条（data-active 换人 + board 换 id + 地址栏 trace= 同步）；=1 条 → 断言没有可切换的
+    // 第二项，且点第一条仍然进详情。两条分支都写成断言，不按假设写死。
+    // 证据链刻意用三件套：data-active（点了哪一行）· .trace-id code 里的**全 id**（board 换没换）·
+    // location.search（selectTrace 的 history.replaceState 真的写进去了）。列表项脚部的 code 只有 12 位
+    // 前缀，只配做前缀比对，不能当全 id 用。
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const branchName = '轨迹列表条数决定分支：只有 1 条时不渲染可切换的第二项，≥2 条才走「点第二条」';
+      const switchName = '真鼠标点目标轨迹后详情跟着换（data-active 只剩它 · .trace-board 还在 · 地址栏 ?trace= 是它的全 id）';
+      const layoutName = '切换轨迹后窄屏布局没塌（列表与工作台仍纵向堆叠 · 没有横向溢出 · KPI 卡还在）';
+
+      // 幂等闸门 window.__e2eTracesNarrowSwitch：stage 从 listed → clicked 只走一次，重复调用不会重复点。
+      const list = await evaluate(cdp, `(() => {
+        const memory = window.__e2eTracesNarrowSwitch || (window.__e2eTracesNarrowSwitch = { stage: 'listed' });
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const items = [...document.querySelectorAll('.traces-list .traces-item')];
+        return {
+          stage: memory.stage,
+          search: location.search || '',
+          empty: clean(document.querySelector('.traces-list .traces-empty')),
+          rows: items.map((node, index) => ({
+            index,
+            code: clean(node.querySelector('code')),
+            active: node.getAttribute('data-active') === 'true',
+            status: node.getAttribute('data-status') || '',
+          })),
+        };
+      })()`);
+      const rows = (list && list.rows) || [];
+      const count = rows.length;
+      const twoPlus = count >= 2;
+      const targetIndex = twoPlus ? 1 : 0;
+      add(branchName,
+        twoPlus ? count >= 2 : count === 1,
+        '列表 ' + count + ' 条 · 分支=' + (twoPlus ? '多条：点第 2 条' : count === 1 ? '单条：断言没有第二项、点第 1 条' : '空列表')
+          + ' · 行=' + (rows.map(row => row.code + (row.active ? '*' : '') + '/' + row.status).join(' ') || '无')
+          + ' · 空态=' + (list ? list.empty || '无' : '—')
+          + ' · search=' + (list ? list.search || '（空）' : '—'));
+      if (!count) {
+        add(switchName, false, '列表里没有 .traces-item，没得点');
+        add(layoutName, false, '没有走到切换');
+        return checks;
+      }
+
+      const spot = await evaluate(cdp, `(() => {
+        const memory = window.__e2eTracesNarrowSwitch || (window.__e2eTracesNarrowSwitch = { stage: 'listed' });
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const items = [...document.querySelectorAll('.traces-list .traces-item')];
+        const node = items[${targetIndex}];
+        if (!node) return { missing: '没有第 ' + (${targetIndex} + 1) + ' 条轨迹项' };
+        node.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = node.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        const inside = !!hit && (hit === node || node.contains(hit));
+        if (inside && memory.stage === 'listed') memory.stage = 'clicked';
+        return {
+          x, y, inside, code: clean(node.querySelector('code')), stage: memory.stage,
+          hit: hit ? String(hit.className || hit.tagName) : '',
+        };
+      })()`);
+      if (spot && spot.missing) {
+        add(switchName, false, spot.missing);
+        add(layoutName, false, '没有走到切换');
+        return checks;
+      }
+      if (!spot.inside) {
+        add(switchName, false, '命中点被别的元素挡住（' + spot.hit + '），没有派发鼠标事件');
+      } else {
+        await dispatchRealClick(cdp, spot.x, spot.y);
+      }
+      const switched = await pollChecks(cdp, `(() => {
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const items = [...document.querySelectorAll('.traces-list .traces-item')];
+        const active = items.map((node, index) => node.getAttribute('data-active') === 'true' ? index : -1).filter(index => index >= 0);
+        const board = document.querySelector('.traces-workbench .trace-board');
+        const boardId = board ? clean(board.querySelector('.trace-id code')) : '';
+        const code = items[${targetIndex}] ? clean(items[${targetIndex}].querySelector('code')) : '';
+        const prefixOk = !!boardId && !!code && boardId.slice(0, code.length) === code;
+        const trace = new URLSearchParams(location.search).get('trace') || '';
+        const session = new URLSearchParams(location.search).get('session') || '';
+        return { checks: [{
+          name: ${JSON.stringify(switchName)},
+          pass: active.length === 1 && active[0] === ${targetIndex} && !!board && !!board.getAttribute('data-status')
+            && !!boardId && trace === boardId && prefixOk && !!session,
+          detail: '点了第 ' + (${targetIndex} + 1) + ' 条（code=' + code + '）→ data-active 索引 [' + active.join(',') + ']'
+            + ' · board=' + (board ? '有（data-status=' + board.getAttribute('data-status') + '）' : '无')
+            + ' · board 全 id=' + (boardId || '—') + ' · 前缀一致=' + (prefixOk ? '是' : '否')
+            + ' · 地址栏 trace=' + (trace || '（无）') + ' · session 参数=' + (session ? '有' : '无')
+            + ' · search=' + (location.search || '（空）')
+            + (${JSON.stringify(twoPlus)} ? '' : ' · 单条分支：没有第二项可切，点它仍进详情'),
+        }]};
+      })()`, 8000);
+      if (switched.checks.length) checks.push(...switched.checks);
+      else add(switchName, false, '8 秒内没有读到切换断言结果');
+
+      const layout = await evaluate(cdp, `(() => {
+        const list = document.querySelector('.traces-list');
+        const bench = document.querySelector('.traces-workbench');
+        const board = document.querySelector('.traces-workbench .trace-board');
+        const doc = document.documentElement;
+        const lb = list ? list.getBoundingClientRect() : null;
+        const bb = bench ? bench.getBoundingClientRect() : null;
+        return {
+          stacking: !!lb && !!bb && bb.top >= lb.bottom - 4,
+          listBottom: lb ? Math.round(lb.bottom) : 0,
+          benchTop: bb ? Math.round(bb.top) : 0,
+          overflow: doc.scrollWidth <= window.innerWidth + 2,
+          scrollWidth: doc.scrollWidth,
+          innerWidth: window.innerWidth,
+          board: !!board,
+          status: board ? (board.getAttribute('data-status') || '') : '',
+          kpis: document.querySelectorAll('.traces-workbench .trace-kpi').length,
+        };
+      })()`);
+      add(layoutName,
+        !!layout && layout.stacking && layout.overflow && layout.board && layout.kpis >= 6,
+        layout
+          ? 'list.bottom=' + layout.listBottom + ' · workbench.top=' + layout.benchTop + ' · 堆叠=' + (layout.stacking ? '是' : '否')
+            + ' · scrollWidth/innerWidth=' + layout.scrollWidth + '/' + layout.innerWidth
+            + ' · board=' + (layout.board ? '有（data-status=' + layout.status + '）' : '无') + ' · kpi=' + layout.kpis
+          : '布局快照读取失败');
+      return checks;
+    },
   },
   {
     // 审批日志页窄屏（390×844）：顶部五张 KPI 卡（1100px 断点先降 3 列、860px 再降 2 列），
     // 下面才是筛选区与账本。这里量四件事：无横向溢出、概览卡可见、时间范围 chip ≥ 3 且真的能切、
     // 「只看被拒绝」点下去列表区还行（并且列表头真的写上「只看拒绝」，不是只翻了个 aria）。
-    // 不碰导出按钮：它正被另一个子代理改成诊断包，这一组故意对它零断言，免得撞上半成品。
+    // 导出按钮、菜单、以及「切范围之后 since 还在」这三件事放在 after 里用真鼠标做（见下面注释）。
     key: 'audit-narrow',
     path: '/audit',
     title: '审批日志页 · 窄屏（390×844）',
@@ -1149,11 +1276,270 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           + ' · 错误条=' + (error ? JSON.stringify(error.slice(0, 60)) : '无'));
       return { checks };
     })()`,
+    // 交互部分（真鼠标）：导出菜单开 → JSON / CSV 两项都在视口内 → 点空白处（实测这页没有 outside-click
+    // 监听，菜单不会自己收，所以收起只认「再点触发按钮」这条真路径，空白点击的结果如实写进 detail）→
+    // 再真点一个非「全部」的范围 chip（since 必须被重写成新值）→ 再真点「只看被拒绝」，since 仍在
+    // （0.51.0 那个「旧闭包把 since 抹掉」的 bug，就在这里一直钉住）。
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const openName = '真鼠标点「导出」→ .audit-export-menu 展开（role=menu · JSON / CSV 两项都在 DOM 里且 elementFromPoint 命中自己 · aria-expanded=true · 右边缘不出视口）';
+      // 这条钉住 0.52.0 修掉的一个真 bug：`.audit-export-menu` 原来是 `position:absolute; right:0`
+      // + `min-width:214px`，而 `.audit-export` 只有按钮那么宽、390 宽时又被页头排到最左边，
+      // 于是菜单左边缘被顶到视口外（实测 left=−90px，JSON / CSV 文字被切掉），文档 scrollWidth
+      // 仍是 390、也没有横向滚动可救。0.52.0 给 ≤620px 加了 `right:auto; left:0` 并夹住
+      // `max-width: calc(100vw - 24px)`，所以现在断言的是「完全在视口内」而不是「溢出多少」。
+      const menuInViewName = '导出菜单在 390×844 下完全落在视口内（left ≥ −1 且 right ≤ 视口宽 + 1，无横向切字）';
+      const closeName = '点空白处 / 再点一次「导出」之后菜单收起（菜单节点消失 · aria-expanded=false）';
+      const chipName = '真鼠标点一个非「全部」的时间范围 chip → 它变选中且地址栏 since 被重写成新值';
+      const denyName = '再真点「只看被拒绝」→ 地址栏 since 仍在（0.51.0 旧闭包抹掉 since 的回归钉）';
+
+      // 幂等闸门 window.__e2eAuditMenu：opened → blank → closed 只走一遍（重复调用不会把菜单又点开）。
+      const trigger = await evaluate(cdp, `(() => {
+        const memory = window.__e2eAuditMenu || (window.__e2eAuditMenu = { stage: 'idle' });
+        const button = document.querySelector('.audit-export .audit-export-trigger');
+        if (!button) return { missing: '没有 .audit-export .audit-export-trigger', stage: memory.stage };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        const inside = !!hit && (hit === button || button.contains(hit));
+        const menu = !!document.querySelector('.audit-export-menu');
+        const go = inside && !menu && memory.stage === 'idle';
+        if (go) memory.stage = 'opened';
+        return {
+          x, y, inside, go, menu, stage: memory.stage,
+          expanded: button.getAttribute('aria-expanded'),
+          label: (button.textContent || '').replace(/\\s+/g, ' ').trim(),
+          hit: hit ? String(hit.className || hit.tagName) : '',
+        };
+      })()`);
+      if (trigger && trigger.missing) {
+        add(openName, false, trigger.missing);
+        add(menuInViewName, false, '没有菜单可量位置');
+        add(closeName, false, '没有菜单可收');
+        add(chipName, false, '没有走到范围 chip');
+        add(denyName, false, '没有走到「只看被拒绝」');
+        return checks;
+      }
+      if (trigger.go) await dispatchRealClick(cdp, trigger.x, trigger.y);
+
+      const menu = await pollChecks(cdp, `(() => {
+        const node = document.querySelector('.audit-export-menu');
+        const button = document.querySelector('.audit-export-trigger');
+        const items = node ? [...node.querySelectorAll('[role="menuitem"]')] : [];
+        const rows = items.map(item => {
+          const r = item.getBoundingClientRect();
+          const x = Math.round(r.x + r.width / 2);
+          const y = Math.round(r.y + r.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          return {
+            text: ((item.textContent || '') || '').replace(/\\s+/g, ' ').trim(),
+            rect: Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + '×' + Math.round(r.height),
+            inView: r.width > 0 && r.height > 0 && r.top >= -1 && r.bottom <= window.innerHeight + 2
+              && r.left >= -1 && r.right <= window.innerWidth + 2,
+            hitSelf: !!hit && (hit === item || item.contains(hit)),
+            hit: hit ? String(hit.className || hit.tagName) : '',
+          };
+        });
+        const rect = node ? node.getBoundingClientRect() : null;
+        const expanded = button ? button.getAttribute('aria-expanded') : '无按钮';
+        const overflow = rect ? Math.max(0, Math.round(-rect.left)) : 0;
+        return { checks: [{
+          name: ${JSON.stringify(openName)},
+          pass: !!node && node.getAttribute('role') === 'menu' && rows.length === 2
+            && rows[0].text.startsWith('JSON') && rows[1].text.startsWith('CSV')
+            && rows.every(row => row.hitSelf)
+            && !!rect && rect.width > 0 && rect.height > 0
+            && rect.right <= window.innerWidth + 1 && rect.top >= -1
+            && expanded === 'true',
+          detail: '菜单=' + (node ? '有（' + rows.length + ' 项）' : '无')
+            + ' · ' + rows.map(row => row.text.split(' ')[0] + '=' + row.rect + (row.inView ? ' 在视口' : ' 出视口')
+              + (row.hitSelf ? '·命中' : '·命中' + row.hit)).join(' | ')
+            + ' · 菜单 rect=' + (rect ? Math.round(rect.left) + ',' + Math.round(rect.top) + ' ' + Math.round(rect.width) + '×' + Math.round(rect.height) : '—')
+            + ' · 视口=' + window.innerWidth + '×' + window.innerHeight
+            + ' · aria-expanded=' + expanded
+            + ' · 点=' + ${JSON.stringify(trigger.go ? trigger.x + ',' + trigger.y : '没派发（命中被挡：' + trigger.hit + '）')},
+        }, {
+          name: ${JSON.stringify(menuInViewName)},
+          pass: !!rect && rect.left >= -1 && rect.right <= window.innerWidth + 1
+            && rect.width >= 160,
+          detail: 'left=' + (rect ? Math.round(rect.left) : '—') + ' · right=' + (rect ? Math.round(rect.right) : '—')
+            + ' · 宽=' + (rect ? Math.round(rect.width) : '—') + 'px'
+            + ' · 视口=' + window.innerWidth + '×' + window.innerHeight
+            + ' · 文档 scrollWidth=' + document.documentElement.scrollWidth
+            + ' · 左溢出=' + overflow + 'px',
+        }]};
+      })()`, 6000);
+      if (menu.checks.length) checks.push(...menu.checks);
+      else {
+        add(openName, false, '6 秒内没有读到菜单断言结果');
+        add(menuInViewName, false, '6 秒内没有读到菜单位置实测值');
+      }
+
+      // 空白点击：挑 hero 里不带任何 handler 的文字（点它等于点空白），先如实记下菜单收没收。
+      const blank = await evaluate(cdp, `(() => {
+        const memory = window.__e2eAuditMenu || (window.__e2eAuditMenu = { stage: 'opened' });
+        for (const selector of ['.audit-hero h1', '.audit-hero p', '.audit-kicker']) {
+          const node = document.querySelector(selector);
+          if (!node) continue;
+          const rect = node.getBoundingClientRect();
+          if (rect.width < 8 || rect.height < 8) continue;
+          const x = Math.round(rect.x + Math.min(rect.width / 2, 40));
+          const y = Math.round(rect.y + rect.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          if (!hit || hit.closest('.audit-export') || hit.closest('[role="menu"]')) continue;
+          if (memory.stage === 'opened') memory.stage = 'blank';
+          return { x, y, selector, inside: true, hit: String(hit.className || hit.tagName) };
+        }
+        return { missing: '找不到不在菜单上的空白点' };
+      })()`);
+      let blankKept = null;
+      let closedByToggle = false;
+      if (blank && blank.x !== undefined) {
+        await dispatchRealClick(cdp, blank.x, blank.y);
+        await sleep(400);
+        blankKept = await evaluate(cdp, `!!document.querySelector('.audit-export-menu')`);
+      }
+      // 菜单还开着就走「再点触发按钮」这条真路径收掉；已经收了就不再多点一下（多点会又把它打开）。
+      if (blankKept) {
+        const again = await evaluate(cdp, `(() => {
+          const button = document.querySelector('.audit-export-trigger');
+          if (!button) return null;
+          button.scrollIntoView({ block: 'center', inline: 'nearest' });
+          const rect = button.getBoundingClientRect();
+          const x = Math.round(rect.x + rect.width / 2);
+          const y = Math.round(rect.y + rect.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          return { x, y, inside: !!hit && (hit === button || button.contains(hit)), hit: hit ? String(hit.className || hit.tagName) : '' };
+        })()`);
+        if (again && again.inside) {
+          await dispatchRealClick(cdp, again.x, again.y);
+          closedByToggle = true;
+        }
+      }
+      const closed = await pollChecks(cdp, `(() => {
+        const node = document.querySelector('.audit-export-menu');
+        const button = document.querySelector('.audit-export-trigger');
+        const expanded = button ? button.getAttribute('aria-expanded') : '无按钮';
+        return { checks: [{
+          name: ${JSON.stringify(closeName)},
+          pass: !node && !!button && expanded === 'false' && !button.disabled,
+          detail: '菜单=' + (node ? '还在' : '已收起') + ' · aria-expanded=' + expanded
+            + ' · 空白点击（' + ${JSON.stringify(blank && blank.selector ? blank.selector : '没找到空白点')} + '）后菜单='
+            + ${JSON.stringify(blankKept === null ? '没测到' : blankKept ? '还在（这页没有 outside-click 监听）' : '已收起')}
+            + ' · 收起方式=' + ${JSON.stringify(closedByToggle ? '再点「导出」按钮（CDP 鼠标）' : '点空白处就收了')},
+        }]};
+      })()`, 5000);
+      if (closed.checks.length) checks.push(...closed.checks);
+      else add(closeName, false, '5 秒内没有读到收起断言结果');
+
+      // 范围 chip：挑一个非「全部」（全部会把 since 写成空串，撞上这条断言就假红）。
+      const chip = await evaluate(cdp, `(() => {
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const chips = [...document.querySelectorAll('.audit-range .audit-chip')];
+        const target = chips.find(node => node.getAttribute('aria-pressed') !== 'true' && !node.disabled && clean(node) !== '全部')
+          || chips.find(node => node.getAttribute('aria-pressed') !== 'true' && !node.disabled);
+        if (!target) return { missing: '没有可点的非选中 chip', labels: chips.map(clean) };
+        const before = new URLSearchParams(location.search).get('since') || '';
+        target.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = target.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return {
+          x, y, before, label: clean(target), labels: chips.map(clean),
+          inside: !!hit && (hit === target || target.contains(hit)),
+          hit: hit ? String(hit.className || hit.tagName) : '',
+          search: location.search || '',
+        };
+      })()`);
+      if (chip && chip.missing) {
+        add(chipName, false, chip.missing + ' · 现有=' + (chip.labels || []).join('/'));
+      } else if (!chip.inside) {
+        add(chipName, false, '范围 chip 命中点被别的元素挡住（' + chip.hit + '），没有派发鼠标事件');
+      } else {
+        await dispatchRealClick(cdp, chip.x, chip.y);
+        const range = await pollChecks(cdp, `(() => {
+          const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+          const chips = [...document.querySelectorAll('.audit-range .audit-chip')];
+          const active = chips.find(node => node.getAttribute('aria-pressed') === 'true');
+          const since = new URLSearchParams(location.search).get('since') || '';
+          const stamp = Date.parse(since);
+          return { checks: [{
+            name: ${JSON.stringify(chipName)},
+            pass: !!active && clean(active) === ${JSON.stringify(chip.label)}
+              && active.getAttribute('data-active') === 'true'
+              && !!since && !Number.isNaN(stamp) && since !== ${JSON.stringify(chip.before)},
+            detail: '点了=' + ${JSON.stringify(chip.label)} + ' · 现在选中=' + (active ? clean(active) : '无')
+              + ' · 点前 since=' + (${JSON.stringify(chip.before)} || '（空）')
+              + ' · 点后 since=' + (since || '（空）')
+              + ' · 值变了=' + (since !== ${JSON.stringify(chip.before)} ? '是' : '否')
+              + ' · 可解析时间=' + (Number.isNaN(stamp) ? '否' : '是')
+              + ' · search=' + (location.search || '（空）'),
+          }]};
+        })()`, 6000);
+        if (range.checks.length) checks.push(...range.checks);
+        else add(chipName, false, '6 秒内没有读到范围 chip 断言结果');
+      }
+
+      // 「只看被拒绝」：这一次点击是 toggleDenyOnly → syncUrl(当前 since, …)，since 不许被抹掉。
+      const deny = await evaluate(cdp, `(() => {
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const node = document.querySelector('.audit-chip-deny');
+        if (!node) return { missing: '没有 .audit-chip-deny' };
+        node.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = node.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        // 幂等：after 可能被重跑（pollChecks 重试），第二次不能再点一次把开关点回去。
+        const memory = window.__e2eAuditMenu || (window.__e2eAuditMenu = { stage: 'deny' });
+        const first = !memory.denyClicked;
+        const pressed = node.getAttribute('aria-pressed');
+        return {
+          x, y, inside: !!hit && (hit === node || node.contains(hit)),
+          label: clean(node), pressed, first,
+          expected: first ? (pressed === 'true' ? 'false' : 'true') : 'true',
+          before: new URLSearchParams(location.search).get('since') || '',
+          hit: hit ? String(hit.className || hit.tagName) : '',
+        };
+      })()`);
+      if (deny && deny.missing) {
+        add(denyName, false, deny.missing);
+      } else if (!deny.inside) {
+        add(denyName, false, '「只看被拒绝」命中点被别的元素挡住（' + deny.hit + '），没有派发鼠标事件');
+      } else {
+        if (deny.first) {
+          await dispatchRealClick(cdp, deny.x, deny.y);
+          await evaluate(cdp, `(() => { const m = window.__e2eAuditMenu || (window.__e2eAuditMenu = {}); m.denyClicked = true; return { ok: true }; })()`);
+        }
+        const toggled = await pollChecks(cdp, `(() => {
+          const node = document.querySelector('.audit-chip-deny');
+          const since = new URLSearchParams(location.search).get('since') || '';
+          const head = ((document.querySelector('.audit-list .audit-list-head') || {}).textContent || '').replace(/\\s+/g, ' ').trim();
+          const pressed = node ? node.getAttribute('aria-pressed') : '弹走了';
+          return { checks: [{
+            name: ${JSON.stringify(denyName)},
+            pass: !!since && since === ${JSON.stringify(deny.before)} && !!head
+              && pressed === ${JSON.stringify(deny.expected)},
+            detail: '点前 since=' + (${JSON.stringify(deny.before)} || '（空）') + ' · 点后 since=' + (since || '（空）')
+              + ' · aria-pressed ' + ${JSON.stringify(deny.pressed)} + '→' + pressed
+              + ' · 列表头=' + JSON.stringify(head.slice(0, 44))
+              + ' · search=' + (location.search || '（空）'),
+          }]};
+        })()`, 6000);
+        if (toggled.checks.length) checks.push(...toggled.checks);
+        else add(denyName, false, '6 秒内没有读到「只看被拒绝」断言结果');
+      }
+      return checks;
+    },
   },
   {
     // 知识库页窄屏（390×844）：.kb-columns 在 1030px 断点换成单列，文档库与索引概览要上下堆叠。
-    // 「上传」按钮不真点（点了会开导入弹窗，真传文件不是这里的活儿）：改成 scrollIntoView 之后量矩形
-    // + elementFromPoint 命中，证明它既在视口里、也没被别的元素盖住——这比只查 disabled 硬。
+    // 表达式里只量矩形：scrollIntoView 之后量 getBoundingClientRect + elementFromPoint 命中，证明它既在
+    // 视口里、也没被别的元素盖住（比只查 disabled 硬）。真点开弹窗、Escape 关闭、点标题量控件都在 after 里。
     // 「向量模型与索引」标题同理：设置页那组踩过的坑在这页也有，h2 在 DOM 里不等于看得见，
     // 所以一律 scrollIntoView({block:'center'}) 之后读 getBoundingClientRect + computedStyle。
     key: 'knowledge-narrow',
@@ -1227,6 +1613,184 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           : 'DOM 里没有 .kb-embed h2');
       return { checks };
     })()`,
+    // 交互部分（真鼠标 + 真键盘）：表达式只量上传按钮的矩形与命中，不真点；这里才真的点开 upload 弹窗，
+    // 按 Escape 关掉，再点「向量模型与索引」标题并逐个量 .kb-embed 的表单控件。
+    // 全程不碰 .kb-file-input / .kb-dropzone，也绝不点「上传并索引」：一次上传都不会发生。
+    // 弹窗真名是 .kb-dialog（<dialog> + showModal，见 web/src/pages/knowledge/shared.tsx），不是 .kb-modal。
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const openName = '真鼠标点「上传文档」→ dialog.kb-dialog 弹出（open=true · 标题「上传文档」· 宽度不超出视口）';
+      const escapeName = '按 Escape（Input.dispatchKeyEvent 真键盘，不是 el.dispatchEvent）关掉弹窗，页面回到可交互';
+      const panelName = '真鼠标点「向量模型与索引」标题后 .kb-embed 仍是展开态（.kb-embed-body 高 > 0 · 6 个控件都在 · 面板不出视口）';
+      const fieldsName = '.kb-embed 的 6 个表单控件逐个滚到视口中间后可点（rect 在视口内 + elementFromPoint 命中自身 · 4 个数字输入未 disabled）';
+
+      // 幂等闸门 window.__e2eKnowledgeNarrow：opens / escapes / titleClicks 各只走一次
+      // （弹窗已经开着时再点上传按钮只会把它又关掉，所以先用 open 状态短路）。
+      const spot = await evaluate(cdp, `(() => {
+        const memory = window.__e2eKnowledgeNarrow || (window.__e2eKnowledgeNarrow = { opens: 0, escapes: 0, titleClicks: 0 });
+        const open = !!document.querySelector('dialog.kb-dialog[open]');
+        const button = document.querySelector('.kb-hero .kb-upload') || document.querySelector('button.kb-upload');
+        if (!button) return { missing: '没有 .kb-upload 按钮', open };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        const inside = !!hit && (hit === button || button.contains(hit));
+        const go = inside && !open && memory.opens === 0;
+        if (go) memory.opens = 1;
+        return {
+          x, y, inside, go, open,
+          label: (button.textContent || '').replace(/\\s+/g, ' ').trim(),
+          hit: hit ? String(hit.className || hit.tagName) : '',
+        };
+      })()`);
+      if (spot && spot.missing) {
+        add(openName, false, spot.missing);
+        add(escapeName, false, '没有弹窗可关');
+        add(panelName, false, '没有走到面板');
+        add(fieldsName, false, '没有走到面板');
+        return checks;
+      }
+      if (spot.go) await dispatchRealClick(cdp, spot.x, spot.y);
+
+      const opened = await pollChecks(cdp, `(() => {
+        const node = document.querySelector('dialog.kb-dialog');
+        const rect = node ? node.getBoundingClientRect() : null;
+        const title = node ? (((node.querySelector('.kb-dialog-head h2') || {}).textContent) || '').replace(/\\s+/g, ' ').trim() : '';
+        const close = node ? (node.querySelector('.kb-icon-button[aria-label="关闭"]') ? '有' : '无') : '—';
+        return { checks: [{
+          name: ${JSON.stringify(openName)},
+          pass: !!node && node.open === true && title === '上传文档' && !!rect && rect.width > 0 && rect.height > 0
+            && rect.left >= -1 && rect.right <= window.innerWidth + 1 && !!node.querySelector('.kb-dialog-body'),
+          detail: '弹窗=' + (node ? '有' : '无') + ' · open=' + (node ? node.open : '—') + ' · 标题=' + JSON.stringify(title)
+            + ' · rect=' + (rect ? Math.round(rect.left) + ',' + Math.round(rect.top) + ' ' + Math.round(rect.width) + '×' + Math.round(rect.height) : '—')
+            + ' · 视口=' + window.innerWidth + '×' + window.innerHeight + ' · 关闭按钮=' + close
+            + ' · 点=' + ${JSON.stringify(spot.go ? spot.x + ',' + spot.y : '没派发（命中被挡：' + spot.hit + '）')},
+        }]};
+      })()`, 8000);
+      if (opened.checks.length) checks.push(...opened.checks);
+      else add(openName, false, '8 秒内没有读到弹窗断言结果');
+
+      // 真键盘 Escape：<dialog> 的 cancel 事件由浏览器发给弹窗（shared.tsx 里 onCancel 里 preventDefault
+      // + onClose），所以这里只发 CDP 键事件，绝不 el.dispatchEvent 造一个假 KeyboardEvent。
+      const hadDialog = await evaluate(cdp, `!!document.querySelector('dialog.kb-dialog[open]')`);
+      if (hadDialog) {
+        for (const phase of ['rawKeyDown', 'keyUp']) {
+          await cdp.send('Input.dispatchKeyEvent', {
+            type: phase, key: 'Escape', code: 'Escape',
+            windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27,
+          });
+        }
+        await evaluate(cdp, `(() => { const memory = window.__e2eKnowledgeNarrow; if (memory) memory.escapes += 1; return true; })()`);
+      }
+      const escaped = await pollChecks(cdp, `(() => {
+        const node = document.querySelector('dialog.kb-dialog');
+        const button = document.querySelector('.kb-hero .kb-upload') || document.querySelector('button.kb-upload');
+        const body = document.querySelector('.kb-page');
+        return { checks: [{
+          name: ${JSON.stringify(escapeName)},
+          pass: !node && !!button && !button.disabled && !!body,
+          detail: '弹窗=' + (node ? '还在（open=' + node.open + '）' : '已关')
+            + ' · 上传按钮=' + (button ? (button.disabled ? '被禁用' : '可用') : '不见')
+            + ' · 页面主体=' + (body ? '在' : '不见')
+            + ' · Escape 键=' + ${JSON.stringify(hadDialog ? '已派发 rawKeyDown/keyUp' : '弹窗没开，没派发')}
+            + ' · 没有上传任何文件',
+        }]};
+      })()`, 6000);
+      if (escaped.checks.length) checks.push(...escaped.checks);
+      else add(escapeName, false, '6 秒内没有读到 Escape 收尾结果');
+
+      // 点「向量模型与索引」：这个 h2 不是折叠开关（没有 aria-expanded、不在 <details> 里），
+      // 所以断言写成「点完之后面板仍然是展开态、点击前后高度不变」，而不是假装它被点开了。
+      const panelSpot = await evaluate(cdp, `(() => {
+        const memory = window.__e2eKnowledgeNarrow || (window.__e2eKnowledgeNarrow = { opens: 0, escapes: 0, titleClicks: 0 });
+        const section = document.querySelector('.kb-panel.kb-embed');
+        const title = section ? section.querySelector('.kb-section-head h2') : null;
+        if (!title) return { missing: '没有 .kb-panel.kb-embed .kb-section-head h2' };
+        const body = section.querySelector('.kb-embed-body');
+        const beforeHeight = body ? Math.round(body.getBoundingClientRect().height) : 0;
+        title.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = title.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        const inside = !!hit && (hit === title || title.contains(hit));
+        const go = inside && memory.titleClicks === 0;
+        if (go) memory.titleClicks = 1;
+        return {
+          x, y, inside, go, beforeHeight,
+          text: (title.textContent || '').replace(/\\s+/g, ' ').trim(),
+          expanded: title.getAttribute('aria-expanded'),
+          inDetails: !!title.closest('details'),
+          hit: hit ? String(hit.className || hit.tagName) : '',
+        };
+      })()`);
+      if (!panelSpot || panelSpot.missing) {
+        add(panelName, false, (panelSpot && panelSpot.missing) || '读不到 .kb-embed 标题');
+        add(fieldsName, false, '没有走到面板');
+        return checks;
+      }
+      if (panelSpot.go) await dispatchRealClick(cdp, panelSpot.x, panelSpot.y);
+      await sleep(120);
+      const audit = await evaluate(cdp, `(() => {
+        const section = document.querySelector('.kb-panel.kb-embed');
+        const body = section ? section.querySelector('.kb-embed-body') : null;
+        const srect = section ? section.getBoundingClientRect() : null;
+        const brect = body ? body.getBoundingClientRect() : null;
+        const controls = [...(body ? body.querySelectorAll('.kb-embed-grid :is(select, input)') : [])];
+        const rows = controls.map(node => {
+          node.scrollIntoView({ block: 'center', inline: 'nearest' });
+          const r = node.getBoundingClientRect();
+          const x = Math.round(r.x + r.width / 2);
+          const y = Math.round(r.y + r.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          const field = node.closest('.kb-field');
+          return {
+            tag: node.tagName.toLowerCase() + (node.type ? ':' + node.type : ''),
+            label: ((field && field.firstChild && field.firstChild.textContent) || '').replace(/\\s+/g, ' ').trim(),
+            disabled: !!node.disabled,
+            rect: Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + '×' + Math.round(r.height),
+            inView: r.width > 0 && r.height > 0 && r.top >= -1 && r.bottom <= window.innerHeight + 2
+              && r.left >= -1 && r.right <= window.innerWidth + 2,
+            hit: hit ? String(hit.className || hit.tagName) : '',
+            hitSelf: !!hit && (hit === node || node.contains(hit)),
+          };
+        });
+        return {
+          bodyHeight: brect ? Math.round(brect.height) : 0,
+          sectionWidth: srect ? Math.round(srect.width) : 0,
+          sectionRight: srect ? Math.round(srect.right) : 0,
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          controls: rows,
+        };
+      })()`);
+      const controls = (audit && audit.controls) || [];
+      const numbers = controls.filter(row => row.tag === 'input:number');
+      add(panelName,
+        panelSpot.inside && !panelSpot.inDetails && panelSpot.expanded === null
+          && !!audit && audit.bodyHeight > 0
+          && Math.abs(audit.bodyHeight - panelSpot.beforeHeight) <= 2
+          && controls.length === 6 && audit.sectionRight <= audit.innerWidth + 1,
+        '标题=' + JSON.stringify(panelSpot.text) + ' · aria-expanded=' + String(panelSpot.expanded)
+          + ' · 在 details 里=' + (panelSpot.inDetails ? '是' : '否')
+          + ' · 点标题前/后 .kb-embed-body 高=' + panelSpot.beforeHeight + '/' + (audit ? audit.bodyHeight : '—')
+          + ' · 控件=' + controls.length + ' 个 · 面板宽=' + (audit ? audit.sectionWidth : '—')
+          + ' · 面板右边界=' + (audit ? audit.sectionRight : '—') + ' · 视口宽=' + (audit ? audit.innerWidth : '—')
+          + ' · 点=' + (panelSpot.inside ? panelSpot.x + ',' + panelSpot.y : '没派发（命中被挡：' + panelSpot.hit + '）'));
+      add(fieldsName,
+        controls.length === 6 && controls.every(row => row.inView && row.hitSelf)
+          && numbers.length === 4 && numbers.every(row => !row.disabled),
+        controls.length
+          ? controls.map(row => row.label + '=' + row.rect + (row.inView ? ' 在视口' : ' 出视口')
+            + (row.hitSelf ? '·命中' : '·命中' + row.hit) + (row.disabled ? '·disabled' : '')).join(' | ')
+            + ' · 数字输入 ' + numbers.length + ' 个，可编辑 ' + numbers.filter(row => !row.disabled).length + ' 个'
+            + ' · 视口=' + (audit ? audit.innerWidth + '×' + audit.innerHeight : '—')
+          : '没有读到 .kb-embed-grid 里的控件');
+      return checks;
+    },
   },
   {
     // 页面动作桥（/plugins 的插件页 iframe）：pagedemo 的 overview 页声明了 actions = ["hello_greet"]，
