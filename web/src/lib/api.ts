@@ -8,7 +8,7 @@ import type { PluginBundle, PluginImportReport,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
-  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, UpgradePlan, UpgradePlanApplyReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogList, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
+  InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, ScheduledCheckReport, UpgradePlan, UpgradePlanApplyReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogLevelCounts, PluginLogList, PluginLogOptions, PluginLogPage, PluginLogSessionsView, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
   Provider, ProviderKind,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
@@ -182,6 +182,19 @@ function normalizeInboxCall(call: InboxCall | string, legacyBody: Record<string,
     : { method: 'POST', path: first, body: legacyBody };
 }
 
+/**
+ * demo 模式的补形：`mock.pluginLogs` 只会给「最近一页」，没有筛选与游标，
+ * 这里把它的旧形状补成 `PluginLogPage`，页面与报告只认一种形状。
+ *
+ * `levels` 只能按这一页的可见行数出来——演示数据本来就那么多行，够页面把下拉的数字
+ * 显示出来；真实数据走 HTTP，`levels` 是后端的全量计数。
+ */
+function demoLogPage(view: PluginLogList): PluginLogPage {
+  const levels: PluginLogLevelCounts = { debug: 0, info: 0, warn: 0, error: 0 };
+  for (const entry of view.entries) levels[entry.level] += 1;
+  return { ...view, items: view.entries, levels, since: null, until: null, hasMore: false };
+}
+
 export const api = {
   mode: getMode,
   meta: () => via(() => get<Meta>('/meta'), mock.meta),
@@ -292,6 +305,14 @@ export const api = {
     () => get<UpgradePlan>(`/plugins/market/upgrade-plan${repo?.trim() ? `?repo=${encodeURIComponent(repo.trim())}` : ''}`),
     () => mock.marketUpgradePlan(repo),
   ),
+  /**
+   * 上次定期检查的结果：只读进程内快照（不会触发新检查、不装任何东西）。
+   * 离线下没有后台任务在跑，回一个「关闭且从未检查」的空视图，界面据此显示未开启。
+   */
+  marketUpgradePlanLast: () => via(
+    () => get<ScheduledCheckReport>('/plugins/market/upgrade-plan/last'),
+    () => ({ enabled: false, everyHours: 0, checkedAt: null, nextCheckAt: null, sources: [], summary: { upgradable: 0, blocked: 0, sources: 0 } }),
+  ),
   /** 执行策略计划：只装计划里 `upgrade` 的条目，按依赖序、单个失败不中断；`dryRun` 只算不装。 */
   marketUpgradePlanApply: (repo: string, dryRun = false) => via(
     () => post<UpgradePlanApplyReport>('/plugins/market/upgrade-plan/apply', { repo, dryRun }),
@@ -319,11 +340,14 @@ export const api = {
    * 传 `sessionId` 只看那一轮会话写的行；传 `since`（RFC3339）只看该时间之后的日志。
    * 空串/不传都等于不筛。
    */
-  pluginLogs: (id: string, limit = 200, sessionId?: string, since?: string) => via(
-    () => get<PluginLogList>(`/plugins/${segment(id)}/logs?limit=${Math.trunc(limit)}${
-      sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ''}${
-      since ? `&since=${encodeURIComponent(since)}` : ''}`),
-    () => mock.pluginLogs(id, limit, sessionId, since),
+  pluginLogs: (id: string, limit = 200, options: PluginLogOptions = {}) => via(
+    () => get<PluginLogPage>(`/plugins/${segment(id)}/logs?limit=${Math.trunc(limit)}${
+      options.sessionId ? `&sessionId=${encodeURIComponent(options.sessionId)}` : ''}${
+      options.level ? `&level=${encodeURIComponent(options.level)}` : ''}${
+      options.since ? `&since=${encodeURIComponent(options.since)}` : ''}${
+      options.until ? `&until=${encodeURIComponent(options.until)}` : ''}${
+      options.beforeId ? `&beforeId=${encodeURIComponent(options.beforeId)}` : ''}`),
+    () => demoLogPage(mock.pluginLogs(id, limit, options.sessionId, options.since)),
   ),
   /** 清空该插件的日志；删了不补写，所以界面上要二次确认。 */
   clearPluginLogs: (id: string) => via(() => del<PluginLogCleared>(`/plugins/${segment(id)}/logs`), () => mock.clearPluginLogs(id)),

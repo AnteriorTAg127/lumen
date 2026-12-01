@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
@@ -11,13 +11,16 @@ use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use lumen_core::models::PluginInfo;
 use lumen_plugins::config_history;
 use lumen_plugins::registry::{RegistryEntry, SignatureVerdict};
 use lumen_plugins::HookEntry;
 use lumen_plugins::HookPoint;
-use lumen_store::{normalize_log_since, PluginLogSession, PLUGIN_LOG_SESSION_LIMIT};
+use lumen_store::plugin_logs::{LogLevel, PluginLogFilter};
+use lumen_store::{
+    normalize_log_since, PluginLogSession, PLUGIN_LOG_PAGE_MAX, PLUGIN_LOG_SESSION_LIMIT,
+};
 use lumen_tools::ToolOutput;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -112,6 +115,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/plugins/market/upgrade-plan/apply",
             post(market_upgrade_plan_apply),
+        )
+        // 上次定期检查的结果：只读内存快照，**不触发**新检查、不装任何东西
+        .route(
+            "/plugins/market/upgrade-plan/last",
+            get(market_upgrade_plan_last),
         )
         // 改了啥：和上一版 / 任意一版 / 本机当前配置逐键对比
         .route(
@@ -367,6 +375,13 @@ pub struct PluginLogQuery {
     pub session_id: Option<String>,
     /// 只看这个时间之后的日志（RFC3339，如 `2026-11-30T00:00:00.000Z`）。
     pub since: Option<String>,
+    /// 只看这个时间**之前**的日志（RFC3339）；和 `since` 一起用就是闭区间。
+    pub until: Option<String>,
+    /// 等级阈值，只认 `debug` / `info` / `warn` / `error`；其它值 400。
+    /// 语义是「≥ 该级别」（`warn` = `warn` + `error`）。
+    pub level: Option<String>,
+    /// 游标：上一页最后一条的 id，翻「更早的一页」。空串与省略等价（第一页）。
+    pub before_id: Option<String>,
 }
 
 /// `GET /api/plugins/{id}/logs/sessions` 的查询参数。
@@ -397,43 +412,111 @@ fn log_session(raw: Option<&str>) -> Option<&str> {
 /// `at` 存的是 `2026-11-30T02:52:32.880Z` 这种定长 UTC 毫秒串，归一后 SQL 直接做
 /// 字符串比较即可（和 `audit.rs` 的 `since` 同一个解析入口）。
 fn log_since(raw: Option<String>) -> ApiResult<Option<String>> {
+    log_bound(raw, "since")
+}
+
+/// 同 [`log_since`]，但错误文案带上参数名（`until 需要 RFC3339 时间`）。
+///
+/// `since` 与 `until` 走同一个归一函数是有意的：两端必须是**同一种**定长 UTC 串，
+/// SQL 里的 `at >= ?` / `at <= ?` 字符串比较才和语义一致；分开实现迟早会漂。
+fn log_bound(raw: Option<String>, name: &str) -> ApiResult<Option<String>> {
     match util::non_empty(raw) {
         Some(raw) => normalize_log_since(&raw)
             .map(Some)
-            .ok_or_else(|| ApiError::bad_request("since 需要 RFC3339 时间")),
+            .ok_or_else(|| ApiError::bad_request(format!("{name} 需要 RFC3339 时间"))),
         None => Ok(None),
     }
 }
 
-/// `GET /api/plugins/{id}/logs`：最近的插件日志（新的在前）+ 当前筛选下的总条数 + 会话汇总。
+/// 等级阈值参数：空白视为没传，其余只认四个等级名，其它 → 400。
 ///
-/// 返回 `{id, entries:[{id, pluginId, level, message, at, sessionId}], total, sessions}`。
-/// `total` 是**当前筛选下**的条数（`sessionId` + `since` 都算），不受 `limit` 影响，
-/// 页面才能显示「已显示 200 / 共 4213 条」。`sessions` 是该插件在 `since` 范围内
-/// 出现过的全部会话（最多 20 条，新 → 旧），不受当前 `sessionId` 影响——下拉选项不能
-/// 因为选中某一项就只剩一项。插件不存在时 404——空列表会被误读成「它从来没打过日志」。
+/// 这里**不做**「未知等级按 info 兜底」——那是写入路径的 [`lumen_store`] 归一规则；
+/// 查询参数拼错时静默降级只会让人以为「warn 的日志丢了」，所以直接给出可选值。
+fn log_level(raw: Option<&str>) -> ApiResult<Option<LogLevel>> {
+    match log_session(raw) {
+        Some(raw) => LogLevel::parse(raw).map(Some).ok_or_else(|| {
+            ApiError::bad_request(format!("未知的日志级别：{raw}（可选 {}）", LogLevel::NAMES))
+        }),
+        None => Ok(None),
+    }
+}
+
+/// 一次 `/logs` 请求解析出来的东西：存储层的过滤器 + 真正回给客户端的每页条数。
+struct LogQueryPlan {
+    filter: PluginLogFilter,
+    /// 页大小（夹到 `1..=PLUGIN_LOG_PAGE_MAX`）。`filter.limit` 比它多 1，
+    /// 多出来的那一行只用来判断 `hasMore`。
+    page: i64,
+}
+
+/// 查询串 → 过滤器。所有参数校验都在这里，非法值一律 400（纯函数，方便直接测）。
+fn log_query_plan(id: &str, query: &PluginLogQuery) -> ApiResult<LogQueryPlan> {
+    let page = query
+        .limit
+        .unwrap_or(PLUGIN_LOG_LIMIT)
+        .clamp(1, PLUGIN_LOG_PAGE_MAX);
+    let since = log_bound(query.since.clone(), "since")?;
+    let until = log_bound(query.until.clone(), "until")?;
+    // 归一之后两端都是定长 UTC 串，字符串比较就是时间比较——所以这里能直接比。
+    if let (Some(since), Some(until)) = (since.as_deref(), until.as_deref()) {
+        if since > until {
+            return Err(ApiError::bad_request("since 不能晚于 until"));
+        }
+    }
+    Ok(LogQueryPlan {
+        filter: PluginLogFilter {
+            plugin_id: id.to_string(),
+            session_id: log_session(query.session_id.as_deref()).map(str::to_string),
+            min_level: log_level(query.level.as_deref())?,
+            since,
+            until,
+            // 多取一条：`hasMore` = 「回来的行数 > page」，省掉一条额外的 EXISTS 查询。
+            limit: page + 1,
+            before_id: log_session(query.before_id.as_deref()).map(str::to_string),
+        },
+        page,
+    })
+}
+
+/// `GET /api/plugins/{id}/logs`：最近的插件日志（新的在前）+ 当前筛选下的总条数
+/// + 全量等级计数 + 会话汇总。
+///
+/// 返回 `{id, items, entries, total, levels, since, until, hasMore, sessions}`：
+/// - `items` 是本页明细（新 → 旧），`entries` 是同内容的旧字段名（web 端与
+///   `scripts/e2e-web.mjs` 读的都是它，两个名字指向同一个数组，不算两份数据）；
+/// - `total` 是**当前筛选下**的条数（`sessionId` + `level` + `since`/`until` 都算），
+///   **不含** `beforeId`/`limit`——翻页时它必须不动；
+/// - `levels` 是该插件**全量**的四级计数，不受任何筛选影响（见存储层
+///   `PluginLogLevelCounts` 的注释：下拉里的「≥ warn（12）」不能自己也被筛过）；
+/// - `since`/`until` 回显归一后的时间串（没传就是 `null`），前端据此确认窗口；
+/// - `hasMore` 表示在这个筛选下还有更早的行，页面据此决定「加载更早」是否可点。
+///
+/// `sessions` 仍只受 `since` 影响（不受当前 `sessionId`/`level` 影响）——下拉选项
+/// 不能因为选中某一项就只剩一项。插件不存在时 404：空列表会被误读成「它从来没打过日志」。
 async fn plugin_logs(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(query): Query<PluginLogQuery>,
 ) -> ApiResult<Json<Value>> {
     let _ = plugins_bridge::get(&state.plugins, &id).await.api()?;
-    let limit = query.limit.unwrap_or(PLUGIN_LOG_LIMIT);
-    let session = log_session(query.session_id.as_deref());
-    let since = log_since(query.since)?;
-    let entries = state
+    let plan = log_query_plan(&id, &query)?;
+    let mut entries = state
         .store
-        .list_plugin_logs_by_session(&id, session, limit, since.as_deref())
+        .list_plugin_logs_filtered(&plan.filter)
         .await
         .api()?;
+    // 存储层按 `plan.filter.limit`（page + 1）抓：多出来那一行只说明「还有更早的」。
+    let has_more = entries.len() as i64 > plan.page;
+    entries.truncate(plan.page as usize);
     let total = state
         .store
-        .count_plugin_logs_by_session(&id, session, since.as_deref())
+        .count_plugin_logs_filtered(&plan.filter)
         .await
         .api()?;
+    let levels = state.store.plugin_log_levels(&id).await.api()?;
     let summaries = state
         .store
-        .plugin_log_sessions(&id, PLUGIN_LOG_SESSION_LIMIT, since.as_deref())
+        .plugin_log_sessions(&id, PLUGIN_LOG_SESSION_LIMIT, plan.filter.since.as_deref())
         .await
         .api()?;
     let sessions: Vec<PluginLogSession> = summaries
@@ -447,8 +530,13 @@ async fn plugin_logs(
         .collect();
     Ok(Json(json!({
         "id": id,
+        "items": entries,
         "entries": entries,
         "total": total,
+        "levels": levels,
+        "since": plan.filter.since,
+        "until": plan.filter.until,
+        "hasMore": has_more,
         "sessions": sessions,
     })))
 }
@@ -2680,6 +2768,20 @@ async fn market_upgrade_plan_apply(
     Ok(Json(serde_json::to_value(report).api()?))
 }
 
+/// `GET /api/plugins/market/upgrade-plan/last`：上一次定期检查的结果。
+///
+/// **纯读**：只读设置（拿当前间隔）与进程内快照，既不调度也不装东西。后台任务没开
+/// （间隔 0）或还没跑过时，`checkedAt` 是 `null`、`sources` 是空数组——客户端据此
+/// 显示「未开启自动检查」而不是编一个时间。
+async fn market_upgrade_plan_last(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let settings = state.store.app_settings().await.api()?;
+    let view = scheduled_report_view(
+        settings.plugins.auto_upgrade.check_every_hours,
+        scheduled_report(),
+    );
+    Ok(Json(serde_json::to_value(view).api()?))
+}
+
 /// 计划用哪个仓库：显式给的优先，没给就回落设置里的第一个收藏仓库。
 async fn resolve_plan_repo(state: &AppState, raw: Option<&str>) -> ApiResult<String> {
     let raw = raw.unwrap_or_default().trim().to_string();
@@ -2718,6 +2820,284 @@ pub async fn upgrade_plan(
     Ok(prepare_upgrade_plan(host, repo, policy, trusted, retired)
         .await?
         .report)
+}
+
+// ---------------------------------------------------------------------------
+// 定期检查（默认关闭）：只算建议，结果只活在进程内存里
+// ---------------------------------------------------------------------------
+
+/// 后台循环醒着的节奏：60 秒看一眼「到点没有」，到点才真算。具体间隔由设置决定。
+pub const SCHEDULED_CHECK_TICK_SECS: u64 = 60;
+
+/// 一个收藏源在该轮里的结论。单个源失败只写进自己的 `error`，不影响别的源。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledSourceReport {
+    /// 被问的那个仓库（远程原样，本地已是绝对路径）。
+    pub repo: String,
+    /// 这一源算成功了吗。`false` 时 `upgradable` / `blocked` 都是 0。
+    pub ok: bool,
+    pub upgradable: usize,
+    pub blocked: usize,
+    /// 失败原文（`ok=true` 时不出现，省得客户端判断空串）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ScheduledSourceReport {
+    /// 单源失败：计数归零，错误原文照抄给界面 / CLI。
+    fn failed(repo: &str, error: String) -> Self {
+        Self {
+            repo: repo.to_string(),
+            ok: false,
+            upgradable: 0,
+            blocked: 0,
+            error: Some(error),
+        }
+    }
+}
+
+/// 一轮检查的合计：`sources` 是问过的源数（含失败的那些）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledSummary {
+    pub upgradable: usize,
+    pub blocked: usize,
+    pub sources: usize,
+}
+
+/// 一次定期检查的结果。
+///
+/// **为什么放内存不落库**：它是「派生视图」——同一份数据随时能用
+/// `GET /api/plugins/market/upgrade-plan` 重算出来，落库只会多出一张要迁移、要清理、
+/// 还可能和真实索引对不上的表。时间戳（`checkedAt` / `nextCheckAt`）是 UTC、秒级 RFC3339，
+/// 与 API 其它时间戳同形。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledReport {
+    /// 这一轮是什么时候算的。
+    pub checked_at: String,
+    /// 算这一轮时生效的间隔（小时）。
+    pub every_hours: u32,
+    /// 按这个间隔算的下一轮时间：`checkedAt + everyHours`。
+    pub next_check_at: String,
+    pub sources: Vec<ScheduledSourceReport>,
+    pub summary: ScheduledSummary,
+}
+
+/// 快照本体：进程内一份，重启清零（重启后第一轮就是「到点」，见 [`scheduled_decision`]）。
+static SCHEDULED_REPORT: OnceLock<RwLock<Option<ScheduledReport>>> = OnceLock::new();
+
+fn scheduled_slot() -> &'static RwLock<Option<ScheduledReport>> {
+    SCHEDULED_REPORT.get_or_init(|| RwLock::new(None))
+}
+
+/// 读快照（克隆一份出去，锁只在这里待着）。只读，绝不触发检查。
+pub fn scheduled_report() -> Option<ScheduledReport> {
+    scheduled_slot()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// 写入快照：后台任务与测试共用同一个入口。
+pub fn store_scheduled_report(report: ScheduledReport) {
+    *scheduled_slot()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(report);
+}
+
+/// 清掉快照（只给测试与「关掉自动检查」用；生产路径上重启即清空）。
+pub fn clear_scheduled_report() {
+    store_scheduled_report_opt(None)
+}
+
+fn store_scheduled_report_opt(report: Option<ScheduledReport>) {
+    *scheduled_slot()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = report;
+}
+
+/// `GET …/upgrade-plan/last` 的响应体：**当前设置**的开关与间隔 + 上一次的结论。
+///
+/// - `enabled` 只看间隔（`0` = 关）；没有收藏源时后台不动手，但开关本身还是「开着的」，
+///   界面要能显示「每 N 小时检查（还没有收藏源）」。
+/// - `nextCheckAt` 用**当前**间隔重算：改过间隔之后，快照里那个旧值已经不作数了。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledReportView {
+    pub enabled: bool,
+    pub every_hours: u32,
+    pub checked_at: Option<String>,
+    pub next_check_at: Option<String>,
+    pub sources: Vec<ScheduledSourceReport>,
+    pub summary: ScheduledSummary,
+}
+
+/// 把「当前设置 + 快照」拼成响应体；从没跑过时 `checkedAt`/`nextCheckAt` 都是 `null`。
+pub fn scheduled_report_view(
+    every_hours: u32,
+    snapshot: Option<ScheduledReport>,
+) -> ScheduledReportView {
+    let enabled = every_hours != 0;
+    let Some(report) = snapshot else {
+        return ScheduledReportView {
+            enabled,
+            every_hours,
+            checked_at: None,
+            next_check_at: None,
+            sources: Vec::new(),
+            summary: ScheduledSummary::default(),
+        };
+    };
+    let next_check_at = if enabled {
+        hours_after(&report.checked_at, every_hours)
+    } else {
+        None
+    };
+    ScheduledReportView {
+        enabled,
+        every_hours,
+        checked_at: Some(report.checked_at),
+        next_check_at,
+        sources: report.sources,
+        summary: report.summary,
+    }
+}
+
+/// `iso` 之后 `hours` 小时的 RFC3339（UTC、秒级）；解析不了就返回 `None`。
+fn hours_after(iso: &str, hours: u32) -> Option<String> {
+    let base = DateTime::parse_from_rfc3339(iso).ok()?.with_timezone(&Utc);
+    Some(
+        (base + chrono::Duration::hours(i64::from(hours)))
+            .to_rfc3339_opts(SecondsFormat::Secs, true),
+    )
+}
+
+/// 后台这一轮该干什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduledDecision {
+    /// 没开：间隔为 0，或一个收藏源都没有（没地方出建议）。
+    Off,
+    /// 开着，但还没到点。
+    NotDue,
+    /// 到点，该算一轮。
+    Due,
+}
+
+/// 调度判据：`上次检查 + 设置里的间隔` 是否已过。
+///
+/// - 间隔 0 → [`ScheduledDecision::Off`]；没有收藏源 → 也是 `Off`（算了也是空单）。
+/// - 从没算过（进程刚起来、或刚打开开关）→ `Due`：重启后内存快照清零，第一轮立刻补一次。
+/// - 时间戳解析不了 → 按 `Due` 处理：宁可多算一次只读计划，也别永远不跑。
+///
+/// 「到点」只看 `checkedAt` 与**当前**间隔，所以把间隔从小改大、从大改小都立刻按新
+/// 间隔重排下次时间（改小 = 下次更早，不必等旧周期走完）。
+pub fn scheduled_decision(
+    every_hours: u32,
+    repos: &[String],
+    last_checked_at: Option<&str>,
+    now: DateTime<Utc>,
+) -> ScheduledDecision {
+    if every_hours == 0 || repos.is_empty() {
+        return ScheduledDecision::Off;
+    }
+    let Some(last) = last_checked_at else {
+        return ScheduledDecision::Due;
+    };
+    let Ok(last) = DateTime::parse_from_rfc3339(last) else {
+        return ScheduledDecision::Due;
+    };
+    let due = last.with_timezone(&Utc) + chrono::Duration::hours(i64::from(every_hours));
+    if now >= due {
+        ScheduledDecision::Due
+    } else {
+        ScheduledDecision::NotDue
+    }
+}
+
+/// 跑一轮：逐源 [`upgrade_plan`]（只读索引 + 本机版本表），**绝不调用安装器**。
+///
+/// 单源失败不进 `Result`：错误落到那一项的 `error` 里，其它源照算——一份报告里
+/// 「A 源通了、B 源挂了」比整轮失败有用得多。
+pub async fn run_scheduled_check(
+    host: &lumen_plugins::PluginHost,
+    repos: &[String],
+    policy: &lumen_core::models::AutoUpgrade,
+    trusted: &[String],
+    retired: &[String],
+    now: DateTime<Utc>,
+) -> ScheduledReport {
+    let mut sources = Vec::with_capacity(repos.len());
+    for repo in repos {
+        match upgrade_plan(host, repo, policy, trusted, retired).await {
+            Ok(plan) => sources.push(ScheduledSourceReport {
+                repo: plan.repo,
+                ok: true,
+                upgradable: plan.upgradable,
+                blocked: plan.blocked,
+                error: None,
+            }),
+            Err(err) => sources.push(ScheduledSourceReport::failed(repo, err.message())),
+        }
+    }
+    let summary = ScheduledSummary {
+        upgradable: sources.iter().map(|item| item.upgradable).sum(),
+        blocked: sources.iter().map(|item| item.blocked).sum(),
+        sources: sources.len(),
+    };
+    let checked_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let next_check_at =
+        hours_after(&checked_at, policy.check_every_hours).unwrap_or_else(|| checked_at.clone());
+    ScheduledReport {
+        checked_at,
+        every_hours: policy.check_every_hours,
+        next_check_at,
+        sources,
+        summary,
+    }
+}
+
+/// 后台那一轮到底做了什么：给 `main.rs` 记日志用（也方便测试断言「没开」）。
+#[derive(Debug, Clone)]
+pub enum ScheduledTick {
+    /// 没开：间隔 0，或一个收藏源都没有。
+    Off,
+    /// 开着，但没到点。
+    NotDue,
+    /// 算完并写进快照了。
+    Done(ScheduledReport),
+}
+
+/// 后台循环的一轮：判到点 → 逐源算计划 → 记快照。**不装任何东西、不写库。**
+///
+/// 时间取的是这一刻的 `Utc::now()`；测试直接调 [`scheduled_decision`] /
+/// [`run_scheduled_check`] 注入自己喜欢的「现在」，不必等真实时间流过。
+pub async fn scheduled_check_tick(
+    host: &lumen_plugins::PluginHost,
+    plugins: &lumen_core::models::PluginSettings,
+) -> ScheduledTick {
+    let policy = &plugins.auto_upgrade;
+    let repos = plugins.normalized_market_repos();
+    let last = scheduled_report().map(|report| report.checked_at);
+    let decision = scheduled_decision(
+        policy.check_every_hours,
+        &repos,
+        last.as_deref(),
+        Utc::now(),
+    );
+    let ScheduledDecision::Due = decision else {
+        return if decision == ScheduledDecision::Off {
+            ScheduledTick::Off
+        } else {
+            ScheduledTick::NotDue
+        };
+    };
+    let trusted = plugins.normalized_keys();
+    let retired = plugins.normalized_retired_keys();
+    let report = run_scheduled_check(host, &repos, policy, &trusted, &retired, Utc::now()).await;
+    store_scheduled_report(report.clone());
+    ScheduledTick::Done(report)
 }
 
 /// 按策略执行：只装计划里 `upgrade` 的条目，顺序、失败语义与一键升级一致。
@@ -3282,4 +3662,301 @@ fn tree_failure(
         total,
         err.message()
     ))
+}
+
+#[cfg(test)]
+mod scheduled_check_tests {
+    //! 定期检查的三件事：没开时的形状、到点判据、跑一轮之后的摘要。
+    //!
+    //! 全部走可注入的「现在」和临时目录，绝不真睡 6 小时、也绝不碰网络。
+
+    use super::{
+        clear_scheduled_report, run_scheduled_check, scheduled_decision, scheduled_report,
+        scheduled_report_view, store_scheduled_report, ScheduledDecision,
+    };
+    use chrono::{DateTime, SecondsFormat, Utc};
+    use lumen_core::{config::AppConfig, ids, models::AutoUpgrade};
+    use lumen_plugins::{registry::RegistryIndex, PluginHost};
+    use lumen_store::Store;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDir {
+        let dir = std::env::temp_dir().join(format!("lumen-{tag}-{}", ids::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    /// 一个把数据目录钉在临时目录里的宿主：只用来查本机版本表，不装任何东西。
+    fn host(root: &Path) -> std::sync::Arc<PluginHost> {
+        let config = AppConfig::resolve(Some(root.to_path_buf()), None).unwrap();
+        let store = Store::open(config.db_path()).unwrap();
+        PluginHost::new(store, config).unwrap()
+    }
+
+    fn policy(hours: u32) -> AutoUpgrade {
+        AutoUpgrade {
+            enabled: true,
+            channel: "patch".to_string(),
+            trust_required: false,
+            check_every_hours: hours,
+        }
+    }
+
+    fn iso(now: DateTime<Utc>) -> String {
+        now.to_rfc3339_opts(SecondsFormat::Secs, true)
+    }
+
+    #[test]
+    fn last_view_before_any_check_is_off_and_empty() {
+        clear_scheduled_report();
+        let view = scheduled_report_view(0, scheduled_report());
+        assert!(!view.enabled);
+        assert_eq!(view.every_hours, 0);
+        assert!(view.checked_at.is_none(), "从没跑过就没有时间戳");
+        assert!(view.next_check_at.is_none());
+        assert!(view.sources.is_empty());
+        assert_eq!(view.summary.sources, 0);
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            serde_json::json!({
+                "enabled": false,
+                "everyHours": 0,
+                "checkedAt": null,
+                "nextCheckAt": null,
+                "sources": [],
+                "summary": { "upgradable": 0, "blocked": 0, "sources": 0 },
+            })
+        );
+        assert!(scheduled_report().is_none(), "读视图不能顺手写快照");
+    }
+
+    #[test]
+    fn decision_follows_last_check_plus_current_interval() {
+        let repos = vec!["/srv/lumen/plugin-repo".to_string()];
+        let now = Utc::now();
+        let hours_ago = |hours: i64| iso(now - chrono::Duration::hours(hours));
+
+        // 关着、或一个源都没收藏 → 没开（算了也是空单）。
+        assert_eq!(
+            scheduled_decision(0, &repos, Some(&hours_ago(1000)), now),
+            ScheduledDecision::Off
+        );
+        assert_eq!(
+            scheduled_decision(6, &[], Some(&hours_ago(1000)), now),
+            ScheduledDecision::Off
+        );
+        // 进程刚起来（内存里没有快照）→ 立刻补一轮，别等满 6 小时。
+        assert_eq!(
+            scheduled_decision(6, &repos, None, now),
+            ScheduledDecision::Due
+        );
+        // 差了 5 小时 → 还不到点；满 6 小时 → 到点。
+        assert_eq!(
+            scheduled_decision(6, &repos, Some(&hours_ago(5)), now),
+            ScheduledDecision::NotDue
+        );
+        assert_eq!(
+            scheduled_decision(6, &repos, Some(&hours_ago(6)), now),
+            ScheduledDecision::Due
+        );
+        // 时间戳坏了按「到点」处理：宁可多算一次只读计划。
+        assert_eq!(
+            scheduled_decision(6, &repos, Some("不是时间"), now),
+            ScheduledDecision::Due
+        );
+        // 间隔从大改小：下次时间按新间隔重排，所以 7 小时前的检查在 6 小时制下立刻到点。
+        assert_eq!(
+            scheduled_decision(6, &repos, Some(&hours_ago(7)), now),
+            ScheduledDecision::Due
+        );
+    }
+
+    #[tokio::test]
+    async fn one_scheduled_round_summarizes_each_source_and_keeps_going_after_a_failure() {
+        clear_scheduled_report();
+        let dir = temp_dir("scheduled-check");
+        let host = host(&dir.0);
+
+        // 一个好源（空索引：本机什么都没装 → 0 可升、0 挡住）。
+        let good = dir.0.join("repo");
+        std::fs::create_dir_all(&good).unwrap();
+        RegistryIndex::build(&good, Some("定期检查测试源".to_string()))
+            .unwrap()
+            .write(&good.join("index.json"))
+            .unwrap();
+        // 一个坏源：目录不存在。它只该弄脏自己那一项。
+        let missing = dir.0.join("missing-repo");
+        let repos = vec![
+            good.to_string_lossy().into_owned(),
+            missing.to_string_lossy().into_owned(),
+        ];
+
+        let now = Utc::now();
+        let report = run_scheduled_check(&host, &repos, &policy(6), &[], &[], now).await;
+
+        assert_eq!(report.every_hours, 6);
+        assert_eq!(report.checked_at, iso(now));
+        assert_eq!(report.sources.len(), 2, "每个收藏源都要有自己的结论");
+        let first = &report.sources[0];
+        assert!(first.ok, "空索引不该失败：{:?}", first.error);
+        assert_eq!((first.upgradable, first.blocked), (0, 0));
+        assert!(first.error.is_none(), "成功的那项不该带 error 字段");
+        let second = &report.sources[1];
+        assert!(!second.ok);
+        assert_eq!(second.repo, repos[1]);
+        assert!(second
+            .error
+            .as_deref()
+            .is_some_and(|message| !message.is_empty()));
+        assert_eq!(
+            report.summary,
+            super::ScheduledSummary {
+                upgradable: 0,
+                blocked: 0,
+                sources: 2,
+            }
+        );
+        // 下一轮 = 这一轮 + 间隔；两个时间戳都是秒级 RFC3339。
+        let checked = DateTime::parse_from_rfc3339(&report.checked_at).unwrap();
+        let next = DateTime::parse_from_rfc3339(&report.next_check_at).unwrap();
+        assert_eq!(
+            next.signed_duration_since(checked),
+            chrono::Duration::hours(6)
+        );
+        assert_eq!(report.next_check_at, iso(now + chrono::Duration::hours(6)));
+
+        // 快照写进去之后：开着 → 有下次时间；关掉 → 保留结论但 nextCheckAt 变 null。
+        store_scheduled_report(report.clone());
+        let on = scheduled_report_view(6, scheduled_report());
+        assert!(on.enabled);
+        assert_eq!(on.checked_at.as_deref(), Some(report.checked_at.as_str()));
+        assert!(on.next_check_at.is_some());
+        assert_eq!(on.summary.sources, 2);
+        let off = scheduled_report_view(0, scheduled_report());
+        assert!(!off.enabled);
+        assert!(off.next_check_at.is_none());
+        assert_eq!(off.sources.len(), 2, "关掉开关不抹掉上次结论");
+        clear_scheduled_report();
+        assert!(scheduled_report().is_none());
+    }
+}
+
+/// `/logs` 的查询串解析：**参数校验**是这一层唯一的脏活，所以单独拿出来直接测，
+/// 不必起整套路由（`tests/plugin_logs.rs` 覆盖的是 HTTP 形状）。
+#[cfg(test)]
+mod log_filter_tests {
+    use super::*;
+
+    /// 期待 400 的用例统一从这里取错误，顺手断言状态码。
+    fn bad(query: PluginLogQuery) -> ApiError {
+        let err = log_query_plan("demo", &query)
+            .err()
+            .expect("这个查询串应当被拒");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{}", err.message());
+        assert_eq!(err.code(), "bad_request");
+        err
+    }
+
+    #[test]
+    fn unknown_level_is_400_and_names_the_choices() {
+        let err = bad(PluginLogQuery {
+            level: Some("verbose".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            err.message(),
+            "未知的日志级别：verbose（可选 debug / info / warn / error）"
+        );
+
+        // 大小写与空白归一；空串等于没传（不是错误）。
+        let plan = log_query_plan(
+            "demo",
+            &PluginLogQuery {
+                level: Some(" WARN ".into()),
+                ..Default::default()
+            },
+        )
+        .expect("WARN 是合法等级");
+        assert_eq!(plan.filter.min_level, Some(LogLevel::Warn));
+        assert_eq!(plan.page, PLUGIN_LOG_LIMIT);
+        assert_eq!(
+            plan.filter.limit,
+            PLUGIN_LOG_LIMIT + 1,
+            "存储层要多取一条用来判断 hasMore"
+        );
+        let plan = log_query_plan(
+            "demo",
+            &PluginLogQuery {
+                level: Some("   ".into()),
+                ..Default::default()
+            },
+        )
+        .expect("空白等级等于不筛");
+        assert_eq!(plan.filter.min_level, None);
+    }
+
+    #[test]
+    fn non_rfc3339_bounds_are_400_and_the_window_must_be_ordered() {
+        let err = bad(PluginLogQuery {
+            since: Some("2026-11-30".into()),
+            ..Default::default()
+        });
+        assert_eq!(err.message(), "since 需要 RFC3339 时间");
+
+        let err = bad(PluginLogQuery {
+            until: Some("昨天".into()),
+            ..Default::default()
+        });
+        assert_eq!(err.message(), "until 需要 RFC3339 时间");
+
+        let err = bad(PluginLogQuery {
+            since: Some("2026-12-02T00:00:00Z".into()),
+            until: Some("2026-12-01T00:00:00Z".into()),
+            ..Default::default()
+        });
+        assert_eq!(err.message(), "since 不能晚于 until");
+
+        // 合法输入：时间归一成定长 UTC 毫秒串，空白等于没传，游标只去空白。
+        let plan = log_query_plan(
+            "demo",
+            &PluginLogQuery {
+                since: Some("2026-11-30T17:00:00+08:00".into()),
+                until: Some("   ".into()),
+                session_id: Some("  ".into()),
+                before_id: Some(" ab12 ".into()),
+                limit: Some(0),
+                level: None,
+            },
+        )
+        .expect("合法查询");
+        assert_eq!(
+            plan.filter.since.as_deref(),
+            Some("2026-11-30T09:00:00.000Z")
+        );
+        assert_eq!(plan.filter.until, None);
+        assert_eq!(plan.filter.session_id, None);
+        assert_eq!(plan.filter.before_id.as_deref(), Some("ab12"));
+        assert_eq!(plan.page, 1, "limit=0 夹到 1 条");
+        assert_eq!(plan.filter.limit, 2);
+
+        // 超上限夹到 500；多取的那一条仍在上限内（501 == PLUGIN_LOG_FETCH_MAX）。
+        let plan = log_query_plan(
+            "demo",
+            &PluginLogQuery {
+                limit: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .expect("合法查询");
+        assert_eq!(plan.page, PLUGIN_LOG_PAGE_MAX);
+        assert_eq!(plan.filter.limit, PLUGIN_LOG_PAGE_MAX + 1);
+    }
 }

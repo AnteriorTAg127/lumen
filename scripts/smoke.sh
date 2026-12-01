@@ -625,7 +625,11 @@ def wat(raw: bytes) -> str:
     return "".join("\\%02x" % byte for byte in raw)
 
 
-args = json.dumps({"level": "warn", "message": "冒烟日志：kv 写入被拒"},
+# 一次调用写两行：一条 info、一条 warn。级别过滤要和「不等值」的语义对上，
+# 只有一行的 fixture 证明不了 ≥warn 到底筛掉了谁——info 必须是真实存在且被筛掉的那条。
+info = json.dumps({"level": "info", "message": "冒烟日志：开始探测"},
+                  ensure_ascii=False, separators=(",", ":")).encode()
+warn = json.dumps({"level": "warn", "message": "冒烟日志：kv 写入被拒"},
                   ensure_ascii=False, separators=(",", ":")).encode()
 ok = b'{"ok":true}'
 (target / "logdemo.wasm").write_text(
@@ -634,17 +638,22 @@ ok = b'{"ok":true}'
     '  (memory (export "memory") 2)\n'
     '  (data (i32.const 1024) "log")\n'
     '  (data (i32.const 1040) "%s")\n'
+    '  (data (i32.const 1400) "%s")\n'
     '  (data (i32.const 3000) "%s")\n'
     '  (func (export "lumen_alloc") (param i32) (result i32) (i32.const 4096))\n'
     '  (func (export "lumen_invoke") (param i32 i32 i32 i32) (result i64)\n'
     '    (local $rc i32)\n'
+    '    (local $rc2 i32)\n'
     '    (local.set $rc (call $host_call (i32.const 1024) (i32.const 3)\n'
     '      (i32.const 1040) (i32.const %d) (i32.const 3000) (i32.const 512)))\n'
-    '    (if (result i64) (i32.lt_s (local.get $rc) (i32.const 0))\n'
+    '    (local.set $rc2 (call $host_call (i32.const 1024) (i32.const 3)\n'
+    '      (i32.const 1400) (i32.const %d) (i32.const 3000) (i32.const 512)))\n'
+    '    (if (result i64)\n'
+    '      (i32.or (i32.lt_s (local.get $rc) (i32.const 0)) (i32.lt_s (local.get $rc2) (i32.const 0)))\n'
     '      (then (i64.const 0))\n'
     '      (else (i64.or (i64.shl (i64.const 3000) (i64.const 32))\n'
-    '        (i64.extend_i32_u (local.get $rc)))))))\n'
-    % (wat(args), wat(ok), len(args))
+    '        (i64.extend_i32_u (local.get $rc2)))))))\n'
+    % (wat(info), wat(warn), wat(ok), len(info), len(warn))
 )
 (target / "plugin.toml").write_text(
     'id = "logdemo"\nname = "日志演示"\nversion = "0.1.0"\nwasm = "logdemo.wasm"\n'
@@ -657,12 +666,29 @@ PYLOG
 curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/scan" >/dev/null
 curl -fsS "${AUTH[@]}" -X POST "$BASE/tools/logdemo_probe/call" -H 'content-type: application/json' \
   -d '{"arguments":{}}' >/dev/null
-check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs" | json 'len(d["entries"]) >= 1 and d["entries"][0]["level"] == "warn" and "kv 写入被拒" in d["entries"][0]["message"]')" \
-  "True" "插件 host_call(\"log\") 落库后能查到"
+# 两条都进了库：`entries` 与 `items` 是同一份，顺手确认旧键还在（老客户端不炸）。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs" | json 'len(d["entries"]) >= 2 and d["items"] == d["entries"] and any(e["level"] == "warn" and "kv 写入被拒" in e["message"] for e in d["entries"]) and any(e["level"] == "info" for e in d["entries"])')" \
+  "True" "插件 host_call(\"log\") 落库后能查到（info + warn 两行）"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/log-counts" | json 'd["counts"].get("logdemo", 0) >= 1')" \
   "True" "日志条数汇总含该插件"
 check "$("$BIN" plugin logs logdemo --data-dir "$DATA_DIR" 2>/dev/null | grep -c 'warn')" \
   "1" "CLI 能读插件日志"
+# 0.58 的过滤（都走服务端，DELETE 之前做——之后没有行可筛）：
+# 1) `level=warn` 是阈值：info 被筛掉，而 `levels` 仍是全量（不是被筛后的计数）；
+# 2) 非法级别是 400，且文案点名可选值；
+# 3) `since`/`until` 是闭区间：全包窗口拿到两行，2000 年那段空窗拿到 0 行、未来 `since` 也是 0。
+LOG_FILTERED=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs?level=warn")
+check "$(echo "$LOG_FILTERED" | json 'd["total"] >= 1 and len(d["items"]) >= 1 and all(e["level"] in ("warn", "error") for e in d["items"]) and "info" not in [e["level"] for e in d["items"]] and d["levels"]["info"] >= 1 and d["levels"]["warn"] >= 1 and d["levels"]["warn"] + d["levels"]["error"] >= d["total"]')" \
+  "True" "level=warn 只回 ≥warn（info 被筛掉），levels 统计全量"
+LOG_BAD_LEVEL=$(curl -sS -o "$DATA_DIR/level-invalid.json" -w '%{http_code}' \
+  "${AUTH[@]}" "$BASE/plugins/logdemo/logs?level=verbose")
+check "$LOG_BAD_LEVEL/$(json 'd["error"]' <"$DATA_DIR/level-invalid.json")" \
+  "400/未知的日志级别：verbose（可选 debug / info / warn / error）" "非法 level 返回 400 并点名可选值"
+LOG_WIDE=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs?since=2000-01-01T00:00:00.000Z&until=2999-01-01T00:00:00.000Z" | json 'd["total"]')
+LOG_NARROW=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs?since=2000-01-01T00:00:00.000Z&until=2000-01-01T00:00:00.000Z" | json 'd["total"]')
+LOG_FUTURE=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs?since=2999-01-01T00:00:00.000Z" | json 'd["total"]')
+check "$(python3 -c 'import sys; w, n, f = map(int, sys.argv[1:4]); print("ok" if w >= 2 and n == 0 and f == 0 else f"wide={w} narrow={n} future={f}")' "$LOG_WIDE" "$LOG_NARROW" "$LOG_FUTURE")" \
+  "ok" "since/until 时间窗在服务端生效（全包 ≥2，空窗 0，未来 0）"
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/plugins/logdemo/logs" >/dev/null
 check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs" | json 'd["total"] == 0 and d["entries"] == []')" \
   "True" "清空后日志为空"
@@ -1171,6 +1197,27 @@ curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/j
 CODE=$(curl -s -o "$DATA_DIR/404.json" -w '%{http_code}' "${AUTH[@]}" "$BASE/nope")
 check "$CODE" "404" "未知接口返回 404"
 grep -q '"code":"not_found"' "$DATA_DIR/404.json" && ok "404 是 JSON 错误体" || bad "404 不是 JSON 错误体"
+
+# ---------- 插件市场定期检查（默认关闭；只出建议、不装、不落库） ----------
+say "插件市场定期检查：只出建议"
+LAST=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/market/upgrade-plan/last")
+check "$(echo "$LAST" | json 'd["enabled"] is False and d["everyHours"] == 0 and d["checkedAt"] is None and d["nextCheckAt"] is None and d["sources"] == [] and d["summary"] == {"upgradable": 0, "blocked": 0, "sources": 0}')" \
+  "True" "GET /plugins/market/upgrade-plan/last 默认形状：关闭、没跑过、空源列表"
+CODE=$(curl -s -o "$DATA_DIR/interval-bad.json" -w '%{http_code}' "${AUTH[@]}" -X PATCH "$BASE/settings" \
+  -H 'content-type: application/json' -d '{"plugins":{"autoUpgrade":{"checkEveryHours":999}}}')
+check "$CODE" "400" "非法检查间隔（999 小时）返回 400"
+grep -q '检查间隔只支持 0–168 小时' "$DATA_DIR/interval-bad.json" && ok "400 文案写明合法区间" \
+  || bad "400 文案不对：$(cat "$DATA_DIR/interval-bad.json")"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/settings" | json 'd["plugins"]["autoUpgrade"].get("checkEveryHours") in (None, 0)')" \
+  "True" "非法值没有写进设置（关着时这个键根本不出现）"
+check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' \
+  -d '{"plugins":{"autoUpgrade":{"checkEveryHours":6}}}' | json 'd["plugins"]["autoUpgrade"]["checkEveryHours"]')" \
+  "6" "合法检查间隔（每 6 小时）落盘"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/market/upgrade-plan/last" | json 'd["enabled"] and d["everyHours"] == 6 and d["checkedAt"] is None')" \
+  "True" "last 跟着设置变成「开着、每 6 小时、还没跑过」"
+# 还原成关闭：后面的用例不该被后台检查打扰。
+curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' \
+  -d '{"plugins":{"autoUpgrade":{"checkEveryHours":0}}}' >/dev/null
 
 # ---------- SPA ----------
 say "内嵌前端"

@@ -781,3 +781,24 @@
   color: var(--text-dim);
   overflow-wrap: anywhere;
 }
+
+.plugins-crash-stack {
+  flex: 1 1 100%;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.plugins-crash-stack summary {
+  cursor: pointer;
+}
+
+.plugins-crash-stack ol {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 2px;
+}
+
+.plugins-crash-stack code {
+  overflow-wrap: anywhere;
+}

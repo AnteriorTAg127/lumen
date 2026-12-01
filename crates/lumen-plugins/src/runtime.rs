@@ -213,19 +213,33 @@ impl LoadedPlugin {
         self.last_failure.lock().clone()
     }
 
-    fn note_failure(&self, kind: &str, op: &str, detail: String, args: Option<&Value>) {
+    fn note_failure(
+        &self,
+        kind: &str,
+        op: &str,
+        detail: String,
+        args: Option<&Value>,
+        stack: Option<Vec<String>>,
+    ) {
         *self.last_failure.lock() = Some(lumen_core::models::PluginCrash {
             at: lumen_core::time::now_iso(),
             kind: kind.to_string(),
             op: op.to_string(),
             detail,
             args_preview: args.map(summarize_args),
+            stack,
         });
     }
 
     /// 记下 panic 的说明并把这个实例标成不可用（宿主侧 `invoke_on_thread` 调用）。
-    pub(crate) fn mark_broken(&self, detail: String, op: &str, args: Option<&Value>) {
-        self.note_failure("panic", op, detail.clone(), args);
+    pub(crate) fn mark_broken(
+        &self,
+        detail: String,
+        op: &str,
+        args: Option<&Value>,
+        stack: Option<Vec<String>>,
+    ) {
+        self.note_failure("panic", op, detail.clone(), args, stack);
         *self.broken_detail.lock() = Some(detail);
         self.broken
             .store(true, std::sync::atomic::Ordering::Release);
@@ -400,7 +414,7 @@ impl LoadedPlugin {
         );
         if trap.is_some() {
             // 只记 trap：普通 Err（插件返回 `{"error": …}`）是它在正常工作。
-            self.note_failure("trap", tool, message.clone(), args);
+            self.note_failure("trap", tool, message.clone(), args, None);
         }
         Error::tool(message)
     }

@@ -55,6 +55,21 @@ async fn patch_settings(
         }
     }
 
+    // 定期检查间隔：`0..=168`，超出就当场 400（而不是存进去之后发现「怎么一直不跑」）。
+    // 非数字（`"6"` / `1.5` / `true`）同样拒收：这一栏是小时数，不猜。
+    if let Some(raw) = merged.pointer("/plugins/autoUpgrade/checkEveryHours") {
+        if !raw.is_null() {
+            let ok = raw.as_u64().is_some_and(|hours| {
+                hours <= u64::from(lumen_core::models::UPGRADE_CHECK_MAX_HOURS)
+            });
+            if !ok {
+                return Err(ApiError::bad_request(
+                    lumen_core::models::check_every_hours_error(raw),
+                ));
+            }
+        }
+    }
+
     let next: AppSettings = serde_json::from_value(merged)
         .map_err(|err| ApiError::bad_request(format!("设置字段不合法：{err}")))?;
     let mut next = next;

@@ -1119,6 +1119,23 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         add('钩子记录有刷新与清空按钮',
           !!hookLog.querySelector('[aria-label="刷新钩子调用记录"]') && !!hookLog.querySelector('[aria-label="清空钩子调用记录"]'));
       }
+      // 日志按等级/时间过滤：控件在、选项全、地址栏跟着变（数据有没有另说，空态也要能筛）。
+      const levelPick = document.querySelector('[aria-label="按等级筛选日志（阈值：≥ 该级别）"]');
+      add('日志有等级阈值下拉', !!levelPick);
+      if (levelPick) {
+        const values = [...levelPick.options].map(option => option.value);
+        add('等级下拉含 all/debug/info/warn/error 五档',
+          ['all', 'debug', 'info', 'warn', 'error'].every(value => values.includes(value)), values.join('/'));
+      }
+      const rangeGroup = document.querySelector('.plugin-logs-time-chips');
+      const rangeKeys = rangeGroup ? [...rangeGroup.querySelectorAll('button')].map(node => clean(node)) : [];
+      add('日志有四个时间范围 chip',
+        !!rangeGroup && rangeKeys.length === 4, rangeKeys.join('/'));
+      // 崩溃记录里的调用栈：没有崩溃时不该凭空出现一个空的 details。
+      const crashStack = document.querySelector('.plugins-crash-stack');
+      const crashBlock = document.querySelector('.plugins-crash');
+      add('没有崩溃记录时不出调用栈', !crashStack && !crashBlock,
+        crashBlock ? 'crash=' + clean(crashBlock).slice(0, 40) : 'clean');
       return { checks };
     })()`,
   },

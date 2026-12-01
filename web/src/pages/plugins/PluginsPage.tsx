@@ -488,6 +488,9 @@ function PluginDetail({ plugin, plugins, versions, busy, grants, stats, lumenVer
       <span> · <code>{plugin.lastCrash.op}</code> · {new Date(plugin.lastCrash.at).toLocaleString()}</span>
       <code>{plugin.lastCrash.detail}</code>
       {plugin.lastCrash.argsPreview && <code className="plugins-crash-args">参数：{plugin.lastCrash.argsPreview}</code>}
+      {plugin.lastCrash.stack?.length ? <details className="plugins-crash-stack"><summary>调用栈（{plugin.lastCrash.stack.length} 帧）</summary>
+        <ol>{plugin.lastCrash.stack.map((frame, index) => <li key={index}><code>{frame}</code></li>)}</ol>
+      </details> : null}
     </p>}
 
     {/* 加载警告：插件照样能用，但声明面和宿主真实能力对不上，装的人有权先知道。 */}

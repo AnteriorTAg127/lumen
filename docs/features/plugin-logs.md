@@ -183,12 +183,12 @@ impl Store {
 
 | 面 | 入口 | 说明 |
 | --- | --- | --- |
-| 查询 | `GET /api/plugins/{id}/logs?limit=&sessionId=&since=` | `{id, entries, total, sessions}`；`limit` 默认 200、夹到 1–500；`total` 是当前筛选下的总量；`sessionId` 空串等于不筛；`since`（RFC3339）只取该时间之后的行；`sessions` 是该插件在 `since` 范围内出现过的会话（最多 20 条），不受 `sessionId` 影响 |
+| 查询 | `GET /api/plugins/{id}/logs?sessionId=&level=&since=&until=&limit=&beforeId=` | `{id, items, entries, total, levels, since, until, hasMore, sessions}`；`items` 与 `entries` 是同一份（旧键保留给老客户端）；`limit` 默认 200、夹到 1–500；`total` 是**当前筛选**下的总量；`sessionId` 空串等于不筛；`level` 是阈值（`debug`/`info`/`warn`/`error`，只收这四个，其余 400）；`since`/`until` 是 RFC3339 闭区间，`since > until` 是 400；`beforeId` 取「更早一页」；`levels` 是**全量**四级计数（不受任何筛选影响）；`sessions` 是该插件在 `since` 范围内出现过的会话（最多 20 条），不受 `sessionId` 影响 |
 | 清空 | `DELETE /api/plugins/{id}/logs` | `{id, removed}`；删了不补写（没有按会话删的入口） |
 | 会话汇总 | `GET /api/plugins/{id}/logs/sessions?since=` | `{id, sessions:[...], orphan:{total, warn, error}}`；`sessions` 按最近活跃倒序、最多 20 个；未归属回合（`session_id` 为 `NULL`/空串）**单独聚合**进 `orphan`，不占会话位、不被 `LIMIT` 截断；`since` 同时收窄两组 |
 | 汇总 | `GET /api/plugins/log-counts?sessionId=&since=` | `{counts:{pluginId:n}}`，没有日志的插件不出现；带 `sessionId` 时只数该会话，带 `since` 时只数该时间之后 |
-| 终端 | `lumen plugin logs <id> [--limit N] [--json] [--clear] [--session ID] [--since RFC3339]` | 与接口同一份数据；`--session` 只读那一轮，`--since` 只读该时间之后；`--clear` 清空并打印条数 |
-| 页面 | 插件详情 →「日志」卡（`web/src/pages/plugins/PluginLogs.tsx`） | 全部 / 警告 / 错误 三档筛选 + 会话下拉（值来自 `/logs/sessions`）+「全部会话 / 只看异常」范围 chip +「全部时间 / 近 1 小时 / 近 24 小时」时间 chip；选中会话后卡头出现「打开会话 / 看这轮的轨迹 / 复制会话 id」；每行末尾显示会话标题（截到 18 字符，`title` 挂 `标题 · 完整 id`；无标题回落 id 前 12 位，加载期显示 `-`） |
+| 终端 | `lumen plugin logs <id> [--limit N] [--json] [--clear] [--session ID] [--level LEVEL] [--since RFC3339] [--until RFC3339] [--before-id ID]` | 与接口同一份数据；`--session` 只读那一轮，`--level` 是阈值（≥ 该级别），`--since`/`--until` 夹时间窗，`--before-id` 往前翻页；参数校验与接口同文案（`--clear` 不被非法时间串挡住）；`--clear` 清空并打印条数 |
+| 页面 | 插件详情 →「日志」卡（`web/src/pages/plugins/PluginLogs.tsx`） | **级别下拉**（全部级别 / ≥ debug / ≥ info / ≥ warn / error，括号里是全量计数，点选走服务端）+ 会话下拉（值来自 `/logs/sessions`）+「全部会话 / 只看异常」范围 chip + **时间范围 chip**（全部时间 / 近 1 小时 / 近 24 小时 / 近 7 天）+「加载更早」（`beforeId` 游标，**追加**而不是替换）；级别与时间窗写进地址栏 `?logLevel=&logRange=`（刷新/分享还原同一视图）；选中会话后卡头出现「打开会话 / 看这轮的轨迹 / 复制会话 id」；每行末尾显示会话标题（截到 18 字符，`title` 挂 `标题 · 完整 id`；无标题回落 id 前 12 位，加载期显示 `-`） |
 
 字段形状见 [`docs/API.md`](../API.md) 的「插件运行日志」表。CLI 输出形如：
 
@@ -198,6 +198,63 @@ hello 的日志（显示 1 / 共 1 条，新 → 旧）
 时间                       会话          等级   插件：消息
 2026-11-30T08:01:02.123Z  探索 Lumen    warn   hello：kv 写入被拒：value 超过 64 KB 上限
 ```
+
+## 按等级与时间过滤
+
+`limit` 之后在客户端筛只能筛掉已经取回的那 200 行——「这个插件最近一次 error 是什么」在
+日志多于 200 条时根本答不出来。0.58 把三个筛选都挪进 SQL：一条语句同时管会话、等级阈值、
+时间窗与游标，翻页也不再靠 `offset`。
+
+### 接口
+
+`GET /api/plugins/{id}/logs?level=warn&since=2026-11-30T00:00:00.000Z&until=2026-12-01T00:00:00.000Z&limit=50&beforeId=<上一页最后一条的 id>`：
+
+```json
+{
+  "id": "hello",
+  "items": [ { "id": "9f2c…", "pluginId": "hello", "level": "warn", "message": "kv 写入被拒", "at": "2026-11-30T08:01:02.123Z", "sessionId": "s_demo1234567890" } ],
+  "total": 3,
+  "levels": { "debug": 0, "info": 12, "warn": 2, "error": 1 },
+  "since": "2026-11-30T00:00:00.000Z",
+  "until": "2026-12-01T00:00:00.000Z",
+  "hasMore": false,
+  "sessions": [ { "id": "s_demo1234567890", "title": "探索 Lumen", "count": 4 } ]
+}
+```
+
+口径：
+
+- **`level` 是阈值，不是等值**：`min_level` 语义是「≥ 该级别」，`warn` 同时回 `warn` 与 `error`；
+  想要「只看 error」就传 `error`（阈值退化成等值）。所以只有它一个参数，没有 `maxLevel`；
+- **`levels` 统计全量**：它是「该插件此刻四级各有多少条」，`GROUP BY level` 单独跑一条、
+  不带任何筛选。理由：页面要用它标「≥ warn（3）」，若跟着筛选变，筛完 `warn` 之后
+  「≥ info」的数字会倒挂（变小），下拉里的数字就不再是「这条筛选能筛出多少」；
+  而 `total` 才是当前筛选下的条数。两者一起给，界面既知道「能筛出多少」也知道「现在显示多少」；
+- **`at` 是 RFC3339 文本，直接字符串比较**：前提是它由 `time::now_iso()` 写入——定长 24 字符、
+  带 `Z`、三位毫秒（`2026-11-30T08:01:02.123Z`），而 `since`/`until` 经 `normalize_log_since`
+  归一成同一形状，于是字典序就是时间序。**若将来 `at` 改成带 `+08:00` 偏移或不带毫秒的写法，
+  这条比较立刻失真**——所以这条前提写在 `FILTER_WHERE` 的注释里，改写入格式必须同时改这里；
+- **`beforeId` 是游标**：`at < cursor.at OR (at = cursor.at AND id < cursor.id)`，配合
+  `ORDER BY at DESC, id DESC`。同一毫秒的多条（插件一轮里连打几条日志很常见）靠 `id` 决胜：
+  `id` 是 `new_id()` 的随机 UUIDv4（**不是**自增，也**不**代表写入顺序），但它唯一，所以
+  `(at, id)` 是全序——翻页只需一个稳定全序，游标沿着它走就**不重不漏**。代价是同一毫秒内
+  「谁先显示」由随机 id 决定：顺序任意但稳定，刷新不会变。游标 id 不存在时
+  子查询给 `NULL`，整页为空（不回退到第一页，免得「翻到底又从头开始」）；
+  翻页期间新写入、且 `at` 恰好等于游标那一毫秒的行会落在游标「后面」而看不到——
+  这是快照语义，刷新一页就回来了；
+- **`hasMore` 靠多取一条**：SQL 的 `LIMIT` 是 `limit + 1`，多出来的那条被 `truncate` 掉并
+  只用来置 `hasMore`；`total` 另跑一条 `COUNT(*)`（同一个 WHERE，忽略 `before_id`），
+  所以「显示 n 条 / 共 m 条」两个数字都准；
+- 非法输入沿用既有风格：`level` 非四级 → 400 `未知的日志级别：x（可选 debug / info / warn / error）`；
+  `since`/`until` 非 RFC3339 → 400 `since 需要 RFC3339 时间` / `until 需要 RFC3339 时间`；
+  `since > until` → 400 `since 不能晚于 until`。
+
+### 页面
+
+级别下拉 + 时间范围 chip 都走服务端，`?logLevel=warn&logRange=24h` 写进地址栏；
+「加载更早」拿当前列表最后一条的 `id` 当 `beforeId` 追加下一页，追加时按 `id` 去重
+（刷新与翻页并发时同一行可能两边都拿到，显示两遍比丢一行更糟）；换筛选任何一项都清空
+已追加的页，否则上一组的行会混进新列表。
 
 ## 按会话看日志
 
@@ -283,14 +340,24 @@ hello 的日志（显示 1 / 共 1 条，新 → 旧）
   `/plugins/hello/logs/sessions` 至少有一个会话且 `total > 0`、所有会话与 `orphan` 都满足
   `warn + error <= total`；未来 `since` 让 `/logs` 的 `total == 0`、非法 `since` 返回 400、
   `/logs/sessions?since=2000-01-01T00:00:00.000Z` 的 `orphan.total >= 1`（未被截断）；
-  后面的「插件日志」段仍覆盖 `logdemo` 的落库、汇总、CLI 与清空。
+  后面的「插件日志」段仍覆盖 `logdemo` 的落库、汇总、CLI 与清空，并**在 DELETE 之前**加三项：
+  `?level=warn` 只回 `warn`/`error`、非法 `level` 是 400 且文案点名可选值、
+  `since=<刚才那条 warn 的时间>` 让 `total >= 1` 而 `until=<同一时间之前>` 让它为 0（时间窗真的生效）；
+- 新增的过滤单测在 `crates/lumen-store/src/plugin_logs.rs` 与
+  `crates/lumen-api/src/routes/plugins.rs` 的 `#[cfg(test)]` 里（`tests/` 目录是别人的既有文件）：
+  store 侧 `level_ordering_and_parsing`、`min_level_is_a_threshold_and_levels_ignore_the_filter`、
+  `since_and_until_bound_the_window_inclusively`、`before_id_paging_neither_duplicates_nor_skips`；
+  api 侧 `unknown_level_is_400_and_names_the_choices`、`non_rfc3339_bounds_are_400_and_the_window_must_be_ordered`。
 
 ## 7. 已知边界
 
 - **只收 `host_call("log")`**：插件进程的 stdout / stderr 不进这张表（wasm 里本来也没有 stdout），
   宿主自己的 `tracing` 也是另一条线；
-- **没有按等级过滤的服务端参数**：`limit` 之后在客户端筛（一页 200 行足够），
-  真需要「只看 error」的游标分页再给查询串加 `level`；
+- **等级过滤是阈值**：只有「≥ 级别」，没有「只看 warn（不含 error）」这种区间语义；
+  真要区间得同时给 `minLevel`/`maxLevel`，目前没这需求；
+- **`at` 的字典序 = 时间序是个前提**：它依赖 `time::now_iso()` 的定长 UTC 毫秒格式，
+  与 `since`/`until` 归一后的形状一致；改写入格式（带偏移、不带毫秒）会让时间窗比较失真，
+  见 `FILTER_WHERE` 的注释；
 - **`since` 只收严格 RFC3339**（`2026-11-30T00:00:00.000Z`，带 `Z` 或时区偏移；不认
   `2026-11-30` 这种纯日期，和 audit 的 `since` 不同），非法输入是 400 而不是静默忽略；
 - **`session_id` 只在工具调用里可靠**：宿主在 `call_tool_in` 收到 `ToolContext.session_id` 时填入；

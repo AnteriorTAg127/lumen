@@ -1435,6 +1435,7 @@ impl HostInner {
                             format!("在 `{op_name}` 里 panic：{detail}（重载插件后恢复）"),
                             &op_name,
                             Some(&thread_args),
+                            panic_stack(),
                         );
                         Err(Error::tool(format!(
                             "插件 `{}` 执行 `{op_name}` 时宿主线程 panic：{detail}",
@@ -1475,7 +1476,14 @@ thread_local! {
     /// 用 thread-local 而不是全局表：插件调用各占一条线程，互不覆盖；`catch_unwind`
     /// 之后紧接着读，不会被别的线程抢走。
     static LAST_PANIC: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// 同一次 panic 的调用栈（`None` = 这次没抓到，例如不是我们装的钩子记的）。
+    static LAST_PANIC_STACK: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
+
+/// panic 栈只留这么多帧：再多界面放不下，再少分不清宿主代码与插件触发点。
+const PANIC_STACK_FRAMES: usize = 8;
+/// 单帧文本上限，防止某帧把整个函数签名与泛型参数全打出来。
+const PANIC_FRAME_CHARS: usize = 220;
 
 static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
 
@@ -1492,6 +1500,7 @@ fn install_panic_recorder() {
             LAST_PANIC.with(|slot| {
                 *slot.borrow_mut() = Some(format!("{message} at {location}"));
             });
+            LAST_PANIC_STACK.with(|slot| *slot.borrow_mut() = Some(capture_stack()));
             previous(info);
         }));
     });
@@ -1521,6 +1530,51 @@ fn panic_detail(payload: &Box<dyn std::any::Any + Send>) -> String {
         return text.clone();
     }
     "panic（payload 不是字符串）".to_string()
+}
+
+/// 抓当前调用栈并裁成人能看的样子。
+///
+/// `Backtrace::force_capture()` 不依赖 `RUST_BACKTRACE`：插件 panic 时我们总要一段栈，
+/// 否则用户只看到一行「index out of bounds」而无从下手。裁剪规则：
+/// 丢掉 `std::panicking` / `backtrace` 自己的帧，去重相邻重复，最多 `PANIC_STACK_FRAMES` 帧。
+fn capture_stack() -> Vec<String> {
+    let backtrace = std::backtrace::Backtrace::force_capture();
+    let mut frames = Vec::new();
+    for line in backtrace.to_string().lines() {
+        let text = line.trim();
+        if text.is_empty() || !text.contains(": ") {
+            continue;
+        }
+        let (index, rest) = text.split_once(": ").unwrap_or(("", text));
+        if !index.trim().chars().all(|c| c.is_ascii_digit()) {
+            continue; // 「stack backtrace:」这类表头
+        }
+        let rest = rest.trim();
+        if rest.starts_with("std::panicking")
+            || rest.starts_with("std::backtrace")
+            || rest.starts_with("core::panicking")
+            || rest.starts_with("rust_begin_unwind")
+        {
+            continue;
+        }
+        let frame = if rest.chars().count() <= PANIC_FRAME_CHARS {
+            rest.to_string()
+        } else {
+            rest.chars().take(PANIC_FRAME_CHARS).collect::<String>() + "…"
+        };
+        if frames.last() != Some(&frame) {
+            frames.push(frame);
+        }
+        if frames.len() >= PANIC_STACK_FRAMES {
+            break;
+        }
+    }
+    frames
+}
+
+/// 取走本线程最近一次 panic 的栈（没有就 `None`）。
+fn panic_stack() -> Option<Vec<String>> {
+    LAST_PANIC_STACK.with(|slot| slot.borrow_mut().take())
 }
 
 /// `invoke_on_thread` 的失败：把「超时」和「其它错误」分开，台账要分别计数。
@@ -1723,7 +1777,7 @@ impl lumen_tools::DynamicTools for PluginHost {
 
 #[cfg(test)]
 mod panic_tests {
-    use super::{install_panic_recorder, panic_detail};
+    use super::{install_panic_recorder, panic_detail, panic_stack, PANIC_STACK_FRAMES};
 
     #[test]
     fn panic_payload_carries_message_and_location() {
@@ -1735,6 +1789,30 @@ mod panic_tests {
         assert!(
             detail.contains("host.rs:"),
             "缺少位置（应当是 file:line）：{detail}"
+        );
+    }
+
+    #[test]
+    fn panic_records_a_short_stack() {
+        install_panic_recorder();
+        let caught = std::panic::catch_unwind(|| panic!("记一下这一栈"));
+        let _ = caught.expect_err("panic 必须被接住");
+        let stack = panic_stack().expect("装过钩子就该抓到栈");
+        assert!(!stack.is_empty(), "栈不该是空的");
+        assert!(
+            stack.len() <= PANIC_STACK_FRAMES,
+            "栈被裁到 {PANIC_STACK_FRAMES} 帧以内，实际 {} 帧",
+            stack.len()
+        );
+        assert!(
+            stack
+                .iter()
+                .any(|frame| frame.contains("panic_records_a_short_stack")),
+            "栈里应当有触发它的测试函数：{stack:#?}"
+        );
+        assert!(
+            panic_stack().is_none(),
+            "取过一次就该清掉，避免串到下一次 panic"
         );
     }
 

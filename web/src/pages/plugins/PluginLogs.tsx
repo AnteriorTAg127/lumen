@@ -1,51 +1,93 @@
 /**
- * 插件日志卡：插件调 `host_call("log")` 时宿主落库的那些行，按等级/会话筛着看。
+ * 插件日志卡：插件调 `host_call("log")` 时宿主落库的那些行，按会话/等级/时间筛着看。
  *
- * 口径与 `GET /api/plugins/{id}/logs` 一致：新的在前、最多 200 行，`total` 是当前筛选下
- * 的总量（库里每插件最多留 2000 条）；`sessions` 是该插件出现过的全部会话，不受会话筛选
- * 影响。「清空」清的是整个插件的日志（后端没有按会话删的入口），所以走一次确认弹窗。
+ * 口径与 `GET /api/plugins/{id}/logs` 一致：新的在前、每页 200 行，`total` 是当前筛选下
+ * 的总量（库里每插件最多留 2000 条）。三个筛选都**在服务端**（0.58 起）：
+ * 级别是阈值（「≥ warn」= warn + error），时间是闭区间，`beforeId` 是「更早一页」的游标。
+ * 所以「加载更早」是**追加**，不是替换：拿当前最后一条的 id 当游标继续往前翻，
+ * 同毫秒的多条由后端的 `(at, id)` 排序保证不重不漏。
  *
- * 会话这一层用 `GET /api/plugins/{id}/logs/sessions` 的汇总（total/warn/error/首末时间），
+ * `levels` 是该插件的**全量**四级计数，不受当前筛选影响——两数相减就能在级别下拉里
+ * 显示「≥ warn（7）」，而不会出现「筛了 warn 之后数字跟着变小」的怪事。
+ *
+ * 「清空」清的是整个插件的日志（后端没有按会话/等级删的入口），所以走一次确认弹窗。
+ *
+ * 会话这一层仍用 `GET /api/plugins/{id}/logs/sessions` 的汇总（total/warn/error/首末时间），
  * 于是下拉里能直接标出「哪一轮出过事」；选中会话后卡头给出打开会话、看轨迹、复制 id
  * 三个出口，把「看日志」接到「去那一轮」。
  *
- * 时间范围是三个 chip（全部时间 / 近 1 小时 / 近 24 小时）：切了就把算出来的 `since`
- * 同时传给明细与汇总两个接口，服务端裁剪，前端只负责显示空态。
+ * 等级与时间窗写进地址栏（`?logLevel=warn&logRange=24h`），刷新/分享都能还原同一个视图。
  */
 import { RefreshCw, Trash2 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   DeleteConfirmation, errorMessage, useSettingsAction, useSettingsResource,
 } from '../../components/settings/common';
 import { api } from '../../lib/api';
-import type { PluginLogEntry, PluginLogSessionSummary } from '../../lib/types';
+import type {
+  PluginLogEntry, PluginLogLevel, PluginLogSessionSummary,
+} from '../../lib/types';
 
-/** 一次最多显示 200 行：后端上限 500，这里按「够看清最近出了什么事」取值。 */
+/** 一页最多显示 200 行：后端上限 500，这里按「够看清最近出了什么事」取值。 */
 const LOG_LIMIT = 200;
 
-type LevelFilter = 'all' | 'warn' | 'error';
-const FILTERS: { key: LevelFilter; label: string }[] = [
-  { key: 'all', label: '全部' },
-  { key: 'warn', label: '警告' },
-  { key: 'error', label: '错误' },
+/**
+ * 级别下拉的取值：`all` 不筛，其余都是**阈值**（「≥ 该级别」）。
+ * `error` 的阈值等于只留 error，所以它同时是「只要错误」那一档。
+ */
+type LevelChoice = 'all' | PluginLogLevel;
+const LEVELS: { key: LevelChoice; label: string }[] = [
+  { key: 'all', label: '全部级别' },
+  { key: 'debug', label: '≥ debug' },
+  { key: 'info', label: '≥ info' },
+  { key: 'warn', label: '≥ warn' },
+  { key: 'error', label: 'error' },
 ];
 
 /** 会话范围：全部会话 / 只看有 warn+error 的会话。 */
 type SessionScope = 'all' | 'abnormal';
 const isAbnormal = (session: PluginLogSessionSummary) => session.warn + session.error > 0;
 
-/** 时间范围 chip：`hours` 为 undefined 表示不筛。 */
-type TimeRange = 'all' | '1h' | '24h';
+/** 时间范围：`hours` 为 undefined 表示不筛。 */
+type TimeRange = 'all' | '1h' | '24h' | '7d';
 const TIME_RANGES: { key: TimeRange; label: string; hours?: number }[] = [
   { key: 'all', label: '全部时间' },
   { key: '1h', label: '近 1 小时', hours: 1 },
   { key: '24h', label: '近 24 小时', hours: 24 },
+  { key: '7d', label: '近 7 天', hours: 24 * 7 },
 ];
+
+const LEVEL_KEYS = LEVELS.map(item => item.key);
+const RANGE_KEYS = TIME_RANGES.map(item => item.key);
 
 /** 时间 chip → 接口的 `since`（RFC3339 UTC 毫秒串）；「全部时间」不传。 */
 function sinceFor(range: TimeRange): string | undefined {
   const hours = TIME_RANGES.find(item => item.key === range)?.hours;
   return hours ? new Date(Date.now() - hours * 3_600_000).toISOString() : undefined;
+}
+
+/** 地址栏里的等级（非法/缺省一律 `all`，别让一条坏链接把页面搞空）。 */
+function levelFromUrl(): LevelChoice {
+  const raw = new URLSearchParams(location.search).get('logLevel');
+  return LEVEL_KEYS.includes(raw as LevelChoice) ? raw as LevelChoice : 'all';
+}
+
+/** 地址栏里的时间窗（同上）。 */
+function rangeFromUrl(): TimeRange {
+  const raw = new URLSearchParams(location.search).get('logRange');
+  return RANGE_KEYS.includes(raw as TimeRange) ? raw as TimeRange : 'all';
+}
+
+/**
+ * 把等级与时间窗写回地址栏：`replaceState` 不重挂页面，只让「刷新 / 复制链接」能还原
+ * 同一个视图。其它查询参数（比如 `PluginsPage` 自己的 `?plugin=`）原样保留。
+ */
+function syncUrl(level: LevelChoice, range: TimeRange) {
+  const search = new URLSearchParams(location.search);
+  if (level === 'all') search.delete('logLevel'); else search.set('logLevel', level);
+  if (range === 'all') search.delete('logRange'); else search.set('logRange', range);
+  const query = search.toString();
+  history.replaceState(null, '', `${location.pathname}${query ? `?${query}` : ''}${location.hash}`);
 }
 
 /** `at` 是 UTC ISO：卡片里只显示时分秒，完整时间挂在 `title` 上。 */
@@ -105,24 +147,53 @@ function LogRow({ entry, titles }: { entry: PluginLogEntry; titles: Map<string, 
 
 export function PluginLogs({ pluginId }: { pluginId: string }) {
   const [session, setSession] = useState('');
-  // 换插件时把会话筛选清掉：上一个插件的会话 id 对新插件没有意义（渲染期调整，避免多拉一次）。
+  // 换插件时把筛选清掉：上一个插件的会话 id / 游标对新插件没有意义（渲染期调整，避免多拉一次）。
   const [loadedPlugin, setLoadedPlugin] = useState(pluginId);
   if (loadedPlugin !== pluginId) {
     setLoadedPlugin(pluginId);
     setSession('');
   }
-  const [timeRange, setTimeRange] = useState<TimeRange>('all');
-  // 明细与汇总一起取：一个是当前筛选下的行，一个是（同一时间范围内）全部会话的计数/首末时间。
+  // 等级与时间窗从地址栏起步：分享出去的链接能直接落到同一个视图。
+  const [level, setLevel] = useState<LevelChoice>(levelFromUrl);
+  const [timeRange, setTimeRange] = useState<TimeRange>(rangeFromUrl);
+  useEffect(() => { syncUrl(level, timeRange); }, [level, timeRange]);
+  // 浏览器前进/后退时页面不重挂，手动把两个可分享参数追回来。
+  useEffect(() => {
+    const restore = () => {
+      setLevel(levelFromUrl());
+      setTimeRange(rangeFromUrl());
+    };
+    window.addEventListener('popstate', restore);
+    return () => window.removeEventListener('popstate', restore);
+  }, []);
+
+  // 明细与汇总一起取：一个是当前筛选下的第一页，一个是（同一时间范围内）全部会话的汇总。
   const load = useCallback(async () => {
     const since = sinceFor(timeRange);
-    const [list, summaries] = await Promise.all([
-      api.pluginLogs(pluginId, LOG_LIMIT, session || undefined, since),
+    const [page, summaries] = await Promise.all([
+      api.pluginLogs(pluginId, LOG_LIMIT, {
+        sessionId: session || undefined,
+        level: level === 'all' ? undefined : level,
+        since,
+      }),
       api.pluginLogSessions(pluginId, since),
     ]);
-    return { list, summaries };
-  }, [pluginId, session, timeRange]);
+    return { page, summaries };
+  }, [pluginId, session, level, timeRange]);
   const { data, error, retry } = useSettingsResource(load);
-  const [filter, setFilter] = useState<LevelFilter>('all');
+
+  // 「加载更早」追加的页与它自己的 hasMore。筛选一变（`load` 换了身份）立刻作废，
+  // 否则上一个筛选的行会混进新列表。
+  const [older, setOlder] = useState<PluginLogEntry[]>([]);
+  const [olderHasMore, setOlderHasMore] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState('');
+  useEffect(() => {
+    setOlder([]);
+    setOlderHasMore(false);
+    setOlderError('');
+  }, [load]);
+
   const [scope, setScope] = useState<SessionScope>('all');
   const [copied, setCopied] = useState('');
   const [confirming, setConfirming] = useState(false);
@@ -134,8 +205,17 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
     return () => window.clearTimeout(timer);
   }, [copied]);
 
-  const entries = data?.list.entries ?? [];
-  const total = data?.list.total ?? 0;
+  const firstPage: PluginLogEntry[] = data?.page.items ?? [];
+  const total = data?.page.total ?? 0;
+  // 按 id 去重后再拼：后端游标保证不重复，但「刷新」与「加载更早」并发时同一行
+  // 可能两边都拿到，显示两遍比丢一行更糟。
+  const entries = useMemo(() => {
+    if (older.length === 0) return firstPage;
+    const seen = new Set(firstPage.map(entry => entry.id));
+    return [...firstPage, ...older.filter(entry => !seen.has(entry.id))];
+  }, [firstPage, older]);
+  const hasMore = older.length > 0 ? olderHasMore : Boolean(data?.page.hasMore);
+
   const summaries: PluginLogSessionSummary[] = data?.summaries.sessions ?? [];
   const orphan = data?.summaries.orphan;
   const abnormalCount = summaries.filter(isAbnormal).length;
@@ -146,12 +226,21 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
     ? ` 另有 ${orphan.total} 条未归属回合的日志${
       orphan.warn + orphan.error > 0 ? `（${orphan.warn + orphan.error} 条异常）` : ''}。`
     : '';
-  const counts: Record<LevelFilter, number> = {
-    all: entries.length,
-    warn: entries.filter(entry => entry.level === 'warn').length,
-    error: entries.filter(entry => entry.level === 'error').length,
+
+  /** 级别下拉里每一项的数字：由**全量** `levels` 算，和当前筛选取值无关。 */
+  const levelCounts = data?.page.levels;
+  const countFor = (choice: LevelChoice): number => {
+    if (!levelCounts) return 0;
+    const all = levelCounts.debug + levelCounts.info + levelCounts.warn + levelCounts.error;
+    switch (choice) {
+      case 'all':
+      case 'debug': return all;
+      case 'info': return levelCounts.info + levelCounts.warn + levelCounts.error;
+      case 'warn': return levelCounts.warn + levelCounts.error;
+      case 'error': return levelCounts.error;
+    }
   };
-  const shown = filter === 'all' ? entries : entries.filter(entry => entry.level === filter);
+  const filtered = level !== 'all' || timeRange !== 'all' || session !== '';
 
   const chooseScope = (next: SessionScope) => {
     setScope(next);
@@ -159,13 +248,38 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
     const nextVisible = next === 'abnormal' ? summaries.filter(isAbnormal) : summaries;
     if (session && !nextVisible.some(item => item.sessionId === session)) setSession('');
   };
-  const chooseTimeRange = (next: TimeRange) => {
+  const chooseRange = (next: TimeRange) => {
     setTimeRange(next);
     // 换了时间窗，上一轮选中的会话可能已经不在范围内：回到「全部会话」，别让下拉悬空。
     setSession('');
   };
+  const chooseLevel = (next: LevelChoice) => {
+    setLevel(next);
+  };
   const copySessionId = async (id: string) => {
     setCopied(await copyText(id) ? id : '');
+  };
+
+  /** 追加更早的一页：游标是当前**最后一条**的 id（同毫秒靠 `(at, id)` 排序决胜）。 */
+  const loadOlder = async () => {
+    const cursor = entries[entries.length - 1]?.id;
+    if (!cursor || loadingOlder) return;
+    setLoadingOlder(true);
+    setOlderError('');
+    try {
+      const next = await api.pluginLogs(pluginId, LOG_LIMIT, {
+        sessionId: session || undefined,
+        level: level === 'all' ? undefined : level,
+        since: sinceFor(timeRange),
+        beforeId: cursor,
+      });
+      setOlder(prev => [...prev, ...next.items]);
+      setOlderHasMore(next.hasMore);
+    } catch (cause) {
+      setOlderError(errorMessage(cause));
+    } finally {
+      setLoadingOlder(false);
+    }
   };
 
   return <section className="plugins-block">
@@ -188,7 +302,8 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
       </span>}
     </h3>
     <p className="plugins-hint">
-      插件调用 <code>host_call(&quot;log&quot;)</code> 时宿主落的库：每插件最多留 2000 条，这里显示最近 200 条。{orphanNote}
+      插件调用 <code>host_call(&quot;log&quot;)</code> 时宿主落的库：每插件最多留 2000 条，
+      这里每页 200 条，按等级与时间在服务端筛，更早的点「加载更早」往下翻。{orphanNote}
     </p>
 
     <div className="plugin-logs-head">
@@ -200,6 +315,15 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
             <option value="">全部会话</option>
             {visibleSessions.map(item => <option key={item.sessionId} value={item.sessionId}>
               {item.title}（{item.total}{isAbnormal(item) ? ` · 异常 ${item.warn + item.error}` : ''}）
+            </option>)}
+          </select>
+        </label>
+        <label className="plugin-logs-session-pick">
+          <span>级别</span>
+          <select value={level} aria-label="按等级筛选日志（阈值：≥ 该级别）"
+            onChange={event => chooseLevel(event.target.value as LevelChoice)}>
+            {LEVELS.map(item => <option key={item.key} value={item.key}>
+              {item.label}（{countFor(item.key)}）
             </option>)}
           </select>
         </label>
@@ -221,18 +345,10 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
             title={item.hours ? `只看最近 ${item.hours} 小时的日志` : '不按时间筛选'}
             data-active={timeRange === item.key ? 'true' : undefined}
             aria-pressed={timeRange === item.key}
-            onClick={() => chooseTimeRange(item.key)}>
+            onClick={() => chooseRange(item.key)}>
             {item.label}
           </button>)}
         </div>
-      </div>
-      <div className="plugin-logs-filters" role="group" aria-label="按等级筛选日志">
-        {FILTERS.map(item => <button key={item.key} type="button" className="plugin-logs-filter"
-          data-active={filter === item.key ? 'true' : undefined}
-          aria-pressed={filter === item.key}
-          onClick={() => setFilter(item.key)}>
-          {item.label}<span className="plugin-logs-count">{counts[item.key]}</span>
-        </button>)}
       </div>
       <div className="plugin-logs-actions">
         <button type="button" className="plugins-button is-tiny" disabled={!data} onClick={retry}>
@@ -251,18 +367,23 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
         </p>
       : entries.length === 0
         ? <p className="plugins-hint">
-            {timeRange !== 'all'
-              ? '这个时间范围内没有日志'
-              : session ? '这个会话还没有该插件的日志' : '这个插件还没有输出日志'}
+            {filtered
+              ? `当前筛选（${LEVELS.find(item => item.key === level)?.label ?? '全部级别'}${
+                timeRange === 'all' ? '' : ` · ${TIME_RANGES.find(item => item.key === timeRange)?.label}`}${
+                session ? ' · 指定会话' : ''}）下没有日志。`
+              : '这个插件还没有输出日志'}
           </p>
-        : shown.length === 0
-          ? <p className="plugins-hint">没有「{FILTERS.find(item => item.key === filter)?.label}」级别的日志。</p>
-          : <ul className="plugin-logs-list">{shown.map(entry =>
-              <LogRow key={entry.id} entry={entry} titles={titles}/>)}</ul>}
+        : <ul className="plugin-logs-list">{entries.map(entry =>
+            <LogRow key={entry.id} entry={entry} titles={titles}/>)}</ul>}
 
-    {data && entries.length > 0 && <p className="plugin-logs-foot">
-      {filter === 'all' ? `显示最近 ${entries.length} 条` : `匹配 ${shown.length} 条`}
-      {total > entries.length ? ` · 当前筛选共 ${total} 条，更早的没显示` : ''}
+    {data && entries.length > 0 && <p className="plugin-logs-foot" role={olderError ? 'alert' : undefined}>
+      {`显示 ${entries.length} 条`}
+      {total > entries.length ? ` · 当前筛选共 ${total} 条` : ''}
+      {olderError ? ` · 加载更早失败：${olderError}` : ''}
+      {hasMore && <button type="button" className="plugins-button is-tiny"
+        disabled={loadingOlder} onClick={() => void loadOlder()}>
+        {loadingOlder ? '正在加载…' : '加载更早'}
+      </button>}
     </p>}
 
     {confirming && <DeleteConfirmation title="清空插件日志"

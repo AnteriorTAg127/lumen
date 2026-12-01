@@ -1088,6 +1088,12 @@ pub struct PluginCrash {
     /// 当时传进来的参数摘要（脱敏后截断）。只留摘要：它要能出现在界面与报告里。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args_preview: Option<String>,
+    /// panic 时的调用栈（前若干帧，已裁剪到最常见的几层）。
+    ///
+    /// 只有 panic 会有：wasm trap 是 wasm 自己的栈，宿主这里看不到源码帧。留 8 帧是
+    /// 权衡——再多就得考虑界面怎么展示，再少就分不清是宿主代码还是插件触发。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1324,6 +1330,15 @@ pub struct AutoUpgrade {
     pub channel: String,
     /// 只装可信签名：仓库签名不是 `active` 时，计划里每条更新都 blocked。
     pub trust_required: bool,
+    /// 定期检查间隔（小时）：`0` = 不自动检查；`1..=168` = 每 N 小时给收藏源各算一次建议。
+    ///
+    /// 这一项只调度「算计划」：结果进进程内快照（`GET /api/plugins/market/upgrade-plan/last`），
+    /// 一个字节都不装。上限一周（168），避免「每 999 小时」这种既不会发生又难解释的值。
+    ///
+    /// 序列化时**关着就省略**（`0` 不出现在 JSON 里）：这是 0.57 就有的老对象，少一个字段
+    /// 比多一个字段安全，读的一方按「缺省 = 关闭」处理即可。显式传 `0` 仍然合法。
+    #[serde(default, skip_serializing_if = "check_every_hours_is_zero")]
+    pub check_every_hours: u32,
 }
 
 /// 自动升级通道的合法取值。
@@ -1334,6 +1349,27 @@ pub const UPGRADE_CHANNEL_PATCH: &str = "patch";
 
 /// 次版本也升。
 pub const UPGRADE_CHANNEL_MINOR: &str = "minor";
+
+/// 定期检查间隔的上限（一周）。`0` 表示不调度。
+pub const UPGRADE_CHECK_MAX_HOURS: u32 = 168;
+
+/// 序列化用的判零：间隔关着时不写这个字段（见 [`AutoUpgrade::check_every_hours`]）。
+fn check_every_hours_is_zero(hours: &u32) -> bool {
+    *hours == 0
+}
+
+/// 间隔是否合法：`0..=168`（含两端，0 = 关闭）。
+pub fn check_every_hours_is_valid(hours: u32) -> bool {
+    hours <= UPGRADE_CHECK_MAX_HOURS
+}
+
+/// 间隔不合法时的 400 文案。`raw` 原样回显用户填的值，别让人猜「到底收到什么」。
+pub fn check_every_hours_error(raw: impl std::fmt::Display) -> String {
+    format!(
+        "检查间隔只支持 0–{} 小时（0 表示不自动检查），收到：{raw}",
+        UPGRADE_CHECK_MAX_HOURS
+    )
+}
 
 fn default_upgrade_channel() -> String {
     UPGRADE_CHANNEL_PATCH.to_string()
@@ -1358,6 +1394,7 @@ impl Default for AutoUpgrade {
             enabled: false,
             channel: default_upgrade_channel(),
             trust_required: true,
+            check_every_hours: 0,
         }
     }
 }
@@ -1777,5 +1814,57 @@ mod market_repo_tests {
         assert!(is_market_repo(r"C:\data\plugin-repo"));
         assert!(is_market_repo(r"\\server\share\plugin-repo"));
         assert!(!is_market_repo(r"data\plugin-repo"));
+    }
+}
+
+#[cfg(test)]
+mod check_interval_tests {
+    use super::{check_every_hours_error, check_every_hours_is_valid, AutoUpgrade};
+
+    #[test]
+    fn accepts_zero_through_one_week_and_rejects_the_rest() {
+        assert!(check_every_hours_is_valid(0));
+        assert!(check_every_hours_is_valid(1));
+        assert!(check_every_hours_is_valid(168));
+        assert!(!check_every_hours_is_valid(169));
+        assert!(!check_every_hours_is_valid(u32::MAX));
+    }
+
+    #[test]
+    fn defaults_to_off_and_reads_camel_case_field() {
+        let policy: AutoUpgrade = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(policy.check_every_hours, 0, "老配置没有这个字段 = 不调度");
+        let policy: AutoUpgrade =
+            serde_json::from_value(serde_json::json!({ "checkEveryHours": 6 })).unwrap();
+        assert_eq!(policy.check_every_hours, 6);
+        assert_eq!(AutoUpgrade::default().check_every_hours, 0);
+    }
+
+    #[test]
+    fn zero_interval_is_omitted_from_json_but_kept_when_on() {
+        let off = serde_json::to_value(AutoUpgrade::default()).unwrap();
+        assert!(
+            off.get("checkEveryHours").is_none(),
+            "关着时不写这个键，0.57 的默认对象形状不变：{off}"
+        );
+        let on = serde_json::to_value(AutoUpgrade {
+            check_every_hours: 6,
+            ..AutoUpgrade::default()
+        })
+        .unwrap();
+        assert_eq!(on["checkEveryHours"], serde_json::json!(6));
+        // 显式传 0 仍然合法，落回来还是关闭。
+        let explicit: AutoUpgrade =
+            serde_json::from_value(serde_json::json!({ "checkEveryHours": 0 })).unwrap();
+        assert_eq!(explicit.check_every_hours, 0);
+    }
+
+    #[test]
+    fn rejected_interval_echoes_what_was_received() {
+        assert_eq!(
+            check_every_hours_error(999),
+            "检查间隔只支持 0–168 小时（0 表示不自动检查），收到：999"
+        );
+        assert!(check_every_hours_error("\"6\"").ends_with("收到：\"6\""));
     }
 }

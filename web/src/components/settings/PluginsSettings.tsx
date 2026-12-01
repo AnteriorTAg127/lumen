@@ -2,7 +2,7 @@ import { Download, FolderSearch, RefreshCw, ShieldCheck, Trash2, Upload } from '
 import type { CSSProperties } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { AutoUpgradeSettings, InstallOrderResult, Json, MarketEntry, MarketHealth, MarketIndex, MarketPlan, MarketRepo, MarketSignature, MarketUpgradeReport, UpgradeChannel, UpgradePlan, UpgradePlanApplyReport, PluginConfigDiff, PluginConfigField, PluginConfigKind, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
+import type { AutoUpgradeSettings, InstallOrderResult, Json, MarketEntry, MarketHealth, MarketIndex, MarketPlan, MarketRepo, MarketSignature, MarketUpgradeReport, ScheduledCheckReport, UpgradeChannel, UpgradePlan, UpgradePlanApplyReport, PluginConfigDiff, PluginConfigField, PluginConfigKind, PluginConfigVersion, PluginConfigVersionView, PluginConfigView, PluginHookDetail, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageInfo } from '../../lib/types';
 import { HookPayloadPanel, PAYLOAD_SOURCE_LABEL, useHookPayload } from '../../pages/plugins/HookPayload';
 import PluginConflictsPanel from './PluginConflictsPanel';
 import { ConfigDiffTable } from './ConfigDiffTable';
@@ -356,8 +356,28 @@ function MarketCapabilities({ entry }: { entry: MarketEntry }) {
   </>;
 }
 
+/**
+ * 定期检查的可选间隔（小时）：`0` = 关闭。后端的合法区间是 `0..=168`，这里只放四档，
+ * 免得下拉框里出现「每 5 小时」这种没人要的选项。
+ */
+const CHECK_INTERVAL_OPTIONS = [
+  { hours: 0, label: '关闭' },
+  { hours: 6, label: '每 6 小时' },
+  { hours: 24, label: '每天' },
+  { hours: 168, label: '每周' },
+] as const;
+
+/** 「上次检查 …」那一行：没开、还没跑过、跑过都如实说，不编时间。 */
+function lastCheckLine(report?: ScheduledCheckReport) {
+  if (!report) return '上次检查：读取失败（服务可能在重载）';
+  if (!report.enabled) return '上次检查：未开启自动检查';
+  if (!report.checkedAt) return '上次检查：还没跑过（服务启动后最多 60 秒补第一轮）';
+  const next = report.nextCheckAt ? ` · 下次 ${formatTime(report.nextCheckAt)}` : '';
+  return `上次检查 ${formatTime(report.checkedAt)}${next}`;
+}
+
 /** 自动升级默认策略：关着、只升补丁、要求可信签名（与后端 `AutoUpgrade::default()` 一致）。 */
-const DEFAULT_POLICY: AutoUpgradeSettings = { enabled: false, channel: 'patch', trustRequired: true };
+const DEFAULT_POLICY: AutoUpgradeSettings = { enabled: false, channel: 'patch', trustRequired: true, checkEveryHours: 0 };
 
 export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const storageKey = 'lumen.market.repo';
@@ -401,6 +421,8 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
   const [policyError, setPolicyError] = useState('');
   const [policyNotice, setPolicyNotice] = useState('');
   /** 策略预览：plan 是后端算的（不落盘），applyReport 是确认执行后的结果。 */
+  /** 上次定期检查的快照：只读（后台算的），界面只负责显示时间与结论摘要。 */
+  const [lastCheck, setLastCheck] = useState<ScheduledCheckReport>();
   const [policyPlan, setPolicyPlan] = useState<UpgradePlan>();
   const [policyPlanBusy, setPolicyPlanBusy] = useState(false);
   const [applyReport, setApplyReport] = useState<UpgradePlanApplyReport>();
@@ -564,6 +586,10 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
     void api.settings()
       .then(settings => setPolicy(settings.plugins?.autoUpgrade ?? DEFAULT_POLICY))
       .catch(cause => setPolicyError(errorMessage(cause)));
+    // 上次检查只读快照：它由后台循环写进内存，这里读一把就完事，不触发任何检查。
+    void api.marketUpgradePlanLast()
+      .then(report => setLastCheck(report))
+      .catch(() => setLastCheck(undefined));
   }, []);
 
   /** 保存策略：只写设置，一个插件都不装。 */
@@ -573,7 +599,10 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
       const saved = await api.updateSettings({ plugins: { autoUpgrade: next } });
       const stored = saved.plugins?.autoUpgrade ?? next;
       setPolicy(stored);
-      setPolicyNotice(`策略已保存 · ${stored.enabled ? '按策略出建议' : '关着，只手动升级'} · 通道${stored.channel === 'minor' ? '次版本' : '补丁'}${stored.trustRequired ? ' · 只装可信签名' : ''}`);
+      const every = stored.checkEveryHours ?? 0;
+      setPolicyNotice(`策略已保存 · ${stored.enabled ? '按策略出建议' : '关着，只手动升级'} · 通道${stored.channel === 'minor' ? '次版本' : '补丁'}${stored.trustRequired ? ' · 只装可信签名' : ''}${every > 0 ? ` · 每 ${every} 小时检查一次（只算建议）` : ' · 不自动检查'}`);
+      // 间隔改了，下次检查时间跟着变：重读一把快照，别让界面停在旧值上。
+      void api.marketUpgradePlanLast().then(report => setLastCheck(report)).catch(() => setLastCheck(undefined));
     } catch (cause) { setPolicyError(errorMessage(cause)); }
     finally { setPolicyBusy(false); }
   };
@@ -706,8 +735,19 @@ export function MarketPanel({ onInstalled }: { onInstalled: () => void }) {
           onChange={event => void savePolicy({ ...policy, trustRequired: event.target.checked })}/>
         <span>只装可信签名</span>
       </label>
+      <label className="plugin-market-policy-field" title="后台每隔一段时间给收藏的源各算一次建议：只算不装，结果只留在内存里">
+        <span>定期检查</span>
+        <select value={String(policy.checkEveryHours ?? 0)} disabled={policyBusy}
+          onChange={event => void savePolicy({ ...policy, checkEveryHours: Number(event.target.value) })}>
+          {CHECK_INTERVAL_OPTIONS.map(option => <option key={option.hours} value={option.hours}>{option.label}</option>)}
+        </select>
+      </label>
       <small className="settings-help">
         策略只做建议：major 永远不升，跳过和挡住的都写明理由，落盘前一定过确认层。
+      </small>
+      <small className={`settings-help plugin-market-policy-last${lastCheck?.enabled ? '' : ' is-off'}`} title="定期检查只算建议，不会安装任何东西">
+        {lastCheckLine(lastCheck)} · 只算建议，不会安装
+        {lastCheck?.enabled && lastCheck.sources.length > 0 && ` · ${lastCheck.summary.sources} 个源：可升 ${lastCheck.summary.upgradable} · 挡住 ${lastCheck.summary.blocked}`}
       </small>
       {policyBusy && <small className="settings-help">保存中…</small>}
     </div>

@@ -868,6 +868,13 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         (
+            "GET",
+            "/api/plugins/market/upgrade-plan/last",
+            "plugins",
+            "上一次定期检查的结论（进程内快照，只读，不触发新检查；含每源可升/挡住与下次检查时间）",
+            false,
+        ),
+        (
             "POST",
             "/api/plugins/market/upgrade-plan/apply",
             "plugins",

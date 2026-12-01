@@ -12,7 +12,10 @@
 //!   表长只跟插件数量有关，不跟运行时长有关；
 //! - **写失败不影响插件**：本模块只返回 `Result`，调用方（宿主 `abi::dispatch`）
 //!   自己 `tracing::warn!` 兜错——日志写不进去，插件调用照样成功；
-//! - **删除是显式的**：除了保留策略裁剪，只有 [`Store::clear_plugin_logs`] 能删。
+//! - **删除是显式的**：除了保留策略裁剪，只有 [`Store::clear_plugin_logs`] 能删；
+//! - **筛选集中在一条 SQL 里**：[`PluginLogFilter`] 把「会话 / 等级阈值 / 时间窗口 /
+//!   上一页游标」合成 [`Store::list_plugin_logs_filtered`] 的一条语句，每个条件都写成
+//!   `(?n IS NULL OR …)`，所以「筛」与「不筛」共用同一份 SQL，不存在两份会走偏的实现。
 
 use std::collections::BTreeMap;
 
@@ -42,6 +45,210 @@ pub const PLUGIN_LOG_SESSION_LIMIT: i64 = 20;
 
 /// 未归属回合的显示名。`session_id` 用空串表示，页面据此把这一组当成「没有回合」。
 pub const PLUGIN_LOG_ORPHAN_TITLE: &str = "(未归属回合)";
+
+/// [`Store::list_plugin_logs_filtered`] 一次最多抓的行数：比 [`PLUGIN_LOG_PAGE_MAX`]
+/// 多 1。多出来的那一行只用来判断「还有没有更早的」（`hasMore`），不会发给客户端——
+/// `LIMIT` 加一就够，不用再补一条 `EXISTS` 查询。调用方自己把结果截到
+/// [`PLUGIN_LOG_PAGE_MAX`]。
+pub const PLUGIN_LOG_FETCH_MAX: i64 = PLUGIN_LOG_PAGE_MAX + 1;
+
+/// 日志等级：`debug < info < warn < error`。
+///
+/// 表里的 `level` 是**归一过的裸字符串**（[`normalize_level`]），这个枚举只是给查询
+/// 参数用的强类型视图：`min_level` 的语义是「≥ 该级别」，靠 [`LogLevel::rank`] 换算成
+/// SQL 里的数字阈值。等级顺序只写在两处——这里的 `Ord` 派生和 [`FILTER_WHERE`] 里的
+/// `CASE level …`，改一处就要同时改另一处。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    /// 四个等级，按严重程度从轻到重。错误文案、文档、下拉选项都按这个顺序列。
+    pub const ALL: [LogLevel; 4] = [
+        LogLevel::Debug,
+        LogLevel::Info,
+        LogLevel::Warn,
+        LogLevel::Error,
+    ];
+
+    /// 错误文案里给用户列的候选词。
+    pub const NAMES: &'static str = "debug / info / warn / error";
+
+    /// 解析查询参数里的等级名：大小写不敏感、容忍首尾空白；**其它一律 `None`**。
+    ///
+    /// 这里刻意不学写入路径的 [`normalize_level`]（那个把未知等级按 `info` 兜住）：
+    /// 查询参数写错是用户手误，静默降级成 `info` 只会让人以为「warn 的日志没了」，
+    /// 调用方拿到 `None` 应当回 400。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "debug" => Some(Self::Debug),
+            "info" => Some(Self::Info),
+            "warn" => Some(Self::Warn),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+
+    /// 严重程度名次：`debug = 0` … `error = 3`（等于枚举的声明顺序）。
+    pub fn rank(self) -> i64 {
+        match self {
+            Self::Debug => 0,
+            Self::Info => 1,
+            Self::Warn => 2,
+            Self::Error => 3,
+        }
+    }
+}
+
+/// 一个插件**全量**日志的四级计数（`GET /api/plugins/{id}/logs` 的 `levels`）。
+///
+/// 这份计数**不受任何筛选影响**：它要是自己也被 `level=warn` 筛过，页面上的
+/// 「≥ debug（4）」就永远只会显示非零的那一档，用户看不到「还有多少条 debug」；
+/// 分页同理，翻第二页时计数不能跟着变。所以它由一条独立的
+/// `SELECT level, COUNT(*) … GROUP BY level` 取，只按 `plugin_id` 收窄。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct PluginLogLevelCounts {
+    pub debug: i64,
+    pub info: i64,
+    pub warn: i64,
+    pub error: i64,
+}
+
+impl PluginLogLevelCounts {
+    /// 把一行 `level -> count` 累加进来；`level` 先过 [`normalize_level`]，
+    /// 所以历史脏值（比如手改库留下的 `fatal`）落在 `info`，四级之和永远等于总条数。
+    pub fn add(&mut self, level: &str, count: i64) {
+        match normalize_level(level) {
+            "debug" => self.debug += count,
+            "warn" => self.warn += count,
+            "error" => self.error += count,
+            _ => self.info += count,
+        }
+    }
+
+    pub fn total(&self) -> i64 {
+        self.debug + self.info + self.warn + self.error
+    }
+
+    /// 「≥ 该级别」的条数：页面下拉里「≥ warn」这一项直接显示它。
+    pub fn at_least(&self, level: LogLevel) -> i64 {
+        match level {
+            LogLevel::Debug => self.total(),
+            LogLevel::Info => self.info + self.warn + self.error,
+            LogLevel::Warn => self.warn + self.error,
+            LogLevel::Error => self.error,
+        }
+    }
+}
+
+/// 一次插件日志查询的全部筛选条件。
+///
+/// 构造时用 [`PluginLogFilter::for_plugin`] 拿默认值，再按需改字段：
+///
+/// ```
+/// # use lumen_store::plugin_logs::{LogLevel, PluginLogFilter};
+/// let filter = PluginLogFilter {
+///     min_level: Some(LogLevel::Warn),
+///     since: Some("2026-11-30T00:00:00.000Z".into()),
+///     ..PluginLogFilter::for_plugin("hello")
+/// };
+/// # let _ = filter;
+/// ```
+///
+/// 字段语义：
+/// - `session_id`：`None` / 空白 = 不筛会话；
+/// - `min_level`：**「≥ 该级别」**，`Some(Warn)` 等价于只看 `warn` + `error`；
+/// - `since` / `until`：RFC3339，两端都含（`at >= since`、`at <= until`）；
+/// - `limit`：夹到 `1..=`[`PLUGIN_LOG_FETCH_MAX`]；
+/// - `before_id`：游标，「只要这一条**更早**的」。它比较的是 `(at, id)` 这个二元组，
+///   不是单纯的 id 大小——同毫秒的多条日志靠 `id DESC` 决胜负，游标沿用同一把尺子，
+///   所以翻页既不重复也不漏。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginLogFilter {
+    pub plugin_id: String,
+    pub session_id: Option<String>,
+    pub min_level: Option<LogLevel>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub limit: i64,
+    pub before_id: Option<String>,
+}
+
+impl PluginLogFilter {
+    /// 某插件的默认筛选：不限会话、不限等级、不限时间、第一页从最新开始。
+    pub fn for_plugin(plugin_id: impl Into<String>) -> Self {
+        Self {
+            plugin_id: plugin_id.into(),
+            session_id: None,
+            min_level: None,
+            since: None,
+            until: None,
+            limit: PLUGIN_LOG_PAGE_MAX,
+            before_id: None,
+        }
+    }
+
+    /// SQL 里的等级阈值（`?5`）：`None` 表示不筛。
+    pub fn min_rank(&self) -> Option<i64> {
+        self.min_level.map(LogLevel::rank)
+    }
+
+    /// 入口归一：空白字符串一律视为没传，时间归一成定长 UTC 毫秒串，`limit` 夹取。
+    ///
+    /// 时间串如果**不是** RFC3339 会被 [`normalize_log_since`] 丢成 `None`（等于不筛）——
+    /// 这是有意的宽容：存储层不做参数校验，`400` 由 HTTP / CLI 层给；直接调存储层的
+    /// 内部调用方（宿主、测试）不该因为一个时间串就把整次查询作废。
+    fn normalized(mut self) -> Self {
+        self.session_id = normalize_session(self.session_id.as_deref()).map(str::to_string);
+        self.since = self.since.as_deref().and_then(normalize_log_since);
+        self.until = self.until.as_deref().and_then(normalize_log_since);
+        self.before_id = normalize_session(self.before_id.as_deref()).map(str::to_string);
+        self.limit = self.limit.clamp(1, PLUGIN_LOG_FETCH_MAX);
+        self
+    }
+}
+
+/// [`Store::list_plugin_logs_filtered`] 与 [`Store::count_plugin_logs_filtered`] 共用的
+/// WHERE 主体（`?1`..`?5`）：插件、会话、时间下界、时间上界、等级阈值。
+///
+/// 每个条件都是 `(?n IS NULL OR …)`，等于让**一条** SQL 同时覆盖「筛」与「不筛」。
+///
+/// 时间比较的前提，写清楚免得以后有人「优化」掉归一：
+/// `at` 落库时是 `time::now_iso()` 的产物，也就是 `2026-11-30T00:02:32.880Z`
+/// 这种**定长** UTC 毫秒串（24 字符，永远带 `Z`、永远三位小数）；入口的 `since` /
+/// `until` 又被 [`normalize_log_since`] 归一到同一个形状。定长 + 同一时区 ⇒
+/// 字符串的字典序**就是**时间的先后，所以 `at >= ?3` / `at <= ?4` 直接做字符串比较
+/// 是对的，不需要任何 SQLite 的日期函数。反过来，如果谁把 `at` 换成带 `+08:00` 偏移
+/// 或者不带毫秒的形式，这个比较立刻失真——归一那一步是这条 SQL 成立的前提。
+///
+/// 等级阈值用 `CASE` 而不是 `level IN (…)` 列表：名次只有一处定义（[`LogLevel::rank`]
+/// 的 SQL 版），新增等级不会漏改；`ELSE 1` 把历史脏值当 `info`，和 [`normalize_level`]
+/// 的口径一致。
+const FILTER_WHERE: &str = "plugin_id = ?1
+           AND (?2 IS NULL OR session_id = ?2)
+           AND (?3 IS NULL OR at >= ?3)
+           AND (?4 IS NULL OR at <= ?4)
+           AND (?5 IS NULL OR
+                CASE level
+                    WHEN 'debug' THEN 0
+                    WHEN 'info' THEN 1
+                    WHEN 'warn' THEN 2
+                    WHEN 'error' THEN 3
+                    ELSE 1
+                END >= ?5)";
 
 /// 一条插件日志。`id` 是 [`lumen_core::new_id`] 生成的十六进制串，`at` 是
 /// `time::now_iso()` 的 UTC 毫秒时间戳（按字符串排序即按时间排序）。
@@ -273,6 +480,117 @@ impl Store {
                 |row| row.get(0),
             )
             .map_err(db_err)
+        })
+        .await
+    }
+
+    /// 按 [`PluginLogFilter`] 取一页日志，新的在前（`ORDER BY at DESC, id DESC`）。
+    ///
+    /// **一条** SQL 覆盖全部筛选维度，条件全用 `(?n IS NULL OR …)`；时间比较直接走
+    /// 字符串（前提见 [`FILTER_WHERE`] 的注释）。
+    ///
+    /// 游标（`before_id`）的语义是「只要比这一条更早的」，比较的是 `(at, id)`：
+    ///
+    /// ```sql
+    /// at <  (SELECT at FROM plugin_logs WHERE id = ?6)
+    /// OR (at = (SELECT at FROM plugin_logs WHERE id = ?6) AND id < ?6)
+    /// ```
+    ///
+    /// 展开成这样而不是 `(at, id) < (…)` 行值比较，是因为 `CASE`/子查询在 SQLite 上
+    /// 的写法更直白，也让「同毫秒 → 比 id」这条规则肉眼可见。子查询按主键取，最多一行；
+    /// **如果游标 id 已经不存在**（比如它被 2000 条上限裁掉了），子查询给 `NULL`，
+    /// 两个比较都不成立，于是这一页是空的——宁可少给一页，也不回退成「第一页」把日志
+    /// 重复一遍；调用方看到 `hasMore == false` 就知道该从头再来了。
+    ///
+    /// `limit` 夹到 `1..=`[`PLUGIN_LOG_FETCH_MAX`]（比页面上限多 1，留给 `hasMore` 探测），
+    /// 返回的条数可能比 `limit` 多一条，调用方自己截。
+    pub async fn list_plugin_logs_filtered(
+        &self,
+        filter: &PluginLogFilter,
+    ) -> Result<Vec<PluginLogEntry>> {
+        let filter = filter.clone().normalized();
+        self.call(move |conn| {
+            let sql = format!(
+                "SELECT id, plugin_id, level, message, at, session_id
+                 FROM plugin_logs
+                 WHERE {FILTER_WHERE}
+                   AND (?6 IS NULL
+                        OR at < (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?6)
+                        OR (at = (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?6)
+                            AND id < ?6))
+                 ORDER BY at DESC, id DESC
+                 LIMIT ?7"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        filter.plugin_id,
+                        filter.session_id,
+                        filter.since,
+                        filter.until,
+                        filter.min_rank(),
+                        filter.before_id,
+                        filter.limit,
+                    ],
+                    row_to_entry,
+                )
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 同 [`PluginLogFilter`] 条件下共有多少条（响应里的 `total`）。
+    ///
+    /// **忽略 `before_id` 与 `limit`**：`total` 回答的是「这个筛选下一共多少条」，
+    /// 翻页时它必须是个不动的数，否则「已显示 200 / 共 4213 条」会随着每次翻页缩水。
+    pub async fn count_plugin_logs_filtered(&self, filter: &PluginLogFilter) -> Result<i64> {
+        let filter = filter.clone().normalized();
+        self.call(move |conn| {
+            let sql = format!("SELECT COUNT(*) FROM plugin_logs WHERE {FILTER_WHERE}");
+            conn.query_row(
+                &sql,
+                params![
+                    filter.plugin_id,
+                    filter.session_id,
+                    filter.since,
+                    filter.until,
+                    filter.min_rank(),
+                ],
+                |row| row.get(0),
+            )
+            .map_err(db_err)
+        })
+        .await
+    }
+
+    /// 该插件**全量**日志的四级计数（不受任何筛选影响，见 [`PluginLogLevelCounts`]）。
+    pub async fn plugin_log_levels(&self, plugin_id: &str) -> Result<PluginLogLevelCounts> {
+        let plugin_id = plugin_id.to_string();
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT level, COUNT(*) FROM plugin_logs
+                     WHERE plugin_id = ?1
+                     GROUP BY level",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![plugin_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(db_err)?;
+            let mut counts = PluginLogLevelCounts::default();
+            for row in rows {
+                let (level, count) = row.map_err(db_err)?;
+                counts.add(&level, count);
+            }
+            Ok(counts)
         })
         .await
     }
@@ -555,5 +873,301 @@ mod tests {
         let entry = entry.session("sess_1").at("2026-11-30T00:00:00.000Z");
         assert_eq!(entry.session_id.as_deref(), Some("sess_1"));
         assert_eq!(entry.at, "2026-11-30T00:00:00.000Z");
+    }
+
+    #[test]
+    fn level_ordering_and_parsing() {
+        // 排序只有一处真相：debug < info < warn < error。
+        assert!(LogLevel::Debug < LogLevel::Info);
+        assert!(LogLevel::Info < LogLevel::Warn);
+        assert!(LogLevel::Warn < LogLevel::Error);
+        assert_eq!(
+            LogLevel::ALL.map(LogLevel::rank),
+            [0, 1, 2, 3],
+            "rank 必须和 Ord 一致，SQL 里的 CASE 按它写的"
+        );
+        assert_eq!(LogLevel::parse(" WARN "), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::parse("Error"), Some(LogLevel::Error));
+        // 查询参数不学写入路径兜底：拼错的等级必须是 `None`，好让上层回 400。
+        assert_eq!(LogLevel::parse("warning"), None);
+        assert_eq!(LogLevel::parse(""), None);
+        assert_eq!(LogLevel::parse("fatal"), None);
+
+        let counts = PluginLogLevelCounts {
+            debug: 1,
+            info: 2,
+            warn: 3,
+            error: 4,
+        };
+        assert_eq!(counts.total(), 10);
+        assert_eq!(counts.at_least(LogLevel::Debug), 10);
+        assert_eq!(counts.at_least(LogLevel::Info), 9);
+        assert_eq!(counts.at_least(LogLevel::Warn), 7);
+        assert_eq!(counts.at_least(LogLevel::Error), 4);
+    }
+
+    /// 一个用后即删的临时库：下面的用例要真跑 SQL，纯结构体测不出来。
+    struct TempStore {
+        dir: std::path::PathBuf,
+        store: Store,
+    }
+
+    impl TempStore {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("lumen-log-filter-{}", lumen_core::new_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = Store::open(dir.join("filter.sqlite")).unwrap();
+            Self { dir, store }
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// 直插样本：`at` 由用例指定，才能造出「跨小时」「同一毫秒多条」这些现场。
+    async fn seed(store: &Store, rows: &[(&str, &str, &str)]) {
+        for (level, message, at) in rows {
+            store
+                .insert_plugin_log(PluginLogEntry::new("demo", *level, *message).at(*at))
+                .await
+                .unwrap();
+        }
+    }
+
+    fn levels_of(rows: &[PluginLogEntry]) -> Vec<&str> {
+        rows.iter().map(|row| row.level.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn min_level_is_a_threshold_and_levels_ignore_the_filter() {
+        let temp = TempStore::new();
+        seed(
+            &temp.store,
+            &[
+                ("debug", "调试细节", "2026-11-30T08:00:00.000Z"),
+                ("info", "启动完成", "2026-11-30T08:01:00.000Z"),
+                ("WARN", "kv 写入被拒", "2026-11-30T08:02:00.000Z"),
+                ("error", "请求超时", "2026-11-30T08:03:00.000Z"),
+            ],
+        )
+        .await;
+
+        let mut filter = PluginLogFilter::for_plugin("demo");
+        filter.min_level = Some(LogLevel::Warn);
+        let rows = temp.store.list_plugin_logs_filtered(&filter).await.unwrap();
+        // 阈值不是等值：`≥ warn` 必须带上 error，并且仍然是新的在前。
+        assert_eq!(levels_of(&rows), ["error", "warn"]);
+        assert_eq!(rows[1].message, "kv 写入被拒", "写入归一后的 warn");
+
+        filter.min_level = Some(LogLevel::Debug);
+        assert_eq!(
+            temp.store
+                .list_plugin_logs_filtered(&filter)
+                .await
+                .unwrap()
+                .len(),
+            4,
+            "min_level=debug 等于四级全要"
+        );
+
+        filter.min_level = Some(LogLevel::Info);
+        assert_eq!(
+            levels_of(&temp.store.list_plugin_logs_filtered(&filter).await.unwrap()),
+            ["error", "warn", "info"],
+            "min_level=info 只掉一条 debug"
+        );
+
+        // `total` 跟着筛选走，`levels` 不跟：它是全量四级计数。
+        filter.min_level = Some(LogLevel::Error);
+        assert_eq!(
+            temp.store
+                .count_plugin_logs_filtered(&filter)
+                .await
+                .unwrap(),
+            1
+        );
+        let counts = temp.store.plugin_log_levels("demo").await.unwrap();
+        assert_eq!(
+            counts,
+            PluginLogLevelCounts {
+                debug: 1,
+                info: 1,
+                warn: 1,
+                error: 1,
+            }
+        );
+        assert_eq!(counts.at_least(LogLevel::Warn), 2);
+        assert_eq!(counts.total(), 4, "levels 的四级之和就是该插件的总条数");
+
+        // 不存在的插件：两块都空，不是错误（404 由 HTTP 层给）。
+        assert_eq!(
+            temp.store.plugin_log_levels("ghost").await.unwrap(),
+            PluginLogLevelCounts::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn since_and_until_bound_the_window_inclusively() {
+        let temp = TempStore::new();
+        seed(
+            &temp.store,
+            &[
+                ("info", "八点", "2026-11-30T08:00:00.000Z"),
+                ("info", "九点", "2026-11-30T09:00:00.000Z"),
+                ("info", "十点", "2026-11-30T10:00:00.000Z"),
+            ],
+        )
+        .await;
+
+        let mut filter = PluginLogFilter::for_plugin("demo");
+        // 不带毫秒 / 带时区偏移的输入都由 `normalize_log_since` 归一成定长 UTC 串，
+        // 归一之后 SQL 里的字符串比较才等价于时间比较。
+        filter.since = Some("2026-11-30T08:00:00Z".into());
+        assert_eq!(
+            temp.store
+                .list_plugin_logs_filtered(&filter)
+                .await
+                .unwrap()
+                .len(),
+            3,
+            "since 是闭区间，08:00 那条本身要留下"
+        );
+
+        filter.since = Some("2026-11-30T17:00:00+08:00".into());
+        assert_eq!(
+            temp.store
+                .list_plugin_logs_filtered(&filter)
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "17:00+08:00 就是 09:00Z"
+        );
+
+        filter.until = Some("2026-11-30T09:00:00.000Z".into());
+        assert_eq!(
+            levels_of(&temp.store.list_plugin_logs_filtered(&filter).await.unwrap()),
+            ["info"],
+            "since 与 until 同时给就是闭区间交集，只剩 09:00 那一条"
+        );
+
+        filter.since = None;
+        assert_eq!(
+            temp.store
+                .list_plugin_logs_filtered(&filter)
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "until 单独用：09:00 以及更早"
+        );
+
+        filter.since = Some("2026-12-01T00:00:00Z".into());
+        filter.until = None;
+        assert!(temp
+            .store
+            .list_plugin_logs_filtered(&filter)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            temp.store
+                .count_plugin_logs_filtered(&filter)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn before_id_paging_neither_duplicates_nor_skips() {
+        let temp = TempStore::new();
+        // 五条里三条同一个毫秒：游标只比 `at` 会重复或漏行，必须靠 `id DESC` 决胜。
+        seed(
+            &temp.store,
+            &[
+                ("info", "八点", "2026-11-30T08:00:00.000Z"),
+                ("info", "九点-甲", "2026-11-30T09:00:00.000Z"),
+                ("warn", "九点-乙", "2026-11-30T09:00:00.000Z"),
+                ("error", "九点-丙", "2026-11-30T09:00:00.000Z"),
+                ("info", "十点", "2026-11-30T10:00:00.000Z"),
+            ],
+        )
+        .await;
+
+        let whole = temp
+            .store
+            .list_plugin_logs_filtered(&PluginLogFilter::for_plugin("demo"))
+            .await
+            .unwrap();
+        assert_eq!(whole.len(), 5);
+
+        // 一页两行地翻到底，把每页拼起来。
+        let mut paged: Vec<PluginLogEntry> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let filter = PluginLogFilter {
+                limit: 2,
+                before_id: cursor.clone(),
+                ..PluginLogFilter::for_plugin("demo")
+            };
+            let page = temp.store.list_plugin_logs_filtered(&filter).await.unwrap();
+            let Some(last) = page.last() else { break };
+            cursor = Some(last.id.clone());
+            paged.extend(page);
+        }
+
+        let ids: Vec<&str> = paged.iter().map(|row| row.id.as_str()).collect();
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 5, "任何一条都不能在相邻两页里重复出现");
+        assert_eq!(
+            ids,
+            whole.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            "翻页拼起来必须和一次取完的顺序完全一致（同毫秒的按 id DESC）"
+        );
+
+        // 游标指向一条已经不存在的行（比如被 2000 条上限裁掉）：给空页而不是回退到第一页。
+        let filter = PluginLogFilter {
+            before_id: Some("no-such-id".into()),
+            ..PluginLogFilter::for_plugin("demo")
+        };
+        assert!(temp
+            .store
+            .list_plugin_logs_filtered(&filter)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // `limit` 夹到 `1..=PLUGIN_LOG_FETCH_MAX`：0 给 1 行，超大给上限（多取一条留给 hasMore）。
+        let filter = PluginLogFilter {
+            limit: 0,
+            ..PluginLogFilter::for_plugin("demo")
+        };
+        assert_eq!(
+            temp.store
+                .list_plugin_logs_filtered(&filter)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let filter = PluginLogFilter {
+            limit: 10_000,
+            ..PluginLogFilter::for_plugin("demo")
+        };
+        assert_eq!(
+            temp.store
+                .list_plugin_logs_filtered(&filter)
+                .await
+                .unwrap()
+                .len(),
+            5
+        );
     }
 }

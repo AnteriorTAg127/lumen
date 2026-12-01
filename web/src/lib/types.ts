@@ -160,7 +160,7 @@ export interface PluginInfo {
    *
    * 只在内存里：重载插件或重启进程就清空——旧崩溃不该在修好之后还挂在清单上。
    */
-  lastCrash?: { at: string; kind: 'trap' | 'panic'; op: string; detail: string; argsPreview?: string };
+  lastCrash?: { at: string; kind: 'trap' | 'panic'; op: string; detail: string; argsPreview?: string; stack?: string[] };
 }
 
 /**
@@ -265,6 +265,46 @@ export interface PluginLogList {
   entries: PluginLogEntry[];
   total: number;
   sessions: PluginLogSession[];
+}
+
+/**
+ * `GET /api/plugins/{id}/logs` 的**完整**响应（0.58 起）。
+ *
+ * 比 [`PluginLogList`] 多的四样都是筛选/分页的产物：
+ * - `items`：本页明细，和 `entries` 是同一个数组（旧字段名保留给报告导出与 e2e 脚本）；
+ * - `levels`：该插件**全量**的四级计数，**不受任何筛选影响**——级别下拉里的
+ *   「≥ warn（12）」要是自己也被筛过，就永远看不出「还有多少条 debug」；
+ * - `since` / `until`：服务端归一后的时间窗（RFC3339 UTC，没传就是 `null`）；
+ * - `hasMore`：这个筛选下还有更早的行，页面据此决定「加载更早」能不能点。
+ */
+export interface PluginLogPage extends PluginLogList {
+  items: PluginLogEntry[];
+  levels: PluginLogLevelCounts;
+  since: IsoUtc | null;
+  until: IsoUtc | null;
+  hasMore: boolean;
+}
+
+/** 一个插件全量日志的四级计数（`levels`）：四级之和永远等于 `total` 的全量版。 */
+export interface PluginLogLevelCounts {
+  debug: number;
+  info: number;
+  warn: number;
+  error: number;
+}
+
+/**
+ * 日志查询的筛选条件：拼进 `GET /api/plugins/{id}/logs` 的查询串。
+ *
+ * 语义和后端一一对应：`level` 是**阈值**（`warn` = `warn` + `error`），
+ * `since`/`until` 是闭区间，`beforeId` 是「只看比这条更早的」游标（上一页最后一条的 id）。
+ */
+export interface PluginLogOptions {
+  sessionId?: string;
+  level?: PluginLogLevel;
+  since?: string;
+  until?: string;
+  beforeId?: string;
 }
 /** `DELETE /api/plugins/{id}/logs`：删掉的条数。 */
 export interface PluginLogCleared { id: string; removed: number }
@@ -1051,6 +1091,34 @@ export interface AutoUpgradeSettings {
   channel: UpgradeChannel;
   /** 只装通过信任校验的签名：打开后未签名/不可信的源整片 blocked。 */
   trustRequired: boolean;
+  /**
+   * 定期检查间隔（小时）：`0` = 不自动检查，`1..=168` = 每 N 小时给收藏源各算一次建议。
+   * 它只调度「算计划」，结果进 `GET /api/plugins/market/upgrade-plan/last`，一个字节都不装。
+   */
+  checkEveryHours?: number;
+}
+
+/** 定期检查里单个收藏源的结论：`ok=false` 时 `error` 一定在，且不影响别的源。 */
+export interface ScheduledSourceReport {
+  repo: string;
+  ok: boolean;
+  upgradable: number;
+  blocked: number;
+  error?: string;
+}
+
+/**
+ * `GET /api/plugins/market/upgrade-plan/last`：上一次定期检查的结果。
+ * 快照只活在服务进程内存里（重启清零），所以从没跑过时 `checkedAt` 是 `null`。
+ */
+export interface ScheduledCheckReport {
+  /** 当前设置开着吗（`everyHours !== 0`）。 */
+  enabled: boolean;
+  everyHours: number;
+  checkedAt: string | null;
+  nextCheckAt: string | null;
+  sources: ScheduledSourceReport[];
+  summary: { upgradable: number; blocked: number; sources: number };
 }
 
 export type UpgradePlanAction = 'upgrade' | 'skip' | 'blocked';

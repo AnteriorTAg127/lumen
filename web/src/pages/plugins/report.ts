@@ -308,6 +308,9 @@ function pluginReportSections(input: PluginReportInput, heading: SectionHeading)
       '',
       `- ${kind} · \`${plugin.lastCrash.op}\` · ${plugin.lastCrash.at}`,
       `- ${oneLine(plugin.lastCrash.detail)}`,
+      ...(plugin.lastCrash.stack?.length
+        ? ['- 调用栈：', ...plugin.lastCrash.stack.map(frame => `  - \`${oneLine(frame)}\``)]
+        : []),
       ...(plugin.lastCrash.argsPreview ? [`- 参数：\`${oneLine(plugin.lastCrash.argsPreview)}\``] : []),
     );
   }

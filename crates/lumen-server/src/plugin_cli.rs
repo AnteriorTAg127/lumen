@@ -6,6 +6,7 @@
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::Subcommand;
 use lumen_core::config::AppConfig;
@@ -182,6 +183,15 @@ pub enum PluginAction {
         /// 只看这个时间之后的日志（RFC3339，例如 `2026-11-30T00:00:00.000Z`）
         #[arg(long, value_name = "RFC3339")]
         since: Option<String>,
+        /// 只看这个时间之前的日志（RFC3339）；和 `--since` 一起用就是闭区间
+        #[arg(long, value_name = "RFC3339")]
+        until: Option<String>,
+        /// 等级阈值：只显示 ≥ 该级别的日志（`debug` / `info` / `warn` / `error`）
+        #[arg(long, value_name = "LEVEL")]
+        level: Option<String>,
+        /// 游标：只显示比这一条更早的日志（上一页最后一条的 id，`--json` 输出里能拿到）
+        #[arg(long = "before-id", value_name = "ID")]
+        before_id: Option<String>,
     },
     /// 插件运行时台账：调用 / 失败 / 钩子 / 超时 / 耗时 / 最近错误
     ///
@@ -280,11 +290,14 @@ pub enum MarketAction {
     /// 按自动升级策略出建议清单：绿=升、灰=跳、橙=挡，一个字节都不装
     #[command(name = "plan")]
     Plan {
-        /// 仓库地址（http(s):// 或本地目录），相对路径按当前目录解析
-        repo: String,
+        /// 仓库地址（http(s):// 或本地目录），相对路径按当前目录解析；用 `--last` 时可省略
+        repo: Option<String>,
         /// 输出与 `GET /api/plugins/market/upgrade-plan` 同形的 JSON
         #[arg(long)]
         json: bool,
+        /// 只看上次定期检查的结果（不触发新检查；结果在服务进程内存里，需要服务在跑）
+        #[arg(long)]
+        last: bool,
     },
     /// 按设置里的策略跑一遍：默认只预览，`--apply` 才真的装
     #[command(name = "auto")]
@@ -1402,29 +1415,59 @@ fn resolve_page_path(dir: &Path, entry: &str) -> std::result::Result<PathBuf, St
     Ok(canonical)
 }
 
+/// `plugin logs` 的筛选参数。
+///
+/// 收成一个结构体而不是继续加形参：`run_logs` 原本就七个参数，再补三个会踩
+/// `clippy::too_many_arguments`；而这几项本来就是「一次查询」的一组输入。
+struct LogsQuery<'a> {
+    /// 每页条数（夹到 1..=500，默认 50）。
+    limit: i64,
+    /// 只看某个回合写的日志。
+    session: Option<&'a str>,
+    /// 等级阈值：只显示 ≥ 该级别的日志。
+    level: Option<&'a str>,
+    /// 时间下界（RFC3339，闭区间）。
+    since: Option<&'a str>,
+    /// 时间上界（RFC3339，闭区间）。
+    until: Option<&'a str>,
+    /// 游标：只显示比这一条更早的日志。
+    before_id: Option<&'a str>,
+}
+
+/// CLI 里「空白 = 没传」的统一口径（和 HTTP 的 `non_empty` 一致）。
+fn non_empty(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// CLI 的时间参数：空白等于没传；非 RFC3339 就报错（文案对齐 HTTP 的 400，只是多了
+/// 原始的输入，终端里能直接看出是哪个参数写错了）。
+fn log_bound(raw: Option<&str>, name: &str) -> std::result::Result<Option<String>, String> {
+    match non_empty(raw) {
+        Some(raw) => lumen_store::normalize_log_since(raw)
+            .map(Some)
+            .ok_or_else(|| format!("{name} 需要 RFC3339 时间：{raw}")),
+        None => Ok(None),
+    }
+}
+
 /// `lumen plugin logs <id>`：打印最近的运行日志，`--clear` 清空，`--json` 给脚本用。
+///
+/// 筛选口径和 `GET /api/plugins/{id}/logs` **完全一致**：同一份
+/// [`lumen_store::plugin_logs::PluginLogFilter`]、同一条 SQL，所以终端里 `--level warn`
+/// 看到的行和页面上「≥ warn」看到的行是同一批。五个筛选可以任意叠加；参数写错就在
+/// 终端报错，而不是静默退回全量。
 ///
 /// 日志是插件调 `host_call("log")` 时宿主落库的，不依赖插件此刻还装着——
 /// 卸载之后仍然能查到最后一次运行说过什么，所以这里不校验插件是否存在。
 async fn run_logs(
     store: &lumen_store::Store,
     id: &str,
-    limit: i64,
+    query: LogsQuery<'_>,
     clear: bool,
     json: bool,
-    session: Option<&str>,
-    since: Option<&str>,
 ) -> std::result::Result<(), String> {
-    // 空串/空白视为「不筛」，与 HTTP 的 `?sessionId=` 口径一致。
-    let session = session.map(str::trim).filter(|id| !id.is_empty());
-    // 时间范围只收 RFC3339，归一成 UTC 毫秒串；非法输入直接报错，别静默当成全量。
-    let since = match since.map(str::trim).filter(|raw| !raw.is_empty()) {
-        Some(raw) => Some(
-            lumen_store::normalize_log_since(raw)
-                .ok_or_else(|| format!("since 需要 RFC3339 时间：{raw}"))?,
-        ),
-        None => None,
-    };
+    // 清空不看筛选，而且放在参数校验之前：`--clear --since 昨天` 里那个非法时间串
+    // 不该把「清空」这件事一起挡住（`--clear` 的语义本来就是「清掉这个插件的日志」）。
     if clear {
         let removed = store
             .clear_plugin_logs(id)
@@ -1444,12 +1487,54 @@ async fn run_logs(
         return Ok(());
     }
 
-    let entries = store
-        .list_plugin_logs_by_session(id, session, limit, since.as_deref())
+    // 空串/空白视为「不筛」，与 HTTP 的 `?sessionId=` / `?level=` 口径一致。
+    let session = non_empty(query.session);
+    let before_id = non_empty(query.before_id);
+    let level = match non_empty(query.level) {
+        Some(raw) => Some(
+            lumen_store::plugin_logs::LogLevel::parse(raw).ok_or_else(|| {
+                format!(
+                    "未知的日志级别：{raw}（可选 {}）",
+                    lumen_store::plugin_logs::LogLevel::NAMES
+                )
+            })?,
+        ),
+        None => None,
+    };
+    // 时间范围只收 RFC3339，归一成定长 UTC 毫秒串（存储层的字符串比较靠这个前提）。
+    let since = log_bound(query.since, "since")?;
+    let until = log_bound(query.until, "until")?;
+    if let (Some(since), Some(until)) = (since.as_deref(), until.as_deref()) {
+        if since > until {
+            return Err("since 不能晚于 until".to_string());
+        }
+    }
+
+    let page = query.limit.clamp(1, lumen_store::PLUGIN_LOG_PAGE_MAX);
+    let filter = lumen_store::plugin_logs::PluginLogFilter {
+        plugin_id: id.to_string(),
+        session_id: session.map(str::to_string),
+        min_level: level,
+        since: since.clone(),
+        until: until.clone(),
+        // 多取一条：`has_more` 靠「回来的行数 > page」判断。
+        limit: page + 1,
+        before_id: before_id.map(str::to_string),
+    };
+    let mut entries = store
+        .list_plugin_logs_filtered(&filter)
         .await
         .map_err(|e| e.to_string())?;
+    let has_more = entries.len() as i64 > page;
+    entries.truncate(page as usize);
     let total = store
-        .count_plugin_logs_by_session(id, session, since.as_deref())
+        .count_plugin_logs_filtered(&filter)
+        .await
+        .map_err(|e| e.to_string())?;
+    // 四级计数是全量的（不受筛选影响），所以「只看 warn」时也能顺手告诉用户
+    // 「一共 1 条 error、3 条 debug」，不必再来一次。
+    let levels = store
+        .plugin_log_levels(id)
         .await
         .map_err(|e| e.to_string())?;
     // 会话列：标题优先，没有标题/会话已删就回落到 id 前 12 位。未归属回合不进下拉，
@@ -1469,8 +1554,13 @@ async fn run_logs(
     if json {
         let value = serde_json::json!({
             "id": id,
+            "items": entries,
             "entries": entries,
             "total": total,
+            "levels": levels,
+            "since": since,
+            "until": until,
+            "hasMore": has_more,
             "sessions": sessions,
         });
         println!(
@@ -1480,8 +1570,13 @@ async fn run_logs(
         return Ok(());
     }
     if entries.is_empty() {
-        if since.is_some() {
-            println!("· {} 在这个时间范围内没有日志", id);
+        let filtered = session.is_some()
+            || level.is_some()
+            || since.is_some()
+            || until.is_some()
+            || before_id.is_some();
+        if filtered {
+            println!("· {} 在当前筛选下没有日志", id);
             return Ok(());
         }
         // 空有两种原因：还没打过日志，或者插件已经卸了。分清楚，别让人白等。
@@ -1507,8 +1602,21 @@ async fn run_logs(
         let short: String = session.chars().take(12).collect();
         println!("会话筛选：{short}（完整 id：{session}）");
     }
-    if let Some(since) = since.as_deref() {
-        println!("时间范围：{since} 之后");
+    if let Some(level) = level {
+        println!(
+            "等级筛选：≥ {}（该插件全量：debug {} / info {} / warn {} / error {}）",
+            level.as_str(),
+            levels.debug,
+            levels.info,
+            levels.warn,
+            levels.error
+        );
+    }
+    match (since.as_deref(), until.as_deref()) {
+        (Some(since), Some(until)) => println!("时间范围：{since} ～ {until}"),
+        (Some(since), None) => println!("时间范围：{since} 之后"),
+        (None, Some(until)) => println!("时间范围：{until} 之前"),
+        (None, None) => {}
     }
     println!(
         "{:<26} {:<12} {:<6} 插件：消息",
@@ -1528,6 +1636,15 @@ async fn run_logs(
             entry.plugin_id,
             entry.message
         );
+    }
+    if has_more {
+        // 游标就是这一页最后一条的 id：同毫秒的多条靠 `id DESC` 决胜，翻页不会重复。
+        if let Some(last) = entries.last() {
+            println!(
+                "…还有更早的日志（继续翻：lumen plugin logs {id} --before-id {}）",
+                last.id
+            );
+        }
     }
     Ok(())
 }
@@ -1729,6 +1846,7 @@ async fn run_market(
     store: &lumen_store::Store,
     host: &PluginHost,
     action: MarketAction,
+    config: &AppConfig,
 ) -> std::result::Result<(), String> {
     let mut settings = store.app_settings().await.map_err(|e| e.to_string())?;
 
@@ -1880,7 +1998,19 @@ async fn run_market(
             dry_run,
             json,
         } => run_market_upgrade(host, &repo, dry_run, json, &settings).await,
-        MarketAction::Plan { repo, json } => run_market_plan(host, &repo, json, &settings).await,
+        MarketAction::Plan { repo, json, last } => {
+            if last {
+                run_market_plan_last(json, config).await
+            } else {
+                match repo {
+                    Some(repo) => run_market_plan(host, &repo, json, &settings).await,
+                    None => Err(
+                        "`plan` 需要仓库地址：`lumen plugin market plan <repo>`；只想看上次定期检查就用 `--last`"
+                            .to_string(),
+                    ),
+                }
+            }
+        }
         MarketAction::Auto {
             repo,
             apply,
@@ -1991,6 +2121,100 @@ async fn run_market_plan(
     }
     print_upgrade_plan(&report);
     Ok(())
+}
+
+/// `market plan --last`：打印**上一次**定期检查的结论，绝不触发新检查。
+///
+/// 快照只在服务进程内存里（不建表、不落库），所以只能问正在跑的服务：CLI 自己这个
+/// 进程里那份永远是空的，硬读只会得到一句误导人的「从没检查过」。服务没起来就直说，
+/// 别让人以为「开关打开了但什么都没发生」。
+async fn run_market_plan_last(json: bool, config: &AppConfig) -> std::result::Result<(), String> {
+    let host = match config.host.trim() {
+        "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1".to_string(),
+        other => other.to_string(),
+    };
+    let url = format!(
+        "http://{host}:{}/api/plugins/market/upgrade-plan/last",
+        config.port
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|err| format!("HTTP 客户端创建失败：{err}"))?;
+    let mut request = client.get(&url);
+    if let Some(token) = config
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await.map_err(|err| {
+        format!("连不上 {url}：{err}。定期检查的结果只在服务进程内存里，先 `lumen serve` 再试")
+    })?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("读取上次检查结果失败（HTTP {status}）：{text}"));
+    }
+    let view: serde_json::Value =
+        serde_json::from_str(&text).map_err(|err| format!("服务返回无法解析：{err}"))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&view).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    print_market_plan_last(&view);
+    Ok(())
+}
+
+/// 人读格式：开关 / 间隔、上次与下次时间、每个收藏源一行结论。
+fn print_market_plan_last(view: &serde_json::Value) {
+    let enabled = view["enabled"].as_bool().unwrap_or(false);
+    let hours = view["everyHours"].as_u64().unwrap_or(0);
+    if enabled {
+        println!("定期检查：每 {hours} 小时一次（只算建议，不会安装）");
+    } else {
+        println!("定期检查：未开启（设置 → 插件 → 定期检查：关闭/每 6 小时/每天/每周）");
+    }
+    let Some(checked_at) = view["checkedAt"].as_str() else {
+        println!("上次检查：（还没有跑过）服务启动后最多 60 秒会补第一轮");
+        return;
+    };
+    println!(
+        "上次检查 {checked_at} · 下次 {}",
+        view["nextCheckAt"].as_str().unwrap_or("—")
+    );
+    let sources = view["sources"].as_array().cloned().unwrap_or_default();
+    if sources.is_empty() {
+        println!("一个收藏源都没有：`lumen plugin market add <repo>` 收藏之后才有建议可出");
+        return;
+    }
+    for item in &sources {
+        let repo = item["repo"].as_str().unwrap_or("?");
+        if item["ok"].as_bool().unwrap_or(false) {
+            println!(
+                "  ✓ {repo}：可升 {} · 挡住 {}",
+                item["upgradable"].as_u64().unwrap_or(0),
+                item["blocked"].as_u64().unwrap_or(0)
+            );
+        } else {
+            println!(
+                "  ✗ {repo}：{}",
+                item["error"].as_str().unwrap_or("未知错误")
+            );
+        }
+    }
+    let summary = &view["summary"];
+    println!(
+        "  合计 {} 个源：可升 {} · 挡住 {}",
+        summary["sources"].as_u64().unwrap_or(0),
+        summary["upgradable"].as_u64().unwrap_or(0),
+        summary["blocked"].as_u64().unwrap_or(0)
+    );
 }
 
 /// 计划清单的表格形态：`↑` 升、`·` 跳、`✗` 挡，右边跟一句人话理由。
@@ -2618,7 +2842,7 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             println!("提示：真正的实例化检查发生在安装/重载时（宿主会用 wasmi 校验导入导出）");
             Ok(())
         }
-        PluginAction::Market { action } => run_market(&market_store, &host, action).await,
+        PluginAction::Market { action } => run_market(&market_store, &host, action, config).await,
         PluginAction::Logs {
             id,
             limit,
@@ -2626,15 +2850,23 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             json,
             session,
             since,
+            until,
+            level,
+            before_id,
         } => {
             run_logs(
                 &log_store,
                 &id,
-                limit,
+                LogsQuery {
+                    limit,
+                    session: session.as_deref(),
+                    level: level.as_deref(),
+                    since: since.as_deref(),
+                    until: until.as_deref(),
+                    before_id: before_id.as_deref(),
+                },
                 clear,
                 json,
-                session.as_deref(),
-                since.as_deref(),
             )
             .await
         }

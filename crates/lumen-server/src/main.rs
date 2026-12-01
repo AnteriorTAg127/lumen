@@ -243,6 +243,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         None => tracing::info!("插件台账按天留存已关闭（LUMEN_STATS_FLUSH_SECS=0）"),
     }
 
+    // 4.6) 插件市场的「定期只出建议」检查（默认关闭，设置里 checkEveryHours 打开）。
+    // 循环本身常驻：间隔是运行时可改的设置，改了不该要求重启；关着的时候每分钟只是
+    // 读一次设置再 `continue`，代价可以忽略。
+    spawn_scheduled_upgrade_checks(state.store.clone(), state.plugins.clone());
+
     print_banner(&config, &addr, plugin_count, tool_count);
 
     if config.open_browser {
@@ -329,6 +334,46 @@ fn spawn_stats_flush(
         }
     });
     Some(handle)
+}
+
+/// 定期检查的醒着节奏：60 秒看一眼「到点没有」，到点才真算。
+///
+/// 与台账循环的区别有两处：**不写库**（结果只留在 `routes::plugins` 的进程内快照，
+/// 重启清零），**不装东西**（只算 `upgrade_plan`，安装器那条路一个字都不碰）。
+/// 判据与计算都在 `lumen_api::routes::plugins` 里，这里只负责「每 60 秒问一次」。
+fn spawn_scheduled_upgrade_checks(store: Store, plugins: Arc<PluginHost>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(
+            lumen_api::routes::plugins::SCHEDULED_CHECK_TICK_SECS,
+        ));
+        // 错过就往后排：检查是「过期即补一次」，补一串 tick 只会白算。
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let settings = match store.app_settings().await {
+                Ok(settings) => settings,
+                Err(err) => {
+                    tracing::warn!(error = %err, "读设置失败，跳过这一轮插件市场定期检查");
+                    continue;
+                }
+            };
+            match lumen_api::routes::plugins::scheduled_check_tick(&plugins, &settings.plugins)
+                .await
+            {
+                lumen_api::routes::plugins::ScheduledTick::Off => {}
+                lumen_api::routes::plugins::ScheduledTick::NotDue => {}
+                lumen_api::routes::plugins::ScheduledTick::Done(report) => tracing::info!(
+                    hours = report.every_hours,
+                    sources = report.summary.sources,
+                    upgradable = report.summary.upgradable,
+                    blocked = report.summary.blocked,
+                    checked_at = %report.checked_at,
+                    next_check_at = %report.next_check_at,
+                    "插件市场定期检查完成（只出建议，没有安装任何东西）"
+                ),
+            }
+        }
+    })
 }
 
 /// 把当前增量写进 `plugin_stats_daily`：**两段式**——先取批次，写库成功才提交水位。

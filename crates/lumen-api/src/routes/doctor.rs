@@ -1224,7 +1224,57 @@ fn backup_check(config: &AppConfig) -> Check {
 // 10) upgrade：自动升级策略
 // ---------------------------------------------------------------------------
 
+/// 插件自动升级这一项：策略事实 + 定期检查事实。
+///
+/// 定期检查那一句只读进程内快照——体检**不触发**检查，跑一次 `lumen doctor` 不该顺手
+/// 算一轮计划（那是有网络与磁盘代价的动作，体检要保持廉价、只读）。
 fn upgrade_check(settings: &Result<AppSettings, String>) -> Check {
+    let mut result = upgrade_policy_check(settings);
+    let Ok(settings) = settings else {
+        return result;
+    };
+    let hours = settings.plugins.auto_upgrade.check_every_hours;
+    let snapshot = super::plugins::scheduled_report();
+    let fact = scheduled_check_fact(hours, snapshot.as_ref());
+    result.detail = format!("{}；{fact}", result.detail);
+    if let Value::Object(map) = &mut result.facts {
+        map.insert("checkEveryHours".to_string(), json!(hours));
+        match &snapshot {
+            Some(report) => {
+                map.insert("lastCheckedAt".to_string(), json!(report.checked_at));
+                map.insert("nextCheckAt".to_string(), json!(report.next_check_at));
+            }
+            None => {
+                map.insert("lastCheckedAt".to_string(), Value::Null);
+            }
+        }
+    }
+    result
+}
+
+/// 定期检查那一句事实：`每 N 小时自动检查（上次 …）` 或 `未开启自动检查`。
+fn scheduled_check_fact(
+    every_hours: u32,
+    snapshot: Option<&super::plugins::ScheduledReport>,
+) -> String {
+    if every_hours == 0 {
+        return "未开启自动检查".to_string();
+    }
+    match snapshot {
+        Some(report) => format!(
+            "每 {every_hours} 小时自动检查（上次 {}）",
+            report.checked_at
+        ),
+        // 快照是进程内的：`lumen doctor` 自己这个进程永远是空的，只有 serve 进程里那份
+        // 才可能是刚跑过的。所以这里说「本进程」，别一口咬定「从没检查过」。
+        None => {
+            format!("每 {every_hours} 小时自动检查（本进程没有上次记录，快照只活在 serve 内存里）")
+        }
+    }
+}
+
+/// 策略本身那几项（开关、通道、信任密钥）。
+fn upgrade_policy_check(settings: &Result<AppSettings, String>) -> Check {
     const ID: &str = "upgrade";
     const TITLE: &str = "插件自动升级";
     let settings = match settings {
@@ -1797,4 +1847,45 @@ fn nanos() -> u128 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod scheduled_fact_tests {
+    use super::scheduled_check_fact;
+    use crate::routes::plugins::{ScheduledReport, ScheduledSummary};
+
+    fn report(checked_at: &str) -> ScheduledReport {
+        ScheduledReport {
+            checked_at: checked_at.to_string(),
+            every_hours: 6,
+            next_check_at: "2026-12-01T13:00:00Z".to_string(),
+            sources: Vec::new(),
+            summary: ScheduledSummary::default(),
+        }
+    }
+
+    #[test]
+    fn fact_says_off_when_the_interval_is_zero() {
+        assert_eq!(scheduled_check_fact(0, None), "未开启自动检查");
+        // 关着的时候即使内存里还有旧快照，也只说「未开启」。
+        assert_eq!(
+            scheduled_check_fact(0, Some(&report("2026-12-01T07:00:00Z"))),
+            "未开启自动检查"
+        );
+    }
+
+    #[test]
+    fn fact_names_the_last_check_when_the_snapshot_is_there() {
+        let fact = scheduled_check_fact(6, Some(&report("2026-12-01T07:00:00Z")));
+        assert_eq!(fact, "每 6 小时自动检查（上次 2026-12-01T07:00:00Z）");
+    }
+
+    #[test]
+    fn fact_admits_the_snapshot_is_process_local() {
+        let fact = scheduled_check_fact(6, None);
+        assert!(
+            fact.starts_with("每 6 小时自动检查（本进程没有上次记录"),
+            "{fact}"
+        );
+    }
 }
