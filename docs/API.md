@@ -1183,6 +1183,45 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 - 文件名用 UTC 日期（`lumen-plugin-logs-2026-11-30.csv`），与 `GET /api/audit/export`
   的 `lumen-audit-<date>.<ext>` 是同一套写法。
 
+#### CLI
+
+`lumen plugin logs-export` 是上面这个端点的对等物。它挂在 `plugin` 下面、和
+`logs <id>` **平级**（不是它的子命令）：语义是「按当前筛选导出一份跨插件的留档」，
+塞进某个插件下面会让人以为只导那一个。筛选走同一个 `AggregateLogFilter`、同一条 SQL，
+所以终端导出的行与页面点导出拿到的行是同一批。
+
+```bash
+lumen plugin logs-export                                  # csv → stdout
+lumen plugin logs-export --format json | jq .count        # 直接喂管道
+lumen plugin logs-export --out logs.csv --level warn --plugin a,b --limit 2000
+```
+
+| 参数 | 缺省 | 说明 |
+| --- | --- | --- |
+| `--format <csv\|json>` | `csv` | 两种格式的正文与 HTTP 端点**逐字一致**（见上一节）；其它值退出码 2 |
+| `--out <path>` | `-` | `-` 表示 stdout；其它值是文件路径，写成功后向 stderr 打一行人话 |
+| `--level <all\|debug\|info\|warn\|error>` | `all` | 阈值语义，`all` 等于不筛；大小写不敏感，其它值退出码 2 |
+| `--since <RFC3339>` / `--until <RFC3339>` | 无 | 严格 RFC3339，归一成定长 UTC 毫秒串再比较；`since > until` 退出码 2 |
+| `--plugin <a,b>` | 无 | `--plugin a,b` 与 `--plugin a --plugin b` 都行（可混用）；去重保序，最多 64 个，超了截断并在 stderr 提示 |
+| `--search <text>` | 无 | 大小写不敏感、`%`/`_` 按字面匹配；超过 200 字符截断并在 stderr 提示 |
+| `--limit <n>` | `5000` | 夹到 1..=5000（越界按边界，不报错）；截断判定与 HTTP 一样是 `hasMore` |
+| `--data-dir <dir>` | 系统用户数据目录 | 同其它 `lumen` 子命令 |
+
+退出码：
+
+- `0` 成功——含「被截断但文件已写全」：截断时 stderr 多一行
+  `… 还有更多日志（已导出前 N 行；收窄 since/until 或降低 limit 继续）`，
+  **stdout 的字节不受影响**，退出码仍是 0（`hasMore` 已经写在 JSON 里，脚本按字段分支）。
+- `2` 参数错误：`--format` 不认识、`--level` 不认识、`--since`/`--until` 不是 RFC3339、
+  `since > until`。和 clap 自身的解析失败同一个码，脚本可以统一「改参数再来」。
+- `1` 运行错误：打开库失败、查询失败、`--out` 写不进去（目录不存在、没权限）。
+
+`--out -` 的字节约定：stdout 就是正文本身，**末尾不补换行**。CSV 的最后一条记录以
+单个 `CRLF` 收尾（RFC4180 的记录分隔符），JSON 以 `}` 收尾；提示信息一律走 stderr，
+所以 `lumen plugin logs-export --format json | python3 -c 'import json,sys;json.load(sys.stdin)'`
+不需要任何过滤。数据目录里没有库时不是错误：照样输出「BOM + 表头」（CSV）或
+`count: 0` 的 JSON，且**不会**顺手建库。
+
 `blocked` 的插件仍然在 `GET /api/plugins` 里（`status: "blocked"`、`lastError` 是「需要授权：…」），但 `GET /api/plugins/{id}/pages` 与页面 HTML 返回 409 `conflict`（插件在，只是没授权），工具、指令、钩子都不注册。风险能力目前只有 `http`；`kv`/`log`/`time` 默认授予。等价 CLI 是 `lumen plugin grants|grant|revoke`，设计见 [`docs/features/plugin-capability-grants.md`](features/plugin-capability-grants.md)。
 
 `PluginInfo.hooks` 列出清单里声明的钩子名（`tool.before` / `tool.after` / `turn.before` / `turn.after`）；`PluginInfo.hookDetails` 是同一批钩子的声明面 `[{name,title,kind,description,reads,writes,enforced}]`：`kind` 按钩子点推导（只有 `tool.before` 是 `gate`），`reads`/`writes` 取自清单、未声明时是 `[]`，`enforced` 为 `true` 表示声明了 `reads` 或 `writes`、宿主会按声明裁剪载荷 / 写回。两个字段都没有声明时是 `[]`（不是 `null`），老服务端可能只给 `hooks`。字段语义、每个钩子点的真实 payload 与「声明即边界」见 [`docs/features/plugin-hook-contract.md`](features/plugin-hook-contract.md)。

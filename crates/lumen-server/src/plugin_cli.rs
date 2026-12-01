@@ -197,6 +197,50 @@ pub enum PluginAction {
         #[arg(long, value_name = "TEXT")]
         grep: Option<String>,
     },
+    /// 跨插件导出运行日志（CSV / JSON），与 `GET /api/plugins/logs/export` 同口径
+    ///
+    /// 和 `logs <id>` 平级、而不是它的子命令：这条命令的语义是「按当前筛选导出一份
+    /// 跨插件的留档」，挂到某个插件下面会让人以为只导那一个。筛选（`--level`
+    /// `--since`/`--until` `--plugin` `--search` `--limit`）与 HTTP 端点的 query
+    /// 逐字同义，导出的是「当前筛选下最新的一批」，不接游标、不续传。
+    ///
+    /// 退出码：`0` 成功（含「被截断但文件已写全」）／`2` 参数写错／`1` 运行出错；
+    /// 被截断时 stdout 的字节不受影响，只在 **stderr** 多一行提示。
+    #[command(name = "logs-export")]
+    LogsExport {
+        /// 输出格式：`csv`（缺省，Excel 友好）或 `json`（带 filters，便于核对口径）
+        #[arg(
+            long,
+            value_name = "FORMAT",
+            default_value = "csv",
+            value_parser = parse_export_format
+        )]
+        format: LogsExportFormat,
+        /// 输出文件；`-`（缺省）表示写标准输出，且不额外补换行（字节干净，可直接重定向）
+        #[arg(long, value_name = "PATH", default_value = "-")]
+        out: String,
+        /// 等级阈值：只导出 ≥ 该级别的日志；`all`（或不给）等于不筛，其余只认
+        /// `debug` / `info` / `warn` / `error`
+        #[arg(long, value_name = "LEVEL")]
+        level: Option<String>,
+        /// 只导出这个时间之后的日志（严格 RFC3339，如 `2026-11-30T00:00:00.000Z`）
+        #[arg(long, value_name = "RFC3339")]
+        since: Option<String>,
+        /// 只导出这个时间之前的日志（严格 RFC3339）；和 `--since` 一起就是闭区间
+        #[arg(long, value_name = "RFC3339")]
+        until: Option<String>,
+        /// 只导出这些插件的日志：`--plugin a,b` 或 `--plugin a --plugin b` 都行
+        /// （两种写法可以混用，重复项去重；最多 64 个，超了截断并在 stderr 提示）
+        #[arg(long = "plugin", value_name = "A,B", value_delimiter = ',')]
+        plugin: Vec<String>,
+        /// 只导出消息里包含这段文字的日志（大小写不敏感；`%` / `_` 按字面匹配；
+        /// 超过 200 字符截断并在 stderr 提示）
+        #[arg(long, value_name = "TEXT")]
+        search: Option<String>,
+        /// 最多导出多少行（1–5000，缺省 5000；越界按边界处理）
+        #[arg(long, value_name = "N")]
+        limit: Option<i64>,
+    },
     /// 插件运行时台账：调用 / 失败 / 钩子 / 超时 / 耗时 / 最近错误
     ///
     /// 台账活在**服务进程**的内存里，命令行这里是新起的一个进程，一次调用都没跑过，
@@ -403,6 +447,32 @@ pub enum HooksAction {
 
 /// 执行一个插件子命令，返回进程退出码。
 pub fn run(action: PluginAction, data_dir: Option<PathBuf>) -> i32 {
+    // `logs-export` 要把失败分成两种退出码（`2` 参数错 / `1` 运行错），而
+    // `run_inner` 的 `Result<(), String>` 只有一种失败。所以在这一层先接住它，
+    // 别让那句「参数写错了」被压成 1——脚本靠退出码分支是这条命令的用法之一。
+    if let PluginAction::LogsExport {
+        format,
+        out,
+        level,
+        since,
+        until,
+        plugin,
+        search,
+        limit,
+    } = action
+    {
+        return logs_export_from_args(LogsExportArgs {
+            format,
+            out,
+            level,
+            since,
+            until,
+            plugin,
+            search,
+            limit,
+            data_dir,
+        });
+    }
     match run_inner(action, data_dir) {
         Ok(()) => 0,
         Err(message) => {
@@ -1668,6 +1738,389 @@ async fn run_logs(
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `lumen plugin logs-export`：跨插件日志导出的 CLI 对等物
+// ---------------------------------------------------------------------------
+
+/// `logs-export --format` 的取值。
+///
+/// 用自己的一层枚举而不是 clap 的 `ValueEnum`：校验函数 [`parse_export_format`]
+/// 要能给出和 HTTP 端点同一句话的文案（「format 只能是 csv 或 json（缺省 csv）」），
+/// 而且 `http 400` ↔ `CLI 退出码 2` 的映射得由我们自己说了算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogsExportFormat {
+    Csv,
+    Json,
+}
+
+/// `--format` 的解析器：大小写与首尾空白不敏感，只认 `csv` / `json`。
+///
+/// 缺省值 `csv` 由 clap 的 `default_value` 给（走的是同一个解析器），所以
+/// `--format ""` 这种显式空串也会被这里拒掉——HTTP 端点那边空串按「没传」处理，
+/// 那是为了容忍手写 URL 时多一个 `format=`；命令行上手打一个空串就是写错了。
+fn parse_export_format(raw: &str) -> std::result::Result<LogsExportFormat, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "csv" => Ok(LogsExportFormat::Csv),
+        "json" => Ok(LogsExportFormat::Json),
+        _ => Err("format 只能是 csv 或 json（缺省 csv）".to_string()),
+    }
+}
+
+/// CSV 的一个字段：只有含分隔符/引号/换行时才加引号，引号按 RFC4180 双写。
+///
+/// **这是 `crates/lumen-api/src/routes/plugins.rs` 里同名函数的一份副本**，为什么
+/// 不复用：那份是 `routes/plugins.rs` 的私有 `fn csv_field`（同文件里的
+/// `ExportFormat` / `export_csv` 也是私有），CLI 侧拿不到它；而 `lumen-api` 不在这次
+/// 改动的允许范围里。于是照抄这 6 行，规则与那份**逐字一致**：口径要改就两处一起改
+/// （`routes/plugins.rs:813` 与这里），两边的测试各自钉住。
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+/// 导出的 CSV 正文：UTF-8 BOM + 固定表头 + CRLF 行尾。
+///
+/// 同样是对 `routes/plugins.rs:830` 的 `export_csv` 的副本，理由同上（那份私有）。
+/// 约定逐条对齐 HTTP 端点：
+/// - **BOM 是刚需**：Excel 见到没有 BOM 的 UTF-8 会按本地代码页读，中文全变乱码；
+/// - **CRLF 也是刚需**：RFC4180 的约定，也让 Excel 不会多出一整行空行；
+/// - `message` 里的换行**原样保留**（引号内换行是合法 CSV），压成空格会改掉日志原文；
+/// - 列固定为 `at,plugin,level,session,message`，没有 `id`（`id` 是宿主内部游标）。
+fn export_csv(entries: &[lumen_store::plugin_logs::AggregateLogEntry]) -> String {
+    /// 表头，同时钉住列序（HTTP 端点、文档、冒烟都按这个顺序）。
+    const COLUMNS: [&str; 5] = ["at", "plugin", "level", "session", "message"];
+    let mut body = String::from("\u{feff}");
+    body.push_str(&COLUMNS.join(","));
+    body.push_str("\r\n");
+    for entry in entries {
+        let row = [
+            csv_field(&entry.at),
+            csv_field(&entry.plugin_id),
+            csv_field(&entry.level),
+            csv_field(entry.session_id.as_deref().unwrap_or("")),
+            csv_field(&entry.message),
+        ];
+        body.push_str(&row.join(","));
+        body.push_str("\r\n");
+    }
+    body
+}
+
+/// `logs-export` 解析完、校验完的一次导出计划。
+///
+/// 与 HTTP 的 `AggregateLogExportPlan` 同构：`rows` 是「真正写进文件的行数上限」，
+/// 取数时多要一行判 `hasMore`（探针行不进文件）。
+#[derive(Debug)]
+struct LogsExportPlan {
+    filter: lumen_store::plugin_logs::AggregateLogFilter,
+    rows: i64,
+}
+
+/// `--plugin` / `--search` / `--limit` / 时间窗 → 过滤器；所有参数校验都在这里。
+///
+/// 校验口径与 `GET /api/plugins/logs/export` **逐字同义**（同一个
+/// `lumen_store::normalize_log_since`、同一个 `LogLevel::parse`、同一个
+/// `normalize_log_search`），区别只在**提示的出口**：HTTP 用 400，这里把「参数错」
+/// 与「运行错」分成两种错误（→ 退出码 2 / 1）。
+///
+/// 三处「截断而不是报错」与端点同口径（都只是防呆，不该让命令失败）：
+/// 插件集合超 64 个、搜索词超 200 字符、`--limit` 越界。
+fn logs_export_plan(
+    plugin: &[String],
+    level: Option<&str>,
+    since: Option<&str>,
+    until: Option<&str>,
+    search: Option<&str>,
+    limit: Option<i64>,
+) -> std::result::Result<LogsExportPlan, LogsExportError> {
+    let rows = limit
+        .unwrap_or(lumen_store::plugin_logs::PLUGIN_LOG_EXPORT_MAX)
+        .clamp(1, lumen_store::plugin_logs::PLUGIN_LOG_EXPORT_MAX);
+    // 等级：`all` 与「没传」同义；其余只认四级（大小写不敏感），别的值直接报错——
+    // 静默降级只会让人以为「warn 的日志丢了」。
+    let min_level = match non_empty(level) {
+        Some(raw) if raw.eq_ignore_ascii_case("all") => None,
+        Some(raw) => Some(
+            lumen_store::plugin_logs::LogLevel::parse(raw).ok_or_else(|| {
+                LogsExportError::usage(format!(
+                    "未知的日志级别：{raw}（可选 all / {}）",
+                    lumen_store::plugin_logs::LogLevel::NAMES
+                ))
+            })?,
+        ),
+        None => None,
+    };
+    // 时间：严格 RFC3339，归一成定长 UTC 毫秒串（存储层的字符串比较靠这个前提）。
+    let since = logs_export_bound(since, "since")?;
+    let until = logs_export_bound(until, "until")?;
+    if let (Some(since), Some(until)) = (since.as_deref(), until.as_deref()) {
+        if since > until {
+            return Err(LogsExportError::usage("since 不能晚于 until".to_string()));
+        }
+    }
+    // 插件集合：去空白、丢空项、按首次出现去重、保序，最多 64 个（超了截断 + warn）。
+    let (plugins, distinct, dropped) = logs_export_plugins(plugin);
+    if dropped > 0 {
+        eprintln!(
+            "! --plugin 给了 {distinct} 个（去重后），超过上限 {}，只保留前 {} 个（丢掉 {dropped} 个）",
+            lumen_store::plugin_logs::AGGREGATE_PLUGIN_MAX,
+            lumen_store::plugin_logs::AGGREGATE_PLUGIN_MAX
+        );
+    }
+    // 搜索词：trim、空白等于不搜、超长按字符截断（不报错，但要说一声）。
+    let search = lumen_store::plugin_logs::normalize_log_search(search);
+    if search.truncated {
+        eprintln!(
+            "! --search 超过 {} 字符，已截断为前 {} 个字符",
+            lumen_store::plugin_logs::PLUGIN_LOG_SEARCH_MAX,
+            lumen_store::plugin_logs::PLUGIN_LOG_SEARCH_MAX
+        );
+    }
+    Ok(LogsExportPlan {
+        filter: lumen_store::plugin_logs::AggregateLogFilter {
+            min_level,
+            since,
+            until,
+            plugins,
+            search: search.search,
+            // 只是让过滤器自身自洽：真正的行数走 `export_aggregate_logs` 的显式参数
+            // （那条路不会被 `normalized()` 夹到分页的 501）。
+            limit: rows + 1,
+            // 导出不接游标：CLI 也没有这个参数，留着 `None` 表明「快照，不续传」。
+            before_id: None,
+        },
+        rows,
+    })
+}
+
+/// `--plugin` 去重后的集合（`None` = 不筛）、去重后的个数、以及「被丢掉多少个」。
+///
+/// 截断口径与存储层的 `AggregateLogFilter::plugin_ids` 一致：去首尾空白、丢空串、
+/// 按首次出现去重（保序）、最多 [`AGGREGATE_PLUGIN_MAX`] 个。返回丢弃数是为了让
+/// 调用方能打一行 warn——「你给了 70 个，我只用了前 64 个」必须说清楚。
+fn logs_export_plugins(plugin: &[String]) -> (Option<Vec<String>>, usize, usize) {
+    let mut out: Vec<String> = Vec::new();
+    for raw in plugin {
+        // `value_delimiter = ','` 已经把逗号切开了，但 `--plugin "a, b"` 仍会带空白，
+        // 手写时也可能出现 `a,,b` 这种空项。
+        let id = raw.trim();
+        if id.is_empty() || out.iter().any(|seen| seen == id) {
+            continue;
+        }
+        out.push(id.to_string());
+    }
+    let distinct = out.len();
+    out.truncate(lumen_store::plugin_logs::AGGREGATE_PLUGIN_MAX);
+    let dropped = distinct.saturating_sub(out.len());
+    let plugins = if out.is_empty() { None } else { Some(out) };
+    (plugins, distinct, dropped)
+}
+
+/// CLI 的时间参数：直接复用 `logs` 子命令的 [`log_bound`]，只把「失败」升格成
+/// **参数错误**（→ 退出码 2）。
+///
+/// 复用而不是照抄：时间口径（严格 RFC3339 + 归一成定长 UTC 毫秒串）是两条命令共用的
+/// 契约，两份实现迟早会漂。
+fn logs_export_bound(
+    raw: Option<&str>,
+    name: &str,
+) -> std::result::Result<Option<String>, LogsExportError> {
+    log_bound(raw, name).map_err(LogsExportError::usage)
+}
+
+/// 导出的两种失败：参数写错（退出码 2）与运行出错（退出码 1）。
+///
+/// 分开是因为脚本要靠退出码分支：`2` 表示「重打一遍参数就好」，`1` 表示「库/磁盘/
+/// 环境有问题」。HTTP 端点那边两者都是 400，CLI 这边必须区分。
+#[derive(Debug)]
+enum LogsExportError {
+    /// 命令行用法错了：退出码 [`LOGS_EXPORT_EXIT_USAGE`]。
+    Usage(String),
+    /// 运行期失败（打开库、查询、写文件）：退出码 1。
+    Runtime(String),
+}
+
+impl LogsExportError {
+    fn usage(message: String) -> Self {
+        Self::Usage(message)
+    }
+
+    fn runtime(message: String) -> Self {
+        Self::Runtime(message)
+    }
+
+    /// 这个错误对应的进程退出码。
+    fn code(&self) -> i32 {
+        match self {
+            Self::Usage(_) => LOGS_EXPORT_EXIT_USAGE,
+            Self::Runtime(_) => 1,
+        }
+    }
+
+    /// 给终端看的那句话（两种错误都带 `✗` 前缀打印，只是退出码不同）。
+    fn message(&self) -> &str {
+        match self {
+            Self::Usage(message) | Self::Runtime(message) => message,
+        }
+    }
+}
+
+/// 参数错误的退出码：和 clap 自己的参数解析失败一致（`2`）。
+const LOGS_EXPORT_EXIT_USAGE: i32 = 2;
+
+/// `logs-export` 的一组入参（clap 那边拆不开，这里收成一个结构体）。
+///
+/// 收成结构体而不是继续加形参：`clippy::too_many_arguments` 只是表面理由，真正的
+/// 理由是这八项本来就是「一次导出」的一组输入，摆在一起读得出来源。
+struct LogsExportArgs {
+    format: LogsExportFormat,
+    out: String,
+    level: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    plugin: Vec<String>,
+    search: Option<String>,
+    limit: Option<i64>,
+    data_dir: Option<PathBuf>,
+}
+
+/// `logs-export` 的入口：参数错误 → 退出码 2，运行错误 → 退出码 1。
+///
+/// 两条失败路径的 `✗` 前缀一致（和 `plugin` 其它子命令一样），区别只在退出码——
+/// 脚本要能分开「改参数再来」和「环境有问题」。
+fn logs_export_from_args(args: LogsExportArgs) -> i32 {
+    match logs_export_inner(args) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("✗ {}", error.message());
+            error.code()
+        }
+    }
+}
+
+/// `logs-export` 的本体：先校验参数（不碰磁盘），再打开库、查、写。
+///
+/// 顺序是有意的：参数错了不该先去建数据目录——`--format csv --since 昨天` 里的
+/// 非法时间应该在动任何文件之前就被挡住。
+fn logs_export_inner(args: LogsExportArgs) -> std::result::Result<(), LogsExportError> {
+    let plan = logs_export_plan(
+        &args.plugin,
+        args.level.as_deref(),
+        args.since.as_deref(),
+        args.until.as_deref(),
+        args.search.as_deref(),
+        args.limit,
+    )?;
+
+    // 数据目录解析与 `logs` 一样走 `AppConfig::resolve`；`ensure_dirs` **不调用**：
+    // 导出只读一份已有的库，不需要 `sessions/`、`files/`、`plugins/` 这几个目录。
+    let config = AppConfig::resolve(args.data_dir, None)
+        .map_err(|e| LogsExportError::runtime(e.to_string()))?;
+    let db_path = config.db_path();
+    if !db_path.exists() {
+        // 没有库 = 这个宿主从来没写过日志。不去 `Store::open`（那会建库 + 跑迁移），
+        // 直接给一份空档案，形状仍然合法：下游脚本不用为「空库」写第二个分支。
+        let empty: Vec<lumen_store::plugin_logs::AggregateLogEntry> = Vec::new();
+        return write_export_body(&args.out, args.format, &plan, &empty, false);
+    }
+    let store =
+        lumen_store::Store::open(&db_path).map_err(|e| LogsExportError::runtime(e.to_string()))?;
+    run_logs_export(&store, args.format, &args.out, plan)
+}
+
+/// 把已经取到的行渲染成 CSV / JSON 并交付（stdout 或文件）。
+///
+/// 单独抽出来是为了「空库」那条路：它没有 `Store`，但输出形状必须和正常路径一样。
+fn write_export_body(
+    out: &str,
+    format: LogsExportFormat,
+    plan: &LogsExportPlan,
+    entries: &[lumen_store::plugin_logs::AggregateLogEntry],
+    has_more: bool,
+) -> std::result::Result<(), LogsExportError> {
+    let body = match format {
+        LogsExportFormat::Csv => export_csv(entries),
+        LogsExportFormat::Json => serde_json::json!({
+            "exportedAt": lumen_core::time::now_iso(),
+            // 回显**归一后**的条件（`level` 的大小写、`since` 的毫秒串、搜索词的
+            // trim + 截断都在这一层生效），字段名与 HTTP 端点完全一致。
+            "filters": {
+                "level": plan.filter.min_level.map(|level| level.as_str()),
+                "since": plan.filter.since,
+                "until": plan.filter.until,
+                "plugin": plan.filter.plugins,
+                "search": plan.filter.search,
+            },
+            "count": entries.len(),
+            "hasMore": has_more,
+            "items": entries,
+        })
+        // `Value` 的 Display 就是紧凑 JSON，不会失败，所以这里是纯字符串拼装。
+        .to_string(),
+    };
+
+    if out == "-" {
+        // 不用 `println!`：`--out -` 的约定是「字节就是正文」，多一个换行就破坏了
+        // 「和 HTTP 下载的附件逐字节可比」这件事。
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(body.as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|e| LogsExportError::runtime(format!("写标准输出失败：{e}")))?;
+    } else {
+        std::fs::write(out, body.as_bytes())
+            .map_err(|e| LogsExportError::runtime(format!("写入 {out} 失败：{e}")))?;
+        // 落到文件时给一行人话（stdout 是干净的，这句话不会污染任何管道）。
+        eprintln!(
+            "✓ 已导出 {} 行到 {out}（{}）",
+            entries.len(),
+            match format {
+                LogsExportFormat::Csv => "csv",
+                LogsExportFormat::Json => "json",
+            }
+        );
+    }
+    if has_more {
+        // 截断提示统一走 stderr：`--out -` 时 stdout 要给下游解析，混一行中文就废了。
+        eprintln!(
+            "… 还有更多日志（已导出前 {} 行；收窄 since/until 或降低 limit 继续）",
+            plan.rows
+        );
+    }
+    Ok(())
+}
+
+/// `lumen plugin logs-export`：把**当前筛选下最新的一批**跨插件日志导到文件或 stdout。
+///
+/// 与 `GET /api/plugins/logs/export` 同一份筛选（同一个
+/// [`lumen_store::plugin_logs::AggregateLogFilter`]、同一条 SQL
+/// `Store::export_aggregate_logs`），所以「终端导出的行」和「页面上点导出拿到的行」
+/// 是同一批。差别只在交付：
+/// - `--out -`（缺省）写 stdout，**不补换行**：重定向到文件时字节就是正文本身；
+/// - 截断提示走 **stderr**，退出码仍是 0。
+fn run_logs_export(
+    store: &lumen_store::Store,
+    format: LogsExportFormat,
+    out: &str,
+    plan: LogsExportPlan,
+) -> std::result::Result<(), LogsExportError> {
+    // 取数要放在 tokio 运行时里：`export_aggregate_logs` 内部走 `spawn_blocking`。
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| LogsExportError::runtime(format!("创建运行时失败：{e}")))?;
+    // 多要一行：回来的行数 > rows 就说明「还有更多」，那一行不进文件。
+    let mut entries = runtime
+        .block_on(store.export_aggregate_logs(&plan.filter, plan.rows + 1))
+        .map_err(|e| LogsExportError::runtime(e.to_string()))?;
+    let has_more = entries.len() as i64 > plan.rows;
+    entries.truncate(plan.rows as usize);
+    write_export_body(out, format, &plan, &entries, has_more)
 }
 
 /// CLI 会话列：标题优先；找不到标题时用 id 前 12 个字符；没有会话显示 `-`。
@@ -2957,6 +3410,9 @@ async fn dispatch(action: PluginAction, config: &AppConfig) -> std::result::Resu
             }
             Ok(())
         }
+        // `logs-export` 需要区分两种退出码，已经在 `run` 里提前接住；走到这里说明
+        // 有人新加了一条调用路径却忘了走那个入口。
+        PluginAction::LogsExport { .. } => unreachable!("logs-export 已在 run 里提前处理"),
         PluginAction::Page { .. } => unreachable!("page 已在 run_inner 里提前处理"),
         PluginAction::Validate { .. } => unreachable!("validate 已在 run_inner 里提前处理"),
         PluginAction::Deps { .. } => unreachable!("deps 已在 run_inner 里提前处理"),
@@ -3196,5 +3652,274 @@ fn confirm(yes: bool, prompt: &str) -> std::result::Result<(), String> {
     match answer.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Ok(()),
         _ => Err("已取消".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::FromArgMatches;
+    use lumen_store::plugin_logs::AggregateLogEntry;
+
+    /// 把一串参数当成独立的 `lumen plugin logs-export` 解析（不经过整个 `lumen`）。
+    fn parse_export(argv: &[&str]) -> std::result::Result<PluginAction, clap::Error> {
+        let command = <PluginAction as clap::Subcommand>::augment_subcommands(
+            clap::Command::new("plugin").no_binary_name(true),
+        );
+        let mut full = vec!["logs-export"];
+        full.extend_from_slice(argv);
+        let matches = command.try_get_matches_from(full)?;
+        PluginAction::from_arg_matches(&matches)
+    }
+
+    fn entry(
+        at: &str,
+        plugin: &str,
+        level: &str,
+        session: Option<&str>,
+        msg: &str,
+    ) -> AggregateLogEntry {
+        AggregateLogEntry {
+            id: format!("id-{at}"),
+            plugin_id: plugin.to_string(),
+            level: level.to_string(),
+            message: msg.to_string(),
+            at: at.to_string(),
+            session_id: session.map(str::to_string),
+        }
+    }
+
+    /// 表头 + BOM + CRLF 是给 Excel 的三件套，缺一个中文就会乱码或整表错行。
+    #[test]
+    fn csv_has_bom_crlf_header() {
+        let body = export_csv(&[]);
+        assert_eq!(body, "\u{feff}at,plugin,level,session,message\r\n");
+    }
+
+    /// 逗号/引号/换行必须按 RFC4180 逃逸，否则一条日志能把整张表撑歪。
+    #[test]
+    fn csv_escapes_rfc4180() {
+        let rows = [entry(
+            "2026-12-01T00:00:00.000Z",
+            "demo",
+            "warn",
+            None,
+            "a,b \"c\"\nd",
+        )];
+        let body = export_csv(&rows);
+        assert!(
+            body.contains("\"a,b \"\"c\"\"\nd\""),
+            "逗号/引号/换行要加引号并双写引号，实际：{body}"
+        );
+        // `session` 为 None 时是空列，不写 `-`（`-` 是 `logs` 列表里给人看占位符）。
+        assert!(
+            body.contains("2026-12-01T00:00:00.000Z,demo,warn,,\"a,b"),
+            "空 session 应该是空列，实际：{body}"
+        );
+        // 行尾必须是 CRLF，且每条记录只占「一个」逻辑行。
+        assert!(body.ends_with("\r\n") && body.matches("\r\n").count() == 2);
+    }
+
+    #[test]
+    fn csv_field_quotes_only_when_needed() {
+        assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(csv_field("中文也原样"), "中文也原样");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_field("line1\nline2"), "\"line1\nline2\"");
+        assert_eq!(csv_field("crlf\r\n"), "\"crlf\r\n\"");
+    }
+
+    #[test]
+    fn format_accepts_only_csv_and_json() {
+        assert_eq!(parse_export_format("csv").unwrap(), LogsExportFormat::Csv);
+        assert_eq!(
+            parse_export_format(" JSON ").unwrap(),
+            LogsExportFormat::Json
+        );
+        let err = parse_export_format("xml").expect_err("xml 不是合法格式");
+        assert!(
+            err.contains("csv") && err.contains("json"),
+            "错误里要点名两种格式：{err}"
+        );
+    }
+
+    /// 缺省值必须是 `csv` + stdout：`lumen plugin logs-export` 不带参数就该能用。
+    #[test]
+    fn defaults_are_csv_to_stdout() {
+        let action = parse_export(&[]).unwrap();
+        match action {
+            PluginAction::LogsExport {
+                format,
+                out,
+                plugin,
+                ..
+            } => {
+                assert_eq!(format, LogsExportFormat::Csv);
+                assert_eq!(out, "-");
+                assert!(plugin.is_empty());
+            }
+            other => panic!("解析成了别的子命令：{other:?}"),
+        }
+    }
+
+    /// `--plugin` 的两种写法都要认：逗号分隔 + 重复传。
+    #[test]
+    fn plugin_accepts_both_spellings() {
+        let action = parse_export(&["--plugin", "a,b", "--plugin", "c"]).unwrap();
+        match action {
+            PluginAction::LogsExport { plugin, .. } => {
+                assert_eq!(plugin, vec!["a", "b", "c"], "逗号与重复传要混着能拼起来");
+            }
+            other => panic!("解析成了别的子命令：{other:?}"),
+        }
+    }
+
+    /// 越界不是错误：`--limit` 夹到 1..=5000，插件集合截到 64，搜索词截到 200 字符。
+    #[test]
+    fn out_of_range_values_are_clamped() {
+        let huge = (0..70).map(|i| format!("p{i}")).collect::<Vec<_>>();
+        let plan = logs_export_plan(&huge, None, None, None, None, Some(999_999)).unwrap();
+        assert_eq!(plan.rows, lumen_store::plugin_logs::PLUGIN_LOG_EXPORT_MAX);
+        assert_eq!(
+            plan.filter.plugins.as_ref().map(Vec::len),
+            Some(lumen_store::plugin_logs::AGGREGATE_PLUGIN_MAX)
+        );
+        // 过滤器自身也要留出「多要一行」的空间，否则 `hasMore` 永远判不出来。
+        assert_eq!(plan.filter.limit, plan.rows + 1);
+
+        let plan = logs_export_plan(&[], None, None, None, None, Some(0)).unwrap();
+        assert_eq!(plan.rows, 1, "0 行没有意义，夹到 1");
+
+        let long = "字".repeat(300);
+        let plan = logs_export_plan(&[], None, None, None, Some(&long), None).unwrap();
+        assert_eq!(
+            plan.filter.search.as_deref().map(|s| s.chars().count()),
+            Some(lumen_store::plugin_logs::PLUGIN_LOG_SEARCH_MAX)
+        );
+    }
+
+    /// 等级与时间的校验口径必须和 HTTP 端点一致——这是「CLI 对等物」的核心承诺。
+    #[test]
+    fn level_and_time_match_http_semantics() {
+        let plan = logs_export_plan(&[], Some("ALL"), None, None, None, None).unwrap();
+        assert!(plan.filter.min_level.is_none(), "all 等于不筛");
+
+        let plan = logs_export_plan(&[], Some("Warn"), None, None, None, None).unwrap();
+        assert_eq!(
+            plan.filter.min_level,
+            Some(lumen_store::plugin_logs::LogLevel::Warn),
+            "等级大小写不敏感"
+        );
+
+        let err = logs_export_plan(&[], Some("fatal"), None, None, None, None).unwrap_err();
+        assert_eq!(err.code(), 2, "等级写错是参数错误");
+        assert!(err.message().contains("fatal"));
+
+        let plan = logs_export_plan(
+            &[],
+            None,
+            Some("2026-11-30T00:00:00Z"),
+            Some("2026-12-01T00:00:00Z"),
+            None,
+            None,
+        )
+        .unwrap();
+        // 归一成定长 UTC 毫秒串才能直接做字符串比较（存储层的前提）。
+        assert_eq!(
+            plan.filter.since.as_deref(),
+            Some("2026-11-30T00:00:00.000Z")
+        );
+        assert_eq!(
+            plan.filter.until.as_deref(),
+            Some("2026-12-01T00:00:00.000Z")
+        );
+
+        let err = logs_export_plan(&[], None, Some("昨天"), None, None, None).unwrap_err();
+        assert_eq!(err.code(), 2);
+        assert_eq!(err.message(), "since 需要 RFC3339 时间：昨天");
+
+        let err = logs_export_plan(
+            &[],
+            None,
+            Some("2026-12-02T00:00:00Z"),
+            Some("2026-12-01T00:00:00Z"),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.message(), "since 不能晚于 until");
+    }
+
+    /// 空白参数等于没传：`--plugin " "` 不该变成「筛一个叫空串的插件」。
+    #[test]
+    fn blank_filters_become_none() {
+        let plan = logs_export_plan(
+            &[" ".to_string(), "".to_string()],
+            Some("  "),
+            Some("   "),
+            Some(""),
+            Some("   "),
+            None,
+        )
+        .unwrap();
+        assert!(plan.filter.plugins.is_none());
+        assert!(plan.filter.min_level.is_none());
+        assert!(plan.filter.since.is_none());
+        assert!(plan.filter.until.is_none());
+        assert!(plan.filter.search.is_none());
+    }
+
+    /// JSON 的字段名是给下游脚本用的契约，改一个字母就毁掉兼容性。
+    #[test]
+    fn json_shape_matches_http_export() {
+        let plan = logs_export_plan(&[], Some("warn"), None, None, None, Some(5)).unwrap();
+        let rows = [entry(
+            "2026-12-01T00:00:00.000Z",
+            "demo",
+            "error",
+            Some("s1"),
+            "炸了",
+        )];
+        let tmp =
+            std::env::temp_dir().join(format!("lumen-logs-export-{}.json", std::process::id()));
+        write_export_body(
+            tmp.to_str().unwrap(),
+            LogsExportFormat::Json,
+            &plan,
+            &rows,
+            true,
+        )
+        .expect("写临时文件");
+        let text = std::fs::read_to_string(&tmp).expect("读回临时文件");
+        std::fs::remove_file(&tmp).ok();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for key in ["exportedAt", "filters", "count", "hasMore", "items"] {
+            assert!(value.get(key).is_some(), "缺字段 {key}：{text}");
+        }
+        assert_eq!(value["count"], 1);
+        assert_eq!(value["hasMore"], true);
+        assert_eq!(value["filters"]["level"], "warn");
+        // 行对象用 `pluginId`（camelCase），和 HTTP 端点逐字一致。
+        assert_eq!(value["items"][0]["pluginId"], "demo");
+        assert_eq!(value["items"][0]["sessionId"], "s1");
+    }
+
+    /// `--out -` 的字节约定：末尾不能多一个换行，否则重定向出来的文件和附件不一样。
+    #[test]
+    fn csv_body_ends_with_exactly_one_crlf() {
+        let rows = [entry(
+            "2026-12-01T00:00:00.000Z",
+            "demo",
+            "info",
+            None,
+            "hi",
+        )];
+        let body = export_csv(&rows);
+        assert!(
+            body.ends_with("hi\r\n"),
+            "最后一行以单个 CRLF 收尾：{body:?}"
+        );
+        assert!(!body.ends_with("\r\n\r\n"), "不能多出一个空行：{body:?}");
     }
 }

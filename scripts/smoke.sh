@@ -749,6 +749,43 @@ EXPORT_BAD=$(curl -sS -o "$DATA_DIR/export-format-invalid.json" -w '%{http_code}
   "${AUTH[@]}" "$BASE/plugins/logs/export?format=xml")
 check "$EXPORT_BAD/$(json 'd["code"]' <"$DATA_DIR/export-format-invalid.json")" \
   "400/bad_request" "导出的非法 format 返回 400 且 code 是 bad_request"
+# CLI 对等物 `lumen plugin logs-export`：和上面的 HTTP 导出同口径，只是交付方式不同。
+# 三项各钉一件事：
+# 1) `--out <file>` 的干净字节：前三字节是 UTF-8 BOM、首行是固定五列表头（od 不解释编码，
+#    最不容易自欺）；
+# 2) `--format json --out -` 的 stdout 必须是**纯 JSON**：截断提示走 stderr，所以
+#    `json.load(sys.stdin)` 能直接吃掉（`|` 这一层就是断言本身）；
+# 3) 非法 format 是**参数错误**：退出码 2，stderr 里点名 csv 与 json。
+# smoke 开了 `set -euo pipefail`，断言「预期失败」要 `set +e` 取 `$?` 再 `set -e`。
+CLI_EXPORT_CSV="/tmp/lumen-smoke-logs-export.$$.csv"
+set +e
+"$BIN" plugin logs-export --data-dir "$DATA_DIR" --format csv --out "$CLI_EXPORT_CSV" >/dev/null 2>&1
+CLI_EXPORT_CSV_CODE=$?
+set -e
+check "$CLI_EXPORT_CSV_CODE" "0" "CLI logs-export --format csv 退出码 0"
+check "$(od -An -tx1 -N3 "$CLI_EXPORT_CSV" | tr -d ' \n')" "efbbbf" \
+  "CLI 导出的 CSV 前三字节是 UTF-8 BOM（ef bb bf）"
+check "$(python3 -c '
+import sys
+raw = open(sys.argv[1], "rb").read()
+print(raw.split(b"\r\n", 1)[0].decode("utf-8-sig"))
+' "$CLI_EXPORT_CSV")" \
+  "at,plugin,level,session,message" "CLI 导出的 CSV 首行是固定表头（与 HTTP 导出逐字一致）"
+rm -f "$CLI_EXPORT_CSV"
+check "$("$BIN" plugin logs-export --data-dir "$DATA_DIR" --format json --out - 2>/dev/null \
+  | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+print("ok" if all(k in d for k in ("exportedAt","filters","count","hasMore","items")) else sorted(d))')" \
+  "ok" "CLI --format json --out - 的 stdout 是纯 JSON，含 exportedAt/filters/count/hasMore/items"
+set +e
+CLI_EXPORT_BAD=$("$BIN" plugin logs-export --data-dir "$DATA_DIR" --format xml 2>&1 >/dev/null)
+CLI_EXPORT_BAD_CODE=$?
+set -e
+check "$CLI_EXPORT_BAD_CODE" "2" "CLI --format xml 是参数错误，退出码 2"
+check "$(echo "$CLI_EXPORT_BAD" | grep -c 'csv' || true)" "1" \
+  "CLI 非法 format 的 stderr 提到 csv"
+check "$(echo "$CLI_EXPORT_BAD" | grep -c 'json' || true)" "1" \
+  "CLI 非法 format 的 stderr 提到 json"
 # 按内容搜索（同样在 DELETE 之前做——搜的是同一张表）：
 # 1) 单插件 `?search=` 只回命中行、`total` 吃搜索、`levels` 不吃（四张卡仍是全量）；
 # 2) 大小写不敏感（`KV` 与 `kv` 同一批），`%` / `_` 按字面匹配（`search=%25` 一条都不该命中，
