@@ -129,8 +129,13 @@ fn main() -> ExitCode {
             let data_dir = cli.data_dir.clone();
             return ExitCode::from(audit_cli::run(args, data_dir) as u8);
         }
-        Some(Command::Doctor(args)) => {
+        Some(Command::Doctor(mut args)) => {
             let data_dir = cli.data_dir.clone();
+            // 顶层 `--token` 本来是给 serve 的；`lumen --token X doctor --remote …` 也按它走
+            // （子命令自己的 `--token` 优先，其次才是这个，最后是 LUMEN_TOKEN）。
+            if args.token.is_none() {
+                args.token = cli.token.clone();
+            }
             return ExitCode::from(doctor_cli::run(args, data_dir) as u8);
         }
         Some(Command::Serve) | None => {}
