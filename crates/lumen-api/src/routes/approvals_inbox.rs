@@ -189,7 +189,9 @@ fn redact(value: &Value) -> Value {
 }
 
 fn is_secret_value(value: &Value) -> bool {
-    value
-        .as_str()
-        .is_some_and(|text| SECRET_PREFIXES.iter().any(|prefix| text.starts_with(prefix)))
+    value.as_str().is_some_and(|text| {
+        SECRET_PREFIXES
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+    })
 }

@@ -21,11 +21,7 @@ use axum::{
 };
 use lumen_agent::{approvals::ApprovalHub, AgentService};
 use lumen_api::AppState;
-use lumen_core::{
-    config::AppConfig,
-    ids,
-    models::ApprovalRequest,
-};
+use lumen_core::{config::AppConfig, ids, models::ApprovalRequest};
 use lumen_mcp::McpManager;
 use lumen_store::Store;
 use lumen_tools::ToolRegistry;
@@ -93,7 +89,8 @@ confirm = ["{id}_write"]
 
 /// 每个用例一套独立的 store / agent / 插件目录；`plugin_id` 用来把令牌隔开。
 async fn fixture(plugin_id: &str) -> (TempDir, Router, Arc<ApprovalHub>) {
-    let dir = TempDir(std::env::temp_dir().join(format!("lumen-approvals-inbox-{}", ids::new_id())));
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("lumen-approvals-inbox-{}", ids::new_id())));
     let mut config = AppConfig::resolve(Some(dir.0.clone()), None).unwrap();
     config.token = Some(TOKEN.into());
     config.ensure_dirs().unwrap();
@@ -105,13 +102,7 @@ async fn fixture(plugin_id: &str) -> (TempDir, Router, Arc<ApprovalHub>) {
     plugins.scan().await.unwrap();
     let (events, _) = tokio::sync::broadcast::channel(8);
     let mcp = McpManager::new(Arc::new(store.clone()), config.mcp_config_path(), events);
-    let app = lumen_api::router(Arc::new(AppState::new(
-        store,
-        config,
-        agent,
-        plugins,
-        mcp,
-    )));
+    let app = lumen_api::router(Arc::new(AppState::new(store, config, agent, plugins, mcp)));
     (dir, app, approvals)
 }
 
@@ -257,8 +248,13 @@ async fn page_action_points_at_confirm_and_cancel() {
     // 纯只读：再查一次，令牌还在账本里（GET 没有顺手清掉或消耗它）。
     let again = inbox(&app).await;
     assert_eq!(again["counts"], json!({ "tool": 0, "page": 1 }), "{again}");
-    let (status, ledger) =
-        send(&app, "GET", "/api/plugins/page-actions/pending", Value::Null).await;
+    let (status, ledger) = send(
+        &app,
+        "GET",
+        "/api/plugins/page-actions/pending",
+        Value::Null,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{ledger}");
     assert!(
         ledger["items"]
@@ -300,8 +296,7 @@ async fn tool_detail_is_redacted() {
     assert_eq!(item["subject"], "write_file", "{item}");
     assert_eq!(item["title"], "write_file · 需要写文件", "{item}");
     assert_eq!(
-        item["resolve"]["confirm"],
-        "POST /api/approvals/ap-inbox-secret",
+        item["resolve"]["confirm"], "POST /api/approvals/ap-inbox-secret",
         "{item}"
     );
     assert_eq!(item["expiresAt"], Value::Null, "{item}");
@@ -309,7 +304,10 @@ async fn tool_detail_is_redacted() {
 
     let detail = item["detail"].as_str().expect("detail 是字符串");
     assert!(detail.contains("••••"), "命中的键必须被遮掉：{detail}");
-    assert!(!detail.contains("sk-live"), "密钥原文不能出现在 detail：{detail}");
+    assert!(
+        !detail.contains("sk-live"),
+        "密钥原文不能出现在 detail：{detail}"
+    );
     assert!(!detail.contains("top-secret"), "{detail}");
     assert!(!detail.contains("tok-1"), "{detail}");
     assert!(!detail.contains("ghp_123456"), "{detail}");
