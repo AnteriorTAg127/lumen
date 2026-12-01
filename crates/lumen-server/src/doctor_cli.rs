@@ -27,7 +27,22 @@
 //!
 //! 退出码：`0` = 没有 fail 且没有 failed 的修复（有 warn / skipped 也算过）；
 //! `1` = 至少一项 fail、至少一条修复 failed，或跑不起来（含远程四种失败）；
-//! `2` = 参数本身冲突（`--remote` 与 `--fix` 一起给）。
+//! `2` = 参数本身冲突（`--remote`/`--fix`、`--fix`/`--watch`、`--watch`/`--json`、
+//! `--interval` 越界，或 `--watch-count`/`--interval` 单独出现）。
+//!
+//! # 监视模式：`--watch`
+//!
+//! `--watch` 每 `--interval <秒>`（默认 30，范围 5–3600）采集一次同一份报告，**只打印变化**：
+//!
+//! - 首轮：整表（[`render`]）+ 一行「之后只打印变化（每 N 秒…）」；
+//! - 之后无变化：`… 12:30:05 无变化（ok 9 · warn 1）`；
+//! - 有变化：逐项 `↑/↓/± 标题：旧 → 新`（`↑` 变好、`↓` 变差、`±` 同级别但说明变了），
+//!   新增/消失项用 `+`/`-`，最后一行合计（见 [`diff_reports`] / [`Line`]）。
+//!
+//! 出现 `fail` **不会**打断循环：退出码在最后一轮按 [`exit_code`] 取最坏值，循环继续到
+//! `--watch-count <n>` 用完（默认 0 = 无限）或用户 Ctrl-C。全程只用一次性打印行：
+//! 不做光标移动、不清屏、不加颜色，终端里和管道里读到的是同一份字节（每轮结束 flush
+//! 一次，`| tee` 也能立刻看见）。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -69,7 +84,28 @@ pub struct DoctorCli {
     /// 远程模式的访问令牌（也可用 LUMEN_TOKEN；只对 --remote 有意义）
     #[arg(long, value_name = "TOKEN")]
     pub token: Option<String>,
+
+    /// 周期性体检：每 --interval 秒重跑一次，只打印与上一轮的变化（与 --json / --fix 互斥）
+    #[arg(long)]
+    pub watch: bool,
+
+    /// 监视间隔（秒，5–3600；只在 --watch 时有意义）
+    #[arg(long, value_name = "SECS", default_value_t = DEFAULT_INTERVAL_SECS)]
+    pub interval: u64,
+
+    /// 跑满 N 轮就退出（0 = 一直跑；只在 --watch 时有意义，给测试与 CI 用）
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    pub watch_count: u64,
 }
+
+/// 默认监视间隔（秒）。
+const DEFAULT_INTERVAL_SECS: u64 = 30;
+/// 监视间隔下限（秒）：再短就是在打宿主，而不是体检。
+const MIN_INTERVAL_SECS: u64 = 5;
+/// 监视间隔上限（秒）：一小时。
+const MAX_INTERVAL_SECS: u64 = 3600;
+/// 差异行里 `旧 → 新` 每边最多这么多字符。
+const DIFF_CLIP_CHARS: usize = 160;
 
 /// 这一次是读本机库，还是读一个远程宿主。
 #[derive(Debug)]
@@ -102,6 +138,17 @@ pub fn run(args: DoctorCli, data_dir: Option<PathBuf>) -> i32 {
             return 2;
         }
     };
+    let watch = match watch_settings(&args) {
+        Ok(watch) => watch,
+        Err(message) => {
+            eprintln!("✗ {message}");
+            return 2;
+        }
+    };
+
+    if let Some(watch) = watch {
+        return run_watch(&mode, data_dir, watch);
+    }
 
     let result = match mode {
         Mode::Local { fix, dry_run } => run_local(&args, data_dir, fix, dry_run),
@@ -162,6 +209,314 @@ fn token_of(args: &DoctorCli) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// 监视：--watch / --interval / --watch-count
+// ---------------------------------------------------------------------------
+
+/// 监视参数：间隔 + 轮数（`rounds = None` 表示无限，直到 Ctrl-C）。
+#[derive(Debug, Clone, Copy)]
+struct Watch {
+    /// 两轮之间睡多久。
+    interval: Duration,
+    /// 跑满这么多轮就退出；`None` = 一直跑。
+    rounds: Option<u64>,
+}
+
+/// 只决定「要不要看、怎么看法」。互斥与范围都在碰数据目录之前判掉（退出码 2）。
+fn watch_settings(args: &DoctorCli) -> Result<Option<Watch>, String> {
+    if !args.watch {
+        // 这两个参数单独出现时没有任何作用：与其静默忽略，不如说清它们属于 --watch。
+        if args.watch_count > 0 {
+            return Err("--watch-count 只配 --watch 用：没有 --watch 就只跑一轮".to_string());
+        }
+        if args.interval != DEFAULT_INTERVAL_SECS {
+            return Err("--interval 只配 --watch 用：没有 --watch 就只跑一轮".to_string());
+        }
+        return Ok(None);
+    }
+    if args.json {
+        return Err(
+            "--watch 与 --json 互斥：watch 只支持人读输出（一行一行打差异，给管道看的）——\
+             脚本要结构化数据就自己轮询 `lumen doctor --json`"
+                .to_string(),
+        );
+    }
+    if args.fix {
+        return Err(
+            "--fix 与 --watch 互斥：watch 是只读的周期性体检，不能每一轮都修一遍".to_string(),
+        );
+    }
+    if args.dry_run {
+        return Err("--dry-run 只配 --fix 用：watch 是只读的周期性体检".to_string());
+    }
+    if !(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS).contains(&args.interval) {
+        return Err(format!(
+            "--interval 只在 {MIN_INTERVAL_SECS}–{MAX_INTERVAL_SECS} 秒之间（给的是 {}）：\
+             再短就是在打宿主，再长不如自己开个终端重跑",
+            args.interval
+        ));
+    }
+    Ok(Some(Watch {
+        interval: Duration::from_secs(args.interval),
+        rounds: (args.watch_count > 0).then_some(args.watch_count),
+    }))
+}
+
+/// 一轮的产物：报告 + 人读表 `来源：` 后面那半句。
+fn collect(mode: &Mode, data_dir: &Option<PathBuf>) -> Result<(Report, String), String> {
+    match mode {
+        Mode::Local { fix, dry_run } => {
+            let (report, config) = local_report(data_dir.clone(), *fix, *dry_run)
+                .map_err(|err| format!("体检没跑起来：{err}"))?;
+            Ok((report, format!("{}（本机）", config.data_dir.display())))
+        }
+        Mode::Remote(target) => {
+            let report = remote_report(target)?;
+            let source = format!("{}（远程宿主） · 远端版本 {}", target.base, report.version);
+            Ok((report, source))
+        }
+    }
+}
+
+/// 监视循环：首轮整表，之后只打差异。返回期间见过的最坏退出码。
+///
+/// 单轮失败（库打不开、远程连不上）**不中止**：打一行错误，下一轮接着看。
+/// 同一句错误连续出现只打一行，免得管道里每 30 秒刷一遍同样的三行。
+fn run_watch(mode: &Mode, data_dir: Option<PathBuf>, watch: Watch) -> i32 {
+    let mut previous: Option<Report> = None;
+    let mut previous_error: Option<String> = None;
+    let mut code = 0;
+    let mut round: u64 = 0;
+
+    loop {
+        round += 1;
+        match collect(mode, &data_dir) {
+            Ok((report, source)) => {
+                previous_error = None;
+                let text = match &previous {
+                    // 首轮：整表 + 一句「之后只打印变化」——后面每一轮都只有一两行。
+                    None => {
+                        let mut text = render(&report, &source);
+                        text.push_str(&format!(
+                            "之后只打印变化（每 {} 秒；Ctrl-C 停）\n",
+                            watch.interval.as_secs()
+                        ));
+                        text
+                    }
+                    Some(old) => round_text(old, &report),
+                };
+                emit(&text);
+                code = code.max(exit_code(&report));
+                previous = Some(report);
+            }
+            Err(message) => {
+                // 第一轮就失败时没有「变化」可比；只打一次，重复的压成一行。
+                if previous_error.as_deref() == Some(message.as_str()) {
+                    println!("… {} 仍然失败（同一原因）", clock());
+                } else {
+                    eprintln!("✗ {message}");
+                }
+                previous_error = Some(message);
+                code = code.max(1);
+            }
+        }
+
+        if watch.rounds.is_some_and(|rounds| round >= rounds) {
+            return code;
+        }
+        // 用 sleep 而不是定时器：Ctrl-C 走默认的 SIGINT，进程当场退出，不需要信号处理。
+        std::thread::sleep(watch.interval);
+    }
+}
+
+/// 打一段文本并立刻 flush：管道里的 `tail -f` 也要马上看见这一轮。
+fn emit(text: &str) {
+    print!("{text}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+}
+
+/// 之后每一轮的人读文本：无变化一行，有变化逐项 + 合计。
+fn round_text(previous: &Report, next: &Report) -> String {
+    let time = clock();
+    let lines = diff_reports(previous, next);
+    let mut out = String::new();
+    if lines.is_empty() {
+        out.push_str(&format!("… {} 无变化（{}）\n", time, counts(&next.summary)));
+        return out;
+    }
+    for line in &lines {
+        out.push_str(&line.render());
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "合计：{}（{}）\n",
+        counts(&next.summary),
+        verdict(next)
+    ));
+    out
+}
+
+/// 「ok 9 · warn 1」（fail 为 0 时省掉那一段，与屏幕上一致）。
+fn counts(summary: &Summary) -> String {
+    let mut out = format!("ok {} · warn {}", summary.ok, summary.warn);
+    if summary.fail > 0 {
+        out.push_str(&format!(" · fail {}", summary.fail));
+    }
+    out
+}
+
+/// 一轮的墙上时间 `HH:MM:SS`（系统本地时区）。
+///
+/// 不为这一行把 chrono 拖进 CLI：`lumen_core::time::time_info` 已经按本地时区算好
+/// `YYYY-MM-DD HH:MM:SS`，切掉日期即可（与 `plugin_cli::short_time` 同一思路）。
+fn clock() -> String {
+    let local = lumen_core::time::time_info("").local;
+    match local.split_once(' ') {
+        Some((_, time)) => time.to_string(),
+        None => local,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 逐项比较：watch 只打「变化」
+// ---------------------------------------------------------------------------
+
+/// 一条差异。等级变好/变差/同级别换说明各一种，新增与消失各一种。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Line {
+    /// `↑` 变好（fail → warn → ok 的方向）。
+    Better(Change),
+    /// `↓` 变差（ok → warn → fail 的方向）。
+    Worse(Change),
+    /// `±` 等级没变，但说明（或标题）变了。
+    Changed(Change),
+    /// `+` 这一轮新出现的检查项。
+    Added {
+        level: Level,
+        title: String,
+        detail: String,
+    },
+    /// `-` 上一轮有、这一轮没有了的检查项。
+    Removed {
+        level: Level,
+        title: String,
+        detail: String,
+    },
+}
+
+/// 一项检查的前后对照（标题用新的；标题本身变了就把旧标题带上）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Change {
+    title: String,
+    before_title: Option<String>,
+    before: String,
+    after: String,
+}
+
+impl Line {
+    /// 一行文本（不含换行）。管道里也读得懂：标记 + 标题 + `旧 → 新`。
+    fn render(&self) -> String {
+        match self {
+            Line::Better(change) => format!("↑ {}", change.render()),
+            Line::Worse(change) => format!("↓ {}", change.render()),
+            Line::Changed(change) => format!("± {}", change.render()),
+            Line::Added {
+                level,
+                title,
+                detail,
+            } => format!(
+                "+ [{}] {}：{}",
+                level.as_str(),
+                title,
+                clip(detail, DIFF_CLIP_CHARS)
+            ),
+            Line::Removed {
+                level,
+                title,
+                detail,
+            } => format!(
+                "- [{}] {}：没有了（上一轮：{}）",
+                level.as_str(),
+                title,
+                clip(detail, DIFF_CLIP_CHARS)
+            ),
+        }
+    }
+}
+
+impl Change {
+    fn render(&self) -> String {
+        let title = match &self.before_title {
+            Some(before) => format!("{before} → {}", self.title),
+            None => self.title.clone(),
+        };
+        format!(
+            "{title}：{} → {}",
+            clip(&self.before, DIFF_CLIP_CHARS),
+            clip(&self.after, DIFF_CLIP_CHARS)
+        )
+    }
+}
+
+/// 等级的序：ok < warn < fail。比大小只用它，不改变 `Level` 自己的语义。
+fn rank(level: Level) -> u8 {
+    match level {
+        Level::Ok => 0,
+        Level::Warn => 1,
+        Level::Fail => 2,
+    }
+}
+
+/// 两轮报告逐项比较：按 `id` 配对（`id` 是契约），比 `(level, title, detail)`。
+///
+/// 顺序：先按这一轮的顺序列变化/新增，再把消失的项按上一轮顺序追加在后面。
+fn diff_reports(previous: &Report, next: &Report) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for check in &next.checks {
+        let Some(old) = previous.checks.iter().find(|item| item.id == check.id) else {
+            lines.push(Line::Added {
+                level: check.level,
+                title: check.title.to_string(),
+                detail: check.detail.clone(),
+            });
+            continue;
+        };
+        if old.level == check.level && old.title == check.title && old.detail == check.detail {
+            continue;
+        }
+        let mut change = Change {
+            title: check.title.to_string(),
+            before_title: (old.title != check.title).then(|| old.title.to_string()),
+            before: old.detail.clone(),
+            after: check.detail.clone(),
+        };
+        let line = match rank(check.level).cmp(&rank(old.level)) {
+            std::cmp::Ordering::Less => Line::Better(change),
+            std::cmp::Ordering::Greater => Line::Worse(change),
+            std::cmp::Ordering::Equal => {
+                // 同级别但说明变了：`±`。标题变了而说明没变时，把标题当前后值。
+                if change.before == change.after {
+                    change.before = old.title.to_string();
+                    change.after = check.title.to_string();
+                    change.before_title = None;
+                }
+                Line::Changed(change)
+            }
+        };
+        lines.push(line);
+    }
+    for old in &previous.checks {
+        if !next.checks.iter().any(|item| item.id == old.id) {
+            lines.push(Line::Removed {
+                level: old.level,
+                title: old.title.to_string(),
+                detail: old.detail.clone(),
+            });
+        }
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
 // 本地：开库跑检查（原样保留）
 // ---------------------------------------------------------------------------
 
@@ -171,6 +526,10 @@ fn run_local(
     fix: bool,
     dry_run: bool,
 ) -> Result<Outcome, String> {
+    // `--dry-run` 单独出现没有任何可预演的：说一声，然后按原样做只读体检。
+    if dry_run && !fix {
+        eprintln!("· --dry-run 只配 --fix 用：这次没有 --fix，什么都没改");
+    }
     let (report, config) =
         local_report(data_dir, fix, dry_run).map_err(|err| format!("体检没跑起来：{err}"))?;
     let text = if args.json {
@@ -191,10 +550,6 @@ fn local_report(
     fix: bool,
     dry_run: bool,
 ) -> lumen_core::Result<(Report, AppConfig)> {
-    // `--dry-run` 单独出现没有任何可预演的：说一声，然后按原样做只读体检。
-    if dry_run && !fix {
-        eprintln!("· --dry-run 只配 --fix 用：这次没有 --fix，什么都没改");
-    }
     let config = AppConfig::resolve(data_dir, None)?;
     // 与启动路径一致：先开库（迁移在这里跑完），再按设置摆出出网客户端。
     let store = Store::open(config.db_path())?;
@@ -221,14 +576,17 @@ fn local_report(
 // 远程：GET <base>/api/doctor
 // ---------------------------------------------------------------------------
 
-fn run_remote(target: &RemoteTarget, json: bool) -> Result<Outcome, String> {
+/// 远程取一份报告：监视每轮都走这里（`run_remote` 只是它加一层渲染）。
+fn remote_report(target: &RemoteTarget) -> Result<Report, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|err| format!("创建 tokio 运行时失败：{err}"))?;
-    let report = runtime
-        .block_on(fetch(target))
-        .map_err(|err| err.message())?;
+    runtime.block_on(fetch(target)).map_err(|err| err.message())
+}
+
+fn run_remote(target: &RemoteTarget, json: bool) -> Result<Outcome, String> {
+    let report = remote_report(target)?;
     let text = if json {
         render_json(&report).map_err(|err| format!("序列化失败：{err}"))?
     } else {
@@ -596,6 +954,131 @@ mod tests {
     fn drain_request(socket: &mut TcpStream) {
         let mut buffer = [0u8; 2048];
         let _ = socket.read(&mut buffer);
+    }
+
+    /// 造一份报告：`checks` 连着 `summary` 一起现算（与 [`summarize`] 同口径）。
+    fn report_of(checks: Vec<Check>) -> Report {
+        Report {
+            summary: summarize(&checks),
+            checks,
+            generated_at: "2026-12-01T09:00:00Z".to_string(),
+            version: "9.9.9",
+            fixes: None,
+            fixes_note: None,
+        }
+    }
+
+    fn check(id: &'static str, title: &'static str, level: Level, detail: &str) -> Check {
+        Check {
+            id,
+            level,
+            title,
+            detail: detail.to_string(),
+            hint: "看一眼".to_string(),
+            facts: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn diff_marks_improvement() {
+        let previous = report_of(vec![check("backup", "备份", Level::Warn, "没做过备份")]);
+        let next = report_of(vec![check("backup", "备份", Level::Ok, "3 小时前的备份")]);
+        let lines = diff_reports(&previous, &next);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].render(), "↑ 备份：没做过备份 → 3 小时前的备份");
+    }
+
+    #[test]
+    fn diff_marks_regression() {
+        let previous = report_of(vec![check(
+            "database",
+            "数据库",
+            Level::Ok,
+            "quick_check 通过",
+        )]);
+        let next = report_of(vec![check(
+            "database",
+            "数据库",
+            Level::Fail,
+            "quick_check 报错",
+        )]);
+        let lines = diff_reports(&previous, &next);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(
+            lines[0].render(),
+            "↓ 数据库：quick_check 通过 → quick_check 报错"
+        );
+    }
+
+    #[test]
+    fn diff_marks_detail_change_at_same_level() {
+        let previous = report_of(vec![check(
+            "instance-lock",
+            "实例锁",
+            Level::Ok,
+            "心跳 3 秒前",
+        )]);
+        let next = report_of(vec![check(
+            "instance-lock",
+            "实例锁",
+            Level::Ok,
+            "心跳 8 秒前",
+        )]);
+        let lines = diff_reports(&previous, &next);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].render(), "± 实例锁：心跳 3 秒前 → 心跳 8 秒前");
+    }
+
+    #[test]
+    fn diff_marks_added_and_removed_checks() {
+        let previous = report_of(vec![check("disk", "磁盘", Level::Ok, "1 GiB")]);
+        let next = report_of(vec![check("backup", "备份", Level::Warn, "7 天前的")]);
+        let lines = diff_reports(&previous, &next);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].render(), "+ [warn] 备份：7 天前的");
+        assert_eq!(lines[1].render(), "- [ok] 磁盘：没有了（上一轮：1 GiB）");
+    }
+
+    #[test]
+    fn watch_defaults_and_interval_bounds() {
+        // 默认 30 秒、0 轮（无限）。
+        let args = parse(&["--watch"]);
+        let watch = watch_settings(&args)
+            .expect("默认参数应当成立")
+            .expect("应当进入监视");
+        assert_eq!(watch.interval, Duration::from_secs(30));
+        assert_eq!(watch.rounds, None);
+
+        // 边界：5 与 3600 收，4 与 3601 退 2（参数冲突在碰数据目录之前就返回）。
+        for (value, ok) in [("5", true), ("3600", true), ("4", false), ("3601", false)] {
+            let args = parse(&["--watch", "--interval", value]);
+            let result = watch_settings(&args);
+            assert_eq!(
+                result.is_ok(),
+                ok,
+                "--interval {value} 的判定不对：{result:?}"
+            );
+            if !ok {
+                assert_eq!(run(args, None), 2, "--interval {value} 应当退出码 2");
+            }
+        }
+    }
+
+    #[test]
+    fn watch_is_exclusive_with_json_and_fix() {
+        let args = parse(&["--watch", "--json"]);
+        let message = watch_settings(&args).unwrap_err();
+        assert!(
+            message.contains("watch 只支持人读输出"),
+            "文案要说清 watch 只支持人读输出：{message}"
+        );
+        assert_eq!(run(args, None), 2);
+
+        let args = parse(&["--watch", "--fix"]);
+        assert!(watch_settings(&args)
+            .unwrap_err()
+            .contains("--fix 与 --watch 互斥"));
+        assert_eq!(run(args, None), 2);
     }
 
     #[test]
