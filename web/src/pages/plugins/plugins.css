@@ -421,6 +421,12 @@
 
 /* ---------------------------------------------------------------- 插件日志 */
 .plugin-logs-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 8px; }
+/* 单插件日志卡的搜索框：复用 `.plugins-search`（和 `LogsPage` 同一套外观），只把宽度收窄、
+   input 压到 22px，让整颗搜索框（22 + 内边距 4 + 边框 2 = 28px）与同一行的 select / chip 齐平。
+   既有选择器一个都没改，窄屏下让它独占一行。 */
+.plugin-logs-search { width: 210px; }
+.plugin-logs-search input { height: 22px; }
+@media (max-width: 560px) { .plugin-logs-search { width: 100%; } }
 .plugin-logs-filters { display: flex; flex-wrap: wrap; gap: 6px; }
 .plugin-logs-filter {
   display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 0 9px;

@@ -185,14 +185,40 @@ function normalizeInboxCall(call: InboxCall | string, legacyBody: Record<string,
 /** 等级名次：demo 模式算「≥ 某级别」用，顺序与后端 `LogLevel::rank` 一致。 */
 const LOG_RANK: Record<'debug' | 'info' | 'warn' | 'error', number> = { debug: 0, info: 1, warn: 2, error: 3 };
 
+/** 后端 `PLUGIN_LOG_SEARCH_MAX`：搜索词按**字符**数截到 200，截断只回显不报错。 */
+const LOG_SEARCH_MAX = 200;
+
+/**
+ * 与 SQLite `LIKE` 同一口径的大小写折叠：只折 ASCII 大写（`KV` → `kv`），
+ * `Ä`/`İ`/中文原样。demo 态要照抄这一条，否则演示数据会搜出后端永远搜不到的行。
+ */
+function asciiFold(value: string): string {
+  return value.replace(/[A-Z]/g, ch => ch.toLowerCase());
+}
+
+/**
+ * demo 模式的搜索词归一：trim（空白等于不筛）→ 超 200 字符按字符截断（中文不会被切坏）→
+ * 回显真正生效的词。`needle` 已折叠，空串表示不过滤。
+ */
+function demoLogSearch(raw?: string): { needle: string; search: string | null; searchTruncated: boolean } {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) return { needle: '', search: null, searchTruncated: false };
+  const chars = Array.from(trimmed);
+  const truncated = chars.length > LOG_SEARCH_MAX;
+  const search = truncated ? chars.slice(0, LOG_SEARCH_MAX).join('') : trimmed;
+  return { needle: asciiFold(search), search, searchTruncated: truncated };
+}
+
 /**
  * demo 模式的聚合页：把每个演示插件的日志拼起来，再按与后端**同一套口径**筛选、
  * 排序、分页——演示数据小，直接在内存里做比在 mock 里造四个新接口划算。
  *
  * 三块数据的口径必须跟后端一致，否则演示态会「看起来像 bug」：
- * `levels` 不吃 `level`（只吃时间窗与插件集合）、`plugins` 吃全部但忽略游标与分页。
+ * `levels` 不吃 `level` 也不吃 `search`（只吃时间窗与插件集合）、`plugins` 吃
+ * `level` 与 `search`（和明细一样）但忽略游标与分页。
  */
 function demoAggregatePage(options: AggregateLogOptions): AggregateLogPage {
+  const search = demoLogSearch(options.search);
   const scoped = options.plugins?.length ? options.plugins : mock.plugins().map(plugin => plugin.id);
   const rows: AggregateLogEntry[] = [];
   for (const id of scoped) {
@@ -203,7 +229,11 @@ function demoAggregatePage(options: AggregateLogOptions): AggregateLogPage {
     }
   }
   const until = options.until;
-  const within = until ? rows.filter(entry => entry.at <= until) : rows;
+  const windowed = until ? rows.filter(entry => entry.at <= until) : rows;
+  // 搜索先过一遍：`levels` 仍按 `windowed` 数（不吃搜索词），明细与 tally 用 `within`。
+  const within = search.needle
+    ? windowed.filter(entry => asciiFold(entry.message).includes(search.needle))
+    : windowed;
   const threshold = options.level ? LOG_RANK[options.level] : 0;
   const matched = within.filter(entry => LOG_RANK[entry.level] >= threshold);
   // `(at, id)` 全序，新的在前——和 SQL 里的 `ORDER BY at DESC, id DESC` 同一个键。
@@ -216,7 +246,7 @@ function demoAggregatePage(options: AggregateLogOptions): AggregateLogPage {
     : sorted;
   const limit = Math.max(1, Math.min(500, Math.trunc(options.limit ?? 200) || 200));
   const levels: PluginLogLevelCounts = { debug: 0, info: 0, warn: 0, error: 0 };
-  for (const entry of within) levels[entry.level] += 1;
+  for (const entry of windowed) levels[entry.level] += 1;
   const tally = new Map<string, PluginLogTally>();
   for (const entry of matched) {
     const row = tally.get(entry.pluginId) ?? { id: entry.pluginId, total: 0, warn: 0, error: 0 };
@@ -234,20 +264,38 @@ function demoAggregatePage(options: AggregateLogOptions): AggregateLogPage {
     since: options.since ?? null,
     until: options.until ?? null,
     hasMore: after.length > limit,
+    search: search.search,
+    searchTruncated: search.searchTruncated,
   };
 }
 
 /**
  * demo 模式的补形：`mock.pluginLogs` 只会给「最近一页」，没有筛选与游标，
- * 这里把它的旧形状补成 `PluginLogPage`，页面与报告只认一种形状。
+ * 这里把它的旧形状补成 `PluginLogPage`（含 `search` 过滤），页面与报告只认一种形状。
  *
- * `levels` 只能按这一页的可见行数出来——演示数据本来就那么多行，够页面把下拉的数字
- * 显示出来；真实数据走 HTTP，`levels` 是后端的全量计数。
+ * `levels` 不吃 `search`（理由同后端：跟着搜索词跳的计数会让人以为筛选坏了），
+ * 明细与 `total` 吃；`levels` 只能按这一页的可见行数出来——演示数据本来就那么多行，
+ * 真实数据走 HTTP，`levels` 是后端的全量计数。
  */
-function demoLogPage(view: PluginLogList): PluginLogPage {
+function demoLogPage(view: PluginLogList, search?: string): PluginLogPage {
   const levels: PluginLogLevelCounts = { debug: 0, info: 0, warn: 0, error: 0 };
   for (const entry of view.entries) levels[entry.level] += 1;
-  return { ...view, items: view.entries, levels, since: null, until: null, hasMore: false };
+  const normalized = demoLogSearch(search);
+  const items = normalized.needle
+    ? view.entries.filter(entry => asciiFold(entry.message).includes(normalized.needle))
+    : view.entries;
+  return {
+    ...view,
+    entries: items,
+    items,
+    total: items.length,
+    levels,
+    since: null,
+    until: null,
+    hasMore: false,
+    search: normalized.search,
+    searchTruncated: normalized.searchTruncated,
+  };
 }
 
 export const api = {
@@ -392,8 +440,9 @@ export const api = {
   pluginGrantEvents: (id: string) => via(() => get<PluginGrantEvents>(`/plugins/${segment(id)}/grants/events`), () => mock.pluginGrantEvents(id)),
   /**
    * 插件日志：新的在前，`limit` 只影响 entries（后端夹到 1–500），`total` 是当前筛选下的总量。
-   * 传 `sessionId` 只看那一轮会话写的行；传 `since`（RFC3339）只看该时间之后的日志。
-   * 空串/不传都等于不筛。
+   * 传 `sessionId` 只看那一轮会话写的行；传 `since`（RFC3339）只看该时间之后的日志；
+   * 传 `search` 按**消息内容**做子串匹配（大小写不敏感、`%`/`_` 按字面、超 200 字截断）。
+   * 空串/不传都等于不筛；`levels` 不吃 `search`，响应回显归一后的 `search` 与 `searchTruncated`。
    */
   pluginLogs: (id: string, limit = 200, options: PluginLogOptions = {}) => via(
     () => get<PluginLogPage>(`/plugins/${segment(id)}/logs?limit=${Math.trunc(limit)}${
@@ -401,15 +450,17 @@ export const api = {
       options.level ? `&level=${encodeURIComponent(options.level)}` : ''}${
       options.since ? `&since=${encodeURIComponent(options.since)}` : ''}${
       options.until ? `&until=${encodeURIComponent(options.until)}` : ''}${
-      options.beforeId ? `&beforeId=${encodeURIComponent(options.beforeId)}` : ''}`),
-    () => demoLogPage(mock.pluginLogs(id, limit, options.sessionId, options.since)),
+      options.beforeId ? `&beforeId=${encodeURIComponent(options.beforeId)}` : ''}${
+      options.search ? `&search=${encodeURIComponent(options.search)}` : ''}`),
+    () => demoLogPage(mock.pluginLogs(id, limit, options.sessionId, options.since), options.search),
   ),
   /**
    * 跨插件日志：一个页面看全部插件的 warn/error，不用逐个插件点开。
    *
    * 三块数据的口径不同（见 [`AggregateLogPage`]）：`items` 是这一页明细，`levels` 是
-   * 时间窗内、**不受 `level` 影响**的四级计数，`plugins` 是当前筛选下每插件的
-   * `{total, warn, error}`（忽略游标与分页）。`plugins` 为空数组等于「全部插件」。
+   * 时间窗内、**不受 `level`/`search` 影响**的四级计数，`plugins` 是当前筛选下每插件的
+   * `{total, warn, error}`（吃 `level`/`search`，忽略游标与分页）。`plugins` 为空数组等于
+   * 「全部插件」。`search` 与单插件版同一套口径。
    */
   aggregateLogs: (options: AggregateLogOptions = {}) => via(
     () => get<AggregateLogPage>(`/plugins/logs${query({
@@ -420,6 +471,7 @@ export const api = {
       plugin: options.plugins?.length ? options.plugins.join(',') : undefined,
       beforeId: options.beforeId,
       limit: options.limit,
+      search: options.search,
     })}`),
     () => demoAggregatePage(options),
   ),

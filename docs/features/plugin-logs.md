@@ -545,10 +545,13 @@ FTS5 依然不划算：
 - `GET /api/plugins/{id}/logs?...&search=` 与 `GET /api/plugins/logs?...&search=`，两者共用
   `normalize_log_search()` 与 `like_pattern()`，响应都回显 `search` / `searchTruncated`；
 - CLI：`lumen plugin logs <id> --grep <text>`（追加在 `--before-id` 之后，`--grep` 缺省等于不筛）；
-- 页面：`/logs` 的筛选行最左边一个搜索框（`aria-label="按消息内容搜索"`），
-  **250ms 防抖**（`SEARCH_DEBOUNCE`），输入落进地址栏 `?q=`（`history.replaceState`，不堆历史），
-  与 `?level=&range=&plugin=` 共存、`popstate` 时一起还原；右侧清空按钮同时清掉输入框与生效词；
-  搜索态下空态文案会点名「`「q」`」并把「清掉筛选」一起清空。
+- 页面：两个搜索框，同一个 `SEARCH_DEBOUNCE`（250ms）与同一套交互：
+  - 聚合页 `/logs` 的筛选行最左边（`aria-label="按消息内容搜索"`），输入落进地址栏 `?q=`
+    （`history.replaceState`，不堆历史），与 `?level=&range=&plugin=` 共存、`popstate` 时一起还原；
+  - 插件详情页的日志卡工具栏（`aria-label="按消息内容搜索插件日志"`），输入落进 `?logSearch=`
+    （键名与 `?q=` 分开，两页的链接互不覆盖），与 `?logLevel=&logRange=`、会话下拉共存；
+  - 两处都是「回车立刻发请求、清空按钮不走防抖」，右侧清空按钮同时清掉输入框与生效词；
+    搜索态下空态文案会点名「`「q」`」，并区分「被筛选挡住」与「这个插件没写过日志」。
 
 ## 6. 测试与冒烟
 
@@ -620,9 +623,9 @@ FTS5 依然不划算：
   这些行只在「全部会话」下出现；
 - **清空不可撤销**：日志不是账本，删掉不补写——所以界面走二次确认，接口本身不做软删；
 - **清空不按会话收窄**：`DELETE` 删的是整个插件的日志；界面上选中会话时确认框会明确提示这一点。
-- **单插件的日志卡还没有搜索框**：接口（`?search=`）与 CLI（`--grep`）都通了，但
-  `web/src/pages/plugins/PluginLogs.tsx` 这一轮不在改动范围内，所以插件详情页的「日志」卡
-  只有级别/会话/时间三个筛选。聚合页 `/logs` 已经有搜索框（这轮的重点是它）。
-  下一步要补的是把同一个 250ms 防抖搜索框搬进 `PluginLogs.tsx`，顺手把 `?logSearch=` 加进它的 URL 状态；
+- **单卡与聚合页共用同一套搜索口径**：两个搜索框（聚合页 `aria-label="按消息内容搜索"`、
+  插件详情页 `aria-label="按消息内容搜索插件日志"`）打的是同一个 `normalize_log_search()`；
+  `levels`（聚合页四张卡、单卡级别下拉里的数字）**不吃** `search`，明细与聚合 `plugins` 榜**吃**——
+  所以搜不到东西时计数仍在原处，页面据此把「这插件真没写过日志」与「都被筛掉了」分开说。
 - **搜索是 ASCII 折叠**：`LIKE` 只折叠 ASCII 的大小写，`Ä`/`ä`、`İ`/`i` 不折叠，中文没有大小写问题；
   要 Unicode 折叠就得换成 `LOWER(message) LIKE LOWER(?)`，代价是再也用不上任何索引。

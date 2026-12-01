@@ -23,14 +23,11 @@
 import { CircleAlert, RefreshCw, ScrollText, Search, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { errorMessage } from '../../components/settings/common';
-import { ApiError, api, get } from '../../lib/api';
-import { demoRequested } from '../../lib/mock-data';
+import { api } from '../../lib/api';
 import type {
   AggregateLogEntry,
-  AggregateLogOptions,
   AggregateLogPage,
   PluginLogLevel,
-  PluginLogTally,
 } from '../../lib/types';
 import './plugins.css';
 
@@ -39,13 +36,6 @@ const LIMIT = 200;
 
 /** 搜索框防抖：250ms。够快（打字停顿即出结果）又够慢（不会一个字一次请求）。 */
 const SEARCH_DEBOUNCE = 250;
-
-/**
- * 响应里多出来的两个搜索字段：后端在**结果集**上回显真正生效的词，以及它是否被
- * 200 字上限截过。`AggregateLogPage` 是共享类型（`lib/types.ts`），这里不往里加字段，
- * 而是就地声明成「比它多两个可选键」——老后端不返回也安全。
- */
-type AggregateLogResponse = AggregateLogPage & { search?: string | null; searchTruncated?: boolean };
 
 /** 等级名次：算「≥ 某级别」的合计用，顺序与后端 `LogLevel::rank` 一致。 */
 const LEVEL_RANK: Record<PluginLogLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 };
@@ -115,68 +105,6 @@ function syncUrl(level: LevelChoice, range: TimeRange, plugin: string | null, q:
   history.replaceState(null, '', `${window.location.pathname}${query ? `?${query}` : ''}`);
 }
 
-/**
- * 演示态里按同一口径在内存里过滤一遍（大小写不敏感的子串，`%` / `_` 是字面量）。
- *
- * 演示数据没有后端那层 SQL，所以这里手算：`items` 只留命中行，`plugins` 那条 tally
- * **吃**搜索词（不然「命中 2 条」下面列着 12 条的插件合计），`levels` 四张卡**不吃**
- * （和后端同一个口径，否则搜不到东西时卡片会一起归零，空状态就说不清为什么空）。
- */
-function demoSearch(page: AggregateLogPage, q: string, limit: number): AggregateLogResponse {
-  const needle = q.toLowerCase();
-  const hits = page.items.filter(row => row.message.toLowerCase().includes(needle));
-  const tally = new Map<string, PluginLogTally>();
-  for (const row of hits) {
-    const line = tally.get(row.pluginId) ?? { id: row.pluginId, total: 0, warn: 0, error: 0 };
-    line.total += 1;
-    if (row.level === 'warn') line.warn += 1;
-    if (row.level === 'error') line.error += 1;
-    tally.set(row.pluginId, line);
-  }
-  const plugins = [...tally.values()].sort((left, right) => right.error - left.error
-    || right.warn - left.warn || right.total - left.total || left.id.localeCompare(right.id));
-  return { ...page, items: hits.slice(0, limit), plugins, hasMore: hits.length > limit, search: q };
-}
-
-/**
- * 演示态检测：显式的 `?demo=1` / `VITE_MOCK=1`（隐式「没起后端」由下面的 catch 兜）。
- */
-const explicitDemo = demoRequested || import.meta.env.VITE_MOCK === '1';
-
-/**
- * 取一页聚合日志。`api.aggregateLogs` 的选项里没有 `search`（`AggregateLogOptions` 是
- * 别的页面也在用的共享类型），所以关键词这唯一一个额外参数在这里拼进查询串，其余参数
- * 的拼法和 `api.aggregateLogs` 逐字一致。
- *
- * 演示态（`?demo=1`、或根本没起后端）没有 `/plugins/logs` 可打：退回 `api.aggregateLogs`
- * 拿内存数据再本地过滤。判断口径照抄 `via()`——**只有连不上 / 5xx 才退演示**，真实的
- * 4xx（比如另一个页面顺手把 `limit` 拼坏了）必须原样抛出来，不能被演示数据盖掉。
- */
-async function aggregatePage(options: AggregateLogOptions, q: string): Promise<AggregateLogResponse> {
-  if (!q) return api.aggregateLogs(options);
-  const limit = options.limit ?? LIMIT;
-  // 显式演示态：根本没有后端，跳过那次注定失败的请求，直接在内存里过滤。
-  if (explicitDemo) {
-    return demoSearch(await api.aggregateLogs({ ...options, limit: 500 }), q, limit);
-  }
-  const params = new URLSearchParams();
-  if (options.level) params.set('level', options.level);
-  if (options.since) params.set('since', options.since);
-  if (options.until) params.set('until', options.until);
-  if (options.plugins?.length) params.set('plugin', options.plugins.join(','));
-  if (options.beforeId) params.set('beforeId', options.beforeId);
-  if (options.limit !== undefined) params.set('limit', String(options.limit));
-  params.set('search', q);
-  try {
-    return await get<AggregateLogResponse>(`/plugins/logs?${params}`);
-  } catch (error) {
-    if (error instanceof ApiError && error.status < 500) throw error;
-    // 演示数据的量级是「每个插件几百条」，一次取满 500 条再过滤才对得上后端的语义。
-    const whole = await api.aggregateLogs({ ...options, limit: 500 });
-    return demoSearch(whole, q, limit);
-  }
-}
-
 /** 时间列：到秒就够认先后，完整时间放 `title`（同秒的两条靠 id 区分）。 */
 function clock(at: string): string {
   const date = new Date(at);
@@ -238,15 +166,15 @@ export function LogsPage(): JSX.Element {
     setLoading(true);
     setTruncated(false);
     syncUrl(level, range, plugin, q);
-    void aggregatePage(
-      {
-        level: level === 'all' ? undefined : level,
-        since: window,
-        plugins: plugin ? [plugin] : undefined,
-        limit: LIMIT,
-      },
-      q,
-    )
+    // `search` 现在就是 `AggregateLogOptions` 的一部分，`api.aggregateLogs` 自己拼查询串
+    // （`encodeURIComponent` + `query()`），页面不再手搓 `/plugins/logs?...`。
+    void api.aggregateLogs({
+      level: level === 'all' ? undefined : level,
+      since: window,
+      plugins: plugin ? [plugin] : undefined,
+      limit: LIMIT,
+      search: q || undefined,
+    })
       .then(value => {
         if (!active) return;
         setPage(value);
@@ -283,16 +211,15 @@ export function LogsPage(): JSX.Element {
     if (!last || olderRunning) return;
     setOlderRunning(true);
     setOlderError('');
-    void aggregatePage(
-      {
-        level: level === 'all' ? undefined : level,
-        since,
-        plugins: plugin ? [plugin] : undefined,
-        beforeId: last.id,
-        limit: LIMIT,
-      },
-      q,
-    )
+    void api.aggregateLogs({
+      level: level === 'all' ? undefined : level,
+      since,
+      plugins: plugin ? [plugin] : undefined,
+      beforeId: last.id,
+      limit: LIMIT,
+      // 翻页必须带同一个搜索词，否则页与页之间会出现重复或缝隙（和 `since` 同一条理由）。
+      search: q || undefined,
+    })
       .then(value => {
         // 按 id 去重再拼：游标重复（同一毫秒跨插件）也不该在列表里出现两遍。
         setRows(current => {

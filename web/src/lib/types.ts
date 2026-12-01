@@ -270,12 +270,14 @@ export interface PluginLogList {
 /**
  * `GET /api/plugins/{id}/logs` 的**完整**响应（0.58 起）。
  *
- * 比 [`PluginLogList`] 多的四样都是筛选/分页的产物：
+ * 比 [`PluginLogList`] 多的几样都是筛选/分页的产物：
  * - `items`：本页明细，和 `entries` 是同一个数组（旧字段名保留给报告导出与 e2e 脚本）；
- * - `levels`：该插件**全量**的四级计数，**不受任何筛选影响**——级别下拉里的
- *   「≥ warn（12）」要是自己也被筛过，就永远看不出「还有多少条 debug」；
+ * - `levels`：该插件**全量**的四级计数，**不受任何筛选影响**（`search` 也不吃）——
+ *   级别下拉里的「≥ warn（12）」要是自己也被筛过，就永远看不出「还有多少条 debug」；
  * - `since` / `until`：服务端归一后的时间窗（RFC3339 UTC，没传就是 `null`）；
- * - `hasMore`：这个筛选下还有更早的行，页面据此决定「加载更早」能不能点。
+ * - `hasMore`：这个筛选下还有更早的行，页面据此决定「加载更早」能不能点；
+ * - `search` / `searchTruncated`：服务端归一后**真正生效**的搜索词（没搜就是 `null`，
+ *   空白串同义），以及原词是否超过 200 字符被截断——截断不报错，但页面得能看见。
  */
 export interface PluginLogPage extends PluginLogList {
   items: PluginLogEntry[];
@@ -283,6 +285,8 @@ export interface PluginLogPage extends PluginLogList {
   since: IsoUtc | null;
   until: IsoUtc | null;
   hasMore: boolean;
+  search: string | null;
+  searchTruncated: boolean;
 }
 
 /** 一个插件全量日志的四级计数（`levels`）：四级之和永远等于 `total` 的全量版。 */
@@ -297,7 +301,9 @@ export interface PluginLogLevelCounts {
  * 日志查询的筛选条件：拼进 `GET /api/plugins/{id}/logs` 的查询串。
  *
  * 语义和后端一一对应：`level` 是**阈值**（`warn` = `warn` + `error`），
- * `since`/`until` 是闭区间，`beforeId` 是「只看比这条更早的」游标（上一页最后一条的 id）。
+ * `since`/`until` 是闭区间，`beforeId` 是「只看比这条更早的」游标（上一页最后一条的 id），
+ * `search` 按**消息内容**做子串匹配（ASCII 大小写不敏感、`%`/`_`/`\` 按字面、空白等于不筛、
+ * 超 200 字符由服务端截断），与其它条件是 AND。
  */
 export interface PluginLogOptions {
   sessionId?: string;
@@ -305,6 +311,7 @@ export interface PluginLogOptions {
   since?: string;
   until?: string;
   beforeId?: string;
+  search?: string;
 }
 /** `DELETE /api/plugins/{id}/logs`：删掉的条数。 */
 export interface PluginLogCleared { id: string; removed: number }
@@ -339,14 +346,16 @@ export interface PluginLogTally {
  *
  * 三块数据的口径**故意不同**，别拿其中一个去校验另一个：
  * - `items`：本页明细（新的在前，`(at, id)` 全序），受 `level`/时间窗/`plugins`/
- *   `beforeId`/`limit` 全部约束；
- * - `levels`：当前时间窗 + 插件集合下的四级计数，**不吃 `level`**——四张卡要能显示
- *   被阈值挡掉的那两级，否则切到「≥ warn」时 debug/info 永远是 0；
- * - `plugins`：每个插件的 `{total, warn, error}`，**吃**时间窗 + `level` + 插件集合，
- *   但**忽略** `beforeId`/`limit`（它是整个筛选的汇总，不是这一页）。
+ *   `beforeId`/`limit`/`search` 全部约束；
+ * - `levels`：当前时间窗 + 插件集合下的四级计数，**不吃 `level`**（也不吃 `search`）——
+ *   四张卡要能显示被阈值挡掉的那两级，否则切到「≥ warn」时 debug/info 永远是 0；
+ * - `plugins`：每个插件的 `{total, warn, error}`，**吃**时间窗 + `level` + 插件集合
+ *   （**也吃 `search`**：榜要回答「在这个筛选下谁在刷错」，否则「命中 2 条」下面会列着
+ *   12 条的插件合计），但**忽略** `beforeId`/`limit`（它是整个筛选的汇总，不是这一页）。
  *
  * 响应里没有 `total`：`levels` 的四级之和就是当前窗口里的总条数（再叠 `level` 阈值
  * 时用「≥ 该级别」的和），多给一个 `total` 就是第二份真相。
+ * `search` / `searchTruncated` 与单插件版**同一套口径**（服务端同一个 `normalize_log_search`）。
  */
 export interface AggregateLogPage {
   items: AggregateLogEntry[];
@@ -355,6 +364,8 @@ export interface AggregateLogPage {
   since: IsoUtc | null;
   until: IsoUtc | null;
   hasMore: boolean;
+  search: string | null;
+  searchTruncated: boolean;
 }
 
 /**
@@ -362,7 +373,8 @@ export interface AggregateLogPage {
  *
  * `level` 是**阈值**（`warn` = `warn` + `error`），`since`/`until` 是闭区间，
  * `plugins` 是插件集合（**空数组等于全部插件**，不是「一个都不要」），
- * `beforeId` 是「只看比这条更早的」游标（上一页最后一条的 id）。
+ * `beforeId` 是「只看比这条更早的」游标（上一页最后一条的 id），
+ * `search` 与单插件版同义（消息内容子串、`%`/`_` 按字面、空白等于不筛）。
  */
 export interface AggregateLogOptions {
   level?: PluginLogLevel;
@@ -371,6 +383,7 @@ export interface AggregateLogOptions {
   plugins?: string[];
   beforeId?: string;
   limit?: number;
+  search?: string;
 }
 
 /**

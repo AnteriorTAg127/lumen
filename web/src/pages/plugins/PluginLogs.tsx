@@ -16,9 +16,16 @@
  * 于是下拉里能直接标出「哪一轮出过事」；选中会话后卡头给出打开会话、看轨迹、复制 id
  * 三个出口，把「看日志」接到「去那一轮」。
  *
- * 等级与时间窗写进地址栏（`?logLevel=warn&logRange=24h`），刷新/分享都能还原同一个视图。
+ * 等级与时间窗写进地址栏（`?logLevel=warn&logRange=24h`），刷新/分享都能还原同一个视图；
+ * 搜索词同样落进地址栏（`?logSearch=`），与聚合页的 `?q=` 同义、不同键——两个页面各自
+ * 的链接互不干扰。
+ *
+ * 搜索按**消息内容**做子串匹配（`%`/`_` 按字面、ASCII 大小写不敏感、超 200 字截断），
+ * 与等级/时间/会话是 AND：级别下拉里的数字仍来自**全量** `levels`（不吃搜索词），
+ * 明细与 `total` 吃——否则搜一个没命中的词，下拉数字会一起归零，「真没日志」与
+ * 「都被筛掉了」就分不开了。
  */
-import { RefreshCw, Trash2 } from 'lucide-react';
+import { RefreshCw, Search, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   DeleteConfirmation, errorMessage, useSettingsAction, useSettingsResource,
@@ -30,6 +37,9 @@ import type {
 
 /** 一页最多显示 200 行：后端上限 500，这里按「够看清最近出了什么事」取值。 */
 const LOG_LIMIT = 200;
+
+/** 搜索框防抖：和聚合页同一个 250ms——打字停顿即出结果，又不会一个字一次请求。 */
+const SEARCH_DEBOUNCE = 250;
 
 /**
  * 级别下拉的取值：`all` 不筛，其余都是**阈值**（「≥ 该级别」）。
@@ -78,14 +88,20 @@ function rangeFromUrl(): TimeRange {
   return RANGE_KEYS.includes(raw as TimeRange) ? raw as TimeRange : 'all';
 }
 
+/** 地址栏里的搜索词：`?logSearch=`（与聚合页的 `?q=` 同义，键名分开免得两页互相覆盖）。 */
+function searchFromUrl(): string {
+  return new URLSearchParams(location.search).get('logSearch')?.trim() ?? '';
+}
+
 /**
- * 把等级与时间窗写回地址栏：`replaceState` 不重挂页面，只让「刷新 / 复制链接」能还原
- * 同一个视图。其它查询参数（比如 `PluginsPage` 自己的 `?plugin=`）原样保留。
+ * 把等级、时间窗与搜索词写回地址栏：`replaceState` 不重挂页面，只让「刷新 / 复制链接」能
+ * 还原同一个视图。其它查询参数（比如 `PluginsPage` 自己的 `?plugin=`）原样保留。
  */
-function syncUrl(level: LevelChoice, range: TimeRange) {
+function syncUrl(level: LevelChoice, range: TimeRange, q: string) {
   const search = new URLSearchParams(location.search);
   if (level === 'all') search.delete('logLevel'); else search.set('logLevel', level);
   if (range === 'all') search.delete('logRange'); else search.set('logRange', range);
+  if (q) search.set('logSearch', q); else search.delete('logSearch');
   const query = search.toString();
   history.replaceState(null, '', `${location.pathname}${query ? `?${query}` : ''}${location.hash}`);
 }
@@ -147,21 +163,37 @@ function LogRow({ entry, titles }: { entry: PluginLogEntry; titles: Map<string, 
 
 export function PluginLogs({ pluginId }: { pluginId: string }) {
   const [session, setSession] = useState('');
-  // 换插件时把筛选清掉：上一个插件的会话 id / 游标对新插件没有意义（渲染期调整，避免多拉一次）。
+  // `typed` 是输入框里当下这串字，`q` 是防抖之后真正发出去的那个词——和聚合页同一套，
+  // 打字时输入框才不会被「等一会儿才更新」的请求状态拖住。
+  const [typed, setTyped] = useState<string>(searchFromUrl);
+  const [q, setQ] = useState<string>(searchFromUrl);
+  // 换插件时把筛选清掉：上一个插件的会话 id / 搜索词 / 游标对新插件没有意义
+  // （渲染期调整，避免多拉一次）。
   const [loadedPlugin, setLoadedPlugin] = useState(pluginId);
   if (loadedPlugin !== pluginId) {
     setLoadedPlugin(pluginId);
     setSession('');
+    setTyped('');
+    setQ('');
   }
-  // 等级与时间窗从地址栏起步：分享出去的链接能直接落到同一个视图。
+  // 等级、时间窗、搜索词从地址栏起步：分享出去的链接能直接落到同一个视图。
   const [level, setLevel] = useState<LevelChoice>(levelFromUrl);
   const [timeRange, setTimeRange] = useState<TimeRange>(rangeFromUrl);
-  useEffect(() => { syncUrl(level, timeRange); }, [level, timeRange]);
-  // 浏览器前进/后退时页面不重挂，手动把两个可分享参数追回来。
+  // 250ms 防抖：`typed` 停下来才变成 `q`（撞上 `q` 就不重设，免得空转一轮请求）。
+  useEffect(() => {
+    const next = typed.trim();
+    if (next === q) return;
+    const timer = window.setTimeout(() => setQ(next), SEARCH_DEBOUNCE);
+    return () => window.clearTimeout(timer);
+  }, [q, typed]);
+  useEffect(() => { syncUrl(level, timeRange, q); }, [level, q, timeRange]);
+  // 浏览器前进/后退时页面不重挂，手动把三个可分享参数追回来。
   useEffect(() => {
     const restore = () => {
       setLevel(levelFromUrl());
       setTimeRange(rangeFromUrl());
+      setTyped(searchFromUrl());
+      setQ(searchFromUrl());
     };
     window.addEventListener('popstate', restore);
     return () => window.removeEventListener('popstate', restore);
@@ -175,11 +207,12 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
         sessionId: session || undefined,
         level: level === 'all' ? undefined : level,
         since,
+        search: q || undefined,
       }),
       api.pluginLogSessions(pluginId, since),
     ]);
     return { page, summaries };
-  }, [pluginId, session, level, timeRange]);
+  }, [pluginId, session, level, q, timeRange]);
   const { data, error, retry } = useSettingsResource(load);
 
   // 「加载更早」追加的页与它自己的 hasMore。筛选一变（`load` 换了身份）立刻作废，
@@ -240,7 +273,14 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
       case 'error': return levelCounts.error;
     }
   };
-  const filtered = level !== 'all' || timeRange !== 'all' || session !== '';
+  // 「插件一条都没写过」与「写过但被筛掉了」是两个结论：`levels` 是**全量**计数（不吃任何
+  // 筛选），它的四级之和为 0 才说明这个插件真的没输出过日志。「清空」删的是整个插件的
+  // 日志，所以确认弹窗里报的也必须是这个全量数，而不是当前筛选下的 `total`。
+  const storedTotal = levelCounts
+    ? levelCounts.debug + levelCounts.info + levelCounts.warn + levelCounts.error
+    : 0;
+  const everLogged = levelCounts ? storedTotal > 0 : total > 0;
+  const narrowed = level !== 'all' || timeRange !== 'all' || session !== '';
 
   const chooseScope = (next: SessionScope) => {
     setScope(next);
@@ -272,6 +312,8 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
         level: level === 'all' ? undefined : level,
         since: sinceFor(timeRange),
         beforeId: cursor,
+        // 翻页必须带同一个搜索词，否则第 2 页会混进不命中的行（和 `since` 同一条理由）。
+        search: q || undefined,
       });
       setOlder(prev => [...prev, ...next.items]);
       setOlderHasMore(next.hasMore);
@@ -303,10 +345,39 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
     </h3>
     <p className="plugins-hint">
       插件调用 <code>host_call(&quot;log&quot;)</code> 时宿主落的库：每插件最多留 2000 条，
-      这里每页 200 条，按等级与时间在服务端筛，更早的点「加载更早」往下翻。{orphanNote}
+      这里每页 200 条，按等级、时间与消息内容在服务端筛，更早的点「加载更早」往下翻。{orphanNote}
     </p>
 
     <div className="plugin-logs-head">
+      <div className="plugins-search plugin-logs-search" role="search">
+        <Search size={13} aria-hidden="true" />
+        <input
+          type="search"
+          value={typed}
+          placeholder="搜索消息内容"
+          aria-label="按消息内容搜索插件日志"
+          onChange={event => setTyped(event.target.value)}
+          onKeyDown={event => {
+            // 回车跳过防抖：明确要立刻看结果的人不该再等 250ms。
+            if (event.key === 'Enter') setQ(typed.trim());
+          }}
+        />
+        {typed ? (
+          <button
+            type="button"
+            className="logs-clear"
+            aria-label="清空搜索"
+            title="清空搜索"
+            onClick={() => {
+              // 清空不走防抖：按钮是明确动作，等 250ms 会让人以为没生效。
+              setTyped('');
+              setQ('');
+            }}
+          >
+            <X size={12} />
+          </button>
+        ) : null}
+      </div>
       <div className="plugin-logs-sessions">
         <label className="plugin-logs-session-pick">
           <span>会话</span>
@@ -361,17 +432,25 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
       </div>
     </div>
 
+    {q ? <p className="plugins-hint">
+      搜索只筛下面的明细与合计；级别下拉里的数字仍是这个插件的全量（否则搜一个没命中的词，
+      它们会一起变成 0，「真没日志」和「都被筛掉了」就分不开了）。
+      {data?.page.searchTruncated ? '（搜索词超过 200 字，只按前 200 字匹配）' : ''}
+    </p> : null}
+
     {!data
       ? <p className="plugins-hint" role={error ? 'alert' : undefined}>
           {error ? `日志没读出来：${errorMessage(error)}` : '正在读日志…'}
         </p>
       : entries.length === 0
         ? <p className="plugins-hint">
-            {filtered
-              ? `当前筛选（${LEVELS.find(item => item.key === level)?.label ?? '全部级别'}${
-                timeRange === 'all' ? '' : ` · ${TIME_RANGES.find(item => item.key === timeRange)?.label}`}${
-                session ? ' · 指定会话' : ''}）下没有日志。`
-              : '这个插件还没有输出日志'}
+            {!everLogged
+              ? '这个插件还没有输出日志'
+              : q
+                ? `没有消息内容含「${q}」的日志${narrowed ? '（与当前级别 / 时间 / 会话筛选叠加后）' : ''}。`
+                : `当前筛选（${LEVELS.find(item => item.key === level)?.label ?? '全部级别'}${
+                  timeRange === 'all' ? '' : ` · ${TIME_RANGES.find(item => item.key === timeRange)?.label}`}${
+                  session ? ' · 指定会话' : ''}）下没有日志。`}
           </p>
         : <ul className="plugin-logs-list">{entries.map(entry =>
             <LogRow key={entry.id} entry={entry} titles={titles}/>)}</ul>}
@@ -389,7 +468,7 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
     {confirming && <DeleteConfirmation title="清空插件日志"
       description={session
         ? `清空「${pluginId}」的全部日志（含其它会话）？当前筛选 ${entries.length} 条，删掉之后不会补写。`
-        : `清空「${pluginId}」的 ${total || entries.length} 条日志？删掉之后不会补写。`}
+        : `清空「${pluginId}」的 ${storedTotal || total || entries.length} 条日志？删掉之后不会补写。`}
       action={clearAction}
       onClose={() => setConfirming(false)}
       onConfirm={async () => {
