@@ -743,6 +743,13 @@ pub fn routes() -> Vec<Route> {
         ),
         (
             "GET",
+            "/api/plugins/logs/export",
+            "plugins",
+            "按列表同一套筛选（level/since/until/plugin/search）导出日志：csv（BOM + CRLF + RFC4180）或 json；上限 5000 行，超了带 x-lumen-truncated: 1，不接 beforeId",
+            false,
+        ),
+        (
+            "GET",
             "/api/plugins/log-counts",
             "plugins",
             "全部插件的日志条数（可按 sessionId 与 since 筛，没有日志的插件不出现）",

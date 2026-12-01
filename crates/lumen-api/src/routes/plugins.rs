@@ -7,19 +7,20 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat, Utc};
 use lumen_core::models::PluginInfo;
+use lumen_core::time;
 use lumen_plugins::config_history;
 use lumen_plugins::registry::{RegistryEntry, SignatureVerdict};
 use lumen_plugins::HookEntry;
 use lumen_plugins::HookPoint;
 use lumen_store::plugin_logs::{
-    normalize_log_search, AggregateLogFilter, LogLevel, LogSearch, PluginLogFilter,
-    AGGREGATE_PLUGIN_MAX,
+    normalize_log_search, AggregateLogEntry, AggregateLogFilter, LogLevel, LogSearch,
+    PluginLogFilter, AGGREGATE_PLUGIN_MAX, PLUGIN_LOG_EXPORT_MAX,
 };
 use lumen_store::{
     normalize_log_since, PluginLogSession, PLUGIN_LOG_PAGE_MAX, PLUGIN_LOG_SESSION_LIMIT,
@@ -68,6 +69,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/plugins/log-counts", get(plugin_log_counts))
         // 跨插件聚合：一个页面看全部插件的 warn/error，静态段排在 `{id}` 之前只为好读
         .route("/plugins/logs", get(aggregate_logs))
+        // 导出留档：同一套筛选，一次拿一屏装不下的量（CSV / JSON 附件）
+        .route("/plugins/logs/export", get(aggregate_logs_export))
         .route("/plugins/{id}", get(get_plugin).delete(remove_plugin))
         .route("/plugins/{id}/enabled", post(set_enabled))
         .route(
@@ -565,13 +568,22 @@ struct AggregateLogPlan {
     search: LogSearch,
 }
 
-/// 查询串 → 聚合过滤器。校验规则与单插件版**完全复用**（[`log_bound`] / [`log_level`]）：
-/// 同一个拼错的级别在哪个端点上都是同一句 400，不该有两套文案。
-fn aggregate_log_plan(query: &AggregateLogQuery) -> ApiResult<AggregateLogPlan> {
-    let page = query
-        .limit
-        .unwrap_or(PLUGIN_LOG_LIMIT)
-        .clamp(1, PLUGIN_LOG_PAGE_MAX);
+/// 聚合列表与导出**共用**的那部分筛选归一结果。
+///
+/// 抽出来是因为导出的校验必须和列表**逐字一致**：同一个拼错的 `level`、同一个
+/// `since > until`、同一套 RFC3339 归一，在哪个端点上都是同一句 400——两套文案是
+/// 之后必然对不上的第二份真相。差别的只有 `limit` 的语义（页大小 vs 导出行数上限）
+/// 和要不要游标，那部分留在各自的 `*_plan` 里。
+struct AggregateFilterParts {
+    since: Option<String>,
+    until: Option<String>,
+    min_level: Option<LogLevel>,
+    plugins: Option<Vec<String>>,
+    search: LogSearch,
+}
+
+/// 查询串 → 归一后的筛选条件（校验规则见 [`log_bound`] / [`log_level`]）。
+fn aggregate_filter_parts(query: &AggregateLogQuery) -> ApiResult<AggregateFilterParts> {
     let since = log_bound(query.since.clone(), "since")?;
     let until = log_bound(query.until.clone(), "until")?;
     // 两端都归一成定长 UTC 串了，字符串比较就是时间比较。
@@ -580,20 +592,36 @@ fn aggregate_log_plan(query: &AggregateLogQuery) -> ApiResult<AggregateLogPlan> 
             return Err(ApiError::bad_request("since 不能晚于 until"));
         }
     }
-    let search = log_search(query.search.as_deref());
+    Ok(AggregateFilterParts {
+        since,
+        until,
+        min_level: log_level(query.level.as_deref())?,
+        plugins: log_plugin_list(query.plugin.as_deref()),
+        search: log_search(query.search.as_deref()),
+    })
+}
+
+/// 查询串 → 聚合过滤器。校验规则与单插件版**完全复用**（[`log_bound`] / [`log_level`]）：
+/// 同一个拼错的级别在哪个端点上都是同一句 400，不该有两套文案。
+fn aggregate_log_plan(query: &AggregateLogQuery) -> ApiResult<AggregateLogPlan> {
+    let page = query
+        .limit
+        .unwrap_or(PLUGIN_LOG_LIMIT)
+        .clamp(1, PLUGIN_LOG_PAGE_MAX);
+    let parts = aggregate_filter_parts(query)?;
     Ok(AggregateLogPlan {
         filter: AggregateLogFilter {
-            min_level: log_level(query.level.as_deref())?,
-            since,
-            until,
-            plugins: log_plugin_list(query.plugin.as_deref()),
-            search: search.search.clone(),
+            min_level: parts.min_level,
+            since: parts.since,
+            until: parts.until,
+            plugins: parts.plugins,
+            search: parts.search.search.clone(),
             // 多取一条：`hasMore` = 「回来的行数 > page」。
             limit: page + 1,
             before_id: log_session(query.before_id.as_deref()).map(str::to_string),
         },
         page,
-        search,
+        search: parts.search,
     })
 }
 
@@ -647,6 +675,258 @@ async fn aggregate_logs(
         "search": plan.search.search,
         "searchTruncated": plan.search.truncated,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// 插件日志导出
+// ---------------------------------------------------------------------------
+
+/// 导出一次最多带走的行数。`limit` 只能往小里给，超过这个数按这个数处理。
+///
+/// 数值本身在存储层（`PLUGIN_LOG_EXPORT_MAX`）：夹取发生在那里，两处各写一个
+/// 5000 迟早会漂移。这里引用它，是为了让「端点最多给多少行」这件事在端点旁边
+/// 就能读到。
+const EXPORT_ROW_LIMIT: i64 = PLUGIN_LOG_EXPORT_MAX;
+
+/// 导出的两种格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Csv,
+    Json,
+}
+
+impl ExportFormat {
+    /// 解析 `format`：缺省（含空串）是 `csv`，大小写与首尾空白不敏感，其它一律 400。
+    ///
+    /// 空串按「没传」处理，和这个路由里的 `plugin=` / `search=` / `level=` 一个口径：
+    /// 手写 URL 时多一个 `format=` 不该让整个导出失败。
+    fn parse(raw: Option<&str>) -> ApiResult<Self> {
+        let raw = raw.map(|value| value.trim().to_ascii_lowercase());
+        match raw.as_deref() {
+            None | Some("") | Some("csv") => Ok(Self::Csv),
+            Some("json") => Ok(Self::Json),
+            Some(_) => Err(ApiError::bad_request(
+                "format 只能是 csv 或 json（缺省 csv）",
+            )),
+        }
+    }
+
+    /// 文件名后缀，同时也是响应里的格式名。
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Json => "json",
+        }
+    }
+
+    /// 响应的 `content-type`。带 `charset=utf-8` 是必须的：中文日志不带声明，
+    /// 有些客户端会按 latin-1 猜。
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Csv => "text/csv; charset=utf-8",
+            Self::Json => "application/json; charset=utf-8",
+        }
+    }
+}
+
+/// `GET /api/plugins/logs/export` 的查询参数：列表那套筛选 + `format`。
+///
+/// 字段是**显式列出来**的，不是 `#[serde(flatten)]` 一个 [`AggregateLogQuery`]：
+/// `flatten` 得靠中间 map，`serde_urlencoded` 那条路上不稳；而且这里多一个
+/// `format`、其中 `beforeId` 只是「收下但不理」，摆明白比省几行更要紧。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AggregateLogExportQuery {
+    /// `csv`（缺省）或 `json`；其它值 400。
+    pub format: Option<String>,
+    /// 等级阈值，口径与 `/plugins/logs` **逐字一致**（≥ 该级别）。
+    pub level: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    /// 逗号分隔的插件集合，规则同 [`log_plugin_list`]。
+    pub plugin: Option<String>,
+    /// 搜索词，规则同 [`log_search`]。
+    pub search: Option<String>,
+    /// **收下但不理**：导出的是「当前筛选下最新的一批」，不是可以续传的分片。
+    /// 报错会打断「从列表页带着当前地址栏的 query 直接导出」这条最自然的路径。
+    pub before_id: Option<String>,
+    /// 导出行数；缺省且上限都是 [`EXPORT_ROW_LIMIT`]，只会往下夹。
+    pub limit: Option<i64>,
+}
+
+impl AggregateLogExportQuery {
+    /// 转成列表端点那套查询，好让筛选校验走同一个 [`aggregate_filter_parts`]。
+    fn as_log_query(&self) -> AggregateLogQuery {
+        AggregateLogQuery {
+            level: self.level.clone(),
+            since: self.since.clone(),
+            until: self.until.clone(),
+            plugin: self.plugin.clone(),
+            search: self.search.clone(),
+            before_id: self.before_id.clone(),
+            limit: self.limit,
+        }
+    }
+}
+
+/// 一次导出请求解析出来的东西：过滤器 + 导出行数。
+struct AggregateLogExportPlan {
+    filter: AggregateLogFilter,
+    /// 导出行数上限（夹到 `1..=EXPORT_ROW_LIMIT`）；真正取数时多要一行判 `hasMore`。
+    rows: i64,
+    /// 归一后的搜索词，回显进 JSON 的 `filters`。
+    search: LogSearch,
+}
+
+/// 查询串 → 导出的过滤器。筛选部分复用 [`aggregate_filter_parts`]，所以「导出的行
+/// 集合 = 同一筛选下页面第一屏看到的那批」是结构上成立的，不是靠两处代码巧合。
+fn aggregate_log_export_plan(query: &AggregateLogExportQuery) -> ApiResult<AggregateLogExportPlan> {
+    let rows = query
+        .limit
+        .unwrap_or(EXPORT_ROW_LIMIT)
+        .clamp(1, EXPORT_ROW_LIMIT);
+    let parts = aggregate_filter_parts(&query.as_log_query())?;
+    Ok(AggregateLogExportPlan {
+        filter: AggregateLogFilter {
+            min_level: parts.min_level,
+            since: parts.since,
+            until: parts.until,
+            plugins: parts.plugins,
+            search: parts.search.search.clone(),
+            // 这里的 `limit` 只是为了让过滤器自身自洽（真正的行数走
+            // `Store::export_aggregate_logs` 的显式参数——那条路不会被
+            // `normalized()` 夹到分页的 501）。
+            limit: rows + 1,
+            // 导出不接游标：见 `AggregateLogExportQuery::before_id` 的注释。
+            before_id: None,
+        },
+        rows,
+        search: parts.search,
+    })
+}
+
+/// CSV 的一个字段：只有含分隔符/引号/换行时才加引号，引号按 RFC4180 双写。
+///
+/// 和 `routes/audit.rs` 里的 `csv_field` 是同一条规则的另一份实现：两个路由各管一种
+/// 导出，共用的话得把它搬到某个公共模块里，为六行代码多一层依赖不划算——所以
+/// **改口径时两处一起改**（测试各自钉着）。
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+/// 导出的 CSV 正文：UTF-8 BOM + 固定表头 + CRLF 行尾。
+///
+/// - **BOM 是刚需**：Excel 见到没有 BOM 的 UTF-8 会按本地代码页读，中文全变乱码；
+/// - **CRLF 也是刚需**：RFC4180 这么要求的，而且用 Excel 打开时行尾不带 `\r` 的
+///   文件偶尔会多出一整行空行；
+/// - `message` 里的换行**原样保留**（引号内换行是合法的 CSV），压成空格会改掉
+///   日志原文——导出的意义就是留档，不是给眼睛看的摘要；
+/// - 列固定为 `at,plugin,level,session,message`，顺序即表头顺序；没有 `id`：
+///   留档给的是人看的时间线，`id` 是宿主的内部游标。
+fn export_csv(entries: &[AggregateLogEntry]) -> String {
+    /// 表头，同时钉住列序（文档、冒烟、前端模板都按这个顺序）。
+    const COLUMNS: [&str; 5] = ["at", "plugin", "level", "session", "message"];
+    let mut body = String::from("\u{feff}");
+    body.push_str(&COLUMNS.join(","));
+    body.push_str("\r\n");
+    for entry in entries {
+        let row = [
+            csv_field(&entry.at),
+            csv_field(&entry.plugin_id),
+            csv_field(&entry.level),
+            // 未归属回合的日志导出成空列，而不是字面量 `null`：这一列在 Excel 里
+            // 要能直接当「有没有会话」来筛。
+            csv_field(entry.session_id.as_deref().unwrap_or("")),
+            csv_field(&entry.message),
+        ];
+        body.push_str(&row.join(","));
+        body.push_str("\r\n");
+    }
+    body
+}
+
+/// `GET /api/plugins/logs/export?format=csv|json&level=&since=&until=&plugin=&search=&limit=`：
+/// 把**当前筛选下最新的一批**日志导成附件（页面上的「导出留档」用它）。
+///
+/// 与 `GET /api/plugins/logs` 共用同一套筛选（同一个 [`aggregate_filter_parts`]），
+/// 但行为按「留档」而不是「浏览」来定：
+/// - `format`：`csv`（缺省）或 `json`，其它值 400；
+/// - `limit` 只能往小里给：缺省 `EXPORT_ROW_LIMIT`，超过也按它处理，**并在响应头
+///   `x-lumen-truncated: 1` 说明「还有更多」**（没截断时不带这个头，客户端只看
+///   头在不在，不用解析正文）；
+/// - **不接 `beforeId`**：导出给的是快照，不是可续传的分片。接了游标，用户会以为
+///   下一个文件能接着上一个导，而页面的「加载更早」又是另一套游标——两条语义打架
+///   的地方迟早会导出一份带洞的档案。传了也不报错，直接忽略（见
+///   [`AggregateLogExportQuery::before_id`]）；
+/// - **没有 `levels` / `plugins` tally**：那是「视图」，回答「这个窗口里谁多谁少」；
+///   导出的是「数据」，一张 tally 表混在两个格式里只会让 CSV 多出几行不属于日志的
+///   东西；
+/// - `content-disposition` 的文件名用 UTC 日期（`lumen-plugin-logs-2026-11-30.csv`），
+///   和 audit 导出的 `lumen-audit-<date>.<ext>` 同一套写法。
+///
+/// CSV 与 JSON 的差别只在**正文**：JSON 额外带上 `exportedAt` / `filters`（归一后的
+/// 筛选条件，便于事后核对「这份档案是按什么条件导的」）/ `count` / `hasMore`，
+/// `items` 与列表端点的 item 同形同序（新 → 旧）。
+async fn aggregate_logs_export(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AggregateLogExportQuery>,
+) -> ApiResult<Response> {
+    let format = ExportFormat::parse(query.format.as_deref())?;
+    let plan = aggregate_log_export_plan(&query)?;
+    let mut entries = state
+        .store
+        .export_aggregate_logs(&plan.filter, plan.rows + 1)
+        .await
+        .api()?;
+    // 多要的那一行只说明「还有更多」，不进文件。
+    let has_more = entries.len() as i64 > plan.rows;
+    entries.truncate(plan.rows as usize);
+
+    let exported_at = time::now_iso();
+    let date = exported_at.get(..10).unwrap_or("logs");
+    let filename = format!("lumen-plugin-logs-{date}.{}", format.extension());
+    let body = match format {
+        ExportFormat::Csv => export_csv(&entries),
+        ExportFormat::Json => json!({
+            "exportedAt": exported_at,
+            "filters": {
+                // 回显**归一后**的条件（`level` 的大小写、`since` 的毫秒串、
+                // 搜索词的 trim + 截断都在这一层生效），和列表端点一个口径。
+                "level": plan.filter.min_level.map(LogLevel::as_str),
+                "since": plan.filter.since,
+                "until": plan.filter.until,
+                "plugin": plan.filter.plugins,
+                "search": plan.search.search,
+            },
+            "count": entries.len(),
+            "hasMore": has_more,
+            "items": entries,
+        })
+        // `Value` 的 Display 就是紧凑 JSON，不会失败，所以这里是纯字符串拼装。
+        .to_string(),
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(format.content_type()),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+    );
+    if has_more {
+        headers.insert(
+            HeaderName::from_static("x-lumen-truncated"),
+            HeaderValue::from_static("1"),
+        );
+    }
+    Ok((headers, body).into_response())
 }
 
 /// `GET /api/plugins/{id}/logs`：最近的插件日志（新的在前）+ 当前筛选下的总条数
@@ -4326,5 +4606,215 @@ mod log_filter_tests {
             plan.filter.plugins,
             Some(vec!["alpha".to_string(), "beta".to_string()])
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 导出（`/plugins/logs/export`）
+    // -----------------------------------------------------------------------
+
+    /// 导出侧期待 400 的用例（`format` 的校验不在这里，它不走 plan）。
+    fn export_bad(query: AggregateLogExportQuery) -> ApiError {
+        let err = aggregate_log_export_plan(&query)
+            .err()
+            .expect("这个导出查询串应当被拒");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{}", err.message());
+        assert_eq!(err.code(), "bad_request");
+        err
+    }
+
+    #[test]
+    fn export_format_defaults_to_csv_and_names_the_choices_in_the_400() {
+        assert_eq!(ExportFormat::parse(None).unwrap(), ExportFormat::Csv);
+        // 空串按「没传」处理（和 plugin= / search= 一个口径），大小写与空白不敏感。
+        assert_eq!(ExportFormat::parse(Some("")).unwrap(), ExportFormat::Csv);
+        assert_eq!(ExportFormat::parse(Some("  ")).unwrap(), ExportFormat::Csv);
+        assert_eq!(
+            ExportFormat::parse(Some(" CSV ")).unwrap(),
+            ExportFormat::Csv
+        );
+        assert_eq!(
+            ExportFormat::parse(Some("Json")).unwrap(),
+            ExportFormat::Json
+        );
+
+        let err = ExportFormat::parse(Some("xml")).expect_err("xml 不是可选格式");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.code(), "bad_request");
+        assert_eq!(
+            err.message(),
+            "format 只能是 csv 或 json（缺省 csv）",
+            "400 必须点名可选值"
+        );
+
+        assert_eq!(ExportFormat::Csv.extension(), "csv");
+        assert_eq!(ExportFormat::Json.extension(), "json");
+        assert_eq!(ExportFormat::Csv.content_type(), "text/csv; charset=utf-8");
+        assert_eq!(
+            ExportFormat::Json.content_type(),
+            "application/json; charset=utf-8"
+        );
+    }
+
+    #[test]
+    fn export_limit_can_only_go_down_and_before_id_is_dropped() {
+        assert_eq!(EXPORT_ROW_LIMIT, 5000, "上限就是文档里写死的 5000");
+
+        let plan = aggregate_log_export_plan(&AggregateLogExportQuery::default()).expect("");
+        assert_eq!(plan.rows, EXPORT_ROW_LIMIT, "缺省就导满");
+        assert_eq!(
+            plan.filter.limit,
+            EXPORT_ROW_LIMIT + 1,
+            "存储层多取一条判 hasMore"
+        );
+        assert_eq!(plan.filter.before_id, None);
+
+        // 往小里给照办……
+        let plan = aggregate_log_export_plan(&AggregateLogExportQuery {
+            limit: Some(7),
+            ..Default::default()
+        })
+        .expect("");
+        assert_eq!(plan.rows, 7);
+        assert_eq!(plan.filter.limit, 8);
+        // ……往大里给按上限（不是 400：导出只想多要，不该因此拿不到文件）。
+        let plan = aggregate_log_export_plan(&AggregateLogExportQuery {
+            limit: Some(999_999),
+            ..Default::default()
+        })
+        .expect("");
+        assert_eq!(plan.rows, EXPORT_ROW_LIMIT);
+        // 非正数夹到 1：`limit=0` 不该变成「空文件」这种看不出原因的结果。
+        for limit in [0, -3] {
+            let plan = aggregate_log_export_plan(&AggregateLogExportQuery {
+                limit: Some(limit),
+                ..Default::default()
+            })
+            .expect("");
+            assert_eq!(plan.rows, 1);
+        }
+
+        // 游标收下但不理（列表页的地址栏里带着 `beforeId` 时，导出也不该 400）。
+        let plan = aggregate_log_export_plan(&AggregateLogExportQuery {
+            before_id: Some(" 01j9zabc ".into()),
+            ..Default::default()
+        })
+        .expect("");
+        assert_eq!(
+            plan.filter.before_id, None,
+            "导出是快照，不接游标；传了也忽略"
+        );
+        // 而列表那条路照旧认游标，这里顺手钉住两边的差别。
+        let page = aggregate_log_plan(&AggregateLogQuery {
+            before_id: Some(" 01j9zabc ".into()),
+            ..Default::default()
+        })
+        .expect("");
+        assert_eq!(page.filter.before_id.as_deref(), Some("01j9zabc"));
+    }
+
+    #[test]
+    fn export_shares_every_filter_and_every_error_with_the_list() {
+        // 同一份筛选在两条路上必须逐字等价——导出的行集合是「页面第一屏那批」。
+        let export = aggregate_log_export_plan(&AggregateLogExportQuery {
+            level: Some(" WARN ".into()),
+            since: Some("2026-11-29T00:00:00Z".into()),
+            until: Some("2026-11-30T23:00:00+08:00".into()),
+            plugin: Some("alpha, beta,alpha,, ".into()),
+            search: Some("  kv 写入  ".into()),
+            ..Default::default()
+        })
+        .expect("");
+        let page = aggregate_log_plan(&AggregateLogQuery {
+            level: Some(" WARN ".into()),
+            since: Some("2026-11-29T00:00:00Z".into()),
+            until: Some("2026-11-30T23:00:00+08:00".into()),
+            plugin: Some("alpha, beta,alpha,, ".into()),
+            search: Some("  kv 写入  ".into()),
+            ..Default::default()
+        })
+        .expect("");
+        assert_eq!(export.filter.min_level, page.filter.min_level);
+        assert_eq!(export.filter.since, page.filter.since);
+        assert_eq!(export.filter.until, page.filter.until);
+        assert_eq!(export.filter.plugins, page.filter.plugins);
+        assert_eq!(export.filter.search, page.filter.search);
+        assert_eq!(export.search.search, page.search.search);
+        assert_eq!(
+            export.filter.since.as_deref(),
+            Some("2026-11-29T00:00:00.000Z"),
+            "since 归一成定长 UTC 毫秒串"
+        );
+
+        // 错误也是同一句：拼错的级别、倒序的时间窗。
+        assert_eq!(
+            export_bad(AggregateLogExportQuery {
+                level: Some("verbose".into()),
+                ..Default::default()
+            })
+            .message(),
+            "未知的日志级别：verbose（可选 debug / info / warn / error）"
+        );
+        assert_eq!(
+            export_bad(AggregateLogExportQuery {
+                since: Some("2026-11-30".into()),
+                ..Default::default()
+            })
+            .message(),
+            "since 需要 RFC3339 时间"
+        );
+        assert_eq!(
+            export_bad(AggregateLogExportQuery {
+                since: Some("2026-12-02T00:00:00Z".into()),
+                until: Some("2026-12-01T00:00:00Z".into()),
+                ..Default::default()
+            })
+            .message(),
+            "since 不能晚于 until"
+        );
+    }
+
+    #[test]
+    fn csv_is_bom_crlf_and_rfc4180_quoted() {
+        let entries = vec![
+            AggregateLogEntry {
+                id: "a1".into(),
+                plugin_id: "logdemo".into(),
+                level: "warn".into(),
+                message: "有逗号, 和\"引号\"".into(),
+                at: "2026-11-30T08:01:02.123Z".into(),
+                session_id: Some("s1".into()),
+            },
+            AggregateLogEntry {
+                id: "a2".into(),
+                plugin_id: "hello".into(),
+                level: "error".into(),
+                // 日志原文里的换行必须原样留着（引号内换行是合法 CSV）。
+                message: "第一行\n第二行".into(),
+                at: "2026-11-30T08:00:58.004Z".into(),
+                session_id: None,
+            },
+        ];
+        let body = export_csv(&entries);
+        assert!(body.starts_with('\u{feff}'), "首字符必须是 BOM");
+        assert_eq!(
+            body,
+            "\u{feff}at,plugin,level,session,message\r\n\
+             2026-11-30T08:01:02.123Z,logdemo,warn,s1,\"有逗号, 和\"\"引号\"\"\"\r\n\
+             2026-11-30T08:00:58.004Z,hello,error,,\"第一行\n第二行\"\r\n",
+            "表头固定、CRLF 行尾、逗号/引号/换行按 RFC4180 转义、无会话是空列"
+        );
+
+        // 空表也要有 BOM + 表头 + CRLF：导一个空结果不该给一个 0 字节文件。
+        assert_eq!(
+            export_csv(&[]),
+            "\u{feff}at,plugin,level,session,message\r\n"
+        );
+
+        // 不用引号的两类边界：无特殊字符、只有单个 `"` 时按需包裹。
+        assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(csv_field(""), "");
+        assert_eq!(csv_field("a\"b"), "\"a\"\"b\"");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("a\r\nb"), "\"a\r\nb\"");
     }
 }

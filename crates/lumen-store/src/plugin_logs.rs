@@ -32,6 +32,21 @@ pub const PLUGIN_LOG_RETAIN: i64 = 2000;
 /// 单次查询允许返回的最大条数；请求超过就夹到这个值。
 pub const PLUGIN_LOG_PAGE_MAX: i64 = 500;
 
+/// 导出一次最多带走多少行（`GET /api/plugins/logs/export`）。
+///
+/// 导出不是翻页：它一次把「当前筛选下最新的一批」装进一个文件，交付给 Excel / 归档。
+/// 上限放在这一层是因为**夹取发生在存储层**（[`Store::export_aggregate_logs`]），
+/// 和 [`PLUGIN_LOG_FETCH_MAX`] 挡住页面分页是同一个道理；HTTP 端点那边的
+/// `EXPORT_ROW_LIMIT` 直接取这个值，不另写一份数字。
+pub const PLUGIN_LOG_EXPORT_MAX: i64 = 5000;
+
+/// [`Store::export_aggregate_logs`] 一次最多抓的行数：比 [`PLUGIN_LOG_EXPORT_MAX`]
+/// 多 1。和 [`PLUGIN_LOG_FETCH_MAX`] 同一个技巧——多出来的那一行只用来判断「还有
+/// 没有更多」（响应头 `x-lumen-truncated: 1`），不会写进文件：`LIMIT` 加一就够，
+/// 不用再补一条 `EXISTS` 查询。**夹取的上界必须是这个值**，否则端点拿
+/// `rows + 1` 来探针会被夹回 `rows`，永远判不出截断。
+pub const PLUGIN_LOG_EXPORT_FETCH_MAX: i64 = PLUGIN_LOG_EXPORT_MAX + 1;
+
 /// 单条 `message` 的最大字符数。宿主在写库前按字符截断，保证一条日志不会因为
 /// 插件打印了整个响应体而把表格撑爆；`Store` 不再二次截断（CLI 导入的历史数据
 /// 应当保持原样）。
@@ -1061,6 +1076,66 @@ impl Store {
                         search,
                         filter.before_id,
                         filter.limit,
+                    ],
+                    row_to_aggregate_entry,
+                )
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 导出用：跨插件取**最新的一批**，`limit` 夹到
+    /// `1..=`[`PLUGIN_LOG_EXPORT_FETCH_MAX`]（上限 + 1，留给「还有更多」的探针行）。
+    ///
+    /// 为什么不复用 [`Store::list_aggregate_logs`]：那条路是给页面翻页的，
+    /// [`AggregateLogFilter::normalized`] 会把 `limit` 夹到
+    /// `1..=`[`PLUGIN_LOG_FETCH_MAX`]（`PLUGIN_LOG_PAGE_MAX + 1` = 501）。导出要一次
+    /// 带走 5000 行，套用同一条
+    /// 归一就等于「导出的总是第一页」——文件看起来正常，行数却永远停在 500，
+    /// 这种错比报错更难发现。所以这条 SQL 自己拿 `limit` 参数，也只夹到导出的上限。
+    ///
+    /// **游标不参与**：导出的是「当前筛选下最新的一批」，续传交给页面的「加载更早」。
+    /// 传入的 [`AggregateLogFilter::before_id`] 在这里被忽略（不参与 SQL），因为
+    /// 「拿着导出文件的最后一行接着导」会让人以为文件是连续的分片，而它其实是快照。
+    ///
+    /// 其余筛选维度与 [`Store::list_aggregate_logs`] 共用 [`AGGREGATE_WHERE`]：同一个
+    /// 时间窗、同一个等级阈值、同一份插件集合、同一个 [`like_pattern`]——导出的行集合
+    /// 一定是「同一筛选下页面第一次打开时看到的那批」，不会多也不会少。
+    ///
+    /// 调用方多取一条（`limit + 1`）就能判断「还有更多」；本方法不替它截断，也不返回
+    /// 截断标记——导出端点的 `hasMore` / `x-lumen-truncated` 由那一层决定。
+    pub async fn export_aggregate_logs(
+        &self,
+        filter: &AggregateLogFilter,
+        limit: i64,
+    ) -> Result<Vec<AggregateLogEntry>> {
+        let filter = filter.clone().normalized();
+        let limit = limit.clamp(1, PLUGIN_LOG_EXPORT_FETCH_MAX);
+        let plugins = filter.plugins_json();
+        let search = filter.search_pattern();
+        self.call(move |conn| {
+            let sql = format!(
+                "SELECT id, plugin_id, level, message, at, session_id
+                 FROM plugin_logs
+                 WHERE {AGGREGATE_WHERE}
+                 ORDER BY at DESC, id DESC
+                 LIMIT ?6"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        filter.since,
+                        filter.until,
+                        filter.min_rank(),
+                        plugins,
+                        search,
+                        limit,
                     ],
                     row_to_aggregate_entry,
                 )
@@ -2208,6 +2283,157 @@ mod tests {
                 .total(),
             5,
             "搜不到东西也不能把卡片清成 0，否则空状态会骗人"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_takes_a_bigger_batch_than_paging_clamps_to() {
+        let temp = TempStore::new();
+        let store = &temp.store;
+        // 600 > PLUGIN_LOG_FETCH_MAX(501)：这条用例的整个意义就是「导出不是分页」。
+        for index in 0..600_i64 {
+            let at = format!(
+                "2026-11-30T{:02}:{:02}:{:02}.{:03}Z",
+                index / 3600,
+                index / 60 % 60,
+                index % 60,
+                index % 1000
+            );
+            store
+                .insert_plugin_log(
+                    PluginLogEntry::new("demo", "info", format!("第 {index} 行")).at(&at),
+                )
+                .await
+                .unwrap();
+        }
+
+        let filter = AggregateLogFilter::all();
+        let page = store.list_aggregate_logs(&filter).await.unwrap();
+        assert_eq!(page.len(), 500, "分页那条路默认就是 PLUGIN_LOG_PAGE_MAX");
+        let greedy = AggregateLogFilter {
+            limit: 99_999,
+            ..AggregateLogFilter::all()
+        };
+        assert_eq!(
+            store.list_aggregate_logs(&greedy).await.unwrap().len(),
+            501,
+            "分页那条路再怎么写也翻不过 501：normalized 把 limit 夹到 FETCH_MAX"
+        );
+
+        let exported = store.export_aggregate_logs(&filter, 600).await.unwrap();
+        assert_eq!(
+            exported.len(),
+            600,
+            "导出必须能一次带走 600 行，套用分页的 501 夹取会让文件永远停在 500 行"
+        );
+        assert_eq!(exported[0].message, "第 599 行", "仍然是最新在前");
+        assert_eq!(exported[599].message, "第 0 行");
+
+        // `limit` 自己也有上下界：超上限按上限、非正数按 1。
+        assert_eq!(
+            store
+                .export_aggregate_logs(&filter, 99_999)
+                .await
+                .unwrap()
+                .len(),
+            600,
+            "上限是 PLUGIN_LOG_EXPORT_MAX，600 行全在范围内"
+        );
+        assert_eq!(
+            store.export_aggregate_logs(&filter, 0).await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store
+                .export_aggregate_logs(&filter, -5)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 游标不参与：给了 `before_id` 也还是「最新的一批」，否则导出文件的末行会
+        // 让人以为能接着导，实际是另一份快照。
+        let cursor = exported[300].id.clone();
+        let with_cursor = AggregateLogFilter {
+            before_id: Some(cursor),
+            ..AggregateLogFilter::all()
+        };
+        let again = store.export_aggregate_logs(&with_cursor, 3).await.unwrap();
+        assert_eq!(
+            again.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            exported
+                .iter()
+                .take(3)
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            "导出忽略 before_id，永远从最新开始"
+        );
+    }
+
+    /// 「还有更多」的探针行必须活着穿过上限。
+    ///
+    /// 端点拿 `rows + 1` 来问 [`Store::export_aggregate_logs`]；存储层要是把它夹回
+    /// `rows`，导出就永远报「没有更多」，5000 行之后的历史静默消失——这条用例钉住
+    /// 「夹取上界 = [`PLUGIN_LOG_EXPORT_FETCH_MAX`]，不是 `EXPORT_MAX`」。
+    #[tokio::test]
+    async fn export_keeps_the_probe_row_above_the_ceiling() {
+        let temp = TempStore::new();
+        let store = &temp.store;
+        // 5100 > PLUGIN_LOG_EXPORT_MAX(5000)：多出来的 100 行只能靠探针行发现。
+        let rows = PLUGIN_LOG_EXPORT_MAX + 100;
+        store
+            .call_mut(move |conn| {
+                let tx = conn.transaction().map_err(db_err)?;
+                for index in 0..rows {
+                    let at = format!(
+                        "2026-11-30T{:02}:{:02}:{:02}.{:03}Z",
+                        index / 3600,
+                        index / 60 % 60,
+                        index % 60,
+                        index % 1000
+                    );
+                    tx.execute(
+                        "INSERT INTO plugin_logs (id, plugin_id, level, message, at, session_id)
+                         VALUES (?1, 'demo', 'info', ?2, ?3, NULL)",
+                        params![format!("id-{index:05}"), format!("第 {index} 行"), at],
+                    )
+                    .map_err(db_err)?;
+                }
+                tx.commit().map_err(db_err)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let filter = AggregateLogFilter::all();
+        assert_eq!(
+            store
+                .export_aggregate_logs(&filter, PLUGIN_LOG_EXPORT_MAX)
+                .await
+                .unwrap()
+                .len(),
+            PLUGIN_LOG_EXPORT_MAX as usize,
+            "平着给上限，就正好给 5000 行"
+        );
+        let probe = store
+            .export_aggregate_logs(&filter, PLUGIN_LOG_EXPORT_MAX + 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            probe.len(),
+            PLUGIN_LOG_EXPORT_MAX as usize + 1,
+            "多出来的那一行是探针行（判断 hasMore / x-lumen-truncated）"
+        );
+        assert_eq!(probe[0].message, "第 5099 行", "仍然是最新在前");
+        assert_eq!(
+            store
+                .export_aggregate_logs(&filter, 1_000_000)
+                .await
+                .unwrap()
+                .len(),
+            PLUGIN_LOG_EXPORT_MAX as usize + 1,
+            "再贪也只能拿到上限 +1，探针行之外不多给一行"
         );
     }
 
