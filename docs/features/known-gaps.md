@@ -1,7 +1,7 @@
 # 已知缺口与「故意没做」的边界
 
 > 这份清单是给「要不要现在就补」用的，不是待办列表的装饰。每条都写清**现在是什么样、为什么这样、要补的话动哪里**。
-> 最近更新：0.43.0（`v0.43.0-f20`）。历史逐条对账见 [审计表](../audit-user-requests.md)。
+> 最近更新：0.61.0（`v0.61.0-x38`）。历史逐条对账见 [审计表](../audit-user-requests.md)。
 
 ## 一、插件与钩子
 
@@ -21,10 +21,10 @@
 
 | 缺口 | 现状 | 要补就动这里 |
 | --- | --- | --- |
-| 会话只显示 id 前 12 位 | 没 join 会话标题 | `lumen-store/src/audit.rs` 查询里 left join sessions；注意会话删除后历史要仍在（表本身无外键） |
-| `meta` 只塞进 `title` | 前端把 JSON 原样放进 tooltip（`arguments` 摘要已随 0.36.0 落库，但界面还没结构化渲染） | 结构化展示需要给 `kind` 各自的渲染器（tool 显示参数摘要、plugin 显示能力名） |
-| 「加载更多」是放大 `limit` 重取 | 不是游标分页 | 5000 条上限内够用；真要分页得给 `(at, id)` 复合游标 |
-| 审批超时与「停止回合」都落成 `deny` | 只靠 `note` 区分 | `ApprovalHub` 需要区分 `timeout` / `aborted` 两种终止原因，牵动 `turn.rs` 与前端审批弹窗文案 |
+| 会话标题 | **已补（0.37.0）**：`approval_events` 查询 `LEFT JOIN sessions`，删了会话历史仍在（表本身无外键） | — |
+| `meta` 的结构化展示 | **已补（0.37.0）**：`metaView{ tool, argumentsPreview, callId, mode, approvalId, capability, pluginId, source, rawKeys, rawInvalid }`，解析失败保留原文 | 仍不做：给每种 `kind` 一个专用渲染器（现在是通用摘要） |
+| 分页 | **已补（0.37.0）**：`GET /api/audit/page` 用 `(id desc)` 复合游标，`total` 忽略游标 | 老 `GET /api/audit` 仍是数组 + `limit`，为了兼容保留 |
+| 审批超时与「停止回合」都落成 `deny` | 只靠 `note` 区分；0.53.0 补了 TTL 与 410（过期）但终止原因仍未分型 | `ApprovalHub` 要区分 `timeout` / `aborted`，牵动 `turn.rs` 与审批弹窗文案 |
 | 镜像写库失败只 `warn` | 两张表可能漂移（`plugin_grant_events` 仍是授权权威） | 想彻底解决就把授权真值也搬到 `approval_events`，但那要迁移历史与改 `StoreGrants` |
 | mock 模式下不写审计 | mock 提供商跑回合不产生 `approval_events` | 演示环境本来就不会有真实审批；要的话得给 mock 补一个「模拟拒绝」路径 |
 
@@ -32,7 +32,7 @@
 
 | 项 | 现状 | 备注 |
 | --- | --- | --- |
-| `target` 体积 | 有 `scripts/target-budget.sh`（默认只报告，`--enforce` 才回收） | 仍是人工触发；没有 CI 体积断言，也没有 pre-commit 钩子 |
+| `target` 体积 | 有 `scripts/target-budget.sh`（默认只报告，`--enforce` 才回收） | 仍是人工触发；没有 CI 体积断言，也没有 pre-commit 钩子。预算 32 G，日常峰值 50 G+（多路并行编译），收尾必清 `incremental` 与 `build/*/lumen-*/out/*` 里 >20 M 的测试二进制 |
 | 测试二进制堆积 | cargo 1.100 把集成测试可执行文件放进 `target/debug/build/<pkg>/<unit-hash>/out/`，整份复制（单个 459 MB） | 回收第一刀就砍这里；成因写在 `engineering.md §5` |
 | `target/release` | 守卫脚本永不删 | 发布产物要能直接跑，重建要几十秒且可能需要联网 |
 
@@ -55,7 +55,19 @@
 
 | 层 | 现状 |
 | --- | --- |
-| Rust 单元/集成 | `cargo test --workspace` 617 passed（0.45.0） |
-| API 冒烟 | `scripts/smoke.sh` 351 项，跑真实二进制（debug 或 release） |
-| 浏览器 e2e | `scripts/e2e-web.sh` 234 项 / 28 页，headless Chromium 走 CDP |
-| 未覆盖 | Windows 只有交叉编译验证，没有真机跑测；插件页面已覆盖 390×844 窄屏（0.38.0 起） |
+| Rust 单元/集成 | `cargo test --workspace` **777 passed**（0.61.0） |
+| API 冒烟 | `scripts/smoke.sh` **392 项**，跑真实二进制（debug 或 release） |
+| 浏览器 e2e | `scripts/e2e-web.sh` **361 项 / 36 页**，headless Chromium 走 CDP |
+| 未覆盖 | Windows 只有交叉编译 + `clippy --all-targets` 验证，没有真机跑测；窄屏覆盖 `/plugins`、`/skills`、`/models`、`/collab`、`/settings`、`/traces`、`/audit`、`/knowledge`（390×844），其余页面只按桌面宽度断言 |
+
+## 七、插件日志与体检（0.59–0.60 新增能力的边界）
+
+| 项 | 现状 | 备注 |
+| --- | --- | --- |
+| 搜索只折叠 ASCII 大小写 | `LIKE` 天然只折 ASCII；`Ä/ä`、`İ/i` 不折 | 要 Unicode 折得 `LOWER(message) LIKE LOWER(?)`，会失去索引；中文无大小写，够用 |
+| 聚合端点三次查询串行 | 明细 + `levels` + tally 依次 `await`，最坏三者相加（实测全窗 76.6 ms + tally 50.4 ms） | 真成瓶颈再上 FTS5 `trigram`，不为假想负载先买复杂度 |
+| `levels` 不吃搜索与阈值 | 它回答「这个窗口里到底有没有日志」；吃了会把「真没日志」与「都被筛掉」混成同一屏 0 | 口径写死在 `plugin_logs.rs` 注释与单测里 |
+| 聚合页与单插件卡各有一个搜索框 | **已补（0.61.0）**：单插件卡也接上了，两处同一套 250 ms 防抖 + 回车立即 + 清空；聚合页走 `api.aggregateLogs`，不再手拼 URL | 两处共用 `normalize_log_search`，截断 200 字符；URL 键故意分开（`?q=` 与 `?logSearch=`），因为插件详情页会把整个 query 带给别的 tab |
+| `doctor --watch` 只打变化 | 首轮整表；之后 `↑/↓/±`、新增 `+`、消失 `-`、无变化一行；`fail` 抬退出码但继续 | 头一两轮必有 `± 数据库`/`± 磁盘`：每轮开库触发 checkpoint，字节数真变了 |
+| `doctor --remote` 读的是「那个进程」的状态 | 锁的 pid、`plugins` 内存清单、自动升级快照都属于远端宿主 | 跨进程的写/修被 `--fix` 与 `--remote` 互斥挡住；诊断可远程读，修必须在本机 |
+| 没有推送通道 | `--watch` 只在终端打印，没有 webhook/桌面通知 | 要做得先定「谁是收件人」（单机 CLI 还是宿主进程），别先写一个只有自己用的 hook |

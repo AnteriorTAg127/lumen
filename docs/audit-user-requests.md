@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.60.0-w37`，`cargo test --workspace` 770 passed、smoke 388 项、e2e 358 项（36 页），
+版本基线：`v0.61.0-x38`，`cargo test --workspace` 777 passed、smoke 392 项、e2e 361 项（36 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -445,4 +445,19 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 基线：`cargo test --workspace` **770 passed**、release smoke **388 项**、release e2e **358 项 / 36 页**、openapi **220 ops / 180 paths**。
 
 **已知边界**（子代理如实报告、我采纳）：单插件日志卡（`PluginLogs.tsx`）没有搜索框——它不在本切片白名单里；聚合页搜索是 ASCII 折叠（`Ä/ä`、`İ/i` 不折叠，中文无大小写所以够用）；聚合端点三次查询是串行 `await`，最坏是三者相加。
+## 三十三、0.61.0 的复核（搜索补齐 + 安静监视）
+
+| 事 | 证据 | 结论 |
+| --- | --- | --- |
+| 单插件日志卡也有搜索 | e2e 三条新断言（框在、`?logSearch=kv` 进地址栏、清空按钮出现）；后端 `?search=` 早就有，这一轮补的是入口 | 完成 |
+| 聚合页不再手拼 URL | `LogsPage.tsx` 删掉本地 `demoSearch`/`aggregatePage`，统一走 `api.aggregateLogs`；构建产物里 `plugins/logs?` 手拼串计数 0 | 完成 |
+| 两处 URL 键分开 | `/logs` 用 `?q=`、插件详情用 `?logSearch=`——插件详情页会把整个 query 原样带给别的 tab，共用会互相覆盖 | 记为设计选择 |
+| `--only-changes` | 真跑 3 轮：首轮整表，后两轮零输出；`warn→ok` 打 `↑ HH:MM:SS 变好：1 项`，`ok→warn` 打 `↓` | 完成 |
+| `--fail-only` | `ok→warn` 静默、`warn→fail` 逐项；`fail` 说明变化也逐项；`fail` 消失逐项（fail 计数变了） | 完成 |
+| 静默不等于成功 | 只改说明时零输出但退出码仍 1——过滤只影响打印，不动退出码 | 完成（最硬的一条证据） |
+| 互斥与前置校验 | `--only-changes` 无 `--watch` → 2；`--fail-only --json` → 2；都在碰数据目录之前 | 完成 |
+
+基线：`cargo test --workspace` **777 passed**、release smoke **392 项**、release e2e **361 项 / 36 页**。
+
+**已知边界**：`--fail-only` 下「fail 变好」是静默的（它盯的是「现在有没有 fail」，不是「fail 什么时候好的」）；`Removed{level:Fail}` 也放行，因为 fail 计数确实变了。
 
