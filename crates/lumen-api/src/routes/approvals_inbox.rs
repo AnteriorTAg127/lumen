@@ -9,7 +9,10 @@
 
 use std::sync::Arc;
 
+use axum::extract::Query;
 use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
@@ -49,13 +52,40 @@ const SECRET_PREFIXES: [&str; 2] = ["sk-", "ghp_"];
 /// `detail` 最多保留的字符数（按字符算，不按字节）。
 const DETAIL_LIMIT: usize = 200;
 
+/// `?source=tool|page` 过滤：宿主只想看某一类时不必自己在客户端筛。
+#[derive(Debug, Default, serde::Deserialize)]
+struct InboxQuery {
+    source: Option<String>,
+}
+
 /// `GET /api/approvals/inbox`：两个来源的待确认项按 `createdAt` 升序合并。
-async fn inbox(State(state): State<Arc<AppState>>) -> Json<Value> {
+async fn inbox(State(state): State<Arc<AppState>>, Query(query): Query<InboxQuery>) -> Response {
+    let want = match query.source.as_deref() {
+        None | Some("") | Some("all") => None,
+        Some("tool") => Some("tool"),
+        Some("page") => Some("page"),
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("未知的 source：{other}（可选 tool / page，或省略表示全部）"),
+                    "code": "bad_request",
+                })),
+            )
+                .into_response();
+        }
+    };
     let mut rows: Vec<(DateTime<Utc>, Value)> = Vec::new();
     let mut tool_count = 0usize;
     let mut page_count = 0usize;
 
+    let want_tool = want != Some("page");
+    let want_page = want != Some("tool");
+
     for pending in state.agent.approvals.pending() {
+        if !want_tool {
+            break;
+        }
         // `pending()` 已经不返回过期项；这里再挡一次，避免 TTL 竞态漏出一条死项。
         if is_expired(pending.expires_at.as_deref()) {
             continue;
@@ -66,7 +96,7 @@ async fn inbox(State(state): State<Arc<AppState>>) -> Json<Value> {
         rows.push((created_at, tool_item(pending, session_title)));
     }
 
-    for row in page_actions_snapshot() {
+    for row in page_actions_snapshot().into_iter().filter(|_| want_page) {
         // 快照保留过期项给账本看；收件箱只列还能裁决的，`remainingMs == 0` 就是过期。
         if row["remainingMs"].as_u64() == Some(0) {
             continue;
@@ -87,8 +117,11 @@ async fn inbox(State(state): State<Arc<AppState>>) -> Json<Value> {
     rows.sort_by_key(|row| row.0);
     Json(json!({
         "items": rows.into_iter().map(|(_, item)| item).collect::<Vec<_>>(),
+        // 计数跟着过滤走：看 `source=tool` 时 `page` 就是 0，别让人以为还有别的待办。
         "counts": { "tool": tool_count, "page": page_count },
+        "source": want.unwrap_or("all"),
     }))
+    .into_response()
 }
 
 /// 工具审批：`id` 就是 `ApprovalRequest.id`，裁决走统一 resolve 端点。

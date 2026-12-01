@@ -449,3 +449,45 @@ async fn resolved_tool_approval_disappears_from_inbox() {
     let view = inbox(&app).await;
     assert_eq!(view["counts"], json!({ "tool": 0, "page": 0 }), "{view}");
 }
+
+#[tokio::test]
+async fn inbox_filters_by_source_and_rejects_unknown() {
+    let _guard = locked().await;
+    let (dir, app, _hub) = fixture("filtdemo").await;
+    clear_page_actions(&app).await;
+
+    // 播种一条页面动作待确认
+    let _id = issue(&app, "filtdemo", None).await;
+
+    let only_tool = send(&app, "GET", "/api/approvals/inbox?source=tool", Value::Null).await;
+    assert_eq!(only_tool.0, StatusCode::OK);
+    assert_eq!(only_tool.1["counts"]["page"], 0);
+    assert_eq!(only_tool.1["items"].as_array().unwrap().len(), 0);
+    assert_eq!(only_tool.1["source"], "tool");
+
+    let only_page = send(&app, "GET", "/api/approvals/inbox?source=page", Value::Null).await;
+    assert_eq!(only_page.0, StatusCode::OK);
+    assert_eq!(only_page.1["counts"]["page"], 1);
+    assert_eq!(only_page.1["items"].as_array().unwrap().len(), 1);
+    assert_eq!(only_page.1["items"][0]["source"], "page");
+
+    let all = send(&app, "GET", "/api/approvals/inbox", Value::Null).await;
+    assert_eq!(all.1["source"], "all");
+    assert_eq!(all.1["counts"]["page"], 1);
+
+    let bad = send(
+        &app,
+        "GET",
+        "/api/approvals/inbox?source=weird",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(bad.0, StatusCode::BAD_REQUEST);
+    assert!(bad.1["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("source"));
+
+    clear_page_actions(&app).await;
+    drop(dir);
+}
