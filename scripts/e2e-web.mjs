@@ -1113,6 +1113,25 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const table = document.querySelector('.logs-table');
       const empty = document.querySelector('.logs-empty');
       add('要么给表要么给明确空态', !!table || !!empty, table ? 'table' : (empty ? clean(empty).slice(0, 60) : 'neither'));
+
+      // 搜索框：真写一次（React 受控 input 要走 native setter + input 事件），
+      // 只写一次（pollChecks 会重跑这段），之后每轮只观察 URL 与清空按钮。
+      const box = document.querySelector('input[aria-label="按消息内容搜索"]');
+      add('聚合页有消息内容搜索框', !!box, box ? 'placeholder=' + box.placeholder : 'missing');
+      if (box) {
+        window.__e2eLogsSearch = window.__e2eLogsSearch || { typed: false };
+        const state = window.__e2eLogsSearch;
+        if (!state.typed && !location.search.includes('q=')) {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+          setter.call(box, 'error');
+          box.dispatchEvent(new Event('input', { bubbles: true }));
+          state.typed = true;
+        }
+        const typedNow = box.value;
+        add('搜索词进了地址栏（防抖后 ?q=error）', location.search.includes('q=error'),
+          'value=' + typedNow + ' · search=' + location.search.slice(0, 60));
+        add('非空时出现清空按钮', !!document.querySelector('button[aria-label="清空搜索"]'));
+      }
       return { checks };
     })()`,
   },

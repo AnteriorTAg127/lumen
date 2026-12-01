@@ -718,6 +718,39 @@ AGG_BAD=$(curl -sS -o "$DATA_DIR/aggregate-level-invalid.json" -w '%{http_code}'
   "${AUTH[@]}" "$BASE/plugins/logs?level=verbose")
 check "$AGG_BAD/$(json 'd["error"]' <"$DATA_DIR/aggregate-level-invalid.json")" \
   "400/未知的日志级别：verbose（可选 debug / info / warn / error）" "聚合端点的非法 level 也是 400 并点名可选值"
+# 按内容搜索（同样在 DELETE 之前做——搜的是同一张表）：
+# 1) 单插件 `?search=` 只回命中行、`total` 吃搜索、`levels` 不吃（四张卡仍是全量）；
+# 2) 大小写不敏感（`KV` 与 `kv` 同一批），`%` / `_` 按字面匹配（`search=%25` 一条都不该命中，
+#    否则说明 `%` 被当成通配符送进了 LIKE）；
+# 3) 聚合 `?search=` 与单插件同一份口径：明细只剩命中行、tally 吃搜索、`levels` 不吃；
+# 4) CLI `--grep` 命中/不命中。
+LOG_SEARCH_HIT=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs?search=KV")
+check "$(echo "$LOG_SEARCH_HIT" | json 'd["total"] == 1 and len(d["items"]) == 1 and "kv 写入被拒" in d["items"][0]["message"] and d["search"] == "KV" and d["searchTruncated"] is False and d["levels"]["info"] >= 1')" \
+  "True" "单插件 search= 只回命中行，total 吃搜索，levels 不吃"
+LOG_SEARCH_PCT=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs?search=%25")
+check "$(echo "$LOG_SEARCH_PCT" | json 'd["total"] == 0 and d["items"] == [] and d["levels"]["warn"] >= 1')" \
+  "True" "search=%25（字面量 %）一条都不命中：通配符被转义了"
+AGG_SEARCH=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logs?search=kv")
+AGG_SEARCH_UPPER=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logs?search=KV")
+check "$(python3 -c '
+import json, sys
+hit, upper, allr = map(json.loads, sys.argv[1:4])
+ok = (
+    len(hit["items"]) == 1
+    and all("kv" in e["message"].lower() for e in hit["items"])
+    and [x["id"] for x in upper["items"]] == [x["id"] for x in hit["items"]]
+    and [t["id"] for t in hit["plugins"]] == ["logdemo"]
+    and sum(t["total"] for t in hit["plugins"]) == len(hit["items"])
+    and hit["levels"] == allr["levels"]
+)
+print("ok" if ok else json.dumps({"hit": hit["items"], "upper": upper["items"], "plugins": hit["plugins"], "levels": hit["levels"], "all": allr["levels"]}, ensure_ascii=False))
+' "$AGG_SEARCH" "$AGG_SEARCH_UPPER" "$AGG_ALL")" \
+  "ok" "聚合 search= 只回命中行（大小写不敏感）；tally 吃搜索、levels 不吃"
+check "$("$BIN" plugin logs logdemo --data-dir "$DATA_DIR" --grep 'kv 写入' 2>/dev/null | grep -c 'kv 写入被拒')" \
+  "1" "CLI --grep 只回命中的那一行"
+check "$("$BIN" plugin logs logdemo --data-dir "$DATA_DIR" --grep '没有这段文字' 2>/dev/null | grep -c 'kv 写入被拒' || true)" \
+  "0" "CLI --grep 不命中时一行都没有"
+
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/plugins/logdemo/logs" >/dev/null
 check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs" | json 'd["total"] == 0 and d["entries"] == []')" \
   "True" "清空后日志为空"
@@ -1705,6 +1738,22 @@ set +e
 REMOTE_FIX_STATUS=$?
 set -e
 check "$REMOTE_FIX_STATUS" "2" "CLI doctor --remote 与 --fix 互斥（退出码 2）"
+
+# 监视模式：--watch 只打印变化。跑两轮（间隔取到下限 5 秒），首轮整表 + 一行说明，
+# 第二轮要么「无变化」一行、要么变化行——两种都算过，重点是「不再刷整表」。
+say "体检监视模式"
+set +e
+DOCTOR_WATCH=$(LUMEN_DATA_DIR="$DATA_DIR" "$BIN" doctor --watch --watch-count 2 --interval 5 --data-dir "$DATA_DIR" 2>&1)
+WATCH_STATUS=$?
+set -e
+check "$WATCH_STATUS" "0" "CLI doctor --watch --watch-count 2 正常退出（退出码 0）"
+check "$(printf '%s' "$DOCTOR_WATCH" | grep -c '之后只打印变化（每 5 秒')" "1" "CLI doctor --watch 首轮后说明只打印变化"
+check "$(printf '%s' "$DOCTOR_WATCH" | grep -qE '无变化（ok [0-9]+ · warn [0-9]+|^(↑|↓|±|\+) ' && echo True || echo False)" "True" "CLI doctor --watch 第二轮是「无变化」或变化行（不再整表）"
+set +e
+"$BIN" doctor --watch --json >/dev/null 2>&1
+WATCH_JSON_STATUS=$?
+set -e
+check "$WATCH_JSON_STATUS" "2" "CLI doctor --watch 与 --json 互斥（退出码 2）"
 
 
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
