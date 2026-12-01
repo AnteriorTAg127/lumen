@@ -83,10 +83,10 @@ async fn openapi_lists_every_route() {
     // `paths.len()` 是路径条数（一个路径可挂多个方法），对账看的是后者。
     assert_eq!(
         operation_count(paths),
-        218,
+        219,
         "openapi 的 method×path 条数与实际路由不一致（新增/删除端点后同步改这个数字）"
     );
-    assert_eq!(paths.len(), 178, "路径条数与实际路由去重后的路径数不一致");
+    assert_eq!(paths.len(), 179, "路径条数与实际路由去重后的路径数不一致");
 
     // 0.20.0 补登记的几条：插件页桥、冲突裁决、插件状态、出网探针。
     let documented = [

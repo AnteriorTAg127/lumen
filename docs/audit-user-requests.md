@@ -3,8 +3,8 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.54.0-q31`，`cargo test --workspace` 709 passed、smoke 363 项、e2e 311 项（34 页），
-Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
+版本基线：`v0.54.0-q31`，`cargo test --workspace` 721 passed、smoke 363 项、e2e 330 项（35 页），
+Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
 
@@ -331,3 +331,13 @@ Linux release ≈ 42.7 MB、Windows `lumen.exe` 44.3 MB。
 门禁：`cargo test --workspace` **709 passed**、release smoke **363/363**、release e2e **311/311（34 页）**、clippy/fmt/tsc/build 全绿、openapi **216 ops / 176 paths**。
 
 仍未做：`GET /api/approvals` 与收件箱仍是两套读接口（一个裸列表、一个统一形状）；墓碑上限 512 条，极端刷屏时过期会退化成 404；`scope=always` 对页面动作只是忽略 + warn，没有强校验。
+
+## 二十四、0.54.0 的复核：自动升级只出建议
+
+| 这轮做了什么 | 为什么不这么做 | 证据 |
+| --- | --- | --- |
+| `plugins.autoUpgrade`（enabled / channel / trustRequired）只影响建议，`upgrade-plan` 每条写明 upgrade / skip / blocked 与理由 | 全自动安装会让「装了什么」变成用户不知道的事；建议 + 一次确认层既省力又留痕 | `crates/lumen-api/tests/market_upgrade_plan.rs` 11 例；真实响应见上方 0.54.0 小节 |
+| `apply` 只装计划里的 upgrade，按依赖拓扑序，单个失败不中断；`dryRun` 不下载不写盘 | dryRun 若走安装器就可能留下临时目录与部分状态，宁可不校验摘要也不假装装过 | 断言 `plugin.toml` 仍 0.1.0 |
+| 依赖被挡住时下游标 `blocked` 而不是 `skip` | 它本来就该升，只此刻升不了；标 skip 会让人以为不用管 | `blocked_dependency_cascades_to_downstream` |
+| 收件箱加 `?source=tool\|page`，非法值 400 | 非法参数回 200 里塞 error 是假成功 | `approvals_inbox.rs` 7 例 |
+| 窄屏 e2e 从「可见」到「点得通」：预览浮层、台账清零、授权撤销/授予、瀑布选行/折叠、导出 JSON | 「元素在」不等于「能用」，390 像素下最容易坏的是按钮点了没反应 | 330 项两遍全绿；负向验证只红一条 |

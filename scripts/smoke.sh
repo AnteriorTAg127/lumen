@@ -1034,6 +1034,9 @@ check "$("$BIN" plugin install hello --repo "http://127.0.0.1:$BAD_PORT" --data-
 
 # ---------- 审批 ----------
 say "工具审批（Ask / ReadOnly）"
+# 0.55.0：GET /approvals 不再是裸数组，而是与收件箱同构的信封 + 迁移信号。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/approvals" | json 'not isinstance(d, list) and d.get("deprecated") is True and d.get("replacement") == "/api/approvals/inbox" and d.get("source") == "tool" and all(i.get("source") == "tool" for i in d.get("items", []))')" \
+  "True" "GET /approvals 收口到收件箱（deprecated=true，items[].source=tool）"
 APPROVE_SSE="$DATA_DIR/approve.sse"
 AID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' -d '{"title":"审批测试"}' | json 'd["id"]')
 curl -sS -N --max-time 40 "${AUTH[@]}" -X POST "$BASE/sessions/$AID/messages" -H 'content-type: application/json' \
@@ -1041,7 +1044,7 @@ curl -sS -N --max-time 40 "${AUTH[@]}" -X POST "$BASE/sessions/$AID/messages" -H
 CURL_PID=$!
 REQ_ID=""
 for _ in $(seq 1 50); do
-  REQ_ID=$(curl -fsS "${AUTH[@]}" "$BASE/approvals" | json '(d[0]["id"] if d else "")')
+  REQ_ID=$(curl -fsS "${AUTH[@]}" "$BASE/approvals" | json '(d["items"][0]["id"] if d.get("items") else "")')
   [[ -n "$REQ_ID" ]] && break
   sleep 0.2
 done
@@ -1065,7 +1068,7 @@ curl -sS -N --max-time 40 "${AUTH[@]}" -X POST "$BASE/sessions/$WID/messages" -H
 CURL_PID=$!
 WREQ_ID=""
 for _ in $(seq 1 50); do
-  WREQ_ID=$(curl -fsS "${AUTH[@]}" "$BASE/approvals" | json '(d[0]["id"] if d else "")')
+  WREQ_ID=$(curl -fsS "${AUTH[@]}" "$BASE/approvals" | json '(d["items"][0]["id"] if d.get("items") else "")')
   [[ -n "$WREQ_ID" ]] && break
   sleep 0.2
 done

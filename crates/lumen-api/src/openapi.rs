@@ -282,6 +282,13 @@ pub fn routes() -> Vec<Route> {
             "运行诊断：表规模、悬挂任务、存储体积与集成状态",
             false,
         ),
+        (
+            "GET",
+            "/api/doctor",
+            "meta",
+            "体检：十项检查（数据目录/实例锁/数据库/插件/授权/提供商/出网/磁盘/备份/自动升级），每项带 hint",
+            false,
+        ),
         ("GET", "/api/openapi.json", "meta", "路由表", false),
         ("GET", "/api/mcp/servers", "mcp", "列出 MCP 服务状态", false),
         (
@@ -998,7 +1005,7 @@ pub fn routes() -> Vec<Route> {
         ),
         ("GET", "/api/stats", "stats", "全局用量统计", false),
         ("GET", "/api/search", "search", "跨会话消息搜索", false),
-        ("GET", "/api/approvals", "approvals", "待审批请求", false),
+        ("GET", "/api/approvals", "approvals", "已废弃：返回与 /api/approvals/inbox?source=tool 同构的信封（只含工具审批），顶层带 deprecated/replacement", false),
         (
             "GET",
             "/api/approvals/inbox",

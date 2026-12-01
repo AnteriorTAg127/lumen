@@ -4025,6 +4025,20 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
       const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+      // ⓪ 0.55.0：GET /api/approvals 不再是裸数组，改成与收件箱同构的信封 + 迁移信号。
+      let legacy = null;
+      let legacyNote = '';
+      try {
+        const response = await fetch(`${keys.base}/api/approvals`);
+        legacy = await response.json();
+        if (!response.ok) legacyNote = `HTTP ${response.status}`;
+      } catch (error) { legacyNote = error.message; }
+      add('GET /api/approvals 返回收件箱信封并标记 deprecated',
+        !!legacy && !Array.isArray(legacy) && legacy.deprecated === true
+        && legacy.replacement === '/api/approvals/inbox'
+        && Array.isArray(legacy.items) && legacy.items.every(item => !!item && item.source === 'tool'),
+        legacyNote || `deprecated=${legacy && legacy.deprecated} replacement=${legacy && legacy.replacement} items=${legacy && legacy.items && legacy.items.length} counts=${JSON.stringify(legacy && legacy.counts)}`);
+
       // ① 点聚合表第一行：列表要被筛到该对象，chip 与 URL 都要跟上。
       const before = await evaluate(cdp, "document.querySelectorAll('.audit-list .audit-row').length");
       const clickedSubject = await evaluate(cdp, `(() => {

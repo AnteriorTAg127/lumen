@@ -1285,12 +1285,30 @@ export interface InboxItem {
    * body 为 `{id, decision}`）。界面只按 `method` / `path` / `body` 原样发送。
    */
   resolve: { allow: InboxCall; deny: InboxCall };
+  /**
+   * 只有显式 `?include=request` 才出现：原始工具审批请求。
+   *
+   * 聊天页的审批弹窗要 `preview`（两阶段写入的 diff）与 `arguments` 才能渲染，
+   * 而默认的 `detail` 是脱敏摘要——所以兜底轮询单独要这一份，审计页不请求它。
+   */
+  request?: ApprovalRequest;
 }
 
-/** `GET /api/approvals/inbox`：按 `createdAt` 升序，`counts` 按来源分开数。 */
+/**
+ * `GET /api/approvals/inbox`：按 `createdAt` 升序，`counts` 按来源分开数。
+ *
+ * 0.55.0 起旧的 `GET /api/approvals` 也返回这个形状（固定 `source: 'tool'`），
+ * 并额外带 `deprecated` / `replacement` 当迁移信号；新代码只读收件箱。
+ */
 export interface InboxResponse {
   items: InboxItem[];
   counts: { tool: number; page: number };
+  /** 请求的过滤来源；省略时后端按 `all` 处理。 */
+  source?: 'all' | 'tool' | 'page';
+  /** 只有旧 `GET /api/approvals` 会给 `true`：别再用它读待确认。 */
+  deprecated?: boolean;
+  /** 旧端点建议的替代地址，目前恒为 `/api/approvals/inbox`。 */
+  replacement?: string;
 }
 export interface MessageDeletion { ok: boolean; deleted: number; fromSeq: number }
 export interface CancelResult { ok: boolean; cancelled: boolean }

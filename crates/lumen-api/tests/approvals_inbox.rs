@@ -6,7 +6,11 @@
 //! - 工具审批也有 `expiresAt` / `remainingMs`（0.53 起工具审批带 TTL）；
 //! - 已过期的不进 `items`（对过期项发 resolve 只会拿到 410）；
 //! - `detail` 先脱敏再截断：`apiKey` / `Authorization` 这类键与 `sk-` 前缀的值都不外露；
-//! - 纯只读：连查两次不改令牌表，也不清过期项。
+//! - 纯只读：连查两次不改令牌表，也不清过期项；
+//! - 0.55.0 起旧的 `GET /api/approvals` 也收口到这里：返回同构信封（固定 `source=tool`）
+//!   + `deprecated` / `replacement` 两个迁移信号，`items` 与 `inbox?source=tool` 逐字段一致；
+//! - `?include=request` 才带原始 `ApprovalRequest`（聊天页审批弹窗要 `preview`），
+//!   默认响应仍然只有脱敏后的 `detail`。
 //!
 //! 页面动作的令牌表是进程内的静态 map，同一个测试二进制里的用例共享它；工具审批则挂在
 //! 每个用例自己的 `AgentService` 上。所以这里用一个进程级互斥把用例串起来，并在需要
@@ -489,5 +493,145 @@ async fn inbox_filters_by_source_and_rejects_unknown() {
         .contains("source"));
 
     clear_page_actions(&app).await;
+    drop(dir);
+}
+
+// ---------------------------------------------------------------------------
+// 0.55.0：`GET /api/approvals` 收口到收件箱
+// ---------------------------------------------------------------------------
+
+/// 去掉每次都变的 `remainingMs` 与迁移信号，方便逐字段比较两份信封。
+fn stopped_clock(mut value: Value) -> Value {
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("deprecated");
+        fields.remove("replacement");
+        if let Some(items) = fields.get_mut("items").and_then(Value::as_array_mut) {
+            for item in items {
+                if let Some(item) = item.as_object_mut() {
+                    item.remove("remainingMs");
+                }
+            }
+        }
+    }
+    value
+}
+
+#[tokio::test]
+async fn legacy_list_returns_inbox_envelope() {
+    let _guard = locked().await;
+    let (dir, app, approvals) = fixture("legacylist").await;
+    clear_page_actions(&app).await;
+    // 同时挂一条页面动作：它绝不能混进旧的工具审批列表。
+    let _page = issue(&app, "legacylist", None).await;
+    let _rx = approvals.register(tool_approval(
+        "ap-legacy-list",
+        "write_file",
+        json!({ "path": "notes.md" }),
+        "2026-12-01T00:00:00.000Z",
+    ));
+
+    let (status, legacy) = send(&app, "GET", "/api/approvals", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{legacy}");
+    assert!(legacy.is_object(), "不再是裸数组：{legacy}");
+    assert_eq!(legacy["deprecated"], json!(true), "{legacy}");
+    assert_eq!(legacy["replacement"], "/api/approvals/inbox", "{legacy}");
+    assert_eq!(legacy["source"], "tool", "{legacy}");
+    assert_eq!(
+        legacy["counts"],
+        json!({ "tool": 1, "page": 0 }),
+        "页面动作不能混进来：{legacy}"
+    );
+    let items = legacy["items"].as_array().expect("items 必须是数组");
+    assert_eq!(items.len(), 1, "{legacy}");
+    assert_eq!(items[0]["source"], "tool", "{legacy}");
+    assert_eq!(items[0]["id"], "ap-legacy-list", "{legacy}");
+    assert_eq!(items[0]["subject"], "write_file", "{legacy}");
+
+    let (status, tool_only) =
+        send(&app, "GET", "/api/approvals/inbox?source=tool", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{tool_only}");
+    assert_eq!(legacy["counts"], tool_only["counts"], "counts 必须一致");
+    assert_eq!(legacy["source"], tool_only["source"], "source 必须一致");
+    assert_eq!(
+        stopped_clock(legacy),
+        stopped_clock(tool_only),
+        "items 必须与 inbox?source=tool 同构"
+    );
+
+    clear_page_actions(&app).await;
+    drop(dir);
+}
+
+#[tokio::test]
+async fn legacy_list_is_empty_envelope_when_nothing_pending() {
+    let _guard = locked().await;
+    let (dir, app, _hub) = fixture("legacyempty").await;
+    clear_page_actions(&app).await;
+
+    let (status, body) = send(&app, "GET", "/api/approvals", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.is_object(), "空表也得是信封：{body}");
+    assert_eq!(body["items"], json!([]), "{body}");
+    assert_eq!(body["counts"], json!({ "tool": 0, "page": 0 }), "{body}");
+    assert_eq!(body["source"], "tool", "{body}");
+    assert_eq!(body["deprecated"], json!(true), "{body}");
+    assert_eq!(body["replacement"], "/api/approvals/inbox", "{body}");
+
+    drop(dir);
+}
+
+#[tokio::test]
+async fn include_request_is_opt_in_and_detail_stays_redacted() {
+    let _guard = locked().await;
+    let (dir, app, approvals) = fixture("includerequest").await;
+    clear_page_actions(&app).await;
+    let _rx = approvals.register(tool_approval(
+        "ap-include-request",
+        "write_file",
+        json!({ "path": "notes.md", "apiKey": "sk-live-abcdef" }),
+        "2026-12-01T00:00:00.000Z",
+    ));
+
+    // 默认：收件箱只给脱敏摘要，不带原始请求。
+    let plain = inbox(&app).await;
+    let item = &plain["items"][0];
+    assert!(item.get("request").is_none(), "默认不带原文：{item}");
+    assert!(!plain.to_string().contains("sk-live"), "{plain}");
+
+    // 显式要：工具项多一份 ApprovalRequest，聊天页审批弹窗靠它拿 preview / arguments。
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/api/approvals/inbox?source=tool&include=request",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let item = &body["items"][0];
+    assert_eq!(item["request"]["id"], "ap-include-request", "{item}");
+    assert_eq!(item["request"]["tool"], "write_file", "{item}");
+    assert_eq!(item["request"]["arguments"]["path"], "notes.md", "{item}");
+    assert_eq!(item["request"]["callId"], "call-inbox", "{item}");
+    assert!(
+        !item["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("sk-live"),
+        "detail 仍然脱敏：{item}"
+    );
+
+    let bad = send(
+        &app,
+        "GET",
+        "/api/approvals/inbox?include=everything",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(bad.0, StatusCode::BAD_REQUEST, "{:?}", bad.1);
+    assert!(bad.1["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("include"));
+
     drop(dir);
 }

@@ -17,11 +17,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lumen_agent::approvals::ResolveOutcome;
-use lumen_core::models::{ApprovalDecision, ApprovalRequest};
+use lumen_core::models::ApprovalDecision;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::error::{ApiError, ApiResult};
+use crate::routes::approvals_inbox;
 use crate::routes::plugins::{
     is_page_action_id, resolve_page_action, PageDecision, PageOrigin, PageResolveError,
     PageResolved,
@@ -119,9 +120,26 @@ pub struct ResolveBody {
     pub scope: Option<String>,
 }
 
-async fn list_approvals(State(state): State<Arc<AppState>>) -> Json<Vec<ApprovalRequest>> {
-    let pending = state.agent.approvals.pending();
-    Json(pending.into_iter().map(|item| item.request).collect())
+/// `GET /api/approvals`：0.55.0 起只为兼容保留，不再是裸数组。
+///
+/// 返回的信封与收件箱同构，固定只看工具审批（等价
+/// `GET /api/approvals/inbox?source=tool`），`items[].source` 恒为 `tool`。
+/// 另加两个顶层迁移信号：
+/// - `deprecated: true`：这条路由已经收口，新代码别再读；
+/// - `replacement: "/api/approvals/inbox"`：该改去的地方。
+///
+/// 走 `approvals_inbox::envelope` 而不是自己拼一份，是为了让两边的
+/// `items` / `counts` / `source` 永远逐字段一致——收口后只有一个入口在装配。
+async fn list_approvals(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let mut envelope = approvals_inbox::envelope(&state, Some("tool"), false).await;
+    if let Some(fields) = envelope.as_object_mut() {
+        fields.insert("deprecated".to_string(), json!(true));
+        fields.insert(
+            "replacement".to_string(),
+            json!(approvals_inbox::INBOX_PATH),
+        );
+    }
+    Json(envelope)
 }
 
 /// `POST /api/approvals/resolve`：两个来源的唯一裁决入口。
