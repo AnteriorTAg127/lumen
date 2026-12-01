@@ -235,6 +235,8 @@ async fn json_shape_is_stable() {
     assert_eq!(total, checks.len() as u64, "{summary}");
 }
 
+/// Windows 没有 POSIX 权限位：只读目录得用 ACL，本测试只在 unix 上跑。
+#[cfg(unix)]
 #[tokio::test]
 async fn unwritable_data_dir_is_a_fail() {
     use std::os::unix::fs::PermissionsExt;
