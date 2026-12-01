@@ -1187,10 +1187,23 @@ export interface DiscoverModelsInput { kind?: ProviderKind; name?: string; baseU
 export interface ApprovalResult { ok: boolean; resolved: boolean; id: string; decision: ApprovalDecision; note: string | null }
 
 /**
+ * 收件箱给的一次裁决调用：后端算好的方法 / 路径 / 请求体，界面原样发出去。
+ *
+ * 0.53.0 起两种来源都走 `POST /api/approvals/resolve`，body 里带 `id` 与 `decision`；
+ * 前端不再按 `source` 拼请求，也不再拼 `/api` 前缀之外的东西。
+ */
+export interface InboxCall {
+  method: string;
+  /** 带 `/api` 前缀的完整路径，例如 `/api/approvals/resolve`。 */
+  path: string;
+  body: Record<string, unknown>;
+}
+
+/**
  * 收件箱里的一条：工具审批或插件页面动作。
  *
- * 两种来源原本在两个页面各自排队，这里统一成一行——`source` 决定按钮该往哪发，
- * 但界面不用自己拼端点：`resolve` 里就是后端算好的「方法 + 路径」。
+ * 两种来源原本在两个页面各自排队，这里统一成一行——`source` 只用来展示，
+ * 按钮该往哪发由后端在 `resolve` 里算好（`allow` / `deny` 各一次调用）。
  */
 export interface InboxItem {
   source: 'tool' | 'page';
@@ -1210,8 +1223,11 @@ export interface InboxItem {
   remainingMs: number | null;
   /** 参数摘要：已脱敏、最多 200 字符（密钥是 `••••`）。 */
   detail: string;
-  /** `POST /api/...`，两种来源各是各的端点；工具审批靠 body 的 `decision` 区分。 */
-  resolve: { confirm: string; deny: string };
+  /**
+   * 允许 / 拒绝各一次现成的调用（0.53.0 起统一是 `POST /api/approvals/resolve`，
+   * body 为 `{id, decision}`）。界面只按 `method` / `path` / `body` 原样发送。
+   */
+  resolve: { allow: InboxCall; deny: InboxCall };
 }
 
 /** `GET /api/approvals/inbox`：按 `createdAt` 升序，`counts` 按来源分开数。 */

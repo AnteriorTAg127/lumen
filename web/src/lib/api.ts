@@ -4,7 +4,7 @@ import { readSse } from './sse';
 import type { PluginBundle, PluginImportReport,
   AppSettings, ApprovalAuditEvent, ApprovalAuditPage, ApprovalAuditRollup, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
   ChatBody, ChatEvent, CompactInput, CompactResult, ContextBlock, ContextResult, ContextStatus,
-  DecompressResult, Deleted, DiscoverModelsInput, DiscoverModelsResult, DiscoveredModel, ExportFormat, InboxResponse,
+  DecompressResult, Deleted, DiscoverModelsInput, DiscoverModelsResult, DiscoveredModel, ExportFormat, InboxCall, InboxResponse,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
@@ -168,6 +168,18 @@ const demoCatalog: Record<ProviderKind, DiscoveredModel[]> = {
 function demoDiscover(input: DiscoverModelsInput): DiscoverModelsResult {
   const models = demoCatalog[input.kind ?? 'open_ai'];
   return { providerId: null, count: models.length, models };
+}
+
+/**
+ * 收件箱调用的两种形状归一：新契约直接是 `{method, path, body}`；
+ * 旧调用点给的是 `"POST /api/..."` 字符串，第二个参数才是 body。
+ */
+function normalizeInboxCall(call: InboxCall | string, legacyBody: Record<string, unknown>): InboxCall {
+  if (typeof call !== 'string') return call;
+  const [first, second] = call.trim().split(/\s+/, 2);
+  return second
+    ? { method: first, path: second, body: legacyBody }
+    : { method: 'POST', path: first, body: legacyBody };
 }
 
 export const api = {
@@ -465,15 +477,29 @@ export const api = {
   ),
   decideApproval: (id: string, decision: ApprovalInputDecision) => via(() => post<ApprovalResult>(`/approvals/${segment(id)}`, { decision }), () => mock.decideApproval(id, decision)),
   /**
-   * 照收件箱给的端点发一次决策：`POST /api/...`，body 由调用方按 `source` 给。
+   * 照收件箱给的 `resolve.allow / resolve.deny` 原样发一次裁决。
    *
-   * 工具审批是同一地址换 `decision`，页面动作是 confirm / cancel——端点由后端算好，
-   * 这里只校验方法并去掉 `/api` 前缀；形状不认识就报错，别把请求发到别处去。
+   * 0.53.0 的契约是一条现成调用：`{method, path, body}`（统一为
+   * `POST /api/approvals/resolve`，body 带 `{id, decision}`）。这里只做两件事：
+   * 去掉 `/api` 前缀交给传输层、把非 2xx 翻成带 `status` / `code` 的 `ApiError`
+   * （410 过期、409 冲突、404 已处理都要让界面能分别说清楚）。
+   *
+   * 兼容旧形状：传字符串（0.52 及更早的调用点给的 `POST /api/...`）时按 endpoint
+   * 发送，第二个参数当 body——这条分支等调用点全部迁完就能删。
    */
-  inboxResolve: async (endpoint: string, body: Record<string, unknown> = {}) => {
-    const [method, path] = endpoint.trim().split(/\s+/, 2);
-    if (method !== 'POST' || !path?.startsWith(`${base}/`)) throw new Error(`收件箱给了不认识的端点：${endpoint}`);
-    return via(() => post<unknown>(path.slice(base.length), body), () => ({ ok: true }));
+  inboxResolve: async (call: InboxCall | string, legacyBody: Record<string, unknown> = {}) => {
+    const shaped = normalizeInboxCall(call, legacyBody);
+    const method = shaped.method.trim().toUpperCase() || 'POST';
+    const path = shaped.path.trim();
+    if (!path.startsWith(`${base}/`)) throw new Error(`收件箱给了不认识的路径：${path || '（空）'}`);
+    const body = shaped.body ?? {};
+    const route = path.slice(base.length);
+    return via(
+      () => (method === 'GET' || method === 'DELETE'
+        ? json<unknown>(method, route)
+        : json<unknown>(method, route, body)),
+      () => mock.inboxResolve(shaped),
+    );
   },
   /** 诊断包：脱敏后的运行态快照（版本 / 表规模 / 插件 / 台账），给用户导出排查用；与本机状态强相关，不进 mock。 */
   diagnostics: () => get<Record<string, unknown>>('/diagnostics'),

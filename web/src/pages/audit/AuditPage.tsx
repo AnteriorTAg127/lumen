@@ -1,11 +1,11 @@
 import { Check, ChevronDown, ChevronRight, Download, FileJson, Inbox, KeyRound, RefreshCw, ScrollText, ShieldCheck, ShieldX, Terminal, Undo2, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { api } from '../../lib/api';
+import { api, ApiError } from '../../lib/api';
 import { number } from '../../lib/format';
 import type {
   ApprovalAuditAction, ApprovalAuditBucket, ApprovalAuditDay, ApprovalAuditEvent,
-  ApprovalAuditKind, ApprovalAuditRollup, InboxItem, InboxResponse,
+  ApprovalAuditKind, ApprovalAuditRollup, InboxCall, InboxItem, InboxResponse,
 } from '../../lib/types';
 import './audit.css';
 
@@ -111,6 +111,41 @@ function secondsLeft(item: InboxItem, fetchedAt: number, now: number) {
   return Math.max(0, Math.ceil((item.remainingMs - Math.max(0, now - fetchedAt)) / 1000));
 }
 
+/** 过期行的统一文案：既在倒计时位置显示，也是按钮禁用的原因。 */
+const EXPIRED_TEXT = '已过期，请让发起方重试';
+/** 409 / 404 的行内说明：不静默，也不冒充「过期」。 */
+const CONFLICT_TEXT = '这条刚在别处被处理过（409 冲突），等下一次刷新再看';
+const MISSING_TEXT = '这条已经不在了（404 已处理），等下一次刷新再看';
+
+/** 倒计时文案：`剩 1:59`（mm:ss）；最后一分钟用「剩 42 秒」更顺口。 */
+function remainingLabel(seconds: number | null) {
+  if (seconds == null) return '不自动过期';
+  if (seconds <= 0) return EXPIRED_TEXT;
+  if (seconds < 60) return `剩 ${seconds} 秒`;
+  return `剩 ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+type LegacyResolveShape = { confirm?: string; deny?: string };
+
+/**
+ * 取这次裁决该发的调用：0.53.0 的收件箱直接给 `{allow, deny}` 两次现成调用。
+ *
+ * 旧后端（0.52）还只给 `confirm / deny` 两个字符串端点；这里按旧规则补 body，
+ * 让前端能在新版后端落地前继续用——统一端点全量上线后这段兼容就能删。
+ */
+function resolveCall(item: InboxItem, approve: boolean): InboxCall {
+  const call = approve ? item.resolve?.allow : item.resolve?.deny;
+  if (call && typeof call === 'object' && typeof call.path === 'string') return call;
+  const legacy = item.resolve as unknown as LegacyResolveShape | undefined;
+  const endpoint = (approve ? legacy?.confirm : legacy?.deny)?.trim();
+  if (!endpoint) throw new Error('收件箱没有给出可用的裁决端点');
+  const [first, second] = endpoint.split(/\s+/, 2);
+  const body = item.source === 'tool'
+    ? { decision: approve ? 'allow' : 'deny' }
+    : approve ? { approvalId: item.id, approve: true } : {};
+  return second ? { method: first, path: second, body } : { method: 'POST', path: first, body };
+}
+
 /**
  * 待确认收件箱：工具审批与插件页面动作汇在一处，允许 / 拒绝都发后端算好的端点。
  *
@@ -123,6 +158,8 @@ function InboxCard({ onResolved }: { onResolved: () => void }) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
+  /** 行内状态：`expired`（410 或倒计时归零）/ `conflict`（409）/ `missing`（404）。 */
+  const [notices, setNotices] = useState<Record<string, 'expired' | 'conflict' | 'missing'>>({});
   /** 已因「倒计时归零」补拉过的 id：过期项仍留在列表里，不记账会每秒重拉一次。 */
   const reloaded = useRef<Set<string>>(new Set());
 
@@ -171,19 +208,28 @@ function InboxCard({ onResolved }: { onResolved: () => void }) {
   }, [snapshot, now, load]);
 
   const resolve = async (item: InboxItem, approve: boolean) => {
+    const key = `${item.source}:${item.id}`;
     setBusy(item.id);
     setError('');
     try {
-      // 工具审批靠 body 的 decision 区分；页面动作 confirm 要一次性确认号，cancel 不要 body。
-      const body = item.source === 'tool'
-        ? { decision: approve ? 'allow' : 'deny' }
-        : approve ? { approvalId: item.id, approve: true } : {};
-      await api.inboxResolve(approve ? item.resolve.confirm : item.resolve.deny, body);
+      // 端点与 body 都由后端算好（0.53.0 统一是 POST /api/approvals/resolve），这里原样发送。
+      await api.inboxResolve(resolveCall(item, approve));
+      setNotices(prev => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
       reloaded.current.delete(item.id);
       await load();
       onResolved();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '这条没能处理，刷新后再看一眼');
+      // 410 / 409 / 404 各有各的意思，行内说清楚，不要并成一句「失败了」。
+      const status = cause instanceof ApiError ? cause.status : 0;
+      if (status === 410) setNotices(prev => ({ ...prev, [key]: 'expired' }));
+      else if (status === 409) setNotices(prev => ({ ...prev, [key]: 'conflict' }));
+      else if (status === 404) setNotices(prev => ({ ...prev, [key]: 'missing' }));
+      else setError(cause instanceof Error ? cause.message : '这条没能处理，刷新后再看一眼');
     } finally {
       setBusy('');
     }
@@ -204,9 +250,14 @@ function InboxCard({ onResolved }: { onResolved: () => void }) {
     {error && <p className="audit-inbox-error">{error}</p>}
     {items.length ? <ul className="audit-inbox-list">
       {items.map(item => {
+        const key = `${item.source}:${item.id}`;
         const left = secondsLeft(item, snapshot.at, now);
+        const notice = notices[key];
+        // 倒计时归零或后端已经回 410：这行变灰、按钮禁用，但保留到下一次轮询把它收走。
+        const dead = notice === 'expired' || (left != null && left <= 0);
+        const noteText = notice === 'conflict' ? CONFLICT_TEXT : notice === 'missing' ? MISSING_TEXT : '';
         const session = item.sessionTitle ?? (item.sessionId ? `${item.sessionId.slice(0, 12)}…` : '—');
-        return <li className="audit-inbox-row" key={`${item.source}:${item.id}`} data-source={item.source}>
+        return <li className="audit-inbox-row" key={key} data-source={item.source} data-expired={dead}>
           <div className="audit-inbox-body">
             <p className="audit-inbox-headline">
               <span className="audit-inbox-source">{item.source === 'tool' ? '工具' : '页面'}</span>
@@ -215,16 +266,20 @@ function InboxCard({ onResolved }: { onResolved: () => void }) {
             <p className="audit-inbox-meta">
               <code className="audit-inbox-subject" title={item.subject}>{item.subject}</code>
               <span className="audit-inbox-session" title={item.sessionTitle ?? item.sessionId ?? undefined}>{session}</span>
-              <span className="audit-inbox-left" data-expired={left === 0} title={item.expiresAt ?? '这一条不会自动过期'}>
-                {left == null ? '不自动过期' : left > 0 ? `${left} 秒后失效` : '已失效'}
+              <span className="audit-inbox-left" data-expired={dead}
+                title={item.expiresAt ? `到期时间 ${stamp(item.expiresAt)}` : '这一条不会自动过期'}>
+                {dead ? EXPIRED_TEXT : remainingLabel(left)}
               </span>
             </p>
             {item.detail && <p className="audit-inbox-detail" title={item.detail}>{item.detail}</p>}
+            {noteText && <p className="audit-inbox-notice" role="status" aria-live="polite">{noteText}</p>}
           </div>
           <div className="audit-inbox-actions">
-            <button type="button" className="button secondary audit-inbox-allow" disabled={busy === item.id}
+            <button type="button" className="button secondary audit-inbox-allow"
+              disabled={busy === item.id || dead || notice === 'missing'}
               onClick={() => void resolve(item, true)}><Check size={13}/> 允许</button>
-            <button type="button" className="button secondary audit-inbox-deny" disabled={busy === item.id}
+            <button type="button" className="button secondary audit-inbox-deny"
+              disabled={busy === item.id || dead || notice === 'missing'}
               onClick={() => void resolve(item, false)}><X size={13}/> 拒绝</button>
           </div>
         </li>;

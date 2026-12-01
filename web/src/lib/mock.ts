@@ -1,10 +1,14 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 const deleted = (id: string): Deleted => ({ ok: true, deleted: id });
 const files = new Map<string, File>();
+/** 演示模式下已裁决的收件箱条目：拒绝 / 允许后就从下一次 GET 里消失。 */
+const inboxResolved = new Set<string>();
+/** 演示页面动作的寿命起点：只定一次，过期后不再复活（和后端的一次性令牌一致）。 */
+let mockPageExpiresAt = 0;
 const find = <T extends { id: string }>(items: T[], id: string, label: string) => {
   const result = items.find(item => item.id === id);
   if (!result) throw new Error(`找不到${label}`);
@@ -647,8 +651,65 @@ export const mock = {
     return { content: 'README.md\nsrc\ndocs', isError: false, display: null };
   },
   toolLogs: mockLogs, stats, sessionStats, cancel: mockCancel, approvals: mockApprovals, decideApproval: mockResolve,
-  /** 待确认收件箱：演示模式没有真的在等审批，回一张空表（计数也归零）。 */
-  approvalsInbox: (): InboxResponse => ({ items: [], counts: { tool: 0, page: 0 } }),
+  /**
+   * 待确认收件箱：演示模式给一条工具审批 + 一条页面动作，形状与 0.53.0 契约一致
+   * （`resolve.allow / resolve.deny` 都是现成的 `{method, path, body}`）。
+   * 页面动作带 119 秒寿命，让倒计时与过期态在离线演示里也能看见。
+   */
+  approvalsInbox: (): InboxResponse => {
+    const now = Date.now();
+    const call = (id: string, decision: 'allow' | 'deny'): InboxCall => ({
+      method: 'POST',
+      path: '/api/approvals/resolve',
+      body: { id, decision },
+    });
+    const stamp = (at: number) => new Date(at).toISOString();
+    const toolId = 'apr_mock_tool';
+    const pageId = 'pa_mock_page';
+    const pageExpiresAt = mockPageExpiresAt || (mockPageExpiresAt = now + 119_000);
+    const pageRemaining = Math.max(0, pageExpiresAt - now);
+    const items = [
+      {
+        source: 'tool' as const,
+        id: toolId,
+        title: 'fs_write · 写入演示文件',
+        subject: 'fs_write',
+        sessionId: 's_mock',
+        sessionTitle: '离线演示会话',
+        createdAt: stamp(now - 42_000),
+        expiresAt: null,
+        remainingMs: null,
+        detail: '{"path":"/tmp/lumen-demo.md","bytes":42}',
+        resolve: { allow: call(toolId, 'allow'), deny: call(toolId, 'deny') },
+      },
+      {
+        source: 'page' as const,
+        id: pageId,
+        title: '插件页面动作：示例页面',
+        subject: 'hello:hello_counter',
+        sessionId: 's_mock',
+        sessionTitle: '离线演示会话',
+        createdAt: stamp(pageExpiresAt - 120_000),
+        expiresAt: stamp(pageExpiresAt),
+        remainingMs: pageRemaining,
+        detail: '{"note":"演示条目：拒绝后从表里消失，重新载入页面会再出现"}',
+        resolve: { allow: call(pageId, 'allow'), deny: call(pageId, 'deny') },
+      },
+    ].filter(item => !inboxResolved.has(item.id) && (item.remainingMs == null || item.remainingMs > 0));
+    return {
+      items,
+      counts: {
+        tool: items.filter(item => item.source === 'tool').length,
+        page: items.filter(item => item.source === 'page').length,
+      },
+    };
+  },
+  /** 离线裁决：只把条目记成已处理，下一次 GET 就不再返回它。 */
+  inboxResolve: (call: InboxCall) => {
+    const id = call.body?.id;
+    if (typeof id === 'string' && id) inboxResolved.add(id);
+    return { ok: true, id: typeof id === 'string' ? id : null };
+  },
   /** 统一审批日志：插件授权来自演示状态，工具审批给两条固定样例。 */
   audit: (options: AuditQueryOptions & { limit?: number } = {}): ApprovalAuditEvent[] =>
     filteredAudit(options).slice(0, options.limit ?? 100),

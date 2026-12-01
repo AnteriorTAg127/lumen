@@ -168,7 +168,16 @@
 .audit-inbox-subject { min-width: 0; overflow: hidden; color: var(--body); font-family: var(--mono); font-size: 10.8px; text-overflow: ellipsis; white-space: nowrap; }
 .audit-inbox-session { max-width: 24ch; overflow: hidden; font-family: var(--mono); font-size: 10.8px; text-overflow: ellipsis; white-space: nowrap; }
 .audit-inbox-left { font-variant-numeric: tabular-nums; white-space: nowrap; }
-.audit-inbox-left[data-expired='true'] { color: var(--danger); }
+.audit-inbox-left[data-expired='true'] { color: var(--danger); font-weight: 650; }
+/* 过期行：整行灰掉但保持可读（灰化不靠低透明度），倒计时位置换成原因文案。 */
+.audit-inbox-row[data-expired='true'] { background: color-mix(in oklab, var(--field) 60%, transparent); }
+.audit-inbox-row[data-expired='true'] .audit-inbox-source { color: var(--dim); border-color: var(--line); }
+.audit-inbox-row[data-expired='true'] .audit-inbox-name { color: var(--dim); text-decoration: line-through; text-decoration-color: color-mix(in oklab, currentColor 60%, transparent); }
+.audit-inbox-row[data-expired='true'] .audit-inbox-subject,
+.audit-inbox-row[data-expired='true'] .audit-inbox-session,
+.audit-inbox-row[data-expired='true'] .audit-inbox-detail { color: var(--dim); }
+.audit-inbox-row[data-expired='true'] .audit-inbox-actions .button { cursor: not-allowed; }
+.audit-inbox-notice { margin: 0; color: var(--danger); font-size: 11px; line-height: 1.45; }
 .audit-inbox-detail { margin: 0; overflow: hidden; color: var(--muted); font-family: var(--mono); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
 .audit-inbox-actions { display: flex; flex: none; gap: 6px; }
 .audit-inbox-actions .button { padding: 4px 10px; font-size: 12px; }
