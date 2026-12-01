@@ -1,11 +1,11 @@
-import { ChevronDown, ChevronRight, Download, FileJson, KeyRound, RefreshCw, ScrollText, ShieldCheck, ShieldX, Terminal, Undo2 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { Check, ChevronDown, ChevronRight, Download, FileJson, Inbox, KeyRound, RefreshCw, ScrollText, ShieldCheck, ShieldX, Terminal, Undo2, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from '../../lib/api';
 import { number } from '../../lib/format';
 import type {
   ApprovalAuditAction, ApprovalAuditBucket, ApprovalAuditDay, ApprovalAuditEvent,
-  ApprovalAuditKind, ApprovalAuditRollup,
+  ApprovalAuditKind, ApprovalAuditRollup, InboxItem, InboxResponse,
 } from '../../lib/types';
 import './audit.css';
 
@@ -101,6 +101,138 @@ function Kpi({ label, icon, tone, value, hint }: {
   </article>;
 }
 
+/** 轮询间隔：15 秒。标签页在后台（`document.hidden`）时跳过这一轮，回来立刻补一次。 */
+const INBOX_POLL_MS = 15_000;
+const EMPTY_INBOX: InboxResponse = { items: [], counts: { tool: 0, page: 0 } };
+
+/** 剩余秒数：拉取时刻的 `remainingMs` 减去本地流逝的时间；`null` 表示不自动过期。 */
+function secondsLeft(item: InboxItem, fetchedAt: number, now: number) {
+  if (item.remainingMs == null) return null;
+  return Math.max(0, Math.ceil((item.remainingMs - Math.max(0, now - fetchedAt)) / 1000));
+}
+
+/**
+ * 待确认收件箱：工具审批与插件页面动作汇在一处，允许 / 拒绝都发后端算好的端点。
+ *
+ * 刻意只读：卡片自己不批准任何东西，也不猜端点——`resolve` 里给什么就发什么。
+ * 没人点按钮时只轮询（15 秒一次，后台暂停），账本照旧由用户手动决定。
+ */
+function InboxCard({ onResolved }: { onResolved: () => void }) {
+  const [snapshot, setSnapshot] = useState<{ data: InboxResponse; at: number }>({ data: EMPTY_INBOX, at: 0 });
+  const [now, setNow] = useState(() => Date.now());
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  /** 已因「倒计时归零」补拉过的 id：过期项仍留在列表里，不记账会每秒重拉一次。 */
+  const reloaded = useRef<Set<string>>(new Set());
+
+  const load = useCallback(async () => {
+    try {
+      const data = await api.approvalsInbox();
+      const at = Date.now();
+      setSnapshot({ data, at });
+      setNow(at);
+      setError('');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '读取待确认列表失败');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => { if (!document.hidden) void load(); }, INBOX_POLL_MS);
+    const onVisible = () => { if (!document.hidden) void load(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [load]);
+
+  const counting = snapshot.data.items.some(item => item.remainingMs != null);
+
+  // 只有存在会过期的项时才走秒表：空收件箱、或全是工具审批时不白渲染。
+  useEffect(() => {
+    if (!counting) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [counting]);
+
+  // 归零后补拉一次（每条只补一次），让页面动作按后端事实显示「已失效」。
+  useEffect(() => {
+    if (!snapshot.at) return;
+    const gone = snapshot.data.items.filter(item =>
+      secondsLeft(item, snapshot.at, now) === 0 && !reloaded.current.has(item.id));
+    if (!gone.length) return;
+    for (const item of gone) reloaded.current.add(item.id);
+    void load();
+  }, [snapshot, now, load]);
+
+  const resolve = async (item: InboxItem, approve: boolean) => {
+    setBusy(item.id);
+    setError('');
+    try {
+      // 工具审批靠 body 的 decision 区分；页面动作 confirm 要一次性确认号，cancel 不要 body。
+      const body = item.source === 'tool'
+        ? { decision: approve ? 'allow' : 'deny' }
+        : approve ? { approvalId: item.id, approve: true } : {};
+      await api.inboxResolve(approve ? item.resolve.confirm : item.resolve.deny, body);
+      reloaded.current.delete(item.id);
+      await load();
+      onResolved();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '这条没能处理，刷新后再看一眼');
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const { items, counts } = snapshot.data;
+  return <section className="audit-inbox" role="status" aria-busy={loading} aria-label="待确认收件箱">
+    <header className="audit-inbox-head">
+      <div className="audit-inbox-title">
+        <h2><Inbox size={15}/> 待确认</h2>
+        <small>工具审批与页面动作都在这里；处理完这条就从表里消失，不用跑两个页面找。</small>
+      </div>
+      <div className="audit-inbox-counts">
+        <span className="audit-inbox-pill" data-source="tool">工具审批 <b>{counts.tool}</b></span>
+        <span className="audit-inbox-pill" data-source="page">页面动作 <b>{counts.page}</b></span>
+      </div>
+    </header>
+    {error && <p className="audit-inbox-error">{error}</p>}
+    {items.length ? <ul className="audit-inbox-list">
+      {items.map(item => {
+        const left = secondsLeft(item, snapshot.at, now);
+        const session = item.sessionTitle ?? (item.sessionId ? `${item.sessionId.slice(0, 12)}…` : '—');
+        return <li className="audit-inbox-row" key={`${item.source}:${item.id}`} data-source={item.source}>
+          <div className="audit-inbox-body">
+            <p className="audit-inbox-headline">
+              <span className="audit-inbox-source">{item.source === 'tool' ? '工具' : '页面'}</span>
+              <span className="audit-inbox-name" title={item.title}>{item.title}</span>
+            </p>
+            <p className="audit-inbox-meta">
+              <code className="audit-inbox-subject" title={item.subject}>{item.subject}</code>
+              <span className="audit-inbox-session" title={item.sessionTitle ?? item.sessionId ?? undefined}>{session}</span>
+              <span className="audit-inbox-left" data-expired={left === 0} title={item.expiresAt ?? '这一条不会自动过期'}>
+                {left == null ? '不自动过期' : left > 0 ? `${left} 秒后失效` : '已失效'}
+              </span>
+            </p>
+            {item.detail && <p className="audit-inbox-detail" title={item.detail}>{item.detail}</p>}
+          </div>
+          <div className="audit-inbox-actions">
+            <button type="button" className="button secondary audit-inbox-allow" disabled={busy === item.id}
+              onClick={() => void resolve(item, true)}><Check size={13}/> 允许</button>
+            <button type="button" className="button secondary audit-inbox-deny" disabled={busy === item.id}
+              onClick={() => void resolve(item, false)}><X size={13}/> 拒绝</button>
+          </div>
+        </li>;
+      })}
+    </ul> : <p className="audit-inbox-empty">现在没有等你决定的事。</p>}
+  </section>;
+}
+
 export function AuditPage() {
   const [kind, setKind] = useState<KindFilter>('all');
   const [denyOnly, setDenyOnly] = useState(() => new URLSearchParams(location.search).get('action') === 'deny');
@@ -125,6 +257,24 @@ export function AuditPage() {
   const [exporting, setExporting] = useState(false);
   const [bundleExporting, setBundleExporting] = useState(false);
   const [notice, setNotice] = useState('');
+  const exportRef = useRef<HTMLDivElement | null>(null);
+
+  // 导出菜单：点空白处或按 Escape 收起。以前只能再点一次按钮，菜单会一直挂在那里挡住下面的卡。
+  useEffect(() => {
+    if (!exportOpen) return;
+    const onPointer = (event: MouseEvent) => {
+      if (!exportRef.current?.contains(event.target as Node)) setExportOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setExportOpen(false);
+    };
+    document.addEventListener('mousedown', onPointer);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onPointer);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [exportOpen]);
 
   // 第一页：过滤条件变化或刷新时重取。游标分页只追加，不重建整表。
   useEffect(() => {
@@ -327,7 +477,7 @@ export function AuditPage() {
         <p>工具审批与插件能力授权汇在同一本账里，只追加、不可修改；最多保留最近 5000 条。</p>
       </div>
       <div className="audit-hero-actions">
-        <div className="audit-export">
+        <div className="audit-export" ref={exportRef}>
           <button type="button" className="button secondary audit-export-trigger" aria-haspopup="menu"
             aria-expanded={exportOpen} onClick={() => setExportOpen(open => !open)} disabled={exporting}>
             <Download size={14}/> {exporting ? '导出中…' : '导出'} <ChevronDown size={13}/>
@@ -349,6 +499,8 @@ export function AuditPage() {
       </div>
     </header>
     {notice && <p className="audit-notice" role="status">{notice}</p>}
+
+    <InboxCard onResolved={refresh}/>
 
     <section className="audit-overview" aria-label="审批概览" aria-busy={summaryLoading}>
       <div className="audit-kpis">

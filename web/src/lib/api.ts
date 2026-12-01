@@ -4,7 +4,7 @@ import { readSse } from './sse';
 import type { PluginBundle, PluginImportReport,
   AppSettings, ApprovalAuditEvent, ApprovalAuditPage, ApprovalAuditRollup, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
   ChatBody, ChatEvent, CompactInput, CompactResult, ContextBlock, ContextResult, ContextStatus,
-  DecompressResult, Deleted, DiscoverModelsInput, DiscoverModelsResult, DiscoveredModel, ExportFormat,
+  DecompressResult, Deleted, DiscoverModelsInput, DiscoverModelsResult, DiscoveredModel, ExportFormat, InboxResponse,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
@@ -430,6 +430,16 @@ export const api = {
     () => mock.pluginHookCalls(sessionId, limit),
   ),
   approvals: () => via(() => get<ApprovalRequest[]>('/approvals'), mock.approvals),
+  /**
+   * 待确认收件箱：工具审批 + 插件页面动作合成一张表，只读。
+   *
+   * 每项自带 `resolve.confirm / resolve.deny`（`POST /api/...`），界面照它发请求即可，
+   * 不用在这边重复拼端点。GET 不改状态：过期的页面动作仍留在列表里，`remainingMs` 为 0。
+   */
+  approvalsInbox: () => via(
+    () => get<InboxResponse>('/approvals/inbox'),
+    () => mock.approvalsInbox(),
+  ),
   /** 统一审批日志（工具审批 + 插件授权），倒序、只读；kind 省略表示全部。 */
   audit: (options: { kind?: 'tool' | 'plugin'; sessionId?: string; subject?: string; since?: string; limit?: number } = {}) => via(
     () => get<ApprovalAuditEvent[]>(`/audit${query({ kind: options.kind, sessionId: options.sessionId, subject: options.subject, since: options.since, limit: options.limit })}`),
@@ -454,6 +464,17 @@ export const api = {
     () => mock.auditExport(options, format),
   ),
   decideApproval: (id: string, decision: ApprovalInputDecision) => via(() => post<ApprovalResult>(`/approvals/${segment(id)}`, { decision }), () => mock.decideApproval(id, decision)),
+  /**
+   * 照收件箱给的端点发一次决策：`POST /api/...`，body 由调用方按 `source` 给。
+   *
+   * 工具审批是同一地址换 `decision`，页面动作是 confirm / cancel——端点由后端算好，
+   * 这里只校验方法并去掉 `/api` 前缀；形状不认识就报错，别把请求发到别处去。
+   */
+  inboxResolve: async (endpoint: string, body: Record<string, unknown> = {}) => {
+    const [method, path] = endpoint.trim().split(/\s+/, 2);
+    if (method !== 'POST' || !path?.startsWith(`${base}/`)) throw new Error(`收件箱给了不认识的端点：${endpoint}`);
+    return via(() => post<unknown>(path.slice(base.length), body), () => ({ ok: true }));
+  },
   /** 诊断包：脱敏后的运行态快照（版本 / 表规模 / 插件 / 台账），给用户导出排查用；与本机状态强相关，不进 mock。 */
   diagnostics: () => get<Record<string, unknown>>('/diagnostics'),
   // 技能是磁盘上的 SKILL.md，没有离线副本可回放：这里全部直连后端，不进 mock 分支。

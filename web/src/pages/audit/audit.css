@@ -105,7 +105,12 @@
 .audit-hero-actions { display: flex; align-items: center; gap: 8px; }
 .audit-export { position: relative; }
 .audit-export-trigger { gap: 6px; }
-.audit-export-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 6; display: grid; min-width: 214px; padding: 5px; background: var(--surface); border: 1px solid var(--line); border-radius: 11px; box-shadow: var(--shadow-lg, var(--shadow)); }
+.audit-export { position: relative; }
+/* 桌面：右对齐到触发按钮。窄屏：`.audit-export` 只有按钮那么宽、又被页头排到最左边，
+   右对齐 + 214px 最小宽会把左边缘顶到视口外（实测 390 宽时 left=−90px，文字被切）。
+   所以 ≤620px 改成左对齐并夹住宽度。 */
+.audit-export-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 6; display: grid; min-width: 214px; max-width: calc(100vw - 24px); padding: 5px; background: var(--surface); border: 1px solid var(--line); border-radius: 11px; box-shadow: var(--shadow-lg, var(--shadow)); }
+@media (max-width: 620px) { .audit-export-menu { right: auto; left: 0; } }
 .audit-export-menu button { display: grid; gap: 1px; padding: 8px 10px; color: var(--body); background: transparent; border: 0; border-radius: 8px; font: inherit; font-size: 12.5px; font-weight: 650; text-align: left; cursor: pointer; }
 .audit-export-menu button:hover { background: var(--surface-hover); }
 .audit-export-menu small { color: var(--dim); font-size: 10.5px; font-weight: 400; }
@@ -135,3 +140,43 @@
 .audit-detail-raw { margin: 0; padding: 7px 9px; max-height: 160px; overflow: auto; color: var(--muted); background: var(--surface); border: 1px solid var(--soft-line); border-radius: 7px; font-family: var(--mono); font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
 .audit-chip-deny { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--line); }
 .audit-chip-deny[data-active='true'] { color: var(--danger); background: color-mix(in oklab, var(--danger) 9%, var(--surface)); border-color: color-mix(in oklab, var(--danger) 40%, var(--line)); }
+
+/* 待确认收件箱：概览卡之前的一整条，行内只放「允许 / 拒绝」。 */
+.audit-inbox { display: grid; gap: 8px; min-width: 0; padding: 11px 13px 10px; background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: var(--radius); box-shadow: var(--shadow); }
+.audit-inbox-head { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.audit-inbox-title { min-width: 0; }
+.audit-inbox-title h2 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 13.5px; letter-spacing: -.01em; }
+.audit-inbox-title h2 svg { color: var(--accent); }
+.audit-inbox-title small { display: block; margin-top: 2px; color: var(--dim); font-size: 10.5px; }
+.audit-inbox-counts { display: flex; flex-wrap: wrap; gap: 6px; }
+.audit-inbox-pill { display: inline-flex; align-items: baseline; gap: 5px; padding: 2px 9px; color: var(--muted); background: var(--field); border: 1px solid var(--line); border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.audit-inbox-pill b { color: var(--body); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.audit-inbox-pill[data-source='tool'] b { color: var(--accent); }
+.audit-inbox-pill[data-source='page'] b { color: var(--accent-third); }
+.audit-inbox-error { margin: 0; color: var(--danger); font-size: 12px; }
+.audit-inbox-empty { margin: 0; padding: 12px 2px 6px; color: var(--dim); font-size: 12.5px; }
+.audit-inbox-list { display: grid; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--soft-line); }
+.audit-inbox-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; padding: 8px 2px; border-bottom: 1px solid var(--soft-line); }
+.audit-inbox-row:last-child { padding-bottom: 2px; border-bottom: 0; }
+.audit-inbox-body { display: grid; flex: 1; gap: 3px; min-width: 0; }
+.audit-inbox-headline { display: flex; align-items: center; gap: 7px; min-width: 0; margin: 0; }
+.audit-inbox-source { flex: none; padding: 1px 7px; color: var(--muted); background: var(--field); border: 1px solid var(--line); border-radius: 999px; font-size: 10.5px; font-weight: 650; }
+.audit-inbox-row[data-source='tool'] .audit-inbox-source { color: var(--accent); border-color: color-mix(in oklab, var(--accent) 40%, var(--line)); }
+.audit-inbox-row[data-source='page'] .audit-inbox-source { color: var(--accent-third); border-color: color-mix(in oklab, var(--accent-third) 40%, var(--line)); }
+.audit-inbox-name { min-width: 0; overflow: hidden; font-size: 12.5px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.audit-inbox-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; margin: 0; color: var(--dim); font-size: 11px; }
+.audit-inbox-subject { min-width: 0; overflow: hidden; color: var(--body); font-family: var(--mono); font-size: 10.8px; text-overflow: ellipsis; white-space: nowrap; }
+.audit-inbox-session { max-width: 24ch; overflow: hidden; font-family: var(--mono); font-size: 10.8px; text-overflow: ellipsis; white-space: nowrap; }
+.audit-inbox-left { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.audit-inbox-left[data-expired='true'] { color: var(--danger); }
+.audit-inbox-detail { margin: 0; overflow: hidden; color: var(--muted); font-family: var(--mono); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
+.audit-inbox-actions { display: flex; flex: none; gap: 6px; }
+.audit-inbox-actions .button { padding: 4px 10px; font-size: 12px; }
+.audit-inbox-allow { color: var(--green); }
+.audit-inbox-deny { color: var(--danger); }
+
+@media (max-width: 560px) {
+  .audit-inbox-row { align-items: flex-start; flex-wrap: wrap; }
+  .audit-inbox-actions { width: 100%; justify-content: flex-end; }
+  .audit-inbox-session { max-width: 100%; }
+}
