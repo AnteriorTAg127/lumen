@@ -414,3 +414,19 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 | 不做的事 | 服务端全文搜索、给聚合页返回 `total`、未知插件 404、远程 `--fix`（要写被独占的数据目录） | 记为设计边界 |
 
 基线：`cargo test --workspace` **759 passed**、release smoke **379 项**、release e2e **355 项 / 36 页**、openapi **220 ops / 180 paths**。
+
+## 三十一、0.59.0 真机回看（不是只有单元测试绿）
+
+用户反复要求「回去看看我每一个输入是什么，以及你是否已经做完了」。这一节是对**正在跑的 7787（0.59.0）**做一次真实回路，而不是读代码。
+
+| 动作 | 命令 / 观测 | 结果 |
+| --- | --- | --- |
+| 真实上游一轮 | `POST /api/sessions/s_d923d6af…/messages`（provider `prov_673cccce7c87414b822d081f218aad64`） | **上游侧 503**：`订阅路由候选被熔断保护拦截 … 商家近期连续失败`（request_id `202612011035511016…`）。三条重试同一结果 |
+| 错误面是否诚实 | `GET /api/sessions/s_d923d6af…/messages` | assistant 消息 `status: "error"`、`parts: []`、`error` 是上游原文（含 request_id），**没有**伪造一段助手文本；会话 stats `requests: 0`（失败不计费） |
+| mock 回路（工具调用） | 同一会话带 `providerId: prov_mock` 发「用 time_now 看现在几点」 | tool 消息 `[time_now 结果] 当前时间：2026-12-01 18:44:53（星期二，UTC+08:00）…`，随后 assistant 复述结果 |
+| 缓存命中 | 该轮 `usage` 事件 | `promptTokens 5349 / cachedTokens 5225` → **97.7%**；`tokensPerSec 357.0`；第二轮累计 `promptTokens 10904 / cachedTokens 5225` |
+| 审计与插件页动作 | `GET /api/audit?limit=3` | 第一条 `kind: tool`、`subject: "hello:hello_greet"`、`note: "插件页面动作：overview"`、`metaView.pluginId: "hello"`、`metaView.source: "page"` |
+
+结论：**上游不可用不等于系统不能用**——责任边界被如实呈现（谁的错、什么码、能不能重试），而本地回路（工具 → 消息 → 用量 → 审计）是通的。
+
+同时这一轮暴露一个值得记下的运维事实：a6 的「订阅路由熔断」是**平台侧**的冷却，重试间隔 45 秒连续三次都没恢复。它不属于我们的重试/熔断逻辑（我们的熔断只在「同一模型连续失败 3 次」时按 30 秒冷却，且错误文案会写「已熔断」），所以不要把它误判成自家 bug。
