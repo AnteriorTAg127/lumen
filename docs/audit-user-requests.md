@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.73.0-j50`，`cargo test --workspace` 847 passed、smoke 492 项、e2e 504 项（45 页），
+版本基线：`v0.74.0-k51`，`cargo test --workspace` 853 passed、smoke 497 项、e2e 523 项（46 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -738,3 +738,28 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 - **验收**：`cargo test --workspace` **847 passed**（+3 撤销/排序口径改写、+3 会话引用体检、+3 预设计数）、
   release smoke **492/492**、release e2e **504/504 @ 45 页**、openapi **233 ops / 190 paths**、
   clippy `-D warnings` 与 `fmt` 全绿；release 47,230,264 B；7787 已重启为 0.73.0。
+
+## 四十六、0.74.0 的复核（预设把技能一起带走）
+
+上一轮刚量出 `sessions.skill-missing` 这条体检，这一轮直接把它的根因收掉：**白名单只存名字，
+名字离开这台机器就是悬空指针**。
+
+- **新格式 `lumen-preset/2`**：`GET /api/presets/{id}/export?withSkills=1` 在文件里多一个
+  `skills: [{name, content}]`（`SKILL.md` **原文**，走 `read_raw` 而不是解析后的 `body` ——
+  拼不回原文件的导出没有意义）；导出端找不到的名字进 `skillsOmitted`，**没有缺失就不出现这个键**，
+  不让一个坏目录把整份配方变成 500。不带参数时 `/1` 的输出逐字节不变（有测试对比两次 GET 的正文）。
+- **导入先技能、后预设**：`skillConflict` 三值 `rename`（缺省，试 `名字-2`…`名字-21`）/`skip`/
+  `overwrite`；改名或跳过后 `preset.skills` **写回实际落地的名字**——只做一半就等于把
+  `skill-missing` 从「导入前」搬到「导入后」。包里白名单外的条目与包内重名只计数
+  （`skills.ignored`），不报错也不落地。
+- **不回滚技能**：预设建失败（重名 409、校验 400）时不删刚写的技能。技能写入是幂等的独立资源，
+  为一次失败的导入删掉用户原有技能更糟；反过来，重名 409 的判断被挪到**写技能之前**，
+  注定失败的导入不在磁盘上留东西。校验顺序也因此变成「技能非法 400」先于「预设重名 409」。
+- **界面**：预设带技能时，行内「导出」先弹一个自写的小浮层（勾选框默认勾上「连同 N 项技能一起导出」），
+  空白名单维持一键直下；导入固定 `skillConflict: 'rename'`（分享过来先能用），结果 notice 里补
+  「与 N 项技能（M 项重命名）」——后端 notice 只讲预设名，条数由前端按 `skills` 对象拼。
+- **两处契约补正**（我做的）：`PresetImported.skills` 补上第六个计数 `ignored`；演示模式补齐与后端
+  同构的校验（技能名规则、正文非空 400、白名单外/重复只计数），否则离线演示会「导入成功但技能缺正文」。
+- **验收**：`cargo test --workspace` **853 passed**（+6 `preset_bundle`）、release smoke **497/497**、
+  release e2e **523/523 @ 46 页**（新增「设置页·预设导出连技能」15 条）、openapi **233 ops / 190 paths**、
+  clippy `-D warnings` 与 `fmt` 全绿；release 47,292,856 B；7787 已重启为 0.74.0。

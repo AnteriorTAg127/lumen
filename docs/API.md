@@ -644,8 +644,27 @@ body 可以多带一个 `presetId`：服务端先建会话，再走**与 `POST /
 { "preset": { "id": "pres_...", "name": "深度研究 副本 2" }, "notice": "已复制为「深度研究 副本 2」" }
 ```
 
-**导出** —— `{"format":"lumen-preset/1","exportedAt":"2026-12-02T09:00:00Z","preset":{…}}`。
-`preset` 里只有可搬运的配方字段，**没有 `id` / `createdAt` / `updatedAt`**。响应头：
+**导出** —— 默认 `{"format":"lumen-preset/1","exportedAt":"2026-12-02T09:00:00Z","preset":{…}}`。
+`preset` 里只有可搬运的配方字段，**没有 `id` / `createdAt` / `updatedAt`**。
+
+查询参数 `withSkills`（只有 `1` / `true` 生效，大小写不敏感，其余值一律当没传）→ 升到 `lumen-preset/2`，
+把技能正文一起带走。不带它时输出与 `lumen-preset/1` **逐字节一致**：
+
+```json
+{
+  "format": "lumen-preset/2",
+  "exportedAt": "2026-12-02T09:00:00Z",
+  "preset": { "name": "深度研究", "skills": ["alpha-one", "ghost"], "…": "…" },
+  "skills": [{ "name": "alpha-one", "content": "---\nname: \"alpha-one\"\n---\n## 步骤\n1. 照做。\n" }],
+  "skillsOmitted": ["ghost"]
+}
+```
+
+- `skills` 按 `preset.skills` 的顺序排，只收**确实存在**的技能；`content` 是 `SKILL.md` 的原文（含 frontmatter），可以直接再导入。
+- 名字还在白名单里、但技能目录没了或读不出来 → 进 `skillsOmitted`；**没有缺失时这个键整个不出现**（前端按「键存在与否」判断，不要看空数组）。
+- 白名单仍然留在 `preset.skills` 里不动——导出只加正文，不改配方本身。
+
+响应头：
 
 ```
 content-type: application/json; charset=utf-8
@@ -654,14 +673,53 @@ content-disposition: attachment; filename="lumen-preset-<slug>.json"
 
 `slug` 取名字里的 ASCII 字母数字（`深度研究 v2` → `v2`），一个都取不到就用 `preset`。
 
-**导入** —— `format` 必须等于 `lumen-preset/1`，否则 400 `不认识的预设格式：X（期望 lumen-preset/1）`。
+**导入** —— `format` 只认 `lumen-preset/1` 与 `lumen-preset/2`，否则 400 `不认识的预设格式：X（期望 lumen-preset/1 或 lumen-preset/2）`。
 `preset` 会**整份重新校验**（名字 1..=40 字符、`temperature` 0..=2、`topP` 0..=1、`maxTokens` 1..=200000、`allowedTools` 去重后 ≤64、`workspaceDir` 绝对路径、枚举取值），非法时 400 且消息点名是哪个字段。请求里的 `id` / `createdAt` / `updatedAt` 读到时忽略；新 id 由服务端生成。
 
 重名时：`renameOnConflict: true` → 按复制的编号规则改名，响应 `renamed: true`；否则（缺省 `false`）→ 409。
 
 ```json
-{ "preset": { "id": "pres_...", "name": "深度研究 副本" }, "notice": "已导入为「深度研究 副本」", "renamed": true }
+{
+  "preset": { "id": "pres_...", "name": "深度研究 副本" },
+  "notice": "已导入为「深度研究 副本」",
+  "renamed": true,
+  "skills": { "imported": 1, "renamed": 1, "skipped": 0, "overwritten": 0, "ignored": 1, "names": ["alpha-one-2", "fresh"] }
+}
 ```
+
+`skills` 这个对象 `/1` 与 `/2` 都给（`/1` 恒为全 0、`names: []`），前端不必按格式分叉。
+
+#### 连同技能一起走（`lumen-preset/2`）
+
+预设的 `skills` 只是一串名字，跨机搬过去就是一堆「名字还在、技能没了」（`GET /api/doctor` 的 `sessions.skill-missing` 报的就是这个）。`/2` 把「名字」升级成「名字 + `SKILL.md` 正文」，导入时连正文一起落盘。
+
+请求体在 `/1` 的基础上多两个字段：
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `skills` | `SkillBundle[]` | 否 | `[]` | `{"name": "...", "content": "<SKILL.md 原文>"}`；`/1` 里即使出现也不读（旧格式语义就是只搬名字） |
+| `skillConflict` | string | 否 | `rename` | 同名技能已存在时：`rename` / `skip` / `overwrite`；其它值 400 |
+
+三条策略的差别：
+
+- `rename` —— 用 `名字-2`、`名字-3`… 找空位（试 20 个编号，全被占则 **409** 并点名是哪个技能）。
+- `skip` —— 保留本机已有的，跳过包里这条（正文不动）。
+- `overwrite` —— 用包里的正文覆盖本机的同名技能。
+
+**落地顺序**：先写技能、再建预设。预设建失败（重名且 `renameOnConflict: false` 等）时**不回滚**已写的技能——技能是幂等的独立资源，同一个包再导一次就好；为了一次失败的导入删掉用户原有的技能更糟。撞名 409 的判断在写技能**之前**做，所以「注定失败的导入」不会留下技能。
+
+★ 改名/跳过之后，`preset.skills` 会被改成**实际落地的名字**（`overwrite` 保持原名），否则导入完立刻出现 `skill-missing`。响应里的 `skills.names` 就是这份最终名单（顺序同 `preset.skills`）。
+
+校验（任一不成立都 400，消息里点名是哪个技能）：
+
+- 技能名不合法（同 `^[a-z0-9][a-z0-9_-]{0,63}$`，逐项 trim）；
+- `content` 为空（全空白也算空）；
+- 单个 `content` 超过 **256 KiB**；
+- 白名单内技能的正文总量超过 **4 MiB**。
+
+包里 `name` 不在 `preset.skills` 白名单里的条目**不落地**，计入 `skills.ignored`（同一份包里同名重复出现也只认第一条，其余同样算 `ignored`）——不写盘、只报数。
+
+`skills` 对象各计数：`imported`（新写入）、`renamed`（改名后写入）、`skipped`（`skip` 时保留本机未写入）、`overwritten`（`overwrite` 覆盖写入）、`ignored`（未落地的多余条目）、`names`（预设最终引用的技能名）。
 
 
 ### Sessions、todos、export
