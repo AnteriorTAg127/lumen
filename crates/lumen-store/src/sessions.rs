@@ -4,6 +4,13 @@ use rusqlite::{params, OptionalExtension, Row};
 
 use crate::db::{bool_to_i64, from_json, i64_to_bool, json, Store};
 
+/// 一条会话的「引用视图」：只有 `id` 与 `meta`（见 [`Store::list_session_refs`]）。
+#[derive(Debug, Clone)]
+pub struct SessionRefs {
+    pub id: String,
+    pub meta: serde_json::Value,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SessionFilter {
     pub include_archived: bool,
@@ -141,6 +148,39 @@ impl Store {
             let mut out = Vec::new();
             for r in rows {
                 out.push(r.map_err(crate::db::db_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 整张 `sessions` 表的「引用视图」：只要 `id` 与 `meta`，不碰消息、不算
+    /// `last_message_preview`、不分页。
+    ///
+    /// 给体检（`lumen doctor` 的会话引用检查）用：那两项要的是「全库有没有人还引用着
+    /// 一个已经不在的预设 / 技能」，`list_sessions` 的 500 条上限会把万级会话截断，
+    /// 也不能拿来当「列一列」用。这里一条 `SELECT` 读完，**含归档会话与队友内部会话**
+    /// ——归档只是侧栏不显示，引用仍然在库里；内部会话同理。
+    ///
+    /// 顺序按 `id` 升序，保证同一份库每次得到同一个序列（`--watch` 的 diff 靠它）。
+    pub async fn list_session_refs(&self) -> Result<Vec<SessionRefs>> {
+        self.call(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT id, meta FROM sessions ORDER BY id ASC")
+                .map_err(crate::db::db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let id: String = row.get(0)?;
+                    let meta: String = row.get(1)?;
+                    Ok(SessionRefs {
+                        id,
+                        meta: from_json(&meta),
+                    })
+                })
+                .map_err(crate::db::db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(crate::db::db_err)?);
             }
             Ok(out)
         })

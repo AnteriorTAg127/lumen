@@ -1,4 +1,4 @@
-//! 体检：`GET /api/doctor` 与 `lumen doctor [--json]` 共用的十项检查。
+//! 体检：`GET /api/doctor` 与 `lumen doctor [--json]` 共用的十二项检查。
 //!
 //! 与诊断包（[`super::diagnostics`]）的分工：诊断包是「一大坨状态」，给人贴工单；
 //! 体检是**一组检查项**，每项一句结论 + 一句该怎么办。两者都不写数据目录。
@@ -19,10 +19,11 @@
 //! `--fix` 是第三条路（见 [`apply_fixes`]）：**只做三件安全动作**——建
 //! `<data>/exports/`、清掉超过 1 小时的 `plugin-config/**/*.tmp`、用
 //! `prune_plugin_stats_daily(90)` 修剪按天台账。三个动作互相独立，一个失败只记一条
-//! `failed`，不影响另外两个。做完**不重跑检查**：报告里的十项仍是修复前那一刻的状态
+//! `failed`，不影响另外两个。做完**不重跑检查**：报告里的十二项仍是修复前那一刻的状态
 //! （否则看起来像「修好了」，而事实是下一轮体检才知道）。`--dry-run` 只报计划，
 //! 一个字节都不改。`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -32,10 +33,10 @@ use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use lumen_core::config::AppConfig;
-use lumen_core::models::{AppSettings, PluginInfo, Provider, ProviderKind};
+use lumen_core::models::{AgentPreset, AppSettings, PluginInfo, Provider, ProviderKind};
 use lumen_plugins::grants::declared_of;
 use lumen_plugins::registry::dependency_graph;
-use lumen_store::Store;
+use lumen_store::{SessionRefs, Store};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -43,7 +44,7 @@ use crate::error::IntoApi;
 use crate::{plugins_bridge, ApiResult, AppState, VERSION};
 
 /// 检查项 id，顺序即输出顺序。**这是对外契约**，改名 = 破坏兼容。
-pub const CHECK_IDS: [&str; 10] = [
+pub const CHECK_IDS: [&str; 12] = [
     "data-dir",
     "instance-lock",
     "database",
@@ -54,6 +55,8 @@ pub const CHECK_IDS: [&str; 10] = [
     "disk",
     "backup",
     "upgrade",
+    "sessions.preset-missing",
+    "sessions.skill-missing",
 ];
 
 /// 实例锁文件名（与 `crates/lumen-server/src/instance.rs` 的 `LOCK_FILE` 同一个）。
@@ -75,6 +78,10 @@ const WAL_WARN_BYTES: u64 = 256 * 1024 * 1024;
 const BACKUP_MAX_AGE_DAYS: i64 = 7;
 /// 导出目录名：dataDir 下的 `exports/`。
 const EXPORTS_DIR: &str = "exports";
+/// 技能目录名：dataDir 下的 `skills/<name>/SKILL.md`。
+const SKILLS_DIR: &str = "skills";
+/// 技能主文件名（与 `crates/lumen-store/src/skills.rs` 的 `SKILL_FILE` 同一个）。
+const SKILL_FILE: &str = "SKILL.md";
 /// 插件配置目录名：`--fix` 只清它下面的 `.tmp`。
 const PLUGIN_CONFIG_DIR: &str = "plugin-config";
 /// 临时文件后缀（原子写的残留）。
@@ -88,9 +95,22 @@ const STATS_KEEP_DAYS: i64 = lumen_store::PLUGIN_STATS_RETAIN_DAYS;
 /// `--fix` 的动作 id，顺序即输出顺序。和 [`CHECK_IDS`] 一样是对外契约。
 pub const FIX_IDS: [&str; 3] = ["backup-dir", "tmp-cleanup", "prune-stats"];
 
+/// **只报告、`--fix` 不动**的检查项（`Check::fixable == false` 的那几项）。
+///
+/// 目前只有两项会话引用体检。为什么不动：这两项一旦"修"，改的就是会话本身
+/// （清 `meta.presetId`、从 `meta.skills` 里删名字、甚至删会话），而会话是用户的
+/// 内容，删改不可逆；体检只负责把不一致摆出来，怎么修由人决定。
+pub const MANUAL_CHECK_IDS: [&str; 2] = ["sessions.preset-missing", "sessions.skill-missing"];
+
+/// 会话引用体检的等级阈值：1~4 个会话 → `Warn`，5 个及以上 → `Fail`。
+///
+/// 一个会话的引用断了只是那一个会话"套不回原样"；攒到 5 个说明是批量事故
+/// （整批导入丢了预设目录），这时候得当坏消息报。
+const SESSION_REF_WARN_MAX: usize = 4;
+
 /// `--fix` 报告里那句必须写清的话：修完不重跑检查。
 pub const FIXES_NOTE: &str =
-    "修复在十项检查之后执行，且做完不重跑检查：上面十项仍是修复前那一刻的状态，下一轮体检才知道修好没有。";
+    "修复在十二项检查之后执行，且做完不重跑检查：上面十二项仍是修复前那一刻的状态，下一轮体检才知道修好没有。";
 
 /// 检查项的等级。序列化成 `ok` / `warn` / `fail`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -131,6 +151,9 @@ pub struct Check {
     pub hint: String,
     /// 机器可读的补充事实（计数、字节数、id 列表，最多 [`TOP_N`] 条）。
     pub facts: Value,
+    /// 这一项的偏差 `--fix` 能不能碰：`false` = **只报告**，`--fix` 只打一行
+    /// `跳过（需人工确认）：<id>`，一个字节都不改。见 [`MANUAL_CHECK_IDS`]。
+    pub fixable: bool,
 }
 
 /// 汇总：三项相加一定等于 `checks.len()`。
@@ -149,7 +172,7 @@ pub struct Summary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
-    /// 十项检查，顺序同 [`CHECK_IDS`]。
+    /// 十二项检查，顺序同 [`CHECK_IDS`]。
     pub checks: Vec<Check>,
     /// 按等级计数。
     pub summary: Summary,
@@ -219,12 +242,12 @@ async fn doctor(State(state): State<Arc<AppState>>) -> ApiResult<Json<Report>> {
     Ok(Json(report(&state.store, &state.config, &plugins).await))
 }
 
-/// 跑一遍十项检查。路由与 `lumen doctor` 都走这里，判定只有一份。
+/// 跑一遍十二项检查。路由与 `lumen doctor` 都走这里，判定只有一份。
 pub async fn report(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -> Report {
     finish(run_checks(store, config, plugins).await)
 }
 
-/// `lumen doctor --fix` 的报告：先跑十项检查（**修复前**那一刻的状态），再执行三类
+/// `lumen doctor --fix` 的报告：先跑十二项检查（**修复前**那一刻的状态），再执行三类
 /// 安全动作，把结果挂到 `fixes` 上。检查**不会**在修复之后重跑——见 [`FIXES_NOTE`]。
 ///
 /// `dry_run` 只报计划，一个字节都不改（三个动作在 dry-run 下都不可能返回 `done`）。
@@ -250,6 +273,14 @@ async fn run_checks(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -
     let settings = store.app_settings().await.map_err(|err| err.to_string());
     let providers = store.list_providers().await.map_err(|err| err.to_string());
     let http = http_grants(store, plugins).await;
+    // 会话引用体检：**一次体检只读一次 `sessions` 表、一次 `agent_presets` 表**。
+    // 不做 N 次 `get_preset`，也不复用 `list_sessions`（它有 500 条上限，万级会话会被截断）。
+    // 技能是否还在用 `<data>/skills/<name>/SKILL.md` 的 `is_file()` 判，按名字缓存。
+    let session_refs = store
+        .list_session_refs()
+        .await
+        .map_err(|err| err.to_string());
+    let presets = store.list_presets().await.map_err(|err| err.to_string());
 
     let checks = vec![
         data_dir_check(config),
@@ -262,6 +293,8 @@ async fn run_checks(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -
         disk_check(config),
         backup_check(config),
         upgrade_check(&settings),
+        sessions_preset_check(session_refs.as_deref(), presets.as_deref()),
+        sessions_skill_check(config, session_refs.as_deref()),
     ];
     debug_assert!(
         checks.iter().map(|item| item.id).eq(CHECK_IDS),
@@ -1685,6 +1718,293 @@ fn stats_cutoff(keep_days: i64) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// 11) sessions.preset-missing / 12) sessions.skill-missing：会话侧的外部引用
+// ---------------------------------------------------------------------------
+//
+// 会话上挂着两处「指向别处」的引用：`meta.presetId`（套用过的预设）与
+// `meta.skills`（技能白名单）。预设表 `agent_presets` 与磁盘 `<data>/skills/<name>/
+// SKILL.md` 都可能先没了（预设被删、数据目录换了、导入时丢了技能），会话这边还留着
+// 一个指不着的 id。这两项就是把这种不一致摆出来。
+//
+// 三条自己定的规矩：
+//
+// 1. **只报告，不自动修**（[`MANUAL_CHECK_IDS`]）：删/改会话是破坏性的，体检不碰。
+// 2. **一次一条 `SELECT`**：`Store::list_session_refs` 读完整张表，`list_presets` 读
+//    完整张预设表；后面全是内存里的分组，几千条会话也是毫秒级。
+// 3. **计数按会话**（1~4 个 → warn，≥5 → fail），**展示按目标聚合**（`名字（几个会话）`）。
+
+/// 一个「被引用、但目标已经不在了」的东西，按目标聚合后的展示单位。
+struct RefGroup {
+    /// 聚合键：预设 `id` / 技能目录名。
+    key: String,
+    /// 展示名：`meta.presetName`（没有就用 id）/ 技能名本身。
+    label: String,
+    /// 有几个会话引用它。
+    sessions: usize,
+}
+
+/// 从 `meta` 里取预设引用：`meta.presetId` 非空才算一次引用；
+/// 展示名优先 `meta.presetName`（老会话没有就退回 id）。
+fn preset_ref(meta: &Value) -> Option<(String, Option<String>)> {
+    let id = meta.get("presetId")?.as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let name = meta
+        .get("presetName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    Some((id.to_string(), name))
+}
+
+/// `meta.skills` 里的名字：只认字符串元素（`meta` 不是对象、`skills` 不是数组、
+/// 元素不是字符串——一律当没写，不猜、不报错）。
+fn skill_refs(meta: &Value) -> Vec<String> {
+    let Some(items) = meta.get("skills").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|name| name.trim().to_string())
+        .collect()
+}
+
+/// 技能还在不在：名字合法 **且** `<data>/skills/<name>/SKILL.md` 是个文件。
+/// 同一个名字在几个会话里重复出现只 stat 一次。
+fn skill_present(root: &Path, name: &str, cache: &mut HashMap<String, bool>) -> bool {
+    if let Some(hit) = cache.get(name) {
+        return *hit;
+    }
+    let present =
+        lumen_store::SkillStore::is_valid_name(name) && root.join(name).join(SKILL_FILE).is_file();
+    cache.insert(name.to_string(), present);
+    present
+}
+
+/// 按「引用数降序 → 名字升序 → key 升序」排，保证同一份库每次渲染同一句。
+fn sort_ref_groups(items: &mut [RefGroup]) {
+    items.sort_by(|a, b| {
+        b.sessions
+            .cmp(&a.sessions)
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+}
+
+/// `深度研究（2）、临时（1）`；同名不同 id 时补 `·` + id 尾 6 位兜底区分。
+fn ref_list(items: &[RefGroup]) -> String {
+    let mut same: HashMap<&str, usize> = HashMap::new();
+    for item in items {
+        *same.entry(item.label.as_str()).or_default() += 1;
+    }
+    let shown: Vec<String> = items
+        .iter()
+        .take(TOP_N)
+        .map(|item| {
+            if same.get(item.label.as_str()).copied().unwrap_or(0) > 1 {
+                format!("{}·{}（{}）", item.label, id_tail(&item.key), item.sessions)
+            } else {
+                format!("{}（{}）", item.label, item.sessions)
+            }
+        })
+        .collect();
+    let mut out = shown.join("、");
+    if items.len() > TOP_N {
+        out.push_str(&format!("等 {} 个", items.len()));
+    }
+    out
+}
+
+/// id 尾 6 位（`pres_ab12cd` → `ab12cd`）；短于 6 位就整串。
+fn id_tail(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    let start = chars.len().saturating_sub(6);
+    chars[start..].iter().collect()
+}
+
+fn ref_level(missing_sessions: usize) -> Level {
+    if missing_sessions > SESSION_REF_WARN_MAX {
+        Level::Fail
+    } else {
+        Level::Warn
+    }
+}
+
+/// `sessions.preset-missing`：会话的 `meta.presetId` 在 `agent_presets` 里查不到。
+fn sessions_preset_check(
+    refs: Result<&[SessionRefs], &String>,
+    presets: Result<&[AgentPreset], &String>,
+) -> Check {
+    const ID: &str = "sessions.preset-missing";
+    const TITLE: &str = "会话引用的预设";
+    let refs = match refs {
+        Ok(refs) => refs,
+        Err(err) => return read_fail(ID, TITLE, "会话表", err),
+    };
+    let presets = match presets {
+        Ok(presets) => presets,
+        Err(err) => return read_fail(ID, TITLE, "预设表", err),
+    };
+
+    let alive: HashSet<&str> = presets.iter().map(|preset| preset.id.as_str()).collect();
+    let mut groups: HashMap<String, RefGroup> = HashMap::new();
+    let mut missing = 0usize;
+    for session in refs {
+        let Some((id, name)) = preset_ref(&session.meta) else {
+            continue;
+        };
+        if alive.contains(id.as_str()) {
+            continue;
+        }
+        missing += 1;
+        // 同一个 id 在不同会话里可能带着不同的 `presetName`（中间改过名）：
+        // 采第一个非空的，剩下的只加计数。
+        groups
+            .entry(id.clone())
+            .or_insert_with(|| RefGroup {
+                key: id,
+                label: clip(name.as_deref().unwrap_or_default()),
+                sessions: 0,
+            })
+            .sessions += 1;
+    }
+
+    let mut items: Vec<RefGroup> = groups.into_values().collect();
+    // 老会话可能没写 `meta.presetName`：展示名退回 id。
+    for item in &mut items {
+        if item.label.is_empty() {
+            item.label = item.key.clone();
+        }
+    }
+    sort_ref_groups(&mut items);
+    let facts = ref_facts(refs.len(), missing, &items, "presets");
+
+    if items.is_empty() {
+        return check(
+            ID,
+            Level::Ok,
+            TITLE,
+            format!("{} 个会话的 meta.presetId 都能在预设表里查到", refs.len()),
+            "没有悬空的预设引用，不用做什么。",
+            facts,
+        );
+    }
+
+    check(
+        ID,
+        ref_level(missing),
+        TITLE,
+        format!("{} 个会话引用了已删除的预设：{}", missing, ref_list(&items)),
+        "预设被删 / 导入时丢了：要么用同名重建它，要么就让这条会话少掉「套过哪个预设」这段历史。\
+         体检只把不一致摆出来，**不改会话**——改哪边由你定。",
+        facts,
+    )
+}
+
+/// `sessions.skill-missing`：会话的 `meta.skills` 里有磁盘上不存在的技能
+/// （目录或 `SKILL.md` 没了，或名字本身不合法）。
+fn sessions_skill_check(config: &AppConfig, refs: Result<&[SessionRefs], &String>) -> Check {
+    const ID: &str = "sessions.skill-missing";
+    const TITLE: &str = "会话引用的技能";
+    let refs = match refs {
+        Ok(refs) => refs,
+        Err(err) => return read_fail(ID, TITLE, "会话表", err),
+    };
+    let root = config.data_dir.join(SKILLS_DIR);
+
+    let mut cache: HashMap<String, bool> = HashMap::new();
+    let mut groups: HashMap<String, RefGroup> = HashMap::new();
+    let mut missing = 0usize;
+    for session in refs {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut broken = false;
+        for name in skill_refs(&session.meta) {
+            if !seen.insert(name.clone()) {
+                // 同一个会话里写了两次同名技能：只算一次引用。
+                continue;
+            }
+            if skill_present(&root, &name, &mut cache) {
+                continue;
+            }
+            broken = true;
+            let label = if name.is_empty() {
+                "（空名字）".to_string()
+            } else {
+                clip(&name)
+            };
+            groups
+                .entry(name.clone())
+                .or_insert_with(|| RefGroup {
+                    key: name,
+                    label,
+                    sessions: 0,
+                })
+                .sessions += 1;
+        }
+        if broken {
+            missing += 1;
+        }
+    }
+
+    let mut items: Vec<RefGroup> = groups.into_values().collect();
+    sort_ref_groups(&mut items);
+    let facts = ref_facts(refs.len(), missing, &items, "skills");
+
+    if items.is_empty() {
+        return check(
+            ID,
+            Level::Ok,
+            TITLE,
+            format!(
+                "{} 个会话的 meta.skills 都能在 {} 下找到",
+                refs.len(),
+                SKILLS_DIR
+            ),
+            "没有悬空的技能引用，不用做什么。",
+            facts,
+        );
+    }
+
+    check(
+        ID,
+        ref_level(missing),
+        TITLE,
+        format!("{} 个会话引用了已删除的技能：{}", missing, ref_list(&items)),
+        "把技能放回 `<dataDir>/skills/<name>/SKILL.md`（`lumen skills` 能看/导入），\
+         或用 `PATCH /api/sessions/<id>` 的 `skills` 字段重写白名单去掉它。\
+         体检查出不一致但**不改会话**。",
+        facts,
+    )
+}
+
+/// 两项共用的 `facts`：会话总数、悬空引用的会话数、前 [`TOP_N`] 个目标。
+fn ref_facts(sessions: usize, missing: usize, items: &[RefGroup], key: &str) -> Value {
+    let listed: Vec<Value> = items
+        .iter()
+        .take(TOP_N)
+        .map(|item| {
+            json!({
+                "id": item.key,
+                "name": item.label,
+                "sessions": item.sessions,
+            })
+        })
+        .collect();
+    let mut facts = json!({
+        "sessions": sessions,
+        "missingSessions": missing,
+        "groups": items.len(),
+    });
+    if let Some(object) = facts.as_object_mut() {
+        object.insert(key.to_string(), Value::Array(listed));
+    }
+    facts
+}
+
+// ---------------------------------------------------------------------------
 // 小工具
 // ---------------------------------------------------------------------------
 
@@ -1703,6 +2023,7 @@ fn check(
         detail,
         hint: hint.into(),
         facts,
+        fixable: !MANUAL_CHECK_IDS.contains(&id),
     }
 }
 

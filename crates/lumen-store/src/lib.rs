@@ -12,6 +12,7 @@ mod migrate_v10;
 mod migrate_v11;
 mod migrate_v12;
 mod migrate_v13;
+mod migrate_v14;
 mod migrate_v2;
 mod migrate_v3;
 mod migrate_v4;
@@ -76,7 +77,7 @@ pub use presets::{
     PRESET_SKILLS_MAX,
 };
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
-pub use sessions::{auto_title, SessionFilter};
+pub use sessions::{auto_title, SessionFilter, SessionRefs};
 pub use skills::{Skill, SkillStore, SkillSummary};
 pub use traces::TraceFilter;
 

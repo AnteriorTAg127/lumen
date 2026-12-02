@@ -10,7 +10,7 @@
 //!
 //! `--fix` 打开 [`lumen_api::routes::doctor::report_with_fixes`]：**只做三件安全动作**
 //! （建 `<data>/exports/`、清超龄 `.tmp`、修剪 90 天前的按天台账），做完**不重跑检查**
-//! ——报告里的十项仍是修复前那一刻的状态。`--dry-run` 只打印计划，一个字节都不改。
+//! ——报告里的十二项仍是修复前那一刻的状态。`--dry-run` 只打印计划，一个字节都不改。
 //!
 //! # 两种读法：本机库 / 远程宿主
 //!
@@ -104,7 +104,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use lumen_api::routes::doctor::{self, Check, Fix, FixLevel, Level, Report, Summary};
+use lumen_api::routes::doctor::{self, Check, FixLevel, Level, Report, Summary};
 use lumen_core::config::AppConfig;
 use lumen_store::Store;
 use serde_json::{json, Value};
@@ -1478,6 +1478,12 @@ fn parse_report(body: &str) -> Result<Report, String> {
             detail: require_str(item, "detail", &format!("checks[{index}].detail"))?,
             hint: require_str(item, "hint", &format!("checks[{index}].hint"))?,
             facts: item.get("facts").cloned().unwrap_or(Value::Null),
+            // 0.73.0 之前没有这个键：老服务端回的报告按「只报告」处理更安全，
+            // 反正远程这条路 `--fix` 也进不来（两者互斥）。
+            fixable: item
+                .get("fixable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         });
     }
 
@@ -1568,7 +1574,7 @@ fn describe_error(err: &reqwest::Error) -> String {
 
 /// 人读表。`source` 是第二行 `来源：` 后面那半句——本机是数据目录，远程是宿主地址。
 ///
-/// 两行头 + 十项 + 合计（+ `--fix` 那段），与 0.58 的版式逐字一致，只多了 `来源：`。
+/// 两行头 + 十二项 + 合计（+ `--fix` 那段），与 0.58 的版式逐字一致，只多了 `来源：`。
 fn render(report: &Report, source: &str) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -1592,8 +1598,8 @@ fn render(report: &Report, source: &str) -> String {
         verdict(report)
     ));
 
-    if let Some(fixes) = &report.fixes {
-        push_fixes(&mut out, fixes, report.fixes_note);
+    if report.fixes.is_some() {
+        push_fixes(&mut out, report);
     }
     out
 }
@@ -1608,15 +1614,27 @@ fn render_json(report: &Report) -> serde_json::Result<String> {
 }
 
 /// 「修复」小节：`[done] 标题 — detail`，标签补到 `[skipped]` 的宽度对齐。
-fn push_fixes(out: &mut String, fixes: &[Fix], note: Option<&'static str>) {
+///
+/// 最后那段是「只报告、不自动修」的项（[`doctor::MANUAL_CHECK_IDS`]）：`--fix` 一个
+/// 字节都不动它们，但必须说一句「跳过（需人工确认）：<id>」——不然看起来像被忘了。
+/// 只在真有非 `ok` 的时候打，全绿的报告不多这几行。
+fn push_fixes(out: &mut String, report: &Report) {
+    let fixes = report.fixes.as_deref().unwrap_or_default();
     out.push('\n');
     out.push_str(&format!("修复（--fix）：{} 项\n", fixes.len()));
-    if let Some(note) = note {
+    if let Some(note) = report.fixes_note {
         out.push_str(&format!("  注：{note}\n"));
     }
     for item in fixes {
         let tag = format!("[{}]", item.level.as_str());
         out.push_str(&format!("{tag:<10}{} — {}\n", item.title, item.detail));
+    }
+    for check in report
+        .checks
+        .iter()
+        .filter(|item| !item.fixable && item.level != Level::Ok)
+    {
+        out.push_str(&format!("跳过（需人工确认）：{}\n", check.id));
     }
 }
 
@@ -1717,6 +1735,7 @@ mod tests {
             detail: detail.to_string(),
             hint: "看一眼".to_string(),
             facts: serde_json::Value::Null,
+            fixable: true,
         }
     }
 

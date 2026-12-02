@@ -1,4 +1,4 @@
-//! 体检的契约：十项都在、等级语义不被滥用、`--json` 的形状能贴给脚本。
+//! 体检的契约：十二项都在、等级语义不被滥用、`--json` 的形状能贴给脚本。
 //!
 //! 全部只靠响应正文断言——用户拿到的就是这个 JSON，CLI 的 `--json` 原样打它。
 //!
@@ -21,6 +21,7 @@ use lumen_api::routes::doctor::{self, FixLevel, CHECK_IDS, FIX_IDS};
 use lumen_api::AppState;
 use lumen_core::config::AppConfig;
 use lumen_core::ids;
+use lumen_core::models::{AgentPreset, Session};
 use lumen_mcp::McpManager;
 use lumen_store::{DailyStats, Store};
 use lumen_tools::ToolRegistry;
@@ -113,7 +114,7 @@ async fn default_instance_has_no_fail() {
         .iter()
         .map(|item| item["id"].as_str().expect("id 是字符串"))
         .collect();
-    assert_eq!(ids, CHECK_IDS, "十项检查，顺序固定");
+    assert_eq!(ids, CHECK_IDS, "十二项检查，顺序固定");
 
     for item in body["checks"].as_array().unwrap() {
         assert_ne!(
@@ -512,4 +513,110 @@ async fn one_failed_fix_does_not_stop_the_others() {
     assert_eq!(fix_by(&report, "tmp-cleanup").level, FixLevel::Done);
     assert!(!stale.exists());
     assert_eq!(fix_by(&report, "prune-stats").level, FixLevel::Skipped);
+}
+
+// ---------------------------------------------------------------------------
+// 会话侧的外部引用：`meta.presetId` / `meta.skills`（0.73.0 的两项）
+// ---------------------------------------------------------------------------
+
+/// 造一个会话，只关心它的 `meta`。
+async fn session_with_meta(store: &Store, title: &str, meta: Value) {
+    let mut session = Session::new(title);
+    session.meta = meta;
+    store.create_session(session).await.unwrap();
+}
+
+/// 在数据目录里放一个「技能」：`<data>/skills/<name>/SKILL.md`。
+fn write_skill(dir: &std::path::Path, name: &str) {
+    let root = dir.join("skills").join(name);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("SKILL.md"), "---\nname: x\n---\n正文\n").unwrap();
+}
+
+#[tokio::test]
+async fn dead_preset_reference_warns_and_names_the_preset() {
+    let (_dir, app, store) = fixture().await;
+    session_with_meta(
+        &store,
+        "引用了删掉的预设",
+        serde_json::json!({ "presetId": "pres_dead00000001", "presetName": "深度研究" }),
+    )
+    .await;
+
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "sessions.preset-missing");
+    assert_eq!(item["level"], "warn", "1 个悬空引用是 warn：{item}");
+    let detail = item["detail"].as_str().unwrap();
+    assert!(detail.contains("深度研究"), "detail 要点名预设：{detail}");
+    assert!(detail.starts_with("1 个会话引用了已删除的预设"), "{detail}");
+    assert_eq!(item["fixable"], false, "只报告、不自动修：{item}");
+    assert_eq!(item["facts"]["missingSessions"], 1);
+    assert_eq!(item["facts"]["presets"][0]["name"], "深度研究");
+    // 技能那项不该被这件事带成非 ok。
+    assert_eq!(check(&body, "sessions.skill-missing")["level"], "ok");
+}
+
+#[tokio::test]
+async fn skill_references_scale_from_warn_to_fail() {
+    let (dir, app, store) = fixture().await;
+    // `pdf` 是真技能：它不该被算成缺失。
+    write_skill(&dir.0, "pdf");
+    for index in 0..4 {
+        session_with_meta(
+            &store,
+            &format!("缺技能 {index}"),
+            serde_json::json!({ "skills": ["pdf", "ocr"] }),
+        )
+        .await;
+    }
+
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "sessions.skill-missing");
+    assert_eq!(item["level"], "warn", "4 个会话是 warn：{item}");
+    let detail = item["detail"].as_str().unwrap();
+    assert!(detail.contains("ocr（4）"), "按名字聚合计数：{detail}");
+    assert!(
+        !detail.contains("pdf"),
+        "存在的技能不该出现在 detail 里：{detail}"
+    );
+
+    // 第 5 个：跨过阈值 → fail。
+    session_with_meta(&store, "缺技能 5", serde_json::json!({ "skills": ["ocr"] })).await;
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "sessions.skill-missing");
+    assert_eq!(item["level"], "fail", "5 个会话是 fail：{item}");
+    assert_eq!(item["facts"]["missingSessions"], 5);
+}
+
+#[tokio::test]
+async fn consistent_references_stay_ok() {
+    let (dir, app, store) = fixture().await;
+    let preset = AgentPreset::new("深度研究");
+    let preset_id = preset.id.clone();
+    store.create_preset(preset).await.unwrap();
+    write_skill(&dir.0, "pdf");
+    session_with_meta(
+        &store,
+        "两边都指着还在的东西",
+        serde_json::json!({ "presetId": preset_id, "presetName": "深度研究", "skills": ["pdf"] }),
+    )
+    .await;
+    // 没写 presetId / skills 的会话不该凭空报 warn。
+    session_with_meta(&store, "什么都没引用", serde_json::json!({})).await;
+    session_with_meta(&store, "meta 是数组", serde_json::json!([1, 2, 3])).await;
+    session_with_meta(
+        &store,
+        "skills 不是数组",
+        serde_json::json!({ "skills": "pdf" }),
+    )
+    .await;
+
+    let body = get(&app, "/api/doctor").await;
+    for id in ["sessions.preset-missing", "sessions.skill-missing"] {
+        let item = check(&body, id);
+        assert_eq!(item["level"], "ok", "全一致时必须是 ok：{item}");
+        assert_eq!(item["facts"]["missingSessions"], 0, "{item}");
+        assert_eq!(item["facts"]["groups"], 0, "{item}");
+        assert_eq!(item["fixable"], false, "{item}");
+    }
 }
