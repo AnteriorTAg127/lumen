@@ -210,6 +210,47 @@ if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
   check "$UNIFIED_400/$(json '"decision" in str(d.get("error", ""))' <"$DATA_DIR/unified-400.json")" \
     "400/True" "统一裁决入口拒绝非法 decision（400）"
 
+  # 0.66.0：批量裁决。逐条复用同一段 resolve_one，整批 HTTP 固定 200；
+  # 只有「请求本身不成立」（空 / 超限 / note 配 allow / 页面动作要 always）才整批 400。
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter" \
+    -H 'content-type: application/json' -d '{"args":{}}' >"$DATA_DIR/batch-202.json"
+  BATCH_AID=$(json 'd["approvalId"]' <"$DATA_DIR/batch-202.json")
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/approvals/resolve-batch" \
+    -H 'content-type: application/json' \
+    -d "{\"ids\":[\"$BATCH_AID\",\"pa_smoke_missing\"],\"decision\":\"allow\"}" >"$DATA_DIR/batch-mixed.json"
+  check "$(json "d['summary']['total'] == 2 and d['summary']['ok'] == 1 and d['summary']['failed'] == 1 and len(d['results']) == d['summary']['total'] and [r['id'] for r in d['results']] == ['$BATCH_AID', 'pa_smoke_missing'] and d['results'][0].get('ok') is True and d['results'][0].get('source') == 'page' and d['results'][0].get('decision') == 'allow' and d['summary']['byCode'] == {'not_found': 1, 'gone': 0, 'bad_request': 0, 'internal': 0}" <"$DATA_DIR/batch-mixed.json")" \
+    "True" "批量裁决：summary 与 results 长度一致，顺序与请求一致（页面动作那条确实放行）"
+  # 「有一条不存在」不该把整批变成 404：状态仍是 200，失败只落在 results[].code。
+  BATCH_MIXED_STATUS=$(curl -sS -o "$DATA_DIR/batch-mixed-200.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/approvals/resolve-batch" \
+    -H 'content-type: application/json' -d '{"ids":["pa_smoke_missing"],"decision":"allow"}')
+  check "$BATCH_MIXED_STATUS/$(json "d['results'][0].get('ok') is False and d['results'][0].get('code') == 'not_found' and d['results'][0].get('error') and d['summary']['failed'] == 1 and d['summary']['ok'] == 0" <"$DATA_DIR/batch-mixed-200.json")" \
+    "200/True" "不存在的 id 只在 results 里报 not_found，HTTP 仍是 200"
+  BATCH_EMPTY=$(curl -sS -o "$DATA_DIR/batch-empty.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/approvals/resolve-batch" \
+    -H 'content-type: application/json' -d '{"ids":[],"decision":"allow"}')
+  check "$BATCH_EMPTY/$(json '"ids" in str(d.get("error", ""))' <"$DATA_DIR/batch-empty.json")" \
+    "400/True" "批量裁决：ids 为空返回 400"
+  python3 -c 'import json;print(json.dumps({"ids":["pa_smoke_bulk_%03d" % i for i in range(201)],"decision":"allow"}))' \
+    >"$DATA_DIR/batch-201.json"
+  BATCH_201=$(curl -sS -o "$DATA_DIR/batch-201-resp.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/approvals/resolve-batch" \
+    -H 'content-type: application/json' --data @"$DATA_DIR/batch-201.json")
+  check "$BATCH_201/$(json '"200" in str(d.get("error", ""))' <"$DATA_DIR/batch-201-resp.json")" \
+    "400/True" "批量裁决：ids 201 条返回 400"
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter" \
+    -H 'content-type: application/json' -d '{"args":{}}' >"$DATA_DIR/batch-always-202.json"
+  BATCH_ALWAYS_AID=$(json 'd["approvalId"]' <"$DATA_DIR/batch-always-202.json")
+  BATCH_ALWAYS=$(curl -sS -o "$DATA_DIR/batch-always.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/approvals/resolve-batch" \
+    -H 'content-type: application/json' \
+    -d "{\"ids\":[\"$BATCH_ALWAYS_AID\"],\"decision\":\"allow\",\"scope\":\"always\"}")
+  check "$BATCH_ALWAYS/$(json '"一次性" in str(d.get("error", ""))' <"$DATA_DIR/batch-always.json")" \
+    "400/True" "scope=always 且含页面动作 → 整批 400（文案说明令牌是一次性的）"
+  # 整批被拒时校验发生在执行之前，令牌没被消费——撤回它，别给后面的账本留垃圾。
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/page-actions/$BATCH_ALWAYS_AID/cancel" \
+    -H 'content-type: application/json' -d '{}' >/dev/null
+
   # 会话归属：mock 回合里调 hello_greet（插件内部 host_call("log")），
   # 这些行必须记到触发它的那一轮会话上，而不是恒为 NULL。
   LOG_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
@@ -2004,18 +2045,21 @@ check "$FAIL_ONLY_JSON_STATUS" "2" "CLI doctor --fail-only 与 --json 互斥（�
 # （`没有 exports/：一份备份都没有`），第二轮必然出现一条 ↓（`Line::Worse`），不带
 # `--webhook-all` 也就必然推一次——顺带证明「默认只推变差」这条口径真的成立。
 say "体检推送（--webhook）"
-HOOK_PORT=7898
+HOOK_PORT=7897
 HOOK_FILE=$(mktemp /tmp/lumen-doctor-hook-XXXXXX.json)
+# 每条 body 追加一行：`$HOOK_FILE` 只留「最后一条」（看形状），这里数「收了几条」（看次数）。
+HOOK_POSTS=$(mktemp /tmp/lumen-doctor-hook-XXXXXX.jsonl)
 HOOK_LOG=$(mktemp /tmp/lumen-doctor-hook-XXXXXX.log)
 : >"$HOOK_FILE"
+: >"$HOOK_POSTS"
 
 # 收集器：极简 http.server 子类，只接 POST，body 原样落盘，回 200 + 空体。
 # 收尾不靠 `$!`：python 可能起子线程/子进程，用 `ss -ltnp` 取真正在听端口的 pid。
-python3 - "$HOOK_PORT" "$HOOK_FILE" >"$HOOK_LOG" 2>&1 <<'PY' &
+python3 - "$HOOK_PORT" "$HOOK_FILE" "$HOOK_POSTS" >"$HOOK_LOG" 2>&1 <<'PY' &
 import http.server
 import sys
 
-port, out = int(sys.argv[1]), sys.argv[2]
+port, out, posts = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 
 
 class Hook(http.server.BaseHTTPRequestHandler):
@@ -2023,6 +2067,8 @@ class Hook(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("content-length") or 0))
         with open(out, "wb") as handle:
             handle.write(body)
+        with open(posts, "ab") as handle:
+            handle.write(body + b"\n")
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", "0")
@@ -2047,6 +2093,36 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 
+# 到这一刻为止推了几次：收集器每收一条就多一行。
+hook_count() {
+  local n
+  n=$(wc -l <"$HOOK_POSTS" 2>/dev/null || true)
+  echo "$n" | tr -d ' '
+}
+# 每个场景各数各的：清空「最后一条」与「收了几条」。
+hook_reset() { : >"$HOOK_FILE"; : >"$HOOK_POSTS"; }
+# 等第 N 轮打完（日志里第 N 个「合计：」出现），最多 20 秒。
+wait_round() {
+  for _ in $(seq 1 400); do
+    [[ "$(grep -c '合计：' "$1" 2>/dev/null || true)" -ge "$2" ]] && return 0
+    sleep 0.05
+  done
+  return 1
+}
+# 「每轮都在变」的数据目录：后台每秒往 noise.bin 追加 40 KiB，于是 `磁盘占用` 的 detail
+# 每轮都不同。去抖要的是「同一个 (id, kind, level) 连续几轮都出现」——真实环境的抖动
+# （心跳、WAL checkpoint）太不稳，这里自己造一个，顺便让断言可以精确到次数。
+noise_dir() {
+  mkdir -p "$1"
+  (
+    for _ in $(seq 1 120); do
+      head -c 40000 /dev/zero >>"$1/noise.bin" || exit 0
+      sleep 1
+    done
+  ) >/dev/null 2>&1 &
+  echo $!
+}
+
 # 首轮要有一段「新鲜备份」：第二轮删掉它，backup 就会从 ok 掉到 warn。
 mkdir -p "$DATA_DIR/exports"
 : >"$DATA_DIR/exports/lumen-smoke.tgz"
@@ -2063,7 +2139,7 @@ rm -rf "$DATA_DIR/exports"
 wait "$DOC_HOOK_PID"
 DOC_HOOK_STATUS=$?
 set -e
-kill_doctor_hook
+# 收集器不在这里收：下面几段去抖/节奏的场景还要往同一个收集器推（收尾由 trap 负责）。
 
 check "$DOC_HOOK_STATUS" "0" "CLI doctor --watch --webhook 正常退出（推送不影响退出码）"
 check "$(json 'd.get("kind") == "lumen.doctor" and isinstance(d.get("summary"), dict) and all(k in d["summary"] for k in ("ok", "warn", "fail")) and isinstance(d.get("changes"), list) and len(d["changes"]) >= 1 and d.get("source") == "local" and isinstance(d.get("report"), dict)' <"$HOOK_FILE" 2>/dev/null || echo False)" \
@@ -2077,7 +2153,87 @@ set +e
 WEBHOOK_SCHEME_STATUS=$?
 set -e
 check "$WEBHOOK_SCHEME_STATUS" "2" "CLI doctor --webhook 只认 http(s)（ftp:// 退出码 2）"
-rm -f "$HOOK_FILE" "$HOOK_LOG"
+
+# ── 去抖与推送节奏（--webhook-repeat / --webhook-min-interval）────────────────
+#
+# 去抖 key 是 `(id, kind, level)`，「连续」= 这个三元组在这一轮的差异里出现就 +1、没出现
+# 就清零。所以要验证它，得先能稳定造出「同一个三元组连续几轮都出现」——`backup` 的
+# ok → warn 之后每轮都是 warn → warn，压根不产生差异，靠它验不了。这里改用「每轮都在变」
+# 的数据目录（[`noise_dir`]）：`磁盘占用` 的 detail 每轮都不同，于是每轮都出现同一条
+# `± disk`（kind=changed、level=ok）——`changed` 不在默认口径里，所以要带 `--webhook-all`。
+say "体检推送去抖（--webhook-repeat / --webhook-min-interval）"
+
+# A. 同一个 key 连续两轮都出现：`--webhook-repeat 1` 只该推第一次（推 1 次而不是 2 次）。
+hook_reset
+NOISE_A=$(mktemp -d /tmp/lumen-doctor-noise-XXXXXX)
+NOISE_WRITER_A=$(noise_dir "$NOISE_A")
+LOG_A="$DATA_DIR/doctor-repeat.log"
+set +e
+"$BIN" doctor --watch --interval 5 --watch-count 3 --data-dir "$NOISE_A" \
+  --webhook-all --webhook-repeat 1 \
+  --webhook "http://127.0.0.1:$HOOK_PORT/hook" >"$LOG_A" 2>&1
+REPEAT_ONE_STATUS=$?
+set -e
+kill "$NOISE_WRITER_A" 2>/dev/null || true
+# 第三段是「前提」：日志里确实有两轮以上出现 `±`，否则上面的 1 次推送说明不了去抖。
+check "$REPEAT_ONE_STATUS/$(hook_count)/$(awk '/^± /{n++} END{print (n >= 2 ? 1 : 0)}' "$LOG_A")" \
+  "0/1/1" "CLI doctor --webhook-repeat 1：同一项连续两轮都出现，只推第一次"
+
+# B. 中间一轮恢复正常、再变差：那一轮 key 没出现 → 计数清零，第二次变差要再推一次。
+#    四轮：ok 基线 →（删 exports）warn →（重建）ok →（再删）warn。默认口径只推变差，
+#    所以正确的实现推 2 次；「从不清零」的实现只会推 1 次。
+hook_reset
+LOG_B="$DATA_DIR/doctor-repeat-reset.log"
+mkdir -p "$DATA_DIR/exports"
+: >"$DATA_DIR/exports/lumen-smoke.tgz"
+set +e
+"$BIN" doctor --watch --interval 5 --watch-count 4 --data-dir "$DATA_DIR" \
+  --webhook-repeat 1 \
+  --webhook "http://127.0.0.1:$HOOK_PORT/hook" >"$LOG_B" 2>&1 &
+DOC_RESET_PID=$!
+wait_round "$LOG_B" 1
+rm -rf "$DATA_DIR/exports"
+wait_round "$LOG_B" 2
+mkdir -p "$DATA_DIR/exports"
+: >"$DATA_DIR/exports/lumen-smoke.tgz"
+wait_round "$LOG_B" 3
+rm -rf "$DATA_DIR/exports"
+wait "$DOC_RESET_PID"
+REPEAT_RESET_STATUS=$?
+set -e
+check "$REPEAT_RESET_STATUS/$(hook_count)" "0/2" "CLI doctor --webhook-repeat 1：中间恢复一轮后再变差，推第 2 次（计数清零）"
+
+# C. `--webhook-min-interval 60`：两轮都有变化，但间隔内只够发一次；被压住的那轮不丢内容，
+#    合并进待发队列，并在 stderr 留一行说明（间隔内没有第二次发送机会，所以只断言
+#    「1 次推送 + 那行提示」）。
+hook_reset
+NOISE_C=$(mktemp -d /tmp/lumen-doctor-noise-XXXXXX)
+NOISE_WRITER_C=$(noise_dir "$NOISE_C")
+LOG_C="$DATA_DIR/doctor-interval.log"
+set +e
+"$BIN" doctor --watch --interval 5 --watch-count 3 --data-dir "$NOISE_C" \
+  --webhook-all --webhook-min-interval 60 \
+  --webhook "http://127.0.0.1:$HOOK_PORT/hook" >"$LOG_C" 2>&1
+INTERVAL_STATUS=$?
+set -e
+kill "$NOISE_WRITER_C" 2>/dev/null || true
+check "$INTERVAL_STATUS/$(hook_count)/$(grep -c '已合并到下一次推送' "$LOG_C" || true)" \
+  "0/1/1" "CLI doctor --webhook-min-interval 60：两轮都有变化也只发 1 次，被压住的那轮合并"
+
+# D/E. 两个新开关都只在有 `--webhook` 时才有意义；间隔越界也是参数错误（都是退出码 2）。
+set +e
+"$BIN" doctor --watch --watch-count 1 --webhook-repeat 1 >/dev/null 2>&1
+REPEAT_WITHOUT_HOOK=$?
+"$BIN" doctor --watch --watch-count 1 --webhook "http://127.0.0.1:$HOOK_PORT/hook" \
+  --webhook-min-interval 9999 >/dev/null 2>&1
+INTERVAL_OUT_OF_RANGE=$?
+set -e
+check "$REPEAT_WITHOUT_HOOK" "2" "CLI doctor --webhook-repeat 不给 --webhook（退出码 2）"
+check "$INTERVAL_OUT_OF_RANGE" "2" "CLI doctor --webhook-min-interval 越界（9999 超出 0–3600，退出码 2）"
+
+rm -rf "$NOISE_A" "$NOISE_C"
+kill_doctor_hook
+rm -f "$HOOK_FILE" "$HOOK_POSTS" "$HOOK_LOG"
 
 
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
