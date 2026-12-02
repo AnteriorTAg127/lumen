@@ -57,9 +57,21 @@ trap cleanup EXIT
 
 # 本机没有外网：Chromium 的库与字体配置都在 /tmp 下，存在才加。
 if [[ -z "${FONTCONFIG_FILE:-}" && -f /tmp/fc-lumen.conf ]]; then export FONTCONFIG_FILE=/tmp/fc-lumen.conf; fi
-LIB_DIR=/tmp/lumen-browser.JMKYfy/lib/usr/lib/x86_64-linux-gnu
-if [[ -d "$LIB_DIR" ]]; then
+# Chromium 的库目录换过几次（/tmp 下的解包目录会被清掉），这里按候选顺序找：
+# 显式 `LUMEN_CHROME_LIBS` → /tmp 旧解包 → safefusion-rs 的缓存目录。
+LIB_DIR=""
+for candidate in \
+  "${LUMEN_CHROME_LIBS:-}" \
+  /tmp/lumen-browser.JMKYfy/lib/usr/lib/x86_64-linux-gnu \
+  /home/baifeng/dsh/rust/safefusion-rs/web/node_modules/.cache/embedding-visual/chrome-libs/usr/lib/x86_64-linux-gnu; do
+  if [[ -n "$candidate" && -d "$candidate" ]]; then LIB_DIR="$candidate"; break; fi
+done
+if [[ -n "$LIB_DIR" ]]; then
+  # nss 子目录只在部分解包布局里有；拼一条不存在的路径会让 ld.so 只是跳过它，无害。
   export LD_LIBRARY_PATH="$LIB_DIR:$LIB_DIR/nss:${LD_LIBRARY_PATH:-}"
+  echo "Chromium 库目录：$LIB_DIR"
+else
+  echo "没找到 Chromium 库目录（可用 LUMEN_CHROME_LIBS 指定）" >&2
 fi
 
 say "等待 $BASE 就绪（数据目录 $DATA_DIR）"

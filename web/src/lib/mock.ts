@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -32,6 +32,13 @@ const files = new Map<string, File>();
 const inboxResolved = new Set<string>();
 /** 演示页面动作的寿命起点：只定一次，过期后不再复活（和后端的一次性令牌一致）。 */
 let mockPageExpiresAt = 0;
+/**
+ * 演示收件箱里可能出现的两个 id：批量裁决要判「这个 id 认识吗」。
+ *
+ * 与 `approvalsInbox` 里现搭的两条同源；导出成常量只是为了让离线批量分支不用把
+ * 整个 `InboxItem` 再拼一遍（拼出来的 `resolve` 调用对批量分支毫无用处）。
+ */
+const INBOX_SEED_IDS = ['apr_mock_tool', 'pa_mock_page'] as const;
 const find = <T extends { id: string }>(items: T[], id: string, label: string) => {
   const result = items.find(item => item.id === id);
   if (!result) throw new Error(`找不到${label}`);
@@ -732,6 +739,34 @@ export const mock = {
     const id = call.body?.id;
     if (typeof id === 'string' && id) inboxResolved.add(id);
     return { ok: true, id: typeof id === 'string' ? id : null };
+  },
+  /**
+   * 离线批量裁决：把能处理的记成已处理，处理不了的照后端语义回一条失败。
+   *
+   * 演示态的「处理不了」只有一种：id 根本不在收件箱里（`not_found`）。过期项这里
+   * 不模拟——离线模式没有真实 TTL，假装回 `gone` 只会让界面出现解释不了的灰行。
+   */
+  inboxResolveBatch: (ids: string[], decision: 'allow' | 'deny'): InboxBatchResult => {
+    const known = new Set<string>(INBOX_SEED_IDS);
+    const results: InboxBatchRow[] = ids.map(id => {
+      if (!known.has(id)) return { id, ok: false, code: 'not_found', error: `待确认 ${id} 不存在或已处理` };
+      inboxResolved.add(id);
+      return { id, ok: true, source: id.startsWith('pa_') ? 'page' : 'tool', decision };
+    });
+    const failed = results.filter(row => !row.ok);
+    return {
+      results,
+      summary: {
+        total: results.length,
+        ok: results.length - failed.length,
+        failed: failed.length,
+        byCode: failed.reduce<Record<string, number>>((acc, row) => {
+          const code = row.code ?? 'internal';
+          acc[code] = (acc[code] ?? 0) + 1;
+          return acc;
+        }, {}),
+      },
+    };
   },
   /** 统一审批日志：插件授权来自演示状态，工具审批给两条固定样例。 */
   audit: (options: AuditQueryOptions & { limit?: number } = {}): ApprovalAuditEvent[] =>

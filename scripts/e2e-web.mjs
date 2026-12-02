@@ -2425,6 +2425,72 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       if (inbox.checks.length) checks.push(...inbox.checks);
       else add(inboxName, false, '12 秒内没有读到收件箱断言结果');
 
+      // —— 批量裁决（0.66.0）：勾选 → 批量条出现、计数与勾选一致、清除后消失；
+      //  再直连一次空 ids，确认「请求本身不合法」走 400 而不是 200+逐条失败。
+      //  这里**故意不点批量允许/拒绝**：下面还有一条「单条拒绝」要消费播种的那一行。
+      const pickName = '收件箱能勾选：全选后批量条出现、计数与勾选一致，清除后整条收起';
+      const pickApiName = '批量端点对空 ids 回 400（请求不合法 ≠ 逐条失败）';
+      const pickStart = await evaluate(cdp, `(() => {
+        const box = document.querySelector('.audit-inbox-pickall input');
+        if (!box) return { missing: '表头没有全选框' };
+        if (box.disabled) return { missing: '全选框是 disabled（当前没有可裁决项）' };
+        const rows = document.querySelectorAll('.audit-inbox-pick:not(:disabled)').length;
+        box.click();
+        return { rows };
+      })()`);
+      if (!pickStart || pickStart.missing) {
+        add(pickName, false, (pickStart && pickStart.missing) || '读不到全选框');
+      } else {
+        const shown = await pollChecks(cdp, `(() => {
+          const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+          const batch = document.querySelector('.audit-inbox-batch');
+          const count = clean(document.querySelector('.audit-inbox-batch-count'));
+          const checked = document.querySelectorAll('.audit-inbox-pick:checked').length;
+          const num = (count.match(/(\\d+)/) || [])[1] || '';
+          return { checks: [{
+            name: ${JSON.stringify(pickName)},
+            pass: !!batch && checked > 0 && Number(num) === checked
+              && !!document.querySelector('.audit-inbox-batch-allow')
+              && !!document.querySelector('.audit-inbox-batch-deny'),
+            detail: '可勾选行=' + ${JSON.stringify(pickStart.rows)} + ' · 复选框选中=' + checked
+              + ' · 批量条计数=' + JSON.stringify(count || '（空）')
+              + ' · 按钮=' + (document.querySelector('.audit-inbox-batch-allow') ? '有' : '无'),
+          }]};
+        })()`, 5000);
+        const cleared = await evaluate(cdp, `(() => {
+          const box = document.querySelector('.audit-inbox-batch-clear');
+          if (!box) return { missing: '批量条里没有「清除选择」' };
+          box.click();
+          return { ok: true };
+        })()`);
+        const gone = cleared && cleared.ok ? await pollChecks(cdp, `(() => {
+          const checked = document.querySelectorAll('.audit-inbox-pick:checked').length;
+          return { checks: [{
+            name: ${JSON.stringify(pickName)},
+            pass: !document.querySelector('.audit-inbox-batch') && checked === 0,
+            detail: '清除后批量条=' + (document.querySelector('.audit-inbox-batch') ? '还在' : '已收起')
+              + ' · 仍勾选=' + checked,
+          }]};
+        })()`, 5000) : null;
+        if (!shown.checks.length) add(pickName, false, '5 秒内没有读到勾选断言结果');
+        else if (!shown.checks[0].pass) checks.push(...shown.checks);
+        else if (!gone) add(pickName, false, '批量条里点不到「清除选择」');
+        else if (gone.checks.length) checks.push(...gone.checks);
+        else add(pickName, false, '5 秒内没有读到「清除后收起」断言结果');
+      }
+      // 从**页面外**发这次故意失败的请求：页面里发 4xx 会让 Chromium 记一条
+      // 「Failed to load resource」console error，最后那条「无 console / 异常」门禁就会挂着。
+      const emptyBatch = await fetch(`${keys.base}/api/approvals/resolve-batch`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ids: [], decision: 'allow' }),
+      });
+      const emptyBody = await emptyBatch.json().catch(() => null);
+      const emptyError = String((emptyBody && emptyBody.error) || '');
+      add(pickApiName, emptyBatch.status === 400 && (emptyBody && emptyBody.code) === 'bad_request'
+        && emptyError.includes('ids'),
+        'status=' + emptyBatch.status + ' · code=' + JSON.stringify((emptyBody && emptyBody.code) || '（空）')
+          + ' · error=' + JSON.stringify(emptyError.slice(0, 60)));
+
       const denyTarget = await evaluate(cdp, `(() => {
         const row = document.querySelector('.audit-inbox-row[data-source="page"]');
         if (!row) return { missing: '没有页面动作行可点' };

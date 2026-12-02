@@ -181,10 +181,23 @@
 .audit-inbox-detail { margin: 0; overflow: hidden; color: var(--muted); font-family: var(--mono); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
 .audit-inbox-actions { display: flex; flex: none; gap: 6px; }
 .audit-inbox-actions .button { padding: 4px 10px; font-size: 12px; }
+
+/* 批量勾选：复选框自己不带 margin，靠 flex gap 对齐；行里多一列不影响右侧按钮。 */
+.audit-inbox-pick { flex: none; width: 14px; height: 14px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.audit-inbox-pick:disabled { cursor: not-allowed; opacity: .45; }
+.audit-inbox-pickall { display: inline-flex; align-items: center; gap: 5px; color: var(--dim); font-size: 11.5px; cursor: pointer; }
+.audit-inbox-pickall input { width: 13px; height: 13px; margin: 0; accent-color: var(--accent); }
+.audit-inbox-batch { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 6px 0 2px; padding: 6px 9px; background: var(--field); border: 1px solid var(--line); border-radius: 8px; }
+.audit-inbox-batch-count { color: var(--body); font-size: 12px; }
+.audit-inbox-batch-count b { color: var(--accent); font-variant-numeric: tabular-nums; }
+.audit-inbox-batch-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.audit-inbox-batch-actions .button { padding: 4px 10px; font-size: 12px; }
+.audit-inbox-batch-note { margin: 2px 0 0; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
 .audit-inbox-allow { color: var(--green); }
 .audit-inbox-deny { color: var(--danger); }
 
 @media (max-width: 560px) {
+  .audit-inbox-batch-actions { margin-left: 0; }
   .audit-inbox-row { align-items: flex-start; flex-wrap: wrap; }
   .audit-inbox-actions { width: 100%; justify-content: flex-end; }
   .audit-inbox-session { max-width: 100%; }

@@ -4,7 +4,7 @@ import { readSse } from './sse';
 import type { PluginBundle, PluginImportReport,
   AppSettings, ApprovalAuditEvent, ApprovalAuditPage, ApprovalAuditRollup, ApprovalInputDecision, ApprovalRequest, ApprovalResult, BlockDetails, CancelResult,
   ChatBody, ChatEvent, CompactInput, CompactResult, ContextBlock, ContextResult, ContextStatus,
-  DecompressResult, Deleted, DiscoverModelsInput, DiscoverModelsResult, DiscoveredModel, ExportFormat, InboxCall, InboxResponse,
+  DecompressResult, Deleted, DiscoverModelsInput, DiscoverModelsResult, DiscoveredModel, ExportFormat, InboxBatchResult, InboxCall, InboxResponse,
   Health, MemoryHit, MemoryInput, MemoryItem, Message,
   McpServerInput, McpServerStatus, McpToolSpec, MessageDeletion, MessageHit, Meta, ModelRow,
   NetworkProbe, NetworkStatus,
@@ -676,6 +676,18 @@ export const api = {
       () => mock.inboxResolve(shaped),
     );
   },
+  /**
+   * 一次裁决多条待确认（`POST /api/approvals/resolve-batch`）。
+   *
+   * 与 [`api.inboxResolve`] 的关系：单条走收件箱给的那两次现成调用，批量走这里——
+   * 后者只在「选中好几行」时用得上，所以不追求与 `resolve.allow/deny` 同形。
+   * 后端逐条裁决，**200 里可能混着失败**：`results` 按传入顺序回，界面按 `id` 合并，
+   * 失败的那几条继续留在选中集合里，成功的那几条从表里消失。
+   */
+  inboxResolveBatch: (ids: string[], decision: 'allow' | 'deny', note?: string) => via(
+    () => post<InboxBatchResult>('/approvals/resolve-batch', { ids, decision, ...(note ? { note } : {}) }),
+    () => mock.inboxResolveBatch(ids, decision),
+  ),
   /** 诊断包：脱敏后的运行态快照（版本 / 表规模 / 插件 / 台账），给用户导出排查用；与本机状态强相关，不进 mock。 */
   diagnostics: () => get<Record<string, unknown>>('/diagnostics'),
   // 技能是磁盘上的 SKILL.md，没有离线副本可回放：这里全部直连后端，不进 mock 分支。

@@ -1457,6 +1457,32 @@ export interface InboxResponse {
   /** 请求的过滤来源；省略时后端按 `all` 处理。 */
   source?: 'all' | 'tool' | 'page';
 }
+
+/**
+ * `POST /api/approvals/resolve-batch`：一次裁决多条待确认。
+ *
+ * 为什么 HTTP 是 200 却可能「有失败的」：批量不是事务。一条过期、一条已被别处
+ * 处理掉，都不该让另外 18 条白跑一次——所以每条的结果单独回，界面按 `id` 合并回去。
+ * 只有**请求本身**不合法（`ids` 为空、超过 200 条、`note` 给在 allow 上）才是 4xx。
+ */
+export interface InboxBatchRow {
+  id: string;
+  ok: boolean;
+  /** 成功时后端会说是哪一类：工具审批还是页面动作。 */
+  source?: 'tool' | 'page';
+  decision?: 'allow' | 'deny';
+  /** 失败原因码：`not_found` / `gone` / `bad_request` / `internal`。 */
+  code?: string;
+  error?: string;
+}
+export interface InboxBatchSummary {
+  total: number;
+  ok: number;
+  failed: number;
+  /** 失败按原因码分组，界面用它把「过期 2 条、已处理 1 条」说清楚。 */
+  byCode: Record<string, number>;
+}
+export interface InboxBatchResult { results: InboxBatchRow[]; summary: InboxBatchSummary }
 export interface MessageDeletion { ok: boolean; deleted: number; fromSeq: number }
 export interface CancelResult { ok: boolean; cancelled: boolean }
 

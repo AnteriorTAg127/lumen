@@ -5,7 +5,7 @@ import { api, ApiError } from '../../lib/api';
 import { number } from '../../lib/format';
 import type {
   ApprovalAuditAction, ApprovalAuditBucket, ApprovalAuditDay, ApprovalAuditEvent,
-  ApprovalAuditKind, ApprovalAuditRollup, InboxCall, InboxItem, InboxResponse,
+  ApprovalAuditKind, ApprovalAuditRollup, InboxBatchResult, InboxCall, InboxItem, InboxResponse,
 } from '../../lib/types';
 import './audit.css';
 
@@ -116,6 +116,13 @@ const EXPIRED_TEXT = '已过期，请让发起方重试';
 /** 409 / 404 的行内说明：不静默，也不冒充「过期」。 */
 const CONFLICT_TEXT = '这条刚在别处被处理过（409 冲突），等下一次刷新再看';
 const MISSING_TEXT = '这条已经不在了（404 已处理），等下一次刷新再看';
+/** 批量结果的失败原因码 → 人话（后端 `byCode` 的键就是这几个）。 */
+const CODE_TEXT: Record<string, string> = {
+  gone: '已过期',
+  not_found: '已处理或不存在',
+  bad_request: '请求不合法',
+  internal: '内部错误',
+};
 
 /** 倒计时文案：`剩 1:59`（mm:ss）；最后一分钟用「剩 42 秒」更顺口。 */
 function remainingLabel(seconds: number | null) {
@@ -162,6 +169,11 @@ function InboxCard({ onResolved }: { onResolved: () => void }) {
   const [notices, setNotices] = useState<Record<string, 'expired' | 'conflict' | 'missing'>>({});
   /** 已因「倒计时归零」补拉过的 id：过期项仍留在列表里，不记账会每秒重拉一次。 */
   const reloaded = useRef<Set<string>>(new Set());
+  /** 勾选中的 id（裸 id：`pa_` 前缀自己就能区分来源，不必拼 source）。 */
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
+  /** 批量结果摘要：成功几条、失败几条、失败按原因码分开数。 */
+  const [batchNote, setBatchNote] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -235,7 +247,61 @@ function InboxCard({ onResolved }: { onResolved: () => void }) {
     }
   };
 
+  /**
+   * 批量裁决：一次把选中的几条处理掉。
+   *
+   * 成功的那几条从表里消失，失败的（过期 / 已被别处处理）继续留在勾选里——这样
+   * 用户看一眼就知道「还剩这几条要管」，不用自己在列表里重新找。
+   * 请求本身不合法（空选、>200 条）后端才回 4xx，这里按普通错误条显示。
+   */
+  const resolveBatch = async (approve: boolean) => {
+    // 只发「现在还在表里」的：轮询把某条收走之后，选中的陈旧 id 只会换回一条 not_found。
+    const ids = [...selected].filter(id => items.some(item => item.id === id));
+    if (!ids.length) return;
+    setBatchBusy(true);
+    setError('');
+    setBatchNote('');
+    try {
+      const result: InboxBatchResult = await api.inboxResolveBatch(ids, approve ? 'allow' : 'deny');
+      const failed = result.results.filter(row => !row.ok);
+      const byCode = failed.reduce<Record<string, number>>((acc, row) => {
+        const code = row.code ?? 'internal';
+        acc[code] = (acc[code] ?? 0) + 1;
+        return acc;
+      }, {});
+      const detail = Object.entries(byCode)
+        .map(([code, count]) => `${CODE_TEXT[code] ?? code} ${count}`)
+        .join('、');
+      const verb = approve ? '允许' : '拒绝';
+      setBatchNote(failed.length
+        ? `批量${verb}：成功 ${result.summary.ok} 条，没成 ${failed.length} 条（${detail}），没成的还在选中里`
+        : `批量${verb}：${result.summary.ok} 条已处理`);
+      setSelected(new Set(failed.map(row => row.id)));
+      await load();
+      onResolved();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '批量处理没能发出去');
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   const { items, counts } = snapshot.data;
+  // 可勾选的只有「现在还真能裁决」的行：过期/已处理的勾上只会让批量整批白跑。
+  const pickable = items.filter(item => {
+    const key = `${item.source}:${item.id}`;
+    const left = secondsLeft(item, snapshot.at, now);
+    return notices[key] !== 'expired' && notices[key] !== 'missing' && (left == null || left > 0);
+  });
+  const picked = [...selected].filter(id => items.some(item => item.id === id));
+  const allPicked = pickable.length > 0 && pickable.every(item => selected.has(item.id));
+  const toggleOne = (id: string) => setSelected(prev => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    return next;
+  });
+  const toggleAll = () => setSelected(allPicked ? new Set() : new Set(pickable.map(item => item.id)));
   return <section className="audit-inbox" role="status" aria-busy={loading} aria-label="待确认收件箱">
     <header className="audit-inbox-head">
       <div className="audit-inbox-title">
@@ -243,10 +309,29 @@ function InboxCard({ onResolved }: { onResolved: () => void }) {
         <small>工具审批与页面动作都在这里；处理完这条就从表里消失，不用跑两个页面找。</small>
       </div>
       <div className="audit-inbox-counts">
+        {/* 全选放在表头（而不是批量条里）：没勾任何东西时批量条不渲染，勾选入口不能跟着消失。 */}
+        <label className="audit-inbox-pickall" title={pickable.length ? '勾上所有现在还能裁决的条目' : '现在没有可裁决的条目'}>
+          <input type="checkbox" aria-label="全选可裁决项" checked={allPicked}
+            onChange={toggleAll} disabled={batchBusy || !pickable.length}/>
+          <span>全选</span>
+        </label>
         <span className="audit-inbox-pill" data-source="tool">工具审批 <b>{counts.tool}</b></span>
         <span className="audit-inbox-pill" data-source="page">页面动作 <b>{counts.page}</b></span>
       </div>
     </header>
+    {/* 批量条只在勾了东西时出现：平时不占地方，也不用解释「为什么按钮是灰的」。 */}
+    {picked.length > 0 && <div className="audit-inbox-batch" role="group" aria-label="批量处理选中项">
+      <span className="audit-inbox-batch-count">已选 <b>{picked.length}</b> 条</span>
+      <div className="audit-inbox-batch-actions">
+        <button type="button" className="button secondary audit-inbox-batch-allow"
+          disabled={batchBusy} onClick={() => void resolveBatch(true)}>{batchBusy ? '处理中…' : '批量允许'}</button>
+        <button type="button" className="button secondary audit-inbox-batch-deny"
+          disabled={batchBusy} onClick={() => void resolveBatch(false)}>{batchBusy ? '处理中…' : '批量拒绝'}</button>
+        <button type="button" className="button ghost audit-inbox-batch-clear"
+          disabled={batchBusy} onClick={() => { setSelected(new Set()); setBatchNote(''); }}>清除选择</button>
+      </div>
+    </div>}
+    {batchNote && <p className="audit-inbox-batch-note" role="status" aria-live="polite">{batchNote}</p>}
     {error && <p className="audit-inbox-error">{error}</p>}
     {items.length ? <ul className="audit-inbox-list">
       {items.map(item => {
@@ -258,6 +343,9 @@ function InboxCard({ onResolved }: { onResolved: () => void }) {
         const noteText = notice === 'conflict' ? CONFLICT_TEXT : notice === 'missing' ? MISSING_TEXT : '';
         const session = item.sessionTitle ?? (item.sessionId ? `${item.sessionId.slice(0, 12)}…` : '—');
         return <li className="audit-inbox-row" key={key} data-source={item.source} data-expired={dead}>
+          <input type="checkbox" className="audit-inbox-pick" aria-label={`选择 ${item.title}`}
+            checked={selected.has(item.id)} disabled={dead || notice === 'missing' || batchBusy}
+            onChange={() => toggleOne(item.id)}/>
           <div className="audit-inbox-body">
             <p className="audit-inbox-headline">
               <span className="audit-inbox-source">{item.source === 'tool' ? '工具' : '页面'}</span>
