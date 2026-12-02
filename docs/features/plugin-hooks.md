@@ -117,6 +117,16 @@ name = "tool.before"     # 白名单：tool.before / tool.after / turn.before / 
 它能给的只有一段自由文本 note，宿主把它当作**附加提示**（不是用户发言、不是系统指令，
 更不是工具结果），既不回显给用户当答案，也不写进消息历史。
 
+`reads` / `writes` 让这条边界在加载期就定死：`crates/lumen-plugins/src/hooks.rs` 的 `filter_payload`
+按声明裁剪载荷——写了非空 `reads` 的钩子只拿到白名单里的顶层键，没声明才收全量（0.35 之前的老清单走这条）；
+它是裁剪，不是「钩子被允许去读」，所以权限仍只由能力授权决定。契约细节见
+[`plugin-hook-contract.md`](plugin-hook-contract.md)。
+
+「调用记录」把同一条线延伸到磁盘：`crates/lumen-plugins/src/hook_log.rs` 的 `HookCall` 只存
+`plugin` / `point` / `verdict` / `micros` / `session_id` / `tool` / `note` / `payload_keys` / `payload_bytes`，
+`payload_keys` 是参数键名（排序去重）、`payload_bytes` 是序列化长度——**参数值一个字节都不落**，
+`note` 截到 200 字符，环形 500 条，读写只有 `GET/DELETE /api/plugins/{id}/hook-log`。
+
 ## 六、落地
 
 | 层 | 文件 | 内容 |

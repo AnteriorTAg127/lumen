@@ -199,6 +199,15 @@ $ curl -s localhost:7787/api/plugins/netdemo/grants/events
 
 `POST` 的返回是 `{plugin: PluginInfo, grants: {…}}`：授权成功后前端不必再取一次详情。
 
+前端有两个落点，别把它们当成同一张表：`web/src/pages/plugins/CapabilityGrants.tsx` 是写库的那张卡
+（调上面四个端点），`web/src/pages/plugins/PermissionAudit.tsx` 是只读矩阵——它画的是清单里的
+`permissions`（声明）并按 `http` 汇总「谁能出网」，所以 `blocked` 的插件也会出现在矩阵里
+（据该文件只读 `plugin.permissions` 推断：要看「授没授」得看 `granted` / `pending` 视图，不是这张矩阵）。
+
+闸门也不是装一次就完：`scan` / `reload` / 每次 `POST /grants` 后的 `reload_one` 都会重新问一遍
+`GrantResolver::granted`（`StoreGrants` 有 200ms 缓存，写操作主动失效），所以「先装后改清单再重载」
+这条绕过路径是可用的同一条判定，而不是第二套逻辑。
+
 ## 8. 不越权
 
 - 授权表只对「清单里声明过的能力」有意义：`grant` 一个没声明的能力 → **400**

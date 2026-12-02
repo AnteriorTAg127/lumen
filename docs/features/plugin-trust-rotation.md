@@ -160,3 +160,13 @@ lumen plugin verify repo/index.json --pub new.pub --retired old.pub
 - 没有在线撤销列表：retired 只是本地信任策略，撤销仍靠删钥匙 + 重新索引。
 - SHA-256 内容校验与签名是两层：retired 只放松信任层，不放松内容层。
 - retired 不延长任何有效期概念；它只是「还给旧包一次安装机会」的临时档位。
+
+再钉一遍最容易被读反的那条：退役钥匙命中的包**能装**。`signature_verdict` 给
+`trust="retired"`、`allows_install()` 为真，市场与安装响应里多一个 `signatureWarning`
+（`SignatureVerdict::warning`），界面显示灰色「旧密钥」胶囊——所以「旧签名已失效」是误读，
+失效发生在你从 `retiredKeys` 删掉那把公钥之后。
+
+强制与否只看当前密钥：`enforced = !normalize_trust_keys(active).is_empty()`。当前列表为空时
+retired 里的钥匙**不参与**任何判定（连「旧密钥」档都不会出现），`Trust::Untrusted` 也只有在
+`enforced` 时才是红色拒绝；`trust_slug()` 的 `unsigned` / `unverified` / `untrusted` 三个词
+是给界面用的，别拿它们当权限位。

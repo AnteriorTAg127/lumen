@@ -163,3 +163,10 @@ lumen plugin sync import - --history --dry-run   # 仍从 stdin 读 base64
 - 不做快照合并/压缩：20 份 × 几十个键，收益抵不上「历史可读」；
 - 不跨插件：每个插件的历史独立，某个插件失败不影响别的插件；
 - 不把历史当审计：不记改动人、不记来源设备，只记「什么时间、什么值」。
+
+留档之外还能比：某个插件的两份快照之间、或一份快照与本机当前配置之间，可以要一份逐键差异——
+`GET /api/plugins/{id}/config/history/{file}/diff?against=current|<文件名>`（缺省 `current`，
+读的是磁盘上的真值而不是最新快照），CLI 是
+`lumen plugin config-history <id> --diff <file> [--against <file>|current]`；`file` 不在列表里是 404，
+`against` 认不出是 400，不会静默当成 `current`。
+边界：差异只比文本，`••••` 不还原——所以「看差异」与「回滚」是两件事，回滚时掩码键仍按本机当前值写回。

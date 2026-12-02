@@ -126,6 +126,15 @@ POST /api/plugins/{id}/pages/{name}/actions/{tool}/confirm
 - `sessionId` 只用于审计与插件日志归属，不改变能调什么；确认时沿用令牌里保存的会话。
 - 被禁用的插件页面本来就 409（`ensure_pages_available`），动作与确认接口一样。
 
+待确认后来汇进了统一收件箱：`GET /api/approvals/inbox` 把页面动作与工具审批折成同一形状
+（`counts.tool` / `counts.page` 分开数，每项带 `expiresAt` / `remainingMs`，过期项不进 `items`），
+`POST /api/approvals/resolve` 按 id 前缀分流——`pa_` 开头回本文件这套 `resolve_page_action`，
+其它走工具审批。两条路共用一个收件箱，但裁决分支不同，所以别照抄工具审批的 `scope` 语义：
+页面动作传 `scope="always"` 只 warn 一次，仍按一次性执行。
+
+窄屏（390×844）的验收也覆盖到这里：`scripts/e2e-web.mjs` 的「插件详情页 · 窄屏」组会真点页面预览、
+能力授权与台账清零，而不是只截个图。
+
 ## 五、三层拒绝
 
 1. **桥**（前端）：`tool` 不在该页 `actions` 里 → 直接回

@@ -318,6 +318,15 @@ CLI 不自己拼 SQL：过滤条件、游标、`total` 全部经 `AuditFilter` �
 
 侧栏入口在「回合轨迹」之后，图标 `ScrollText`。
 
+「待确认」是另一条读路径，别和账本混着查：0.52 起 `/audit` 顶部那张卡读
+`GET /api/approvals/inbox`（`counts.tool` / `counts.page` 分开数、每项带 `expiresAt` / `remainingMs`），
+允许与拒绝都打 `POST /api/approvals/resolve`；0.56 删掉旧 `GET /api/approvals` 之后，
+旧的读路径由 `routes::api_not_found` 回 404（不是 405），所以「接口还在、只是没数据」这种误判不会发生。
+
+两者口径不同也是有意为之：收件箱只列**还能裁决**的，过期项不进 `items`、也不进 `counts`；
+账本按 `approval_events` 记全量历史。工具审批过期后仍有 5 分钟墓碑（`TOMBSTONE_TTL = 300s`，
+上限 512 条），所以「刚过期就点确认」得到的是 410 `code="gone"`，不是 404。
+
 ## 时间范围、导出与跳转
 
 ### 时间范围

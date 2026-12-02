@@ -41,7 +41,7 @@ Web 版已经把「对话 + 工具 + 上下文 + 记忆 + 会话 + wasm 插件�
 
 | M10 模型与能力（Q） | ✅ 已完成（`v0.10.0-q`） | 模型模态（`ModelSpec.modality` 8 种 + 关键词猜测）、`/models` 模型管理页（按模态筛选/搜索/拉取/设为默认）、`AppSettings.capabilities` 六槽位能力绑定与设置页「能力模型」、`ProviderKind::jev` 决策适配器（`POST {base}/decisions`）、`decision_ask` 工具（noul/choice/score/text 四题型）；smoke 168 项 |
 
-`SCHEMA_VERSION` 当前为 7（v1 + B + C + E + F + `memory_entries.content_key` + v7 放宽 `sync_conflicts` 的 `session_id` 与 `entity` 白名单，容纳 `plugin` 冲突）；新里程碑继续按顺序占号，不重排已发布条目。
+`SCHEMA_VERSION` 当前为 11（v1 基线 + B/C/E/F + v6 `memory_entries.content_key` + v7 放宽 `sync_conflicts` + v8 `plugin_grants` + v9 `approval_events` + v10 `plugin_logs` + v11 `plugin_stats_daily`）；新里程碑继续按顺序占号，不重排已发布条目。
 
 ## 里程碑
 
@@ -198,3 +198,24 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M67 | 0.59.0 | `v0.59.0-v36` | 插件日志跨插件聚合页 `/logs`（四张级别计数卡、按插件 tally 吃时间窗与阈值而 levels 不吃、`(at,id)` 全序游标、未知插件不 404）、`lumen doctor --remote <url>`（读远端进程状态，与 `--fix` 互斥，四种失败文案） |
 | M68 | 0.60.0 | `v0.60.0-w37` | 插件日志按内容搜索（`%`/`_` 按字面、200 字符截断、`levels` 不吃搜索而 tally 吃）、`lumen doctor --watch` 只打变化（默认 30 秒、`--watch-count` 便于测试、与 `--json`/`--fix` 互斥） |
 | M69 | 0.61.0 | `v0.61.0-x38` | 单插件日志卡接上内容搜索（与聚合页同一套防抖/回车/清空，URL 键分开为 `?logSearch=`）；聚合页不再手拼 URL；`lumen doctor --watch` 加 `--only-changes` / `--fail-only`（只影响打印，不动退出码，首轮永远整表） |
+
+## 文档索引
+
+上面是里程碑流水，按专题找文档走这张表（新文档都进这里，别再只写在里程碑行里）：
+
+| 文档 | 讲什么 |
+| --- | --- |
+| [overview-details.md](overview-details.md) | 架构与 crate 职责、CLI/环境变量、内置工具与审批、插件清单与 ABI、上下文折叠、FAQ |
+| [interaction.md](interaction.md) | 命令面板、快捷键、图片与灯箱、语音、引用；窄屏页组与聊天滚动粘底 |
+| [plugin-ecosystem.md](plugin-ecosystem.md) | 仓库格式、`lumen plugin` 子命令、版本/升级/热重载、依赖与签名 |
+| [plugin-capability-grants.md](plugin-capability-grants.md) | 能力闸门、v8 `plugin_grants`、`GrantResolver`、审计与兼容 |
+| [plugin-hooks.md](plugin-hooks.md) | `tool.before/after`、`turn.before/after`、优先级与超时、调用记录 |
+| [plugin-hook-contract.md](plugin-hook-contract.md) | 钩子的 `reads`/`writes` 契约（声明即边界） |
+| [plugin-page-actions.md](plugin-page-actions.md) | 页面受控动作、两步确认与一次性令牌 |
+| [plugin-command-args.md](plugin-command-args.md) | 斜杠指令的 `args` 模板与用法行 |
+| [plugin-state-sync.md](plugin-state-sync.md) | 状态同步包、`LMNSYNC2`、插件冲突裁决 |
+| [plugin-config-history-sync.md](plugin-config-history-sync.md) | 配置历史 20 版、回滚、随包跨机 |
+| [plugin-trust-rotation.md](plugin-trust-rotation.md) | 当前/退役密钥三档与轮换步骤 |
+| [plugin-logs.md](plugin-logs.md) | 插件日志、崩溃栈、筛选与导出 |
+| [plugin-management.md](plugin-management.md) | `/plugins` 页、运行时台账、备份与报告 |
+| [approval-ledger.md](approval-ledger.md) | 审批账本 v9、`/api/audit`、`/audit` 页、`lumen audit`、待确认收件箱 |

@@ -209,3 +209,8 @@ B 的 `plugin-config/probe.json` 从 `{"api_key":"sk-b-local","endpoint":"http:/
 - 插件在裁决前被卸掉 → `host.get` 报 404（`entityId` 由导入侧按已装插件生成）。
 - 非 `plugin` 冲突走 `/apply` 会 400，文案指回 `/resolve`；`/resolve` 的旧语义不变（任何实体
   都只改状态，不写插件配置）。
+
+这套复用不是白捡的：`sync_conflicts` 是 v7 迁移重建过的表（`crates/lumen-store/src/migrate_v7.rs`）——
+`entity` 白名单补了 `'plugin'`、`session_id` 改成可空（插件冲突落 `NULL`，读出来还原空串），
+并补了 `(entity, resolution)` 索引，「只查插件冲突」才不用全表扫。历史行原样搬过去，
+会话级冲突仍随会话 `ON DELETE CASCADE` 删。

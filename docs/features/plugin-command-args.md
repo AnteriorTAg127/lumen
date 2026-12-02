@@ -140,4 +140,9 @@ composer 的补全条件没变：以 `/` 开头且还没打空格时才浮出下
 - `scripts/smoke.sh`：`GET /api/commands` 带 `args`、带参数指令把入参写进助手消息、
   少参数回用法行。
 
+「命中指令就不调模型」在账本上看得见：`crates/lumen-agent/src/turn.rs` 给这条指令记一条
+`usage`（`provider_id` / `model_id` 都是 `plugin-command`、tokens 全 0），助手消息的
+`model` 写 `plugin-command`，`meta.pluginCommand` 带 `usage = true`。所以按模型统计用量时
+不会凭空多一次上游请求，`/cost` 也不会把用法行算成钱；回一条消息的延迟里没有 provider 那一段。
+
 实测见 `docs/features/plugin-management.md` 的四之十节与本轮交付说明。

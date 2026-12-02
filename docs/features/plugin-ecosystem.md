@@ -76,11 +76,24 @@
 - 权限集合写入数据库 `plugins.manifest`，`GET /api/plugins` 返回；前端设置页展示为徽标；
 - 权限是**上限**：宿主按清单授予，插件运行期调用未授予的 op 会收到错误码，而不是静默失败。
 
+这条上限后来补成了硬闸门：v8 迁移的 `plugin_grants` 记「当前授予」，宿主在**加载期**拿声明集合去比，
+`http` 这类风险能力没授予就不实例化——插件落 `status="blocked"`、工具不进工具表、
+`GET /api/plugins/{id}/pages` 回 409，但详情仍 200，好让界面说清「缺哪一项授权」。
+这也是为什么「安装时勾过权限」不再算数：装完改 `plugin.toml` 再重载，走的还是同一道闸门。
+
 ## 5. 版本、升级与热重载
 
 - 升级 = 同 id 覆盖安装：先校验新版本 semver 更高（`--force` 可降级），备份旧目录到 `<plugins>/<id>.bak`，安装成功后删除备份；失败则回滚；
 - `lumen plugin install` 在服务运行时只写磁盘并给出提示，下次启动生效；
 - HTTP API `POST /api/plugins/reload` 已支持热重载（重新扫描 + 重建工具表），前端设置页有按钮；CLI 只负责落盘。
+- 版本比较统一走 `compare_versions`（`crates/lumen-plugins/src/registry.rs`）：任一边不是合法 semver 就返回
+  `None`，调用方按「无法比较」处理——既不当升级也不当降级，落回原来的覆盖安装行为，而不是拒绝安装。
+- 市场安装先算计划再动手：`plan_install_report` 把待装闭包按依赖拓扑排成 `order`，挡路的放进
+  `already` / `version_issues` / `missing` 而不是报错，所以 `GET /api/plugins/market/plan` 能先回答
+  「要装哪几个、哪个不满足」；`withDependencies` 再照这个顺序逐个装。
+- 签名信任在同一条路上裁决：`signature_verdict` / `verify_entry_trusted` 先按当前公钥验、再按退役公钥验，
+  只有当前密钥列表非空才强制（`enforced`）；强制时未签名或 keyId 对不上的包 `allows_install()` 为假，
+  市场与安装一起 400；不强制时放行，理由留在 `detail` 里。
 
 ## 6. 落地清单
 
