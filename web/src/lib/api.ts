@@ -10,7 +10,7 @@ import type { PluginBundle, PluginImportReport,
   NetworkProbe, NetworkStatus,
   InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, ScheduledCheckReport, UpgradePlan, UpgradePlanApplyReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogLevelCounts, PluginLogList, PluginLogOptions, PluginLogPage, PluginLogSessionsView, PluginLogTally, AggregateLogEntry, AggregateLogOptions, AggregateLogPage, LogExportFormat, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
   Provider, ProviderKind,
-  AgentPreset, PresetApplied, PresetDownload, PresetPreview, PresetImport, PresetImported, PresetInput, PresetList, PresetSaved, PresetUndo,
+  AgentPreset, PresetApplied, PresetDownload, PresetImportOptions, PresetPreview, PresetImport, PresetImported, PresetInput, PresetList, PresetSaved, PresetUndo,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
   StatsReport, ToolCallInput,
@@ -404,21 +404,28 @@ export const api = {
   /**
    * 导出：走 `GET /api/presets/{id}/export`，文件名优先取 `content-disposition`
    * （拿不到就返回空串，调用方自己拼 `lumen-preset-<name>.json`）。
+   * `withSkills` 时拼 `?withSkills=1`：响应升级成 `lumen-preset/2`，多带各技能正文。
    */
-  exportPreset: (id: string) => via(async (): Promise<PresetDownload> => {
-    const response = await request('GET', `${presetRoute(id)}/export`);
+  exportPreset: (id: string, options: { withSkills?: boolean } = {}) => via(async (): Promise<PresetDownload> => {
+    const response = await request('GET', `${presetRoute(id)}/export${query({ withSkills: options.withSkills ? 1 : undefined })}`);
     const disposition = response.headers.get('content-disposition') ?? '';
     const matched = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition);
     const blob = await response.blob();
     return { blob, filename: matched ? decodeURIComponent(matched[1].trim()) : '' };
-  }, () => mock.exportPreset(id)),
-  /** 导入：把导出文件的 JSON 原样回灌；`renameOnConflict` 为假时后端会对重名回 409。 */
-  importPreset: (payload: PresetImport, options: { renameOnConflict?: boolean } = {}) => via(
+  }, () => mock.exportPreset(id, options)),
+  /**
+   * 导入：把导出文件的 JSON 原样回灌；`renameOnConflict` 为假时后端会对重名回 409。
+   * `/2` 文件带 `skills` 正文，技能重名按 `skillConflict` 处理（缺省交给后端 rename）。
+   */
+  importPreset: (payload: PresetImport, options: PresetImportOptions = {}) => via(
     () => post<PresetImported>('/presets/import', {
-      format: payload.format || 'lumen-preset/1',
+      format: payload.format || (payload.skills?.length ? 'lumen-preset/2' : 'lumen-preset/1'),
       preset: payload.preset,
+      // 技能正文原样回灌；没有就别发空键（老后端不认也无所谓，但契约里它是可选的）。
+      ...(payload.skills?.length ? { skills: payload.skills } : {}),
       // 只有真要改名的场景才带这个字段：契约里它是可选的 `true`，缺省仍是 409。
       ...(options.renameOnConflict ? { renameOnConflict: true } : {}),
+      ...(options.skillConflict ? { skillConflict: options.skillConflict } : {}),
     }),
     () => mock.importPreset(payload, options),
   ),

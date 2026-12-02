@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetImport, PresetImported, PresetInput, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, SkillListResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, SkillListResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -164,15 +164,20 @@ let presetRows: AgentPreset[] = [
 /**
  * 演示模式的技能库：真后端读的是磁盘上的 `SKILL.md`，离线没有可回放的副本，
  * 这里给两条只读种子，让「会话预设」的技能白名单在 mock 下也能点（技能页同样受益）。
+ * `content` 是正文（`SKILL.md` 原文）：只在「连同技能一起导出」与导入落盘时用，
+ * `GET /api/skills` 的列表响应里不带它。
  */
-const skillRows: SkillSummary[] = [
+type MockSkillRow = SkillSummary & { content: string };
+let skillRows: MockSkillRow[] = [
   {
     name: 'code-review', description: '按严重程度挑代码问题，每条给可执行建议。', enabled: true, bytes: 640,
     updatedAt: date(), path: '/mock/skills/code-review/SKILL.md', warnings: [],
+    content: '按严重程度挑代码问题：先给结论，再按 P0/P1/P2 列出问题，每条都给出可执行的修改建议。',
   },
   {
     name: 'doc-draft', description: '起草与润色文档，先给结构再给正文。', enabled: true, bytes: 512,
     updatedAt: date(), path: '/mock/skills/doc-draft/SKILL.md', warnings: [],
+    content: '起草文档：先列三级结构，再逐节写正文；润色时保留原意，只改措辞与顺序。',
   },
 ];
 /** 预设名 trim 后 1–40 字符；后端是准的，这里只是先把明显不合规的挡住。 */
@@ -331,25 +336,109 @@ function duplicatePresetMock(id: string): PresetSaved {
   presetRows = [entry, ...presetRows];
   return clone({ preset: entry, notice: `已复制为「${entry.name}」` });
 }
-/** 导出：JSON 文件体对齐 `lumen-preset/1`，文件名对齐后端的 `lumen-preset-<slug>.json`。 */
-function exportPresetMock(id: string): PresetDownload {
-  const preset = clone(find(presetRows, id, '预设'));
-  const payload: PresetExport = { format: 'lumen-preset/1', exportedAt: date(), preset };
-  const slug = preset.name.trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-').replace(/^-+|-+$/g, '');
-  return { blob: new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }), filename: `lumen-preset-${slug || preset.id}.json` };
+/** 技能重名时的「换一个名字」：`<name>-2`、`<name>-3`…，上限 64 字符（与后端名字规则同宽）。 */
+function skillCopyName(name: string, taken: (candidate: string) => boolean): string {
+  const stem = name.slice(0, 58);
+  let candidate = `${stem}-2`;
+  for (let index = 3; taken(candidate); index += 1) candidate = `${stem}-${index}`;
+  return candidate.slice(0, 64);
 }
-/** 导入：文件里的 `preset.id` / 时间戳不用，重名时按 `renameOnConflict` 改名或报冲突（演示模式直接改名）。 */
-function importPresetMock(payload: PresetImport, options: { renameOnConflict?: boolean } = {}): PresetImported {
+/** 导出：JSON 文件体对齐 `lumen-preset/1`；带技能时升级成 `/2`，正文取自技能种子。 */
+function exportPresetMock(id: string, options: { withSkills?: boolean } = {}): PresetDownload {
+  const preset = clone(find(presetRows, id, '预设'));
+  const slug = preset.name.trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-').replace(/^-+|-+$/g, '');
+  const filename = `lumen-preset-${slug || preset.id}.json`;
+  if (!options.withSkills) {
+    const plain: PresetExport = { format: 'lumen-preset/1', exportedAt: date(), preset };
+    return { blob: new Blob([JSON.stringify(plain, null, 2)], { type: 'application/json' }), filename };
+  }
+  const names = preset.skills ?? [];
+  // 找得到正文的技能进 `skills`，本机不存在的名字进 `skillsOmitted`（与后端一致：导出不猜正文）。
+  const skills: PresetExportSkill[] = names.flatMap(name => {
+    const row = skillRows.find(item => item.name === name);
+    return row ? [{ name, content: row.content }] : [];
+  });
+  const omitted = names.filter(name => !skillRows.some(item => item.name === name));
+  const payload: PresetExport = {
+    format: 'lumen-preset/2', exportedAt: date(), preset, skills,
+    ...(omitted.length ? { skillsOmitted: omitted } : {}),
+  };
+  return { blob: new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }), filename };
+}
+/**
+ * 导入：文件里的 `preset.id` / 时间戳不用，重名时按 `renameOnConflict` 改名或报冲突（演示模式直接改名）。
+ * `/2` 文件带着技能正文：按 `skillConflict`（缺省 rename）落进演示技能库，
+ * 改名结果同步回预设的 `skills`，跳过的不动正文。
+ */
+function importPresetMock(payload: PresetImport, options: PresetImportOptions = {}): PresetImported {
   if (!payload || typeof payload !== 'object' || !payload.preset || typeof payload.preset !== 'object') throw new Error('导入文件缺少 preset 对象');
-  if (payload.format && payload.format !== 'lumen-preset/1') throw new Error(`不支持的预设格式「${payload.format}」，需要 lumen-preset/1`);
+  const format = payload.format || 'lumen-preset/1';
+  if (format !== 'lumen-preset/1' && format !== 'lumen-preset/2') {
+    throw new Error(`不支持的预设格式「${format}」，需要 lumen-preset/1 或 lumen-preset/2`);
+  }
   const input: PresetInput = { ...payload.preset };
   const name = presetName(input.name ?? '');
   if (!name) throw new Error('导入的预设没有名字');
   const conflict = presetRows.some(item => item.name === name);
   if (conflict && !options.renameOnConflict) throw new Error(`预设名称「${name}」已被占用`);
   const finalName = conflict ? copyName(name) : name;
-  const saved = savePreset({ ...input, name: finalName });
-  return clone({ preset: saved.preset, notice: conflict ? `已重命名为「${saved.preset.name}」并导入` : `已导入预设「${saved.preset.name}」`, renamed: conflict });
+  const policy: PresetSkillConflict = options.skillConflict ?? 'rename';
+  const counts = { imported: 0, renamed: 0, skipped: 0, overwritten: 0, ignored: 0, names: [] as string[] };
+  const renamed = new Map<string, string>();
+  let presetSkills = [...(input.skills ?? [])];
+  const allowed = new Set(presetSkills);
+  const seen = new Set<string>();
+  const incoming = format === 'lumen-preset/2' && Array.isArray(payload.skills) ? payload.skills : [];
+  for (const entry of incoming) {
+    const skillName = typeof entry?.name === 'string' ? entry.name.trim() : '';
+    const content = typeof entry?.content === 'string' ? entry.content : '';
+    // 与后端同一套校验：名字合法、正文非空；白名单外与重复条目只计数，不落地。
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(skillName)) throw new Error(`技能名不合法：${skillName || '（空）'}`);
+    if (!content.trim()) throw new Error(`技能「${skillName}」的正文为空`);
+    if (!seen.add(skillName) || !allowed.has(skillName)) { counts.ignored += 1; continue; }
+    const existing = skillRows.find(item => item.name === skillName);
+    if (!existing) {
+      skillRows = [...skillRows, {
+        name: skillName, description: `随预设「${finalName}」导入`, enabled: true, bytes: content.length,
+        updatedAt: date(), path: `/mock/skills/${skillName}/SKILL.md`, warnings: [], content,
+      }];
+      counts.imported += 1; counts.names.push(skillName);
+      if (!presetSkills.includes(skillName)) presetSkills.push(skillName);
+      continue;
+    }
+    if (policy === 'skip') { counts.skipped += 1; continue; }
+    if (policy === 'overwrite') {
+      skillRows = skillRows.map(item => item.name === skillName
+        ? { ...item, content, bytes: content.length, updatedAt: date() } : item);
+      counts.overwritten += 1; counts.names.push(skillName);
+      continue;
+    }
+    // rename：换一个没被占用的名字，并把预设里对旧名字的引用一起改掉。
+    const next = skillCopyName(skillName, candidate => skillRows.some(item => item.name === candidate));
+    skillRows = [...skillRows, {
+      name: next, description: existing.description, enabled: true, bytes: content.length,
+      updatedAt: date(), path: `/mock/skills/${next}/SKILL.md`, warnings: [], content,
+    }];
+    renamed.set(skillName, next);
+    counts.renamed += 1; counts.names.push(next);
+  }
+  if (renamed.size) presetSkills = presetSkills.map(item => renamed.get(item) ?? item);
+  const saved = savePreset({ ...input, name: finalName, skills: presetSkills });
+  const details = [
+    counts.renamed ? `${counts.renamed} 项重命名` : '',
+    counts.overwritten ? `${counts.overwritten} 项覆盖` : '',
+    counts.skipped ? `${counts.skipped} 项跳过` : '',
+  ].filter(Boolean).join('、');
+  const landed = counts.imported + counts.renamed + counts.overwritten;
+  const skillText = landed ? `与 ${landed} 项技能` : counts.skipped ? '，技能全部跳过' : '';
+  const prefix = conflict ? `已重命名为「${saved.preset.name}」并导入` : `已导入预设「${saved.preset.name}」`;
+  return clone({
+    preset: saved.preset,
+    notice: `${prefix}${skillText}${details ? `（${details}）` : ''}`,
+    renamed: conflict,
+    // 契约里响应恒带 `skills`（`/1` 文件就是四个 0 + 空 names），前端不必分叉。
+    skills: counts,
+  });
 }
 function saveMemory(input: MemoryInput, id = input.id ?? makeId('mem_'), isUpdate = false) {
   const current = isUpdate ? find(db.memory, id, '记忆') : db.memory.find(item => item.id === id);
@@ -1114,7 +1203,9 @@ export const mock = {
   skills: (input: { query?: string; enabledOnly?: boolean } = {}): SkillListResult => {
     const needle = input.query?.trim().toLowerCase() ?? '';
     const items = skillRows.filter(item => (!input.enabledOnly || item.enabled)
-      && (!needle || item.name.toLowerCase().includes(needle) || item.description.toLowerCase().includes(needle)));
+      && (!needle || item.name.toLowerCase().includes(needle) || item.description.toLowerCase().includes(needle)))
+      // 列表响应不带正文（真后端只给 bytes），正文只在导出 / 导入时用。
+      .map(({ content: _content, ...rest }) => rest);
     return clone({ items, root: '/mock/skills' });
   },
   /** 会话预设：列表带条数，形状对齐 `GET /api/presets` 的 `{ items, count }`。 */
@@ -1131,8 +1222,8 @@ export const mock = {
   applyPreset: (sessionId: string, presetId: string) => applyPresetMock(sessionId, presetId),
   undoPreset: (sessionId: string) => undoPresetMock(sessionId),
   duplicatePreset: (id: string) => duplicatePresetMock(id),
-  exportPreset: (id: string) => exportPresetMock(id),
-  importPreset: (payload: PresetImport, options?: { renameOnConflict?: boolean }) => importPresetMock(payload, options),
+  exportPreset: (id: string, options: { withSkills?: boolean } = {}) => exportPresetMock(id, options),
+  importPreset: (payload: PresetImport, options: PresetImportOptions = {}) => importPresetMock(payload, options),
   settings: () => clone(db.settings),
   updateSettings: (input: Partial<AppSettings>) => {
     const patch = clone(input);

@@ -129,15 +129,41 @@ export interface PresetPreview {
   persona?: { id: string; name: string };
 }
 export type PresetInput = Partial<Omit<AgentPreset, 'id' | 'createdAt' | 'updatedAt'>>;
-/** 导出文件体：`GET /api/presets/{id}/export` 原样返回这份 JSON（文件名走 content-disposition）。 */
-export interface PresetExport { format: 'lumen-preset/1'; exportedAt: IsoUtc; preset: AgentPreset }
-/** 导入请求体：`preset` 里的 `id` / 时间戳由后端重建，前端只把文件里的对象递上去。 */
+/** 带技能导出时随附的一条技能正文：名字 + `SKILL.md` 原文。 */
+export interface PresetExportSkill { name: string; content: string }
+/**
+ * 导出文件体：`GET /api/presets/{id}/export` 原样返回这份 JSON（文件名走 content-disposition）。
+ * `?withSkills=1` 时格式升级成 `lumen-preset/2`，多出 `skills`（找得到的技能正文）；
+ * 预设引用了、但导出端找不到的技能名落进 `skillsOmitted`。不带参数时仍是 `/1`，没有技能键。
+ */
+export interface PresetExport {
+  format: 'lumen-preset/1' | 'lumen-preset/2';
+  exportedAt: IsoUtc;
+  preset: AgentPreset;
+  skills?: PresetExportSkill[];
+  skillsOmitted?: string[];
+}
+/**
+ * 导入请求体：`preset` 里的 `id` / 时间戳由后端重建，前端只把文件里的对象递上去。
+ * `/2` 文件把技能正文放在 `skills` 里，原样回灌。
+ */
 export interface PresetImport {
   format?: string; exportedAt?: string; preset: PresetInput & { id?: string };
+  skills?: PresetExportSkill[];
+  skillsOmitted?: string[];
   renameOnConflict?: boolean;
 }
-/** 导入结果：`renamed` 为真表示重名，后端已经按「原名 副本 2」的样子改过名。 */
-export interface PresetImported { preset: AgentPreset; notice: string; renamed: boolean }
+/** 导入时技能重名的处理策略（缺省 rename）。 */
+export type PresetSkillConflict = 'rename' | 'skip' | 'overwrite';
+export interface PresetImportOptions { renameOnConflict?: boolean; skillConflict?: PresetSkillConflict }
+/**
+ * 导入结果：`renamed` 为真表示重名，后端已经按「原名 副本 2」的样子改过名。
+ * `skills` 只在带技能导入时出现：四条计数 + 落地后的技能名。
+ */
+export interface PresetImported {
+  preset: AgentPreset; notice: string; renamed: boolean;
+  skills?: { imported: number; renamed: number; skipped: number; overwritten: number; ignored: number; names: string[] };
+}
 /** 导出下载：`blob` 由调用方交给隐藏的 `<a download>`，`filename` 可能为空（那就自己拼一个）。 */
 export interface PresetDownload { blob: Blob; filename: string }
 export interface ContextBlock {

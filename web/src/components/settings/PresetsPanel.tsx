@@ -2,7 +2,7 @@ import { Copy, Download, Pencil, Play, Plus, SlidersHorizontal, Trash2, Upload }
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
 import { costApi } from '../../lib/costApi';
-import type { AgentPreset, ApprovalMode, MemoryScope, ModelRow, PresetImport, PresetInput, Provider, Session, SkillListResult, SkillSummary, ToolSpec } from '../../lib/types';
+import type { AgentPreset, ApprovalMode, MemoryScope, ModelRow, PresetImport, PresetImported, PresetInput, Provider, Session, SkillListResult, SkillSummary, ToolSpec } from '../../lib/types';
 import { DeleteConfirmation, errorMessage, SettingsError, SettingsLoading, SettingsNotice, useSettingsAction, useSettingsResource } from './common';
 
 /**
@@ -61,6 +61,21 @@ const draftFor = (preset?: AgentPreset) => ({
 
 /** 后端没给文件名时的兜底：`lumen-preset-<name>.json`（名字里的空格与标点压成连字符）。 */
 const slugOf = (name: string) => name.trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-').replace(/^-+|-+$/g, '') || 'preset';
+/**
+ * 导入反馈：后端的 `notice` 优先；老后端只会说预设的事，技能条数就得自己按 `skills` 拼。
+ * `skillConflict` 固定 rename（分享过来先能用），所以只报「落地 / 重命名 / 跳过」三项。
+ */
+const skillSummary = (base: string, result: PresetImported) => {
+  const counts = result.skills;
+  if (!counts || /技能/.test(base)) return base;
+  const landed = counts.imported + counts.renamed + counts.overwritten;
+  const parts = [
+    landed ? `${landed} 项技能已落地` : '',
+    counts.renamed ? `${counts.renamed} 项重命名` : '',
+    counts.skipped ? `${counts.skipped} 项跳过` : '',
+  ].filter(Boolean);
+  return parts.length ? `${base}；技能：${parts.join('、')}` : base;
+};
 /** 导出走隐藏的 `<a download>`：和聊天页 saveDownload 同一套做法，但这里不引页面模块。 */
 const saveBlob = (blob: Blob, name: string) => {
   const url = URL.createObjectURL(blob);
@@ -77,6 +92,8 @@ export function PresetsPanel({ onChange }: { onChange?: () => void }) {
   const [status, setStatus] = useState('');
   const [confirm, setConfirm] = useState<AgentPreset | null>(null);
   const [targets, setTargets] = useState<Record<string, string>>({});
+  // 导出浮层：只有带技能的预设才停一下问「要不要连技能一起打包」。
+  const [exporting, setExporting] = useState<{ item: AgentPreset; withSkills: boolean } | null>(null);
   const action = useSettingsAction();
   const removal = useSettingsAction();
   // 复制/导出/导入共用一条反馈：结果和原文错误都落在 `.settings-feedback` 上。
@@ -127,13 +144,19 @@ export function PresetsPanel({ onChange }: { onChange?: () => void }) {
       if (ok && text) setStatus(text);
     })();
   };
-  /** 导出：优先用后端的 `content-disposition` 文件名，拿不到就按名字拼一个。 */
-  const exportOne = (item: AgentPreset) => {
+  /** 真正落盘：`withSkills` 时后端回 `lumen-preset/2`（带各技能正文），否则还是 `/1`。 */
+  const download = (item: AgentPreset, withSkills: boolean) => {
     void transfer.run(async () => {
-      const { blob, filename } = await api.exportPreset(item.id);
+      const { blob, filename } = await api.exportPreset(item.id, { withSkills });
       saveBlob(blob, filename || `lumen-preset-${slugOf(item.name)}.json`);
-      return `已导出「${item.name}」`;
+      return withSkills && item.skills?.length ? `已导出「${item.name}」与 ${item.skills.length} 项技能` : `已导出「${item.name}」`;
     });
+  };
+  /** 导出：带技能的先弹勾选浮层；没有技能白名单就保持一键直下。 */
+  const exportOne = (item: AgentPreset) => {
+    transfer.clear();
+    if (item.skills?.length) { setExporting({ item, withSkills: true }); return; }
+    download(item, false);
   };
   /** 导入：读文件原文 → JSON.parse → 交给后端；解析与 400/409 的原文都挂到 `.settings-feedback`。 */
   const importFile = (file: File) => {
@@ -143,10 +166,11 @@ export function PresetsPanel({ onChange }: { onChange?: () => void }) {
       try { parsed = JSON.parse(text); }
       catch (cause) { throw new Error(`JSON 解析失败：${errorMessage(cause)}`); }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('导入文件必须是一个 JSON 对象（lumen-preset/1）');
-      const result = await api.importPreset(parsed as PresetImport, { renameOnConflict: true });
+      // 技能重名一律 rename：分享过来的包先能用起来，改名（而不是覆盖别人正文）风险最小。
+      const result = await api.importPreset(parsed as PresetImport, { renameOnConflict: true, skillConflict: 'rename' });
       setData(current => current && ({ ...current, list: { items: [result.preset, ...current.list.items], count: current.list.count + 1 } }));
       select(result.preset.id); setCreate(false); onChange?.();
-      return result.notice || (result.renamed ? `已重命名为「${result.preset.name}」并导入` : `已导入预设「${result.preset.name}」`);
+      return skillSummary(result.notice || (result.renamed ? `已重命名为「${result.preset.name}」并导入` : `已导入预设「${result.preset.name}」`), result);
     });
   };
   return <>
@@ -190,7 +214,42 @@ export function PresetsPanel({ onChange }: { onChange?: () => void }) {
     {confirm && <DeleteConfirmation title="删除会话预设" description={`删除「${confirm.name}」？已套用到会话上的人设不受影响。`} action={removal}
       onClose={() => { removal.clear(); setConfirm(null); }}
       onConfirm={async () => { await api.deletePreset(confirm.id); setData(current => current && ({ ...current, list: { items: current.list.items.filter(row => row.id !== confirm.id), count: Math.max(0, current.list.count - 1) } })); if (selected === confirm.id) select(undefined); setCreate(false); setStatus('预设已删除'); onChange?.(); return '预设已删除'; }}/>}
+    {exporting && <ExportDialog preset={exporting.item} withSkills={exporting.withSkills} busy={transfer.busy}
+      onToggle={value => setExporting(current => current && { ...current, withSkills: value })}
+      onCancel={() => { transfer.clear(); setExporting(null); }}
+      onConfirm={() => { const { item, withSkills } = exporting; setExporting(null); download(item, withSkills); }}/>}
   </>;
+}
+
+/**
+ * 「导出会话预设」浮层。自己写而不是复用通用 Modal：那个会把 `aria-label` 换成自己的标题、
+ * 还会在捕获阶段吞掉 Enter，e2e 与键盘用户都不好按。这里只有说明 + 勾选框 + 两个按钮。
+ */
+function ExportDialog({ preset, withSkills, busy, onToggle, onCancel, onConfirm }: {
+  preset: AgentPreset;
+  withSkills: boolean;
+  busy: boolean;
+  onToggle: (value: boolean) => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const count = preset.skills?.length ?? 0;
+  return <div className="settings-export-backdrop"
+    onClick={event => { if (event.target === event.currentTarget) onCancel(); }}
+    onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); onCancel(); } }}>
+    <div className="settings-export-dialog" role="dialog" aria-modal="true" aria-label="导出会话预设">
+      <h2>导出「{preset.name}」</h2>
+      <p className="settings-help">勾上会把技能正文写进 `lumen-preset/2` 文件，对方导入时技能随预设一起落地；不勾只导预设本身。</p>
+      <label className="toggle-field settings-export-option">
+        <input type="checkbox" data-preset-export-skills checked={withSkills} onChange={event => onToggle(event.target.checked)}/>
+        连同 {count} 项技能一起导出
+      </label>
+      <div className="form-actions settings-actions">
+        <button type="button" className="button secondary" data-preset-export-cancel onClick={onCancel}>取消</button>
+        <button type="button" className="button primary" data-preset-export-confirm autoFocus disabled={busy} onClick={onConfirm}>{busy ? '正在导出…' : '导出'}</button>
+      </div>
+    </div>
+  </div>;
 }
 
 /**
