@@ -139,7 +139,8 @@ export interface PresetExportSkill { name: string; content: string }
 export interface PresetExport {
   format: 'lumen-preset/1' | 'lumen-preset/2';
   exportedAt: IsoUtc;
-  preset: AgentPreset;
+  /** 文件里**没有** `id` / `createdAt` / `updatedAt` / `useCount` / `lastUsedAt`：导出的是配方。 */
+  preset: PresetInput & { id?: string };
   skills?: PresetExportSkill[];
   skillsOmitted?: string[];
 }

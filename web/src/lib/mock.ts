@@ -346,10 +346,13 @@ function skillCopyName(name: string, taken: (candidate: string) => boolean): str
 /** 导出：JSON 文件体对齐 `lumen-preset/1`；带技能时升级成 `/2`，正文取自技能种子。 */
 function exportPresetMock(id: string, options: { withSkills?: boolean } = {}): PresetDownload {
   const preset = clone(find(presetRows, id, '预设'));
+  // 导出的是「配方」不是本机这一行：id、时间戳、使用计数跨机分享没有意义，与后端一致地抹掉。
+  const recipe: Partial<AgentPreset> = { ...preset };
+  delete recipe.id; delete recipe.createdAt; delete recipe.updatedAt; delete recipe.useCount; delete recipe.lastUsedAt;
   const slug = preset.name.trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-').replace(/^-+|-+$/g, '');
   const filename = `lumen-preset-${slug || preset.id}.json`;
   if (!options.withSkills) {
-    const plain: PresetExport = { format: 'lumen-preset/1', exportedAt: date(), preset };
+    const plain: PresetExport = { format: 'lumen-preset/1', exportedAt: date(), preset: recipe };
     return { blob: new Blob([JSON.stringify(plain, null, 2)], { type: 'application/json' }), filename };
   }
   const names = preset.skills ?? [];
@@ -360,7 +363,7 @@ function exportPresetMock(id: string, options: { withSkills?: boolean } = {}): P
   });
   const omitted = names.filter(name => !skillRows.some(item => item.name === name));
   const payload: PresetExport = {
-    format: 'lumen-preset/2', exportedAt: date(), preset, skills,
+    format: 'lumen-preset/2', exportedAt: date(), preset: recipe, skills,
     ...(omitted.length ? { skillsOmitted: omitted } : {}),
   };
   return { blob: new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }), filename };
