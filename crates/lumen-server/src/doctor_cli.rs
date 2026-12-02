@@ -572,9 +572,14 @@ fn quiet_flag(args: &DoctorCli) -> &'static str {
 fn collect(mode: &Mode, data_dir: &Option<PathBuf>) -> Result<(Report, String), String> {
     match mode {
         Mode::Local { fix, dry_run } => {
-            let (report, config) = local_report(data_dir.clone(), *fix, *dry_run)
+            // 清单那句不进水读的差异流：`--watch` 的 stdout 是逐轮 diff，多一行就等于
+            // 每轮都「有变化」。`--watch --fix` 下文件照样更新，只是嘴上不说。
+            let run = local_report(data_dir.clone(), *fix, *dry_run)
                 .map_err(|err| format!("体检没跑起来：{err}"))?;
-            Ok((report, format!("{}（本机）", config.data_dir.display())))
+            Ok((
+                run.report,
+                format!("{}（本机）", run.config.data_dir.display()),
+            ))
         }
         Mode::Remote(target) => {
             let report = remote_report(target)?;
@@ -1261,6 +1266,18 @@ fn post(url: &str, payload: &Value) -> Result<(), String> {
 // 本地：开库跑检查（原样保留）
 // ---------------------------------------------------------------------------
 
+/// 本地一轮体检的全部产物。
+///
+/// `note` 是 `--fix` 落缺失技能清单（`exports/skills-missing.md`）之后那句「写没写成」。
+/// 它**不放进** [`Report`]：清单不是一项修复（写不进去不该让退出码变 1），也不该出现在
+/// `--json` 的 stdout 里——那一路只放报告本身，这句话走 stderr。
+struct LocalRun {
+    report: Report,
+    /// 渲染 `来源：` 时要数据目录。
+    config: AppConfig,
+    note: Option<String>,
+}
+
 fn run_local(
     args: &DoctorCli,
     data_dir: Option<PathBuf>,
@@ -1271,26 +1288,37 @@ fn run_local(
     if dry_run && !fix {
         eprintln!("· --dry-run 只配 --fix 用：这次没有 --fix，什么都没改");
     }
-    let (report, config) =
-        local_report(data_dir, fix, dry_run).map_err(|err| format!("体检没跑起来：{err}"))?;
-    let text = if args.json {
-        render_json(&report).map_err(|err| format!("序列化失败：{err}"))?
+    let run = local_report(data_dir, fix, dry_run).map_err(|err| format!("体检没跑起来：{err}"))?;
+    let mut text = if args.json {
+        render_json(&run.report).map_err(|err| format!("序列化失败：{err}"))?
     } else {
         // 本地跑的这份报告不知道「我在哪个目录上跑的」，数据目录从 `AppConfig` 拿。
-        render(&report, &format!("{}（本机）", config.data_dir.display()))
+        render(
+            &run.report,
+            &format!("{}（本机）", run.config.data_dir.display()),
+        )
     };
+    if let Some(note) = &run.note {
+        if args.json {
+            // `--json` 的 stdout 只有报告：`lumen doctor --fix --json | jq` 不该被一行
+            // 中文打断，所以清单那句走 stderr，和 `--dry-run` 那句同一个待遇。
+            eprintln!("{note}");
+        } else {
+            text.push_str(&format!("{note}\n"));
+        }
+    }
     Ok(Outcome {
         text,
-        code: exit_code(&report),
+        code: exit_code(&run.report),
     })
 }
 
-/// 开本机库跑一遍，连同一份 `AppConfig` 交回去（渲染 `来源：` 要用数据目录）。
+/// 开本机库跑一遍。清单那句 `note` 只在 `--fix` 时才有（见 [`LocalRun`]）。
 fn local_report(
     data_dir: Option<PathBuf>,
     fix: bool,
     dry_run: bool,
-) -> lumen_core::Result<(Report, AppConfig)> {
+) -> lumen_core::Result<LocalRun> {
     let config = AppConfig::resolve(data_dir, None)?;
     // 与启动路径一致：先开库（迁移在这里跑完），再按设置摆出出网客户端。
     let store = Store::open(config.db_path())?;
@@ -1309,7 +1337,19 @@ fn local_report(
         } else {
             doctor::report(&store, &config, &plugins).await
         };
-        Ok::<(Report, AppConfig), lumen_core::Error>((report, config))
+        // 清单排在修复之后、渲染之前：它读的是 `report` 里那两项的结论（这一轮到底是
+        // 不是有缺失），用的是同一份 `generated_at`，所以文件里那句「在 … 生成」与
+        // 终端上的报告是同一个时刻。
+        let note = if fix {
+            doctor::write_missing_skills_md(&store, &config, &report, dry_run).await
+        } else {
+            None
+        };
+        Ok::<LocalRun, lumen_core::Error>(LocalRun {
+            report,
+            config,
+            note,
+        })
     })
 }
 
@@ -1477,6 +1517,12 @@ fn parse_report(body: &str) -> Result<Report, String> {
             )?),
             detail: require_str(item, "detail", &format!("checks[{index}].detail"))?,
             hint: require_str(item, "hint", &format!("checks[{index}].hint"))?,
+            // `remedy` 是 0.73.0 之后才有的可缺省键：缺了就当没有（老服务端回的报告
+            // 照旧能读），也照旧只有提示可看。
+            remedy: item
+                .get("remedy")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             facts: item.get("facts").cloned().unwrap_or(Value::Null),
             // 0.73.0 之前没有这个键：老服务端回的报告按「只报告」处理更安全，
             // 反正远程这条路 `--fix` 也进不来（两者互斥）。
@@ -1645,6 +1691,11 @@ fn push_check(out: &mut String, check: &Check) {
     out.push_str(&format!("{tag}{pad} {} — {}\n", check.title, check.detail));
     if check.level != Level::Ok {
         out.push_str(&format!("        → {}\n", check.hint));
+        // `remedy` 排在 `hint` 后面一行、用另一种箭头：`→` 是「问题在哪」，`⇒` 是「按
+        // 哪里就能好」。只有真有一键动作的项才有这一行，所以绝大多数检查项仍然是老样子。
+        if let Some(remedy) = &check.remedy {
+            out.push_str(&format!("        ⇒ {remedy}\n"));
+        }
     }
 }
 
@@ -1734,6 +1785,7 @@ mod tests {
             title,
             detail: detail.to_string(),
             hint: "看一眼".to_string(),
+            remedy: None,
             facts: serde_json::Value::Null,
             fixable: true,
         }

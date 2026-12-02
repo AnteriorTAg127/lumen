@@ -620,3 +620,217 @@ async fn consistent_references_stay_ok() {
         assert_eq!(item["fixable"], false, "{item}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// `remedy`：只在真有一键动作的项上出现
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn missing_references_carry_an_actionable_remedy() {
+    let (dir, app, store) = fixture().await;
+    write_skill(&dir.0, "pdf");
+    // 一个会话同时踩两项：预设没了、技能也缺一个。
+    session_with_meta(
+        &store,
+        "两边都缺",
+        serde_json::json!({
+            "presetId": "pres_dead00000001",
+            "presetName": "深度研究",
+            "skills": ["pdf", "ocr"],
+        }),
+    )
+    .await;
+
+    let body = get(&app, "/api/doctor").await;
+
+    let item = check(&body, "sessions.preset-missing");
+    assert_eq!(item["level"], "warn", "{item}");
+    let remedy = item["remedy"].as_str().unwrap_or_default();
+    // 两条路都得写出来：重新套一个预设、或者把指着的 id 清掉。
+    assert!(
+        remedy.contains("套用预设"),
+        "remedy 要说清怎么重新选：{remedy}"
+    );
+    assert!(
+        remedy.contains("meta.presetId"),
+        "remedy 要点名要清哪个键：{remedy}"
+    );
+
+    let item = check(&body, "sessions.skill-missing");
+    assert_eq!(item["level"], "warn", "{item}");
+    let remedy = item["remedy"].as_str().unwrap_or_default();
+    // 路一：从别的机器导出带正文的预设包；路二：在 /skills 按同名新建。
+    assert!(remedy.contains("withSkills=1"), "{remedy}");
+    assert!(remedy.contains("lumen-preset/2"), "{remedy}");
+    assert!(remedy.contains("/skills"), "{remedy}");
+    assert!(
+        remedy.contains("名字必须完全一致"),
+        "白名单存的是名字，这条必须说清：{remedy}"
+    );
+}
+
+#[tokio::test]
+async fn only_broken_reference_checks_show_up_with_a_remedy() {
+    let (_dir, app, _store) = fixture().await;
+    let body = get(&app, "/api/doctor").await;
+    let checks = body["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), CHECK_IDS.len());
+    for item in checks {
+        let id = item["id"].as_str().unwrap();
+        // 十二条全绿：连这两项也不该挂 remedy——`ok` 的项没有要补的动作。
+        assert!(
+            item.get("remedy").is_none(),
+            "`{id}` 是 {}，不该带 remedy：{}",
+            item["level"],
+            item["remedy"]
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `--fix` 的第四件产物：`exports/skills-missing.md`
+// ---------------------------------------------------------------------------
+
+/// 与 CLI `--fix` 同一个调用顺序：先体检（顺带修三件），再落清单。
+async fn fix_and_note(config: &AppConfig, store: &Store, dry_run: bool) -> Option<String> {
+    let plugins = store.list_plugins().await.unwrap();
+    let report = doctor::report_with_fixes(store, config, &plugins, dry_run).await;
+    doctor::write_missing_skills_md(store, config, &report, dry_run).await
+}
+
+fn checklist_path(config: &AppConfig) -> PathBuf {
+    config.data_dir.join("exports").join("skills-missing.md")
+}
+
+#[tokio::test]
+async fn fix_writes_one_checklist_and_keeps_it_after_the_gap_closes() {
+    let (_dir, config, store) = fix_setup().await;
+    write_skill(&config.data_dir, "pdf");
+    session_with_meta(
+        &store,
+        "缺一个的会话",
+        serde_json::json!({ "skills": ["pdf", "ocr"] }),
+    )
+    .await;
+    session_with_meta(
+        &store,
+        "缺两个的会话",
+        serde_json::json!({ "skills": ["ocr", "sheet"] }),
+    )
+    .await;
+
+    let note = fix_and_note(&config, &store, false).await.unwrap();
+    let path = checklist_path(&config);
+    assert!(
+        note.contains(path.to_string_lossy().as_ref()),
+        "提示里要有落地的路径：{note}"
+    );
+    assert!(note.contains("2 个会话 · 3 个技能"), "{note}");
+
+    let body = std::fs::read_to_string(&path).unwrap();
+    assert!(body.starts_with("# 缺失技能清单\n"), "{body}");
+    assert!(body.contains("| 会话 | 标题 | 缺失技能 |"), "{body}");
+    // 会话 id 与标题（`Session::new` 造的标题就是它）都要能对上号。
+    assert!(
+        body.contains("缺一个的会话") && body.contains("缺两个的会话"),
+        "{body}"
+    );
+    assert!(body.contains("ocr") && body.contains("sheet"), "{body}");
+    assert!(!body.contains("pdf"), "还在的技能不该被列进来：{body}");
+    // 末尾那两条补救路线：与 `remedy` 是同一段话。
+    assert!(
+        body.contains("withSkills=1") && body.contains("/skills"),
+        "{body}"
+    );
+    assert!(
+        body.contains("## 两条补救路线（挑一条）"),
+        "清单末尾要有照抄的命令：{body}"
+    );
+    let rows = body
+        .lines()
+        .filter(|line| {
+            line.starts_with("| ") && !line.starts_with("| ---") && !line.starts_with("| 会话")
+        })
+        .count();
+    assert_eq!(rows, 2, "两个会话两行：{body}");
+
+    // 同一天再 `--fix` 一次：覆盖同一份，不堆文件也不追加行。
+    let again = fix_and_note(&config, &store, false).await.unwrap();
+    assert!(again.contains("已写入"), "{again}");
+    let files: Vec<String> = std::fs::read_dir(config.data_dir.join("exports"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(files, vec!["skills-missing.md".to_string()], "{files:?}");
+    let body = std::fs::read_to_string(&path).unwrap();
+    let rows = body
+        .lines()
+        .filter(|line| {
+            line.starts_with("| ") && !line.starts_with("| ---") && !line.starts_with("| 会话")
+        })
+        .count();
+    assert_eq!(rows, 2, "覆盖而不是追加：{body}");
+
+    // 缺口补上之后：不再产提示，但旧清单留在原处（删不删是人的决定）。
+    write_skill(&config.data_dir, "ocr");
+    write_skill(&config.data_dir, "sheet");
+    let closed = fix_and_note(&config, &store, false).await;
+    assert_eq!(closed, None, "没有缺失项就不该有提示");
+    assert!(path.exists(), "没有缺失项也不该删旧清单");
+}
+
+#[tokio::test]
+async fn dry_run_never_writes_the_checklist() {
+    let (_dir, config, store) = fix_setup().await;
+    session_with_meta(
+        &store,
+        "缺技能的会话",
+        serde_json::json!({ "skills": ["ocr"] }),
+    )
+    .await;
+
+    let note = fix_and_note(&config, &store, true).await.unwrap();
+    assert!(note.contains("--dry-run"), "{note}");
+    assert!(
+        !checklist_path(&config).exists(),
+        "--dry-run 一个字节都不落盘"
+    );
+}
+
+#[tokio::test]
+async fn checklist_write_failure_only_warns() {
+    let (_dir, config, store) = fix_setup().await;
+    session_with_meta(
+        &store,
+        "缺技能的会话",
+        serde_json::json!({ "skills": ["ocr"] }),
+    )
+    .await;
+    // `exports` 被一个普通文件占住：与 `one_failed_fix_does_not_stop_the_others` 同一手法。
+    std::fs::write(config.data_dir.join("exports"), b"x").unwrap();
+
+    let note = fix_and_note(&config, &store, false).await.unwrap();
+    assert!(note.contains("写不进"), "{note}");
+    assert!(note.contains("不影响退出码"), "{note}");
+}
+
+#[tokio::test]
+async fn checklist_escapes_text_that_would_break_the_table() {
+    let (_dir, config, store) = fix_setup().await;
+    // 白名单存的是用户写的字符串：带竖线、换行的名字也得老老实实待在格子里。
+    session_with_meta(
+        &store,
+        "标题里有 | 竖线",
+        serde_json::json!({ "skills": ["oc|r", "li\nne"] }),
+    )
+    .await;
+    fix_and_note(&config, &store, false).await.unwrap();
+
+    let body = std::fs::read_to_string(checklist_path(&config)).unwrap();
+    assert!(body.contains("oc\\|r"), "{body}");
+    assert!(body.contains("标题里有 \\| 竖线"), "{body}");
+    // 表头 + 分隔行 + 一行数据：没有多出来的行。
+    let table_lines = body.lines().filter(|line| line.starts_with('|')).count();
+    assert_eq!(table_lines, 3, "{body}");
+}

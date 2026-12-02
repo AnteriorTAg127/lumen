@@ -5,12 +5,14 @@
 //!
 //! 三条硬规则（`tests/doctor.rs` 逐条钉住）：
 //!
-//! 1. **形状固定**：`id` / `level` / `title` / `detail` / `hint` / `facts`。
+//! 1. **形状固定**：`id` / `level` / `title` / `detail` / `hint` / `facts` / `fixable`，
+//!    外加可能不出现的 `remedy`（一步就能做的补救，见 [`with_remedy`]）。
 //!    `id` 是稳定契约（[`CHECK_IDS`]），改名等于破坏脚本与截图。
 //! 2. **等级语义写死**：`fail` = 现在就坏了（数据写不进、库版本对不上、插件崩过）；
 //!    `warn` = 能用但有坑；`ok` = 没事。`warn` 不升级成 `fail` 来吓人，
 //!    也不为了好看把该报的坑吞成 `ok`。
 //! 3. **每项都有 `hint`**：一句话说清点哪、跑哪条命令。没有可操作建议的检查项不要加。
+//!    `remedy` 比 `hint` 更严：只给那些真有一个「人按一下就能做完」的动作的项，宁缺勿滥。
 //!
 //! **默认只读**：唯一一次写是 `data-dir` 的探针文件（写完立刻删）。不做出网探测
 //! （`network` 只报配置，真探测在 `POST /api/network/test`），不遍历 `target/`
@@ -22,6 +24,10 @@
 //! `failed`，不影响另外两个。做完**不重跑检查**：报告里的十二项仍是修复前那一刻的状态
 //! （否则看起来像「修好了」，而事实是下一轮体检才知道）。`--dry-run` 只报计划，
 //! 一个字节都不改。`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
+//!
+//! `--fix` 另外落一份 `<data>/exports/skills-missing.md`（缺失技能清单，见
+//! [`write_missing_skills_md`]）：它不是第四个 [`Fix`]——写不进去只 warn，不影响退出码，
+//! 所以 `FIX_IDS` 仍是三项，JSON 的 `fixes` 数组也不会多出一条。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -78,6 +84,11 @@ const WAL_WARN_BYTES: u64 = 256 * 1024 * 1024;
 const BACKUP_MAX_AGE_DAYS: i64 = 7;
 /// 导出目录名：dataDir 下的 `exports/`。
 const EXPORTS_DIR: &str = "exports";
+/// `--fix` 落下的缺失技能清单：`<dataDir>/exports/skills-missing.md`。
+///
+/// 文件名固定、不带时间戳：同一天跑几次 `--fix` 覆盖同一份，不堆文件——这张表是
+/// 「现在缺什么」，不是「第几次体检时缺什么」。
+const SKILLS_MISSING_FILE: &str = "skills-missing.md";
 /// 技能目录名：dataDir 下的 `skills/<name>/SKILL.md`。
 const SKILLS_DIR: &str = "skills";
 /// 技能主文件名（与 `crates/lumen-store/src/skills.rs` 的 `SKILL_FILE` 同一个）。
@@ -149,6 +160,12 @@ pub struct Check {
     pub detail: String,
     /// 该点哪 / 跑哪条命令。
     pub hint: String,
+    /// 真有一个「人按一下就能做完」的动作时，那条动作。**不出现**（不是 `null`，与
+    /// [`Report::fixes`] 同一个风格）表示这一项没有这种动作——`hint` 已经说清了该看哪儿。
+    ///
+    /// 判定标准见 [`with_remedy`]：宁缺勿滥，宁可只留 `hint` 也不要把「该怎么想」写成动作。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remedy: Option<String>,
     /// 机器可读的补充事实（计数、字节数、id 列表，最多 [`TOP_N`] 条）。
     pub facts: Value,
     /// 这一项的偏差 `--fix` 能不能碰：`false` = **只报告**，`--fix` 只打一行
@@ -1732,6 +1749,38 @@ fn stats_cutoff(keep_days: i64) -> String {
 // 2. **一次一条 `SELECT`**：`Store::list_session_refs` 读完整张表，`list_presets` 读
 //    完整张预设表；后面全是内存里的分组，几千条会话也是毫秒级。
 // 3. **计数按会话**（1~4 个 → warn，≥5 → fail），**展示按目标聚合**（`名字（几个会话）`）。
+//
+// 这两项也是 `remedy` 唯一的两处用武之地：毛病是「会话里留着一个指不着的引用」，而收敛
+// 它的动作短到一句话能说完（重新套一个预设、按同名建技能、导入带正文的预设包）。
+
+/// `sessions.preset-missing` 的 `remedy`：两句路都是现成入口，不用手改库。
+///
+/// 「清掉 `meta.presetId`」不写具体命令：它不在 `PATCH /api/sessions/<id>` 的可写字段
+/// 里（那一层故意不给它开写口），撤销那次套用会连带清掉它——文案只说「清掉」这件事，
+/// 具体用哪只手由人挑。
+const PRESET_REMEDY: &str =
+    "预设已被删除：在聊天页「套用预设」重新选一个（会覆盖这条会话的旧引用），\
+                             或直接清掉该会话的 `meta.presetId`。";
+
+/// `sessions.skill-missing` 的两条路，顺序就是「先搬、再建」。
+///
+/// 两条都真能走通：导出带正文是 0.74.0 起的 `lumen-preset/2`（`withSkills=1` 才升级成
+/// `/2`，否则文件里只有名字）；`/skills` 新建是本地那条，名字必须逐字一致——白名单存的是
+/// 名字，差一个字符就还是悬空，这条写漏了整句话就白给。
+const SKILL_REMEDY_PATHS: [&str; 2] = [
+    "如果这些技能是从别的机器带过来的预设：在那台机器上 `GET /api/presets/{id}/export?withSkills=1` \
+     导出 `lumen-preset/2`，本机导入时连正文一起落地",
+    "否则在 `/skills` 按同名新建（名字必须完全一致——白名单存的是名字）",
+];
+
+/// 把两条路连成 `remedy` 那一段话：JSON 里只有一个 `remedy` 字段，`exports/skills-missing.md`
+/// 末尾那条编号列表用的也是这两句，两处不许各写一份。
+fn skill_remedy() -> String {
+    format!(
+        "两条路：①{}；②{}。",
+        SKILL_REMEDY_PATHS[0], SKILL_REMEDY_PATHS[1]
+    )
+}
 
 /// 一个「被引用、但目标已经不在了」的东西，按目标聚合后的展示单位。
 struct RefGroup {
@@ -1782,6 +1831,49 @@ fn skill_present(root: &Path, name: &str, cache: &mut HashMap<String, bool>) -> 
         lumen_store::SkillStore::is_valid_name(name) && root.join(name).join(SKILL_FILE).is_file();
     cache.insert(name.to_string(), present);
     present
+}
+
+/// 一个会话缺了哪些技能：检查项按目标聚合，`--fix` 的清单按会话逐行——两种呈现，
+/// 一份事实（拆成两份，迟早会有一天两边算得不一样）。
+struct MissingSkills {
+    /// 会话 id。
+    id: String,
+    /// 缺的技能名：升序、去重；空名字原样留着（清单里画成「（空名字）」）。
+    names: Vec<String>,
+    /// 会话标题：检测时留空（`list_session_refs` 只读 `id`/`meta`），写清单时回填。
+    title: String,
+}
+
+/// 逐会话找出 `meta.skills` 里磁盘上找不到的技能（目录或 `SKILL.md` 没了，或名字本身不合法）。
+///
+/// 同一个名字在几个会话里重复出现只 stat 一次（`cache` 跨会话共用）；同一个会话里写了
+/// 两次同名技能只算一次引用——与检查项的计数口径完全一致。
+fn missing_skills(root: &Path, refs: &[SessionRefs]) -> Vec<MissingSkills> {
+    let mut cache: HashMap<String, bool> = HashMap::new();
+    let mut out: Vec<MissingSkills> = Vec::new();
+    for session in refs {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut names: Vec<String> = Vec::new();
+        for name in skill_refs(&session.meta) {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if skill_present(root, &name, &mut cache) {
+                continue;
+            }
+            names.push(name);
+        }
+        if names.is_empty() {
+            continue;
+        }
+        names.sort();
+        out.push(MissingSkills {
+            id: session.id.clone(),
+            names,
+            title: String::new(),
+        });
+    }
+    out
 }
 
 /// 按「引用数降序 → 名字升序 → key 升序」排，保证同一份库每次渲染同一句。
@@ -1893,14 +1985,17 @@ fn sessions_preset_check(
         );
     }
 
-    check(
-        ID,
-        ref_level(missing),
-        TITLE,
-        format!("{} 个会话引用了已删除的预设：{}", missing, ref_list(&items)),
-        "预设被删 / 导入时丢了：要么用同名重建它，要么就让这条会话少掉「套过哪个预设」这段历史。\
-         体检只把不一致摆出来，**不改会话**——改哪边由你定。",
-        facts,
+    with_remedy(
+        check(
+            ID,
+            ref_level(missing),
+            TITLE,
+            format!("{} 个会话引用了已删除的预设：{}", missing, ref_list(&items)),
+            "预设被删 / 导入时丢了：要么用同名重建它，要么就让这条会话少掉「套过哪个预设」这段历史。\
+             体检只把不一致摆出来，**不改会话**——改哪边由你定。",
+            facts,
+        ),
+        PRESET_REMEDY,
     )
 }
 
@@ -1914,38 +2009,25 @@ fn sessions_skill_check(config: &AppConfig, refs: Result<&[SessionRefs], &String
         Err(err) => return read_fail(ID, TITLE, "会话表", err),
     };
     let root = config.data_dir.join(SKILLS_DIR);
+    let rows = missing_skills(&root, refs);
+    let missing = rows.len();
 
-    let mut cache: HashMap<String, bool> = HashMap::new();
     let mut groups: HashMap<String, RefGroup> = HashMap::new();
-    let mut missing = 0usize;
-    for session in refs {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut broken = false;
-        for name in skill_refs(&session.meta) {
-            if !seen.insert(name.clone()) {
-                // 同一个会话里写了两次同名技能：只算一次引用。
-                continue;
-            }
-            if skill_present(&root, &name, &mut cache) {
-                continue;
-            }
-            broken = true;
+    for row in &rows {
+        for name in &row.names {
             let label = if name.is_empty() {
                 "（空名字）".to_string()
             } else {
-                clip(&name)
+                clip(name)
             };
             groups
                 .entry(name.clone())
                 .or_insert_with(|| RefGroup {
-                    key: name,
+                    key: name.clone(),
                     label,
                     sessions: 0,
                 })
                 .sessions += 1;
-        }
-        if broken {
-            missing += 1;
         }
     }
 
@@ -1968,15 +2050,18 @@ fn sessions_skill_check(config: &AppConfig, refs: Result<&[SessionRefs], &String
         );
     }
 
-    check(
-        ID,
-        ref_level(missing),
-        TITLE,
-        format!("{} 个会话引用了已删除的技能：{}", missing, ref_list(&items)),
-        "把技能放回 `<dataDir>/skills/<name>/SKILL.md`（`lumen skills` 能看/导入），\
-         或用 `PATCH /api/sessions/<id>` 的 `skills` 字段重写白名单去掉它。\
-         体检查出不一致但**不改会话**。",
-        facts,
+    with_remedy(
+        check(
+            ID,
+            ref_level(missing),
+            TITLE,
+            format!("{} 个会话引用了已删除的技能：{}", missing, ref_list(&items)),
+            "把技能放回 `<dataDir>/skills/<name>/SKILL.md`（`lumen skills` 能看/导入），\
+             或用 `PATCH /api/sessions/<id>` 的 `skills` 字段重写白名单去掉它。\
+             体检查出不一致但**不改会话**。",
+            facts,
+        ),
+        skill_remedy(),
     )
 }
 
@@ -2005,6 +2090,137 @@ fn ref_facts(sessions: usize, missing: usize, items: &[RefGroup], key: &str) -> 
 }
 
 // ---------------------------------------------------------------------------
+// `--fix` 的产物：缺失技能清单（`<data>/exports/skills-missing.md`）
+// ---------------------------------------------------------------------------
+//
+// 它不是 [`Fix`]：`Fix` 的 `failed` 会把退出码变成 1，而这张表写不进去只是少了一份方便
+// （体检结论照样有效），所以只 warn、也不进 [`FIX_IDS`]。也因此 `--json` 里没有它的位置
+// ——多出来的是文件，不是数组元素；那句「已写入 …」在 `--json` 下走 stderr。
+
+/// `--fix` 顺手落一份缺失技能清单，交回一行「写没写成」的提示。
+///
+/// 三条边界：
+/// - **只有 `sessions.skill-missing` 非 `ok` 时才写**：全绿时既不建文件，也**不删**旧文件——
+///   体检不替人决定「这张旧表是不是没用了」。
+/// - **文件名固定**（[`SKILLS_MISSING_FILE`]）：同一天跑几次 `--fix` 覆盖同一份，不堆文件。
+/// - **读不出会话表就什么也不写**：那一项自己已经是 `fail`，再补一句「没写清单」只是噪音。
+///
+/// `dry_run` 只回一句「会写哪儿」，一个字节都不落盘。
+pub async fn write_missing_skills_md(
+    store: &Store,
+    config: &AppConfig,
+    report: &Report,
+    dry_run: bool,
+) -> Option<String> {
+    let skill = report
+        .checks
+        .iter()
+        .find(|item| item.id == "sessions.skill-missing")?;
+    if skill.level == Level::Ok {
+        return None;
+    }
+
+    let refs = store.list_session_refs().await.ok()?;
+    let mut rows = missing_skills(&config.data_dir.join(SKILLS_DIR), &refs);
+    if rows.is_empty() {
+        // 报了非 ok 却一个缺口都复现不出来（刚被人补上）：不写一份空表糊弄人。
+        return None;
+    }
+    for row in &mut rows {
+        row.title = session_title(store, &row.id).await;
+    }
+
+    let path = config.data_dir.join(EXPORTS_DIR).join(SKILLS_MISSING_FILE);
+    let shown = path.display();
+    let total: usize = rows.iter().map(|row| row.names.len()).sum();
+    let summary = format!("{} 个会话 · {} 个技能", rows.len(), total);
+    if dry_run {
+        return Some(format!(
+            "缺失技能清单：--dry-run，没有写 {shown}（{summary}）"
+        ));
+    }
+
+    let body = missing_skills_markdown(config, &rows, &report.generated_at);
+    let parent = path.parent().unwrap_or(&config.data_dir);
+    match std::fs::create_dir_all(parent).and_then(|()| std::fs::write(&path, body)) {
+        Ok(()) => Some(format!("缺失技能清单：已写入 {shown}（{summary}）")),
+        Err(err) => Some(format!(
+            "缺失技能清单：写不进 {shown}：{err}（不影响退出码）"
+        )),
+    }
+}
+
+/// 清单里那一行的标题：`list_session_refs` 只带 `id`/`meta`，标题得单独读一条。
+///
+/// 逐行读是刻意的：会话量由「缺技能的会话数」决定，正常是零到几条；换成整表
+/// `list_sessions` 反而会被它的 500 条上限截断，于是清单和检查项对不上号。
+async fn session_title(store: &Store, id: &str) -> String {
+    match store.get_session(id).await {
+        Ok(session) => md_cell(&session.title, "（无标题）"),
+        Err(_) => "（读不到标题）".to_string(),
+    }
+}
+
+/// 清单正文：一段说明 + 一张表 + 末尾两条补救路线（与 `remedy` 同一段话，不许分叉）。
+///
+/// 顺序跟着 `list_session_refs` 的 `id` 升序，同一份库每次生成的内容逐字相同。
+fn missing_skills_markdown(
+    config: &AppConfig,
+    rows: &[MissingSkills],
+    generated_at: &str,
+) -> String {
+    let total: usize = rows.iter().map(|row| row.names.len()).sum();
+    let mut out = String::from("# 缺失技能清单\n\n");
+    out.push_str(&format!(
+        "`GET /api/doctor` 的 `sessions.skill-missing` 报了 {} 个会话、{} 个技能：会话的技能白名单里\
+         存的是名字，磁盘上 `<dataDir>/{}/<name>/{}` 已经找不到它了。名字还挂在会话上，这些会话\
+         套不回原样，点进技能面板也是空的。\n\n",
+        rows.len(),
+        total,
+        SKILLS_DIR,
+        SKILL_FILE
+    ));
+    out.push_str(&format!(
+        "本文件由 `lumen doctor --fix` 在 {generated_at} 生成（数据目录 `{}`）；同一份数据目录再跑\
+         一次会覆盖它，不堆文件。没有缺失项时 `--fix` 不建这个文件，也不删旧的。\n\n",
+        config.data_dir.display()
+    ));
+    out.push_str("| 会话 | 标题 | 缺失技能 |\n| --- | --- | --- |\n");
+    for row in rows {
+        let names: Vec<String> = row
+            .names
+            .iter()
+            .map(|name| md_cell(name, "（空名字）"))
+            .collect();
+        out.push_str(&format!(
+            "| {} | {} | {} |\n",
+            md_cell(&row.id, "（无 id）"),
+            row.title,
+            names.join("、")
+        ));
+    }
+    out.push_str("\n## 两条补救路线（挑一条）\n\n");
+    for (index, path) in SKILL_REMEDY_PATHS.iter().enumerate() {
+        out.push_str(&format!("{}. {path}。\n", index + 1));
+    }
+    out
+}
+
+/// 表格里的一格：`|` 会提前截断这一行、换行会多出一行，都换成安全写法；空值给个占位。
+///
+/// 技能名来自 `meta.skills`（是用户可写的字符串，可能带 `|` 或换行），不转义的话一张表
+/// 能被一个技能名拆散。
+fn md_cell(text: &str, empty: &str) -> String {
+    if text.trim().is_empty() {
+        return empty.to_string();
+    }
+    clip(text)
+        .replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace(['\n', '\r'], " ")
+}
+
+// ---------------------------------------------------------------------------
 // 小工具
 // ---------------------------------------------------------------------------
 
@@ -2022,9 +2238,24 @@ fn check(
         title,
         detail,
         hint: hint.into(),
+        remedy: None,
         facts,
         fixable: !MANUAL_CHECK_IDS.contains(&id),
     }
+}
+
+/// 给一项检查挂上「一步就能做完的补救」。
+///
+/// **宁缺勿滥**：只有真的存在一个「用户知道该按哪儿、按一下就能收敛」的动作时才用；
+/// 其余检查项一律不填 [`Check::remedy`]——`hint` 已经说了该点哪，再塞一条 remedy 只会
+/// 变成第二句 hint，读的人还得自己判断哪句才是动作。
+///
+/// 现在只有两项会话引用体检用得上：它们的毛病是「会话里留着一个指不着的引用」，而收敛
+/// 它的动作是现成的（重新套一个预设 / 在 `/skills` 建同名技能 / 导入带正文的预设包）。
+/// 别为了「每项都有个按钮」给 `backup`、`providers` 这些加——那些要人自己权衡配置。
+fn with_remedy(mut item: Check, remedy: impl Into<String>) -> Check {
+    item.remedy = Some(remedy.into());
+    item
 }
 
 /// 一条修复结果的构造入口：字段与 [`check`] 一一对应，只是没有 `hint`。
