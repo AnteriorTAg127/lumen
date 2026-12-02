@@ -49,6 +49,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/presets/{id}/duplicate", post(duplicate_preset))
         .route("/presets/{id}/export", get(export_preset))
         .route("/sessions/{id}/preset", post(apply_preset))
+        // 撤销只回退最近一次套用：快照存在会话 `meta.presetUndo`，没有快照就 409。
+        .route("/sessions/{id}/preset/undo", post(undo_preset))
         // 预览与套用共用 `plan_preset_to_session`，但这条只读不写。
         .route(
             "/sessions/{id}/preset/{preset_id}/preview",
@@ -551,6 +553,10 @@ pub(crate) async fn plan_preset_to_session(
     }
     let persona_created = previous.is_none();
 
+    // 撤销快照的 `before` 必须在任何改动之前拍：`meta` 可能还是 `null`，
+    // 一旦进了第 4 步就被归一成对象，读回来的「键不存在」就不真了。
+    let undo_before = PresetUndoFields::capture(&session, previous.as_ref());
+
     let mut applied: Vec<String> = Vec::new();
     let mut changes: Vec<Change> = Vec::new();
 
@@ -689,6 +695,24 @@ pub(crate) async fn plan_preset_to_session(
     meta.insert("presetId".to_string(), Value::String(preset.id.clone()));
     meta.insert("presetAppliedAt".to_string(), Value::String(now_iso()));
 
+    // 撤销快照：只存**需要还原**的字段，且只存最近一步（重复套用覆盖上一次）。
+    // 预览也走这里，但预览不落库，所以 `meta.presetUndo` 只在真正套用时出现。
+    let undo = PresetUndoSnapshot {
+        at: now_iso(),
+        preset_id: preset.id.clone(),
+        preset_name: preset.name.clone(),
+        before: undo_before,
+        after: PresetUndoFields::capture(&session, Some(&materialized)),
+    };
+    let meta = session
+        .meta
+        .as_object_mut()
+        .ok_or_else(|| ApiError::internal("会话 meta 不是对象"))?;
+    meta.insert(
+        "presetUndo".to_string(),
+        serde_json::to_value(&undo).map_err(ApiError::from)?,
+    );
+
     session.updated_at = now_iso();
     Ok(PresetPlan {
         session,
@@ -742,6 +766,313 @@ async fn preview_preset(
         "changes": plan.changes,
         "persona": persona,
         "personaCreated": plan.persona_created,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// 撤销：把最近一次套用退回去（只回退一步）
+// ---------------------------------------------------------------------------
+
+/// 没有可撤销快照时的 409 文案；`docs/API.md` 与 `scripts/smoke.sh` 都钉这一句。
+pub(crate) const NO_PRESET_UNDO: &str = "这个会话没有可撤销的预设套用";
+
+/// 快照里的一格。`None` 的语义按字段而定，撤销端全靠它决定「删键还是写值」：
+///
+/// - `personaId` / `providerId` / `modelId` / `workspaceDir`：`None` = 当时没有值（`NULL`）；
+/// - `promptTemplate` / `skills`：`None` = 当时 `meta` 里**没有这个键**——它与空数组在
+///   协议里同义（都是不限），但撤销只有删键才叫真的回退，写 `[]` 不算；
+/// - `personaAllowedTools`：`None` = 套用前这条人格还不存在（工具白名单没有「之前」），
+///   不是「这条人格没有白名单」。
+///
+/// `null` 恒出现在 JSON 里（不 `skip_serializing_if`）：撤销按字段逐项对账，少一个键
+/// 就等于少一项检查，这种静默降级不要。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct PresetUndoFields {
+    pub persona_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub workspace_dir: Option<String>,
+    pub prompt_template: Option<String>,
+    pub skills: Option<Vec<String>>,
+    pub persona_allowed_tools: Option<Vec<String>>,
+}
+
+impl PresetUndoFields {
+    /// 从会话（+ 那条人格，如果有）拍一张。`meta` 为 `null` 或键缺失都读成 `None`。
+    fn capture(session: &Session, persona: Option<&Persona>) -> Self {
+        Self {
+            persona_id: session.persona_id.clone(),
+            provider_id: session.provider_id.clone(),
+            model_id: session.model_id.clone(),
+            workspace_dir: session.workspace_dir.clone(),
+            prompt_template: meta_text(&session.meta, "promptTemplate"),
+            skills: meta_skills(&session.meta),
+            persona_allowed_tools: persona.map(|persona| persona.allowed_tools.clone()),
+        }
+    }
+}
+
+fn meta_text(meta: &Value, key: &str) -> Option<String> {
+    meta.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// `meta.skills` 只认字符串数组；不是数组、或混进非字符串，按「没有这个键」处理
+/// （下游 `lumen-agent` 也只在它是数组时才当白名单用）。
+fn meta_skills(meta: &Value) -> Option<Vec<String>> {
+    let items = meta.get("skills")?.as_array()?;
+    items
+        .iter()
+        .map(|item| item.as_str().map(str::to_string))
+        .collect()
+}
+
+/// 一次套用的留底：`before` / `after` 各六格 + 人格白名单，逐字段比对就能同时回答
+/// 「套用之后又被改过吗」与「该还原成什么」。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PresetUndoSnapshot {
+    /// 套用时刻（RFC3339）；与 `meta.presetAppliedAt` 同一次套用，但不保证逐字相等。
+    pub at: String,
+    pub preset_id: String,
+    pub preset_name: String,
+    pub before: PresetUndoFields,
+    pub after: PresetUndoFields,
+}
+
+impl PresetUndoSnapshot {
+    /// 套用时会物化的那条人格的固定 id（`preset:<presetId>`）。
+    fn persona_id(&self) -> String {
+        format!("preset:{}", self.preset_id)
+    }
+}
+
+/// 还原成什么值就说什么：`Some` 报新值，`None` 报「已清除」——不写「人设（保留当前
+/// 人格）」这种既不是还原也不是保留的含糊话。
+fn restored_text(prefix: &str, value: &Option<String>) -> String {
+    match value {
+        Some(text) => format!("{prefix} {text}"),
+        None => format!("{prefix}（已清除）"),
+    }
+}
+
+fn restored_tools(tools: &[String]) -> String {
+    if tools.is_empty() {
+        "工具不限制".to_string()
+    } else {
+        format!("工具白名单 {} 个", tools.len())
+    }
+}
+
+fn restored_skills(skills: &Option<Vec<String>>) -> String {
+    match skills {
+        Some(skills) => format!("技能白名单 {} 项", skills.len()),
+        None => "技能白名单（已清除）".to_string(),
+    }
+}
+
+/// 冲突检测：只看**这次套用真正改过**的字段（`before != after`）。
+///
+/// 「真正改过」这个前提不能省：套了一条只改模型的预设，之后用户手改工作区，
+/// 撤销照样该成功——把预设没碰过的字段也算进来，用户会莫名其妙被拦住。
+fn undo_conflicts(
+    session: &Session,
+    snapshot: &PresetUndoSnapshot,
+    persona: Option<&Persona>,
+) -> Vec<&'static str> {
+    let (before, after) = (&snapshot.before, &snapshot.after);
+    let mut conflicts: Vec<&'static str> = Vec::new();
+    let mut probe = |field: &'static str, touched: bool, same: bool| {
+        if touched && !same {
+            conflicts.push(field);
+        }
+    };
+    probe(
+        "人设",
+        before.persona_id != after.persona_id,
+        session.persona_id == after.persona_id,
+    );
+    probe(
+        "供应商",
+        before.provider_id != after.provider_id,
+        session.provider_id == after.provider_id,
+    );
+    probe(
+        "模型",
+        before.model_id != after.model_id,
+        session.model_id == after.model_id,
+    );
+    probe(
+        "工作区",
+        before.workspace_dir != after.workspace_dir,
+        session.workspace_dir == after.workspace_dir,
+    );
+    probe(
+        "提示词模板",
+        before.prompt_template != after.prompt_template,
+        meta_text(&session.meta, "promptTemplate") == after.prompt_template,
+    );
+    probe(
+        "技能白名单",
+        before.skills != after.skills,
+        meta_skills(&session.meta) == after.skills,
+    );
+    // 人格白名单只在**真能还原**时才参与对账：`before` 为 `null`（人格是这次套用新建的）
+    // 或人格行已经不在，撤销都不动人格，就不该拿人格的变化拦住会话的还原。
+    if before.persona_allowed_tools.is_some() {
+        if let Some(persona) = persona {
+            probe(
+                "工具白名单",
+                before.persona_allowed_tools != after.persona_allowed_tools,
+                Some(&persona.allowed_tools) == after.persona_allowed_tools.as_ref(),
+            );
+        }
+    }
+    conflicts
+}
+
+/// 按 `before` 还原会话上的六格，并返回 `restored`（与 notice 冒号后是同一份列表）。
+///
+/// 顺序刻意与套用的 `applied` 一致：人设、供应商、模型、工作区、提示词模板、
+/// 工具白名单、技能白名单。人格那一格要落库（异步），所以文案由调用方算好传进来，
+/// 只为了占住它该在的位置。
+fn restore_before(
+    session: &mut Session,
+    snapshot: &PresetUndoSnapshot,
+    persona_item: Option<String>,
+) -> ApiResult<Vec<String>> {
+    let (before, after) = (&snapshot.before, &snapshot.after);
+    let mut restored: Vec<String> = Vec::new();
+
+    if before.persona_id != after.persona_id {
+        restored.push(match &before.persona_id {
+            Some(_) => "人设".to_string(),
+            None => "人设（已清除）".to_string(),
+        });
+        session.persona_id = before.persona_id.clone();
+    }
+    if before.provider_id != after.provider_id {
+        restored.push(restored_text("供应商", &before.provider_id));
+        session.provider_id = before.provider_id.clone();
+    }
+    if before.model_id != after.model_id {
+        restored.push(restored_text("模型", &before.model_id));
+        session.model_id = before.model_id.clone();
+    }
+    if before.workspace_dir != after.workspace_dir {
+        restored.push(restored_text("工作区", &before.workspace_dir));
+        session.workspace_dir = before.workspace_dir.clone();
+    }
+
+    if session.meta.is_null() {
+        session.meta = json!({});
+    }
+    let meta = session
+        .meta
+        .as_object_mut()
+        .ok_or_else(|| ApiError::internal("会话 meta 不是对象"))?;
+    // 书签一律清掉：撤销之后这个会话就是「没套过预设」。
+    // 只回到「无预设」，不回到上一个预设——旧 presetId 没有被存进快照（文档写明）。
+    meta.remove("presetUndo");
+    meta.remove("presetAppliedAt");
+    meta.remove("presetId");
+    if before.prompt_template != after.prompt_template {
+        restored.push(restored_text("提示词模板", &before.prompt_template));
+        match &before.prompt_template {
+            Some(template) => {
+                meta.insert(
+                    "promptTemplate".to_string(),
+                    Value::String(template.clone()),
+                );
+            }
+            None => {
+                meta.remove("promptTemplate");
+            }
+        }
+    }
+    if let Some(item) = persona_item {
+        restored.push(item);
+    }
+    if before.skills != after.skills {
+        restored.push(restored_skills(&before.skills));
+        match &before.skills {
+            Some(skills) => {
+                meta.insert("skills".to_string(), json!(skills));
+            }
+            None => {
+                meta.remove("skills");
+            }
+        }
+    }
+    Ok(restored)
+}
+
+/// `POST /api/sessions/{id}/preset/undo`：把最近一次套用退回去。
+///
+/// 三条规则（`docs/API.md` 有同一份）：
+/// 1. **只回退一步**：`meta.presetUndo` 只存最近一次套用的 `before`，再套一次就覆盖；
+/// 2. **冲突就 409**：套用之后又被改过的项逐条列出，不做「尽力而为」的部分撤销——
+///    半还原的会话比没还原更难收拾；
+/// 3. **孤儿人格不回收**：人格行已删就只还原会话、不重建人格；`before` 里没有人格
+///    白名单（人格是这次套用新建的）时也不动它。
+///
+/// 撤销不删预设、不删消息，也不动 `system_prompt_override` 等预设没写过的字段。
+async fn undo_preset(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let session: Session = state.store.get_session(&session_id).await.api()?;
+    // `meta` 为 `null`（老会话）、不是对象、或没有这个键，都是「没有可撤销的套用」。
+    let Some(raw) = session.meta.get("presetUndo").cloned() else {
+        return Err(ApiError::conflict(NO_PRESET_UNDO));
+    };
+    let snapshot: PresetUndoSnapshot = serde_json::from_value(raw)
+        .map_err(|err| ApiError::internal(format!("会话 meta.presetUndo 不是有效快照：{err}")))?;
+
+    // 人格可能已经不在了（被删/被合并）：孤儿人格不回收，撤销照样做。
+    let persona = match state.store.get_persona(&snapshot.persona_id()).await {
+        Ok(persona) => Some(persona),
+        Err(Error::NotFound(_)) => None,
+        Err(err) => return Err(err.into()),
+    };
+
+    let conflicts = undo_conflicts(&session, &snapshot, persona.as_ref());
+    if !conflicts.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "会话在套用之后又改过：{}，无法撤销（请先手动改回或重新套用）",
+            conflicts.join("、")
+        )));
+    }
+
+    // 人格先还原（与套用同序：先人格行、再会话行）。`before` 为 `null` 时不动人格。
+    let mut persona_item = None;
+    if let (Some(tools), Some(mut persona)) =
+        (snapshot.before.persona_allowed_tools.clone(), persona)
+    {
+        if snapshot.before.persona_allowed_tools != snapshot.after.persona_allowed_tools {
+            persona.allowed_tools = tools.clone();
+            persona.updated_at = now_iso();
+            state.store.upsert_persona(persona).await.api()?;
+            persona_item = Some(restored_tools(&tools));
+        }
+    }
+
+    let mut session = session;
+    let restored = restore_before(&mut session, &snapshot, persona_item)?;
+    let session = state.store.update_session(session).await.api()?;
+    let notice = if restored.is_empty() {
+        format!("已撤销「{}」：配置无变化", snapshot.preset_name)
+    } else {
+        format!(
+            "已撤销「{}」：{}",
+            snapshot.preset_name,
+            restored.join("、")
+        )
+    };
+    Ok(Json(json!({
+        "session": session,
+        "restored": restored,
+        "notice": notice,
     })))
 }
 

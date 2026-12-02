@@ -759,6 +759,24 @@ AGG_BAD=$(curl -sS -o "$DATA_DIR/aggregate-level-invalid.json" -w '%{http_code}'
   "${AUTH[@]}" "$BASE/plugins/logs?level=verbose")
 check "$AGG_BAD/$(json 'd["error"]' <"$DATA_DIR/aggregate-level-invalid.json")" \
   "400/未知的日志级别：verbose（可选 debug / info / warn / error）" "聚合端点的非法 level 也是 400 并点名可选值"
+# 导出会话维度：直接给 logdemo 塞两条分属不同会话的日志。走 HTTP 写入接口拿不到
+# 指定 session（那个字段由宿主在工具调用里填），所以这里直接写库——和上面 logall 的
+# 造数手法一样。`at` 比已有日志新，按 `at DESC` 排在最前，断言好读。
+python3 - "$DATA_DIR/lumen.db" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+for log_id, message, at, session_id in [
+    ("smoke-export-session-a", "导出会话标记-A", "2026-04-01T00:00:01.000Z", "s_export_a"),
+    ("smoke-export-session-b", "导出会话标记-B", "2026-04-01T00:00:02.000Z", "s_export_b"),
+]:
+    db.execute(
+        "INSERT OR REPLACE INTO plugin_logs (id, plugin_id, level, message, at, session_id)"
+        " VALUES (?, 'logdemo', 'info', ?, ?, ?)",
+        (log_id, message, at, session_id),
+    )
+db.commit()
+PY
+
 # 导出留档（同样在 DELETE 之前做——导出读的是同一张表）：
 # 1) 缺省 CSV：`content-type` 是 text/csv，正文以 UTF-8 BOM 开头（没有 BOM，Excel 会按本地代码页读，中文全乱码）；
 # 2) 表头固定五列（列序就是契约，页面与文档都按这个顺序）；
@@ -784,12 +802,43 @@ print(raw.split(b"\r\n", 1)[0].decode("utf-8-sig"))
 ' "$EXPORT_CSV")" \
   "at,plugin,level,session,message" "CSV 第一行是固定表头 at,plugin,level,session,message"
 EXPORT_JSON=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logs/export?format=json")
-check "$(echo "$EXPORT_JSON" | json 'isinstance(d["exportedAt"], str) and d["exportedAt"].endswith("Z") and d["count"] == len(d["items"]) and d["count"] >= 1 and d["hasMore"] in (True, False) and set(d["filters"]) == {"level","since","until","plugin","search"} and all(set(i) == {"id","pluginId","level","message","at","sessionId"} for i in d["items"]) and "levels" not in d and "plugins" not in d')" \
+check "$(echo "$EXPORT_JSON" | json 'isinstance(d["exportedAt"], str) and d["exportedAt"].endswith("Z") and d["count"] == len(d["items"]) and d["count"] >= 1 and d["hasMore"] in (True, False) and set(d["filters"]) == {"session","level","since","until","plugin","search"} and all(set(i) == {"id","pluginId","level","message","at","sessionId"} for i in d["items"]) and "levels" not in d and "plugins" not in d')" \
   "True" "导出 format=json：exportedAt/count/hasMore/items，且不带 levels/plugins 视图"
 EXPORT_BAD=$(curl -sS -o "$DATA_DIR/export-format-invalid.json" -w '%{http_code}' \
   "${AUTH[@]}" "$BASE/plugins/logs/export?format=xml")
 check "$EXPORT_BAD/$(json 'd["code"]' <"$DATA_DIR/export-format-invalid.json")" \
   "400/bad_request" "导出的非法 format 返回 400 且 code 是 bad_request"
+# 会话维度（三项）：`session=` 只导该会话的那一行（HTTP 与 CLI 各一次），不带
+# `session` 时两条会话标记都在——证明它是「收窄」而不是「换了个数据源」。
+SESSION_CSV=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logs/export?session=s_export_a")
+check "$(printf '%s' "$SESSION_CSV" | python3 -c '
+import sys
+rows = [line for line in sys.stdin.buffer.read().split(b"\r\n") if line]
+body = [row.decode("utf-8-sig").split(",") for row in rows[1:]]
+hit = [row for row in body if "导出会话标记-A" in row[4]]
+ok = len(body) == 1 and len(hit) == 1 and hit[0][3] == "s_export_a"
+print("ok" if ok else repr(body))
+')" \
+  "ok" "HTTP 导出 ?session=s_export_a 只有该会话的一条，session 列就是 s_export_a"
+check "$(python3 -c '
+import sys
+rows = [line for line in open(sys.argv[1], "rb").read().split(b"\r\n") if line]
+body = [row.decode("utf-8-sig").split(",") for row in rows[1:]]
+sessions = [row[3] for row in body]
+ok = sessions.count("s_export_a") == 1 and sessions.count("s_export_b") == 1
+print("ok" if ok else sessions)
+' "$EXPORT_CSV")" \
+  "ok" "不带 session 的导出仍含两个会话各一行（会话是收窄，不是换源）"
+check "$("$BIN" plugin logs-export --data-dir "$DATA_DIR" --session s_export_a --format csv --out - 2>/dev/null \
+  | python3 -c '
+import sys
+rows = [line for line in sys.stdin.buffer.read().split(b"\r\n") if line]
+body = [row.decode("utf-8-sig").split(",") for row in rows[1:]]
+hit = [row for row in body if "导出会话标记-A" in row[4]]
+ok = len(body) == 1 and len(hit) == 1 and hit[0][3] == "s_export_a"
+print("ok" if ok else repr(body))
+')" \
+  "ok" "CLI --session s_export_a 只导该会话的一条（与 HTTP 逐字同口径）"
 # CLI 对等物 `lumen plugin logs-export`：和上面的 HTTP 导出同口径，只是交付方式不同。
 # 三项各钉一件事：
 # 1) `--out <file>` 的干净字节：前三字节是 UTF-8 BOM、首行是固定五列表头（od 不解释编码，
@@ -861,12 +910,12 @@ ok = (
     and meta["format"] == "csv"
     and meta["count"] == data_rows
     and isinstance(meta["hasMore"], bool)
-    and set(meta["filters"]) == {"level", "since", "until", "plugin", "search", "limit"}
+    and set(meta["filters"]) == {"session", "level", "since", "until", "plugin", "search", "limit"}
     and meta["file"]["name"] == sys.argv[3]
 )
 print("ok" if ok else json.dumps({"count": meta["count"], "dataRows": data_rows, "file": meta["file"]}, ensure_ascii=False))
 ' "$CLI_EXPORT_META_CSV" "$CLI_EXPORT_META_PATH" "$(basename "$CLI_EXPORT_META_CSV")")" \
-  "ok" "meta 的 count == CSV 数据行数（不含表头），filters 六键齐全，file.name 是导出文件名"
+  "ok" "meta 的 count == CSV 数据行数（不含表头），filters 七键齐全，file.name 是导出文件名"
 CLI_EXPORT_META_SHA="$(sha256sum "$CLI_EXPORT_META_CSV" | cut -d' ' -f1)"
 check "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["file"]["sha256"])' \
   "$CLI_EXPORT_META_PATH")" \
@@ -917,6 +966,9 @@ check "$(echo "$LOG_SEARCH_PCT" | json 'd["total"] == 0 and d["items"] == [] and
   "True" "search=%25（字面量 %）一条都不命中：通配符被转义了"
 AGG_SEARCH=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logs?search=kv")
 AGG_SEARCH_UPPER=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logs?search=KV")
+# 基准 levels 要**当场再取**：导出会话那两条 fixture 是在 AGG_ALL 之后写的，
+# 拿旧快照比会把「fixture 多了两行」误报成「levels 吃了 search」。
+AGG_SEARCH_ALL=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logs")
 check "$(python3 -c '
 import json, sys
 hit, upper, allr = map(json.loads, sys.argv[1:4])
@@ -929,7 +981,7 @@ ok = (
     and hit["levels"] == allr["levels"]
 )
 print("ok" if ok else json.dumps({"hit": hit["items"], "upper": upper["items"], "plugins": hit["plugins"], "levels": hit["levels"], "all": allr["levels"]}, ensure_ascii=False))
-' "$AGG_SEARCH" "$AGG_SEARCH_UPPER" "$AGG_ALL")" \
+' "$AGG_SEARCH" "$AGG_SEARCH_UPPER" "$AGG_SEARCH_ALL")" \
   "ok" "聚合 search= 只回命中行（大小写不敏感）；tally 吃搜索、levels 不吃"
 check "$("$BIN" plugin logs logdemo --data-dir "$DATA_DIR" --grep 'kv 写入' 2>/dev/null | grep -c 'kv 写入被拒')" \
   "1" "CLI --grep 只回命中的那一行"
@@ -1642,6 +1694,29 @@ CODE=$(curl -s -o "$DATA_DIR/preset-bad-temp.json" -w '%{http_code}' "${AUTH[@]}
 check "$CODE" "400" "导入非法温度返回 400"
 grep -q 'temperature' "$DATA_DIR/preset-bad-temp.json" && ok "400 点名 temperature 字段" \
   || bad "400 没点名字段：$(cat "$DATA_DIR/preset-bad-temp.json")"
+
+# --- 生命周期 5：撤销最近一次套用（只回退一步）---
+# 留底 / 还原 / 没得撤三件事各一条；撤销只回退一步，所以冲突 409 的字段名交给
+# 单元测试（preset_undo.rs）钉，冒烟只验「能撤」与「撤完就没得撤」。
+say "撤销预设"
+USID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"撤销一次"}' | json 'd["id"]')
+UMODEL_BEFORE=$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$USID" | json 'json.dumps(d["modelId"])')
+UAPPLIED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$USID/preset" -H 'content-type: application/json' \
+  -d "{\"presetId\":\"$P1\"}")
+check "$(echo "$UAPPLIED" | json 'json.dumps(d["session"]["meta"]["presetUndo"]["before"]["modelId"])')" \
+  "$UMODEL_BEFORE" "留底：presetUndo.before.modelId 与套用前一致"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$USID/preset/undo" >"$DATA_DIR/preset-undone.json"
+check "$(cat "$DATA_DIR/preset-undone.json" | json 'json.dumps(d["session"]["modelId"]) + "/" + str((d["session"].get("meta") or {}).get("presetId") is None)')" \
+  "$UMODEL_BEFORE/True" "撤销后 meta.presetId 不存在且 modelId 回到原值"
+NSID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"没套过"}' | json 'd["id"]')
+CODE=$(curl -s -o "$DATA_DIR/preset-undo-none.json" -w '%{http_code}' "${AUTH[@]}" \
+  -X POST "$BASE/sessions/$NSID/preset/undo")
+check "$CODE/$(grep -c '没有可撤销的预设套用' "$DATA_DIR/preset-undo-none.json" || true)" \
+  "409/1" "没套过的会话撤销 → 409 且文案点明没有可撤销的套用"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/sessions/$USID" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/sessions/$NSID" >/dev/null
 
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/sessions/$NEWSID" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$COPY1_ID" >/dev/null
