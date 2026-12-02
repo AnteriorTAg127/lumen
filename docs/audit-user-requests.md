@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.66.0-c43`，`cargo test --workspace` 814 passed、smoke 434 项、e2e 369 项（36 页），
+版本基线：`v0.67.0-d44`，`cargo test --workspace` 822 passed、smoke 454 项、e2e 387 项（38 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -519,3 +519,55 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 | 顺带修的 | `scripts/e2e-web.sh` 把 Chromium 库目录写死在 `/tmp/lumen-browser.JMKYfy`（已被清），现在按 `LUMEN_CHROME_LIBS` → `/tmp` 旧解包 → `safefusion-rs` 缓存目录的顺序找，找不到就明说 |
 
 证据：`cargo test --workspace` 814 passed、release smoke **434/434**、release e2e **369/369 @ 36 页**、openapi 222 ops / 182 paths、clippy `-D warnings`（含 windows `--all-targets`）与 `tsc`/`pnpm build` 全绿；tag `v0.66.0-c43`。
+
+## 三十九、Round 61 逐条回看：用户的每一个输入，现在是什么状态
+
+这一节不是新功能，是**回到最初**核对一遍「你说过的每件事，现在能不能跑」。每条都给可复现的证据命令，不给形容词。
+
+| 你的输入 | 状态 | 现在的证据 |
+| --- | --- | --- |
+| 提供商更换 + 拉模型列表再选（m00001 / m03466） | 已交付 | `POST /api/providers/{id}/discover-models`（a6 实测 176 个模型）；`web/src/components/settings/ProvidersSettings.tsx` 的「拉取模型列表」勾选面板 |
+| 工具调用 | 已交付 | `curl /api/tools` → **38 个**工具（fs/shell/web/knowledge/memory/todo/context/time/session/media/decision/skill） |
+| 记忆（被动注入 + 主动保存） | 已交付 | 抽取节奏 `memory_due`（每 4 轮 / 空闲 300 s / 折叠时）；写入 `upsert_memory_by_content`（`content_key` 命中 + Dice ≥ 0.85 合并） |
+| 时间感知 | 已交付 | `time_now` 工具 + `<runtime_state>` 里的当前时间；`AppSettings.time_awareness` 可关 |
+| Token 速度 | 已交付 | `/api/stats` 实测 `avgTokensPerSec 154.77` |
+| Token 消费与成本 | 已交付 | `usage_events` 表按步落库；`/api/stats` 的 `byModel` 有 `promptTokens 797,984 / cachedTokens 635,392 / costUsd 0.194` |
+| 缓存 Token 与命中率（含「总的平均」） | 已交付 | `/api/stats` 的 `lifetime`（全生命周期累计）+ 统计页 `CacheLifetimeCard`；实测 `requests 35 · cacheHitRate 0.787` |
+| 人设 | 已交付 | `/api/personas` 现存 2 条；`Persona` 含 `allowed_tools`/`approval`/`memory_scope`/`auto_compact` |
+| billion-context 式上下文管理 | 已交付 | `context_status` / `context_compress` / 折叠块 + 记忆摘要进 `<runtime_state>`（稳定段字节不变，Anthropic 三断点） |
+| 会话管理 | 已交付 | `/api/sessions` 现存 9 条；建/改/删/分叉/置顶/搜索/trace |
+| 一切皆插件的 wasm 插件 | 已交付 | wasmi 2 纯解释器 + `lumen.host_call` ABI；`/api/plugins` 现存 1 个（示例）；38 个工具里有插件工具 |
+| 一套代码编 Linux + Windows | 已交付 | `scripts/cross-windows.sh`（x86_64-pc-windows-gnu）产出 `lumen.exe`；CI 的 `check · windows-latest` 每轮必跑 |
+| Skills 与 Skills 自我管理工具（m04015） | 已交付 | `skill_list` / `skill_read` / `skill_write` / `skill_delete` 四个工具 + `/skills` 页；`/api/skills` 现存 1 个 |
+| 仿 AstrBot 的模型选择界面 + One-shot 决策 / 音乐 / 视频模型（m04102） | 已交付 | `/models` 页 + `CapabilitySettings` 六槽 + `ProviderKind::Jev` + `decision_ask` / `music_generate` / `video_generate` |
+| 兼容 OpenAI API 的生成模型 + MiniMax H3 图片音频视频（m04836） | 已交付 | `crates/lumen-llm/src/media.rs:211 enum GenProtocol{OpenAi,MiniMax,Suno,Veo,Kling}` + `image_generate`/`audio_generate` |
+| 技能加载不走审批（m04836） | 已交付 | `crates/lumen-tools/src/skill_tools.rs:585` 起四个测试钉住 `write/delete` 的 `dangerous == false` |
+| 网络访问必须处理代理（m04949） | 已交付 | `crates/lumen-llm/src/net.rs`（显式 `no_proxy()`）+ 设置页「网络与代理」+ `POST /api/network/test` |
+| 参考 AstrBot 管理模式 + DSH 插件逻辑，长程自主发现（m05260） | 进行中（每轮一版） | 0.12.1→0.67.0 共 39 个版本，每版一个可验收切口；见第七节起的逐轮表 |
+| 不要都自己干，多用子代理（m06206） | 遵守 | 0.49.0 起每轮至少两个 flash 子代理并行；本轮 `presets-store-api` + `presets-ui` |
+| 多监控磁盘，target ≤ 32 G（goal rev9） | 遵守 | 本轮 56 G → `cargo clean --profile dev`（清 36.8 GiB / 66,828 文件）→ **14 G** |
+| 别用 GPT，但要用 Agent（m04459） | 遵守 | 子代理一律 `a6/deepseek-v4.1-flash-1017` |
+| 文档别落后于代码（m11486） | 已修 | 12 份特性文档补齐回声；每版更新 README / engineering / audit 计数 |
+
+**这一节里真正还算「没做」的，只剩三条**（都不影响上面任何一条能用）：
+
+1. **页面动作与工具审批的语义尚未完全合一**：0.66.0 已经有了统一收件箱、统一 resolve、批量裁决与 `note` 透传，但页面动作没有「回合上下文」，仍是「同一张表、两条分支」。
+2. **Windows 只有交叉编译 + 单元测试，没有真机跑测**：`create_new` + 心跳仍有窄竞态（要 `CreateMutexW`/`LockFileEx` 才能对称解决）。
+3. **多进程共享同一 `--data-dir`**：台账会双计、锁在 NFS/CIFS 上语义不可靠；文档写明「一个数据目录只该有一个宿主进程」，但没有强校验。
+
+## 四十、0.67.0 的复核：会话预设（Agent Preset）
+
+**这版解决什么**：「同一套模型 + 人设 + 工具白名单 + 提示词模板 + 工作区，每次开新会话都要重配一遍」。AstrBot 的答案是「人格」加「配置模板」，DSH 的答案是 agent preset 把 prompt / 工具 / 模型组合成可选项。Lumen 的人格里已经有 `allowed_tools`、`approval`、`memory_scope`、`auto_compact`、`provider_id`/`model_id`，所以这一版不用给 agent crate 加分支：**把预设物化成一条人格，再把会话指过去**。
+
+- 迁移 v12 建 `agent_presets`（`name TEXT NOT NULL UNIQUE`、`allowed_tools` 存 JSON、枚举存 `as_str()`、布尔存 0/1），`SCHEMA_VERSION = 12`；
+- 6 条路由：`GET/POST /api/presets`、`GET/PATCH/DELETE /api/presets/{id}`、`POST /api/sessions/{id}/preset`；重名 409，未知 `prompt_template` 只提示不报错（模板是灰度实验，名字可能来自别的机器）；
+- 套用规则 5 条：物化/刷新 `persona_id = "preset:<id>"`、会话 `provider/model/workspace` 只在预设非空时覆盖、写 `meta.presetId`/`meta.presetAppliedAt`（还顺带写 `meta.promptTemplate` 给前端显示）、notice 按**真实差额**拼、任一实体缺失 404；
+- 前端：设置页新 Tab「会话预设」（列表 + 同页表单，无模态）、聊天页会话头「套用预设」浮层 + `预设 · <名字>` 徽标、`?tab=presets` 深链。
+
+**没有做的（诚实列）**：
+1. **删预设不级联**：会话仍指向 `preset:<id>` 人格（那是历史事实，人不该因为删了模版就变回默认人格）；要换回去得在会话上换 persona。
+2. **`allowed_tools` 不校验工具是否存在**：预设可能来自别的机器、插件可能没装，校验存在性会让跨机同步的预设装不上。
+3. **`prompt_template` 不做白名单**：同上，只在 notice 里提示「本机未知」。
+4. **预设还不是「新建会话时」的选择器**：现在只能在已有会话上套用；建会话时的预设下拉是下一版的事。
+
+基线：`cargo test --workspace` **822 passed**、release smoke **454/454**、release e2e **387/387 @ 38 页**、openapi **228 ops / 185 paths**、clippy `-D warnings` 与 `fmt` 全绿；release 46,748,216 B。
