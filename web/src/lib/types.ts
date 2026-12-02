@@ -72,6 +72,26 @@ export interface Persona {
   allowedTools: string[]; memoryScope: MemoryScope; timeAwareness: boolean; autoCompact: boolean;
   isDefault: boolean; isBuiltin: boolean; createdAt: IsoUtc; updatedAt: IsoUtc;
 }
+/**
+ * 会话预设：一套可复用的「会话起点」——人格 + 模型 + 工具白名单 + 提示词模板 + 工作区。
+ * `approval` / `memoryScope` 与 [`Persona`] 同一个枚举；`providerId` / `modelId` 留空表示「跟随会话」。
+ */
+export interface AgentPreset {
+  id: string; name: string; description?: string | null;
+  systemPrompt: string;
+  providerId?: string | null; modelId?: string | null;
+  temperature: number; topP: number; maxTokens: number;
+  approval: ApprovalMode;
+  allowedTools: string[];
+  memoryScope: MemoryScope;
+  timeAwareness: boolean; autoCompact: boolean;
+  promptTemplate?: string | null; workspaceDir?: string | null;
+  createdAt: IsoUtc; updatedAt: IsoUtc;
+}
+export interface PresetList { items: AgentPreset[]; count: number }
+export interface PresetSaved { preset: AgentPreset; notice: string }
+export interface PresetApplied { session: Session; persona: Persona; notice: string }
+export type PresetInput = Partial<Omit<AgentPreset, 'id' | 'createdAt' | 'updatedAt'>>;
 export interface ContextBlock {
   id: string; sessionId: string; ordinal: number; level: number; title: string;
   summary: string; startSeq: number; endSeq: number; tokenEstimate: number; sourceCount: number;

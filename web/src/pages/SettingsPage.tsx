@@ -1,4 +1,4 @@
-import { FileText, Info, Plug, Puzzle, Server, Settings, UserRound } from 'lucide-react';
+import { FileText, Info, Plug, Puzzle, Server, Settings, SlidersHorizontal, UserRound } from 'lucide-react';
 import { useId, useState } from 'react';
 import { PromptSettings } from '../components/cost/PromptSettings';
 import { CapabilityModels } from '../components/settings/CapabilityModels';
@@ -7,6 +7,7 @@ import { GeneralSettings } from '../components/settings/GeneralSettings';
 import { McpSettings } from '../components/settings/McpSettings';
 import { PersonasSettings } from '../components/settings/PersonasSettings';
 import { PluginsSettings } from '../components/settings/PluginsSettings';
+import { PresetsPanel } from '../components/settings/PresetsPanel';
 import { ProvidersSettings } from '../components/settings/ProvidersSettings';
 import { SettingsError, useSettingsResource } from '../components/settings/common';
 import { api } from '../lib/api';
@@ -17,9 +18,17 @@ import '../components/settings/settings.css';
 
 const sections = [
   { id: 'providers', label: '提供商', icon: Server }, { id: 'personas', label: '人设', icon: UserRound },
+  { id: 'presets', label: '会话预设', icon: SlidersHorizontal },
   { id: 'general', label: '通用', icon: Settings }, { id: 'plugins', label: '插件', icon: Puzzle },
   { id: 'mcp', label: 'MCP 服务', icon: Plug }, { id: 'prompts', label: 'Prompt 模板', icon: FileText }, { id: 'about', label: '关于', icon: Info },
 ] as const;
+
+type SectionId = (typeof sections)[number]['id'];
+/** `?tab=presets` 深链：聊天页空态里那个「去设置 → 会话预设」的链接靠它落到正确的 Tab。 */
+const sectionFromUrl = (): SectionId => {
+  const wanted = new URLSearchParams(window.location.search).get('tab');
+  return sections.find(item => item.id === wanted)?.id ?? 'providers';
+};
 
 type SettingsPageProps = {
   theme: ThemeMode; onTheme: (value: ThemeMode) => void; settings?: AppSettings;
@@ -27,7 +36,7 @@ type SettingsPageProps = {
 };
 
 export function SettingsPage({ theme, onTheme, onSettingsChange, onConfigurationChange, onAuthChange }: SettingsPageProps) {
-  const [section, setSection] = useState<(typeof sections)[number]['id']>('providers');
+  const [section, setSection] = useState<SectionId>(sectionFromUrl);
   const tabId = useId();
   return <div className="section-page settings-page"><div className="page-inner">
     <header className="page-intro"><div><span className="hero-kicker"><Settings size={13}/> 工作区</span><h1>工作台设置</h1><p>管理模型、人设、Prompt 模板和本地工作区偏好。</p></div></header>
@@ -41,6 +50,7 @@ export function SettingsPage({ theme, onTheme, onSettingsChange, onConfiguration
     {sections.map(({ id }) => <div key={id} id={`${tabId}-${id}-panel`} role="tabpanel" aria-labelledby={`${tabId}-${id}`} hidden={section !== id}>
       {section === id && (id === 'providers' ? <ProvidersSettings onChange={onConfigurationChange}/>
         : id === 'personas' ? <PersonasSettings onChange={onConfigurationChange} onSettingsChange={onSettingsChange}/>
+        : id === 'presets' ? <PresetsPanel onChange={onConfigurationChange}/>
         : id === 'general' ? <><GeneralSettings theme={theme} onTheme={onTheme} onSettingsChange={onSettingsChange} onConfigurationChange={onConfigurationChange} onAuthChange={onAuthChange}/><CapabilityModels/><NetworkPanel/></>
         : id === 'plugins' ? <PluginsSettings onChange={onConfigurationChange}/>
         : id === 'mcp' ? <McpSettings onChange={onConfigurationChange}/>

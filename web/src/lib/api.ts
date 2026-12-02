@@ -10,6 +10,7 @@ import type { PluginBundle, PluginImportReport,
   NetworkProbe, NetworkStatus,
   InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, ScheduledCheckReport, UpgradePlan, UpgradePlanApplyReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogLevelCounts, PluginLogList, PluginLogOptions, PluginLogPage, PluginLogSessionsView, PluginLogTally, AggregateLogEntry, AggregateLogOptions, AggregateLogPage, LogExportFormat, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
   Provider, ProviderKind,
+  AgentPreset, PresetApplied, PresetInput, PresetList, PresetSaved,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
   StatsReport, ToolCallInput,
@@ -23,6 +24,7 @@ type Mode = 'mock' | 'live';
 let probe: Promise<Mode> | undefined;
 const segment = encodeURIComponent;
 const sessionRoute = (id: string) => `/sessions/${segment(id)}`;
+const presetRoute = (id: string) => `/presets/${segment(id)}`;
 const query = (params: Record<string, string | number | boolean | undefined>) => {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) if (value !== undefined) search.set(key, String(value));
@@ -368,6 +370,16 @@ export const api = {
   updatePersona: (id: string, input: PersonaInput) => via(() => patch<Persona>(`/personas/${segment(id)}`, input), () => mock.updatePersona(id, input)),
   deletePersona: (id: string) => via(() => del<Deleted>(`/personas/${segment(id)}`), () => mock.deletePersona(id)),
   setDefaultPersona: (id: string) => via(() => post<{ ok: boolean; defaultPersonaId: string }>(`/personas/${segment(id)}/default`), () => mock.setDefaultPersona(id)),
+  /** 会话预设：可复用的会话起点（人格 + 模型 + 工具白名单 + 提示词模板 + 工作区）。 */
+  presets: () => via(() => get<PresetList>('/presets'), mock.presets),
+  preset: (id: string) => via(() => get<AgentPreset>(presetRoute(id)), () => mock.preset(id)),
+  createPreset: (input: PresetInput) => via(() => post<PresetSaved>('/presets', input), () => mock.createPreset(input)),
+  updatePreset: (id: string, input: PresetInput) => via(() => patch<PresetSaved>(presetRoute(id), input), () => mock.updatePreset(id, input)),
+  deletePreset: (id: string) => via(() => del<Deleted>(presetRoute(id)), () => mock.deletePreset(id)),
+  applyPreset: (sessionId: string, presetId: string) => via(
+    () => post<PresetApplied>(`${sessionRoute(sessionId)}/preset`, { presetId }),
+    () => mock.applyPreset(sessionId, presetId),
+  ),
   settings: () => via(() => get<AppSettings>('/settings'), mock.settings),
   updateSettings: (input: Partial<AppSettings>) => via(() => patch<AppSettings>('/settings', input), () => mock.updateSettings(input)),
   network: () => via(() => get<NetworkStatus>('/network'), mock.network),

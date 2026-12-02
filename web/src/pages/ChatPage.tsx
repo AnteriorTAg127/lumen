@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, ChevronDown, CircleAlert, FileText, ImagePlus, Layers3, LockKeyhole, Mic, PanelRight, Paperclip, RotateCcw, Shield, Square, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronDown, CircleAlert, FileText, ImagePlus, Layers3, LockKeyhole, Mic, PanelRight, Paperclip, RotateCcw, Shield, Sparkles, Square, X } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Inspector } from '../components/Inspector';
 import { MessageView, type MessageTool } from '../components/MessageView';
@@ -9,7 +9,7 @@ import { onDraft } from '../lib/composer';
 import { formatBytes, MAX_IMAGES_PER_MESSAGE, readImageFile, type LoadedImage } from '../lib/image';
 import { useShortcuts } from '../lib/shortcuts';
 import { canRecognize, recognize, type SpeechHandle } from '../lib/speech';
-import type { AppSettings, ApprovalMode, ChatBody, ContentPartInput, Message, ModelRow, Persona, PluginCommandInfo, Session } from '../lib/types';
+import type { AgentPreset, AppSettings, ApprovalMode, ChatBody, ContentPartInput, Message, ModelRow, Persona, PluginCommandInfo, Session } from '../lib/types';
 import { errorText, type ApprovalsSync, type ChatController, type LiveTool, type TurnDiagnostic } from '../store/useChat';
 
 const modes: { id: ApprovalMode; name: string }[] = [{ id: 'auto', name: '自动' }, { id: 'ask', name: '询问审批' }, { id: 'read_only', name: '只读' }];
@@ -117,6 +117,16 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const [commands, setCommands] = useState<PluginCommandInfo[]>([]);
   const [commandClosed, setCommandClosed] = useState(false);
   const [removing, setRemoving] = useState(false);
+  // 会话预设：清单在挂载时取一次（会话头要靠它把 meta.presetId 翻成名字），点开浮层再刷新一次。
+  const [presets, setPresets] = useState<AgentPreset[]>([]);
+  const [presetError, setPresetError] = useState('');
+  const [presetOpen, setPresetOpen] = useState(false);
+  const [presetBusy, setPresetBusy] = useState(false);
+  const presetBox = useRef<HTMLDivElement>(null);
+  const loadPresets = useCallback(async () => {
+    try { setPresets((await api.presets()).items); setPresetError(''); }
+    catch (cause) { setPresets([]); setPresetError(errorText(cause)); }
+  }, []);
   const busy = useRef(false);
   const writingSelection = useRef(false);
   const reading = useRef(false);
@@ -135,6 +145,7 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const unreadBase = useRef<FlowStats>({ count: 0, lastId: '', lastSize: 0 });
   const lastFocused = useRef<number>();
   const { owned, represented } = useMemo(() => associate(chat.messages, chat.tools), [chat.messages, chat.tools]);
+  useEffect(() => { void loadPresets(); }, [loadPresets]);
   useEffect(() => {
     let alive = true;
     void api.commands()
@@ -142,6 +153,22 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
       .catch(() => { if (alive) setCommands([]); });
     return () => { alive = false; };
   }, []);
+  // 浮层自管键盘与点空白：捕获阶段先关浮层并吃掉事件，别让它顺手把正在流式的那轮停掉。
+  useEffect(() => {
+    if (!presetOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      event.preventDefault(); event.stopPropagation(); setPresetOpen(false);
+    };
+    const onDown = (event: MouseEvent) => {
+      const box = presetBox.current;
+      if (box && event.target instanceof Node && box.contains(event.target)) return;
+      setPresetOpen(false);
+    };
+    window.addEventListener('keydown', onKey, true);
+    document.addEventListener('mousedown', onDown, true);
+    return () => { window.removeEventListener('keydown', onKey, true); document.removeEventListener('mousedown', onDown, true); };
+  }, [presetOpen]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing || event.repeat || approvalOpen || confirm) return;
@@ -272,6 +299,26 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const commandMatches = slash === null ? [] : commands.filter(item => item.name.startsWith(slash.toLowerCase()));
   const commandOpen = !commandClosed && !blocked && commandMatches.length > 0;
   const applyCommand = (name: string) => { setText(`/${name} `); setCommandClosed(true); area.current?.focus(); };
+  // 会话头徽标：优先用预设清单里的名字（预设可能改名），查不到退回会话 meta 记下的名字，再退回 id 前 8 位。
+  const presetMeta = session?.meta && typeof session.meta === 'object' && !Array.isArray(session.meta) ? session.meta as Record<string, unknown> : {};
+  const presetId = typeof presetMeta.presetId === 'string' ? presetMeta.presetId : '';
+  const presetMetaName = typeof presetMeta.presetName === 'string' ? presetMeta.presetName : '';
+  const presetLabel = presets.find(item => item.id === presetId)?.name || presetMetaName || presetId.slice(0, 8);
+  /** 套用预设：后端把预设落成人设并写回会话，这里只把返回的 session 交给上层（和改人设/改模型同一条路）。 */
+  const applyPreset = async (item: AgentPreset) => {
+    if (!id || presetBusy) return;
+    setPresetBusy(true);
+    try {
+      const result = await api.applyPreset(id, item.id);
+      onSession(result.session);
+      setPersonaOverride(result.session.personaId ?? '');
+      setModelOverride('');
+      setPresetError('');
+      setPresetOpen(false);
+      onNotice(result.notice || `已套用预设「${item.name}」`);
+    } catch (cause) { setPresetError(errorText(cause)); }
+    finally { setPresetBusy(false); }
+  };
   const persist = async (input: { providerId?: string; modelId?: string; personaId?: string }) => {
     if (!id) return;
     writingSelection.current = true;
@@ -377,7 +424,18 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
       onDragOver={event => { if (!event.dataTransfer.types.includes('Files')) return; event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; if (!dragging) setDragging(true); }}
       onDragLeave={event => { const next = event.relatedTarget; if (next instanceof Node && event.currentTarget.contains(next)) return; setDragging(false); }}
       onDrop={event => { event.preventDefault(); setDragging(false); void attachFiles(Array.from(event.dataTransfer.files)); }}>
-      <div className="conversation-bar"><div><span className="section-index"><Layers3 size={15}/></span><strong>对话</strong><span className="muted convo-slash">/</span><span className="muted convo-title">{session?.title ?? '新对话'}</span><span className="muted approval-sync" data-mode={chat.approvalsSync} title={syncTitle[chat.approvalsSync]}>{syncLabel[chat.approvalsSync]}</span></div><div className="conversation-options">
+      <div className="conversation-bar"><div><span className="section-index"><Layers3 size={15}/></span><strong>对话</strong><span className="muted convo-slash">/</span><span className="muted convo-title">{session?.title ?? '新对话'}</span>{presetId && <span className="convo-preset-badge" data-preset-id={presetId} aria-label={`当前预设 ${presetLabel}`} title={`当前会话套用了预设「${presetLabel}」`}>预设 · {presetLabel}</span>}<span className="muted approval-sync" data-mode={chat.approvalsSync} title={syncTitle[chat.approvalsSync]}>{syncLabel[chat.approvalsSync]}</span></div><div className="conversation-options">
+        <div className="preset-menu-wrap" ref={presetBox}>
+          <button type="button" className="button secondary preset-trigger" aria-haspopup="menu" aria-expanded={presetOpen} aria-label="套用预设" disabled={!id || pending} title="把一套人格、模型与工具白名单套到这个会话" onClick={() => { setPresetOpen(open => !open); if (!presetOpen) void loadPresets(); }}><Sparkles size={14}/> 套用预设</button>
+          {presetOpen && <div className="preset-menu" role="menu" aria-label="会话预设">
+            {presets.map(item => <button key={item.id} type="button" role="menuitem" className="preset-option" data-preset-id={item.id} disabled={presetBusy} onClick={() => void applyPreset(item)}>
+              <strong>{item.name}</strong><small>{item.providerId ? (item.modelId ? `${item.providerId}/${item.modelId}` : item.providerId) : '跟随会话'}{` · 温度 ${item.temperature}`}{item.allowedTools.length ? ` · 工具 ${item.allowedTools.length} 个` : ' · 工具不限制'}</small>
+            </button>)}
+            {presetError && <p className="preset-menu-empty error-label" role="alert">{presetError}</p>}
+            {!presets.length && !presetError && <><p className="preset-menu-empty">还没有预设，去「设置 → 会话预设」建一个</p>
+              <a className="preset-menu-link" href="/settings?tab=presets" onClick={event => { event.preventDefault(); history.pushState({}, '', '/settings?tab=presets'); dispatchEvent(new PopStateEvent('popstate')); }}>前往「设置 → 会话预设」</a></>}
+          </div>}
+        </div>
         <label className="select-control persona-top"><select aria-label="人设" value={personaId} disabled={pending} onChange={event => { if (writingSelection.current) return; setPersonaOverride(event.target.value); setError(''); void persist({ personaId: event.target.value }); }}>
           {!persona && <option value={personaId}>默认人设</option>}{personas.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select><ChevronDown size={12}/></label>
         <button className="icon-button inspect-toggle" onClick={() => onRight(!right)} title={right ? '收起检查器' : '打开检查器'} aria-expanded={right}><PanelRight size={17}/></button>

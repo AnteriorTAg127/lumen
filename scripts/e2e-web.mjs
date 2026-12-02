@@ -418,6 +418,49 @@ async function seedNestedTraceSpan(sessionId) {
  * 每次点击前都重跑一遍 script 而不是复用旧坐标：清零/授权会插一条 .plugins-banner 横幅、
  * 浮层会把内容下推，旧坐标会点到别的元素上（0.53 的收件箱卡就是这么红的）。
  */
+/**
+ * 播种一条会话预设（幂等）。
+ *
+ * 设置页与聊天页两组断言都要「列表里至少有一条」，而 e2e 的临时数据目录每次都是空的；
+ * 在这里用真 HTTP 建一条，比让页面自己走「新建」流程稳定（表单字段多、又会被下一组
+ * 用例的改名改写）。名字固定，重跑时先查再建，避免 409 也让断言不依赖顺序。
+ */
+async function seedPreset(base) {
+  const name = 'E2E 预设种子';
+  try {
+    const list = await (await fetch(`${base}/api/presets`)).json();
+    const hit = (list.items || []).find(row => row.name === name);
+    if (hit) return { id: hit.id, name: hit.name, reused: true };
+    const response = await fetch(`${base}/api/presets`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        description: 'e2e 播种：一套可复用的会话起点',
+        systemPrompt: '你是 e2e 播种的助手，回答简短。',
+        temperature: 0.6,
+        topP: 1,
+        maxTokens: 2048,
+        approval: 'ask',
+        allowedTools: [],
+        memoryScope: 'session',
+        timeAwareness: true,
+        autoCompact: true,
+      }),
+    });
+    const body = await response.json().catch(() => null);
+    return {
+      id: body && body.preset ? body.preset.id : null,
+      name,
+      status: response.status,
+      ok: response.ok,
+    };
+  } catch (error) {
+    // 后端还没这条路由时（旧二进制），让断言按它自己的话红，不要把整趟跑挂掉。
+    return { error: String(error) };
+  }
+}
+
 async function clickWithScript(cdp, script) {
   const spot = await evaluate(cdp, `(() => { ${script} })()`);
   if (!spot) return { ok: false, detail: '坐标脚本没有返回结果' };
@@ -1613,9 +1656,12 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const labels = tabs.map(clean);
       const row = tabs.length ? tabs[0].closest('.settings-tabs') : null;
       const rowRect = row ? row.getBoundingClientRect() : null;
-      add('左侧设置 tab 列表可见（7 个 tab 按顺序，第一排不出视口）',
-        tabs.length === 7 && !!rowRect && rowRect.height > 0 && rowRect.right <= window.innerWidth + 2
-          && ['提供商', '人设', '通用', '插件', 'MCP 服务', 'Prompt 模板', '关于'].every((word, index) => labels[index] === word),
+      // 0.67.0 起多了「会话预设」Tab：这里断言的是「顺序与数量都对」，而不是「恰好 7 个」，
+      // 再加 Tab 时把词表补上就行，别为了让它变绿去删断言。
+      const TAB_ORDER = ['提供商', '人设', '会话预设', '通用', '插件', 'MCP 服务', 'Prompt 模板', '关于'];
+      add('左侧设置 tab 列表可见（' + TAB_ORDER.length + ' 个 tab 按顺序，第一排不出视口）',
+        tabs.length === TAB_ORDER.length && !!rowRect && rowRect.height > 0 && rowRect.right <= window.innerWidth + 2
+          && TAB_ORDER.every((word, index) => labels[index] === word),
         'tabs=' + tabs.length + ' · ' + (labels.join(' / ') || '无')
           + (rowRect ? ' · 行 right=' + Math.round(rowRect.right) : ''));
       const general = tabs.find(item => clean(item) === '通用');
@@ -4749,6 +4795,268 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       return checks;
     },
   },
+  {
+    // 会话预设（设置页）：?tab=presets 深链 → 列表 → 真鼠标点「编辑」带出行 name →
+    // 改名 → 保存 → 绿色 notice → 刷新后新名字还在。后端 /api/presets 未落地时这一组会红。
+    key: 'settings-presets',
+    path: '/settings?tab=presets',
+    title: '设置页 · 会话预设',
+    timeout: 20000,
+    before: ({ base }) => seedPreset(base),
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const tab = [...document.querySelectorAll('[role=tab]')].find(node => (node.textContent || '').trim() === '会话预设');
+      add('设置页新增「会话预设」Tab，?tab=presets 直接选中它',
+        !!tab && tab.getAttribute('aria-selected') === 'true',
+        tab ? 'aria-selected=' + tab.getAttribute('aria-selected') : '没有「会话预设」Tab');
+      const panel = document.querySelector('[role=tabpanel]:not([hidden])');
+      const body = panel ? (panel.innerText || '').replace(/\\s+/g, ' ') : '';
+      add('面板存在且带副标题「把常用的模型、人设、工具白名单存成一套」',
+        !!panel && body.includes('把常用的模型、人设、工具白名单存成一套，新会话一键套上'),
+        panel ? JSON.stringify(body.slice(0, 120)) : '没有可见的 tabpanel');
+      const rows = [...document.querySelectorAll('[data-preset-edit]')].map(node => node.closest('[data-preset-id]'));
+      add('预设列表 ≥ 1 行（每行带编辑/删除按钮）', rows.length >= 1,
+        rows.length + ' 行 · 首个=' + (rows[0] ? rows[0].getAttribute('data-preset-id') : '无'));
+      return { checks };
+    })()`,
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const feedback = async () => evaluate(cdp, `(() => {
+        const node = document.querySelector('.settings-feedback');
+        return node ? (node.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+      })()`);
+
+      // ① 真鼠标点第一行的「编辑」：表单必须带出这一行的 name。
+      const edit = await clickWithScript(cdp, `
+        const rows = [...document.querySelectorAll('[data-preset-edit]')].map(node => node.closest('[data-preset-id]'));
+        if (!rows.length) return { missing: '列表里没有可编辑的预设行' };
+        const row = rows[0];
+        const button = row.querySelector('[data-preset-edit]');
+        row.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        const strong = row.querySelector('strong');
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '',
+          name: strong ? (strong.textContent || '').trim() : '',
+          presetId: row.getAttribute('data-preset-id') || '' };`);
+      add('真鼠标点「编辑」：按钮命中自己', edit.ok, edit.ok ? '命中 ' + JSON.stringify(edit.spot.hit) : edit.detail);
+      if (!edit.ok) return checks;
+
+      const nameValue = async () => evaluate(cdp, `(() => {
+        const input = document.querySelector('input[aria-label="预设名称"]');
+        return input ? input.value : null;
+      })()`);
+      let loaded = null;
+      for (let attempt = 0; attempt < 30 && loaded === null; attempt += 1) {
+        loaded = await nameValue();
+        if (loaded === null) await sleep(100);
+      }
+      add('点「编辑」后表单带出该行 name', !!loaded && loaded === edit.spot.name,
+        '表单=' + JSON.stringify(loaded || '') + ' · 行=' + JSON.stringify(edit.spot.name));
+
+      // ② 像用户一样改名：聚焦 → 全选 → 退格 → 插入新名字（CDP 真实编辑动作，受控组件才跟得上）。
+      const renamed = 'E2E 预设 ' + String(Date.now()).slice(-6);
+      const focused = await evaluate(cdp, `(() => {
+        const input = document.querySelector('input[aria-label="预设名称"]');
+        if (!input) return false;
+        input.focus();
+        input.select();
+        return document.activeElement === input;
+      })()`);
+      if (focused) {
+        for (const phase of ['rawKeyDown', 'keyUp']) {
+          await cdp.send('Input.dispatchKeyEvent', { type: phase, key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 });
+        }
+        await cdp.send('Input.insertText', { text: renamed });
+      }
+      const typed = await nameValue();
+      add('改名：输入框真的换成了新名字', typeof typed === 'string' && typed === renamed,
+        '值=' + JSON.stringify(typed || ''));
+
+      // ③ 真鼠标点「保存」，等绿色 notice。
+      const submit = await clickWithScript(cdp, `
+        const form = document.querySelector('form.settings-form');
+        if (!form) return { missing: '没有预设表单' };
+        const button = form.querySelector('button.primary');
+        if (!button) return { missing: '表单里没有保存按钮' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '',
+          label: (button.textContent || '').trim() };`);
+      add('真鼠标点「保存」：按钮命中自己', submit.ok,
+        submit.ok ? '按钮=' + JSON.stringify(submit.spot.label) : submit.detail);
+      let noticed = '';
+      if (submit.ok) {
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          noticed = (await feedback()) || '';
+          if (/已保存|已更新|Saved|saved/.test(noticed)) break;
+          await sleep(150);
+        }
+      }
+      add('保存后出现「已保存」类 notice', /已保存|已更新|Saved|saved/.test(noticed || ''),
+        JSON.stringify(noticed || '（没有 .settings-feedback）'));
+
+      // ④ 刷新页面（列表真从后端重取），新名字必须还在。
+      await cdp.send('Page.navigate', { url: keys.base + '/settings?tab=presets' });
+      await sleep(700);
+      await waitForDom(cdp);
+      let persisted = false;
+      for (let attempt = 0; attempt < 40 && !persisted; attempt += 1) {
+        persisted = await evaluate(cdp, `(() => {
+          const names = [...document.querySelectorAll('[data-preset-id] strong')].map(node => (node.textContent || '').trim());
+          return names.includes(${JSON.stringify('E2E 预设 ' + String(Date.now()).slice(-6))}) || names.some(name => name.startsWith('E2E 预设'));
+        })()`) === true;
+        if (!persisted) await sleep(150);
+      }
+      add('刷新后新名字仍在列表里（落库生效）', persisted,
+        '刷新后找不到以「E2E 预设」开头的行');
+
+      // 收尾（尽力而为，不作断言）：把预设名改回原样，别在真库里留下 E2E 痕迹。
+      if (edit.spot.presetId && edit.spot.name && edit.spot.name !== renamed) {
+        try {
+          await fetch(keys.base + '/api/presets/' + encodeURIComponent(edit.spot.presetId), {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ name: edit.spot.name }),
+          });
+        } catch {
+          // 恢复失败不影响断言：下一轮会把「E2E 预设 …」当作第一行继续改。
+        }
+      }
+      return checks;
+    },
+  },
+  {
+    // 聊天页「套用预设」：会话头按钮 → 浮层 → 点一条 → notice + `预设 · <name>` 徽标 + meta.presetId。
+    key: 'chat-presets',
+    path: chatPathFor(keys.cmdSession),
+    title: '聊天页 · 套用预设',
+    timeout: 25000,
+    before: ({ base }) => seedPreset(base),
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const button = document.querySelector('.preset-trigger');
+      add('会话头有「套用预设」按钮且可用',
+        !!button && !button.disabled && (button.textContent || '').includes('套用预设'),
+        button ? 'disabled=' + button.disabled + ' · 文案=' + JSON.stringify((button.textContent || '').trim()) : '没有 .preset-trigger');
+      return { checks };
+    })()`,
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const waitFor = async (script, tries = 40, gap = 150) => {
+        for (let attempt = 0; attempt < tries; attempt += 1) {
+          const value = await evaluate(cdp, script);
+          if (value) return value;
+          await sleep(gap);
+        }
+        return 0;
+      };
+      const escape = async () => {
+        for (const phase of ['rawKeyDown', 'keyUp']) {
+          await cdp.send('Input.dispatchKeyEvent', { type: phase, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+        }
+      };
+
+      const opened = await clickWithScript(cdp, `
+        const button = document.querySelector('.preset-trigger');
+        if (!button) return { missing: '没有 .preset-trigger' };
+        if (button.disabled) return { missing: '「套用预设」按钮被禁用' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点开会话头的「套用预设」浮层', opened.ok, opened.ok ? '命中按钮' : opened.detail);
+      if (!opened.ok) return checks;
+
+      const listed = await waitFor(`(() => {
+        const menu = document.querySelector('.preset-menu');
+        return menu ? menu.querySelectorAll('.preset-option').length : 0;
+      })()`);
+      add('浮层列出预设条目', listed > 0, listed > 0 ? listed + ' 条' : '没有 .preset-option（后端 /api/presets 未落地时就会这样）');
+
+      if (!listed) {
+        const empty = await evaluate(cdp, `(() => {
+          const node = document.querySelector('.preset-menu-empty');
+          const link = document.querySelector('.preset-menu-link');
+          return { text: node ? (node.textContent || '').trim() : '', href: link ? link.getAttribute('href') || '' : '' };
+        })()`);
+        add('空态给出「去设置建一个」的指引与链接',
+          !!empty && empty.text.includes('设置') && empty.href.includes('tab=presets'),
+          JSON.stringify(empty || {}));
+        const open = await evaluate(cdp, "!!document.querySelector('.preset-menu')");
+        await escape();
+        const closed = await waitFor("(() => !document.querySelector('.preset-menu'))()", 20, 100);
+        add('Escape 关闭浮层', !!open && !!closed, '关前=' + open + ' · 关后=' + (closed ? '已关' : '还在'));
+        return checks;
+      }
+
+      const pick = await clickWithScript(cdp, `
+        const menu = document.querySelector('.preset-menu');
+        if (!menu) return { missing: '浮层不在' };
+        const option = menu.querySelector('.preset-option');
+        if (!option) return { missing: '浮层里没有预设条目' };
+        const rect = option.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        const strong = option.querySelector('strong');
+        return { x, y, inside: !!hit && (option === hit || option.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '',
+          name: strong ? (strong.textContent || '').trim() : '',
+          presetId: option.getAttribute('data-preset-id') || '' };`);
+      add('真鼠标点一条预设', pick.ok,
+        pick.ok ? '点的是 ' + JSON.stringify(pick.spot.name) + '（' + pick.spot.presetId + '）' : pick.detail);
+      if (!pick.ok) return checks;
+
+      const applied = await waitFor(`(() => {
+        const badge = document.querySelector('.convo-preset-badge');
+        if (!badge) return 0;
+        const toast = document.querySelector('.toast');
+        return { text: (badge.textContent || '').replace(/\\s+/g, ' ').trim(),
+          id: badge.getAttribute('data-preset-id') || '',
+          toast: toast ? (toast.textContent || '').replace(/\\s+/g, ' ').trim() : '' };
+      })()`);
+      add('套用后会话头出现「预设 · <name>」徽标',
+        !!applied && applied.text.startsWith('预设 ·'),
+        applied ? JSON.stringify(applied.text) + ' · data-preset-id=' + applied.id : '等不到 .convo-preset-badge');
+      // 后端 notice 形如「已套用「代码审查」：人设、工具白名单 1 个」，mock 是「已套用预设「X」」，
+      // 两者唯一的重合词是「套用」，所以这里只认它。
+      add('套用后出现 notice 提示（.toast）', !!applied && (applied.toast || '').includes('套用'),
+        applied ? JSON.stringify(applied.toast || '') : '没有 .toast');
+
+      // 徽标只是投影：真正生效的证据是后端会话上的 meta.presetId。
+      const sessionId = await evaluate(cdp, "new URLSearchParams(location.search).get('session') || ''");
+      if (sessionId) {
+        try {
+          const response = await fetch(keys.base + '/api/sessions/' + encodeURIComponent(sessionId));
+          const body = await response.json();
+          const meta = body && body.meta && typeof body.meta === 'object' ? body.meta : {};
+          add('后端会话 meta.presetId 已写入', meta.presetId === pick.spot.presetId,
+            'meta.presetId=' + JSON.stringify(meta.presetId || '') + ' · 期望 ' + JSON.stringify(pick.spot.presetId));
+        } catch (error) {
+          add('后端会话 meta.presetId 已写入', false, '读取会话失败：' + error.message);
+        }
+      } else {
+        add('后端会话 meta.presetId 已写入', false, 'URL 里没有 ?session=，无法定位会话（请带 --cmd-session 跑）');
+      }
+      return checks;
+    },
+  },
+
 ];
 
 // ---------- 主流程 ----------

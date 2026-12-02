@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetInput, PresetList, PresetSaved, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -112,6 +112,7 @@ function saveProvider(input: ProviderInput, id = input.id ?? makeId('prov_'), is
   persist('providers', db.providers);
   return clone(entry);
 }
+/** 演示模式的人设落库辅助：新建/更新共用，`isUpdate` 时先确认 id 存在。 */
 function savePersona(input: PersonaInput, id = input.id ?? makeId('persona_'), isUpdate = false) {
   const current = isUpdate ? find(db.personas, id, '人设') : db.personas.find(item => item.id === id);
   const name = input.name?.trim() || current?.name;
@@ -120,6 +121,74 @@ function savePersona(input: PersonaInput, id = input.id ?? makeId('persona_'), i
   db.personas = [...db.personas.filter(item => item.id !== id), entry];
   persist('personas', db.personas);
   return clone(entry);
+}
+/**
+ * 演示模式的会话预设：内存数组，增删改都改这一份（刷新页面回到这两条种子，和后端「重启即种子」一致）。
+ * 形状对齐 `AgentPreset`；`providerId` / `modelId` 留 null = 跟随会话。
+ */
+let presetRows: AgentPreset[] = [
+  {
+    id: 'preset_review', name: '代码审查', description: '工具白名单 + 低温度，专门挑毛病。',
+    systemPrompt: '你是严格的代码审查者：先给结论，再按严重程度列出问题，每条都给出可执行的修改建议。',
+    providerId: null, modelId: null,
+    temperature: 0.3, topP: 0.95, maxTokens: 8192,
+    approval: 'ask', allowedTools: ['time_now'], memoryScope: 'session',
+    timeAwareness: true, autoCompact: true,
+    promptTemplate: null, workspaceDir: null,
+    createdAt: date(), updatedAt: date(),
+  },
+  {
+    id: 'preset_copy', name: '产品文案', description: '高温度 + 工具不限，用来打磨措辞。',
+    systemPrompt: '你是产品文案编辑：给三个不同语气的版本，并标注各自适合的场景。',
+    providerId: null, modelId: null,
+    temperature: 0.8, topP: 1, maxTokens: 4096,
+    approval: 'auto', allowedTools: [], memoryScope: 'off',
+    timeAwareness: false, autoCompact: false,
+    promptTemplate: null, workspaceDir: null,
+    createdAt: date(), updatedAt: date(),
+  },
+];
+/** 预设名 trim 后 1–40 字符；后端是准的，这里只是先把明显不合规的挡住。 */
+const presetName = (value: string) => value.trim().slice(0, 40);
+function savePreset(input: PresetInput, id = makeId('preset_'), isUpdate = false): PresetSaved {
+  const current = isUpdate ? find(presetRows, id, '预设') : undefined;
+  const name = presetName(input.name ?? current?.name ?? '');
+  if (!name) throw new Error('请填写预设名称');
+  if (presetRows.some(item => item.id !== id && item.name === name)) throw new Error(`预设名称「${name}」已被占用`);
+  const base: AgentPreset = current ?? {
+    id, name, description: null, systemPrompt: '', providerId: null, modelId: null,
+    temperature: 0.7, topP: 1, maxTokens: 4096, approval: 'ask', allowedTools: [],
+    memoryScope: 'session', timeAwareness: true, autoCompact: true,
+    promptTemplate: null, workspaceDir: null, createdAt: date(), updatedAt: date(),
+  };
+  const allowedTools = [...new Set((input.allowedTools ?? base.allowedTools).map(tool => tool.trim()).filter(Boolean))].slice(0, 64);
+  const entry: AgentPreset = { ...base, ...clone(input), id, name, allowedTools, updatedAt: date() };
+  presetRows = [entry, ...presetRows.filter(item => item.id !== id)];
+  return clone({ preset: entry, notice: `${isUpdate ? '已更新' : '已保存'}预设「${name}」` });
+}
+/** 套用预设：把预设变成会话的人设，并把 `meta.presetId` 记到会话上（会话头据此显示徽标）。 */
+function applyPresetMock(sessionId: string, presetId: string): PresetApplied {
+  const session = sessionSnapshot(requireSession(sessionId));
+  const preset = find(presetRows, presetId, '预设');
+  const persona: Persona = {
+    ...makePersona(`persona_${preset.id}`, preset.name, preset.systemPrompt),
+    description: preset.description ?? null,
+    temperature: preset.temperature, topP: preset.topP, maxTokens: preset.maxTokens,
+    approval: preset.approval, allowedTools: [...preset.allowedTools],
+    memoryScope: preset.memoryScope, timeAwareness: preset.timeAwareness, autoCompact: preset.autoCompact,
+  };
+  db.personas = [...db.personas.filter(item => item.id !== persona.id), persona];
+  persist('personas', db.personas);
+  session.personaId = persona.id;
+  if (preset.providerId) session.providerId = preset.providerId;
+  if (preset.modelId) session.modelId = preset.modelId;
+  if (preset.workspaceDir) session.workspaceDir = preset.workspaceDir;
+  const meta = session.meta && typeof session.meta === 'object' && !Array.isArray(session.meta)
+    ? session.meta as Record<string, Json> : {};
+  session.meta = { ...meta, presetId: preset.id, presetName: preset.name };
+  db.sessions = db.sessions.map(item => item.id === session.id ? session : item);
+  persist('sessions', db.sessions);
+  return clone({ session: sessionSnapshot(session), persona, notice: `已套用预设「${preset.name}」` });
 }
 function saveMemory(input: MemoryInput, id = input.id ?? makeId('mem_'), isUpdate = false) {
   const current = isUpdate ? find(db.memory, id, '记忆') : db.memory.find(item => item.id === id);
@@ -877,6 +946,17 @@ export const mock = {
     db.personas = db.personas.map(item => ({ ...item, isDefault: item.id === id })); persist('personas', db.personas);
     return { ok: true, defaultPersonaId: id };
   },
+  /** 会话预设：列表带条数，形状对齐 `GET /api/presets` 的 `{ items, count }`。 */
+  presets: (): PresetList => clone({ items: presetRows, count: presetRows.length }),
+  preset: (id: string): AgentPreset => clone(find(presetRows, id, '预设')),
+  createPreset: (input: PresetInput) => savePreset(input),
+  updatePreset: (id: string, patch: PresetInput) => savePreset(patch, id, true),
+  deletePreset: (id: string) => {
+    find(presetRows, id, '预设');
+    presetRows = presetRows.filter(item => item.id !== id);
+    return deleted(id);
+  },
+  applyPreset: (sessionId: string, presetId: string) => applyPresetMock(sessionId, presetId),
   settings: () => clone(db.settings),
   updateSettings: (input: Partial<AppSettings>) => {
     const patch = clone(input);
