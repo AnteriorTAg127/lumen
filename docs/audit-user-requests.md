@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.67.0-d44`，`cargo test --workspace` 822 passed、smoke 454 项、e2e 387 项（38 页），
+版本基线：`v0.68.0-e45`，`cargo test --workspace` 823 passed、smoke 468 项、e2e 417 项（39 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -570,4 +570,42 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 3. **`prompt_template` 不做白名单**：同上，只在 notice 里提示「本机未知」。
 4. **预设还不是「新建会话时」的选择器**：现在只能在已有会话上套用；建会话时的预设下拉是下一版的事。
 
-基线：`cargo test --workspace` **822 passed**、release smoke **454/454**、release e2e **387/387 @ 38 页**、openapi **228 ops / 185 paths**、clippy `-D warnings` 与 `fmt` 全绿；release 46,748,216 B。
+基线：`cargo test --workspace` **823 passed**、release smoke **468/468**、release e2e **417/417 @ 39 页**、openapi **228 ops / 185 paths**、clippy `-D warnings` 与 `fmt` 全绿；release 46,748,216 B。
+
+### 0.68.0 的更正：第三条缺口其实已经收口了
+
+第三十九节我把「页面动作与工具审批语义未完全合一」列成缺口，这次回去读代码，**这条结论不成立**，得改：
+
+- `crates/lumen-api/src/routes/approvals.rs:369 async fn resolve_one` 是唯一的裁决入口：`is_page_action_id(id)` 为真就走 `resolve_page_action(...PageOrigin::Unified)`，否则走 `state.agent.approvals.resolve_outcome`。**同一个 dispatcher、同一套 `gone`/`unknown` 语义、同一本审计账本**。
+- 页面动作那条分支里唯一的特殊处理是 `scope == Always` 被按 `once` 处理并留一条 `tracing::warn!`（`approvals.rs:377-382`）。这不是缺陷：页面动作的令牌绑的是一次页面点击，没有「这个页面动作以后都放行」这种东西可放行。
+- `crates/lumen-api/src/routes/plugins.rs:2239 resolve_page_action` 与工具审批的 `ApprovalHub` 差别只有**存储**：页面令牌在进程内 `HashMap`（TTL 120 秒、重启即失效），工具审批在 `ApprovalHub` 的内存表里。这是刻意的：页面令牌是一次性、短命、不该落库的东西。
+
+所以真正剩下的缺口只有两条：
+
+1. **Windows 只有交叉编译 + CI 的 `check · windows-latest`，没有真机跑测**；锁在 Windows 上仍是 `create_new` + 心跳，`create_new` 与写 JSON 之间有窄窗口（要 `CreateMutexW`/`LockFileEx` 才能对称解决）。
+2. **多进程共享同一 `--data-dir`**：台账会双计（数字偏大，表不会坏）、锁在 NFS/CIFS 上语义不可靠；文档写明「一个数据目录只该有一个宿主进程」，但没有强校验。
+
+（保留这句给下一轮的自己：**先读代码再下结论**。上一节的三条里有一条是我凭印象写的。）
+
+## 四十、0.68.0 的复核（预设生命周期）
+
+用户的要求是「预设得能在新建会话那一步就选上，还得能复制、导出、导入」——这一版把它做全了，
+而**没有**再多加一层抽象：预设仍是数据（`agent_presets` 表），套用仍只走一个写入点。
+
+- **一个写入点**：`crates/lumen-api/src/routes/presets.rs:465 apply_preset_to_session`。旧入口
+  `POST /api/sessions/{id}/preset` 与新入口 `POST /api/sessions`（带 `presetId`）都只是取实体、
+  取会话，然后调它；notice 文案、`persona_from_preset`、`meta` 写入三处逻辑只有一份。
+- **新入口的顺序是刻意的**：先查预设（不存在 404，**不建半成品会话**）→ 建会话 → 套用 → 把
+  body 里显式的 `providerId/modelId/workspaceDir` 还原回去。显式值永远赢，预设只填空白。
+- **复制 / 导出 / 导入**：`POST /api/presets/{id}/duplicate`（「原名 副本」「副本 N」…，
+  撞唯一键换编号，试满 20 次报 409）、`GET /api/presets/{id}/export`（`lumen-preset/1` +
+  `content-disposition`，**不带 id 与时间戳**，换台机器导入就是新预设）、`POST /api/presets/import`
+  （格式不符 400、重名默认 409、`renameOnConflict` 为真才改名）。导入一律重新校验，伪造的
+  `id`/`createdAt` 被 serde 丢弃。
+- **前端**：「新建对话」变成浮层（先填标题、先挑预设），设置页每行加「复制」「导出」、面板顶部
+  加「导入预设…」。三个新接口在 mock 层也实现了，演示模式不发请求。
+- **验收**：`cargo test --workspace` 823 passed、release smoke **468/468**、release e2e
+  **417/417 @ 39 页**、openapi **231 ops / 188 paths**、clippy `-D warnings` 与 `fmt` 全绿。
+
+这一版修正了上一节的一条判断偏差：新建会话入口原先只能「先建再套」，等于把「选预设」推到第二轮
+操作；现在第一步就能选，且失败时不会留下没套上的空会话。
