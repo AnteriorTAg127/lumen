@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.71.0-h48`，`cargo test --workspace` 832 passed、smoke 480 项、e2e 485 项（43 页），
+版本基线：`v0.72.0-i49`，`cargo test --workspace` 841 passed、smoke 486 项、e2e 495 项（44 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -680,3 +680,35 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 - **验收**：`cargo test --workspace` **832 passed**、release smoke **480/480**、release e2e
   **485/485 @ 43 页**、openapi **232 ops / 189 paths**、clippy `-D warnings` 与 `fmt` 全绿；
   release 47,030,456 B；7787 已重启为 0.71.0。
+
+## 四十四、0.72.0 的复核（预设能撤销、导出能按会话收窄）
+
+两件事都是「已经做了一半、另一半没露出来」的补齐：预设一直只进不退；导出一直接收
+`since/until/level/plugin/search`，唯独缺会话——而 store 的单插件筛选**早就**有这一维。
+
+- **撤销只回退一步**：真正套用成功时在 `meta.presetUndo` 留底（`before`/`after` 各七个字段：
+  `personaId`/`providerId`/`modelId`/`workspaceDir`/`promptTemplate`/`skills`/`personaAllowedTools`），
+  `POST /api/sessions/{id}/preset/undo` 按 `before` 还原再删快照。第二次套用直接覆盖 → 只留最近一步，
+  文档写明「撤销只回到『无预设』，不回到上一个预设」。
+- **冲突判定只认「这次真改过的格」**：`before != after` 的字段参与比对与还原，其它一律不碰；
+  所以「只换模型的预设」之后手改工作区**不会**拦撤销。文案列出漂移字段（「模型、技能白名单」），
+  `409 conflict`，改回即可重试。
+- **预览与撤销共用一份 plan**：`plan_preset_to_session` 只算不写（快照也只写在 plan 的会话对象上，
+  不落库），`apply_preset_to_session` 才是唯一写入口；`preset_notice` 是 notice 唯一实现，
+  `已套用`/`将套用` 只差前缀，`preview_notice_matches_apply_notice_verbatim` 逐字钉住。
+- **导出的会话维与列表同源**：`AggregateLogFilter` 加 `session_id`，`AGGREGATE_WHERE` 的 `?1` 让给会话、
+  其余整体后移（与单插件 `FILTER_WHERE` 的 `?2` 对齐）；列表、导出、tally、四张等级卡**都吃**会话——
+  它是「范围」不是「明细收窄」，不能出现「明细 1 条、卡片 2 条」。未知/已删会话**不 404**：
+  日志是历史事实，按 `session_id = ?` 查不到就是 0 行。
+- **参数名 `session` 而非 `sessionId`**（聚合族）与单插件族并存，超 64 字符 400 / 退出码 2 而不截断
+  （截断会静默指向另一个合法会话）。`--all` 每窗每份都带，已在两窗真实文件上验过。
+- **前端**：会话头多一个 `[data-preset-undo]`（仅快照存在时渲染）；插件卡的导出按钮把当前选中的会话
+  一起带上，title 写明「含选中的会话 / 全部会话」。
+- **e2e 三条自伤的教训**：①模块级 `pages` 数组里的 `after` 拿不到 `main` 里的 `args`，也不在
+  `after` 的入参里——要用 `base` 得自己在 `before` 的返回值里带上；②判断「后端留底」时先读一次
+  就断言太脆，改成重试并把真实错误（`ReferenceError` / 解析失败）带进 detail，才看得见是环境错
+  还是逻辑错；③这套 e2e 每组 8~10 条断言，第一版报红只显示「读不到 meta」，两次盲修后才靠
+  detail 定位——断言文案里必须带原始错误。
+- **验收**：`cargo test --workspace` **841 passed**（+5 撤销用例、+2 会话筛选用例）、release smoke
+  **486/486**、release e2e **495/495 @ 44 页**、openapi **233 ops / 190 paths**、clippy `-D warnings`
+  与 `fmt` 全绿；release 47,060,024 B；7787 已重启为 0.72.0。
