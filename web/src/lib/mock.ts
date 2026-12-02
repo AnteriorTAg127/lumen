@@ -84,7 +84,7 @@ function sessionSnapshot(session: Session): Session {
   return { ...clone(session), messageCount: messages.length, lastMessageAt: messages.at(-1)?.createdAt ?? null, lastMessagePreview: messages.at(-1) ? textOf(messages[messages.length - 1]).slice(0, 120) : null };
 }
 function applySessionInput(session: Session, input: SessionInput) {
-  const { archived, title, personaId, providerId, modelId, systemPromptOverride, workspaceDir, pinned } = input;
+  const { archived, title, personaId, providerId, modelId, systemPromptOverride, workspaceDir, pinned, skills } = input;
   if (title?.trim()) session.title = title.trim().slice(0, 120);
   if (personaId?.trim()) session.personaId = personaId.trim();
   if (providerId?.trim()) session.providerId = providerId.trim();
@@ -93,6 +93,17 @@ function applySessionInput(session: Session, input: SessionInput) {
   if (workspaceDir !== null && workspaceDir !== undefined) session.workspaceDir = workspaceDir.trim() || db.settings.workspaceRoot;
   if (typeof archived === 'boolean') session.status = archived ? 'archived' : 'active';
   if (typeof pinned === 'boolean') session.pinned = pinned;
+  // 技能白名单：与后端同一套归一口径（去重、按字母序、最多 32 项）。`[]` 是「移除该键」而不是空数组，
+  // 这样「不限技能」和「一个技能都不给」在 meta 上长得一样——后端就是这么定的。
+  if (skills !== undefined) {
+    const next = [...new Set(skills.map(name => name.trim()).filter(Boolean))]
+      .slice(0, 32).sort((left, right) => left.localeCompare(right));
+    const meta: Record<string, Json> = session.meta && typeof session.meta === 'object' && !Array.isArray(session.meta)
+      ? { ...(session.meta as Record<string, Json>) }
+      : {};
+    if (next.length) meta.skills = next; else delete meta.skills;
+    session.meta = meta;
+  }
 }
 function saveProvider(input: ProviderInput, id = input.id ?? makeId('prov_'), isUpdate = false): Provider {
   const current = isUpdate ? find(db.providers, id, '提供商') : db.providers.find(item => item.id === id);

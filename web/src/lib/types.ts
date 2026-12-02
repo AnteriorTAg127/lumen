@@ -1410,8 +1410,12 @@ export type ProviderInput = Partial<Pick<Provider, 'id' | 'name' | 'kind' | 'bas
   models?: (Pick<ModelSpec, 'id' | 'displayName'> & Partial<ModelSpec>)[];
 };
 export type PersonaInput = Partial<Omit<Persona, 'isDefault' | 'isBuiltin' | 'createdAt' | 'updatedAt'>>;
-/** `presetId` 只在新建时认：后端按预设把人设/模型/工具落好，并把 id 记进 `session.meta.presetId`。 */
-export type SessionInput = Partial<Pick<Session, 'title' | 'personaId' | 'providerId' | 'modelId' | 'workspaceDir' | 'systemPromptOverride' | 'pinned'>> & { archived?: boolean; presetId?: string | null };
+/**
+ * `presetId` 只在新建时认：后端按预设把人设/模型/工具落好，并把 id 记进 `session.meta.presetId`。
+ * `skills` 是本会话的技能白名单：名字形如 `^[a-z0-9][a-z0-9_-]{0,63}$`、最多 32 项、按字母序提交；
+ * 非空写进 `session.meta.skills`，传 `[]` **移除**该键（= 不限技能）。
+ */
+export type SessionInput = Partial<Pick<Session, 'title' | 'personaId' | 'providerId' | 'modelId' | 'workspaceDir' | 'systemPromptOverride' | 'pinned'>> & { archived?: boolean; presetId?: string | null; skills?: string[] };
 export type MemoryInput = Partial<Pick<MemoryItem, 'id' | 'content' | 'scope' | 'scopeRef' | 'kind' | 'tags' | 'importance' | 'sourceSessionId' | 'sourceMessageId' | 'expiresAt'>>;
 export interface CompactInput { focus?: string; keepRecent?: number }
 export interface CompactResult { block: CompactBlock; context: ContextStatus }

@@ -461,8 +461,7 @@ async function seedPreset(base) {
   }
 }
 
-async function seedSkill(base) {
-  const name = 'e2e-skill';
+async function seedSkill(base, name = 'e2e-skill') {
   try {
     // 技能路由只有 PUT /api/skills/{name}（没有 POST /api/skills）：同名覆盖，天然幂等。
     const response = await fetch(`${base}/api/skills/${encodeURIComponent(name)}`, {
@@ -492,12 +491,14 @@ async function clickWithScript(cdp, script) {
   return { ok: true, spot };
 }
 
-// ---------- 三十六个页面的断言 ----------
+// ---------- 三十八个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
 // 需要 CDP 事件（下载、文件选择器）或真实交互的页面另带 after({ cdp, downloads })，返回额外断言。
 
 /** 聊天页地址：?session= 钉死到播种出来的空会话，免得斜杠指令那轮写进别人的会话。 */
 const chatPathFor = id => (id ? `/?session=${encodeURIComponent(id)}` : '/');
+/** 会话头「技能白名单」浮层的锚点选择器（ChatPage.tsx 里的 role=dialog + aria-label）。 */
+const DIALOG_SELECTOR = 'div[role=dialog][aria-label="会话技能白名单"]';
 
 const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version: '' },
   keys = { trusted: '', foreign: '', base: '', cmdSession: '', marketUrl: '', pagePlugin: 'pagedemo', warnPlugin: 'warndemo', traceSession: '' }) => [
@@ -5044,13 +5045,16 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         pick.ok ? '点的是 ' + JSON.stringify(pick.spot.name) + '（' + pick.spot.presetId + '）' : pick.detail);
       if (!pick.ok) return checks;
 
+      // 徽标在「会话本来就带着 meta.presetId」时导航后立刻就在，而 notice 要等套用响应 ——
+      // 所以不能拿徽标当「响应到了」的信号，必须等 toast 里真的出现「套用」再断言。
       const applied = await waitFor(`(() => {
         const badge = document.querySelector('.convo-preset-badge');
         if (!badge) return 0;
         const toast = document.querySelector('.toast');
-        return { text: (badge.textContent || '').replace(/\\s+/g, ' ').trim(),
-          id: badge.getAttribute('data-preset-id') || '',
-          toast: toast ? (toast.textContent || '').replace(/\\s+/g, ' ').trim() : '' };
+        const text = (badge.textContent || '').replace(/\\s+/g, ' ').trim();
+        const note = toast ? (toast.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+        if (!note.includes('套用')) return 0;
+        return { text, id: badge.getAttribute('data-preset-id') || '', toast: note };
       })()`);
       add('套用后会话头出现「预设 · <name>」徽标',
         !!applied && applied.text.startsWith('预设 ·'),
@@ -5078,6 +5082,214 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       return checks;
     },
   },
+  {
+    // 聊天页「会话技能白名单」：会话头按钮 → 浮层逐个技能勾选 → 保存 = PATCH /api/sessions/{id} 的 skills；
+    // 全不勾提交 [] → 后端把 meta.skills 键删掉（= 不限）。Escape 关闭且焦点回按钮。
+    // 断言只用后端真值（GET /api/sessions/{id}），避免拿按钮文案自证。
+    key: 'chat-session-skills',
+    path: chatPathFor(keys.cmdSession),
+    title: '聊天页 · 会话技能白名单',
+    timeout: 30000,
+    before: async ({ base }) => {
+      const first = await seedSkill(base);
+      const second = await seedSkill(base, 'e2e-skill-2');
+      // 归零：本组按「先勾一个」推进，若前面的组给这个会话留过白名单，点一下只会把已勾的那条取消掉。
+      let reset = 'skipped（没带 --cmd-session）';
+      if (keys.cmdSession) {
+        try {
+          const response = await fetch(`${base}/api/sessions/${encodeURIComponent(keys.cmdSession)}`, {
+            method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ skills: [] }),
+          });
+          reset = response.ok ? 'ok' : `HTTP ${response.status}`;
+        } catch (error) { reset = String(error); }
+      }
+      return { first, second, reset };
+    },
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const trigger = document.querySelector('button[data-session-skills]');
+      add('会话头有技能白名单按钮且文案含「技能」',
+        !!trigger && (trigger.textContent || '').includes('技能'),
+        trigger ? 'disabled=' + trigger.disabled + ' · 文案=' + JSON.stringify((trigger.textContent || '').trim()) : '没有 button[data-session-skills]');
+      return { checks };
+    })()`,
+    after: async ({ cdp, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const dialog = `${DIALOG_SELECTOR}`;
+      const waitFor = async (script, tries = 40, gap = 150) => {
+        for (let attempt = 0; attempt < tries; attempt += 1) {
+          const value = await evaluate(cdp, script);
+          if (value) return value;
+          await sleep(gap);
+        }
+        return 0;
+      };
+      const escape = async () => {
+        for (const phase of ['rawKeyDown', 'keyUp']) {
+          await cdp.send('Input.dispatchKeyEvent', { type: phase, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+        }
+      };
+      const triggerText = () => evaluate(cdp, "(() => { const b = document.querySelector('button[data-session-skills]'); return b ? (b.textContent || '').replace(/\\s+/g, ' ').trim() : ''; })()");
+      // 真值从后端取：按钮文案只是投影，meta.skills 才是契约。
+      const readSession = async () => {
+        const sessionId = await evaluate(cdp, "new URLSearchParams(location.search).get('session') || ''");
+        if (!sessionId) return { error: 'URL 里没有 ?session=，定位不到会话（请带 --cmd-session 跑）' };
+        try {
+          const response = await fetch(keys.base + '/api/sessions/' + encodeURIComponent(sessionId));
+          const body = await response.json();
+          const meta = body && body.meta && typeof body.meta === 'object' && !Array.isArray(body.meta) ? body.meta : {};
+          return {
+            skills: Array.isArray(meta.skills) ? meta.skills.slice() : null,
+            hasKey: Object.prototype.hasOwnProperty.call(meta, 'skills'),
+            raw: meta.skills,
+          };
+        } catch (error) { return { error: '读取会话失败：' + error.message }; }
+      };
+      /** 点会话头的技能按钮；顺带做命中测试，被挡住就有话说。 */
+      const openPopover = async label => {
+        const opened = await clickWithScript(cdp, `
+          const button = document.querySelector('button[data-session-skills]');
+          if (!button) return { missing: '没有 button[data-session-skills]' };
+          if (button.disabled) return { missing: '技能白名单按钮被禁用' };
+          button.scrollIntoView({ block: 'center', inline: 'nearest' });
+          const rect = button.getBoundingClientRect();
+          const x = Math.round(rect.x + rect.width / 2);
+          const y = Math.round(rect.y + rect.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+            hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+        add(label, opened.ok, opened.ok ? '命中按钮' : opened.detail);
+        if (!opened.ok) return false;
+        // 打开后浮层还要等 /api/skills 回来：保存按钮从「禁用（正在加载）」变回可用才算就绪，
+        // 否则紧接着点勾选/保存会撞上加载态（见过串跑时被上游预设拖慢而误判）。
+        const settled = await waitFor(`(() => {
+          const box = document.querySelector('${dialog}');
+          if (!box) return 0;
+          const primary = box.querySelector('.session-skills-actions .button.primary');
+          return !!primary && !primary.disabled;
+        })()`, 60, 120);
+        if (!settled) add(label + '：浮层里的「保存」按钮恢复可用', false, '浮层打开了但「保存」一直是禁用的（清单没读完）');
+        return !!settled;
+      };
+      /** 勾选框得等清单渲染出来才存在：先轮询到位，再点。 */
+      const tick = async (name, label) => {
+        await waitFor(`(() => !!document.querySelector('input[data-session-skill="${name}"]'))()`, 40, 150);
+        const picked = await clickWithScript(cdp, `
+          const box = document.querySelector('input[data-session-skill="${name}"]');
+          if (!box) return { missing: '没有 input[data-session-skill=${name}]' };
+          box.scrollIntoView({ block: 'center', inline: 'nearest' });
+          const rect = box.getBoundingClientRect();
+          const x = Math.round(rect.x + rect.width / 2);
+          const y = Math.round(rect.y + rect.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          return { x, y, inside: !!hit && (hit === box || (hit.tagName === 'LABEL' && hit.contains(box)) || box.closest('label') === hit),
+            hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+        add(label, picked.ok, picked.ok ? '命中勾选框' : picked.detail);
+        return picked.ok;
+      };
+      const save = async label => {
+        // 保存按钮可能还停在加载态：先等它可用，再按坐标点。
+        await waitFor("(() => { const b = document.querySelector('.session-skills-actions .button.primary'); return !!b && !b.disabled; })()", 60, 120);
+        const saved = await clickWithScript(cdp, `
+          const button = document.querySelector('.session-skills-actions .button.primary');
+          if (!button) return { missing: '浮层里没有「保存」按钮' };
+          if (button.disabled) return { missing: '「保存」按钮被禁用：' + (button.textContent || '').trim() };
+          const rect = button.getBoundingClientRect();
+          const x = Math.round(rect.x + rect.width / 2);
+          const y = Math.round(rect.y + rect.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+            hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '',
+            text: (button.textContent || '').replace(/\\s+/g, ' ').trim() };`);
+        add(label, saved.ok, saved.ok ? '按钮文案=' + JSON.stringify(saved.spot.text) : saved.detail);
+        return saved.ok;
+      };
+      const closed = async () => waitFor(`(() => !document.querySelector('${dialog}'))()`, 40, 100);
+      const checkedNow = name => waitFor(`(() => { const box = document.querySelector('input[data-session-skill="${name}"]'); return !!box && box.checked; })()`, 30, 100);
+
+      add('技能播种完成', seed?.first?.ok !== false && seed?.second?.ok !== false,
+        JSON.stringify({ first: seed?.first ?? null, second: seed?.second ?? null }));
+
+      // 会话还在 hydrate 时按钮是禁用的（`disabled={!id}`），等它就绪再点，别拿骨架当结论。
+      const armed = await waitFor("(() => { const b = document.querySelector('button[data-session-skills]'); return !!b && !b.disabled; })()", 80, 150);
+      add('技能按钮已就绪（会话 hydrate 完成、可点）', !!armed,
+        armed ? 'enabled=true' : '等不到可点的 button[data-session-skills]');
+
+      // —— 第一轮：勾一个，保存，后端只剩这一条 ——
+      if (!(await openPopover('真鼠标点开会话头的技能白名单浮层'))) return checks;
+      // 清单要等 /api/skills 回来才渲染：一直轮询到勾选框够 2 个，别把「还在读」当「没有」。
+      const listed = await waitFor(`(() => {
+        const box = document.querySelector('${dialog}');
+        if (!box) return 0;
+        const count = box.querySelectorAll('input[data-session-skill]').length;
+        if (count < 2) return 0;
+        const note = box.querySelector('.session-skills-note');
+        return { count,
+          note: note ? (note.textContent || '').replace(/\\s+/g, ' ').trim() : '' };
+      })()`, 60, 150);
+      add('浮层以 role=dialog 出现且至少 2 个技能勾选框', !!listed && listed.count >= 2,
+        listed ? listed.count + ' 个 · 说明=' + JSON.stringify(listed.note) : '等不到 ' + dialog);
+      add('浮层顶部说明「不勾选 = 不限技能」', !!listed && listed.note.includes('不勾选'), listed ? JSON.stringify(listed.note) : '没有 .session-skills-note');
+      if (!listed) return checks;
+
+      await tick('e2e-skill', '真鼠标勾上 e2e-skill');
+      const ticked = !!(await checkedNow('e2e-skill'));
+      add('勾选框真的变成勾上', ticked, ticked ? 'checked=true' : '还是未勾');
+      await save('点「保存」提交白名单');
+      const shut1 = !!(await closed());
+      add('保存成功后浮层关闭', shut1, shut1 ? '浮层已关' : '浮层还开着（保存多半失败了）');
+      const afterFirst = await readSession();
+      add("后端 meta.skills 恰为 ['e2e-skill']",
+        !!afterFirst.skills && afterFirst.skills.length === 1 && afterFirst.skills[0] === 'e2e-skill',
+        afterFirst.error || 'meta.skills=' + JSON.stringify(afterFirst.raw ?? null));
+      const text1 = await triggerText();
+      add('按钮文案变成「技能 1 项」', text1 === '技能 1 项', JSON.stringify(text1));
+
+      // —— 第二轮：重开仍勾着；再勾第二个 → 提交按字母序的两个 ——
+      if (!(await openPopover('再点开浮层'))) return checks;
+      const stillChecked = !!(await checkedNow('e2e-skill'));
+      add('重开浮层后 e2e-skill 仍勾着（初值读自 meta.skills）', stillChecked,
+        stillChecked ? 'checked=true' : '没勾上，说明打开时没按会话现状初始化');
+      await tick('e2e-skill-2', '真鼠标再勾一个 e2e-skill-2');
+      await save('点「保存」提交两项');
+      const shut2 = !!(await closed());
+      add('第二次保存后浮层关闭', shut2, shut2 ? '浮层已关' : '浮层还开着');
+      const afterSecond = await readSession();
+      add("后端 meta.skills 按字母序为 ['e2e-skill','e2e-skill-2']",
+        !!afterSecond.skills && JSON.stringify(afterSecond.skills) === JSON.stringify(['e2e-skill', 'e2e-skill-2']),
+        afterSecond.error || 'meta.skills=' + JSON.stringify(afterSecond.raw ?? null));
+      const text2 = await triggerText();
+      add('按钮文案变成「技能 2 项」', text2 === '技能 2 项', JSON.stringify(text2));
+
+      // —— 第三轮：全不勾 → 提交 [] → 键被移除 ——
+      if (!(await openPopover('第三次点开浮层'))) return checks;
+      await tick('e2e-skill', '取消勾选 e2e-skill');
+      await tick('e2e-skill-2', '取消勾选 e2e-skill-2');
+      await save('全不勾后点「保存」');
+      const shut3 = !!(await closed());
+      add('第三次保存后浮层关闭', shut3, shut3 ? '浮层已关' : '浮层还开着');
+      const afterThird = await readSession();
+      add('后端会话上 meta.skills 键已不存在（= 不限）', afterThird.hasKey === false,
+        afterThird.error || ('hasKey=' + afterThird.hasKey + ' · meta.skills=' + JSON.stringify(afterThird.raw ?? null)));
+      const text3 = await triggerText();
+      add('按钮文案变回「技能不限」', text3 === '技能不限', JSON.stringify(text3));
+
+      // —— 第四轮：Escape 关闭，焦点回按钮 ——
+      if (!(await openPopover('第四次点开浮层（测 Escape）'))) return checks;
+      const openedBeforeEscape = !!(await waitFor(`(() => !!document.querySelector('${dialog}'))()`, 30, 100));
+      add('Escape 前浮层是开着的', openedBeforeEscape, openedBeforeEscape ? 'role=dialog 在' : '浮层没开');
+      await escape();
+      const shut4 = !!(await closed());
+      add('Escape 关闭浮层', shut4, shut4 ? '浮层已关' : '浮层还在');
+      const focused = await waitFor("(() => { const b = document.querySelector('button[data-session-skills]'); return !!b && document.activeElement === b; })()", 30, 100);
+      add('关闭后焦点回到技能按钮', !!focused,
+        focused ? 'activeElement = button[data-session-skills]' : 'activeElement = ' + JSON.stringify(await evaluate(cdp, "(() => { const a = document.activeElement; return a ? a.tagName + '.' + String(a.className || '') : ''; })()")));
+      return checks;
+    },
+  },
+
   {
     // 新建会话时选预设：侧栏「新建对话」→ 小浮层（role=dialog）→ 键盘选预设 → 真鼠标点「创建」→
     // 会话头出现 `预设 · <name>` 徽标，且后端会话上 meta.presetId 非空。

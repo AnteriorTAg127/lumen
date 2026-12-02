@@ -9,7 +9,7 @@ import { onDraft } from '../lib/composer';
 import { formatBytes, MAX_IMAGES_PER_MESSAGE, readImageFile, type LoadedImage } from '../lib/image';
 import { useShortcuts } from '../lib/shortcuts';
 import { canRecognize, recognize, type SpeechHandle } from '../lib/speech';
-import type { AgentPreset, AppSettings, ApprovalMode, ChatBody, ContentPartInput, Message, ModelRow, Persona, PluginCommandInfo, Session } from '../lib/types';
+import type { AgentPreset, AppSettings, ApprovalMode, ChatBody, ContentPartInput, Message, ModelRow, Persona, PluginCommandInfo, Session, SkillSummary } from '../lib/types';
 import { errorText, type ApprovalsSync, type ChatController, type LiveTool, type TurnDiagnostic } from '../store/useChat';
 
 const modes: { id: ApprovalMode; name: string }[] = [{ id: 'auto', name: '自动' }, { id: 'ask', name: '询问审批' }, { id: 'read_only', name: '只读' }];
@@ -125,9 +125,27 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const [presetOpen, setPresetOpen] = useState(false);
   const [presetBusy, setPresetBusy] = useState(false);
   const presetBox = useRef<HTMLDivElement>(null);
+  // 会话技能白名单：只管本会话（`session.meta.skills`）；套用预设会重写它，前端只如实刷新。
+  const [skillsOpen, setSkillsOpen] = useState(false);
+  const [skillItems, setSkillItems] = useState<SkillSummary[]>([]);
+  const [skillPicked, setSkillPicked] = useState<string[]>([]);
+  const [skillError, setSkillError] = useState('');
+  const [skillBusy, setSkillBusy] = useState(false);
+  const [skillLoading, setSkillLoading] = useState(false);
+  const skillWrap = useRef<HTMLDivElement>(null);
+  const skillTrigger = useRef<HTMLButtonElement>(null);
+  const skillFirst = useRef<HTMLInputElement>(null);
   const loadPresets = useCallback(async () => {
     try { setPresets((await api.presets()).items); setPresetError(''); }
     catch (cause) { setPresets([]); setPresetError(errorText(cause)); }
+  }, []);
+  /** 关技能浮层并把焦点交回触发按钮：Escape / 点空白 / 取消 / 保存成功后都走这里。 */
+  const closeSkills = useCallback(() => {
+    const wrap = skillWrap.current;
+    const active = document.activeElement;
+    const inside = !!wrap && active instanceof Node && wrap.contains(active);
+    setSkillsOpen(false);
+    if (inside || !active || active === document.body) requestAnimationFrame(() => skillTrigger.current?.focus());
   }, []);
   const busy = useRef(false);
   const writingSelection = useRef(false);
@@ -205,6 +223,29 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     document.addEventListener('mousedown', onDown, true);
     return () => { window.removeEventListener('keydown', onKey, true); document.removeEventListener('mousedown', onDown, true); };
   }, [presetOpen]);
+  // 技能白名单浮层：同一套「Escape / 点空白收起」的规矩，收起时把焦点还给触发按钮。
+  useEffect(() => {
+    if (!skillsOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      event.preventDefault(); event.stopPropagation(); closeSkills();
+    };
+    const onDown = (event: MouseEvent) => {
+      const wrap = skillWrap.current;
+      if (wrap && event.target instanceof Node && wrap.contains(event.target)) return;
+      closeSkills();
+    };
+    window.addEventListener('keydown', onKey, true);
+    document.addEventListener('mousedown', onDown, true);
+    return () => { window.removeEventListener('keydown', onKey, true); document.removeEventListener('mousedown', onDown, true); };
+  }, [skillsOpen, closeSkills]);
+  // 打开后焦点进第一个 checkbox；等清单回来再进（列表没到之前没有可聚焦的项）。
+  useEffect(() => {
+    if (!skillsOpen || skillLoading || !skillItems.length) return;
+    // 已经在勾选框里（保存失败后重渲染）就别抢焦点，打开那一刻焦点还在触发按钮上。
+    if (document.activeElement instanceof HTMLInputElement) return;
+    skillFirst.current?.focus();
+  }, [skillsOpen, skillLoading, skillItems.length]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing || event.repeat || approvalOpen || confirm) return;
@@ -345,6 +386,34 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     ? presetMeta.skills.filter((name): name is string => typeof name === 'string' && !!name.trim())
     : [];
   const presetTitle = `当前会话套用了预设「${presetLabel}」 · ${presetSkills.length ? `技能 ${presetSkills.length} 项` : '技能不限'}`;
+  // 技能白名单只管本会话：勾选集合以 `session.meta.skills` 为初值，保存后由 `onSession` 刷回来。
+  const sessionSkills = presetSkills;
+  /** 打开浮层：先把勾选状态摆成会话现状，再去取技能清单（取失败也开着，红字留在浮层里）。 */
+  const openSkills = async () => {
+    if (!id) return;
+    setSkillsOpen(true);
+    setSkillError('');
+    setSkillPicked([...sessionSkills]);
+    setSkillLoading(true);
+    try { setSkillItems((await api.listSkills()).items); }
+    catch (cause) { setSkillItems([]); setSkillError(errorText(cause)); }
+    finally { setSkillLoading(false); }
+  };
+  const toggleSkill = (name: string) => setSkillPicked(picked => (picked.includes(name) ? picked.filter(item => item !== name) : [...picked, name]));
+  /** 保存：提交按字母序的数组（全不勾 = `[]`，后端据此移除 `meta.skills`）；失败不关浮层，原文留在里面。 */
+  const saveSkills = async () => {
+    if (!id || skillBusy) return;
+    setSkillBusy(true); setSkillError('');
+    const next = [...new Set(skillPicked.map(name => name.trim()).filter(Boolean))]
+      .sort((left, right) => left.localeCompare(right));
+    try {
+      const updated = await api.updateSession(id, { skills: next });
+      onSession(updated);
+      closeSkills();
+      onNotice(next.length ? `本会话技能白名单已保存：${next.length} 项` : '本会话不再限制技能');
+    } catch (cause) { setSkillError(errorText(cause)); }
+    finally { setSkillBusy(false); }
+  };
   /** 套用预设：后端把预设落成人设并写回会话，这里只把返回的 session 交给上层（和改人设/改模型同一条路）。 */
   const applyPreset = async (item: AgentPreset) => {
     if (!id || presetBusy) return;
@@ -475,6 +544,27 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
             {presetError && <p className="preset-menu-empty error-label" role="alert">{presetError}</p>}
             {!presets.length && !presetError && <><p className="preset-menu-empty">还没有预设，去「设置 → 会话预设」建一个</p>
               <a className="preset-menu-link" href="/settings?tab=presets" onClick={event => { event.preventDefault(); history.pushState({}, '', '/settings?tab=presets'); dispatchEvent(new PopStateEvent('popstate')); }}>前往「设置 → 会话预设」</a></>}
+          </div>}
+        </div>
+        <div className="session-skills-wrap" ref={skillWrap}>
+          <button ref={skillTrigger} type="button" className="button secondary session-skills-trigger" data-session-skills aria-haspopup="dialog" aria-expanded={skillsOpen} disabled={!id} title="本会话可用的技能白名单：不勾选 = 不限" onClick={() => { if (skillsOpen) closeSkills(); else void openSkills(); }}>{sessionSkills.length ? `技能 ${sessionSkills.length} 项` : '技能不限'}</button>
+          {skillsOpen && <div className="session-skills-popover" role="dialog" aria-label="会话技能白名单">
+            <p className="session-skills-note">不勾选 = 不限技能；这里只管本会话，套用预设会被覆盖。</p>
+            {skillError && <p className="session-skills-note error-label" role="alert">{skillError}</p>}
+            {/* 重开时保留上一份清单（别闪成空白），只有第一次没有任何清单时才显示「正在读取」。 */}
+            {skillLoading && !skillItems.length && <p className="session-skills-note">正在读取技能…</p>}
+            {!!skillItems.length && <div className="session-skills-list">
+              {skillItems.map((item, index) => <label className="session-skills-row" key={item.name} title={item.description || item.name}>
+                <input type="checkbox" data-session-skill={item.name} ref={index === 0 ? skillFirst : undefined} checked={skillPicked.includes(item.name)} onChange={() => toggleSkill(item.name)}/>
+                <span className="session-skills-name">{item.name}</span>
+                {item.description && <small>{item.description}</small>}
+              </label>)}
+            </div>}
+            {!skillLoading && !skillItems.length && <p className="session-skills-note">{skillError ? '技能清单没取到，稍后再试。' : '技能库里还没有技能：先去「技能」页建一个。'}</p>}
+            <div className="session-skills-actions">
+              <button type="button" className="button secondary" disabled={skillBusy} onClick={closeSkills}>取消</button>
+              <button type="button" className="button primary" disabled={skillBusy || skillLoading} onClick={() => void saveSkills()}>{skillBusy ? '正在保存…' : '保存'}</button>
+            </div>
           </div>}
         </div>
         <label className="select-control persona-top"><select aria-label="人设" value={personaId} disabled={pending} onChange={event => { if (writingSelection.current) return; setPersonaOverride(event.target.value); setError(''); void persist({ personaId: event.target.value }); }}>
