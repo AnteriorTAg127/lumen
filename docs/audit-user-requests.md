@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.65.0-b42`，`cargo test --workspace` 809 passed、smoke 424 项、e2e 367 项（36 页），
+版本基线：`v0.66.0-c43`，`cargo test --workspace` 814 passed、smoke 434 项、e2e 369 项（36 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -500,3 +500,22 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 | 页面上的续导引导 | `/logs` 页 `hasMore` 为真时出现引导条：写明「更早的还没加载」、给出 `?until=<最早 at>`、可复制的 `lumen plugin logs-export --until …` 命令（只带当前真正设过的筛选）；复制被拒时选中并提示手动复制 |
 | 文档回声对齐 | 12 份停在 11-28/11-30 的特性文档补到今天：`plugin-ecosystem/capability-grants/hooks/page-actions/command-args/config-history-sync/state-sync/trust-rotation`、`approval-ledger`、`interaction`、`overview-details`、`features/README.md`；每条符号都有「出处文件:行」对照，9 条没敢写的也列了原因 |
 | 顺手修掉的矛盾 | `docs/features/README.md` 里「`SCHEMA_VERSION` 当前为 7」改为 11，并补齐 v6–v11 的一行说明 |
+
+## 三十八、0.66.0 的复核
+
+这一版只有两件事：把审批收件箱的「一条一条点」变成「勾一批」，把 doctor 的推送从「每轮都推」变成「该推才推」。
+
+| 需求 | 落地 |
+| --- | --- |
+| 批量裁决的入口 | `POST /api/approvals/resolve-batch`（`ids` ≤ 200、保序去重、§`decision`/`scope`/`note` 与单条同词表）。逐条复用单条的 `resolve_one`，**HTTP 固定 200**：一条过期不该把同批另外 19 条的成功一起吞掉 |
+| 为什么不是 207 | 207 要客户端区分「部分成功」，但这里每条结果本来就在 `results[]` 里带 `ok`/`code`；再叠一层状态码只会让调用方写两条分支。`summary.byCode` 四桶恒在，界面按 `id` 合并 |
+| 请求本身不合法才 4xx | 空 `ids`、超过 200 条、`note` 配 `allow`、`scope=always` 且批次含 `pa_`——四种都在进循环前返回，令牌不会被误消费 |
+| 页面动作的 `always` | 单条入口保留 0.53.0 的「warn + 按 once」，批量入口直接 400 并说明「令牌是一次性的，请分成两批或改用 once」：批量的用户预期是「这一批都放行到以后」，而页面动作根本没有「以后」 |
+| 收件箱的勾选 UI | 表头「全选」只勾**现在还能裁决**的行（过期/已处理不参选）；批量条只在有勾选时出现，成功后失败的那几条继续留在勾选里，并用 `byCode` 说清「已过期 1 条、已处理 2 条」 |
+| doctor 推送去抖 | `--webhook-repeat <N>`：key 是 `(id, kind, level)`，本轮出现就 +1、没出现就清零；`1` = 要先恢复再变差才会再推，`N>1` = 连续 N 轮后第 N+1 轮再提醒一次 |
+| doctor 推送合并 | `--webhook-min-interval <SECS>`：间隔内被压住的变化不丢，同 key 保留最新一条并进下一次推送，stderr 明说「已合并到下一次推送」；`last_sent` 记**尝试**时刻，坏端点不会每轮挨一遍 |
+| 参数边界 | 两个参数都只在 `--watch` 下、都必须配 `--webhook`，区间 0–3600；缺省 0 时行为与此前逐字相同（原 4 条推送断言原样通过） |
+| e2e 的一个坑 | 在页面里发那次「空 ids 必然 400」的请求，会给 Chromium 留下一条 `Failed to load resource`，把最后那道「无 console / 异常」门禁挂掉；改成从 Node 侧发，既验了契约又不污染控制台 |
+| 顺带修的 | `scripts/e2e-web.sh` 把 Chromium 库目录写死在 `/tmp/lumen-browser.JMKYfy`（已被清），现在按 `LUMEN_CHROME_LIBS` → `/tmp` 旧解包 → `safefusion-rs` 缓存目录的顺序找，找不到就明说 |
+
+证据：`cargo test --workspace` 814 passed、release smoke **434/434**、release e2e **369/369 @ 36 页**、openapi 222 ops / 182 paths、clippy `-D warnings`（含 windows `--all-targets`）与 `tsc`/`pnpm build` 全绿；tag `v0.66.0-c43`。
