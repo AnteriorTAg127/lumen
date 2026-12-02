@@ -281,6 +281,13 @@ fn openapi_documents_preset_lifecycle() {
         import_schema["properties"]["preset"]["properties"]["allowedTools"]["maxItems"],
         64
     );
+    // 0.69.0：技能白名单 ≤ 32 项，名字规则与技能库一致。
+    let imported_skills = &import_schema["properties"]["preset"]["properties"]["skills"];
+    assert_eq!(imported_skills["maxItems"], 32);
+    assert_eq!(
+        imported_skills["items"]["pattern"],
+        "^[a-z0-9][a-z0-9_-]{0,63}$"
+    );
     let import_required: Vec<_> = import["responses"]["200"]["content"]["application/json"]
         ["schema"]["required"]
         .as_array()

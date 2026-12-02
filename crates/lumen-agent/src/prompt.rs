@@ -419,7 +419,8 @@ async fn render_dynamic(
     }
 
     let workspace = workspace_for(config, session);
-    out.push_str(&render_skills(config));
+    let allowed = session_skills(session);
+    out.push_str(&render_skills(config, allowed.as_deref()));
     out.push_str("\n### 工作区\n");
     out.push_str(&format!("- 根目录：{}\n", workspace.display()));
     out.push_str("- 文件工具只能在该目录内读写，路径请写作相对路径。\n");
@@ -427,17 +428,34 @@ async fn render_dynamic(
     out.trim_end().to_string()
 }
 
+/// 会话的技能白名单：`session.meta["skills"]` 的字符串数组。
+///
+/// 空数组与键缺失都表示**不限制**（`None`），与预设的 `skills: []` 语义一致。
+fn session_skills(session: &Session) -> Option<Vec<String>> {
+    let items = session.meta.get("skills")?.as_array()?;
+    let names: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
 /// 技能清单：只列启用的技能，按 name 升序，给「name + 一行说明」。
 ///
+/// `allowed` 来自会话自身（`meta.skills`），不随时钟变化；为空表示不限制。
 /// 顺序与条数都固定（升序 + 12 槽位），避免每轮清单字节抖动把动态段的缓存收益吃掉。
 /// 没有技能时返回空串——不留一个空标题。
-fn render_skills(config: &AppConfig) -> String {
+fn render_skills(config: &AppConfig, allowed: Option<&[String]>) -> String {
     let store = SkillStore::new(config.data_dir.join("skills"));
     let Ok(skills) = store.list() else {
         // 技能库读不出来不该让整轮对话失败：跳过这一小节即可。
         return String::new();
     };
-    let mut enabled: Vec<_> = skills.into_iter().filter(|skill| skill.enabled).collect();
+    let mut enabled: Vec<_> = skills
+        .into_iter()
+        .filter(|skill| skill.enabled)
+        .filter(|skill| allowed.is_none_or(|names| names.iter().any(|name| name == &skill.name)))
+        .collect();
     if enabled.is_empty() {
         return String::new();
     }
@@ -610,6 +628,39 @@ mod tests {
             .await
             .expect("提示词");
         assert!(!system.contains("### 可用技能"), "技能清单不进 system");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn skills_section_honors_session_allowlist() {
+        let dir = std::env::temp_dir().join(format!("lumen-agent-skills-{}", ids::new_id()));
+        let config = AppConfig::resolve(Some(dir.clone()), None).expect("配置");
+        let store = Store::open(config.db_path()).expect("库");
+        let skills = SkillStore::new(config.data_dir.join("skills"));
+        skills
+            .save("alpha", "---\ndescription: 白名单外\n---\n正文")
+            .expect("写 alpha");
+        skills
+            .save("zeta", "---\ndescription: 白名单内\n---\n正文")
+            .expect("写 zeta");
+
+        let mut session = Session::new("白名单会话");
+        session.meta = json!({ "skills": ["zeta"] });
+        let session = store.create_session(session).await.expect("会话");
+        let settings = AppSettings::default();
+        let state = build_turn_state(&store, &config, &session, &settings).await;
+        assert!(state.contains("- zeta："), "{state}");
+        assert!(!state.contains("- alpha："), "白名单外不该出现：{state}");
+
+        // 空数组 = 不限：两个都回来，顺序仍是 name 升序。
+        let mut open = session.clone();
+        open.meta = json!({ "skills": [] });
+        let open = store.update_session(open).await.expect("改 meta");
+        let state = build_turn_state(&store, &config, &open, &settings).await;
+        let alpha_at = state.find("- alpha：").expect("不限时列出 alpha");
+        let zeta_at = state.find("- zeta：").expect("不限时列出 zeta");
+        assert!(alpha_at < zeta_at, "仍按 name 升序：{state}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

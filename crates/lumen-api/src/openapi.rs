@@ -1319,6 +1319,18 @@ fn preset_schema() -> Value {
                 "items": { "type": "string" },
                 "description": "逐项 trim、去空、去重；空数组 = 不限制工具（与人设语义一致）"
             },
+            "skills": {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                },
+                "description": "技能白名单：逐项 trim、去空、去重（保序），最多 32 项；\
+                    每项须匹配 ^[a-z0-9][a-z0-9_-]{0,63}$，否则 400。\
+                    套用后写进会话 meta.skills；空数组 = 不限制（meta 里移除该键）。\
+                    白名单里允许写尚不存在的技能名，只影响过滤"
+            },
             "memoryScope": { "type": "string", "enum": ["off", "session", "global"], "default": "session" },
             "timeAwareness": { "type": "boolean", "default": true },
             "autoCompact": { "type": "boolean", "default": true },

@@ -1648,6 +1648,40 @@ curl -fsS "${AUTH[@]}" -X DELETE "$BASE/sessions/$PSID" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$P1" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/providers/$PRESET_PROV" >/dev/null
 
+# ---------- 预设技能白名单（0.69.0） ----------
+say "预设技能白名单"
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/alpha-one" -H 'content-type: application/json' \
+  -d '{"description":"白名单内的技能","body":"## 步骤\n1. 照做。"}' >/dev/null
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/beta-two" -H 'content-type: application/json' \
+  -d '{"description":"白名单外的技能","body":"## 步骤\n1. 不用。"}' >/dev/null
+SP=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/presets" -H 'content-type: application/json' \
+  -d '{"name":"技能白名单预设","skills":["alpha-one"]}' | json 'd["preset"]["id"]')
+check "$(curl -fsS "${AUTH[@]}" "$BASE/presets/$SP" | json 'd["skills"]')" "['alpha-one']" "预设回读 skills 白名单"
+SPSID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d "{\"title\":\"白名单会话\",\"presetId\":\"$SP\"}" | json 'd["id"]')
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$SPSID" | json 'd["meta"]["skills"]')" "['alpha-one']" \
+  "套用预设后会话 meta.skills 落库"
+SLIST=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/tools/skill_list/call" -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$SPSID\",\"arguments\":{}}")
+check "$(echo "$SLIST" | json 'sorted(s["name"] for s in d["display"]["skills"]) == ["alpha-one"] and d["display"]["total"] >= 2 and d["display"]["matched"] == 1')" \
+  "True" "skill_list 只列白名单内（total 全量、matched 过滤后）"
+# 工具调用的 HTTP 契约是「200 + isError」，拒绝本身是 Error::bad_request。
+DENIED=$(curl -sS "${AUTH[@]}" -X POST "$BASE/tools/skill_read/call" \
+  -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$SPSID\",\"arguments\":{\"name\":\"beta-two\"}}")
+check "$(echo "$DENIED" | json 'd["isError"] is True and "不在本会话的技能白名单里" in d["content"]')" \
+  "True" "白名单外 skill_read 被拒（200 + isError，文案含白名单）"
+curl -fsS "${AUTH[@]}" -X PATCH "$BASE/presets/$SP" -H 'content-type: application/json' \
+  -d '{"skills":[]}' >/dev/null
+curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$SPSID/preset" -H 'content-type: application/json' \
+  -d "{\"presetId\":\"$SP\"}" >/dev/null
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$SPSID" | json '"skills" not in d["meta"]')" \
+  "True" "skills 改空后重新套用：meta 移除 skills（不限）"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/sessions/$SPSID" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$SP" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/alpha-one" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/beta-two" >/dev/null
+
 # ---------- 插件市场定期检查（默认关闭；只出建议、不装、不落库） ----------
 say "插件市场定期检查：只出建议"
 LAST=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/market/upgrade-plan/last")

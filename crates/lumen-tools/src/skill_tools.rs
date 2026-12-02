@@ -39,6 +39,33 @@ fn store(ctx: &ToolContext) -> SkillStore {
     SkillStore::new(ctx.config.data_dir.join("skills"))
 }
 
+/// 本会话的技能白名单：`session.meta["skills"]` 里的字符串数组。
+///
+/// 读不到会话、没有该键、不是数组或数组为空，都返回 `None`——表示**不限制**，
+/// 与预设里 `skills: []` 的语义一致。白名单里可以写当前不存在的技能名，
+/// 它只影响过滤与放行判断，不会让工具或会话失败。
+async fn allowlist(ctx: &ToolContext) -> Option<Vec<String>> {
+    let session = ctx.store.get_session(&ctx.session_id).await.ok()?;
+    let items = session.meta.get("skills")?.as_array()?;
+    let names: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
+/// 白名单外的技能一律 400；没有白名单（`None`）= 不限。
+async fn ensure_allowed(ctx: &ToolContext, name: &str) -> Result<()> {
+    if let Some(allowed) = allowlist(ctx).await {
+        if !allowed.iter().any(|item| item == name) {
+            return Err(Error::bad_request(format!(
+                "技能 {name} 不在本会话的技能白名单里"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn spec(
     name: &str,
     description: &str,
@@ -89,6 +116,7 @@ impl Tool for SkillList {
 
     async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let store = store(ctx);
+        let allowed = allowlist(ctx).await;
         let all = store.list()?;
         if all.is_empty() {
             return Ok(ToolOutput::ok(format!(
@@ -104,6 +132,12 @@ impl Tool for SkillList {
         let enabled_only = arg_bool(&args, &["enabled_only", "enabledOnly"], false);
         let filtered: Vec<&lumen_store::SkillSummary> = all
             .iter()
+            // 白名单先于关键字过滤：它决定“本会话能看见哪些技能”。
+            .filter(|skill| {
+                allowed
+                    .as_ref()
+                    .is_none_or(|names| names.iter().any(|name| name == &skill.name))
+            })
             .filter(|skill| !enabled_only || skill.enabled)
             .filter(|skill| match &query {
                 Some(needle) => {
@@ -141,7 +175,9 @@ impl Tool for SkillList {
         lines.push(summary);
         let text = lines.join("\n");
         Ok(ToolOutput::ok(text).with_display(json!({
-            "total": filtered.len(),
+            // total 是技能库全量，matched 才是白名单 + query + enabled 过滤后的条数。
+            "total": all.len(),
+            "matched": filtered.len(),
             "skills": filtered
                 .iter()
                 .map(|skill| json!({
@@ -181,6 +217,7 @@ impl Tool for SkillRead {
 
     async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let name = require_str(&args, &["name"])?.trim().to_string();
+        ensure_allowed(ctx, &name).await?;
         let store = store(ctx);
         let skill = match store.read(&name) {
             Ok(skill) => skill,
@@ -267,6 +304,7 @@ impl Tool for SkillWrite {
 
     async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let name = require_str(&args, &["name"])?.trim().to_string();
+        ensure_allowed(ctx, &name).await?;
         let description = one_line(&require_str(&args, &["description"])?);
         let body = require_str(&args, &["body"])?;
         let enabled = arg_bool(&args, &["enabled"], true);
@@ -358,6 +396,7 @@ impl Tool for SkillDelete {
 
     async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let name = require_str(&args, &["name"])?.trim().to_string();
+        ensure_allowed(ctx, &name).await?;
         if !arg_bool(&args, &["confirm"], false) {
             return Ok(ToolOutput::err("删除技能要显式传 confirm: true"));
         }
@@ -500,6 +539,78 @@ mod tests {
         );
         let both = SkillList.call(&ctx, json!({})).await.expect("列成功");
         assert!(both.content.contains("parked — 暂时不用（已停用）"));
+    }
+
+    #[tokio::test]
+    async fn allowlist_filters_list_and_guards_mutations() {
+        let dir = TempDir::new("allowlist");
+        let base = context(dir.path());
+        for (name, description) in [("alpha-one", "白名单内"), ("beta-two", "白名单外")] {
+            SkillWrite
+                .call(
+                    &base,
+                    json!({ "name": name, "description": description, "body": "正文" }),
+                )
+                .await
+                .expect("写成功");
+        }
+
+        // 会话 meta 里放白名单：只有 alpha-one 对本会话可见。
+        let created = base
+            .store
+            .create_session(lumen_core::models::Session::new("白名单会话"))
+            .await
+            .expect("建会话");
+        let mut session = created;
+        session.meta = json!({ "skills": ["alpha-one"] });
+        let session = base.store.update_session(session).await.expect("写 meta");
+        let ctx = ToolContext::new(base.store.clone(), base.config.clone(), session.id.clone());
+
+        let listed = SkillList.call(&ctx, json!({})).await.expect("列成功");
+        assert!(listed.content.contains("alpha-one"), "{}", listed.content);
+        assert!(!listed.content.contains("beta-two"), "{}", listed.content);
+        let display = listed.display.expect("有结构化结果");
+        assert_eq!(display["total"], 2, "total 仍是技能库全量");
+        assert_eq!(display["matched"], 1, "matched 是白名单过滤后的条数");
+
+        // 读 / 写 / 删：白名单外一律 400，且不动磁盘。
+        let denied_read = SkillRead
+            .call(&ctx, json!({ "name": "beta-two" }))
+            .await
+            .expect_err("白名单外拒绝读取");
+        assert_eq!(denied_read.code(), "bad_request");
+        assert!(
+            denied_read
+                .to_string()
+                .contains("技能 beta-two 不在本会话的技能白名单里"),
+            "{denied_read}"
+        );
+
+        let denied_write = SkillWrite
+            .call(
+                &ctx,
+                json!({ "name": "beta-two", "description": "想覆盖", "body": "越权" }),
+            )
+            .await
+            .expect_err("白名单外拒绝写入");
+        assert_eq!(denied_write.code(), "bad_request");
+        assert!(denied_write
+            .to_string()
+            .contains("不在本会话的技能白名单里"));
+
+        let denied_delete = SkillDelete
+            .call(&ctx, json!({ "name": "beta-two", "confirm": true }))
+            .await
+            .expect_err("白名单外拒绝删除");
+        assert_eq!(denied_delete.code(), "bad_request");
+        assert!(store(&ctx).read("beta-two").is_ok(), "拒绝时不该真的删掉");
+
+        // 白名单内的技能照常可读。
+        let allowed = SkillRead
+            .call(&ctx, json!({ "name": "alpha-one" }))
+            .await
+            .expect("白名单内可读");
+        assert!(allowed.content.contains("技能 `alpha-one`"));
     }
 
     #[tokio::test]

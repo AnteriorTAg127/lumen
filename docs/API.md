@@ -444,6 +444,7 @@
 | `maxTokens` | 无符号整数 | 否 | 4096 | 越界 400，不裁剪 |
 | `approval` | string | 否 | `ask` | `auto` / `ask` / `read_only`；其它非空值 400 |
 | `allowedTools` | string[] | 否 | `[]` | 逐项 trim、去空、去重（保序），最多 64 项；空 = 不限制 |
+| `skills` | string[] | 否 | `[]` | 技能白名单：逐项 trim、去空、去重（保序），最多 32 项；每项须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`，否则 400。空 = 不限制 |
 | `memoryScope` | string | 否 | `session` | `off` / `session` / `global`；其它值 400 |
 | `timeAwareness` / `autoCompact` | boolean | 否 | true | 时间感知 / 自动折叠 |
 | `promptTemplate` | string | 否 | null | 模板名；**本机不认识也不报错**，只在 `notice` 里提示（模板是灰度实验，名字可能来自别的机器） |
@@ -453,9 +454,15 @@
 
 1. 以 `persona_id = "preset:<presetId>"` **物化或刷新**一条人格：已存在就按预设字段覆盖并刷新 `updatedAt`，不存在就新建（`name` 为 `预设 · <预设名>`）。人格是回合组装唯一读取的地方，所以预设只需要写成人格。
 2. 会话上写 `personaId`；`providerId` / `modelId` / `workspaceDir` 只在预设非空时覆盖——**空字段不清空会话原值**。
-3. 会话 `meta` 记 `presetId`、`presetAppliedAt`（RFC3339），有模板时再记 `promptTemplate`，前端可据此显示「来自哪个预设」。
+3. 会话 `meta` 记 `presetId`、`presetAppliedAt`（RFC3339），有模板时再记 `promptTemplate`，前端可据此显示「来自哪个预设」；`skills` 非空时写 `meta.skills`，为空时**移除该键**（`skills` 缺失或缺省 = 不限制）。
 4. `notice` 只列出**真正变了**的项，例如 `已套用「深度研究」：人设、模型 preset-demo-1、工具白名单 3 个`；什么都没变则为 `已套用「X」：配置无变化`。
 5. 预设或会话任一不存在 → 404。重复套用同一条预设只会刷新同一条人格，不新增。
+
+**技能白名单的三条拒绝语义**（套用后在该会话内生效）：
+
+1. `skill_list` 只列出白名单内的技能；结构化 `display.total` 仍是技能库全量，`display.matched` 是过滤后的条数。
+2. `skill_read` / `skill_write` / `skill_delete` 对白名单外的技能名一律 400：`技能 <name> 不在本会话的技能白名单里`（先拒绝、再读写磁盘）。
+3. system prompt / 运行时状态里的「可用技能」小节也按白名单过滤，顺序仍是 name 升序。
 
 **预设列表**
 
