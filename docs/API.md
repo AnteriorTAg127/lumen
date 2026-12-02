@@ -1135,7 +1135,7 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `DELETE /api/plugins/{id}/logs` | 清空该插件的日志 | — | `{id, removed}`；日志不是账本，删了不补写（没有按会话删的入口） | 404 `not_found` |
 | `GET /api/plugins/log-counts?sessionId=&since=` | 全部插件的日志条数，可按会话与时间范围筛 | `sessionId` 可选，空串/空白等于不筛；`since` 可选（严格 RFC3339）；两者可同时给 | `{counts:{pluginId:n}}`；没有日志（或该会话/该时间范围内没有日志）的插件不出现；非法 `since` 是 400 `{"error":"since 需要 RFC3339 时间","code":"bad_request"}` | 400 `bad_request` |
 | `GET /api/plugins/logs?level=&since=&until=&plugin=&beforeId=&limit=&search=` | **跨插件**的同一时间窗：一个页面看全部插件最近的 warn/error（新 → 旧） | `level`/`since`/`until`/`beforeId`/`limit`/`search` 与单插件版**逐字同义**（同一个阈值级别校验、同一套 RFC3339 归一与「since 不能晚于 until」、同样 `limit+1` 判 `hasMore`、同样游标不存在时返回空页；`search` 同样是大小写不敏感的子串、`%`/`_` 按字面、空串等于不过滤、trim 后按 200 字符截断并由 `searchTruncated` 告知）；多一个 `plugin`：逗号分隔的插件 id（`plugin=a,b`），逐项 trim、丢空串、去重保序、最多取 64 个，**空串/全空白等于不筛**（`plugin=` 与不带一样是全量），未知 id 不报错、只是筛不出东西；静态 `/plugins/logs` 与 `/plugins/{id}/logs` 不冲突 | `{items:[{id, pluginId, level, message, at, sessionId}], levels:{debug,info,warn,error}, plugins:[{id, total, warn, error}], hasMore, since, until, search, searchTruncated}`；**故意没有 `total`**——当前筛选下的条数就是 `levels` 里 ≥ 阈值那几级的和，客户端自己加（多返回一个数就多一处会和 `levels` 对不上的地方）；`levels` 吃时间窗与 `plugin` 集合、**既不吃 `level` 阈值也不吃 `search`**（否则切到「≥ warn」时 debug/info 两张卡永远是 0，看不出这个窗口里到底有没有）；`plugins` 是每插件 tally，**吃时间窗 + 阈值 + `plugin` 集合 + `search`**（否则「命中 2 条」下面会列着 12 条的插件合计）、忽略 `beforeId`/`limit`（读起来就是「在这个筛选下谁在刷错」），按 `error` → `warn` → `total` → `id` 倒序，选着 `warn` 时 `total` 只数 `warn/error`，`plugin=` 过滤后这一条只剩选中的插件；`hasMore` 只指「还有更早的行」 | 400 `bad_request`（`level` 不在四级内、`since`/`until` 非 RFC3339、`since > until`），文案与单插件版一字不差；**未知插件不 404**（聚合视图不该因为一个已卸的插件整页失败） |
-| `GET /api/plugins/logs/export?format=&level=&since=&until=&plugin=&search=&limit=` | 把**当前筛选下最新的一批**日志导成附件（留档：CSV 丢进 Excel，JSON 连筛选条件一起存） | `format` 只认 `csv`（缺省）与 `json`，首尾空白与大小写不敏感，其它值 400；`level`/`since`/`until`/`plugin`/`search` 与 `GET /api/plugins/logs` **逐字同义**（同一个校验函数、同一句 400）；`limit` **只能往小里给**，缺省与上限都是 5000（超过按 5000，非正数按 1）；`beforeId` **收下但不理**（导出是快照、不续传，传了也不报错）；**不带 `levels`/`plugins` tally** | `content-type` 是 `text/csv; charset=utf-8` 或 `application/json; charset=utf-8`，`content-disposition: attachment; filename="lumen-plugin-logs-<YYYY-MM-DD>.<csv\|json>"`（UTC 日期）；被截断时多一个 `x-lumen-truncated: 1`（没截断就没有这个头）。CSV：UTF-8 BOM + CRLF，表头 `at,plugin,level,session,message`，字段按 RFC4180 转义（双引号包裹 + `""`），`message` 里的换行原样保留，`sessionId` 为空时是空列。JSON：`{exportedAt, filters:{level,since,until,plugin,search}, count, hasMore, items:[…与列表 item 同形…]}` | 400 `bad_request`：`format` 不是 `csv`/`json`（文案「format 只能是 csv 或 json（缺省 csv）」），以及列表那套筛选错误（`level` 未知、`since`/`until` 非 RFC3339、`since > until`） |
+| `GET /api/plugins/logs/export?format=&meta=&level=&since=&until=&plugin=&search=&limit=` | 把**当前筛选下最新的一批**日志导成附件（留档：CSV 丢进 Excel，JSON 连筛选条件一起存） | `format` 只认 `csv`（缺省）与 `json`，首尾空白与大小写不敏感，其它值 400；`meta` 是**布尔**（缺省关，只认 `1`/`true` 与 `0`/`false`，空串等于没传，其它值 400），且**只对 `csv` 生效**——配 `format=json` 是 400「meta 只对 csv 生效（json 自带 filters）」，因为 JSON 正文自己就带着 `exportedAt`/`filters`/`count`/`hasMore`；`level`/`since`/`until`/`plugin`/`search` 与 `GET /api/plugins/logs` **逐字同义**（同一个校验函数、同一句 400）；`limit` **只能往小里给**，缺省与上限都是 5000（超过按 5000，非正数按 1）；`beforeId` **收下但不理**（导出是快照、不续传，传了也不报错）；**不带 `levels`/`plugins` tally** | `content-type` 是 `text/csv; charset=utf-8` 或 `application/json; charset=utf-8`，`content-disposition: attachment; filename="lumen-plugin-logs-<YYYY-MM-DD>.<csv\|json>"`（UTC 日期）；被截断时多一个 `x-lumen-truncated: 1`（没截断就没有这个头）；`meta=1` 且 CSV 时多一个 `x-lumen-meta-sha256: <64 位小写 hex>`，**正文一个字节都不变**（见下文「插件日志导出」）。CSV：UTF-8 BOM + CRLF，表头 `at,plugin,level,session,message`，字段按 RFC4180 转义（双引号包裹 + `""`），`message` 里的换行原样保留，`sessionId` 为空时是空列。JSON：`{exportedAt, filters:{level,since,until,plugin,search}, count, hasMore, items:[…与列表 item 同形…]}` | 400 `bad_request`：`format` 不是 `csv`/`json`（文案「format 只能是 csv 或 json（缺省 csv）」）、`meta` 不是 0/1、`meta=1` 配 `format=json`，以及列表那套筛选错误（`level` 未知、`since`/`until` 非 RFC3339、`since > until`） |
 
 日志的 `at` 是宿主写入时的 UTC 毫秒串（`2026-11-30T08:01:02.123Z`，定长 24 字符），`since`/`until` 也被归一成同一形状，所以 SQL 里直接做**字符串**比较就等价于时间比较；这是一条硬前提——改写入格式（带偏移、去掉毫秒）必须同时改存储层的比较。翻页用 `beforeId` 游标而不是 `offset`：同一毫秒的多条日志靠 `(at DESC, id DESC)` 里的 `id` 决胜，所以「加载更早」既不重复也不丢行。
 
@@ -1182,6 +1182,38 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
   导出的是「数据」，一张 tally 表混进 CSV 只会多出几行不属于日志的东西。
 - 文件名用 UTC 日期（`lumen-plugin-logs-2026-11-30.csv`），与 `GET /api/audit/export`
   的 `lumen-audit-<date>.<ext>` 是同一套写法。
+- **`meta=1`：只加一个摘要头，不加第二个文件**（缺省关）。CSV 里塞注释行会破坏
+  Excel 的表头假设（第一行必须是列名），所以「这份文件是什么」不能写在正文里；
+  但一个 URL 突然下两个文件也不行——浏览器和 `curl -O` 会拦掉第二个，用户手里只剩
+  一个没有旁挂的 CSV。于是 HTTP 侧只暴露两样东西：
+
+  | 请求 | 响应 |
+  | --- | --- |
+  | `GET …/logs/export?meta=1`（CSV） | 正文**逐字节不变**，多一个 `x-lumen-meta-sha256: <hex>` |
+  | `GET …/logs/export?meta=1&format=json` | 400「meta 只对 csv 生效（json 自带 filters）」 |
+  | `GET …/logs/export?meta=yes` | 400「meta 只能是 1 或 true（缺省关）」 |
+
+  `x-lumen-meta-sha256` 是「这份 CSV 的口径 JSON」的 sha256（小写 hex，64 字符），
+  而那份口径 JSON 就是 `format=json` 的正文去掉 `items`：
+
+  ```json
+  { "count": 2, "exportedAt": "2026-11-30T08:01:02.123Z",
+    "filters": { "level": "warn", "plugin": ["logdemo"], "search": null,
+                 "since": null, "until": null },
+    "hasMore": false }
+  ```
+
+  序列化口径（客户端复算时必须照这个来）：**紧凑 JSON**（无空格换行）、**键按字典序**
+  排（`count` → `exportedAt` → `filters` → `hasMore`；`filters` 里是 `level` →
+  `plugin` → `search` → `since` → `until`）、**非 ASCII 原样 UTF-8**（不转 `\uXXXX`）。
+  Python 里就是 `json.dumps(obj, separators=(",", ":"), sort_keys=True,
+  ensure_ascii=False)`。
+
+  注意一个真实的边界：这枚摘要里含 `exportedAt`，而 CSV 正文里没有它（`content-
+  disposition` 的文件名只到**日**），所以单凭一次 CSV 请求**复算不出来**——它的用处
+  是「同刻另要了一次 JSON 导出的客户端」和「自己存了 `exportedAt` 的工具」能核对
+  口径。真要留档对账请用 CLI 的 `--meta`：它把 `exportedAt`、`filters`、`count`、
+  `hasMore` 和 `file.sha256` 一起落进文件，事后不依赖服务端。
 
 #### CLI
 
@@ -1194,12 +1226,14 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 lumen plugin logs-export                                  # csv → stdout
 lumen plugin logs-export --format json | jq .count        # 直接喂管道
 lumen plugin logs-export --out logs.csv --level warn --plugin a,b --limit 2000
+lumen plugin logs-export --out logs.csv --meta            # 顺手写 logs.meta.json
 ```
 
 | 参数 | 缺省 | 说明 |
 | --- | --- | --- |
 | `--format <csv\|json>` | `csv` | 两种格式的正文与 HTTP 端点**逐字一致**（见上一节）；其它值退出码 2 |
 | `--out <path>` | `-` | `-` 表示 stdout；其它值是文件路径，写成功后向 stderr 打一行人话 |
+| `--meta [<path>]` | 关 | 顺手落一份旁挂元数据（**只对 csv**）。三种形态见下；配 `--format json` 或 `--out -`（不带值）退出码 2 |
 | `--level <all\|debug\|info\|warn\|error>` | `all` | 阈值语义，`all` 等于不筛；大小写不敏感，其它值退出码 2 |
 | `--since <RFC3339>` / `--until <RFC3339>` | 无 | 严格 RFC3339，归一成定长 UTC 毫秒串再比较；`since > until` 退出码 2 |
 | `--plugin <a,b>` | 无 | `--plugin a,b` 与 `--plugin a --plugin b` 都行（可混用）；去重保序，最多 64 个，超了截断并在 stderr 提示 |
@@ -1207,14 +1241,61 @@ lumen plugin logs-export --out logs.csv --level warn --plugin a,b --limit 2000
 | `--limit <n>` | `5000` | 夹到 1..=5000（越界按边界，不报错）；截断判定与 HTTP 一样是 `hasMore` |
 | `--data-dir <dir>` | 系统用户数据目录 | 同其它 `lumen` 子命令 |
 
+**`--meta` 的三种形态**（旁挂文件名统一是「导出文件主干名 + `.meta.json`」，
+`logs.csv` → `logs.meta.json`）：
+
+| 写法 | 落在哪 |
+| --- | --- |
+| `--meta`（不带值） | `<out 去掉扩展名>.meta.json`，即导出文件旁边 |
+| `--meta <path>` | 就是 `<path>`；指向一个**已存在的目录**时，用 `<out 主干名>.meta.json` 落进该目录 |
+| `--out - --meta` | **退出码 2**：stdout 旁边没有「旁边」。要给路径就写 `--out - --meta <path>`——正文照样进管道，meta 落文件（`--meta` 指向目录时叫 `lumen-plugin-logs.meta.json`：`-` 当主干名不好看） |
+
+内容（美化过的 JSON，末尾一个换行；`file.sha256` 是**导出文件字节**的 sha256）：
+
+```json
+{
+  "kind": "lumen.plugin-logs.export",
+  "version": 1,
+  "exportedAt": "2026-11-30T08:01:02.123Z",
+  "format": "csv",
+  "filters": { "level": "warn", "since": null, "until": null,
+               "plugin": ["logdemo"], "search": null, "limit": 5000 },
+  "count": 2,
+  "hasMore": false,
+  "file": { "name": "logs.csv", "bytes": 137,
+            "sha256": "9fe17fea03b21326cf9dff99df8721e3b2ad161cb99ee37577f5fd03d77753a7" }
+}
+```
+
+- `count` 是**数据行**数，**不含表头**：`count=2` 的 CSV 有 3 条 CRLF 记录（表头 +
+  两条数据）。对账时别用「数 `\n`」——`message` 里原样保留的换行也含 `\n` 与前后的
+  `\r\n`（引号内），只有记录分隔符的 CRLF 才是行边界。
+- `filters.limit` 是**夹取之后**实际生效的上限（`--limit 999999` 记 5000），不是命令
+  行原样那个数；`filters` 其余五键与 JSON 导出 / HTTP 端点逐字同义（都是归一后的值）。
+- `file.name` 是导出文件名（`logs.csv`）；`--out - --meta <path>` 时正文进管道、没有
+  文件名，这里就记 `"-"`（与 `--out` 的写法一致），`file.sha256` 仍然算的是**那次
+  stdout 写出的字节**，所以事后用管道另存的文件能对上。
+- 写入**顺序**：先写导出文件 → 回读它算 sha256 → 再写 meta。反过来会得到一份摘要
+  和文件对不上的 meta，而这份 meta 的全部意义就是「事后能对上」。
+- **失败语义**：导出文件写成功、meta 写失败（目录不存在、没权限、`--meta <path>` 指
+  向一个不可写的路径）时退出码 `1`，stderr 明说
+  `导出文件已写成功（…），meta 写入失败：…（导出文件保留，没删）`——用户要的是那份
+  CSV，不替人做删除。
+- 覆盖策略：同路径再跑一次就是**直接覆盖**（和 `--out` 覆盖导出文件一致，不做 `.1`
+  轮转）；连续两次导出到同一个 `logs.csv` 时，`logs.meta.json` 也是最后一次的那份，
+  两者始终成对。
+
 退出码：
 
 - `0` 成功——含「被截断但文件已写全」：截断时 stderr 多一行
   `… 还有更多日志（已导出前 N 行；收窄 since/until 或降低 limit 继续）`，
   **stdout 的字节不受影响**，退出码仍是 0（`hasMore` 已经写在 JSON 里，脚本按字段分支）。
 - `2` 参数错误：`--format` 不认识、`--level` 不认识、`--since`/`--until` 不是 RFC3339、
-  `since > until`。和 clap 自身的解析失败同一个码，脚本可以统一「改参数再来」。
-- `1` 运行错误：打开库失败、查询失败、`--out` 写不进去（目录不存在、没权限）。
+  `since > until`、`--meta` 配 `--format json`（JSON 正文自带 filters，不需要旁挂）、
+  `--out -` 与不带值的 `--meta`（没地方写）。和 clap 自身的解析失败同一个码，脚本可以
+  统一「改参数再来」。
+- `1` 运行错误：打开库失败、查询失败、`--out` 写不进去（目录不存在、没权限）、
+  **导出文件写成功但 meta 写失败**（此时导出文件保留，不替用户删）。
 
 `--out -` 的字节约定：stdout 就是正文本身，**末尾不补换行**。CSV 的最后一条记录以
 单个 `CRLF` 收尾（RFC4180 的记录分隔符），JSON 以 `}` 收尾；提示信息一律走 stderr，
@@ -3203,6 +3284,16 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
 | 改插件授权（`plugin grant`） | 高风险能力的授权必须是人的动作；`--fix` 里放一个「顺手给 http」就是提权后门 |
 
 判断标准只有一条：**不做这件事，下一轮体检一定会再说一次，而且不做不会更糟，做了也不会替人做决定**。三件入选的动作都满足（空目录、本工具自己写废的 `.tmp`、自己按天攒的旧统计）。
+
+### CLI 推送（`--webhook`）
+
+体检结果默认只留在终端里。`lumen doctor --watch --webhook <url>` 让「变差」离开终端：接告警箱、IM 机器人的入站口，或自己写的十几行收集器。
+
+- **只配 `--watch`**：只跑一轮的体检没有「下一轮」，推一次等于重跑一次 `doctor --json`，所以 `--webhook` / `--webhook-all` 单独出现是参数错误（退出码 2）；地址只收 `http://` / `https://`，其它同样 2。
+- **何时触发**：每一轮里只要出现「变差」就推一次——`↓` 等级下降（`ok → warn → fail`），或上一轮还是 `fail` 的那一项这一轮整个消失（fail 数看着变少，其实是覆盖面丢了）。变好、同级别换说明、新增项默认不推；`--webhook-all` 放宽成「这一轮只要有变化就推」（「什么都没变」那一轮仍然不推）。
+- **载荷**：`{"kind":"lumen.doctor","at":"<ISO>","source":"local"|"remote:<url>","summary":{"ok":n,"warn":n,"fail":n},"changes":[{"kind":"worse|removed|changed|added|better","level":"ok|warn|fail","id":"<check id>","title":"…","detail":"…"}],"report":{…}}`。`changes` 就是这一轮终端打印的那份 `Line` 列表（不另造），`report` 是**这一轮**的完整报告，形状与 `GET /api/doctor` 逐字段相同（远端模式就是远端那份）。
+- **失败不打断**：连不上、非 2xx、10 秒超时都只在 stderr 打一行警告然后继续下一轮；退出码仍只按 fail 计数算，推送成不成功不参与。出网走宿主同一套 `net::client()`，代理设置自动生效。
+- **地址会脱敏**：日志里只出现 `scheme://host[:port]/path`——`user:pass@` 与 `?query`（常放 token）一律剥掉；发请求仍用原地址。
 
 ## 运行诊断（Diagnostics）
 

@@ -786,6 +786,82 @@ check "$(echo "$CLI_EXPORT_BAD" | grep -c 'csv' || true)" "1" \
   "CLI 非法 format 的 stderr 提到 csv"
 check "$(echo "$CLI_EXPORT_BAD" | grep -c 'json' || true)" "1" \
   "CLI 非法 format 的 stderr 提到 json"
+# 导出顺手落一份「这份文件是什么」的旁挂元数据（`--meta` / HTTP `?meta=1`）：
+# CSV 里塞注释行会破坏 Excel 的表头假设，所以口径单独一个文件，靠 sha256 和正文绑在一起。
+# 四项：
+# 1) 不带值的 `--meta` 写出两个文件，meta 里 `count` 与 CSV 的**数据行**数一致
+#    （表头不算数据行：CSV 的 CRLF 记录数 = count + 1）；
+# 2) meta 里 `file.sha256` 与 `sha256sum` 导出文件的结果逐字相同；
+# 3) `--format json --meta` 是参数错误（退出码 2）：JSON 正文自带 filters，不需要旁挂；
+# 4) HTTP `?meta=1&format=json` 是 400，理由同上。
+# 顺带钉住两件不变量：`?meta=1` **不改 CSV 正文字节**（与不带 meta 的那份 cmp 相同）、
+# 缺省请求不带 `x-lumen-meta-sha256`（meta 是关的）。
+CLI_EXPORT_META_CSV="/tmp/lumen-smoke-logs-meta.$$.csv"
+CLI_EXPORT_META_PATH="/tmp/lumen-smoke-logs-meta.$$.meta.json"
+CLI_EXPORT_META_JSON="/tmp/lumen-smoke-logs-meta.$$.json"
+rm -f "$CLI_EXPORT_META_CSV" "$CLI_EXPORT_META_PATH" "$CLI_EXPORT_META_JSON"
+set +e
+"$BIN" plugin logs-export --data-dir "$DATA_DIR" --format csv \
+  --out "$CLI_EXPORT_META_CSV" --meta >/dev/null 2>&1
+CLI_EXPORT_META_CODE=$?
+set -e
+check "$CLI_EXPORT_META_CODE" "0" "CLI logs-export --meta 退出码 0"
+check "$(test -s "$CLI_EXPORT_META_CSV" && test -s "$CLI_EXPORT_META_PATH" && echo ok || echo missing)" \
+  "ok" "CLI --meta（不带值）写 <out 去扩展名>.meta.json，两个文件都有内容"
+check "$(python3 -c '
+import json, sys
+raw = open(sys.argv[1], "rb").read()
+meta = json.load(open(sys.argv[2]))
+# 表头那一行也算一条 CRLF 记录，所以数据行 = CRLF 数 - 1。
+data_rows = raw.count(b"\r\n") - 1
+ok = (
+    meta["kind"] == "lumen.plugin-logs.export"
+    and meta["version"] == 1
+    and meta["format"] == "csv"
+    and meta["count"] == data_rows
+    and isinstance(meta["hasMore"], bool)
+    and set(meta["filters"]) == {"level", "since", "until", "plugin", "search", "limit"}
+    and meta["file"]["name"] == sys.argv[3]
+)
+print("ok" if ok else json.dumps({"count": meta["count"], "dataRows": data_rows, "file": meta["file"]}, ensure_ascii=False))
+' "$CLI_EXPORT_META_CSV" "$CLI_EXPORT_META_PATH" "$(basename "$CLI_EXPORT_META_CSV")")" \
+  "ok" "meta 的 count == CSV 数据行数（不含表头），filters 六键齐全，file.name 是导出文件名"
+CLI_EXPORT_META_SHA="$(sha256sum "$CLI_EXPORT_META_CSV" | cut -d' ' -f1)"
+check "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["file"]["sha256"])' \
+  "$CLI_EXPORT_META_PATH")" \
+  "$CLI_EXPORT_META_SHA" "meta 的 file.sha256 与 sha256sum 导出文件的结果逐字相同"
+check "$(python3 -c 'import json,sys
+m = json.load(open(sys.argv[1]))
+print("ok" if m["file"]["bytes"] == len(open(sys.argv[2], "rb").read()) else m["file"]["bytes"])' \
+  "$CLI_EXPORT_META_PATH" "$CLI_EXPORT_META_CSV")" \
+  "ok" "meta 的 file.bytes 就是导出文件的字节数"
+set +e
+CLI_EXPORT_META_JSON_ERR=$("$BIN" plugin logs-export --data-dir "$DATA_DIR" --format json \
+  --out - --meta 2>&1 >/dev/null)
+CLI_EXPORT_META_JSON_CODE=$?
+set -e
+check "$CLI_EXPORT_META_JSON_CODE" "2" "CLI --format json --meta 是参数错误，退出码 2"
+check "$(echo "$CLI_EXPORT_META_JSON_ERR" | grep -c 'csv' || true)" "1" \
+  "该参数错误的 stderr 说明 meta 只对 csv 生效"
+rm -f "$CLI_EXPORT_META_CSV" "$CLI_EXPORT_META_PATH"
+EXPORT_META_JSON_HTTP=$(curl -sS -o "$DATA_DIR/export-meta-json.json" -w '%{http_code}' \
+  "${AUTH[@]}" "$BASE/plugins/logs/export?meta=1&format=json")
+check "$EXPORT_META_JSON_HTTP/$(json 'd["code"]' <"$DATA_DIR/export-meta-json.json")" \
+  "400/bad_request" "HTTP ?meta=1&format=json 返回 400（meta 只对 csv 生效）"
+EXPORT_META_HEADERS="$DATA_DIR/plugin-logs-export-meta.headers"
+EXPORT_META_CSV="$DATA_DIR/plugin-logs-export-meta.csv"
+curl -fsS "${AUTH[@]}" -D "$EXPORT_META_HEADERS" -o "$EXPORT_META_CSV" \
+  "$BASE/plugins/logs/export?meta=1"
+check "$(python3 -c '
+import re, sys
+head = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read().lower()
+print("ok" if re.search(r"x-lumen-meta-sha256: *[0-9a-f]{64}\r?\n", head) else head)
+' "$EXPORT_META_HEADERS")" \
+  "ok" "HTTP ?meta=1 的 CSV 响应带 x-lumen-meta-sha256（64 位十六进制）"
+check "$(cmp -s "$EXPORT_META_CSV" "$EXPORT_CSV" && echo same || echo differs)" \
+  "same" "meta=1 不改正文：与不带 meta 的那份 CSV 逐字节相同"
+check "$(grep -ci 'x-lumen-meta-sha256' "$EXPORT_HEADERS" || true)" "0" \
+  "缺省不带 x-lumen-meta-sha256（meta 是关的）"
 # 按内容搜索（同样在 DELETE 之前做——搜的是同一张表）：
 # 1) 单插件 `?search=` 只回命中行、`total` 吃搜索、`levels` 不吃（四张卡仍是全量）；
 # 2) 大小写不敏感（`KV` 与 `kv` 同一批），`%` / `_` 按字面匹配（`search=%25` 一条都不该命中，
@@ -1837,6 +1913,90 @@ set +e
 FAIL_ONLY_JSON_STATUS=$?
 set -e
 check "$FAIL_ONLY_JSON_STATUS" "2" "CLI doctor --fail-only 与 --json 互斥（退出码 2）"
+
+# 推送通道：--webhook 把「变差」POST 出去（只配 --watch，只收 http(s)）。
+#
+# 怎么构造这一次必推的场景：默认口径是「这一轮比上一轮变差才推」，而 `--watch-count 1`
+# 只有首轮——没有上一轮可比，`changes` 只能是空的，也就推不出去（`--webhook-all` 同样要求
+# 「这一轮有变化」，两轮都没变化时也不推）。所以这里跑两轮（间隔取下限 5 秒），并在首轮
+# 打完之后把 `<data>/exports/` 删掉：`backup` 检查会从 ok（刚写的 0 天备份）掉到 warn
+# （`没有 exports/：一份备份都没有`），第二轮必然出现一条 ↓（`Line::Worse`），不带
+# `--webhook-all` 也就必然推一次——顺带证明「默认只推变差」这条口径真的成立。
+say "体检推送（--webhook）"
+HOOK_PORT=7898
+HOOK_FILE=$(mktemp /tmp/lumen-doctor-hook-XXXXXX.json)
+HOOK_LOG=$(mktemp /tmp/lumen-doctor-hook-XXXXXX.log)
+: >"$HOOK_FILE"
+
+# 收集器：极简 http.server 子类，只接 POST，body 原样落盘，回 200 + 空体。
+# 收尾不靠 `$!`：python 可能起子线程/子进程，用 `ss -ltnp` 取真正在听端口的 pid。
+python3 - "$HOOK_PORT" "$HOOK_FILE" >"$HOOK_LOG" 2>&1 <<'PY' &
+import http.server
+import sys
+
+port, out = int(sys.argv[1]), sys.argv[2]
+
+
+class Hook(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("content-length") or 0))
+        with open(out, "wb") as handle:
+            handle.write(body)
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+http.server.HTTPServer(("127.0.0.1", port), Hook).serve_forever()
+PY
+HOOK_PID=$!
+kill_doctor_hook() {
+  local pid
+  pid=$(ss -ltnp 2>/dev/null | grep -F ":$HOOK_PORT " | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2 || true)
+  if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; fi
+  return 0
+}
+trap 'cleanup; kill_doctor_hook' EXIT
+for _ in $(seq 1 100); do
+  ss -ltn 2>/dev/null | grep -q ":$HOOK_PORT " && break
+  sleep 0.1
+done
+
+# 首轮要有一段「新鲜备份」：第二轮删掉它，backup 就会从 ok 掉到 warn。
+mkdir -p "$DATA_DIR/exports"
+: >"$DATA_DIR/exports/lumen-smoke.tgz"
+
+set +e
+"$BIN" doctor --watch --interval 5 --watch-count 2 --data-dir "$DATA_DIR" \
+  --webhook "http://127.0.0.1:$HOOK_PORT/hook" >"$DATA_DIR/doctor-webhook.log" 2>&1 &
+DOC_HOOK_PID=$!
+for _ in $(seq 1 200); do
+  grep -q '之后只打印变化' "$DATA_DIR/doctor-webhook.log" && break
+  sleep 0.05
+done
+rm -rf "$DATA_DIR/exports"
+wait "$DOC_HOOK_PID"
+DOC_HOOK_STATUS=$?
+set -e
+kill_doctor_hook
+
+check "$DOC_HOOK_STATUS" "0" "CLI doctor --watch --webhook 正常退出（推送不影响退出码）"
+check "$(json 'd.get("kind") == "lumen.doctor" and isinstance(d.get("summary"), dict) and all(k in d["summary"] for k in ("ok", "warn", "fail")) and isinstance(d.get("changes"), list) and len(d["changes"]) >= 1 and d.get("source") == "local" and isinstance(d.get("report"), dict)' <"$HOOK_FILE" 2>/dev/null || echo False)" \
+  "True" "CLI doctor --watch --webhook 载荷形状正确（kind / summary 三键 / changes 数组）"
+check "$(json '",".join(c.get("kind", "") for c in d["changes"]) == "worse" and d["changes"][0].get("id") == "backup" and d["changes"][0].get("level") == "warn"' <"$HOOK_FILE" 2>/dev/null || echo False)" \
+  "True" "CLI doctor --watch --webhook 默认只推「变差」（backup ok → warn）"
+check "$(grep -c '↗ ' "$DATA_DIR/doctor-webhook.log" || true)" "1" "CLI doctor --watch --webhook 推成功后打一行（且只推一次）"
+# 地址不是 http(s)：参数错误，退出码 2，且在碰数据目录之前返回。
+set +e
+"$BIN" doctor --watch --watch-count 1 --webhook "ftp://x" >/dev/null 2>&1
+WEBHOOK_SCHEME_STATUS=$?
+set -e
+check "$WEBHOOK_SCHEME_STATUS" "2" "CLI doctor --webhook 只认 http(s)（ftp:// 退出码 2）"
+rm -f "$HOOK_FILE" "$HOOK_LOG"
 
 
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 

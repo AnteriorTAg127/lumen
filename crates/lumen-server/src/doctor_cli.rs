@@ -28,7 +28,8 @@
 //! 退出码：`0` = 没有 fail 且没有 failed 的修复（有 warn / skipped 也算过）；
 //! `1` = 至少一项 fail、至少一条修复 failed，或跑不起来（含远程四种失败）；
 //! `2` = 参数本身冲突（`--remote`/`--fix`、`--fix`/`--watch`、`--watch`/`--json`、
-//! `--interval` 越界，或 `--watch-count`/`--interval` 单独出现）。
+//! `--interval` 越界、`--watch-count`/`--interval` 单独出现，或 `--webhook` 单独出现 /
+//! 地址不是 `http(s)://`）。
 //!
 //! # 监视模式：`--watch`
 //!
@@ -58,6 +59,28 @@
 //! `--watch-count <n>` 用完（默认 0 = 无限）或用户 Ctrl-C。全程只用一次性打印行：
 //! 不做光标移动、不清屏、不加颜色，终端里和管道里读到的是同一份字节（每轮结束 flush
 //! 一次，`| tee` 也能立刻看见）。
+//!
+//! # 推送通道：`--webhook <url>`（只配 `--watch`）
+//!
+//! 监视的结果本来只在终端里；`--webhook` 让它能离开终端（接告警箱、IM 机器人、自己写的
+//! 小收集器）。规矩只有四条：
+//!
+//! - **只配 `--watch`**：只跑一轮的体检没有「下一轮」，送一次等价于重跑一次 `--json`，
+//!   不如直接去跑 `--json`。单独出现就是参数错误（退出码 2），地址不是 `http://` /
+//!   `https://` 也是 2。
+//! - **只在「变差」时推**（判定见 [`is_regression`]）：`Line::Worse`（任意等级的下降），
+//!   或 `Removed { level: fail }`（上一轮 fail 的项这一轮整个消失——fail 数看着变少，
+//!   其实是覆盖面丢了，不能当好转）。变好 / 同级别换说明 / 新增项默认不推；
+//!   `--webhook-all` 打开「只要这一轮有变化就推」（仍然不推「什么都没变」的轮次）。
+//! - **推送不改语义**：网络失败、非 2xx、10 秒超时都只打一行 stderr 警告，监视继续下一轮，
+//!   退出码仍只按 [`exit_code`] 算（推送成不成功不参与）。
+//! - **地址会脱敏**：日志里只打 `scheme://host[:port]/path`，`user:pass@` 与 `?query`
+//!   一律剥掉（query 里常放 token）。
+//!
+//! 载荷是一份 JSON（[`payload_json`]）：`kind` 固定 `lumen.doctor`，`at` 是这一轮的 ISO
+//! 时间，`source` 是 `local` 或 `remote:<url>`，`summary` 三键计数，`changes` 是这一轮
+//! [`diff_reports`] 的逐条（与终端打的是同一份 [`Line`] 列表），`report` 是这一轮的完整
+//! 报告（远端模式就是远端那份）。出网走 [`lumen_llm::net::client`]，代理设置自动生效。
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -66,7 +89,7 @@ use clap::Args;
 use lumen_api::routes::doctor::{self, Check, Fix, FixLevel, Level, Report, Summary};
 use lumen_core::config::AppConfig;
 use lumen_store::Store;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// 远程连接超时：doctor 是「随叫随到」的那一层，不该卡在半路。
 const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -127,6 +150,16 @@ pub struct DoctorCli {
     /// 把「变好」逐项列出（默认只报一行合计；只在 --watch --only-changes 时有意义）
     #[arg(long)]
     pub verbose: bool,
+
+    /// 推送地址：监视里出现「变差」时 POST 一份 JSON 过去（只配 --watch；只收 http/https）
+    ///
+    /// 失败（连不上、非 2xx、10 秒超时）只警告，不打断监视、不改退出码。
+    #[arg(long, value_name = "URL")]
+    pub webhook: Option<String>,
+
+    /// 与 --webhook 一起用：这一轮只要有变化就推（默认只推「变差」那几种）
+    #[arg(long)]
+    pub webhook_all: bool,
 }
 
 /// 默认监视间隔（秒）。
@@ -137,6 +170,10 @@ const MIN_INTERVAL_SECS: u64 = 5;
 const MAX_INTERVAL_SECS: u64 = 3600;
 /// 差异行里 `旧 → 新` 每边最多这么多字符。
 const DIFF_CLIP_CHARS: usize = 160;
+/// 推送载荷里 `kind` 的固定值：收到的人先认它，再看 `changes`。
+const WEBHOOK_KIND: &str = "lumen.doctor";
+/// 单次推送的墙钟上限（含读响应体）。推送是旁路，不能把一轮监视拖住。
+const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 这一次是读本机库，还是读一个远程宿主。
 #[derive(Debug)]
@@ -243,8 +280,8 @@ fn token_of(args: &DoctorCli) -> Option<String> {
 // 监视：--watch / --interval / --watch-count
 // ---------------------------------------------------------------------------
 
-/// 监视参数：间隔 + 轮数（`rounds = None` 表示无限，直到 Ctrl-C）+ 输出过滤。
-#[derive(Debug, Clone, Copy)]
+/// 监视参数：间隔 + 轮数（`rounds = None` 表示无限，直到 Ctrl-C）+ 输出过滤 + 推送通道。
+#[derive(Debug, Clone)]
 struct Watch {
     /// 两轮之间睡多久。
     interval: Duration,
@@ -254,6 +291,17 @@ struct Watch {
     filter: Filter,
     /// `--verbose`：只在 [`Filter::Changes`] 下改变输出（把「变好」逐项列出）。
     verbose: bool,
+    /// `--webhook <url>`：变差时把这一轮的 JSON 推出去；`None` = 不推。
+    webhook: Option<Webhook>,
+}
+
+/// 推送通道：地址 + 「推哪些轮」。
+#[derive(Debug, Clone)]
+struct Webhook {
+    /// 原样保留（含可能的 query token），只用来发请求；打印一律走 [`redact_url`]。
+    url: String,
+    /// `--webhook-all`：这一轮只要有变化就推，而不只是「变差」。
+    all: bool,
 }
 
 /// 「之后每一轮打什么」的档位。只影响打印，不影响 [`diff_reports`] 的结果与退出码。
@@ -321,6 +369,8 @@ fn should_print(line: &Line, filter: Filter) -> bool {
 
 /// 只决定「要不要看、怎么看法」。互斥与范围都在碰数据目录之前判掉（退出码 2）。
 fn watch_settings(args: &DoctorCli) -> Result<Option<Watch>, String> {
+    // 推送的地址与「有没有 --watch」先判：`--webhook ftp://x` 无论配不配 watch 都是地址错。
+    let webhook = webhook_settings(args)?;
     if !args.watch {
         // 三个参数单独出现时没有任何作用：与其静默忽略，不如说清它们属于 --watch。
         if args.only_changes || args.fail_only {
@@ -369,7 +419,80 @@ fn watch_settings(args: &DoctorCli) -> Result<Option<Watch>, String> {
         rounds: (args.watch_count > 0).then_some(args.watch_count),
         filter: Filter::of(args),
         verbose: args.verbose,
+        webhook,
     }))
+}
+
+/// 推送参数校验：`--webhook` 只配 `--watch`，地址只收 `http://` / `https://`（退出码 2）。
+///
+/// `--webhook-all` 单独出现也报错——它只是「推哪些轮」的开关，没有地址就没有可推的东西。
+fn webhook_settings(args: &DoctorCli) -> Result<Option<Webhook>, String> {
+    let Some(raw) = trimmed(args.webhook.as_deref()) else {
+        if args.webhook_all {
+            return Err(
+                "--webhook-all 只配 --webhook 用：没有推送地址，它无话可说（它只是放宽推哪些轮）"
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    };
+    // 先验地址：`--webhook ftp://x` 无论配不配 --watch，答案都应该是「地址不对」。
+    let url = parse_webhook_url(&raw)?;
+    if !args.watch {
+        return Err(
+            "--webhook 只配 --watch 用：只跑一轮的体检没有「下一轮」，推一次等于重跑一次 \
+             `lumen doctor --json`"
+                .to_string(),
+        );
+    }
+    Ok(Some(Webhook {
+        url,
+        all: args.webhook_all,
+    }))
+}
+
+/// 只认 `http://` / `https://`，且要有主机。**报错里不回显整条地址**（可能有 token），
+/// 只报 scheme 那一段。
+fn parse_webhook_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(
+            "--webhook 只接受 http:// 或 https://：地址要带 scheme（`http://host/path`）"
+                .to_string(),
+        );
+    };
+    let lower = scheme.to_ascii_lowercase();
+    if lower != "http" && lower != "https" {
+        return Err(format!(
+            "--webhook 只接受 http:// 或 https://（给的是 {lower}://…）——推送只能发到 HTTP 端点"
+        ));
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return Err("--webhook 的地址里没有主机：`http://host[:port]/path`".to_string());
+    }
+    Ok(url.to_string())
+}
+
+/// 打印用地址：只留 `scheme://host[:port]/path`。
+///
+/// 剥掉 `user:pass@`（凭据不该进日志）与 `?query` / `#fragment`（推送地址常把 token 放
+/// query 里）。发请求仍用原始地址，这里只决定**打出来的是什么**。
+fn redact_url(url: &str) -> String {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), url),
+    };
+    // 先切掉 query / fragment，免得「主机后面直接跟 ?token=…」被当成主机名的一部分。
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{scheme}{host}{path}")
 }
 
 /// 报错文案要点名**用户真给了哪个**开关；两个都给就说全，别让人猜是哪个冲突了。
@@ -407,19 +530,30 @@ fn run_watch(mode: &Mode, data_dir: Option<PathBuf>, watch: Watch) -> i32 {
     let mut previous_error: Option<String> = None;
     let mut code = 0;
     let mut round: u64 = 0;
+    // 推送载荷里的 `source`：首轮就定下来（本地恒为 `local`，远程带脱敏后的宿主地址）。
+    let push_source = mode.push_source();
 
     loop {
         round += 1;
         match collect(mode, &data_dir) {
             Ok((report, source)) => {
                 previous_error = None;
+                // 差异只算一次：终端打印与推送用的是同一份 `Vec<Line>`。
+                let lines = previous
+                    .as_ref()
+                    .map(|old| diff_reports(old, &report))
+                    .unwrap_or_default();
                 let text = match &previous {
                     // 首轮：整表 + 一句「之后怎么打」——过滤开关在这里**不起作用**。
-                    None => opening_text(&report, &source, watch),
-                    Some(old) => round_text(old, &report, watch),
+                    None => opening_text(&report, &source, &watch),
+                    Some(_) => round_text(&report, &watch, &lines),
                 };
                 emit(&text);
                 code = code.max(exit_code(&report));
+                // 推送排在打印之后：终端先看到，告警箱后到；推失败也只多一行警告。
+                if let Some(webhook) = &watch.webhook {
+                    maybe_push(webhook, &push_source, &report, &lines);
+                }
                 previous = Some(report);
             }
             Err(message) => {
@@ -450,7 +584,7 @@ fn emit(text: &str) {
 
 /// 首轮：整张表 + 一句「之后怎么打」。**永远整表**——安静模式也不动这一轮，否则人
 /// 不知道基线长什么样（`--only-changes` 的第一轮要是也安静，屏幕上一个字都没有）。
-fn opening_text(report: &Report, source: &str, watch: Watch) -> String {
+fn opening_text(report: &Report, source: &str, watch: &Watch) -> String {
     let mut text = render(report, source);
     text.push_str(&format!(
         "{}（每 {} 秒；Ctrl-C 停）\n",
@@ -461,6 +595,7 @@ fn opening_text(report: &Report, source: &str, watch: Watch) -> String {
 }
 
 /// 之后每一轮的人读文本：先按 [`should_print`] 裁掉这一档不看的行为，再决定用哪种说法。
+/// `lines` 由调用方算好传进来——推送要用同一份，别算两遍。
 ///
 /// 四种结局：
 ///
@@ -469,9 +604,8 @@ fn opening_text(report: &Report, source: &str, watch: Watch) -> String {
 /// - 没有够格的行、但整轮有变好（`--only-changes`）→ 压成一行 `↑ 12:30:05 变好：N 项`
 ///   （`--verbose` 才逐项 + 合计）；
 /// - 其余（`--fail-only` 全被吞）→ 静默。
-fn round_text(previous: &Report, next: &Report, watch: Watch) -> String {
+fn round_text(next: &Report, watch: &Watch, lines: &[Line]) -> String {
     let time = clock();
-    let lines = diff_reports(previous, next);
     if lines.is_empty() {
         return match watch.filter {
             Filter::All => format!("… {} 无变化（{}）\n", time, counts(&next.summary)),
@@ -483,7 +617,7 @@ fn round_text(previous: &Report, next: &Report, watch: Watch) -> String {
         .filter(|line| should_print(line, watch.filter))
         .collect();
     if shown.is_empty() {
-        return better_summary(&lines, &time, watch, next);
+        return better_summary(lines, &time, watch, next);
     }
     let mut out = String::new();
     for line in shown {
@@ -500,7 +634,7 @@ fn round_text(previous: &Report, next: &Report, watch: Watch) -> String {
 
 /// 一条都不用打、但整轮在变好时的那一行。只有 `--only-changes` 会说话：
 /// 否则「我修好了」这件事在屏幕上等于没发生；`--fail-only` 不管变好，静默。
-fn better_summary(lines: &[Line], time: &str, watch: Watch, next: &Report) -> String {
+fn better_summary(lines: &[Line], time: &str, watch: &Watch, next: &Report) -> String {
     if watch.filter != Filter::Changes {
         return String::new();
     }
@@ -564,12 +698,16 @@ enum Line {
     Changed(Change),
     /// `+` 这一轮新出现的检查项。
     Added {
+        /// 稳定 id（`CHECK_IDS` 里的那串）；推送载荷要带它，脚本才能按项路由。
+        id: &'static str,
         level: Level,
         title: String,
         detail: String,
     },
     /// `-` 上一轮有、这一轮没有了的检查项。
     Removed {
+        /// 同上，取**上一轮**那项的 `id`。
+        id: &'static str,
         level: Level,
         title: String,
         detail: String,
@@ -579,6 +717,8 @@ enum Line {
 /// 一项检查的前后对照（标题用新的；标题本身变了就把旧标题带上）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Change {
+    /// 稳定 id（`CHECK_IDS` 里的那串）；推送载荷要带它，脚本才能按项路由。
+    id: &'static str,
     title: String,
     before_title: Option<String>,
     before: String,
@@ -599,6 +739,7 @@ impl Line {
                 level,
                 title,
                 detail,
+                ..
             } => format!(
                 "+ [{}] {}：{}",
                 level.as_str(),
@@ -609,6 +750,7 @@ impl Line {
                 level,
                 title,
                 detail,
+                ..
             } => format!(
                 "- [{}] {}：没有了（上一轮：{}）",
                 level.as_str(),
@@ -650,6 +792,7 @@ fn diff_reports(previous: &Report, next: &Report) -> Vec<Line> {
     for check in &next.checks {
         let Some(old) = previous.checks.iter().find(|item| item.id == check.id) else {
             lines.push(Line::Added {
+                id: check.id,
                 level: check.level,
                 title: check.title.to_string(),
                 detail: check.detail.clone(),
@@ -660,6 +803,7 @@ fn diff_reports(previous: &Report, next: &Report) -> Vec<Line> {
             continue;
         }
         let mut change = Change {
+            id: check.id,
             title: check.title.to_string(),
             before_title: (old.title != check.title).then(|| old.title.to_string()),
             before: old.detail.clone(),
@@ -684,6 +828,7 @@ fn diff_reports(previous: &Report, next: &Report) -> Vec<Line> {
     for old in &previous.checks {
         if !next.checks.iter().any(|item| item.id == old.id) {
             lines.push(Line::Removed {
+                id: old.id,
                 level: old.level,
                 title: old.title.to_string(),
                 detail: old.detail.clone(),
@@ -691,6 +836,194 @@ fn diff_reports(previous: &Report, next: &Report) -> Vec<Line> {
         }
     }
     lines
+}
+
+// ---------------------------------------------------------------------------
+// 推送：--webhook / --webhook-all
+// ---------------------------------------------------------------------------
+
+impl Mode {
+    /// 推送载荷里的 `source`：`local`，或 `remote:<宿主地址>`（地址已脱敏）。
+    ///
+    /// 与终端那行 `来源：` 不同：那行给人看（带数据目录/版本），这个给脚本分支用。
+    fn push_source(&self) -> String {
+        match self {
+            Mode::Local { .. } => "local".to_string(),
+            Mode::Remote(target) => format!("remote:{}", redact_url(&target.base)),
+        }
+    }
+}
+
+/// 默认推送口径：**这一轮有没有「变差」**。
+///
+/// 只认两种（其余一律不推，`--webhook-all` 才能放宽）：
+///
+/// - [`Line::Worse`]：等级真的掉了（`ok → warn → fail`），无论落到哪一档；
+/// - [`Line::Removed { level: Fail }`]：上一轮是 fail 的项这一轮**整个消失**。fail 计数看着
+///   变少了，但那是「这一项不在报告里了」，不是「它好了」——按变差处理。
+///
+/// 不推的：`Better`（变好不是告警）、`Changed`（同级别换说明，心跳/WAL 体积每轮都在动）、
+/// `Added`（多了一项检查，多半是版本升级）、`Removed` 的 warn/ok（覆盖面缩水但没坏东西）。
+///
+/// 与 [`should_print`] 的关系：这是**推送**口径，不是打印口径——它比 `Filter::Changes`
+/// 窄（不认 `Added` warn/fail，不认 `Removed` ok），也不受 `--only-changes` /
+/// `--fail-only` 影响：安静开关只裁终端输出，不该顺手关掉告警。
+fn is_regression(line: &Line) -> bool {
+    match line {
+        Line::Worse(_) => true,
+        Line::Removed { level, .. } => *level == Level::Fail,
+        Line::Better(_) | Line::Changed(_) | Line::Added { .. } => false,
+    }
+}
+
+/// 这一轮推不推。`--webhook-all` = 有变化就推（仍然不推「什么都没变」那一轮：
+/// 心跳式的空包只会训练人忽略它）。
+fn should_push(webhook: &Webhook, lines: &[Line]) -> bool {
+    if webhook.all {
+        !lines.is_empty()
+    } else {
+        lines.iter().any(is_regression)
+    }
+}
+
+/// 按口径决定推不推，推的时候顺带打一行「推了什么 / 为什么没成」。**不返回错误**：
+/// 推送是旁路，成败都不能影响监视循环与退出码。
+fn maybe_push(webhook: &Webhook, source: &str, report: &Report, lines: &[Line]) {
+    if !should_push(webhook, lines) {
+        return;
+    }
+    let shown = redact_url(&webhook.url);
+    let payload = match payload_json(source, report, lines) {
+        Ok(payload) => payload,
+        Err(message) => {
+            eprintln!("⚠ 推送没发出去（{shown}）：{message}——监视继续");
+            return;
+        }
+    };
+    match post(&webhook.url, &payload) {
+        Ok(()) => println!(
+            "↗ {} 已推送 {} 项变化 → {shown}",
+            clock(),
+            payload["changes"].as_array().map_or(0, Vec::len)
+        ),
+        // 兜底：万一底层把原始地址原样带进错误文本，也换成脱敏那份。
+        Err(message) => eprintln!(
+            "⚠ 推送失败（{shown}）：{}——监视继续",
+            message.replace(&webhook.url, &shown)
+        ),
+    }
+}
+
+/// 推送载荷。`report` 是**这一轮**那份完整报告（与 `GET /api/doctor` 逐字段相同），
+/// `changes` 与终端打印的是同一份 [`Line`] 列表（调用方算好传进来，这里不重算）。
+fn payload_json(source: &str, report: &Report, lines: &[Line]) -> Result<Value, String> {
+    let report = serde_json::to_value(report).map_err(|err| format!("报告序列化失败：{err}"))?;
+    Ok(json!({
+        "kind": WEBHOOK_KIND,
+        "at": lumen_core::time::now_iso(),
+        "source": source,
+        "summary": {
+            "ok": report_summary(report.get("summary"), "ok"),
+            "warn": report_summary(report.get("summary"), "warn"),
+            "fail": report_summary(report.get("summary"), "fail"),
+        },
+        "changes": lines.iter().map(line_json).collect::<Vec<Value>>(),
+        "report": report,
+    }))
+}
+
+/// `summary` 三键照抄报告里那份计数（`Report::summary` 序列化成 `{ok,warn,fail}`）。
+fn report_summary(summary: Option<&Value>, key: &str) -> u64 {
+    summary
+        .and_then(|value| value.get(key))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// 一条差异的 JSON：`kind` + `level` + `id` + `title` + `detail`。
+///
+/// `detail` 一律取**这一轮**的说明（`Change::after` / 新增项的 `detail` / 消失项上一轮
+/// 的 `detail`）——想看前后对照就翻 `report`；`changes` 只负责「谁变了、变成什么」。
+fn line_json(line: &Line) -> Value {
+    match line {
+        Line::Better(change) => change_json("better", change),
+        Line::Worse(change) => change_json("worse", change),
+        Line::Changed(change) => change_json("changed", change),
+        Line::Added {
+            id,
+            level,
+            title,
+            detail,
+        } => json!({
+            "kind": "added",
+            "level": level.as_str(),
+            "id": id,
+            "title": title,
+            "detail": detail,
+        }),
+        Line::Removed {
+            id,
+            level,
+            title,
+            detail,
+        } => json!({
+            "kind": "removed",
+            "level": level.as_str(),
+            "id": id,
+            "title": title,
+            "detail": detail,
+        }),
+    }
+}
+
+fn change_json(kind: &str, change: &Change) -> Value {
+    json!({
+        "kind": kind,
+        "level": change.level.as_str(),
+        "id": change.id,
+        "title": change.title,
+        "detail": change.after,
+    })
+}
+
+/// 真发一次 POST：`lumen_llm::net::client()`（代理设置按当前配置生效）+ 整体 10 秒超时。
+///
+/// 每次现建一个 current-thread 运行时：监视循环是同步的 `std::thread::sleep`，
+/// 一轮推一次，没必要常驻一个调度器。
+fn post(url: &str, payload: &Value) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("创建 tokio 运行时失败：{err}"))?;
+    runtime.block_on(async {
+        let client = lumen_llm::net::client();
+        let send = async {
+            let response = client
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .json(payload)
+                .send()
+                .await
+                // `without_url()`：reqwest 的 Display 会把整条 URL（含 query 里的 token）
+                // 写进错误文本，日志里不能出现——地址只由调用方脱敏后打一份。
+                .map_err(|err| format!("发不出去：{}", describe_error(&err.without_url())))?;
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            if status.is_success() {
+                return Ok(());
+            }
+            // 非 2xx 不是「推送没送出去」，而是「对面收了但不认」：把它的原话带上。
+            Err(format!(
+                "HTTP {}：{}",
+                status.as_u16(),
+                clip(&squash(&body), BODY_CLIP_CHARS)
+            ))
+        };
+        match tokio::time::timeout(WEBHOOK_TIMEOUT, send).await {
+            Ok(result) => result,
+            Err(_) => Err(format!("超过 {} 秒没响应", WEBHOOK_TIMEOUT.as_secs())),
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1335,6 +1668,7 @@ mod tests {
     /// 造一条 `↑/↓/±` 用的前后对照；`level` 是**这一轮**的等级。
     fn change(title: &str, before: &str, after: &str, level: Level) -> Change {
         Change {
+            id: "test-check",
             title: title.to_string(),
             before_title: None,
             before: before.to_string(),
@@ -1345,11 +1679,20 @@ mod tests {
 
     /// 只关心「打不打」时，间隔与轮数随便给。
     fn watch_with(filter: Filter, verbose: bool) -> Watch {
+        watch_with_webhook(filter, verbose, None)
+    }
+
+    /// 同上，但带一个推送通道（地址随便给，测试里不真的发出去）。
+    fn watch_with_webhook(filter: Filter, verbose: bool, webhook: Option<&str>) -> Watch {
         Watch {
             interval: Duration::from_secs(5),
             rounds: Some(1),
             filter,
             verbose,
+            webhook: webhook.map(|url| Webhook {
+                url: url.to_string(),
+                all: false,
+            }),
         }
     }
 
@@ -1362,11 +1705,13 @@ mod tests {
             Level::Fail,
         ));
         let added_warn = Line::Added {
+            id: "backup",
             level: Level::Warn,
             title: "备份".to_string(),
             detail: "没做过备份".to_string(),
         };
         let removed_ok = Line::Removed {
+            id: "disk",
             level: Level::Ok,
             title: "磁盘".to_string(),
             detail: "1 GiB".to_string(),
@@ -1383,11 +1728,13 @@ mod tests {
         let better = Line::Better(change("备份", "没做过备份", "3 小时前的备份", Level::Ok));
         let changed_ok = Line::Changed(change("实例锁", "心跳 3 秒前", "心跳 8 秒前", Level::Ok));
         let added_ok = Line::Added {
+            id: "disk",
             level: Level::Ok,
             title: "磁盘".to_string(),
             detail: "1 GiB".to_string(),
         };
         let removed_warn = Line::Removed {
+            id: "backup",
             level: Level::Warn,
             title: "备份".to_string(),
             detail: "7 天前的".to_string(),
@@ -1408,16 +1755,29 @@ mod tests {
 
         // 默认档还是那句「无变化」；安静档一个字都不打。
         assert!(
-            round_text(&previous, &next, watch_with(Filter::All, false)).contains("无变化"),
+            round_text(
+                &next,
+                &watch_with(Filter::All, false),
+                &diff_reports(&previous, &next)
+            )
+            .contains("无变化"),
             "默认档应当照旧打无变化"
         );
         assert_eq!(
-            round_text(&previous, &next, watch_with(Filter::Changes, false)),
+            round_text(
+                &next,
+                &watch_with(Filter::Changes, false),
+                &diff_reports(&previous, &next)
+            ),
             "",
             "--only-changes 下无变化应当完全静默"
         );
         assert_eq!(
-            round_text(&previous, &next, watch_with(Filter::FailOnly, false)),
+            round_text(
+                &next,
+                &watch_with(Filter::FailOnly, false),
+                &diff_reports(&previous, &next)
+            ),
             "",
             "--fail-only 下无变化应当完全静默"
         );
@@ -1439,13 +1799,21 @@ mod tests {
             &diff_reports(&previous, &next)[0],
             Filter::Changes
         ));
-        let text = round_text(&previous, &next, watch_with(Filter::Changes, false));
+        let text = round_text(
+            &next,
+            &watch_with(Filter::Changes, false),
+            &diff_reports(&previous, &next),
+        );
         assert!(text.starts_with("↑ "), "{text}");
         assert!(text.ends_with(" 变好：2 项\n"), "{text}");
         assert_eq!(text.lines().count(), 1, "合计那一行不许逐项：{text}");
 
         // `--verbose` 才逐项：两行 `↑` + 合计。
-        let text = round_text(&previous, &next, watch_with(Filter::Changes, true));
+        let text = round_text(
+            &next,
+            &watch_with(Filter::Changes, true),
+            &diff_reports(&previous, &next),
+        );
         assert_eq!(text.lines().count(), 3, "{text}");
         assert!(
             text.contains("↑ 备份：没做过备份 → 3 小时前的备份"),
@@ -1467,11 +1835,13 @@ mod tests {
         let changed_ok = Line::Changed(change("实例锁", "心跳 3 秒前", "心跳 8 秒前", Level::Ok));
         let better = Line::Better(change("数据库", "报错", "通过", Level::Ok));
         let added_fail = Line::Added {
+            id: "database",
             level: Level::Fail,
             title: "数据库".to_string(),
             detail: "打不开".to_string(),
         };
         let removed_fail = Line::Removed {
+            id: "database",
             level: Level::Fail,
             title: "数据库".to_string(),
             detail: "打不开".to_string(),
@@ -1546,7 +1916,7 @@ mod tests {
             (Filter::FailOnly, "之后只打 fail 相关"),
             (Filter::All, "之后只打印变化"),
         ] {
-            let text = opening_text(&report, "/tmp/data（本机）", watch_with(filter, false));
+            let text = opening_text(&report, "/tmp/data（本机）", &watch_with(filter, false));
             assert!(
                 text.contains("[ok]   磁盘 — 1 GiB"),
                 "{filter:?} 不该吞掉首轮的整表：{text}"
@@ -1560,5 +1930,262 @@ mod tests {
                 "{filter:?} 的收尾句要说清之后怎么打：{text}"
             );
         }
+    }
+
+    #[test]
+    fn webhook_needs_watch_and_http() {
+        // 地址不是 http(s)：先报地址，不报 watch（退出码 2）。
+        let message = watch_settings(&parse(&["--watch", "--webhook", "ftp://x"])).unwrap_err();
+        assert!(
+            message.contains("只接受 http:// 或 https://"),
+            "文案要点名只收 http(s)：{message}"
+        );
+        assert_eq!(run(parse(&["--watch", "--webhook", "ftp://x"]), None), 2);
+        // 连 watch 都不带也一样是地址错。
+        assert_eq!(run(parse(&["--webhook", "ftp://x"]), None), 2);
+        // 没写 scheme 的地址一律不收（不做「自动补 http://」的猜测）。
+        assert!(
+            watch_settings(&parse(&["--watch", "--webhook", "127.0.0.1:7898/hook"]))
+                .unwrap_err()
+                .contains("地址要带 scheme")
+        );
+        // 只有 http(s) 但没主机。
+        assert!(watch_settings(&parse(&["--watch", "--webhook", "http://"])).is_err());
+
+        // 地址对、但不带 --watch：只跑一轮的体检没有「下一轮」。
+        let message =
+            watch_settings(&parse(&["--webhook", "http://127.0.0.1:7898/hook"])).unwrap_err();
+        assert!(
+            message.contains("只配 --watch"),
+            "文案要说清只配 --watch：{message}"
+        );
+        assert_eq!(
+            run(parse(&["--webhook", "http://127.0.0.1:7898/hook"]), None),
+            2
+        );
+
+        // `--webhook-all` 单独出现没有意义。
+        let message = watch_settings(&parse(&["--watch", "--webhook-all"])).unwrap_err();
+        assert!(
+            message.contains("--webhook-all 只配 --webhook"),
+            "文案要点名 --webhook-all 依赖 --webhook：{message}"
+        );
+        assert_eq!(run(parse(&["--watch", "--webhook-all"]), None), 2);
+
+        // 正常组合：解析通过，且与现有校验（--json / --fix）不共天下。
+        let watch = watch_settings(&parse(&[
+            "--watch",
+            "--webhook",
+            "http://127.0.0.1:7898/hook",
+            "--webhook-all",
+        ]))
+        .expect("--watch + --webhook 应当通过")
+        .expect("应当返回 Watch");
+        let webhook = watch.webhook.expect("应当带上推送通道");
+        assert_eq!(webhook.url, "http://127.0.0.1:7898/hook");
+        assert!(webhook.all);
+        assert_eq!(
+            run(
+                parse(&[
+                    "--watch",
+                    "--json",
+                    "--webhook",
+                    "http://127.0.0.1:7898/hook"
+                ]),
+                None
+            ),
+            2
+        );
+        // 首尾空白不影响。
+        assert!(watch_settings(&parse(&[
+            "--watch",
+            "--webhook",
+            "  https://example.com/hook  "
+        ]))
+        .is_ok());
+    }
+
+    #[test]
+    fn webhook_url_is_redacted_for_logs() {
+        // query / fragment / userinfo 都不该进日志：query 里常放 token。
+        assert_eq!(
+            redact_url("http://127.0.0.1:7898/hook"),
+            "http://127.0.0.1:7898/hook"
+        );
+        assert_eq!(
+            redact_url("https://bot:hunter2@hooks.example.com/lumen?token=secret#x"),
+            "https://hooks.example.com/lumen"
+        );
+        assert_eq!(
+            redact_url("http://hooks.example.com?token=secret"),
+            "http://hooks.example.com"
+        );
+        assert_eq!(redact_url("http://host:7898"), "http://host:7898");
+        // 剥完不留 `?` / `@` / `#`。
+        for url in [
+            "http://a:b@h/p?t=1",
+            "https://h/p#frag",
+            "http://h/p?",
+            "https://u:p@h:9/p?q#f",
+        ] {
+            let shown = redact_url(url);
+            assert!(
+                !shown.contains('?') && !shown.contains('#') && !shown.contains('@'),
+                "{url} 脱敏后仍有敏感段：{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_regressions_trigger_the_push() {
+        let better = Line::Better(change("数据库", "报错", "通过", Level::Ok));
+        let worse = Line::Worse(change("数据库", "通过", "报错", Level::Fail));
+        let changed = Line::Changed(change("心跳", "1 min", "2 min", Level::Ok));
+        let added_ok = Line::Added {
+            id: "disk",
+            level: Level::Ok,
+            title: "磁盘".to_string(),
+            detail: "1 GiB".to_string(),
+        };
+        let added_fail = Line::Added {
+            id: "database",
+            level: Level::Fail,
+            title: "数据库".to_string(),
+            detail: "打不开".to_string(),
+        };
+        let removed_ok = Line::Removed {
+            id: "disk",
+            level: Level::Ok,
+            title: "磁盘".to_string(),
+            detail: "1 GiB".to_string(),
+        };
+        let removed_fail = Line::Removed {
+            id: "database",
+            level: Level::Fail,
+            title: "数据库".to_string(),
+            detail: "打不开".to_string(),
+        };
+
+        // 默认口径：只有 Worse 与「消失的 fail」算变差。
+        assert!(is_regression(&worse));
+        assert!(is_regression(&removed_fail));
+        for line in [&better, &changed, &added_ok, &added_fail, &removed_ok] {
+            assert!(!is_regression(line), "{line:?} 不该触发默认推送");
+        }
+
+        let strict = Webhook {
+            url: "http://127.0.0.1:7898/hook".to_string(),
+            all: false,
+        };
+        let all = Webhook {
+            url: "http://127.0.0.1:7898/hook".to_string(),
+            all: true,
+        };
+        assert!(!should_push(&strict, &[]));
+        assert!(
+            !should_push(&all, &[]),
+            "--webhook-all 也不推「什么都没变」"
+        );
+        assert!(!should_push(&strict, &[better.clone(), changed.clone()]));
+        assert!(should_push(&all, std::slice::from_ref(&better)));
+        assert!(should_push(&all, &[changed]));
+        assert!(should_push(&strict, &[added_ok, worse]));
+    }
+
+    #[test]
+    fn payload_carries_kind_summary_changes_and_report() {
+        let previous = report_of(vec![
+            check("backup", "备份", Level::Ok, "3 小时前的备份"),
+            check("database", "数据库", Level::Ok, "quick_check 通过"),
+        ]);
+        let next = report_of(vec![
+            check("backup", "备份", Level::Warn, "从没备份过"),
+            check("database", "数据库", Level::Ok, "quick_check 通过"),
+        ]);
+        let lines = diff_reports(&previous, &next);
+        let payload =
+            payload_json("remote:http://127.0.0.1:7787", &next, &lines).expect("载荷应当能序列化");
+
+        assert_eq!(payload["kind"], "lumen.doctor");
+        assert_eq!(payload["source"], "remote:http://127.0.0.1:7787");
+        assert!(
+            payload["at"].as_str().is_some_and(|at| at.len() >= 19),
+            "at 应当是 ISO 时间：{}",
+            payload["at"]
+        );
+        // 三键齐全，且与这一轮报告的计数一致（ok 1 · warn 1 · fail 0）。
+        for (key, count) in [("ok", 1), ("warn", 1), ("fail", 0)] {
+            assert_eq!(payload["summary"][key], count, "summary 缺键或不对：{key}");
+        }
+        let changes = payload["changes"].as_array().expect("changes 应当是数组");
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0]["kind"], "worse");
+        assert_eq!(changes[0]["level"], "warn");
+        assert_eq!(changes[0]["id"], "backup");
+        assert_eq!(changes[0]["title"], "备份");
+        assert_eq!(changes[0]["detail"], "从没备份过");
+        // report 是这一轮那份完整报告（与 GET /api/doctor 同形）。
+        assert_eq!(payload["report"]["summary"]["warn"], 1);
+        assert_eq!(payload["report"]["version"], "9.9.9");
+        assert_eq!(
+            payload["report"]["checks"].as_array().map(Vec::len),
+            Some(2)
+        );
+
+        // 变好 / 消失的项也各有自己的 kind 与 id。
+        let kinds: Vec<Value> = vec![
+            line_json(&Line::Better(change("备份", "a", "b", Level::Ok))),
+            line_json(&Line::Added {
+                id: "disk",
+                level: Level::Ok,
+                title: "磁盘".to_string(),
+                detail: "1 GiB".to_string(),
+            }),
+            line_json(&Line::Removed {
+                id: "database",
+                level: Level::Fail,
+                title: "数据库".to_string(),
+                detail: "打不开".to_string(),
+            }),
+        ];
+        assert_eq!(kinds[0]["kind"], "better");
+        assert_eq!(kinds[0]["id"], "test-check");
+        assert_eq!(kinds[1]["kind"], "added");
+        assert_eq!(kinds[1]["id"], "disk");
+        assert_eq!(kinds[2]["kind"], "removed");
+        assert_eq!(kinds[2]["id"], "database");
+    }
+
+    #[test]
+    fn push_failure_does_not_become_an_error() {
+        // 端口上没人听：`post` 必须返回 Err（给警告用），而不是 panic 或挂住。
+        let listener = TcpListener::bind("127.0.0.1:0").expect("先占一个空闲端口");
+        let addr = listener.local_addr().expect("能取到本地地址");
+        drop(listener);
+        let error = post(
+            &format!("http://{addr}/hook?token=s3cr3t"),
+            &serde_json::json!({"kind": "lumen.doctor"}),
+        )
+        .expect_err("连不上应当报错");
+        assert!(
+            error.starts_with("发不出去"),
+            "错误文案要说清发不出去：{error}"
+        );
+        // reqwest 的错误文本默认带整条 URL：query 里的 token 不能跟着进日志。
+        assert!(
+            !error.contains("s3cr3t") && !error.contains('?'),
+            "错误文案泄漏了地址里的 query：{error}"
+        );
+
+        // 非 2xx：带上面那条 HTTP 状态，监视照旧继续。
+        let (base, handle) = serve_once("500 Internal Server Error", "text/plain", "boom");
+        let error = post(
+            &format!("{base}/hook"),
+            &serde_json::json!({"kind": "lumen.doctor"}),
+        )
+        .expect_err("500 应当报错");
+        assert!(error.contains("HTTP 500"), "错误文案要带状态码：{error}");
+        assert!(error.contains("boom"), "错误文案要带对面的原话：{error}");
+        handle.join().expect("假服务器应当正常结束");
     }
 }
