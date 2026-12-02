@@ -21,11 +21,11 @@ Web 版已经把「对话 + 工具 + 上下文 + 记忆 + 会话 + wasm 插件�
 | 编号 | 方向 | 文档 | 状态 |
 | --- | --- | --- | --- |
 | G | 工程化护城河 | [engineering.md](engineering.md) | ✅ `v0.5.0-g` |
-| H | 交互深化 | [interaction.md](interaction.md) | 🚧 后端完成，前端验收中 |
-| D | 插件生态 | [plugin-ecosystem.md](plugin-ecosystem.md) | 🚧 后端完成 |
-| F | 协作与远程 | （待写） | ⏳ |
+| H | 交互深化 | [interaction.md](interaction.md) | ✅ `v0.6.0-h` |
+| D | 插件生态 | [plugin-ecosystem.md](plugin-ecosystem.md) | ✅ `v0.7.0-d` |
+| F | 协作与远程 | [collaboration.md](collaboration.md) | ✅ `v0.8.0-f` |
 
-## 进度（2026-11-28）
+## 进度（2026-12-03）
 
 | 里程碑 | 状态 | 证据 |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ Web 版已经把「对话 + 工具 + 上下文 + 记忆 + 会话 + wasm 插件�
 
 | M10 模型与能力（Q） | ✅ 已完成（`v0.10.0-q`） | 模型模态（`ModelSpec.modality` 8 种 + 关键词猜测）、`/models` 模型管理页（按模态筛选/搜索/拉取/设为默认）、`AppSettings.capabilities` 六槽位能力绑定与设置页「能力模型」、`ProviderKind::jev` 决策适配器（`POST {base}/decisions`）、`decision_ask` 工具（noul/choice/score/text 四题型）；smoke 168 项 |
 
-`SCHEMA_VERSION` 当前为 11（v1 基线 + B/C/E/F + v6 `memory_entries.content_key` + v7 放宽 `sync_conflicts` + v8 `plugin_grants` + v9 `approval_events` + v10 `plugin_logs` + v11 `plugin_stats_daily`）；新里程碑继续按顺序占号，不重排已发布条目。
+`SCHEMA_VERSION` 当前为 14（v1 基线 + B/C/E/F + v6 `memory_entries.content_key` + v7 放宽 `sync_conflicts` + v8 `plugin_grants` + v9 `approval_events` + v10 `plugin_logs` + v11 `plugin_stats_daily` + v12 `agent_presets` + v13 `agent_presets.skills` + v14 预设使用计数 `use_count`/`last_used_at`）；新里程碑继续按顺序占号，不重排已发布条目。
 
 ## 里程碑
 
@@ -198,6 +198,19 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M67 | 0.59.0 | `v0.59.0-v36` | 插件日志跨插件聚合页 `/logs`（四张级别计数卡、按插件 tally 吃时间窗与阈值而 levels 不吃、`(at,id)` 全序游标、未知插件不 404）、`lumen doctor --remote <url>`（读远端进程状态，与 `--fix` 互斥，四种失败文案） |
 | M68 | 0.60.0 | `v0.60.0-w37` | 插件日志按内容搜索（`%`/`_` 按字面、200 字符截断、`levels` 不吃搜索而 tally 吃）、`lumen doctor --watch` 只打变化（默认 30 秒、`--watch-count` 便于测试、与 `--json`/`--fix` 互斥） |
 | M69 | 0.61.0 | `v0.61.0-x38` | 单插件日志卡接上内容搜索（与聚合页同一套防抖/回车/清空，URL 键分开为 `?logSearch=`）；聚合页不再手拼 URL；`lumen doctor --watch` 加 `--only-changes` / `--fail-only`（只影响打印，不动退出码，首轮永远整表） |
+| M70 | 0.62.0 | `v0.62.0-y39` | 插件日志**导出**（`GET /api/plugins/logs/export?format=csv\|json`：BOM + CRLF + RFC4180、上限 5000 行、截断只给 `x-lumen-truncated: 1`、不接 `beforeId`）、`/logs` 聚合页页头导出按钮；把单插件卡与聚合页的筛选控件抽成共用组件 `LogFilters.tsx`（类名与 `aria-label` 一个字没改，插件卡仍用 `aria-pressed`、聚合页仍用 `data-active`） |
+| M71 | 0.63.0 | `v0.63.0-z40` | 日志导出 CLI 对等（`lumen plugin logs-export [--format] [--out] [--limit] [--level] [--since] [--until] [--plugin] [--search]`：`--out -` 不补换行、截断提示只走 stderr、库不存在时不建库，退出码 0 成功 / 2 用法 / 1 运行）；单插件日志卡也加「导出 CSV/JSON」 |
+| M72 | 0.64.0 | `v0.64.0-a41` | `lumen doctor --webhook <URL>`（变化推 JSON，失败只 stderr 不改退出码、URL 打印脱敏）与 `--webhook-all`；导出可带「口径指纹」：HTTP 多 `x-lumen-meta-sha256`（口径 JSON 的哈希，不是 CSV 正文），CLI `--meta [path]` 写 `<导出>.meta.json` 并回读磁盘算 sha256 |
+| M73 | 0.65.0 | `v0.65.0-b42` | `logs-export --all` 分窗续导完整历史（按 `(at,id)` 去重、`--until` 是闭区间所以「先过滤多要再截断」、整毫秒边界给前一毫秒 `…999Z`、停下给可续导的 `--until`）；前端日志页「更早的还没加载」引导条附可复制的 CLI 命令；12 份停在旧日期的特性文档补齐回声 |
+| M74 | 0.66.0 | `v0.66.0-c43` | `POST /api/approvals/resolve-batch` 批量裁决（保序去重、上限 200、固定 200 + 逐条 `code`，`always` 含页面令牌先整体 400）、`note` 拒绝理由透传；审计页勾选 + 批量允许/批量拒绝；`doctor --webhook-repeat` / `--webhook-min-interval` 推送去抖与合并 |
+| M75 | 0.67.0 | `v0.67.0-d44` | **会话预设（Agent Preset）**：迁移 v12 `agent_presets`，6 条路由，套用把预设物化成 `preset:<id>` 人格再指过去（不给 agent crate 加分支），`meta.presetId`/`promptTemplate` 落会话；设置页「会话预设」Tab、聊天页「套用预设」浮层与徽标 |
+| M76 | 0.68.0 | `v0.68.0-e45` | 预设生命周期：复制、`GET …/export`（`lumen-preset/1`，文件名走 `content-disposition`）、`POST …/import`（重名 409、`renameOnConflict` 改「副本 N」）；`POST /api/sessions` 支持 `presetId`（不存在 404 且不建半成品会话，body 显式字段优先）；侧栏「新建对话」浮层直接选预设 |
+| M77 | 0.69.0 | `v0.69.0-f46` | 预设带**技能白名单**：迁移 v13 `agent_presets.skills`，最多 32 个、名字按 `^[a-z0-9][a-z0-9_-]{0,63}$` 校验；`skill_list/read/write/delete` 都过闸（列表 `total` 是全量、`matched` 是过滤后），提示词清单只列白名单内的技能 |
+| M78 | 0.70.0 | `v0.70.0-g47` | 会话头直接开关技能（`PATCH /api/sessions/{id}` 的 `skills`，`[]` 移除键 = 不限；与预设**后写覆盖先写**），浮层 `[aria-label="会话技能白名单"]`；修两处测试债（`.toast` 断言、崩溃栈不钉函数名） |
+| M79 | 0.71.0 | `v0.71.0-h48` | 套用前**预览**（`GET /api/sessions/{id}/preset/{preset_id}/preview`：只算不写、`changes[{field,label,before,after}]`、notice「将套用」与真正套用逐字同构）+ 聊天页差异表确认浮层 |
+| M80 | 0.72.0 | `v0.72.0-i49` | 插件日志补**会话**维（`session=` 透传到已存在的 `?2` 条件、会话不存在不 404、导出与 CLI `--session` 同步）；预设**可撤销**（`meta.presetUndo` 存 7 个字段 + `POST /api/sessions/{id}/preset/undo`，只回退一步、与 `after` 冲突 409 点名字段、孤儿人格不回收） |
+| M81 | 0.73.0 | `v0.73.0-j50` | doctor 补 `sessions.preset-missing` / `sessions.skill-missing` 两项引用完整性（1–4 warn、≥5 fail，`--fix` 只提示不自动改会话）；预设**使用计数**（迁移 v14 `use_count`/`last_used_at`，只有真正落库的套用才 +1；列表仍按名字排，「用过优先」只留在新建会话下拉） |
+| M82 | 0.74.0 | `v0.74.0-k51` | 预设导出可**连同技能打包**（`?withSkills=1` → `lumen-preset/2`，正文取 `SKILL.md` 原文，缺失名进 `skillsOmitted`；导入先落技能再建预设，`skillConflict` 三值、改名后白名单写回落地名、预设失败不回滚技能、白名单外条目计 `ignored`）；导出浮层可勾选；演示模式与后端同构 |
 
 ## 文档索引
 

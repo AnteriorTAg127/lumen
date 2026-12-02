@@ -102,14 +102,14 @@ sdk/ 插件 SDK（wasm32）   web/ React SPA   plugins/ 示例插件 crate   des
 | 命令 | 作用 |
 | --- | --- |
 | `scripts/dev.sh` | 缺 `web/dist` 时先构建前端，然后 `cargo run -p lumen-server`；`--no-web` 跳过前端 |
-| `scripts/smoke.sh` | 临时数据目录起真二进制，跑 **497 项**端到端断言（`BIN=… PORT=… bash scripts/smoke.sh`） |
+| `scripts/smoke.sh` | 临时数据目录起真二进制，跑 **522 项**端到端断言（`BIN=… PORT=… bash scripts/smoke.sh`） |
 | `scripts/e2e-web.sh` | 真浏览器 e2e：headless Chromium 走 **46 页 / 523 项** DOM 断言，需本机 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/build-plugins.sh [name]` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`，中间产物收在 `target/plugins-wasm/` 再按清单拷回 |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
 | `scripts/target-budget.sh` | 构建目录守卫：报告 `target/` 分项体积，`--enforce` 按预算回收（`target/release` 永不删） |
 | `scripts/bench.sh` | 性能基线：冷启动、首 token、生成速度、会话列表、检索、RSS，产出 Markdown 表到 `docs/bench.md` |
 | `lumen plugin …` | 插件 `list` / `install` / `verify` / `index` / `deps` / `graph` / `logs` / `logs-export`（`--all` 一次导出完整历史：一窗一份 `<主干>-partNN.csv`，边界按 `(at, id)` 去重）/ `grant`，与服务同一张表，不启服务也能用 |
-| `lumen doctor [--json] [--fix [--dry-run]]` | 体检：十项检查一次问清「现在为什么不对劲」，与服务端 `GET /api/doctor` 同一份报告；没有 fail 退出 0，可进 CI。`--fix` 只做三件安全动作（建 `exports/`、清超龄 `.tmp`、修剪 90 天前的台账），做完不重跑检查；`--dry-run` 一个字节都不改 |
+| `lumen doctor [--json] [--fix [--dry-run]]` | 体检：十二项检查一次问清「现在为什么不对劲」，与服务端 `GET /api/doctor` 同一份报告；没有 fail 退出 0，可进 CI。`--fix` 只做三件安全动作（建 `exports/`、清超龄 `.tmp`、修剪 90 天前的台账）并额外落一份 `exports/skills-missing.md`（缺失技能清单），做完不重跑检查；`--dry-run` 一个字节都不改 |
 | `lumen doctor --remote http://127.0.0.1:7787 --watch` | 周期性体检：每 `--interval` 秒（默认 30，5–3600）重跑同一份报告，**只打印变化**（首轮整表 + 一行「之后只打印变化」，之后无变化一行 `… 12:30:05 无变化（ok 9 · warn 1）`，有变化 `↑/↓/± 标题：旧 → 新`）；`--watch-count n` 跑 n 轮退出（0 = 无限，给 CI），出现 fail 只把退出码变成 1、**循环不停**（Ctrl-C 才停）；只打一次性行、不动光标，管道里也读得懂；与 `--json` / `--fix` 互斥（退出码 2）。`--webhook <url>`（只配 `--watch`，只收 http/https）：这一轮「变差」就 POST 一份 `{"kind":"lumen.doctor","at","source","summary","changes","report"}` 到 `<url>`（`--webhook-all` 放宽到任意变化），失败只警告、不打断、不改退出码，日志里的地址剥掉 query 与 `user:pass@`；`--webhook-repeat <N>` 去抖（同一 `(id, kind, level)` 连续 N 轮最多推 1 次，缺省 0 = 不去抖，1 = 要「先恢复再变差」才再推），`--webhook-min-interval <secs>`（0–3600）压推送节奏、被压住的那轮合并进下一次推送 |
 | `lumen doctor --remote http://127.0.0.1:7787 --watch --only-changes` | 安静监视：`--watch` 之上**不打印「无变化」那一行**，只在变坏（`↓`）、新增 warn/fail、消失的 ok 项时出声；一整轮只有变好就压成一行 `↑ 12:30:05 变好：N 项`（加 `--verbose` 才逐项）。给 `tail -f`、定时抓取、CI 日志用——没事的时候一个字都不刷。`--fail-only` 更严：只打 fail 相关（变差到 fail、fail 项改说明、新增/消失的 fail 项），两者同时给时 `--fail-only` 说话。两个开关都**只改输出**：首轮仍是整表、退出码照旧（有 fail 就是 1），且都只配 `--watch`、与 `--json` / `--fix` 互斥（退出码 2） |
 | `lumen doctor --remote http://127.0.0.1:7787` | 读**正在跑的那个宿主**（`GET /api/doctor`，令牌用 `--token` 或 `LUMEN_TOKEN`）：不打本机库，所以能看见只有 serve 进程才知道的东西（`upgrade` 项的「上次定期检查」）。渲染与本地逐字一致，顶部多一行 `来源：…（远程宿主）`；`--remote` 与 `--fix` 互斥（退出码 2） |

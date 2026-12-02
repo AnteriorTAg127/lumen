@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.74.0-k51`，`cargo test --workspace` 853 passed、smoke 497 项、e2e 523 项（46 页），
+版本基线：`v0.75.0-l52`，`cargo test --workspace` 862 passed、smoke 522 项、e2e 523 项（46 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -330,7 +330,7 @@ Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 门禁：`cargo test --workspace` **709 passed**、release smoke **363/363**、release e2e **311/311（34 页）**、clippy/fmt/tsc/build 全绿、openapi **216 ops / 176 paths**。
 
-已收口：`GET /api/approvals` 在 0.56.0 删除，读待确认只剩 `GET /api/approvals/inbox`（旧路径回 404，smoke 与 e2e 都用真请求断言）。仍未做：墓碑上限 512 条，极端刷屏时过期会退化成 404；`scope=always` 对页面动作只是忽略 + warn，没有强校验。
+已收口：`GET /api/approvals` 在 0.56.0 删除，读待确认只剩 `GET /api/approvals/inbox`（旧路径回 404，smoke 与 e2e 都用真请求断言）。仍未做：墓碑上限 512 条，极端刷屏时过期会退化成 404。~~`scope=always` 对页面动作只是忽略 + warn~~ —— **0.75.0 已收口**：单条与批量入口对 `pa_` + `scope=always` 都是 400，校验在取令牌之前（被拒的请求不消费令牌，随后仍能用 once）。
 
 ## 二十四、0.54.0 的复核：自动升级只出建议
 
@@ -401,7 +401,7 @@ Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 | 13 | 前端好看、简洁、大气 | `/plugins`、`/models`、`/traces`、`/logs`（0.59）等页面；e2e 覆盖 36 页（含三档窄屏） | 完成 |
 
 结论：13 条全部落地并有真实证据，没有一条停在「设计稿」。仍未做的是**加值项**（不是原始需求的缩减）：
-Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址）、`scope=always` 对页面动作只忽略 + warn。
+Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址）。~~`scope=always` 对页面动作只忽略 + warn~~ —— 0.75.0 起改为强校验 400。
 
 ## 三十、0.59.0 的复核（跨插件日志 + 远程体检）
 
@@ -510,7 +510,7 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 | 批量裁决的入口 | `POST /api/approvals/resolve-batch`（`ids` ≤ 200、保序去重、§`decision`/`scope`/`note` 与单条同词表）。逐条复用单条的 `resolve_one`，**HTTP 固定 200**：一条过期不该把同批另外 19 条的成功一起吞掉 |
 | 为什么不是 207 | 207 要客户端区分「部分成功」，但这里每条结果本来就在 `results[]` 里带 `ok`/`code`；再叠一层状态码只会让调用方写两条分支。`summary.byCode` 四桶恒在，界面按 `id` 合并 |
 | 请求本身不合法才 4xx | 空 `ids`、超过 200 条、`note` 配 `allow`、`scope=always` 且批次含 `pa_`——四种都在进循环前返回，令牌不会被误消费 |
-| 页面动作的 `always` | 单条入口保留 0.53.0 的「warn + 按 once」，批量入口直接 400 并说明「令牌是一次性的，请分成两批或改用 once」：批量的用户预期是「这一批都放行到以后」，而页面动作根本没有「以后」 |
+| 页面动作的 `always` | 当时：单条入口「warn + 按 once」、批量入口 400。0.75.0 起两边都是 **400 且不消费令牌**（校验在取令牌之前），文案点明「页面动作没有回合上下文，always 落不到任何可复用的授权上」——批量的用户预期是「这一批都放行到以后」，而页面动作根本没有「以后」 |
 | 收件箱的勾选 UI | 表头「全选」只勾**现在还能裁决**的行（过期/已处理不参选）；批量条只在有勾选时出现，成功后失败的那几条继续留在勾选里，并用 `byCode` 说清「已过期 1 条、已处理 2 条」 |
 | doctor 推送去抖 | `--webhook-repeat <N>`：key 是 `(id, kind, level)`，本轮出现就 +1、没出现就清零；`1` = 要先恢复再变差才会再推，`N>1` = 连续 N 轮后第 N+1 轮再提醒一次 |
 | doctor 推送合并 | `--webhook-min-interval <SECS>`：间隔内被压住的变化不丢，同 key 保留最新一条并进下一次推送，stderr 明说「已合并到下一次推送」；`last_sent` 记**尝试**时刻，坏端点不会每轮挨一遍 |
@@ -551,7 +551,7 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 
 **这一节里真正还算「没做」的，只剩三条**（都不影响上面任何一条能用）：
 
-1. **页面动作与工具审批的语义尚未完全合一**：0.66.0 已经有了统一收件箱、统一 resolve、批量裁决与 `note` 透传，但页面动作没有「回合上下文」，仍是「同一张表、两条分支」。
+1. **页面动作与工具审批的存储尚未合一**（语义已基本对齐）：0.66.0 起有统一收件箱、统一 resolve、批量裁决与 `note` 透传，0.75.0 起 `scope=always` 对页面动作也是同一条强校验；仍不同的是**存储**——页面令牌在进程内 `HashMap`（TTL 120 s），工具审批在 SQLite 的 `ApprovalHub`（TTL 600 s、5 分钟墓碑），因为页面动作没有「会话 + 回合」这个索引键。
 2. **Windows 只有交叉编译 + 单元测试，没有真机跑测**：`create_new` + 心跳仍有窄竞态（要 `CreateMutexW`/`LockFileEx` 才能对称解决）。
 3. ~~**多进程共享同一 `--data-dir`**~~：已收口。`lumen.lock` 是强制的（第二个进程退出码 3，`scripts/smoke.sh` 有断言），双计只能靠显式 `LUMEN_ALLOW_MULTI=1` 旁路换来的；锁在 NFS/CIFS 上的语义仍不保证。
 
@@ -763,3 +763,18 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 - **验收**：`cargo test --workspace` **853 passed**（+6 `preset_bundle`）、release smoke **497/497**、
   release e2e **523/523 @ 46 页**（新增「设置页·预设导出连技能」15 条）、openapi **233 ops / 190 paths**、
   clippy `-D warnings` 与 `fmt` 全绿；release 47,292,856 B；7787 已重启为 0.74.0。
+
+## 四十七、0.75.0 的复核（三件收口）
+
+这一轮没有新功能，全是**把「已知缺口」一条条划掉**——清单在 `docs/features/known-gaps.md`，改完的条目就地标注。
+
+| 缺口 | 这轮怎么收的 | 证据 |
+| --- | --- | --- |
+| `scope=always` 对页面动作「警告后按 once 执行」 | 单条与批量入口**同一条强校验**：`pa_` + `always` → 400，文案 `页面动作的令牌是一次性的，不能 scope=always；请改用 scope=once（页面动作没有回合上下文，always 落不到任何可复用的授权上）`。校验在**取令牌之前**，被拒的请求不消费令牌——`resolve_page_action` 是「先摘掉再校验」，把判断挪到它前面是这段逻辑的全部要点 | `crates/lumen-api/src/routes/approvals.rs:380 reject_page_action_always`、`:406` 的前置判断；`crates/lumen-api/tests/page_action_scope.rs` 三个用例（always 被拒 → 同一令牌 once 仍成功且审计恰好 1 条） |
+| doctor 的引用体检「报得出、救不回」 | 每项体检多了**可缺省**的 `remedy`（比 `hint` 严：只给真有一个「按一下就能收敛」的动作的项），目前只有两项会话引用体检在非 `ok` 时带；`lumen doctor --fix` 额外落 `exports/skills-missing.md`（会话 / 标题 / 缺失技能表 + 两条补救路线），同一天覆盖不堆文件、没有缺失项就不建也不删，写失败只 warn 不影响退出码 | `crates/lumen-api/src/routes/doctor.rs:1778 skill_remedy`、`:2109 write_missing_skills_md`；`crates/lumen-api/tests/doctor.rs` 新增 5 个（含表格转义与 dry-run 不落盘） |
+| CLI `plugin hooks list` 只打名字与标签 | 直接读已解析清单，每个钩子三行：名字 + 中文标签、`类型 · 读 … · 写 …`（空列表不打）、`description`；`kind` 缺省显示「按钩子点默认」。同一份声明在插件页与终端看到的一样 | `crates/lumen-server/src/plugin_cli.rs::run_hooks_list`；用带两个钩子的临时清单实测输出 |
+| 文档本身落后 | `docs/features/README.md` 的「`SCHEMA_VERSION` 当前为 11」改成 14（补 v12/v13/v14 的来源）；第二轮状态表里 H/D/F 还写着「后端完成 / 待写」改成已发布 tag；里程碑表补 **M70–M82**（0.62.0–0.74.0，每行一句「这版解决什么」）；`known-gaps.md` 头部版本与三档测试数字刷新；CLI `--help` 里「十项检查」改「十二项」 | 以上四处都是**能被用户直接读到的错误陈述**，不是风格问题 |
+
+**数字**：`cargo test --workspace` **862 passed**、release smoke **522/522**、release e2e **523/523 @ 46 页**、clippy `-D warnings`/fmt/tsc/build 全绿；release 47,341,112 B；7787 已重启为 0.75.0。
+
+**为什么三件一起做**：它们都是「小、独立、可验证」的收口项，且各自有一条文档在说谎；分开发三个 tag 只会让 CI 跑三遍、版本号跳三格，收益不变。真正的加值项（页面动作与工具审批**存储**合一、Windows 真机跑测）都需要动数据模型或换机器，留到专门的一轮。

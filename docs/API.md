@@ -2201,7 +2201,7 @@ fixture
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
 | --- | --- | --- | --- | --- |
 | `GET /api/approvals/inbox?source=tool` | 当前进程中等待决定的工具审批（**唯一读入口**；旧的 `GET /api/approvals` 已在 0.56.0 删除，现在回 404） | — | `{items,counts,source}` | 400 `bad_request`：`source` 非法 |
-| `POST /api/approvals/resolve` | 统一裁决（工具审批与插件页面动作） | `{id,decision,scope?}` | `{id,source,decision,state}` | 400 / 404 / 410（过期） |
+| `POST /api/approvals/resolve` | 统一裁决（工具审批与插件页面动作） | `{id,decision,scope?}` | `{id,source,decision,state}` | 400 / 404 / 410（过期）；页面动作（`pa_`）带 `scope=always` 也是 400，且**不消费令牌** |
 | `POST /api/approvals/resolve-batch` | 批量裁决：逐条复用同一段逻辑，**固定 200**，单条失败进 `results[].code` | `{ids,decision,scope?,note?}` | `{results,summary}` | 400（整批请求不成立：`ids` 空 / >200 条 / `note` 配 allow / 含 `pa_` 的 `scope=always`） |
 | `POST /api/approvals/{id}` | 提交审批决定（旧端点，仍可用） | `DecisionBody` | `{ok,resolved,id,decision,note}` | 400 `bad_request`：缺失或未知决定；404 `not_found`：不存在或已处理 |
 
@@ -2271,7 +2271,7 @@ POST /api/approvals/resolve-batch
 - **200 里为什么混着失败**：批量是「逐条结果的收集」，不是原子事务。已过期的第 3 行不该把同批另外 49 行的成功吞掉——前端拿 `results[].ok` 按行合并、用 `summary` 出汇总条。单条 id 未知/过期/不存在 **不会**把整批变成 404/410/5xx；只有「整批请求本身不成立」才是 400（`ids` 空、超过 200 条、`note` 配 `allow`、`scope=always` 且批次里含页面动作）。
 - **与单条的关系**：每条都走单条入口的同一段实现，`source` / `decision` / 错误文案逐字一致；`results` 顺序与请求里的 `ids` 一致（前端可按行号对齐），长度等于去重后的 `ids` 条数，也就是 `summary.total`。
 - **`note` 的适用范围**：仅页面动作（`pa_`）的 deny 会把它传给 `PageDecision::Deny { cancel_note }`；工具审批忽略。想给工具审批留话，现在没有这个通道。
-- **`scope=always` 与页面动作**：页面动作的令牌是一次性的，没有「这种操作以后都放行」，所以含 `pa_` 的批次带 `always` 直接 400，而不是静默按 `once` 处理（单条入口仍按 `once` 处理并记 warn，行为未变）。
+- **`scope=always` 与页面动作**：页面动作的令牌是一次性的，没有「这种操作以后都放行」，所以含 `pa_` 的批次带 `always` 直接 400，而不是静默按 `once` 处理（单条入口是同一语义：`pa_` + `always` → 400 且不消费令牌，见「统一裁决」一节）。
 - **并发**：同一 id 若被两个请求同时裁决，先到的那个 `ok:true`，后到的在 `results` 里是 `ok:false, code:"not_found"`——语义与单条入口的 404 一致，不是新错误。
 
 
@@ -3451,6 +3451,8 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 
 每个 `checks[]` 还带一个布尔 `fixable`：`false` = **只报告、`--fix` 不碰它**，`--fix` 只多打一行 `跳过（需人工确认）：<id>`，一个字节都不改。目前 `fixable: false` 的就是两项会话引用体检（`sessions.preset-missing` / `sessions.skill-missing`，见下）。
 
+另有一个**可缺省**的字符串 `remedy`：`fixable` 回答「`--fix` 做不做」，`remedy` 回答「人按哪里就能好」。它比 `hint` 严得多——`hint` 每项都有（解释问题在哪），`remedy` 只在真存在一个「知道按哪儿、按一下就能收敛」的动作时才写，所以现在**只有那两项会话引用体检在非 `ok` 时**带它，其余十项一律不出现这个键（不是 `null`，与 `fixes` 同一个风格：缺键 = 没有）。
+
 ```json
 {"checks":[{"id":"data-dir","level":"ok","title":"数据目录可写","detail":"写入并删除探针文件成功","hint":"数据目录可写，不用做什么。","facts":{"dir":"…","exists":true,"removed":true},"fixable":true}],"summary":{"ok":11,"warn":1,"fail":0},"generatedAt":"2026-12-01T04:01:27Z","version":"0.73.0"}
 ```
@@ -3481,8 +3483,8 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 | `disk` | `dataDir` / `lumen.db` / `workspace/` 的体积（>2 GiB 给 warn），**不量 `target/`** | `dataDirBytes`,`databaseBytes`,`workspaceBytes` |
 | `backup` | `<dataDir>/exports/` 下的 bundle，最近一份是否 ≤7 天 | `exports`,`bundles`,`latest`,`latestAgeDays` |
 | `upgrade` | `plugins.autoUpgrade`：开着 + `trustRequired` + 没有任何信任公钥 = 这个策略装不了任何东西；`detail` 末尾追加一条定期检查事实：`每 N 小时自动检查（上次 …）` 或 `未开启自动检查`（只读快照，体检**不触发**检查） | `enabled`,`channel`,`trustRequired`,`trustedKeys`,`checkEveryHours`,`lastCheckedAt`,`nextCheckAt` |
-| `sessions.preset-missing` | 会话 `meta.presetId` 在 `agent_presets` 里查不到（预设被删 / 导入丢了）；1~4 个会话 → warn，≥5 → fail。**只报告，`fixable: false`** | `sessions`,`missingSessions`,`groups`,`presets[]{id,name,sessions}` |
-| `sessions.skill-missing` | 会话 `meta.skills` 里有磁盘上不存在的技能（`<dataDir>/skills/<name>/SKILL.md` 不在，或名字本身不合法）；阈值同上。**只报告，`fixable: false`** | `sessions`,`missingSessions`,`groups`,`skills[]{id,name,sessions}` |
+| `sessions.preset-missing` | 会话 `meta.presetId` 在 `agent_presets` 里查不到（预设被删 / 导入丢了）；1~4 个会话 → warn，≥5 → fail。**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `sessions`,`missingSessions`,`groups`,`presets[]{id,name,sessions}` |
+| `sessions.skill-missing` | 会话 `meta.skills` 里有磁盘上不存在的技能（`<dataDir>/skills/<name>/SKILL.md` 不在，或名字本身不合法）；阈值同上。**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `sessions`,`missingSessions`,`groups`,`skills[]{id,name,sessions}` |
 
 ### 两条会话引用体检怎么计数
 
@@ -3496,7 +3498,21 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 
 ### 为什么不动会话
 
-这两项**永远不自动修**（`fixable: false`，`--fix` 只打一行 `跳过（需人工确认）：sessions.preset-missing`）。删/改会话是破坏性的：清掉 `meta.presetId` 会把「这个会话套过哪个预设」这段历史抹掉，从 `meta.skills` 里删名字会改掉技能的权限边界，删会话更是不可逆。体检的职责是把不一致**摆出来**，怎么修（重建预设？把技能目录放回去？还是承认这条会话不再需要那个引用）只有人知道。所以这两项给的是 `hint`，不是动作。
+这两项**永远不自动修**（`fixable: false`，`--fix` 只打一行 `跳过（需人工确认）：sessions.preset-missing`）。删/改会话是破坏性的：清掉 `meta.presetId` 会把「这个会话套过哪个预设」这段历史抹掉，从 `meta.skills` 里删名字会改掉技能的权限边界，删会话更是不可逆。体检的职责是把不一致**摆出来**，怎么修（重建预设？把技能目录放回去？还是承认这条会话不再需要那个引用）只有人知道。所以这两项给的是 `hint` + `remedy`，不是动作。
+
+`remedy` 与 `hint` 的分工（也是它为什么只在这两项出现）：`hint` 解释病根（「白名单存的是名字，磁盘上少了 `SKILL.md`」），`remedy` 给一条**人当场就能做完**的路。非 `ok` 时这两项各带一条：
+
+```json
+{"id":"sessions.skill-missing","level":"warn","title":"会话引用的技能",
+ "detail":"2 个会话引用了已删除的技能：ocr（2）、sheet（1）",
+ "hint":"把技能放回 `<dataDir>/skills/<name>/SKILL.md`…",
+ "remedy":"两条路：①如果这些技能是从别的机器带过来的预设：在那台机器上 `GET /api/presets/{id}/export?withSkills=1` 导出 `lumen-preset/2`，本机导入时连正文一起落地；②否则在 `/skills` 按同名新建（名字必须完全一致——白名单存的是名字）。",
+ "facts":{"sessions":2,"missingSessions":2,"groups":2,"skills":[…]}}
+```
+
+另一条（`sessions.preset-missing`）是：`预设已被删除：在聊天页「套用预设」重新选一个（会覆盖这条会话的旧引用），或直接清掉该会话的 meta.presetId。` 人读渲染里 `→` 打的是 `hint`、`⇒` 打的是 `remedy`，两条都在 `[warn]`/`[fail]` 下面缩进。
+
+为什么另外十项不给：`backup` / `providers` / `upgrade` 这些的「下一步」都要人先做取舍（备份能不能停服务、apiKey 填什么、要不要信任公钥），写一条 remedy 只会变成第二句 `hint`。判据是「有没有一个按钮能让这一项收敛」，没有就不写——宁缺勿滥。
 
 ### 它刻意不做的事
 
@@ -3511,7 +3527,7 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 ```bash
 lumen doctor                    # 人读表：[ok]/[warn]/[fail] + 标题 + detail，warn/fail 下面缩进打 hint
 lumen doctor --json             # 原始 JSON，与 GET /api/doctor 逐字段一致
-lumen doctor --fix              # 顺手做三件安全动作（见下），报告追加一段「修复」
+lumen doctor --fix              # 顺手做三件安全动作（见下），报告追加一段「修复」，缺技能时再落一份清单
 lumen doctor --fix --dry-run    # 只说会做什么，一个字节都不改
 lumen --data-dir /tmp/lumen-check doctor   # 体检别的数据目录（与服务同规则解析）
 lumen doctor --remote http://127.0.0.1:7787 --token …   # 读正在跑的宿主（见下）
@@ -3709,6 +3725,41 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
 ```
 
 最后那几行是 `fixable: false` 的项（只有非 `ok` 时才出现）：`--fix` 一个字节都不改它们，只报一句「跳过」。见上文「为什么不动会话」。
+
+#### `--fix` 顺手落的缺失技能清单
+
+第四件产物不是 `Fix`，因为它不参与退出码：当 `sessions.skill-missing` 是 `warn`/`fail` 时，`--fix` 在 `<dataDir>/exports/skills-missing.md` 写一份给人看的清单（会话 id、标题、缺失的技能名），末尾附上那两项 `remedy` 的原文，照着敲就行。
+
+```markdown
+# 缺失技能清单
+
+`GET /api/doctor` 的 `sessions.skill-missing` 报了 2 个会话、3 个技能：会话的技能白名单里存的是名字，磁盘上 `<dataDir>/skills/<name>/SKILL.md` 已经找不到它了。…
+
+| 会话 | 标题 | 缺失技能 |
+| --- | --- | --- |
+| s_miss_smoke_1 | 缺一个技能的会话 | ocr |
+| s_miss_smoke_2 | 缺两个技能的会话 | ocr、sheet |
+
+## 两条补救路线（挑一条）
+
+1. 如果这些技能是从别的机器带过来的预设：在那台机器上 `GET /api/presets/{id}/export?withSkills=1` 导出 `lumen-preset/2`，本机导入时连正文一起落地。
+2. 否则在 `/skills` 按同名新建（名字必须完全一致——白名单存的是名字）。
+```
+
+八条边界，全部有测试钉着：
+
+| 现场 | 行为 |
+| --- | --- |
+| 有缺失项 | 写 `<dataDir>/exports/skills-missing.md`，人读模式在报告末尾追加一行 `缺失技能清单：已写入 <路径>（N 个会话 · M 个技能）` |
+| `--json` | 那行提示走 **stderr**，stdout 仍是逐字段不变的那份报告（`lumen doctor --fix --json \| jq` 不会被中文打断） |
+| 同一天跑多次 | 文件名固定、覆盖同一份，不堆 `skills-missing-<日期>` 这种文件 |
+| `--dry-run` | 只回一句 `--dry-run，没有写 <路径>`，一个字节都不落盘 |
+| 没有缺失项 | **不建文件，也不删旧文件**（删不删是人的决定），连提示都没有 |
+| 写失败（`exports` 被占、只读盘…） | 只 warn：`写不进 <路径>：<系统原话>（不影响退出码）`，退出码仍只按十二项检查与三条修复算 |
+| 读不出会话表 | 什么都不写——那一项自己已经是 `fail`，再补一句「没写清单」只是噪音 |
+| `--watch` | 文件照更新，但不把那行提示塞进退化的 diff 流（否则每轮都「有变化」） |
+
+表格里的一格会转义 `|`、换行并截断到 160 字符（技能名来自用户可写的 `meta.skills`）；行顺序跟着会话 `id` 升序，同一份库每次生成的内容除时间戳外一致。
 
 **做完不重跑检查，这是刻意的**：顺序是「先跑十二项 → 再修」，所以报告里的十二项是修复**前**那一刻的状态——`backup` 项可能还在说「没有 exports/」，而 `fixes` 里已经是 `[done]`。重跑会让人以为「修好了、体检通过」，而事实是下一轮体检才知道。
 
@@ -4038,7 +4089,7 @@ lumen device revoke dev_xxx --yes
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/api/approvals/inbox?source=tool\|page` | 待确认收件箱：两类合起来，`detail` 已脱敏（密钥/令牌 → `••••`）并截 200 字符；`source` 只返回对应来源（非法值 400），响应里的 `counts` 跟着过滤走；**只读**（不顺手清过期项） |
-| `POST` | `/api/approvals/resolve` | 唯一裁决入口，按 `id` 前缀分流（`pa_` → 页面动作，其余 → 工具审批） |
+| `POST` | `/api/approvals/resolve` | 唯一裁决入口，按 `id` 前缀分流（`pa_` → 页面动作，其余 → 工具审批）；页面动作带 `scope=always` → 400，且不消费令牌 |
 | `POST` | `/api/approvals/resolve-batch` | 批量裁决：逐条复用同一段逻辑，固定 200，单条失败只进 `results[].code`（详见「批量裁决」一节） |
 | ~~`GET`~~ | ~~`/api/approvals`~~ | **0.56.0 已删除**，现在回 404；请用 `GET /api/approvals/inbox` |
 | `POST` | `/api/approvals/{id}` | 工具审批裁决（旧端点，保留；内部走同一段逻辑） |
@@ -4073,19 +4124,22 @@ lumen device revoke dev_xxx --yes
 
 ```jsonc
 POST /api/approvals/resolve
-{ "id": "pa_915b…", "decision": "allow", "scope": "once" }   // scope 可选：once（默认）| always（只对工具审批有意义）
+{ "id": "pa_915b…", "decision": "allow", "scope": "once" }   // scope 可选：once（默认）| always（只对工具审批有意义；页面动作带 always → 400）
 ```
+
+收件箱条目的 `source` 决定「能画哪些按钮」：`"tool"` 可以给「始终允许」，`"page"` 不行——页面动作的令牌一次性、且没有回合上下文，`always` 落不到任何可复用的授权上（带上就是 400）。所以 `source:"page"` 的 `resolve.allow.body` 里也不带 `scope`，缺省即 `once`；前端按 `source` 判断即可，不需要额外的布尔字段。
 
 | 状态 | 响应 | 什么时候 |
 | --- | --- | --- |
 | 200 | `{"id","source":"tool|page","decision":"allow|deny","state":"resolved"}` | 正常裁决 |
 | 400 | `{"error":"未知的 decision：maybe（可选 allow / deny）","code":"bad_request"}` | `decision` 不是 allow/deny |
+| 400 | `{"error":"页面动作的令牌是一次性的，不能 scope=always；请改用 scope=once（页面动作没有回合上下文，always 落不到任何可复用的授权上）","code":"bad_request"}` | 页面动作（`pa_`）带 `scope=always`（allow/deny 都一样）；**校验在取令牌之前，令牌不会被消费**，随后可用 `once` 正常裁决 |
 | 404 | `{"error":"待确认 … 不存在或已处理（一次性令牌可能已经用掉了）","code":"not_found"}` | id 不存在、已裁决、或被动停止收走 |
 | 410 | `{"error":"这条待确认已经过期，请让发起方重试","code":"gone"}` | 过期（页面动作 TTL 120 秒；工具审批默认 600 秒，`LUMEN_APPROVAL_TTL_SECS` 可改） |
 
-**过期语义**：过期项不再出现在收件箱里，但后端留 5 分钟「墓碑」（最多 512 条），好让裁决回 410 而不是 404——「过期」和「没这条」对用户是两件事。单条 `scope=always` 对页面动作没有意义，后端按 `once` 处理并记一条 warn（不是报错：通用前端可能无脑带上这个字段）；**批量入口**不静默降级——批次里只要含 `pa_` 又带 `always`，整批 400，让调用方明确分成两批或改用 `once`。
+**过期语义**：过期项不再出现在收件箱里，但后端留 5 分钟「墓碑」（最多 512 条），好让裁决回 410 而不是 404——「过期」和「没这条」对用户是两件事。页面动作的 `scope=always` 是**强校验**：单条与批量入口都回 400，并在取令牌之前就拒掉，所以一次误请求不会吃掉用户的待确认动作；理由不是「实现麻烦」，而是页面动作没有回合上下文，`always` 落不到任何可复用的授权上。
 
-**待确认的三个状态码别混**：`400` 是旧的页面动作 confirm 自己的「令牌没用/用过了」，`410` 是统一入口的「过期/已裁决」，`404` 是「没有这个号」。前端统一口径：`400`/`410` 都当「这条失效了」处理。
+**待确认的三个状态码别混**：`400` 是旧的页面动作 confirm 自己的「令牌没用/用过了」，`410` 是统一入口的「过期/已裁决」，`404` 是「没有这个号」。前端统一口径：`400`/`410` 都当「这条失效了」处理——**唯一的例外**是统一入口那条「页面动作的令牌是一次性的，不能 scope=always」的 400：它只否定了这次请求的 `scope`，令牌还在，用户改点「允许执行」（`once`）照样能成，所以别把行从列表里删掉，按 `error` 文案区分即可。
 
 ## 出网与代理（Network）
 

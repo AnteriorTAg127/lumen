@@ -130,7 +130,12 @@ POST /api/plugins/{id}/pages/{name}/actions/{tool}/confirm
 （`counts.tool` / `counts.page` 分开数，每项带 `expiresAt` / `remainingMs`，过期项不进 `items`），
 `POST /api/approvals/resolve` 按 id 前缀分流——`pa_` 开头回本文件这套 `resolve_page_action`，
 其它走工具审批。两条路共用一个收件箱，但裁决分支不同，所以别照抄工具审批的 `scope` 语义：
-页面动作传 `scope="always"` 只 warn 一次，仍按一次性执行。
+页面动作传 `scope="always"` → **400**，不是警告后照常执行。文案把理由说全：「页面动作的令牌是
+一次性的，不能 scope=always；请改用 scope=once（页面动作没有回合上下文，always 落不到任何可
+复用的授权上）」。这个校验在**取令牌之前**，所以被拒的请求不会消费用户待确认的动作，随后用
+`once` 仍能正常裁决（批量入口是同一语义，含 `pa_` 的批次带 `always` 也整批 400）。收件箱里页面
+条目的 `source` 是 `"page"`，前端据此不画「始终允许」按钮，`resolve.allow.body` 里也不带
+`scope`（缺省即 `once`）。
 
 窄屏（390×844）的验收也覆盖到这里：`scripts/e2e-web.mjs` 的「插件详情页 · 窄屏」组会真点页面预览、
 能力授权与台账清零，而不是只截个图。
@@ -197,4 +202,5 @@ curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:7843/api/audit?kind=too
 | --- | --- |
 | `crates/lumen-plugins/tests/page_actions.rs` | 未声明的动作被拒（含不存在的页面）；非只读动作不写 confirm 是清单错误；写了 confirm 后 `call_page_action` 仍拒绝直接执行（文案含「需要确认」）；只读动作返回 `content` + `display` |
 | `crates/lumen-api/tests/plugin_page_actions.rs` | `GET /pages` 带 `actions`/`confirm`；只读动作 200；非只读首发 202 且副作用没发生；确认后执行且审计 `allow`；取消写 `deny`；过期 410、错配 400、重放 400 |
-| `scripts/smoke.sh` | 真进程跑同一套：202 未执行、确认后执行、取消、重放（端口由 `PORT` 指定） |
+| `crates/lumen-api/tests/page_action_scope.rs` | 统一入口给 `pa_` 令牌带 `scope=always` → 400 且**令牌仍可用一次**（allow / deny / 旧端点 `always_allow` 三种写法都试）；收件箱页面条目 `source:"page"` 且 `resolve.allow.body` 不带 `scope`；批量 `always` 整批 400 后令牌照旧 |
+| `scripts/smoke.sh` | 真进程跑同一套：202 未执行、确认后执行、取消、重放（端口由 `PORT` 指定）；单条 `always` 被拒后同一令牌 `once` 仍能执行；批量 `always` 照旧 400 |
