@@ -461,6 +461,55 @@ async function seedPreset(base) {
   }
 }
 
+async function seedPreviewPreset(base) {
+  // 预览组专用播种：技能白名单与提示词模板都是「新会话上一定与 null 不同」的字段，
+  // 所以真实后端会稳定给出 ≥2 行差异；不指定 provider/model —— 那会让预设跟随会话，模型行消失。
+  const name = 'E2E 预览种子';
+  const payload = {
+    name,
+    description: 'e2e 播种：套用预设预览用',
+    systemPrompt: '你是 e2e 预览种子，回答简短。',
+    temperature: 0.5,
+    topP: 1,
+    maxTokens: 2048,
+    approval: 'ask',
+    allowedTools: [],
+    skills: ['e2e-skill', 'other-skill'],
+    memoryScope: 'session',
+    timeAwareness: true,
+    autoCompact: true,
+    promptTemplate: '预览种子模板',
+  };
+  try {
+    const list = await (await fetch(`${base}/api/presets`)).json();
+    const hit = (list.items || []).find(row => row.name === name);
+    if (hit) {
+      // 同名预设可能是上一趟跑留下的旧库：PATCH 补齐字段，保证差异行数是确定的。
+      await fetch(`${base}/api/presets/${encodeURIComponent(hit.id)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      return { id: hit.id, name: hit.name, reused: true };
+    }
+    const response = await fetch(`${base}/api/presets`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const body = await response.json().catch(() => null);
+    return {
+      id: body && body.preset ? body.preset.id : null,
+      name,
+      status: response.status,
+      ok: response.ok,
+    };
+  } catch (error) {
+    // 后端还没这条路由时（旧二进制），让断言按它自己的话红，不要把整趟跑挂掉。
+    return { error: String(error) };
+  }
+}
+
 async function seedSkill(base, name = 'e2e-skill') {
   try {
     // 技能路由只有 PUT /api/skills/{name}（没有 POST /api/skills）：同名覆盖，天然幂等。
@@ -5045,6 +5094,34 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         pick.ok ? '点的是 ' + JSON.stringify(pick.spot.name) + '（' + pick.spot.presetId + '）' : pick.detail);
       if (!pick.ok) return checks;
 
+      // 0.71.0 起点条目只开「套用预设预览」弹窗（GET .../preview 不落库），真正写会话要点「确认套用」：
+      // 所以这里先等弹窗把差异算完，再用真鼠标点确认，后面「徽标 + toast」的断言才有东西可等。
+      const previewDialog = await waitFor(`(() => {
+        const node = document.querySelector('div[role=dialog][aria-label="套用预设预览"]');
+        if (!node) return 0;
+        if (node.querySelector('.preset-preview-loading')) return 0;
+        const confirm = node.querySelector('[data-preset-confirm]');
+        return confirm ? node.querySelectorAll('[data-preset-change]').length + 1 : 0;
+      })()`, 60, 150);
+      add('点条目后出现「套用预设预览」弹窗（预览已就绪）', previewDialog > 0,
+        previewDialog ? '差异行数 ' + (previewDialog - 1) : '等不到预览弹窗');
+      if (!previewDialog) return checks;
+
+      const applyClick = await clickWithScript(cdp, `
+        const node = document.querySelector('div[role=dialog][aria-label="套用预设预览"]');
+        if (!node) return { missing: '预览弹窗不在' };
+        const button = node.querySelector('[data-preset-confirm]');
+        if (!button) return { missing: '弹窗里没有 [data-preset-confirm]' };
+        if (button.disabled) return { missing: '「确认套用」被禁用' };
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (button === hit || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点「确认套用」', applyClick.ok, applyClick.ok ? '命中确认按钮' : applyClick.detail);
+      if (!applyClick.ok) return checks;
+
       // 徽标在「会话本来就带着 meta.presetId」时导航后立刻就在，而 notice 要等套用响应 ——
       // 所以不能拿徽标当「响应到了」的信号，必须等 toast 里真的出现「套用」再断言。
       const applied = await waitFor(`(() => {
@@ -5079,6 +5156,260 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       } else {
         add('后端会话 meta.presetId 已写入', false, 'URL 里没有 ?session=，无法定位会话（请带 --cmd-session 跑）');
       }
+      return checks;
+    },
+  },
+  {
+    // 「套用预设」改成先看差异再确认：点条目 → GET .../preset/{id}/preview（**不落库**）→ 弹窗列
+    // `label` 与 `before → after` → 点「确认套用」才 POST .../preset 写会话。
+    // 组间顺序：前面的 `chat-presets` 已经往共享会话写过 meta.presetId，而清它的接口并不存在，
+    // 所以播种阶段用 POST /api/sessions 现建一条干净会话，再把它的 id 拼进 path（见运行器对函数式 path 的支持）。
+    key: 'chat-preset-preview',
+    path: seed => chatPathFor(seed && seed.sessionId ? seed.sessionId : ''),
+    title: '聊天页 · 套用预设预览',
+    timeout: 25000,
+    before: async ({ base }) => {
+      const preset = await seedPreviewPreset(base);
+      try {
+        const response = await fetch(`${base}/api/sessions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        const body = await response.json().catch(() => null);
+        return { ...preset, sessionId: (body && body.id) || '', sessionStatus: response.status, sessionOk: response.ok };
+      } catch (error) {
+        // 旧二进制没这条路由时，让断言按「URL 里没有 ?session=」红，不要把整趟跑挂掉。
+        return { ...preset, sessionId: '', sessionError: String(error) };
+      }
+    },
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const button = document.querySelector('.preset-trigger');
+      add('会话头有「套用预设」按钮且可用',
+        !!button && !button.disabled,
+        button ? 'disabled=' + button.disabled : '没有 .preset-trigger');
+      add('URL 钉在本组新会话上', !!new URLSearchParams(location.search).get('session'),
+        location.search || '（没有 ?session=）');
+      return { checks };
+    })()`,
+    after: async ({ cdp, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const waitFor = async (script, tries = 40, gap = 150) => {
+        for (let attempt = 0; attempt < tries; attempt += 1) {
+          const value = await evaluate(cdp, script);
+          if (value) return value;
+          await sleep(gap);
+        }
+        return 0;
+      };
+      const escape = async () => {
+        for (const phase of ['rawKeyDown', 'keyUp']) {
+          await cdp.send('Input.dispatchKeyEvent', { type: phase, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+        }
+      };
+      // 会话上的真值：徽标只是投影，预览有没有落库只有 GET /api/sessions/{id} 说了算。
+      const readMeta = async sessionId => {
+        const response = await fetch(keys.base + '/api/sessions/' + encodeURIComponent(sessionId));
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const body = await response.json();
+        const meta = body && body.meta && typeof body.meta === 'object' && !Array.isArray(body.meta) ? body.meta : {};
+        return { presetId: typeof meta.presetId === 'string' ? meta.presetId : '', skills: Array.isArray(meta.skills) ? meta.skills : [] };
+      };
+      const presetId = seed && seed.id ? String(seed.id) : '';
+      add('播种：预设与干净会话都就位', !!presetId && !!seed && !!seed.sessionId,
+        presetId ? '预设 ' + presetId + ' · 会话 ' + JSON.stringify(seed.sessionId) : JSON.stringify(seed || {}));
+      const sessionId = await evaluate(cdp, "new URLSearchParams(location.search).get('session') || ''");
+      if (!sessionId) {
+        add('能定位本组会话', false, 'URL 里没有 ?session=，无法验证后端是否被预览写脏');
+        return checks;
+      }
+      let baseline;
+      try {
+        baseline = await readMeta(sessionId);
+        add('预览前会话没有 presetId', !baseline.presetId, 'meta.presetId=' + JSON.stringify(baseline.presetId));
+      } catch (error) {
+        add('预览前会话没有 presetId', false, '读取会话失败：' + error.message);
+        baseline = { presetId: '__unknown__' };
+      }
+
+      const opened = await clickWithScript(cdp, `
+        const button = document.querySelector('.preset-trigger');
+        if (!button) return { missing: '没有 .preset-trigger' };
+        if (button.disabled) return { missing: '「套用预设」按钮被禁用' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点开「套用预设」浮层', opened.ok, opened.ok ? '命中按钮' : opened.detail);
+      if (!opened.ok) return checks;
+
+      const listed = await waitFor(`(() => {
+        const menu = document.querySelector('.preset-menu');
+        return menu ? menu.querySelectorAll('.preset-option').length : 0;
+      })()`);
+      if (!listed) {
+        add('浮层列出预设条目', false, '没有 .preset-option（后端 /api/presets 未落地时就会这样）');
+        return checks;
+      }
+      add('浮层列出预设条目', true, listed + ' 条');
+
+      // 真鼠标点「播种出来的那一条」，别碰别的预设：断言里的 presetId 就是它。
+      const pick = await clickWithScript(cdp, `
+        const menu = document.querySelector('.preset-menu');
+        if (!menu) return { missing: '浮层不在' };
+        const option = menu.querySelector('.preset-option[data-preset-id=' + ${JSON.stringify(JSON.stringify(presetId))} + ']');
+        if (!option) return { missing: '浮层里没有 data-preset-id=' + ${JSON.stringify(presetId)} };
+        const rect = option.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (option === hit || option.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点一条预设', pick.ok, pick.ok ? '点了 data-preset-id=' + presetId : pick.detail);
+      if (!pick.ok) return checks;
+
+      // 弹窗先出「正在算差异…」，等它消失才算预览到手；rows/text 一起取，避免多次 evaluate 之间状态漂移。
+      const dialog = await waitFor(`(() => {
+        const node = document.querySelector('div[role=dialog][aria-label="套用预设预览"]');
+        if (!node) return 0;
+        const loading = node.querySelector('.preset-preview-loading');
+        if (loading) return 0;
+        const rows = [...node.querySelectorAll('[data-preset-change]')];
+        return {
+          rows: rows.length,
+          fields: rows.map(row => row.getAttribute('data-preset-change') || ''),
+          text: (node.textContent || '').replace(/\\s+/g, ' ').trim(),
+          error: node.querySelector('.preset-preview-error') ? (node.querySelector('.preset-preview-error').textContent || '').trim() : '',
+          confirm: !!node.querySelector('[data-preset-confirm]'),
+          labels: rows.map(row => (row.querySelector('.preset-preview-field') ? row.querySelector('.preset-preview-field').textContent : '') || ''),
+        };
+      })()`, 60, 150);
+      add('点条目后出现 [role=dialog][aria-label="套用预设预览"]', !!dialog, dialog ? '已出现' : '等不到预览弹窗');
+      if (!dialog) {
+        add('弹窗内列出至少 1 行 [data-preset-change]', false, '弹窗没出现');
+        return checks;
+      }
+      add('弹窗内列出至少 1 行 [data-preset-change]', dialog.rows >= 1,
+        dialog.rows + ' 行 · ' + JSON.stringify(dialog.fields));
+      add('弹窗文案含「将套用」或「会改」',
+        dialog.text.includes('将套用') || dialog.text.includes('会改'),
+        dialog.error ? '弹窗报错：' + dialog.error : JSON.stringify(dialog.text.slice(0, 160)));
+      // 只钉「人设 + 技能白名单」：真实后端上预设不指定模型/供应商时模型跟随会话，
+      // preview 会如实给出 0 行模型差异，硬钉「模型」行会变成一条伪红的断言。
+      add('差异覆盖 人设与技能白名单两类',
+        ['personaId', 'skills'].every(field => dialog.fields.includes(field)),
+        JSON.stringify(dialog.fields));
+      add('弹窗底部有「确认套用」', dialog.confirm, dialog.confirm ? '有 [data-preset-confirm]' : '没有确认按钮');
+
+      // 预览不落库：此时后端会话必须还是原来的样子。
+      try {
+        const during = await readMeta(sessionId);
+        add('预览阶段后端会话未被写入',
+          during.presetId === baseline.presetId,
+          'meta.presetId=' + JSON.stringify(during.presetId) + ' · 预览前 ' + JSON.stringify(baseline.presetId));
+      } catch (error) {
+        add('预览阶段后端会话未被写入', false, '读取会话失败：' + error.message);
+      }
+
+      // 确认才真写：真鼠标点 [data-preset-confirm]。
+      const confirm = await clickWithScript(cdp, `
+        const node = document.querySelector('div[role=dialog][aria-label="套用预设预览"]');
+        if (!node) return { missing: '弹窗不在' };
+        const button = node.querySelector('[data-preset-confirm]');
+        if (!button) return { missing: '弹窗里没有 [data-preset-confirm]' };
+        if (button.disabled) return { missing: '「确认套用」被禁用：' + JSON.stringify((button.textContent || '').trim()) };
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (button === hit || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点「确认套用」', confirm.ok, confirm.ok ? '命中确认按钮' : confirm.detail);
+      if (!confirm.ok) return checks;
+
+      const applied = await waitFor(`(() => {
+        const node = document.querySelector('div[role=dialog][aria-label="套用预设预览"]');
+        const badge = document.querySelector('.convo-preset-badge');
+        if (node || !badge) return 0;
+        const toast = document.querySelector('.toast');
+        return {
+          id: badge.getAttribute('data-preset-id') || '',
+          text: (badge.textContent || '').replace(/\\s+/g, ' ').trim(),
+          toast: toast ? (toast.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+        };
+      })()`, 60, 150);
+      add('确认后弹窗关闭', !!applied, applied ? '弹窗已关' : '弹窗还在（套用可能失败，弹窗内会显示错误）');
+      add('会话头出现 .convo-preset-badge 且指向该预设',
+        !!applied && applied.id === presetId,
+        applied ? 'data-preset-id=' + JSON.stringify(applied.id) + ' · 文案=' + JSON.stringify(applied.text) : '没有徽标');
+      add('套用后出现 notice 提示（.toast）', !!applied && applied.toast.includes('套用'),
+        applied ? JSON.stringify(applied.toast) : '没有 .toast');
+      try {
+        const after = await readMeta(sessionId);
+        add('确认后后端会话 meta.presetId 等于该预设', after.presetId === presetId,
+          'meta.presetId=' + JSON.stringify(after.presetId) + ' · 期望 ' + JSON.stringify(presetId));
+      } catch (error) {
+        add('确认后后端会话 meta.presetId 等于该预设', false, '读取会话失败：' + error.message);
+      }
+
+      // 第二遍：改动已生效，预览应该报「和当前会话一致」或干脆没有差异行。
+      const again = await clickWithScript(cdp, `
+        const button = document.querySelector('.preset-trigger');
+        if (!button) return { missing: '没有 .preset-trigger' };
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      if (!again.ok) {
+        add('第二遍：重开浮层并再点同一条预设', false, again.detail);
+        return checks;
+      }
+      const relisted = await waitFor(`(() => {
+        const menu = document.querySelector('.preset-menu');
+        return menu ? menu.querySelectorAll('.preset-option').length : 0;
+      })()`, 20, 100);
+      const secondPick = relisted ? await clickWithScript(cdp, `
+        const option = document.querySelector('.preset-menu .preset-option[data-preset-id=' + ${JSON.stringify(JSON.stringify(presetId))} + ']');
+        if (!option) return { missing: '浮层里没有该预设' };
+        const rect = option.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (option === hit || option.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`) : { ok: false, detail: '浮层没列出条目' };
+      add('第二遍：重开浮层并再点同一条预设', secondPick.ok, secondPick.ok ? '已点' : secondPick.detail);
+      if (!secondPick.ok) return checks;
+
+      const same = await waitFor(`(() => {
+        const node = document.querySelector('div[role=dialog][aria-label="套用预设预览"]');
+        if (!node) return 0;
+        if (node.querySelector('.preset-preview-loading')) return 0;
+        const rows = node.querySelectorAll('[data-preset-change]').length;
+        const empty = node.querySelector('[data-preset-empty]');
+        const text = (node.textContent || '').replace(/\\s+/g, ' ').trim();
+        return { rows, text, empty: empty ? (empty.textContent || '').trim() : '' };
+      })()`, 40, 150);
+      add('第二遍：改动已生效时显示「和当前会话一致」或差异为空',
+        !!same && (same.rows === 0 || same.empty.includes('和当前会话一致') || same.text.includes('和当前会话一致')),
+        same ? '行数=' + same.rows + ' · ' + JSON.stringify(same.empty || same.text.slice(0, 120)) : '第二个弹窗没出现');
+
+      // 收尾：Escape 关弹窗，焦点回到「套用预设」按钮。
+      await escape();
+      const closed = await waitFor(`(() => {
+        if (document.querySelector('div[role=dialog][aria-label="套用预设预览"]')) return 0;
+        const trigger = document.querySelector('.preset-trigger');
+        return trigger ? { focused: document.activeElement === trigger } : { focused: false };
+      })()`, 30, 100);
+      add('Escape 关闭预览弹窗且焦点回到「套用预设」', !!closed && closed.focused,
+        closed ? '弹窗已关 · 焦点回按钮=' + closed.focused : '弹窗还在');
       return checks;
     },
   },
@@ -5297,7 +5628,21 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     path: chatPathFor(keys.cmdSession),
     title: '聊天页 · 新建会话选预设',
     timeout: 25000,
-    before: ({ base }) => seedPreset(base),
+    // 记下「创建之前有哪些会话」：这一组只该多出一条，靠集合差才能确定「刚建的那一条」，
+    // 用 localStorage / ?session= 都会拿到别的组留下的会话。
+    before: async ({ base }) => {
+      const preset = await seedPreset(base);
+      let knownIds = [];
+      try {
+        const response = await fetch(`${base}/api/sessions`);
+        const body = await response.json();
+        const rows = Array.isArray(body) ? body : (body && Array.isArray(body.items) ? body.items : []);
+        knownIds = rows.map(row => (row && row.id ? String(row.id) : '')).filter(Boolean);
+      } catch (error) {
+        knownIds = [];
+      }
+      return { ...preset, knownIds };
+    },
     expression: `(() => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
@@ -5307,7 +5652,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('打开前没有新建浮层', !document.querySelector('[role=dialog][aria-label="新建会话"]'));
       return { checks };
     })()`,
-    after: async ({ cdp }) => {
+    after: async ({ cdp, seed }) => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
       const waitFor = async (script, tries = 40, gap = 150) => {
@@ -5441,20 +5786,28 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('徽标的 data-preset-id 非空', !!result && !!result.id, result ? 'data-preset-id=' + JSON.stringify(result.id) : '没有徽标');
 
       // ④ 徽标只是投影：后端会话上的 meta.presetId 才是证据。
-      let sessionId = await evaluate(cdp, "new URLSearchParams(location.search).get('session') || localStorage.getItem('lumen_session') || ''");
-      if (!sessionId) {
-        try {
-          const response = await fetch(keys.base + '/api/sessions');
-          const body = await response.json();
-          const rows = Array.isArray(body) ? body : (body && Array.isArray(body.items) ? body.items : []);
-          const found = rows.find(row => row && row.meta && row.meta.presetId);
-          sessionId = found && found.id ? found.id : '';
-        } catch {
-          sessionId = '';
-        }
+      // 只认「这一组刚建出来的那一条」：集合差 + 预设 id 双重过滤。别的组留下的会话即使
+      // 带 presetId 也不能算，否则断言会在错的会话上比对的错的值（曾经就这么红过）。
+      let sessionId = '';
+      let diffNote = '';
+      try {
+        const response = await fetch(keys.base + '/api/sessions');
+        const body = await response.json();
+        const rows = Array.isArray(body) ? body : (body && Array.isArray(body.items) ? body.items : []);
+        const known = Array.isArray(seed && seed.knownIds) ? seed.knownIds : [];
+        const fresh = rows.filter(row => row && row.id && !known.includes(String(row.id)));
+        const hit = fresh.find(row => row.meta && typeof row.meta === 'object' && row.meta.presetId === picked.value)
+          || (fresh.length === 1 ? fresh[0] : null);
+        sessionId = hit ? String(hit.id) : '';
+        diffNote = `列表 ${rows.length} 条 · 创建前 ${known.length} 条 · 新增 ${fresh.length} 条`
+          + ` · 带该预设的新增 ${fresh.filter(row => row.meta && row.meta.presetId === picked.value).length} 条`
+          + ` · 新增 id ${JSON.stringify(fresh.map(row => row.id))}`;
+      } catch (error) {
+        sessionId = '';
+        diffNote = '读会话列表失败：' + error.message;
       }
       if (!sessionId) {
-        add('后端会话 meta.presetId 非空', false, '定位不到刚建的会话（URL 无 ?session=，列表里也没有带 presetId 的行）');
+        add('后端会话 meta.presetId 非空', false, '定位不到刚建的会话（' + (diffNote || '列表里没有新增会话') + '）');
         return checks;
       }
       try {
@@ -5838,8 +6191,6 @@ async function main() {
     for (const page of pageChecks(providerName, args.marketRepo, upgradeFixture,
       { trusted: args.trustedKey, foreign: args.foreignKey, base: args.base, cmdSession: args.cmdSession,
         marketUrl: args.marketUrl, pagePlugin: args.pagePlugin, warnPlugin: args.warnPlugin, traceSession })) {
-      const target = page.url ?? page.path;
-      say(`${target} · ${page.title}`);
       const errors = [];
       const seen = new Set();
       const record = line => { if (!seen.has(line)) { seen.add(line); errors.push(line); } };
@@ -5853,6 +6204,10 @@ async function main() {
           seed = { ok: false, detail: `播种失败：${error.message}` };
         }
       }
+      // 页面组可以让 path 依赖播种结果（当前案：`chat-preset-preview` 先 POST /api/sessions 建一条干净会话，
+      // 再把它钉进 `?session=`，因为 chat-presets 已经把 presetId 写进共享会话、且没有清它的接口）。
+      const target = page.url ?? (typeof page.path === 'function' ? page.path(seed) : page.path);
+      say(`${target} · ${page.title}`);
       const { cdp, targetId } = await openPage(browser.port, `${args.base}${target}`);
       try {
         cdp.on('Runtime.exceptionThrown', params => {

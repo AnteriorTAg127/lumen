@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetDownload, PresetExport, PresetImport, PresetImported, PresetInput, PresetList, PresetSaved, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, SkillListResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetImport, PresetImported, PresetInput, PresetList, PresetPreview, PresetSaved, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, SkillListResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -217,6 +217,46 @@ function applyPresetMock(sessionId: string, presetId: string): PresetApplied {
   db.sessions = db.sessions.map(item => item.id === session.id ? session : item);
   persist('sessions', db.sessions);
   return clone({ session: sessionSnapshot(session), persona, notice: `已套用预设「${preset.name}」` });
+}
+/**
+ * 预览套用：只算差异，**不动 `db`** —— 与后端 `GET /api/sessions/{id}/preset/{presetId}/preview` 同一个语义。
+ * 逐条给出 人设 / 模型 / 技能白名单 的 `before → after`，会话本来就等于这套配置时 `changes` 为空。
+ */
+function previewPresetMock(sessionId: string, presetId: string): PresetPreview {
+  const session = requireSession(sessionId);
+  const preset = find(presetRows, presetId, '预设');
+  const meta = session.meta && typeof session.meta === 'object' && !Array.isArray(session.meta)
+    ? session.meta as Record<string, Json> : {};
+  const currentSkills = Array.isArray(meta.skills) ? (meta.skills as Json[]).map(String) : [];
+  // 套用会落到会话上的值，必须和 applyPresetMock 里的赋值完全一致，否则预览和结果会打架。
+  const personaId = `persona_${preset.id}`;
+  const afterProvider = preset.providerId || session.providerId;
+  const afterModel = preset.modelId || session.modelId;
+  const afterSkills = [...(preset.skills ?? [])];
+  const modelText = (providerId: string | null | undefined, modelId: string | null | undefined) =>
+    providerId && modelId ? `${providerId}/${modelId}` : modelId ?? providerId ?? null;
+  const sameSkills = currentSkills.length === afterSkills.length
+    && [...currentSkills].sort().every((name, index) => name === [...afterSkills].sort()[index]);
+  const changes: PresetChange[] = [];
+  const applied: string[] = [];
+  if (session.personaId !== personaId) {
+    changes.push({ field: 'personaId', label: '人设', before: session.personaId ?? null, after: personaId });
+    applied.push('人设');
+  }
+  const beforeModel = modelText(session.providerId, session.modelId);
+  const nextModel = modelText(afterProvider, afterModel);
+  if (beforeModel !== nextModel) {
+    changes.push({ field: 'modelId', label: '模型', before: beforeModel, after: nextModel });
+    applied.push(`模型 ${nextModel ?? '跟随会话'}`);
+  }
+  if (!sameSkills) {
+    changes.push({ field: 'skills', label: '技能白名单', before: currentSkills, after: afterSkills });
+    applied.push(`技能白名单 ${afterSkills.length} 项`);
+  }
+  const notice = applied.length
+    ? `将套用「${preset.name}」：${applied.join('、')}`
+    : `将套用「${preset.name}」：和当前会话一致，不会改动任何东西`;
+  return clone({ notice, applied, changes, persona: { id: personaId, name: preset.name } });
 }
 /** 「原名 副本」「原名 副本 2」…：和契约同一套命名；名字上限 40 字符，先收窄词干再加后缀。 */
 function copyName(name: string): string {
@@ -1028,6 +1068,7 @@ export const mock = {
     presetRows = presetRows.filter(item => item.id !== id);
     return deleted(id);
   },
+  previewPreset: (sessionId: string, presetId: string) => previewPresetMock(sessionId, presetId),
   applyPreset: (sessionId: string, presetId: string) => applyPresetMock(sessionId, presetId),
   duplicatePreset: (id: string) => duplicatePresetMock(id),
   exportPreset: (id: string) => exportPresetMock(id),

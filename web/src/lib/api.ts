@@ -10,7 +10,7 @@ import type { PluginBundle, PluginImportReport,
   NetworkProbe, NetworkStatus,
   InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, ScheduledCheckReport, UpgradePlan, UpgradePlanApplyReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogLevelCounts, PluginLogList, PluginLogOptions, PluginLogPage, PluginLogSessionsView, PluginLogTally, AggregateLogEntry, AggregateLogOptions, AggregateLogPage, LogExportFormat, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
   Provider, ProviderKind,
-  AgentPreset, PresetApplied, PresetDownload, PresetImport, PresetImported, PresetInput, PresetList, PresetSaved,
+  AgentPreset, PresetApplied, PresetDownload, PresetPreview, PresetImport, PresetImported, PresetInput, PresetList, PresetSaved,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
   StatsReport, ToolCallInput,
@@ -376,6 +376,14 @@ export const api = {
   createPreset: (input: PresetInput) => via(() => post<PresetSaved>('/presets', input), () => mock.createPreset(input)),
   updatePreset: (id: string, input: PresetInput) => via(() => patch<PresetSaved>(presetRoute(id), input), () => mock.updatePreset(id, input)),
   deletePreset: (id: string) => via(() => del<Deleted>(presetRoute(id)), () => mock.deletePreset(id)),
+  /**
+   * 只算差异、不落库：弹窗拿它渲染 `before → after`，用户点「确认套用」才走 `applyPreset`
+   * （`POST /api/sessions/{id}/preset`）。失败时弹窗内显示错误，不写会话。
+   */
+  previewPreset: (sessionId: string, presetId: string) => via(
+    () => get<PresetPreview>(`${sessionRoute(sessionId)}/preset/${segment(presetId)}/preview`),
+    () => mock.previewPreset(sessionId, presetId),
+  ),
   applyPreset: (sessionId: string, presetId: string) => via(
     () => post<PresetApplied>(`${sessionRoute(sessionId)}/preset`, { presetId }),
     () => mock.applyPreset(sessionId, presetId),

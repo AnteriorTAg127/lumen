@@ -96,6 +96,29 @@ export interface AgentPreset {
 export interface PresetList { items: AgentPreset[]; count: number }
 export interface PresetSaved { preset: AgentPreset; notice: string }
 export interface PresetApplied { session: Session; persona: Persona; notice: string }
+/**
+ * 预览里的一行差异：`before → after`。
+ * 值可能是 id、名字、技能数组，字段被清空时是 `null`；空数组表示「不限技能」。
+ */
+export type PresetChangeValue = string | string[] | number | null;
+export interface PresetChange {
+  /** 会话/预设上的字段名，例如 `personaId`、`modelId`、`skills`。 */
+  field: string;
+  /** 给人看的中文名字，例如「人设」。 */
+  label: string;
+  before: PresetChangeValue;
+  after: PresetChangeValue;
+}
+/**
+ * 预设预览：只算差异、不落库。`applied` 是这次真正会变的项，`changes` 是逐条 `before → after`，
+ * `persona` 是套用后会生效的人设（名字给弹窗标题用，可能缺省）。
+ */
+export interface PresetPreview {
+  notice: string;
+  applied: string[];
+  changes: PresetChange[];
+  persona?: { id: string; name: string };
+}
 export type PresetInput = Partial<Omit<AgentPreset, 'id' | 'createdAt' | 'updatedAt'>>;
 /** 导出文件体：`GET /api/presets/{id}/export` 原样返回这份 JSON（文件名走 content-disposition）。 */
 export interface PresetExport { format: 'lumen-preset/1'; exportedAt: IsoUtc; preset: AgentPreset }

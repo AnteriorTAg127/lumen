@@ -803,7 +803,8 @@ CMD_SID=$(curl -fsS -X POST "$BASE/sessions" -H 'content-type: application/json'
 printf '\n\033[1m播种：通过 %d 项，失败 %d 项\033[0m\n' "$PASS" "$FAIL"
 
 # ---------- 浏览器 ----------
-say "真实浏览器：三十六个页面"
+PAGES=$(grep -cE "^    key: '" "$ROOT/scripts/e2e-web.mjs")
+say "真实浏览器：$PAGES 个页面组"
 CHROME_ARGS=(--base "$BASE_URL" --out "$OUT" --market-repo "$MARKET_REPO" --market-url "$MARKET_URL"
   --trusted-key "$MARKET_PUB" --foreign-key "$FOREIGN_PUB" --cmd-session "$CMD_SID"
   --page-plugin pagedemo --warn-plugin warndemo)

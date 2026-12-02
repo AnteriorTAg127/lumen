@@ -3,13 +3,14 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Inspector } from '../components/Inspector';
 import { MessageView, type MessageTool } from '../components/MessageView';
 import { Modal } from '../components/Modal';
+import { PresetPreviewDialog } from '../components/PresetPreviewDialog';
 import { Welcome } from '../components/Welcome';
 import { api } from '../lib/api';
 import { onDraft } from '../lib/composer';
 import { formatBytes, MAX_IMAGES_PER_MESSAGE, readImageFile, type LoadedImage } from '../lib/image';
 import { useShortcuts } from '../lib/shortcuts';
 import { canRecognize, recognize, type SpeechHandle } from '../lib/speech';
-import type { AgentPreset, AppSettings, ApprovalMode, ChatBody, ContentPartInput, Message, ModelRow, Persona, PluginCommandInfo, Session, SkillSummary } from '../lib/types';
+import type { AgentPreset, AppSettings, ApprovalMode, ChatBody, ContentPartInput, Message, ModelRow, Persona, PluginCommandInfo, PresetPreview, Session, SkillSummary } from '../lib/types';
 import { errorText, type ApprovalsSync, type ChatController, type LiveTool, type TurnDiagnostic } from '../store/useChat';
 
 const modes: { id: ApprovalMode; name: string }[] = [{ id: 'auto', name: '自动' }, { id: 'ask', name: '询问审批' }, { id: 'read_only', name: '只读' }];
@@ -125,6 +126,14 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const [presetOpen, setPresetOpen] = useState(false);
   const [presetBusy, setPresetBusy] = useState(false);
   const presetBox = useRef<HTMLDivElement>(null);
+  const presetTrigger = useRef<HTMLButtonElement>(null);
+  // 套用前先看差异：target = 弹窗开着（还没写会话），preview 是后端算出的 changes；
+  // loadError（预览失败）与 applyError（确认后失败）分开记，前者只留「关闭」。
+  const [previewTarget, setPreviewTarget] = useState<AgentPreset>();
+  const [preview, setPreview] = useState<PresetPreview>();
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewLoadError, setPreviewLoadError] = useState('');
+  const [previewApplyError, setPreviewApplyError] = useState('');
   // 会话技能白名单：只管本会话（`session.meta.skills`）；套用预设会重写它，前端只如实刷新。
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [skillItems, setSkillItems] = useState<SkillSummary[]>([]);
@@ -223,6 +232,13 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     document.addEventListener('mousedown', onDown, true);
     return () => { window.removeEventListener('keydown', onKey, true); document.removeEventListener('mousedown', onDown, true); };
   }, [presetOpen]);
+  // 切会话就把预览收掉：差异是相对上一个会话算的，留着只会误导。
+  useEffect(() => {
+    setPreviewTarget(undefined);
+    setPreview(undefined);
+    setPreviewLoadError('');
+    setPreviewApplyError('');
+  }, [id]);
   // 技能白名单浮层：同一套「Escape / 点空白收起」的规矩，收起时把焦点还给触发按钮。
   useEffect(() => {
     if (!skillsOpen) return;
@@ -414,19 +430,53 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     } catch (cause) { setSkillError(errorText(cause)); }
     finally { setSkillBusy(false); }
   };
-  /** 套用预设：后端把预设落成人设并写回会话，这里只把返回的 session 交给上层（和改人设/改模型同一条路）。 */
-  const applyPreset = async (item: AgentPreset) => {
-    if (!id || presetBusy) return;
+  /**
+   * 点预设项：先向 `GET .../preset/{id}/preview` 要差异（**不落库**），拿到后才让用户确认；
+   * 菜单立刻收起，弹窗接棒，避免两层面板叠着。
+   */
+  const openPreview = async (item: AgentPreset) => {
+    if (!id) return;
+    setPresetOpen(false);
+    setPreviewTarget(item);
+    setPreview(undefined);
+    setPreviewLoadError('');
+    setPreviewApplyError('');
+    setPresetError('');
+    setPreviewLoading(true);
+    try { setPreview(await api.previewPreset(id, item.id)); }
+    catch (cause) { setPreviewLoadError(errorText(cause)); }
+    finally { setPreviewLoading(false); }
+  };
+  /** 关弹窗并把焦点交回「套用预设」按钮：菜单项已经随浮层卸载，只能回到触发按钮。 */
+  // 焦点还给触发按钮：rAF 会和弹窗卸载时的「还焦点」抢，改成「渲染后再还」，
+  // 由下面那个 effect 统一做，且只在真的关开过一次时才抢（不在普通重渲染里偷焦点）。
+  const restoreFocus = useRef(false);
+  const closePreview = useCallback(() => {
+    if (presetBusy) return;
+    restoreFocus.current = true;
+    setPreviewTarget(undefined);
+  }, [presetBusy]);
+  useEffect(() => {
+    if (previewTarget || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    presetTrigger.current?.focus();
+  }, [previewTarget]);
+  /** 确认套用：这里才真正写会话（`POST .../preset`），成功后关弹窗 + 刷新会话 + 冒一条提示。 */
+  const confirmPreset = async () => {
+    if (!id || !previewTarget || presetBusy) return;
+    const item = previewTarget;
     setPresetBusy(true);
+    setPreviewApplyError('');
     try {
       const result = await api.applyPreset(id, item.id);
       onSession(result.session);
       setPersonaOverride(result.session.personaId ?? '');
       setModelOverride('');
       setPresetError('');
-      setPresetOpen(false);
+      restoreFocus.current = true;
+      setPreviewTarget(undefined);
       onNotice(result.notice || `已套用预设「${item.name}」`);
-    } catch (cause) { setPresetError(errorText(cause)); }
+    } catch (cause) { setPreviewApplyError(errorText(cause)); }
     finally { setPresetBusy(false); }
   };
   const persist = async (input: { providerId?: string; modelId?: string; personaId?: string }) => {
@@ -536,9 +586,9 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
       onDrop={event => { event.preventDefault(); setDragging(false); void attachFiles(Array.from(event.dataTransfer.files)); }}>
       <div className="conversation-bar"><div><span className="section-index"><Layers3 size={15}/></span><strong>对话</strong><span className="muted convo-slash">/</span><span className="muted convo-title">{session?.title ?? '新对话'}</span>{presetId && <span className="convo-preset-badge" data-preset-id={presetId} aria-label={`当前预设 ${presetLabel}`} title={presetTitle}>预设 · {presetLabel}</span>}<span className="muted approval-sync" data-mode={chat.approvalsSync} title={syncTitle[chat.approvalsSync]}>{syncLabel[chat.approvalsSync]}</span></div><div className="conversation-options">
         <div className="preset-menu-wrap" ref={presetBox}>
-          <button type="button" className="button secondary preset-trigger" aria-haspopup="menu" aria-expanded={presetOpen} aria-label="套用预设" disabled={!id || pending} title="把一套人格、模型与工具白名单套到这个会话" onClick={() => { setPresetOpen(open => !open); if (!presetOpen) void loadPresets(); }}><Sparkles size={14}/> 套用预设</button>
+          <button ref={presetTrigger} type="button" className="button secondary preset-trigger" aria-haspopup="menu" aria-expanded={presetOpen} aria-label="套用预设" disabled={!id || pending} title="把一套人格、模型与工具白名单套到这个会话" onClick={() => { setPresetOpen(open => !open); if (!presetOpen) void loadPresets(); }}><Sparkles size={14}/> 套用预设</button>
           {presetOpen && <div className="preset-menu" role="menu" aria-label="会话预设">
-            {presets.map(item => <button key={item.id} type="button" role="menuitem" className="preset-option" data-preset-id={item.id} disabled={presetBusy} onClick={() => void applyPreset(item)}>
+            {presets.map(item => <button key={item.id} type="button" role="menuitem" className="preset-option" data-preset-id={item.id} disabled={presetBusy} onClick={() => void openPreview(item)}>
               <strong>{item.name}</strong><small>{item.providerId ? (item.modelId ? `${item.providerId}/${item.modelId}` : item.providerId) : '跟随会话'}{` · 温度 ${item.temperature}`}{item.allowedTools.length ? ` · 工具 ${item.allowedTools.length} 个` : ' · 工具不限制'}</small>
             </button>)}
             {presetError && <p className="preset-menu-empty error-label" role="alert">{presetError}</p>}
@@ -653,5 +703,6 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     </section>
     {right && <><button className="drawer-backdrop right-backdrop" aria-label="关闭检查器" onClick={() => onRight(false)}/><Inspector sessionId={id} context={chat.context} usage={chat.usage} tools={chat.tools} streaming={chat.streaming || chat.recovering} contextRevision={chat.contextRevision} traceRevision={chat.traceRevision} traceSelection={traceSelection} onSelectTrace={selectTrace} onClose={() => onRight(false)} onContextChange={context => { if (id) chat.setContext(id, context); }} onRefreshMessages={async () => { if (id) await chat.refreshMessages(id); }} onJumpToMessage={seq => { jump(seq); }}/></>}
     {confirm && !approvalOpen && <Modal title={confirm.action === 'remove' ? '删除消息' : '重新生成回复'} onClose={() => { if (!removing) { setConfirm(undefined); setError(''); } }} onEnter={() => void confirmAction()}><p className="muted">{confirm.action === 'remove' ? '该消息及其后的全部消息将被删除。' : '从这条回复重新生成会替换后续对话。'}</p>{error && <p className="error-label" role="alert">{error}</p>}<div className="modal-actions"><button data-focus className="button secondary" type="button" disabled={removing} onClick={() => { setConfirm(undefined); setError(''); }}>取消</button><button className={`button ${confirm.action === 'remove' ? 'danger' : 'primary'}`} type="button" disabled={removing || blocked} onClick={() => void confirmAction()}>{confirm.action === 'remove' ? '删除' : '重新生成'}</button></div></Modal>}
+    {previewTarget && <PresetPreviewDialog target={previewTarget} data={preview} loading={previewLoading} loadError={previewLoadError} applyError={previewApplyError} busy={presetBusy} onClose={closePreview} onConfirm={() => void confirmPreset()}/>}
   </div>;
 }
