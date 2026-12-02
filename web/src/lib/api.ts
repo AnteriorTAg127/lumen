@@ -10,7 +10,7 @@ import type { PluginBundle, PluginImportReport,
   NetworkProbe, NetworkStatus,
   InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, ScheduledCheckReport, UpgradePlan, UpgradePlanApplyReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogLevelCounts, PluginLogList, PluginLogOptions, PluginLogPage, PluginLogSessionsView, PluginLogTally, AggregateLogEntry, AggregateLogOptions, AggregateLogPage, LogExportFormat, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
   Provider, ProviderKind,
-  AgentPreset, PresetApplied, PresetDownload, PresetPreview, PresetImport, PresetImported, PresetInput, PresetList, PresetSaved,
+  AgentPreset, PresetApplied, PresetDownload, PresetPreview, PresetImport, PresetImported, PresetInput, PresetList, PresetSaved, PresetUndo,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
   StatsReport, ToolCallInput,
@@ -387,6 +387,14 @@ export const api = {
   applyPreset: (sessionId: string, presetId: string) => via(
     () => post<PresetApplied>(`${sessionRoute(sessionId)}/preset`, { presetId }),
     () => mock.applyPreset(sessionId, presetId),
+  ),
+  /**
+   * 撤销上次套用：只回退一步（`meta.presetUndo` 记的是最近那次套用前的快照）。
+   * 套用之后手改过同一批字段会被后端判冲突（409），前端如实顯示原文。
+   */
+  undoPreset: (sessionId: string) => via(
+    () => post<PresetUndo>(`${sessionRoute(sessionId)}/preset/undo`),
+    () => mock.undoPreset(sessionId),
   ),
   /** 复制：后端生成「原名 副本」「原名 副本 2」…，前端只把新行插进列表。 */
   duplicatePreset: (id: string) => via(
@@ -772,6 +780,7 @@ export function aggregateLogsExportUrl(format: LogExportFormat, options: Aggrega
     plugin: options.plugins?.length ? options.plugins.join(',') : undefined,
     limit: options.limit,
     search: options.search,
+    session: options.session,
   })}`;
 }
 

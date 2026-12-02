@@ -134,6 +134,8 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewLoadError, setPreviewLoadError] = useState('');
   const [previewApplyError, setPreviewApplyError] = useState('');
+  // 撤销上次套用：只回退一步，按钮只在会话真的带 `meta.presetUndo` 时出现。
+  const [undoBusy, setUndoBusy] = useState(false);
   // 会话技能白名单：只管本会话（`session.meta.skills`）；套用预设会重写它，前端只如实刷新。
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [skillItems, setSkillItems] = useState<SkillSummary[]>([]);
@@ -402,6 +404,10 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     ? presetMeta.skills.filter((name): name is string => typeof name === 'string' && !!name.trim())
     : [];
   const presetTitle = `当前会话套用了预设「${presetLabel}」 · ${presetSkills.length ? `技能 ${presetSkills.length} 项` : '技能不限'}`;
+  // 只有真的留了底才给撤销按钮：旧会话/被手改过的会话可能没有这条快照。
+  const undoable = !!presetMeta.presetUndo && typeof presetMeta.presetUndo === 'object';
+  const undoPresetName = undoable && typeof (presetMeta.presetUndo as Record<string, unknown>).presetName === 'string'
+    ? String((presetMeta.presetUndo as Record<string, unknown>).presetName) : presetLabel;
   // 技能白名单只管本会话：勾选集合以 `session.meta.skills` 为初值，保存后由 `onSession` 刷回来。
   const sessionSkills = presetSkills;
   /** 打开浮层：先把勾选状态摆成会话现状，再去取技能清单（取失败也开着，红字留在浮层里）。 */
@@ -478,6 +484,18 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
       onNotice(result.notice || `已套用预设「${item.name}」`);
     } catch (cause) { setPreviewApplyError(errorText(cause)); }
     finally { setPresetBusy(false); }
+  };
+  /** 撤销上次套用：成功后把后端返回的会话整条换回 store，失败原文留在页面错误条上。 */
+  const undoPreset = async () => {
+    if (!id || undoBusy) return;
+    setUndoBusy(true);
+    try {
+      const result = await api.undoPreset(id);
+      onSession(result.session);
+      restoreFocus.current = true;
+      onNotice(result.notice);
+    } catch (cause) { setError(errorText(cause)); }
+    finally { setUndoBusy(false); }
   };
   const persist = async (input: { providerId?: string; modelId?: string; personaId?: string }) => {
     if (!id) return;
@@ -596,6 +614,7 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
               <a className="preset-menu-link" href="/settings?tab=presets" onClick={event => { event.preventDefault(); history.pushState({}, '', '/settings?tab=presets'); dispatchEvent(new PopStateEvent('popstate')); }}>前往「设置 → 会话预设」</a></>}
           </div>}
         </div>
+        {undoable && <button type="button" className="button secondary preset-undo" data-preset-undo disabled={!id || pending || undoBusy} title={`回退上次套用「${undoPresetName}」改过的配置（只回退一步）`} onClick={() => void undoPreset()}>{undoBusy ? '正在撤销…' : '撤销上次套用'}</button>}
         <div className="session-skills-wrap" ref={skillWrap}>
           <button ref={skillTrigger} type="button" className="button secondary session-skills-trigger" data-session-skills aria-haspopup="dialog" aria-expanded={skillsOpen} disabled={!id} title="本会话可用的技能白名单：不勾选 = 不限" onClick={() => { if (skillsOpen) closeSkills(); else void openSkills(); }}>{sessionSkills.length ? `技能 ${sessionSkills.length} 项` : '技能不限'}</button>
           {skillsOpen && <div className="session-skills-popover" role="dialog" aria-label="会话技能白名单">

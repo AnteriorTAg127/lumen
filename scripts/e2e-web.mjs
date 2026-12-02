@@ -6141,6 +6141,116 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       return checks;
     },
   },
+  {
+    // 撤销上次套用：用 API 建一条「创建时就套用预设」的会话（后端在这一步写下 meta.presetUndo），
+    // 进页面点「撤销上次套用」→ 徽标与 meta 一起回退、按钮自己消失、notice 落到 toast。
+    // 这条路刻意不走 UI 套用：UI 套用已由别的组覆盖，这里要的是「一步可逆」的证据。
+    key: 'chat-preset-undo',
+    path: seed => chatPathFor(seed.presetSession),
+    title: '聊天页 · 撤销上次套用',
+    timeout: 25000,
+    before: async ({ base }) => {
+      const preset = await seedPreset(base);
+      const response = await fetch(`${base}/api/sessions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'E2E 撤销用例', presetId: preset.id }),
+      });
+      const session = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(`建会话失败：HTTP ${response.status} ${JSON.stringify(session)}`);
+      return { preset, base, presetSession: session && session.id ? String(session.id) : '' };
+    },
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const undo = document.querySelector('[data-preset-undo]');
+      add('会话头有「撤销上次套用」按钮且可用',
+        !!undo && !undo.disabled && (undo.textContent || '').includes('撤销上次套用'),
+        undo ? 'disabled=' + undo.disabled + ' · 文案=' + JSON.stringify((undo.textContent || '').trim()) : '没有 [data-preset-undo]');
+      const badge = document.querySelector('.convo-preset-badge');
+      add('撤销前显示「预设 · <name>」徽标',
+        !!badge && (badge.textContent || '').includes('预设'),
+        badge ? JSON.stringify((badge.textContent || '').trim()) : '没有徽标');
+      return { checks };
+    })()`,
+    after: async ({ cdp, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const waitFor = async (script, tries = 40, gap = 150) => {
+        for (let attempt = 0; attempt < tries; attempt += 1) {
+          const value = await evaluate(cdp, script);
+          if (value) return value;
+          await sleep(gap);
+        }
+        return 0;
+      };
+      // 建会话与「页面拿到会话」是两条独立的链：这里直接读后端，重试几次以防
+      // 打开页面那一刻的瞬时失败（第一版就因为一次读失败把整组判红）。
+      const sessionNow = async () => {
+        let last = { error: '没发出请求' };
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          try {
+            const response = await fetch(`${seed.base}/api/sessions/${seed.presetSession}`);
+            if (!response.ok) { last = { error: `HTTP ${response.status}` }; }
+            else {
+              const body = await response.json();
+              if (body && body.meta) return body;
+              last = { error: '响应里没有 meta', keys: Object.keys(body || {}) };
+            }
+          } catch (error) {
+            last = { error: String(error) };
+          }
+          await sleep(200);
+        }
+        return last;
+      };
+
+      const before = await sessionNow();
+      add('套用后的会话带 meta.presetUndo 快照',
+        !!(before && before.meta && before.meta.presetUndo && before.meta.presetUndo.before),
+        before && before.meta
+          ? JSON.stringify(Object.keys(before.meta))
+          : JSON.stringify(before));
+
+      const clicked = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-preset-undo]');
+        if (!button) return { missing: '没有 [data-preset-undo]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点「撤销上次套用」：按钮命中自己', clicked.ok, clicked.ok ? '命中按钮' : clicked.detail);
+      if (!clicked.ok) return checks;
+
+      const gone = await waitFor(`!document.querySelector('[data-preset-undo]')`);
+      add('撤销成功后按钮自己消失（会话已无 presetId）', !!gone, gone ? '' : '按钮还在');
+      const noBadge = await evaluate(cdp, `(() => {
+        const badge = document.querySelector('.convo-preset-badge');
+        return { present: !!badge, text: badge ? (badge.textContent || '').trim() : '' };
+      })()`);
+      add('「预设 · <name>」徽标随之消失', noBadge && !noBadge.present,
+        noBadge ? JSON.stringify(noBadge.text) : '读不到 DOM');
+
+      const toast = await evaluate(cdp, `(() => {
+        const nodes = [...document.querySelectorAll('.toast')];
+        return nodes.map(node => (node.textContent || '').replace(/\s+/g, ' ').trim()).join(' | ');
+      })()`);
+      add('提示里说明撤销了什么（notice）', /撤销/.test(String(toast)), JSON.stringify(toast));
+
+      const after = await sessionNow();
+      const meta = (after && after.meta) || {};
+      add('后端会话已移除 meta.presetId / presetUndo',
+        !meta.presetId && !meta.presetUndo,
+        'meta=' + JSON.stringify(Object.keys(meta)));
+      add('技能白名单按快照还原（before.skills 为 null → 键被移除）',
+        JSON.stringify(meta.skills ?? null) === 'null',
+        'skills=' + JSON.stringify(meta.skills ?? null));
+      return checks;
+    },
+  },
 
 ];
 

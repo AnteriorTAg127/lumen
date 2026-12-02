@@ -236,3 +236,8 @@
 .new-chat-hint .preset-menu-link { margin: 0; }
 .new-chat-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .new-chat-actions .button { padding: 5px 10px; font-size: 11.5px; }
+/* 撤销上次套用：与「套用预设」并排，只在会话带 meta.presetUndo 时出现。 */
+.preset-undo { white-space: nowrap; }
+@media (max-width: 720px) {
+  .preset-undo { flex: 1 1 auto; }
+}

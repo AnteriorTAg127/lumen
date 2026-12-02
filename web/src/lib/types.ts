@@ -97,6 +97,11 @@ export interface PresetList { items: AgentPreset[]; count: number }
 export interface PresetSaved { preset: AgentPreset; notice: string }
 export interface PresetApplied { session: Session; persona: Persona; notice: string }
 /**
+ * 撤销上次套用的结果。`restored` 是真正被改回去的中文项名（与套用时的 notice 同一套词），
+ * 只回退一步：套用两次就只能撤最近那次。
+ */
+export interface PresetUndo { session: Session; restored: string[]; notice: string }
+/**
  * 预览里的一行差异：`before → after`。
  * 值可能是 id、名字、技能数组，字段被清空时是 `null`；空数组表示「不限技能」。
  */
@@ -443,6 +448,8 @@ export interface AggregateLogOptions {
   beforeId?: string;
   limit?: number;
   search?: string;
+  /** 只导出某个会话的日志（空 = 不筛）。会话被删也不报错：日志是历史事实。 */
+  session?: string;
 }
 
 /**

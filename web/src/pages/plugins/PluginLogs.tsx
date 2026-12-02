@@ -405,7 +405,7 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
             type="button"
             className="button secondary logs-export"
             data-format={format}
-            title={`导出当前筛选下的日志（最多 ${EXPORT_HINT} 行）`}
+            title={`导出当前筛选下的日志（${session ? '含选中的会话' : '全部会话'}，最多 ${EXPORT_HINT} 行）`}
             onClick={() =>
               window.location.assign(
                 aggregateLogsExportUrl(format, {
@@ -413,6 +413,8 @@ export function PluginLogs({ pluginId }: { pluginId: string }) {
                   since: logSince(timeRange),
                   plugins: [pluginId],
                   search: q || undefined,
+                  // 选中会话时导出跟着收窄：导出的口径必须与眼前这张表一致。
+                  session: session || undefined,
                 }),
               )
             }

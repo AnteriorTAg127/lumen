@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetImport, PresetImported, PresetInput, PresetList, PresetPreview, PresetSaved, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, SkillListResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetImport, PresetImported, PresetInput, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, SkillListResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -194,10 +194,55 @@ function savePreset(input: PresetInput, id = makeId('preset_'), isUpdate = false
   presetRows = [entry, ...presetRows.filter(item => item.id !== id)];
   return clone({ preset: entry, notice: `${isUpdate ? '已更新' : '已保存'}预设「${name}」` });
 }
+/**
+ * 撤销上次套用：只回退一步。快照在 `applyPresetMock` 里写进 `meta.presetUndo`，
+ * 这里按 `before` 还原被预设碰过的字段，并清掉 `presetId` / `presetAppliedAt` / `presetUndo`。
+ * 与后端一致：没有快照就是「没有可撤销的套用」。
+ */
+function undoPresetMock(sessionId: string): PresetUndo {
+  const session = sessionSnapshot(requireSession(sessionId));
+  const meta = session.meta && typeof session.meta === 'object' && !Array.isArray(session.meta)
+    ? { ...(session.meta as Record<string, Json>) } : {};
+  const undo = meta.presetUndo as Record<string, Json> | undefined;
+  if (!undo || typeof undo !== 'object') throw new Error('这个会话没有可撤销的预设套用');
+  const before = (undo.before ?? {}) as Record<string, Json>;
+  const restored: string[] = [];
+  const asText = (value: Json | undefined) => (typeof value === 'string' && value.trim() ? value : null);
+  if ('personaId' in before) { const next = asText(before.personaId); if (session.personaId !== next) { session.personaId = next; restored.push('人设'); } }
+  if ('providerId' in before) { const next = asText(before.providerId); if (session.providerId !== next) { session.providerId = next; restored.push('供应商'); } }
+  if ('modelId' in before) { const next = asText(before.modelId); if (session.modelId !== next) { session.modelId = next; restored.push('模型'); } }
+  if ('workspaceDir' in before) { const next = asText(before.workspaceDir); if (session.workspaceDir !== next) { session.workspaceDir = next; restored.push('工作区'); } }
+  const skills = Array.isArray(before.skills) ? (before.skills as Json[]).map(String) : null;
+  if (Array.isArray(meta.skills) || skills) restored.push('技能白名单');
+  if (skills) meta.skills = skills; else delete meta.skills;
+  delete meta.presetId; delete meta.presetName; delete meta.presetAppliedAt; delete meta.presetUndo;
+  session.meta = meta;
+  db.sessions = db.sessions.map(item => item.id === session.id ? session : item);
+  persist('sessions', db.sessions);
+  const name = typeof undo.presetName === 'string' ? undo.presetName : '上次套用';
+  return clone({
+    session: sessionSnapshot(session),
+    restored,
+    notice: restored.length ? `已撤销「${name}」：${restored.join('、')}` : `已撤销「${name}」：配置已回到原样`,
+  });
+}
 /** 套用预设：把预设变成会话的人设，并把 `meta.presetId` 记到会话上（会话头据此显示徽标）。 */
 function applyPresetMock(sessionId: string, presetId: string): PresetApplied {
   const session = sessionSnapshot(requireSession(sessionId));
   const preset = find(presetRows, presetId, '预设');
+  // 快照必须在任何赋值之前取：撤销要还原的是「套用前」的会话。
+  const originalMeta = session.meta && typeof session.meta === 'object' && !Array.isArray(session.meta)
+    ? session.meta as Record<string, Json> : {};
+  const originalPersona = db.personas.find(item => item.id === session.personaId);
+  const before = {
+    personaId: session.personaId ?? null,
+    providerId: session.providerId ?? null,
+    modelId: session.modelId ?? null,
+    workspaceDir: session.workspaceDir ?? null,
+    promptTemplate: (originalMeta.promptTemplate as Json) ?? null,
+    skills: Array.isArray(originalMeta.skills) ? (originalMeta.skills as Json[]) : null,
+    personaAllowedTools: originalPersona ? [...originalPersona.allowedTools] : null,
+  };
   const persona: Persona = {
     ...makePersona(`persona_${preset.id}`, preset.name, preset.systemPrompt),
     description: preset.description ?? null,
@@ -213,7 +258,14 @@ function applyPresetMock(sessionId: string, presetId: string): PresetApplied {
   if (preset.workspaceDir) session.workspaceDir = preset.workspaceDir;
   const meta = session.meta && typeof session.meta === 'object' && !Array.isArray(session.meta)
     ? session.meta as Record<string, Json> : {};
-  session.meta = { ...meta, presetId: preset.id, presetName: preset.name, skills: [...(preset.skills ?? [])] };
+  // 留底：撤销只回退这一步，所以每次套用都覆盖上一份快照（与后端同语义）。
+  session.meta = {
+    ...meta,
+    presetId: preset.id,
+    presetName: preset.name,
+    skills: [...(preset.skills ?? [])],
+    presetUndo: { at: new Date().toISOString(), presetId: preset.id, presetName: preset.name, before },
+  };
   db.sessions = db.sessions.map(item => item.id === session.id ? session : item);
   persist('sessions', db.sessions);
   return clone({ session: sessionSnapshot(session), persona, notice: `已套用预设「${preset.name}」` });
@@ -1070,6 +1122,7 @@ export const mock = {
   },
   previewPreset: (sessionId: string, presetId: string) => previewPresetMock(sessionId, presetId),
   applyPreset: (sessionId: string, presetId: string) => applyPresetMock(sessionId, presetId),
+  undoPreset: (sessionId: string) => undoPresetMock(sessionId),
   duplicatePreset: (id: string) => duplicatePresetMock(id),
   exportPreset: (id: string) => exportPresetMock(id),
   importPreset: (payload: PresetImport, options?: { renameOnConflict?: boolean }) => importPresetMock(payload, options),
