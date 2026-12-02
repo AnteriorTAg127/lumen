@@ -1791,6 +1791,37 @@ curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$SP" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/alpha-one" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/beta-two" >/dev/null
 
+# ---------- 预设连同技能一起走（lumen-preset/2） ----------
+say "预设连同技能一起走"
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/bundle-one" -H 'content-type: application/json' \
+  -d '{"description":"随预设打包的技能","body":"## 步骤\n1. 打包带走。"}' >/dev/null
+BP=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/presets" -H 'content-type: application/json' \
+  -d '{"name":"技能打包预设","skills":["bundle-one"]}' | json 'd["preset"]["id"]')
+BUNDLE=$(curl -fsS "${AUTH[@]}" "$BASE/presets/$BP/export?withSkills=1")
+check "$(echo "$BUNDLE" | json 'd["format"] == "lumen-preset/2" and len(d["skills"]) == 1 and d["skills"][0]["name"] == "bundle-one" and "打包带走" in d["skills"][0]["content"] and "skillsOmitted" not in d')" \
+  "True" "带 withSkills 导出：format /2、skills 与白名单等长、正文在内"
+# 导入 /2：本机已有 bundle-one，缺省 rename 落到 bundle-one-2，预设白名单跟着改。
+IMPORT_BUNDLE=$(echo "$BUNDLE" | python3 -c 'import json,sys;d=json.load(sys.stdin);d["preset"]["name"]="技能打包导入";print(json.dumps(d,ensure_ascii=False))')
+RENAMED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/presets/import" -H 'content-type: application/json' --data-binary "$IMPORT_BUNDLE")
+check "$(echo "$RENAMED" | json 'd["skills"]["renamed"] == 1 and d["skills"]["names"] == ["bundle-one-2"] and d["preset"]["skills"] == ["bundle-one-2"]')" \
+  "True" "导入 rename：技能落地 bundle-one-2，预设白名单同步改"
+SKIP_BODY=$(echo "$IMPORT_BUNDLE" | python3 -c 'import json,sys;d=json.load(sys.stdin);d["preset"]["name"]="技能跳过导入";d["skillConflict"]="skip";print(json.dumps(d,ensure_ascii=False))')
+SKIPPED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/presets/import" -H 'content-type: application/json' --data-binary "$SKIP_BODY")
+check "$(echo "$SKIPPED" | json 'd["skills"]["skipped"] == 1 and d["skills"]["renamed"] == 0 and d["skills"]["names"] == ["bundle-one"]')" \
+  "True" "导入 skip：跳过已存在的 bundle-one，计数单列"
+OVER_BODY=$(echo "$IMPORT_BUNDLE" | python3 -c 'import json,sys;d=json.load(sys.stdin);d["preset"]["name"]="技能覆盖导入";d["skillConflict"]="overwrite";d["skills"][0]["content"]="## 覆盖后\n1. 新正文。";print(json.dumps(d,ensure_ascii=False))')
+OVERWRITTEN=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/presets/import" -H 'content-type: application/json' --data-binary "$OVER_BODY")
+check "$(echo "$OVERWRITTEN" | json 'd["skills"]["overwritten"] == 1 and d["skills"]["names"] == ["bundle-one"]')/$(curl -fsS "${AUTH[@]}" "$BASE/skills/bundle-one" | json '"覆盖后" in d["body"]')" \
+  "True/True" "导入 overwrite：同名覆盖正文，白名单保持原名"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/presets/$BP/export" | json 'd["format"] == "lumen-preset/1" and "skills" not in d and "skillsOmitted" not in d')" \
+  "True" "/1 兼容：不带 withSkills 的导出不变（无技能正文键）"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$BP" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$(echo "$RENAMED" | json 'd["preset"]["id"]')" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$(echo "$SKIPPED" | json 'd["preset"]["id"]')" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$(echo "$OVERWRITTEN" | json 'd["preset"]["id"]')" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/bundle-one" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/bundle-one-2" >/dev/null
+
 # ---------- 插件市场定期检查（默认关闭；只出建议、不装、不落库） ----------
 say "插件市场定期检查：只出建议"
 LAST=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/market/upgrade-plan/last")

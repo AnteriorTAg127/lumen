@@ -540,6 +540,28 @@ async function clickWithScript(cdp, script) {
   return { ok: true, spot };
 }
 
+/**
+ * 0.71 起：带技能白名单的预设点「导出」会先弹「导出会话预设」浮层（勾选框默认勾上），
+ * 确认后才下发文件。这里等它出现并点确认；没弹出（预设没有技能）就原样返回，
+ * 不让旧的「一键直下」断言因为多一步确认而假红。
+ */
+async function confirmPresetExportIfAsked(cdp) {
+  const present = () => evaluate(cdp, `(() => !!document.querySelector('[data-preset-export-confirm]'))()`);
+  for (let attempt = 0; attempt < 15 && !(await present()); attempt += 1) await sleep(100);
+  if (!(await present())) return { asked: false, ok: true };
+  const spot = await clickWithScript(cdp, `
+    const button = document.querySelector('[data-preset-export-confirm]');
+    if (!button) return { missing: '浮层确认按钮不见了' };
+    button.scrollIntoView({ block: 'center' });
+    const rect = button.getBoundingClientRect();
+    const x = Math.round(rect.x + rect.width / 2);
+    const y = Math.round(rect.y + rect.height / 2);
+    const hit = document.elementFromPoint(x, y);
+    return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+      hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+  return { asked: true, ok: spot.ok, detail: spot.detail, spot };
+}
+
 // ---------- 三十八个页面的断言 ----------
 // 每个表达式都在页面里执行，返回 { checks: [{ name, pass, detail }] }。
 // 需要 CDP 事件（下载、文件选择器）或真实交互的页面另带 after({ cdp, downloads })，返回额外断言。
@@ -5918,6 +5940,10 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
           hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
       add('真鼠标点「导出」：按钮命中自己', exp.ok, exp.ok ? '命中按钮' : exp.detail);
+      if (exp.ok) {
+        const asked = await confirmPresetExportIfAsked(cdp);
+        if (asked.asked) add('导出浮层（该预设带技能）已确认', asked.ok, asked.ok ? '命中确认按钮' : asked.detail);
+      }
       let download = null;
       if (exp.ok) {
         for (let attempt = 0; attempt < 50 && !download; attempt += 1) {
@@ -6068,6 +6094,10 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         add('真鼠标点播种行「导出」：按钮命中自己', exportClick.ok, exportClick.ok ? '命中按钮' : exportClick.detail);
         let skillDownload = null;
         if (exportClick.ok) {
+          // 这行刚存过技能白名单：导出会先弹浮层（勾选框默认勾上），确认为「连同技能一起导出」。
+          const asked = await confirmPresetExportIfAsked(cdp);
+          add('技能行导出会先弹浮层，确认后继续', asked.asked && asked.ok,
+            asked.asked ? (asked.ok ? '命中确认按钮' : asked.detail) : '没有出现 [data-preset-export-confirm]');
           for (let attempt = 0; attempt < 50 && !skillDownload; attempt += 1) {
             skillDownload = downloads.slice(markSkills).find(item => /^lumen-preset-.*\.json$/.test(item.suggestedFilename ?? '')) ?? null;
             if (!skillDownload) await sleep(120);
@@ -6229,6 +6259,165 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         await fetch(`${seed.base}/api/presets/${encodeURIComponent(row.id)}`, { method: 'DELETE' }).catch(() => {});
       }
       if (seed.sessionId) await fetch(`${seed.base}/api/sessions/${seed.sessionId}`, { method: 'DELETE' }).catch(() => {});
+      return checks;
+    },
+  },
+  {
+    // 导出连技能（0.71）：带技能白名单的预设点「导出」不再一键直下，而是先弹轻量浮层问
+    // 「连同 N 项技能一起导出」。这里断言：浮层出现、勾选框默认勾上且可来回切、确认后浏览器
+    // 真的收到 lumen-preset-*.json 下载事件，并从同一路由读回 `/2` 的正文核对。
+    key: 'settings-preset-skill-bundle',
+    path: '/settings?tab=presets',
+    title: '设置页 · 预设导出连技能',
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      add('.settings-preset-list 存在', !!document.querySelector('.settings-preset-list'));
+      add('列表里能看到「导出」按钮', !!document.querySelector('[data-preset-export]'));
+      add('刚进页面时没有导出浮层', !document.querySelector('div[role=dialog][aria-label="导出会话预设"]'));
+      return { checks };
+    })()`,
+    before: async ({ base }) => {
+      const stamp = Date.now().toString(36);
+      const skillName = `e2e-bundle-${stamp}`;
+      const skillBody = 'e2e 播种：随预设一起导出的技能正文，只在测试里出现。';
+      const skill = await fetch(`${base}/api/skills/${encodeURIComponent(skillName)}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ description: 'e2e 播种：随预设导出', body: skillBody, enabled: true }),
+      }).then(async response => ({ ok: response.ok, status: response.status, body: await response.json().catch(() => null) }))
+        .catch(error => ({ ok: false, status: 0, body: null, error: String(error) }));
+      const fallbackName = `E2E 导出连技能 ${stamp}`;
+      const preset = await fetch(`${base}/api/presets`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: fallbackName, description: 'e2e 播种：导出连技能', systemPrompt: '导出连技能用，回答一句话。',
+          temperature: 0.5, topP: 1, maxTokens: 1024, approval: 'ask', allowedTools: [], skills: [skillName],
+          memoryScope: 'session', timeAwareness: true, autoCompact: true,
+        }),
+      }).then(async response => ({ ok: response.ok, status: response.status, body: await response.json().catch(() => null) }))
+        .catch(error => ({ ok: false, status: 0, body: null, error: String(error) }));
+      return {
+        base, skillName, skillBody, skillOk: skill.ok,
+        presetId: preset.body && preset.body.preset ? String(preset.body.preset.id) : '',
+        presetName: preset.body && preset.body.preset ? String(preset.body.preset.name) : fallbackName,
+        presetOk: preset.ok,
+        detail: [skill.error, preset.error].filter(Boolean).join(' · '),
+      };
+    },
+    after: async ({ cdp, downloads, behaviorError, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const waitFor = async (script, tries = 40, gap = 150) => {
+        for (let attempt = 0; attempt < tries; attempt += 1) {
+          const value = await evaluate(cdp, script);
+          if (value) return value;
+          await sleep(gap);
+        }
+        return 0;
+      };
+      // 浮层推挤后旧坐标会点到别的元素，每次点击都重测命中点（同文件其它组）。
+      const clickSelector = async selector => {
+        const script = `
+          const node = document.querySelector(${JSON.stringify(selector)});
+          if (!node) return { missing: '找不到 ' + ${JSON.stringify(selector)} };
+          node.scrollIntoView({ block: 'center', inline: 'nearest' });
+          const rect = node.getBoundingClientRect();
+          const x = Math.round(rect.x + rect.width / 2);
+          const y = Math.round(rect.y + rect.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          return { x, y, inside: !!hit && (hit === node || node.contains(hit)),
+            hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`;
+        let spot = { ok: false, detail: '没有尝试' };
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          spot = await clickWithScript(cdp, script);
+          if (spot.ok) return spot;
+          if (attempt < 5) await sleep(120);
+        }
+        return spot;
+      };
+      if (!seed || !seed.presetId) {
+        add('播种：技能 + 引用它的预设', false, (seed && seed.detail) || 'before 没返回 presetId');
+        return checks;
+      }
+      add('播种：技能 PUT 与预设 POST 都成功', !!seed.skillOk && !!seed.presetOk,
+        'skill=' + seed.skillOk + ' · preset=' + seed.presetOk + ' · ' + seed.skillName);
+
+      const rowReady = await waitFor(`(() => {
+        const node = document.querySelector(${JSON.stringify('[data-preset-id="' + seed.presetId + '"]')});
+        return node ? { text: (node.innerText || '').replace(/\\s+/g, ' ').trim() } : 0;
+      })()`, 60, 150);
+      add('页面出现播种的预设行', !!rowReady,
+        rowReady ? JSON.stringify((rowReady.text || '').slice(0, 140)) : '没找到预设行 ' + seed.presetId);
+
+      // 记 mark 的时机在点「导出」之前：downloads 数组整趟共享，只认这一段新增的下载。
+      const mark = downloads.length;
+      const open = await clickSelector(`[data-preset-export="${seed.presetId}"]`);
+      add('真鼠标点该行「导出」：按钮命中自己', open.ok, open.ok ? '命中按钮' : open.detail);
+      const dialog = await waitFor(`(() => {
+        const node = document.querySelector('div[role=dialog][aria-label="导出会话预设"]');
+        if (!node) return 0;
+        const box = node.querySelector('[data-preset-export-skills]');
+        const label = box && box.closest('label') ? (box.closest('label').textContent || '').replace(/\\s+/g, ' ').trim() : '';
+        return { box: !!box, checked: box ? !!box.checked : null, label,
+          confirm: !!node.querySelector('[data-preset-export-confirm]'),
+          overflows: node.scrollWidth > node.clientWidth + 1 };
+      })()`, 40, 100);
+      add('导出先弹「导出会话预设」浮层', !!dialog && !!dialog.box && !!dialog.confirm,
+        dialog ? JSON.stringify(dialog) : '8 秒内浮层没出现');
+      add('勾选框默认勾上', !!dialog && dialog.checked === true, 'checked=' + (dialog ? dialog.checked : '?'));
+      add('勾选框文字带技能条数', !!dialog && /连同\s*1\s*项技能一起导出/.test(dialog.label || ''),
+        dialog ? JSON.stringify(dialog.label) : '浮层没出现');
+      add('浮层没有横向溢出', !!dialog && dialog.overflows === false, dialog ? 'overflow=' + dialog.overflows : '浮层没出现');
+
+      const boxState = () => waitFor(`(() => {
+        const box = document.querySelector('[data-preset-export-skills]');
+        return box ? { checked: !!box.checked } : 0;
+      })()`, 20, 100);
+      const off = await clickSelector('[data-preset-export-skills]');
+      const unchecked = await boxState();
+      add('勾选框可以取消勾选', off.ok && !!unchecked && unchecked.checked === false,
+        '点击=' + off.ok + ' · 状态=' + JSON.stringify(unchecked));
+      const again = await clickSelector('[data-preset-export-skills]');
+      const rechecked = await boxState();
+      add('再点一次恢复勾选', again.ok && !!rechecked && rechecked.checked === true,
+        '点击=' + again.ok + ' · 状态=' + JSON.stringify(rechecked));
+
+      const confirm = await clickSelector('[data-preset-export-confirm]');
+      add('真鼠标点「导出」确认：按钮命中自己', confirm.ok, confirm.ok ? '命中按钮' : confirm.detail);
+      let download = null;
+      if (confirm.ok) {
+        for (let attempt = 0; attempt < 50 && !download; attempt += 1) {
+          download = downloads.slice(mark).find(item => /^lumen-preset-.*\.json$/.test(item.suggestedFilename ?? '')) ?? null;
+          if (!download) await sleep(120);
+        }
+      }
+      add('确认后触发下载：文件名 lumen-preset-*.json', !!download,
+        download ? 'suggestedFilename=' + download.suggestedFilename
+          : '8 秒内没有 Browser.downloadWillBegin' + (behaviorError ? ' · ' + behaviorError : ''));
+      const closed = await waitFor(`(() => !document.querySelector('div[role=dialog][aria-label="导出会话预设"]'))()`, 30, 100);
+      add('确认后浮层关闭', !!closed, closed ? '已关闭' : '浮层还开着');
+
+      // 下载被 deny，正文另从同一路由取回：这里核对 `?withSkills=1` 升到 `/2` 且带技能原文。
+      let exported = null;
+      try {
+        const response = await fetch(`${seed.base}/api/presets/${encodeURIComponent(seed.presetId)}/export?withSkills=1`);
+        exported = response.ok ? await response.json() : null;
+      } catch {
+        exported = null;
+      }
+      const bundle = exported && Array.isArray(exported.skills) ? exported.skills : [];
+      const hit = bundle.find(item => item && item.name === seed.skillName);
+      add('导出正文是 lumen-preset/2 且带技能正文',
+        !!exported && exported.format === 'lumen-preset/2' && !!hit && typeof hit.content === 'string' && hit.content.length > 0,
+        exported ? 'format=' + exported.format + ' · skills=' + JSON.stringify(bundle.map(item => item.name))
+          : 'GET /api/presets/{id}/export?withSkills=1 读取失败');
+
+      // 收尾：预设与技能都删掉，别在真库（数据目录）里留 E2E 痕迹。
+      await fetch(`${seed.base}/api/presets/${encodeURIComponent(seed.presetId)}`, { method: 'DELETE' }).catch(() => {});
+      await fetch(`${seed.base}/api/skills/${encodeURIComponent(seed.skillName)}`, { method: 'DELETE' }).catch(() => {});
       return checks;
     },
   },
