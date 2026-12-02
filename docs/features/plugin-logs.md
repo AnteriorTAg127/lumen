@@ -346,15 +346,15 @@ hello 的日志（显示 1 / 共 1 条，新 → 旧）
 
 ### 接口
 
-`GET /api/plugins/logs?level=&since=&until=&plugin=a,b&beforeId=&limit=`
+`GET /api/plugins/logs?session=&level=&since=&until=&plugin=a,b&beforeId=&limit=`
 
-- `level`/`since`/`until`/`beforeId`/`limit` 复用单插件版的**同一个**归一与校验函数
+- `session`/`level`/`since`/`until`/`beforeId`/`limit` 复用单插件版的**同一个**归一与校验函数
   （`log_level` / `log_bound` / `log_query_plan`），所以非法级别的 400 文案、`since > until`
   的顺序检查、`limit` 夹到 1–500 且 SQL 里取 `limit+1` 判 `hasMore`，三处都与 `{id}/logs` 逐字一致；
 - `plugin` 是新增的那一个参数：逗号分隔（`plugin=logdemo,hello`），逐项 trim、丢空串、去重保序、
   最多取 64 个；**空串与「没传」等价**（`plugin=` 不会被当成「筛一个叫空字符串的插件」）；
   未知 id 不报错，只是筛不出行——聚合视图不该因为一个已卸载的插件整页 404；
-- 响应是 `{items, levels, plugins:[{id,total,warn,error}], hasMore, since, until}`。
+- 响应是 `{items, levels, plugins:[{id,total,warn,error}], hasMore, session, since, until}`。
   **没有 `total`**：当前筛选下的条数就是 `levels` 里 ≥ 阈值那几级的和，客户端加起来即可；
   多返回一个 `total` 就多一处会和 `levels` 对不上的地方。
 
@@ -362,11 +362,11 @@ hello 的日志（显示 1 / 共 1 条，新 → 旧）
 
 存储层是三个方法，各自吃不同的条件（`crates/lumen-store/src/plugin_logs.rs` 里注释了一张表）：
 
-| 方法 | 产出 | 时间窗 | 等级阈值 | `plugins` 集合 | `search` | 游标 / `limit` |
-| --- | --- | --- | --- | --- | --- | --- |
-| `list_aggregate_logs` | `Vec<AggregateLogEntry>` | 吃 | 吃 | 吃 | 吃 | 吃 |
-| `aggregate_log_plugins` | `Vec<PluginLogTally>` | 吃 | **吃** | 吃 | **吃** | 忽略 |
-| `aggregate_log_levels` | `PluginLogLevelCounts` | 吃 | **不吃** | 吃 | **不吃** | 忽略 |
+| 方法 | 产出 | 会话 | 时间窗 | 等级阈值 | `plugins` 集合 | `search` | 游标 / `limit` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `list_aggregate_logs` | `Vec<AggregateLogEntry>` | 吃 | 吃 | 吃 | 吃 | 吃 | 吃 |
+| `aggregate_log_plugins` | `Vec<PluginLogTally>` | 吃 | 吃 | **吃** | 吃 | **吃** | 忽略 |
+| `aggregate_log_levels` | `PluginLogLevelCounts` | 吃 | 吃 | **不吃** | 吃 | **不吃** | 忽略 |
 
 两条不显眼但要紧的决定：
 
@@ -430,6 +430,7 @@ hello 的日志（显示 1 / 共 1 条，新 → 旧）
 
 ```rust
 pub struct AggregateLogFilter {
+    pub session_id: Option<String>,   // None 或空白 = 全部会话
     pub min_level: Option<LogLevel>,
     pub since: Option<String>,
     pub until: Option<String>,
@@ -545,7 +546,7 @@ FTS5 依然不划算：
 - `GET /api/plugins/{id}/logs?...&search=` 与 `GET /api/plugins/logs?...&search=`，两者共用
   `normalize_log_search()` 与 `like_pattern()`，响应都回显 `search` / `searchTruncated`；
 - CLI：`lumen plugin logs <id> --grep <text>`（追加在 `--before-id` 之后，`--grep` 缺省等于不筛）；
-- `GET /api/plugins/logs/export?...&format=csv|json` 把**同一套筛选**的结果导成附件（CSV：UTF-8 BOM + CRLF + RFC4180 转义；JSON：带 `exportedAt`/`filters`/`count`/`hasMore`）；页面上的「导出」按钮还没接，接的时候只调前端纯函数 `aggregateLogsExportUrl(format, options)` 拿 URL，交给 `window.location.assign()` 或 `<a download>`——不在前端 `fetch` 再拼 `Blob`，那是白拷贝一遍；
+- `GET /api/plugins/logs/export?session=&...&format=csv|json` 把**同一套筛选**的结果导成附件（CSV：UTF-8 BOM + CRLF + RFC4180 转义；JSON：带 `exportedAt`/`filters`/`count`/`hasMore`）；`session=` 与列表页「按会话收窄」打的是同一个 `normalize_session()`、同一条 `session_id = ?`，不是前端先查会话再过滤——导出与前缀筛选同源，导出的行集合就是页面选中该会话时看到的那批；页面上的「导出」按钮还没接，接的时候只调前端纯函数 `aggregateLogsExportUrl(format, options)` 拿 URL，交给 `window.location.assign()` 或 `<a download>`——不在前端 `fetch` 再拼 `Blob`，那是白拷贝一遍；
 - 页面：两个搜索框，同一个 `SEARCH_DEBOUNCE`（250ms）与同一套交互：
   - 聚合页 `/logs` 的筛选行最左边（`aria-label="按消息内容搜索"`），输入落进地址栏 `?q=`
     （`history.replaceState`，不堆历史），与 `?level=&range=&plugin=` 共存、`popstate` 时一起还原；
@@ -608,6 +609,8 @@ FTS5 依然不划算：
   聚合 `?search=` 只回匹配行且大小写等价、聚合 `plugins` 榜跟着搜索词收窄而 `levels` 与不带
   `search` 时逐字相同、`--grep 'kv 写入'` 命中 1 行而 `--grep '没有这段文字'` 一行不命中。
   另四项是导出：缺省 CSV 的 `content-type` 含 `text/csv` 且正文以 UTF-8 BOM 开头、CSV 第一行是 `at,plugin,level,session,message`、`?format=json` 有 `exportedAt`/`count`/`hasMore`/`items` 且**没有** `levels`/`plugins` 视图、`?format=xml` 是 400 且 `code == "bad_request"`。
+  0.72.0 又加三项，钉住「导出补上会话维度」：`--session` 只导出该会话的两行之一（HTTP CSV 与 CLI stdout 各一次断言），以及不带 `session` 的导出仍含两个会话的行。
+- 会话筛选的回归：store 侧 `aggregate_session_filter_keeps_only_that_session`（同一插件两条日志分属两个会话，`session=` 只拿到一条，且 `levels`/`plugins` tally/导出三条路一起收窄）、`aggregate_blank_session_equals_no_session`（空串/空格/制表符等于不筛）；api 侧 `aggregate_session_is_trimmed_capped_and_never_404s`（trim、64 字符上限、未知会话不是 400）；cli 侧 `session_filter_parses_trims_and_is_capped`（`--session` 进 clap、进过滤器、超长退出码 2）。
 
 ## 7. 已知边界
 
@@ -625,6 +628,7 @@ FTS5 依然不划算：
   这些行只在「全部会话」下出现；
 - **清空不可撤销**：日志不是账本，删掉不补写——所以界面走二次确认，接口本身不做软删；
 - **清空不按会话收窄**：`DELETE` 删的是整个插件的日志；界面上选中会话时确认框会明确提示这一点。
+- **导出与前缀筛选同源**：导出端、聚合列表端、单插件端与 CLI 的会话条件最终都是存储层 `normalize_session()` + `FILTER_WHERE`/`AGGREGATE_WHERE` 里的 `session_id = ?`；`session` 空白等于不筛，trim 后超过 64 字符是 400 / 退出码 2。**会话不存在不报错**：日志是历史事实，会话删了、归档了，按 id 仍然要能查、能导（0 行不等于错误）。
 - **导出上限 5000 行、而且不续传**：`GET /api/plugins/logs/export` 一次最多给 5000 行（`limit` 只能往小里给，超过按 5000），被截断时响应头带 `x-lumen-truncated: 1`；它给的是「当前筛选下最新的一批」快照，**不接 `beforeId`**（传了忽略），所以导不出完整历史、也不和页面的「加载更早」共享游标——要更早的档案得把 `since`/`until` 窗口挪过去再导一次。
 - **单卡与聚合页共用同一套搜索口径**：两个搜索框（聚合页 `aria-label="按消息内容搜索"`、
   插件详情页 `aria-label="按消息内容搜索插件日志"`）打的是同一个 `normalize_log_search()`；
@@ -632,6 +636,12 @@ FTS5 依然不划算：
   所以搜不到东西时计数仍在原处，页面据此把「这插件真没写过日志」与「都被筛掉了」分开说。
 - **搜索是 ASCII 折叠**：`LIKE` 只折叠 ASCII 的大小写，`Ä`/`ä`、`İ`/`i` 不折叠，中文没有大小写问题；
   要 Unicode 折叠就得换成 `LOWER(message) LIKE LOWER(?)`，代价是再也用不上任何索引。
+
+## 0.72.0：导出补上会话维度
+
+- `GET /api/plugins/logs/export?session=<id>` 与 `GET /api/plugins/logs?session=<id>` 接受会话筛选；参数名在聚合/导出两端统一叫 `session`（单插件端仍是 `sessionId`），CLI 是 `lumen plugin logs-export --session <id>`，`--all` 的每一窗都带着它。
+- 存储层只是把 `AggregateLogFilter` 已有的 `session_id` 归一后绑进 `AGGREGATE_WHERE`，不另写 SQL：列表、导出、tally、四张计数卡共用同一个条件，所以「选中会话」时明细与计数不会各说各话。
+- **不存在的会话不是错误**：删除/归档的会话仍可按 id 查历史，查不到就是 0 行；接口不为此返回 404。
 
 ## 0.62.0：两个页面共用一套筛选器，日志可导出
 

@@ -20,7 +20,7 @@ use lumen_plugins::HookEntry;
 use lumen_plugins::HookPoint;
 use lumen_store::plugin_logs::{
     normalize_log_search, AggregateLogEntry, AggregateLogFilter, LogLevel, LogSearch,
-    PluginLogFilter, AGGREGATE_PLUGIN_MAX, PLUGIN_LOG_EXPORT_MAX,
+    PluginLogFilter, AGGREGATE_PLUGIN_MAX, PLUGIN_LOG_EXPORT_MAX, SESSION_FILTER_MAX,
 };
 use lumen_store::{
     normalize_log_since, PluginLogSession, PLUGIN_LOG_PAGE_MAX, PLUGIN_LOG_SESSION_LIMIT,
@@ -419,6 +419,24 @@ fn log_session(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|id| !id.is_empty())
 }
 
+/// 聚合列表 / 导出的会话筛选：空白同样视为没传，超过 [`SESSION_FILTER_MAX`] → 400。
+///
+/// 与单插件端点共用 [`log_session`] 的「空白等于没给」；这里多一道长度上限，因为
+/// 会话 id 是宿主生成的短标识，几百个字符的输入只可能是拼错了。超限**不截断**：
+/// 截断会静默换成一个别的（或不存在的）会话，导出照样「成功」，只是少了几行——
+/// 那比一句 400 难查得多。
+///
+/// 会话不存在**不是**错误：日志是历史事实，会话删了、归档了，按 id 仍然要能查到。
+fn aggregate_session(raw: Option<&str>) -> ApiResult<Option<String>> {
+    match log_session(raw) {
+        None => Ok(None),
+        Some(id) if id.chars().count() > SESSION_FILTER_MAX => Err(ApiError::bad_request(format!(
+            "session 最多 {SESSION_FILTER_MAX} 个字符"
+        ))),
+        Some(id) => Ok(Some(id.to_string())),
+    }
+}
+
 /// 时间范围参数归一：空白视为没传；非 RFC3339 → 400。
 ///
 /// `at` 存的是 `2026-11-30T02:52:32.880Z` 这种定长 UTC 毫秒串，归一后 SQL 直接做
@@ -502,15 +520,19 @@ fn log_query_plan(id: &str, query: &PluginLogQuery) -> ApiResult<LogQueryPlan> {
     })
 }
 
-/// `GET /api/plugins/logs` 的查询参数：和单插件版同一套，只把 `sessionId` 换成
+/// `GET /api/plugins/logs` 的查询参数：和单插件版同一套（含 `session`），插件换成
 /// 逗号分隔的 `plugin`。
 ///
-/// 没有 `sessionId` 是**故意**的：这个页面的问题是「谁在刷错」，按会话切是单插件
-/// 视角的事（那边有下拉，还能拿到会话标题）；聚合页再叠一层会话筛选，反而会把
-/// 「同一时刻多个插件互相影响」这条线索切断。
+/// 会话筛选在这里叫 `session`（单插件版叫 `sessionId`），与导出的 `?session=` 逐字
+/// 相同：导出是列表的对等物，参数名不该在两个端点上分叉。会话是**范围**不是过滤
+/// 条件——`items`、`levels`、`plugins` 三块都跟着它收窄，否则「这个会话 3 条」和
+/// 「全部会话 4213 条」会同时出现在屏幕上。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AggregateLogQuery {
+    /// 只看这个会话写的日志；空白与省略等价（全部会话，含 `sessionId` 为 `null` 的
+    /// 加载期日志）。会话不存在不报 404，只是查不到行。
+    pub session: Option<String>,
     /// 等级阈值，只认 `debug` / `info` / `warn` / `error`；其它值 400。
     /// 语义是「≥ 该级别」（`warn` = `warn` + `error`）。
     pub level: Option<String>,
@@ -575,6 +597,7 @@ struct AggregateLogPlan {
 /// 之后必然对不上的第二份真相。差别的只有 `limit` 的语义（页大小 vs 导出行数上限）
 /// 和要不要游标，那部分留在各自的 `*_plan` 里。
 struct AggregateFilterParts {
+    session: Option<String>,
     since: Option<String>,
     until: Option<String>,
     min_level: Option<LogLevel>,
@@ -593,6 +616,7 @@ fn aggregate_filter_parts(query: &AggregateLogQuery) -> ApiResult<AggregateFilte
         }
     }
     Ok(AggregateFilterParts {
+        session: aggregate_session(query.session.as_deref())?,
         since,
         until,
         min_level: log_level(query.level.as_deref())?,
@@ -611,6 +635,7 @@ fn aggregate_log_plan(query: &AggregateLogQuery) -> ApiResult<AggregateLogPlan> 
     let parts = aggregate_filter_parts(query)?;
     Ok(AggregateLogPlan {
         filter: AggregateLogFilter {
+            session_id: parts.session,
             min_level: parts.min_level,
             since: parts.since,
             until: parts.until,
@@ -631,13 +656,14 @@ fn aggregate_log_plan(query: &AggregateLogQuery) -> ApiResult<AggregateLogPlan> 
 /// 返回 `{items, levels, plugins:[{id, total, warn, error}], hasMore, since, until,
 /// search, searchTruncated}`：
 /// - `items` 是本页明细，每项 `{id, pluginId, level, message, at, sessionId}`；
-/// - `levels` 是**当前时间窗 + 插件集合**下的四级全量计数，**不吃 `level`、也不吃
-///   `search`**——页面顶上那四张卡切到「≥ warn」或搜一个词时仍要显示这个窗口里各有
-///   多少条，否则 debug/info 永远是 0、搜索没命中时四张卡全变 0，用户就分不清
+/// - `levels` 是**当前会话 + 时间窗 + 插件集合**下的四级全量计数，**不吃 `level`、
+///   也不吃 `search`**——页面顶上那四张卡切到「≥ warn」或搜一个词时仍要显示这个窗口
+///   里各有多少条，否则 debug/info 永远是 0、搜索没命中时四张卡全变 0，用户就分不清
 ///   「真没日志」和「都被筛掉了」；
-/// - `plugins` 是每个插件的 `{total, warn, error}`，**吃**时间窗、等级阈值、插件集合与
-///   `search`（「哪个插件在刷错」必须在当前筛选下回答，不然 tally 的 total 和下面的明细
-///   对不上），按 `error DESC, warn DESC, total DESC` 排；`beforeId`/`limit` 不影响它；
+/// - `plugins` 是每个插件的 `{total, warn, error}`，**吃**会话、时间窗、等级阈值、插件
+///   集合与 `search`（「哪个插件在刷错」必须在当前筛选下回答，不然 tally 的 total 和
+///   下面的明细对不上），按 `error DESC, warn DESC, total DESC` 排；`beforeId`/`limit`
+///   不影响它；
 /// - `since`/`until` 回显归一后的时间串（没传就是 `null`），前端据此确认窗口；
 /// - `search` 回显**归一后**（trim + 截断）的搜索词，没搜就是 `null`；
 ///   `searchTruncated` 是 `true` 表示原词超过 200 字符被截过——搜索不因此报错，但
@@ -649,7 +675,8 @@ fn aggregate_log_plan(query: &AggregateLogQuery) -> ApiResult<AggregateLogPlan> 
 /// 明细的条数仍然可数——把 `items` 长度和 `hasMore` 一起看就够了。
 ///
 /// 插件不存在**不报 404**：这是一个跨插件视图，传一个已卸载插件的 id 进来，正确的回答
-/// 是「这个插件没有日志」（空 tally），而不是让整页 404。
+/// 是「这个插件没有日志」（空 tally），而不是让整页 404。会话同理：日志是历史事实，
+/// `?session=` 指向一个已删除/已归档的会话时，回答是它当年写过的行（或空），不是 404。
 async fn aggregate_logs(
     State(state): State<Arc<AppState>>,
     Query(query): Query<AggregateLogQuery>,
@@ -670,6 +697,7 @@ async fn aggregate_logs(
         "levels": levels,
         "plugins": plugins,
         "hasMore": has_more,
+        "session": plan.filter.session_id,
         "since": plan.filter.since,
         "until": plan.filter.until,
         "search": plan.search.search,
@@ -757,6 +785,9 @@ pub struct AggregateLogExportQuery {
     /// [`parse_meta_flag`] 与 [`aggregate_logs_export`] 的注释）。**不产第二个文件**：
     /// 浏览器下载突然变成两个文件会被拦，所以 HTTP 侧只给一个布尔和一个摘要头。
     pub meta: Option<String>,
+    /// 只导出这个会话写的日志；空白与省略等价（全部会话）。会话不存在不报 404。
+    /// 与列表端的 `?session=`、单插件端的 `?sessionId=` 是同一个存储层条件。
+    pub session: Option<String>,
     /// 等级阈值，口径与 `/plugins/logs` **逐字一致**（≥ 该级别）。
     pub level: Option<String>,
     pub since: Option<String>,
@@ -776,6 +807,7 @@ impl AggregateLogExportQuery {
     /// 转成列表端点那套查询，好让筛选校验走同一个 [`aggregate_filter_parts`]。
     fn as_log_query(&self) -> AggregateLogQuery {
         AggregateLogQuery {
+            session: self.session.clone(),
             level: self.level.clone(),
             since: self.since.clone(),
             until: self.until.clone(),
@@ -806,6 +838,7 @@ fn aggregate_log_export_plan(query: &AggregateLogExportQuery) -> ApiResult<Aggre
     let parts = aggregate_filter_parts(&query.as_log_query())?;
     Ok(AggregateLogExportPlan {
         filter: AggregateLogFilter {
+            session_id: parts.session,
             min_level: parts.min_level,
             since: parts.since,
             until: parts.until,
@@ -867,11 +900,13 @@ fn export_csv(entries: &[AggregateLogEntry]) -> String {
     body
 }
 
-/// `GET /api/plugins/logs/export?format=csv|json&level=&since=&until=&plugin=&search=&limit=`：
+/// `GET /api/plugins/logs/export?format=csv|json&session=&level=&since=&until=&plugin=&search=&limit=`：
 /// 把**当前筛选下最新的一批**日志导成附件（页面上的「导出留档」用它）。
 ///
 /// 与 `GET /api/plugins/logs` 共用同一套筛选（同一个 [`aggregate_filter_parts`]），
 /// 但行为按「留档」而不是「浏览」来定：
+/// - `session`：只导出这个会话写的行；空白与省略等价（全部会话）。会话不存在不报
+///   404——日志是历史事实，会话删了档案还得能查；
 /// - `format`：`csv`（缺省）或 `json`，其它值 400；
 /// - `limit` 只能往小里给：缺省 `EXPORT_ROW_LIMIT`，超过也按它处理，**并在响应头
 ///   `x-lumen-truncated: 1` 说明「还有更多」**（没截断时不带这个头，客户端只看
@@ -931,6 +966,7 @@ async fn aggregate_logs_export(
     // 截断都在这一层生效），和列表端点一个口径。JSON 正文与 `meta` 的指纹共用这一份：
     // 两处各拼一遍 JSON，迟早会在某个字段名上分叉。
     let filters = json!({
+        "session": plan.filter.session_id,
         "level": plan.filter.min_level.map(LogLevel::as_str),
         "since": plan.filter.since,
         "until": plan.filter.until,
@@ -4577,6 +4613,47 @@ mod log_filter_tests {
         );
     }
 
+    /// `?session=` 的三条规则：空白等于没给、首尾空白吃掉、超过
+    /// [`SESSION_FILTER_MAX`] 是 400；而「会话不存在」不是错误——这里只校验参数
+    /// 形状，查不到行由存储层回答。
+    #[test]
+    fn aggregate_session_is_trimmed_capped_and_never_404s() {
+        let filter_session = |raw: Option<&str>| {
+            aggregate_log_plan(&AggregateLogQuery {
+                session: raw.map(str::to_string),
+                ..Default::default()
+            })
+            .expect("合法查询")
+            .filter
+            .session_id
+        };
+
+        assert_eq!(filter_session(None), None);
+        assert_eq!(filter_session(Some("")), None);
+        assert_eq!(filter_session(Some("   ")), None);
+        assert_eq!(filter_session(Some(" s1 ")), Some("s1".to_string()));
+
+        // 上限本身合法，不用缩短。
+        let max = "x".repeat(SESSION_FILTER_MAX);
+        assert_eq!(filter_session(Some(&max)), Some(max.clone()));
+        let err = bad_aggregate(AggregateLogQuery {
+            session: Some(format!("{max}y")),
+            ..Default::default()
+        });
+        assert_eq!(
+            err.message(),
+            format!("session 最多 {SESSION_FILTER_MAX} 个字符")
+        );
+
+        // 不存在的会话不会在解析层被拒：日志是历史事实，删掉的会话也要能查。
+        let plan = aggregate_log_plan(&AggregateLogQuery {
+            session: Some("deleted-session".into()),
+            ..Default::default()
+        })
+        .expect("未知会话不是 400");
+        assert_eq!(plan.filter.session_id.as_deref(), Some("deleted-session"));
+    }
+
     #[test]
     fn search_is_trimmed_truncated_and_never_400() {
         // 两条路由共用同一个归一：同一个词、同一批字段名。
@@ -4786,6 +4863,7 @@ mod log_filter_tests {
     fn export_shares_every_filter_and_every_error_with_the_list() {
         // 同一份筛选在两条路上必须逐字等价——导出的行集合是「页面第一屏那批」。
         let export = aggregate_log_export_plan(&AggregateLogExportQuery {
+            session: Some(" s1 ".into()),
             level: Some(" WARN ".into()),
             since: Some("2026-11-29T00:00:00Z".into()),
             until: Some("2026-11-30T23:00:00+08:00".into()),
@@ -4795,6 +4873,7 @@ mod log_filter_tests {
         })
         .expect("");
         let page = aggregate_log_plan(&AggregateLogQuery {
+            session: Some(" s1 ".into()),
             level: Some(" WARN ".into()),
             since: Some("2026-11-29T00:00:00Z".into()),
             until: Some("2026-11-30T23:00:00+08:00".into()),
@@ -4803,6 +4882,12 @@ mod log_filter_tests {
             ..Default::default()
         })
         .expect("");
+        assert_eq!(export.filter.session_id, page.filter.session_id);
+        assert_eq!(
+            export.filter.session_id.as_deref(),
+            Some("s1"),
+            "导出与列表共用同一个 session 归一"
+        );
         assert_eq!(export.filter.min_level, page.filter.min_level);
         assert_eq!(export.filter.since, page.filter.since);
         assert_eq!(export.filter.until, page.filter.until);

@@ -432,6 +432,7 @@
 | `POST /api/presets/import` | 导入配方（整份重新校验） | `{format, preset, renameOnConflict?}` | `{preset, notice, renamed}` | 400 `bad_request`：格式/字段非法；409 `conflict`：重名且 `renameOnConflict=false` |
 | `POST /api/sessions/{id}/preset` | 把预设套用到会话 | `{presetId}` | `{session, persona, notice}` | 400 `bad_request`：`presetId` 为空；404 `not_found`：预设或会话不存在 |
 | `GET /api/sessions/{id}/preset/{preset_id}/preview` | **预览**套用（只读，不落库） | — | `{notice, applied, changes, persona, personaCreated}` | 404 `not_found`：预设不存在（先判）或会话不存在 |
+| `POST /api/sessions/{id}/preset/undo` | **撤销**最近一次套用（只回退一步） | — | `{session, restored, notice}` | 404 `not_found`：会话不存在；409 `conflict`：没有可撤销的套用 / 套用之后又被改过（列出字段名） |
 
 `PresetInput`（= `AgentPreset` 去掉 `id` / `createdAt` / `updatedAt`）：
 
@@ -458,6 +459,7 @@
 3. 会话 `meta` 记 `presetId`、`presetAppliedAt`（RFC3339），有模板时再记 `promptTemplate`，前端可据此显示「来自哪个预设」；`skills` 非空时写 `meta.skills`，为空时**移除该键**（`skills` 缺失或缺省 = 不限制）。
 4. `notice` 只列出**真正变了**的项，例如 `已套用「深度研究」：人设、模型 preset-demo-1、工具白名单 3 个`；什么都没变则为 `已套用「X」：配置无变化`。
 5. 预设或会话任一不存在 → 404。重复套用同一条预设只会刷新同一条人格，不新增。
+6. 真正写库成功时在会话 `meta.presetUndo` 留一条快照（`before` / `after`），供撤销接口读；预览**不写**这条，所以预览之后直接撤销仍然是 409（见下节）。
 
 **先看后套**（`GET /api/sessions/{id}/preset/{preset_id}/preview`）：
 
@@ -476,6 +478,46 @@
 4. `before` / `after` 为 `null` 表示「原来没有」/「将被移除」。顺序固定：`personaId` → `providerId` → `modelId` → `workspaceDir` → `promptTemplate` → `allowedTools` → `skills`。
 5. `personaCreated: true` 表示那条人格行当前不存在，**套用会新建**；预览本身不建。`persona` 是它的 `id` / `name` 预览（`null` 只会在内部错误时出现）。
 6. 预览不列 `meta.presetId` / `meta.presetAppliedAt` 的差异——它们是无条件写的，不算「可选决策」；也不保证套用一定成功（人格写盘失败仍是套用时的错误）。
+
+#### 撤销最近一次套用（`POST /api/sessions/{id}/preset/undo`）
+
+套用成功那一刻，服务端在会话 `meta.presetUndo` 留一条快照，`before` / `after` 各记**七格**：`personaId`、`providerId`、`modelId`、`workspaceDir`、`promptTemplate`、`skills`、`personaAllowedTools`（= 套用前那条人格的 `allowed_tools`；人格当时不存在则为 `null`）。
+
+- `promptTemplate` / `skills` 为 `null` 表示**当时 `meta` 里没有这个键**：它与空数组在协议里同义（都是不限），但还原必须把键删掉才算真的回退。
+- `personaAllowedTools` 为 `null` 表示「没有之前」（人格是这次套用新建的），不是「这条人格没有白名单」。
+
+```json
+{
+  "at": "2026-12-02T07:28:16.201Z",
+  "presetId": "pres_a0c8bb3d9db54e95",
+  "presetName": "深度研究",
+  "before": { "personaId": null, "providerId": "prov_mock", "modelId": "m1", "workspaceDir": null,
+              "promptTemplate": null, "skills": null, "personaAllowedTools": ["read_file"] },
+  "after":  { "personaId": "preset:pres_a0c8bb3d9db54e95", "providerId": "prov_mock",
+              "modelId": "preset-demo-1", "workspaceDir": null, "promptTemplate": "research-v3",
+              "skills": ["note"], "personaAllowedTools": ["read_file", "write_file"] }
+}
+```
+
+撤销的三条规则：
+
+1. **只回退一步**。`meta.presetUndo` 只保存**最近一次**套用的 `before`；再套一次（同一预设或另一条预设）会被新快照覆盖。所以连套两套后撤销 = 回到「第一套套完之后」，不会一路退回建会话时。撤销也**不回到上一个预设**：旧 `presetId` 没被存进快照，撤销后的会话就是**没有预设**的状态。
+2. **冲突就 409，不做部分撤销**。逐字段比对当前值与 `after`，但只比对**这次套用真正改过**的格（`before != after`）——预设没碰过的字段（例如只换模型的预设没写 `workspaceDir`，之后人手动改了工作区）不算冲突。任一格不一致就整单拒绝，文案列出字段名：
+   `会话在套用之后又改过：模型、技能白名单，无法撤销（请先手动改回或重新套用）`。
+   字段名固定，按还原顺序：`人设`、`供应商`、`模型`、`工作区`、`提示词模板`、`工具白名单`、`技能白名单`。冲突时**什么都不写**（半还原的会话比没还原更难收拾）。
+3. **孤儿人格不回收**。人格行已经不在了（被删或被合并）就只还原会话、不重建人格；`before.personaAllowedTools` 为 `null` 时也不动人格。这两类情况下 `restored` 里**不会**出现「人设（保留当前人格）」这种含糊条目——要么如实说还原成了谁，要么不提。想清掉那条人格就显式 `DELETE /api/personas/{id}`。
+
+顺利时按 `before` 还原七格（`skills` / `promptTemplate` 为 `null` → 删键），再移除 `meta.presetUndo`、`meta.presetAppliedAt`、`meta.presetId` 三个书签。`restored` 与 `notice` 冒号后逐项一致；值是 `null` 的格记作 `<项>（已清除）`。
+
+```json
+{
+  "session": { "id": "s_c26651a632594130bcd2b63d9c9bad99", "personaId": null, "modelId": "m1", "meta": {} },
+  "restored": ["人设（已清除）", "模型 m1", "提示词模板（已清除）", "技能白名单（已清除）"],
+  "notice": "已撤销「深度研究」：人设（已清除）、模型 m1、提示词模板（已清除）、技能白名单（已清除）"
+}
+```
+
+撤销**不删预设、不删消息**，也不动 `systemPromptOverride` 等预设没写过的字段。从没套过（含 `meta` 为 `null` 的老会话）→ 409 `这个会话没有可撤销的预设套用`。
 
 **技能白名单的三条拒绝语义**（套用后在该会话内生效）：
 
@@ -531,7 +573,20 @@
     "personaId": "preset:pres_a0c8bb3d9db54e95",
     "providerId": "prov_mock",
     "modelId": "preset-demo-1",
-    "meta": { "presetId": "pres_a0c8bb3d9db54e95", "presetAppliedAt": "2026-12-02T07:28:16.201Z" }
+    "meta": {
+      "presetId": "pres_a0c8bb3d9db54e95",
+      "presetAppliedAt": "2026-12-02T07:28:16.201Z",
+      "presetUndo": {
+        "at": "2026-12-02T07:28:16.201Z",
+        "presetId": "pres_a0c8bb3d9db54e95",
+        "presetName": "深度研究",
+        "before": { "personaId": "p_default", "providerId": null, "modelId": "m1", "workspaceDir": null,
+                    "promptTemplate": null, "skills": null, "personaAllowedTools": ["read_file"] },
+        "after":  { "personaId": "preset:pres_a0c8bb3d9db54e95", "providerId": "prov_mock",
+                    "modelId": "preset-demo-1", "workspaceDir": null, "promptTemplate": null,
+                    "skills": null, "personaAllowedTools": ["read_file", "write_file"] }
+      }
+    }
   },
   "persona": { "id": "preset:pres_a0c8bb3d9db54e95", "name": "预设 · 深度研究" },
   "notice": "已套用「深度研究」：人设、模型 preset-demo-1、工具白名单 2 个"
@@ -1299,8 +1354,8 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `GET /api/plugins/{id}/logs/sessions?since=` | 按会话汇总该插件的日志（页面下拉与「只看异常」用） | `since` 可选（严格 RFC3339），同时收窄会话组与 orphan 组；非法 `since` 是 400 | `{id, sessions:[{sessionId, title, total, warn, error, firstAt, lastAt}], orphan:{total, warn, error}}`；`sessions` 按最近活跃倒序、最多 20 个；`title` 优先取会话标题，缺失时回落 id 前 12 位；`session_id` 为 `NULL`/空串的日志归到 `orphan`——**单独 `COUNT`/`SUM`，不占 `sessions` 的 20 个名额**，所以会话再多 orphan 也是全量 | 400 `bad_request`（`since` 非 RFC3339）、404 `not_found` |
 | `DELETE /api/plugins/{id}/logs` | 清空该插件的日志 | — | `{id, removed}`；日志不是账本，删了不补写（没有按会话删的入口） | 404 `not_found` |
 | `GET /api/plugins/log-counts?sessionId=&since=` | 全部插件的日志条数，可按会话与时间范围筛 | `sessionId` 可选，空串/空白等于不筛；`since` 可选（严格 RFC3339）；两者可同时给 | `{counts:{pluginId:n}}`；没有日志（或该会话/该时间范围内没有日志）的插件不出现；非法 `since` 是 400 `{"error":"since 需要 RFC3339 时间","code":"bad_request"}` | 400 `bad_request` |
-| `GET /api/plugins/logs?level=&since=&until=&plugin=&beforeId=&limit=&search=` | **跨插件**的同一时间窗：一个页面看全部插件最近的 warn/error（新 → 旧） | `level`/`since`/`until`/`beforeId`/`limit`/`search` 与单插件版**逐字同义**（同一个阈值级别校验、同一套 RFC3339 归一与「since 不能晚于 until」、同样 `limit+1` 判 `hasMore`、同样游标不存在时返回空页；`search` 同样是大小写不敏感的子串、`%`/`_` 按字面、空串等于不过滤、trim 后按 200 字符截断并由 `searchTruncated` 告知）；多一个 `plugin`：逗号分隔的插件 id（`plugin=a,b`），逐项 trim、丢空串、去重保序、最多取 64 个，**空串/全空白等于不筛**（`plugin=` 与不带一样是全量），未知 id 不报错、只是筛不出东西；静态 `/plugins/logs` 与 `/plugins/{id}/logs` 不冲突 | `{items:[{id, pluginId, level, message, at, sessionId}], levels:{debug,info,warn,error}, plugins:[{id, total, warn, error}], hasMore, since, until, search, searchTruncated}`；**故意没有 `total`**——当前筛选下的条数就是 `levels` 里 ≥ 阈值那几级的和，客户端自己加（多返回一个数就多一处会和 `levels` 对不上的地方）；`levels` 吃时间窗与 `plugin` 集合、**既不吃 `level` 阈值也不吃 `search`**（否则切到「≥ warn」时 debug/info 两张卡永远是 0，看不出这个窗口里到底有没有）；`plugins` 是每插件 tally，**吃时间窗 + 阈值 + `plugin` 集合 + `search`**（否则「命中 2 条」下面会列着 12 条的插件合计）、忽略 `beforeId`/`limit`（读起来就是「在这个筛选下谁在刷错」），按 `error` → `warn` → `total` → `id` 倒序，选着 `warn` 时 `total` 只数 `warn/error`，`plugin=` 过滤后这一条只剩选中的插件；`hasMore` 只指「还有更早的行」 | 400 `bad_request`（`level` 不在四级内、`since`/`until` 非 RFC3339、`since > until`），文案与单插件版一字不差；**未知插件不 404**（聚合视图不该因为一个已卸的插件整页失败） |
-| `GET /api/plugins/logs/export?format=&meta=&level=&since=&until=&plugin=&search=&limit=` | 把**当前筛选下最新的一批**日志导成附件（留档：CSV 丢进 Excel，JSON 连筛选条件一起存） | `format` 只认 `csv`（缺省）与 `json`，首尾空白与大小写不敏感，其它值 400；`meta` 是**布尔**（缺省关，只认 `1`/`true` 与 `0`/`false`，空串等于没传，其它值 400），且**只对 `csv` 生效**——配 `format=json` 是 400「meta 只对 csv 生效（json 自带 filters）」，因为 JSON 正文自己就带着 `exportedAt`/`filters`/`count`/`hasMore`；`level`/`since`/`until`/`plugin`/`search` 与 `GET /api/plugins/logs` **逐字同义**（同一个校验函数、同一句 400）；`limit` **只能往小里给**，缺省与上限都是 5000（超过按 5000，非正数按 1）；`beforeId` **收下但不理**（导出是快照、不续传，传了也不报错）；**不带 `levels`/`plugins` tally** | `content-type` 是 `text/csv; charset=utf-8` 或 `application/json; charset=utf-8`，`content-disposition: attachment; filename="lumen-plugin-logs-<YYYY-MM-DD>.<csv\|json>"`（UTC 日期）；被截断时多一个 `x-lumen-truncated: 1`（没截断就没有这个头）；`meta=1` 且 CSV 时多一个 `x-lumen-meta-sha256: <64 位小写 hex>`，**正文一个字节都不变**（见下文「插件日志导出」）。CSV：UTF-8 BOM + CRLF，表头 `at,plugin,level,session,message`，字段按 RFC4180 转义（双引号包裹 + `""`），`message` 里的换行原样保留，`sessionId` 为空时是空列。JSON：`{exportedAt, filters:{level,since,until,plugin,search}, count, hasMore, items:[…与列表 item 同形…]}` | 400 `bad_request`：`format` 不是 `csv`/`json`（文案「format 只能是 csv 或 json（缺省 csv）」）、`meta` 不是 0/1、`meta=1` 配 `format=json`，以及列表那套筛选错误（`level` 未知、`since`/`until` 非 RFC3339、`since > until`） |
+| `GET /api/plugins/logs?session=&level=&since=&until=&plugin=&beforeId=&limit=&search=` | **跨插件**的同一时间窗：一个页面看全部插件最近的 warn/error（新 → 旧） | `session`/`level`/`since`/`until`/`beforeId`/`limit`/`search` 与单插件版**逐字同义**（同一个阈值级别校验、同一套 RFC3339 归一与「since 不能晚于 until」、同样 `limit+1` 判 `hasMore`、同样游标不存在时返回空页；`search` 同样是大小写不敏感的子串、`%`/`_` 按字面、空串等于不过滤、trim 后按 200 字符截断并由 `searchTruncated` 告知）；多一个 `session`：只留这个会话写的行（参数名与导出端点一致，单插件版叫 `sessionId`），空串/纯空白等于不筛，trim 后超过 64 个字符 → 400「session 最多 64 个字符」，**会话不存在不报 404**（日志是历史事实，删掉的会话也要能查）；多一个 `plugin`：逗号分隔的插件 id（`plugin=a,b`），逐项 trim、丢空串、去重保序、最多取 64 个，**空串/全空白等于不筛**（`plugin=` 与不带一样是全量），未知 id 不报错、只是筛不出东西；静态 `/plugins/logs` 与 `/plugins/{id}/logs` 不冲突 | `{items:[{id, pluginId, level, message, at, sessionId}], levels:{debug,info,warn,error}, plugins:[{id, total, warn, error}], hasMore, session, since, until, search, searchTruncated}`；**故意没有 `total`**——当前筛选下的条数就是 `levels` 里 ≥ 阈值那几级的和，客户端自己加（多返回一个数就多一处会和 `levels` 对不上的地方）；`levels` 吃会话、时间窗与 `plugin` 集合、**既不吃 `level` 阈值也不吃 `search`**（否则切到「≥ warn」时 debug/info 两张卡永远是 0，看不出这个窗口里到底有没有）；`plugins` 是每插件 tally，**吃会话 + 时间窗 + 阈值 + `plugin` 集合 + `search`**（否则「命中 2 条」下面会列着 12 条的插件合计）、忽略 `beforeId`/`limit`（读起来就是「在这个筛选下谁在刷错」），按 `error` → `warn` → `total` → `id` 倒序，选着 `warn` 时 `total` 只数 `warn/error`，`plugin=` 过滤后这一条只剩选中的插件；`hasMore` 只指「还有更早的行」；`session` 回显 trim 后的会话 id（不筛为 `null`） | 400 `bad_request`（`level` 不在四级内、`since`/`until` 非 RFC3339、`since > until`、`session` 超过 64 字符），文案与单插件版一字不差；**未知插件不 404**、**未知会话也不 404**（聚合视图不该因为一个已卸的插件或一个已删的会话整页失败） |
+| `GET /api/plugins/logs/export?format=&meta=&session=&level=&since=&until=&plugin=&search=&limit=` | 把**当前筛选下最新的一批**日志导成附件（留档：CSV 丢进 Excel，JSON 连筛选条件一起存） | `format` 只认 `csv`（缺省）与 `json`，首尾空白与大小写不敏感，其它值 400；`meta` 是**布尔**（缺省关，只认 `1`/`true` 与 `0`/`false`，空串等于没传，其它值 400），且**只对 `csv` 生效**——配 `format=json` 是 400「meta 只对 csv 生效（json 自带 filters）」，因为 JSON 正文自己就带着 `exportedAt`/`filters`/`count`/`hasMore`；`session`/`level`/`since`/`until`/`plugin`/`search` 与 `GET /api/plugins/logs` **逐字同义**（同一个校验函数、同一句 400）；`session` 空白等于不筛、trim 后超过 64 个字符 → 400，**会话不存在不报 404**（历史事实）；`limit` **只能往小里给**，缺省与上限都是 5000（超过按 5000，非正数按 1）；`beforeId` **收下但不理**（导出是快照、不续传，传了也不报错）；**不带 `levels`/`plugins` tally** | `content-type` 是 `text/csv; charset=utf-8` 或 `application/json; charset=utf-8`，`content-disposition: attachment; filename="lumen-plugin-logs-<YYYY-MM-DD>.<csv\|json>"`（UTC 日期）；被截断时多一个 `x-lumen-truncated: 1`（没截断就没有这个头）；`meta=1` 且 CSV 时多一个 `x-lumen-meta-sha256: <64 位小写 hex>`，**正文一个字节都不变**（见下文「插件日志导出」）。CSV：UTF-8 BOM + CRLF，表头 `at,plugin,level,session,message`，字段按 RFC4180 转义（双引号包裹 + `""`），`message` 里的换行原样保留，`sessionId` 为空时是空列。JSON：`{exportedAt, filters:{session,level,since,until,plugin,search}, count, hasMore, items:[…与列表 item 同形…]}` | 400 `bad_request`：`format` 不是 `csv`/`json`（文案「format 只能是 csv 或 json（缺省 csv）」）、`meta` 不是 0/1、`meta=1` 配 `format=json`，以及列表那套筛选错误（`level` 未知、`since`/`until` 非 RFC3339、`since > until`、`session` 超 64 字符） |
 
 日志的 `at` 是宿主写入时的 UTC 毫秒串（`2026-11-30T08:01:02.123Z`，定长 24 字符），`since`/`until` 也被归一成同一形状，所以 SQL 里直接做**字符串**比较就等价于时间比较；这是一条硬前提——改写入格式（带偏移、去掉毫秒）必须同时改存储层的比较。翻页用 `beforeId` 游标而不是 `offset`：同一毫秒的多条日志靠 `(at DESC, id DESC)` 里的 `id` 决胜，所以「加载更早」既不重复也不丢行。
 
@@ -1318,6 +1373,7 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
     { "id": "logdemo", "total": 1, "warn": 1, "error": 0 }
   ],
   "hasMore": false,
+  "session": null,
   "since": null,
   "until": null
 }
@@ -1328,8 +1384,15 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 #### 插件日志导出
 
 `GET /api/plugins/logs/export` 与 `GET /api/plugins/logs` **共用同一套筛选**（同一个
-`aggregate_filter_parts`：`level` 阈值、`since`/`until` 归一与「不能倒序」、`plugin`
-集合、`search` 口径），差别只在交付方式——列表是给人翻的，导出是给人留档的：
+`aggregate_filter_parts`：`session` 会话、`level` 阈值、`since`/`until` 归一与「不能
+倒序」、`plugin` 集合、`search` 口径），差别只在交付方式——列表是给人翻的，导出是给人
+留档的：
+
+- **`session=<id>`：导出与前缀筛选同源**。它用的就是列表页「按会话收窄」那一个存储层
+  条件（同一个 `normalize_session`、同一条 `session_id = ?`），不是前端先查会话再过滤，
+  所以导出的行集合 = 页面上选中该会话时看到的那批。空白等于不筛，`trim` 后超过 64 个
+  字符是 400。**会话不存在不报 404**：日志是历史事实，会话删了、归档了，按 id 仍然要
+  能导出来（查不到就是 0 行，不是错误）。
 
 - **两种格式**：`format=csv`（缺省）或 `format=json`。CSV 是「丢进 Excel 排序/透视」的
   形状（UTF-8 BOM + CRLF + RFC4180 转义，`message` 里的换行原样保留，不压成空格）；
@@ -1364,13 +1427,14 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
   ```json
   { "count": 2, "exportedAt": "2026-11-30T08:01:02.123Z",
     "filters": { "level": "warn", "plugin": ["logdemo"], "search": null,
-                 "since": null, "until": null },
+                 "session": null, "since": null, "until": null },
     "hasMore": false }
   ```
 
   序列化口径（客户端复算时必须照这个来）：**紧凑 JSON**（无空格换行）、**键按字典序**
   排（`count` → `exportedAt` → `filters` → `hasMore`；`filters` 里是 `level` →
-  `plugin` → `search` → `since` → `until`）、**非 ASCII 原样 UTF-8**（不转 `\uXXXX`）。
+  `plugin` → `search` → `session` → `since` → `until`）、**非 ASCII 原样 UTF-8**（不转
+  `\uXXXX`）。
   Python 里就是 `json.dumps(obj, separators=(",", ":"), sort_keys=True,
   ensure_ascii=False)`。
 
@@ -1390,7 +1454,7 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 ```bash
 lumen plugin logs-export                                  # csv → stdout
 lumen plugin logs-export --format json | jq .count        # 直接喂管道
-lumen plugin logs-export --out logs.csv --level warn --plugin a,b --limit 2000
+lumen plugin logs-export --out logs.csv --session 01j9z…ab --level warn --limit 2000
 lumen plugin logs-export --out logs.csv --meta            # 顺手写 logs.meta.json
 lumen plugin logs-export --all --out logs.csv            # 整个历史：logs-part01.csv、-part02.csv …
 lumen plugin logs-export --all --until 2026-11-30T00:00:00.000Z --out logs.csv   # 从这一段往前导
@@ -1401,6 +1465,7 @@ lumen plugin logs-export --all --until 2026-11-30T00:00:00.000Z --out logs.csv  
 | `--format <csv\|json>` | `csv` | 两种格式的正文与 HTTP 端点**逐字一致**（见上一节）；其它值退出码 2 |
 | `--out <path>` | `-` | `-` 表示 stdout；其它值是文件路径，写成功后向 stderr 打一行人话 |
 | `--meta [<path>]` | 关 | 顺手落一份旁挂元数据（**只对 csv**）。三种形态见下；配 `--format json` 或 `--out -`（不带值）退出码 2 |
+| `--session <id>` | 无 | 只导出这个会话写的日志（空白等于不筛；超过 64 字符退出码 2；**会话不存在不报错**，只是 0 行）。配 `--all` 时**每一窗**都带着它，不是只筛第一窗 |
 | `--level <all\|debug\|info\|warn\|error>` | `all` | 阈值语义，`all` 等于不筛；大小写不敏感，其它值退出码 2 |
 | `--since <RFC3339>` / `--until <RFC3339>` | 无 | 严格 RFC3339，归一成定长 UTC 毫秒串再比较；`since > until` 退出码 2 |
 | `--plugin <a,b>` | 无 | `--plugin a,b` 与 `--plugin a --plugin b` 都行（可混用）；去重保序，最多 64 个，超了截断并在 stderr 提示 |
@@ -1429,7 +1494,8 @@ lumen plugin logs-export --all --until 2026-11-30T00:00:00.000Z --out logs.csv  
   "exportedAt": "2026-11-30T08:01:02.123Z",
   "format": "csv",
   "filters": { "level": "warn", "since": null, "until": null,
-               "plugin": ["logdemo"], "search": null, "limit": 5000 },
+               "plugin": ["logdemo"], "search": null, "session": null,
+               "limit": 5000 },
   "count": 2,
   "hasMore": false,
   "file": { "name": "logs.csv", "bytes": 137,
@@ -1441,7 +1507,7 @@ lumen plugin logs-export --all --until 2026-11-30T00:00:00.000Z --out logs.csv  
   两条数据）。对账时别用「数 `\n`」——`message` 里原样保留的换行也含 `\n` 与前后的
   `\r\n`（引号内），只有记录分隔符的 CRLF 才是行边界。
 - `filters.limit` 是**夹取之后**实际生效的上限（`--limit 999999` 记 5000），不是命令
-  行原样那个数；`filters` 其余五键与 JSON 导出 / HTTP 端点逐字同义（都是归一后的值）。
+  行原样那个数；`filters` 其余六键与 JSON 导出 / HTTP 端点逐字同义（都是归一后的值）。
 - `file.name` 是导出文件名（`logs.csv`）；`--out - --meta <path>` 时正文进管道、没有
   文件名，这里就记 `"-"`（与 `--out` 的写法一致），`file.sha256` 仍然算的是**那次
   stdout 写出的字节**，所以事后用管道另存的文件能对上。

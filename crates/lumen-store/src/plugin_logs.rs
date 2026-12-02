@@ -294,45 +294,54 @@ const FILTER_WHERE: &str = "plugin_id = ?1
                 END >= ?5)
            AND (?6 IS NULL OR message LIKE ?6 ESCAPE '\\')";
 
-/// 跨插件聚合（[`AggregateLogFilter`]）共用的 WHERE 主体（`?1`..`?5`）：时间下界、
-/// 时间上界、等级阈值、插件集合、消息搜索。
+/// 跨插件聚合（[`AggregateLogFilter`]）共用的 WHERE 主体（`?1`..`?6`）：会话、时间
+/// 下界、时间上界、等级阈值、插件集合、消息搜索。
 ///
-/// 和 [`FILTER_WHERE`] 的区别只有两点：**没有** `plugin_id = ?1` 这个硬绑定，插件
-/// 换成可选的集合；等级阈值与搜索因此各前移一位（`?3` / `?5`）。时间比较走字符串的
-/// 前提见 [`FILTER_WHERE`] 的注释（`at` 与入参都是归一过的定长 UTC 毫秒串），这里
-/// 一模一样。
+/// 和 [`FILTER_WHERE`] 的区别只有一点：**没有** `plugin_id = ?1` 这个硬绑定，插件换
+/// 成可选的集合。会话筛选保持同一位置（`?1`），所以两个入口的「按会话收窄」是同一
+/// 条 `session_id = ?`，不靠前端先查会话再过滤。时间比较走字符串的前提见
+/// [`FILTER_WHERE`] 的注释（`at` 与入参都是归一过的定长 UTC 毫秒串），这里一模一样。
 ///
-/// 插件集合用 `IN (SELECT value FROM json_each(?4))` 而不是拼 `?N, ?N+1, …`：
+/// 插件集合用 `IN (SELECT value FROM json_each(?5))` 而不是拼 `?N, ?N+1, …`：
 /// 占位符数量不必随插件个数膨胀，一条 SQL 同时覆盖「一个插件」「三个插件」「全部插件」
-/// 三种情形；`plugins` 传 `NULL` 时 `json_each(NULL)` 是空集，`?4 IS NULL` 先短路，
+/// 三种情形；`plugins` 传 `NULL` 时 `json_each(NULL)` 是空集，`?5 IS NULL` 先短路，
 /// 结果就是「不筛」。（同一个写法在 `knowledge.rs` 的 `RetrievalWhere::ids` 里已经在用。）
-const AGGREGATE_WHERE: &str = "(?1 IS NULL OR at >= ?1)
-           AND (?2 IS NULL OR at <= ?2)
-           AND (?3 IS NULL OR
+const AGGREGATE_WHERE: &str = "(?1 IS NULL OR session_id = ?1)
+           AND (?2 IS NULL OR at >= ?2)
+           AND (?3 IS NULL OR at <= ?3)
+           AND (?4 IS NULL OR
                 CASE level
                     WHEN 'debug' THEN 0
                     WHEN 'info' THEN 1
                     WHEN 'warn' THEN 2
                     WHEN 'error' THEN 3
                     ELSE 1
-                END >= ?3)
-           AND (?4 IS NULL OR plugin_id IN (SELECT value FROM json_each(?4)))
-           AND (?5 IS NULL OR message LIKE ?5 ESCAPE '\\')";
+                END >= ?4)
+           AND (?5 IS NULL OR plugin_id IN (SELECT value FROM json_each(?5)))
+           AND (?6 IS NULL OR message LIKE ?6 ESCAPE '\\')";
 
-/// [`Store::aggregate_log_levels`] 的 WHERE 主体（`?1`..`?3`）：时间下界、时间上界、
-/// 插件集合——**故意没有**等级阈值，也**故意没有**消息搜索。
+/// [`Store::aggregate_log_levels`] 的 WHERE 主体（`?1`..`?4`）：会话、时间下界、
+/// 时间上界、插件集合——**故意没有**等级阈值，也**故意没有**消息搜索。
 ///
 /// 四级计数是给页面顶上那四张卡的：切到「≥ warn」时 `debug` / `info` 两张卡必须还能
-/// 显示这个窗口里有多少条，否则它们永远是 0，卡片就成了摆设。所以这里只跟时间窗和
-/// 插件集合走，不吃 [`AggregateLogFilter::min_level`]。
+/// 显示这个窗口里有多少条，否则它们永远是 0，卡片就成了摆设。所以这里只跟会话、
+/// 时间窗和插件集合走，不吃 [`AggregateLogFilter::min_level`]。
 ///
 /// 搜索同理：四张卡回答的是「这个窗口里有多少条」，不是「有多少条命中关键词」。如果
 /// 它跟着搜索走，搜索没命中时四张卡全变 0，页面就只能说「没有日志」——但真相是
 /// 「有 4213 条日志，只是都被当前的搜索挡住了」，那才是用户需要看到的结论。所以
 /// 空状态的判断（`levels` 有数 vs 明细为空）继续成立。
-const AGGREGATE_SCOPE_WHERE: &str = "(?1 IS NULL OR at >= ?1)
-           AND (?2 IS NULL OR at <= ?2)
-           AND (?3 IS NULL OR plugin_id IN (SELECT value FROM json_each(?3)))";
+const AGGREGATE_SCOPE_WHERE: &str = "(?1 IS NULL OR session_id = ?1)
+           AND (?2 IS NULL OR at >= ?2)
+           AND (?3 IS NULL OR at <= ?3)
+           AND (?4 IS NULL OR plugin_id IN (SELECT value FROM json_each(?4)))";
+
+/// `session` 筛选参数的长度上限。
+///
+/// 会话 id 是宿主生成的短标识（`new_id()`），64 个字符足够覆盖任何真实值。超长输入
+/// 直接拒绝而不是截断：截断会静默指向另一个（或不存在的）会话，让导出看起来「成功
+/// 但少了几行」，比 400 难查得多。HTTP 与 CLI 共用这一个常量。
+pub const SESSION_FILTER_MAX: usize = 64;
 
 /// [`AggregateLogFilter::plugins`] 最多认多少个插件。
 ///
@@ -345,6 +354,8 @@ pub const AGGREGATE_PLUGIN_MAX: usize = 64;
 /// 可选的插件集合。
 ///
 /// 字段语义：
+/// - `session_id`：只留这个会话写的行；`None` / 空白 = **全部会话**（包括 `session_id`
+///   为 `NULL` 的加载期日志）；
 /// - `min_level`：**「≥ 该级别」**，`Some(Warn)` 等价于只看 `warn` + `error`；
 /// - `since` / `until`：RFC3339，两端都含（`at >= since`、`at <= until`）；
 /// - `plugins`：`None` / 空 / 全空白 = **全部插件**（不是「一个都不要」）；
@@ -358,6 +369,7 @@ pub const AGGREGATE_PLUGIN_MAX: usize = 64;
 /// 属于插件 B——两个比较键（`at` 再 `id`）都不依赖插件，翻页仍然既不重复也不漏。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AggregateLogFilter {
+    pub session_id: Option<String>,
     pub min_level: Option<LogLevel>,
     pub since: Option<String>,
     pub until: Option<String>,
@@ -368,9 +380,10 @@ pub struct AggregateLogFilter {
 }
 
 impl AggregateLogFilter {
-    /// 全部插件、不限等级、不限时间、不搜索、第一页从最新开始。
+    /// 全部插件、全部会话、不限等级、不限时间、不搜索、第一页从最新开始。
     pub fn all() -> Self {
         Self {
+            session_id: None,
             min_level: None,
             since: None,
             until: None,
@@ -381,12 +394,12 @@ impl AggregateLogFilter {
         }
     }
 
-    /// SQL 里的等级阈值（`?3`）：`None` 表示不筛。
+    /// SQL 里的等级阈值（`?4`）：`None` 表示不筛。
     pub fn min_rank(&self) -> Option<i64> {
         self.min_level.map(LogLevel::rank)
     }
 
-    /// 绑进 SQL 的 `LIKE` 模式（`?5`）：`None` 表示不搜索。
+    /// 绑进 SQL 的 `LIKE` 模式（`?6`）：`None` 表示不搜索。
     fn search_pattern(&self) -> Option<String> {
         self.search.as_deref().map(like_pattern)
     }
@@ -411,9 +424,10 @@ impl AggregateLogFilter {
         out
     }
 
-    /// 入口归一：时间归一成定长 UTC 毫秒串、搜索词 trim + 截断、游标去空白、`limit`
-    /// 夹取、插件集合去重。
+    /// 入口归一：会话去空白、时间归一成定长 UTC 毫秒串、搜索词 trim + 截断、游标
+    /// 去空白、`limit` 夹取、插件集合去重。
     fn normalized(mut self) -> Self {
+        self.session_id = normalize_session(self.session_id.as_deref()).map(str::to_string);
         self.since = self.since.as_deref().and_then(normalize_log_since);
         self.until = self.until.as_deref().and_then(normalize_log_since);
         self.search = normalize_log_search(self.search.as_deref()).search;
@@ -424,7 +438,7 @@ impl AggregateLogFilter {
         self
     }
 
-    /// 绑进 SQL 的插件集合（`?4` / `?3`）：JSON 数组串，`None` 表示不筛。
+    /// 绑进 SQL 的插件集合（`?5` / `?4`）：JSON 数组串，`None` 表示不筛。
     fn plugins_json(&self) -> Option<String> {
         self.plugins.as_ref().map(crate::db::json)
     }
@@ -1019,11 +1033,15 @@ impl Store {
     // 三个方法吃同一个 [`AggregateLogFilter`]、共用 [`AGGREGATE_WHERE`]，但**各自
     // 忽略的东西不同**，这是刻意的：
     //
-    // | 方法                    | 时间窗 | 等级阈值 | 插件集合 | 搜索 | 游标/limit |
-    // |-------------------------|--------|----------|----------|------|------------|
-    // | `list_aggregate_logs`   | 吃     | 吃       | 吃       | 吃   | 吃         |
-    // | `aggregate_log_plugins` | 吃     | 吃       | 吃       | 吃   | **忽略**   |
-    // | `aggregate_log_levels`  | 吃     | **忽略** | 吃       | **忽略** | **忽略** |
+    // | 方法                    | 会话 | 时间窗 | 等级阈值 | 插件集合 | 搜索 | 游标/limit |
+    // |-------------------------|------|--------|----------|----------|------|------------|
+    // | `list_aggregate_logs`   | 吃   | 吃     | 吃       | 吃       | 吃   | 吃         |
+    // | `aggregate_log_plugins` | 吃   | 吃     | 吃       | 吃       | 吃   | **忽略**   |
+    // | `aggregate_log_levels`  | 吃   | 吃     | **忽略** | 吃       | **忽略** | **忽略** |
+    //
+    // 会话是**范围**而不是「过滤条件」：选中一个会话时，明细、tally、四张计数卡
+    // 都应该只描述那个会话，否则「这个会话有 4213 条」和「全部会话有 50000 条」
+    // 会同时出现在屏幕上。
     //
     // `plugins` 这份 tally 答的是「当前这个筛选下，谁在刷错」——如果它不吃等级阈值，
     // 选着「≥ warn」却看到某插件 total 里混着 debug，表格和下面的明细就对不上；搜索
@@ -1058,17 +1076,18 @@ impl Store {
                 "SELECT id, plugin_id, level, message, at, session_id
                  FROM plugin_logs
                  WHERE {AGGREGATE_WHERE}
-                   AND (?6 IS NULL
-                        OR at < (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?6)
-                        OR (at = (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?6)
-                            AND id < ?6))
+                   AND (?7 IS NULL
+                        OR at < (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?7)
+                        OR (at = (SELECT cursor.at FROM plugin_logs cursor WHERE cursor.id = ?7)
+                            AND id < ?7))
                  ORDER BY at DESC, id DESC
-                 LIMIT ?7"
+                 LIMIT ?8"
             );
             let mut stmt = conn.prepare(&sql).map_err(db_err)?;
             let rows = stmt
                 .query_map(
                     params![
+                        filter.session_id,
                         filter.since,
                         filter.until,
                         filter.min_rank(),
@@ -1104,7 +1123,7 @@ impl Store {
     /// 「拿着导出文件的最后一行接着导」会让人以为文件是连续的分片，而它其实是快照。
     ///
     /// 其余筛选维度与 [`Store::list_aggregate_logs`] 共用 [`AGGREGATE_WHERE`]：同一个
-    /// 时间窗、同一个等级阈值、同一份插件集合、同一个 [`like_pattern`]——导出的行集合
+    /// 会话、同一个时间窗、同一个等级阈值、同一份插件集合、同一个 [`like_pattern`]——导出的行集合
     /// 一定是「同一筛选下页面第一次打开时看到的那批」，不会多也不会少。
     ///
     /// 调用方多取一条（`limit + 1`）就能判断「还有更多」；本方法不替它截断，也不返回
@@ -1124,12 +1143,13 @@ impl Store {
                  FROM plugin_logs
                  WHERE {AGGREGATE_WHERE}
                  ORDER BY at DESC, id DESC
-                 LIMIT ?6"
+                 LIMIT ?7"
             );
             let mut stmt = conn.prepare(&sql).map_err(db_err)?;
             let rows = stmt
                 .query_map(
                     params![
+                        filter.session_id,
                         filter.since,
                         filter.until,
                         filter.min_rank(),
@@ -1179,6 +1199,7 @@ impl Store {
             let rows = stmt
                 .query_map(
                     params![
+                        filter.session_id,
                         filter.since,
                         filter.until,
                         filter.min_rank(),
@@ -1207,7 +1228,7 @@ impl Store {
     /// 当前**时间窗 + 插件集合**下的四级计数（`debug` / `info` / `warn` / `error`）。
     ///
     /// 与单插件版 [`Store::plugin_log_levels`] 的差别只在范围：那边是「该插件的全部
-    /// 日志、不受任何筛选影响」，这边跟着 `since`/`until`/`plugins` 走，但仍然
+    /// 日志、不受任何筛选影响」，这边跟着 `session_id`/`since`/`until`/`plugins` 走，但仍然
     /// **忽略 `min_level`**（理由见 [`AGGREGATE_SCOPE_WHERE`]）——四张卡要能回答
     /// 「这个窗口里各有多少条」，而不是「在我选的阈值之上各有多少条」。
     pub async fn aggregate_log_levels(
@@ -1224,9 +1245,10 @@ impl Store {
             );
             let mut stmt = conn.prepare(&sql).map_err(db_err)?;
             let rows = stmt
-                .query_map(params![filter.since, filter.until, plugins], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                })
+                .query_map(
+                    params![filter.session_id, filter.since, filter.until, plugins],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
                 .map_err(db_err)?;
             let mut counts = PluginLogLevelCounts::default();
             for row in rows {
@@ -1252,6 +1274,10 @@ pub fn normalize_log_since(value: &str) -> Option<String> {
 }
 
 /// 会话筛选参数归一：`None` / 空白 → `None`（不筛），其余去掉首尾空白。
+///
+/// [`PluginLogFilter`] 与 [`AggregateLogFilter`] 共用这一份：单插件端点、聚合列表、
+/// 导出、CLI 的「空白等于没给」必须是同一个判断，否则同一个 `--session " "` 在
+/// 页面上是「全部会话」、在命令行里却成了「筛一个叫空串的会话」。
 fn normalize_session(session_id: Option<&str>) -> Option<&str> {
     session_id.map(str::trim).filter(|id| !id.is_empty())
 }
@@ -1715,6 +1741,104 @@ mod tests {
         rows.iter()
             .map(|row| (row.at.clone(), row.id.clone()))
             .collect()
+    }
+
+    /// 同一插件的两条日志分属两个会话：`session_id` 只放行其中一条，且会话是
+    /// **范围**——四张计数卡与插件 tally 也一起收窄，不能出现「明细 1 条、卡片 2 条」。
+    #[tokio::test]
+    async fn aggregate_session_filter_keeps_only_that_session() {
+        let temp = TempStore::new();
+        temp.store
+            .insert_plugin_log(
+                PluginLogEntry::new("demo", "info", "会话 A 的日志")
+                    .at("2026-11-30T10:00:00.000Z")
+                    .session("sess-a"),
+            )
+            .await
+            .unwrap();
+        temp.store
+            .insert_plugin_log(
+                PluginLogEntry::new("demo", "error", "会话 B 的日志")
+                    .at("2026-11-30T09:00:00.000Z")
+                    .session("sess-b"),
+            )
+            .await
+            .unwrap();
+
+        let filter = AggregateLogFilter {
+            session_id: Some("sess-a".to_string()),
+            ..AggregateLogFilter::all()
+        };
+        let rows = temp.store.list_aggregate_logs(&filter).await.unwrap();
+        assert_eq!(rows.len(), 1, "只该拿到会话 A 的那一条");
+        assert_eq!(rows[0].message, "会话 A 的日志");
+        assert_eq!(rows[0].session_id.as_deref(), Some("sess-a"));
+
+        let levels = temp.store.aggregate_log_levels(&filter).await.unwrap();
+        assert_eq!(
+            (levels.debug, levels.info, levels.warn, levels.error),
+            (0, 1, 0, 0)
+        );
+        let tally = temp.store.aggregate_log_plugins(&filter).await.unwrap();
+        assert_eq!(tally.len(), 1);
+        assert_eq!(tally[0].total, 1, "tally 跟着会话收窄");
+
+        let exported = temp.store.export_aggregate_logs(&filter, 10).await.unwrap();
+        assert_eq!(exported.len(), 1, "导出与列表共用同一个 session 条件");
+        assert_eq!(exported[0].session_id.as_deref(), Some("sess-a"));
+
+        let all = temp
+            .store
+            .list_aggregate_logs(&AggregateLogFilter::all())
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 2, "不筛会话时两条都在");
+    }
+
+    /// 空白 / 纯空格的 `session` 等于没给：不能变成「筛一个叫空串的会话」。
+    #[tokio::test]
+    async fn aggregate_blank_session_equals_no_session() {
+        let temp = TempStore::new();
+        temp.store
+            .insert_plugin_log(
+                PluginLogEntry::new("demo", "info", "有会话")
+                    .at("2026-11-30T10:00:00.000Z")
+                    .session("sess-a"),
+            )
+            .await
+            .unwrap();
+        temp.store
+            .insert_plugin_log(
+                PluginLogEntry::new("demo", "info", "没有会话").at("2026-11-30T09:00:00.000Z"),
+            )
+            .await
+            .unwrap();
+
+        for blank in ["", "   ", "\t"] {
+            let filter = AggregateLogFilter {
+                session_id: Some(blank.to_string()),
+                ..AggregateLogFilter::all()
+            };
+            let rows = temp.store.list_aggregate_logs(&filter).await.unwrap();
+            assert_eq!(rows.len(), 2, "空白 {blank:?} 必须等于不筛");
+            assert_eq!(
+                temp.store
+                    .export_aggregate_logs(&filter, 10)
+                    .await
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+
+        // 带首尾空格的**非空** id 仍然去空白后生效。
+        let filter = AggregateLogFilter {
+            session_id: Some("  sess-a  ".to_string()),
+            ..AggregateLogFilter::all()
+        };
+        let rows = temp.store.list_aggregate_logs(&filter).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message, "有会话");
     }
 
     #[tokio::test]

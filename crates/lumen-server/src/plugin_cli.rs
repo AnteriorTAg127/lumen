@@ -244,6 +244,11 @@ pub enum PluginAction {
         /// 超过 200 字符截断并在 stderr 提示）
         #[arg(long, value_name = "TEXT")]
         search: Option<String>,
+        /// 只导出这个会话写的日志（空白等于不筛；会话不存在不报错，只是没有行）
+        ///
+        /// 配 `--all` 时每一窗都带着它，不是只筛第一窗。
+        #[arg(long, value_name = "SESSION_ID")]
+        session: Option<String>,
         /// 最多导出多少行（1–5000，缺省 5000；越界按边界处理）
         ///
         /// 配 `--all` 时它是「**每一份**最多多少行」：一窗一份文件。
@@ -490,6 +495,7 @@ pub fn run(action: PluginAction, data_dir: Option<PathBuf>) -> i32 {
         until,
         plugin,
         search,
+        session,
         limit,
         all,
         max_pages,
@@ -505,6 +511,7 @@ pub fn run(action: PluginAction, data_dir: Option<PathBuf>) -> i32 {
             until,
             plugin,
             search,
+            session,
             limit,
             all,
             max_pages,
@@ -1876,6 +1883,7 @@ fn logs_export_plan(
     since: Option<&str>,
     until: Option<&str>,
     search: Option<&str>,
+    session: Option<&str>,
     limit: Option<i64>,
 ) -> std::result::Result<LogsExportPlan, LogsExportError> {
     let rows = limit
@@ -1923,6 +1931,7 @@ fn logs_export_plan(
     }
     Ok(LogsExportPlan {
         filter: lumen_store::plugin_logs::AggregateLogFilter {
+            session_id: logs_export_session(session)?,
             min_level,
             since,
             until,
@@ -1971,6 +1980,24 @@ fn logs_export_bound(
     name: &str,
 ) -> std::result::Result<Option<String>, LogsExportError> {
     log_bound(raw, name).map_err(LogsExportError::usage)
+}
+
+/// `--session` 归一：空白等于不筛；超过 [`SESSION_FILTER_MAX`] 是参数错误（退出码 2）。
+///
+/// 与 HTTP 的 `aggregate_session` 同一条规则，包括**不截断**：截断会静默换成另一个
+/// （或不存在的）会话，导出看起来成功、只是少了几行，比一句「参数错了」难查得多。
+/// 会话不存在**不是**错误——日志是历史事实，会话删了、归档了，档案仍然要能导出来。
+fn logs_export_session(raw: Option<&str>) -> std::result::Result<Option<String>, LogsExportError> {
+    match non_empty(raw) {
+        None => Ok(None),
+        Some(id) if id.chars().count() > lumen_store::plugin_logs::SESSION_FILTER_MAX => {
+            Err(LogsExportError::usage(format!(
+                "--session 最多 {} 个字符",
+                lumen_store::plugin_logs::SESSION_FILTER_MAX
+            )))
+        }
+        Some(id) => Ok(Some(id.to_string())),
+    }
 }
 
 /// 导出的两种失败：参数写错（退出码 2）与运行出错（退出码 1）。
@@ -2077,6 +2104,9 @@ struct LogsExportArgs {
     until: Option<String>,
     plugin: Vec<String>,
     search: Option<String>,
+    /// 只导出这个会话写的日志；空白 = 不筛（`Option<String>` 是给 clap 的，
+    /// 校验在 [`logs_export_session`]）。
+    session: Option<String>,
     limit: Option<i64>,
     /// `--all`：一次导出当前筛选下的全部历史（分窗 + 分份），不是只导最新一批。
     all: bool,
@@ -2185,6 +2215,7 @@ fn logs_export_inner(args: LogsExportArgs) -> std::result::Result<(), LogsExport
         args.since.as_deref(),
         args.until.as_deref(),
         args.search.as_deref(),
+        args.session.as_deref(),
         args.limit,
     )?;
     // `--meta` 的落点先算明白：`--format json` 与 `--out -` 不带值都是**参数错误**，
@@ -2298,6 +2329,7 @@ fn render_export_body(
             // 回显**归一后**的条件（`level` 的大小写、`since` 的毫秒串、搜索词的
             // trim + 截断都在这一层生效），字段名与 HTTP 端点完全一致。
             "filters": {
+                "session": plan.filter.session_id,
                 "level": plan.filter.min_level.map(|level| level.as_str()),
                 "since": plan.filter.since,
                 "until": plan.filter.until,
@@ -2376,6 +2408,7 @@ fn write_meta_sidecar(
         "filters": {
             // 字段名与 JSON 导出 / HTTP 端点一致；只有 `limit` 是 meta 独有——
             // 导出文件本身看不出「当时最多要了几行」，而它正是「我是不是漏了」的关键。
+            "session": plan.filter.session_id,
             "level": plan.filter.min_level.map(|level| level.as_str()),
             "since": plan.filter.since,
             "until": plan.filter.until,
@@ -4636,11 +4669,48 @@ mod tests {
         }
     }
 
+    /// `--session` 从 clap 到过滤器：trim 在验层做，空白等于没给，超长是参数错误。
+    #[test]
+    fn session_filter_parses_trims_and_is_capped() {
+        let action = parse_export(&["--session", " s1 "]).unwrap();
+        match action {
+            PluginAction::LogsExport { session, .. } => {
+                assert_eq!(session.as_deref(), Some(" s1 "), "clap 原样收下");
+            }
+            other => panic!("解析成了别的子命令：{other:?}"),
+        }
+
+        let plan = logs_export_plan(&[], None, None, None, None, Some(" s1 "), None).unwrap();
+        assert_eq!(
+            plan.filter.session_id.as_deref(),
+            Some("s1"),
+            "trim 后进 SQL"
+        );
+
+        let blank = logs_export_plan(&[], None, None, None, None, Some("   "), None).unwrap();
+        assert!(blank.filter.session_id.is_none(), "空白等于不筛");
+
+        let max = "x".repeat(lumen_store::plugin_logs::SESSION_FILTER_MAX);
+        let plan = logs_export_plan(&[], None, None, None, None, Some(&max), None).unwrap();
+        assert_eq!(plan.filter.session_id.as_deref(), Some(max.as_str()));
+
+        let err = logs_export_plan(&[], None, None, None, None, Some(&format!("{max}y")), None)
+            .unwrap_err();
+        assert_eq!(err.code(), 2, "超长是参数错误，不是运行错误");
+        assert_eq!(
+            err.message(),
+            format!(
+                "--session 最多 {} 个字符",
+                lumen_store::plugin_logs::SESSION_FILTER_MAX
+            )
+        );
+    }
+
     /// 越界不是错误：`--limit` 夹到 1..=5000，插件集合截到 64，搜索词截到 200 字符。
     #[test]
     fn out_of_range_values_are_clamped() {
         let huge = (0..70).map(|i| format!("p{i}")).collect::<Vec<_>>();
-        let plan = logs_export_plan(&huge, None, None, None, None, Some(999_999)).unwrap();
+        let plan = logs_export_plan(&huge, None, None, None, None, None, Some(999_999)).unwrap();
         assert_eq!(plan.rows, lumen_store::plugin_logs::PLUGIN_LOG_EXPORT_MAX);
         assert_eq!(
             plan.filter.plugins.as_ref().map(Vec::len),
@@ -4649,11 +4719,11 @@ mod tests {
         // 过滤器自身也要留出「多要一行」的空间，否则 `hasMore` 永远判不出来。
         assert_eq!(plan.filter.limit, plan.rows + 1);
 
-        let plan = logs_export_plan(&[], None, None, None, None, Some(0)).unwrap();
+        let plan = logs_export_plan(&[], None, None, None, None, None, Some(0)).unwrap();
         assert_eq!(plan.rows, 1, "0 行没有意义，夹到 1");
 
         let long = "字".repeat(300);
-        let plan = logs_export_plan(&[], None, None, None, Some(&long), None).unwrap();
+        let plan = logs_export_plan(&[], None, None, None, Some(&long), None, None).unwrap();
         assert_eq!(
             plan.filter.search.as_deref().map(|s| s.chars().count()),
             Some(lumen_store::plugin_logs::PLUGIN_LOG_SEARCH_MAX)
@@ -4663,17 +4733,17 @@ mod tests {
     /// 等级与时间的校验口径必须和 HTTP 端点一致——这是「CLI 对等物」的核心承诺。
     #[test]
     fn level_and_time_match_http_semantics() {
-        let plan = logs_export_plan(&[], Some("ALL"), None, None, None, None).unwrap();
+        let plan = logs_export_plan(&[], Some("ALL"), None, None, None, None, None).unwrap();
         assert!(plan.filter.min_level.is_none(), "all 等于不筛");
 
-        let plan = logs_export_plan(&[], Some("Warn"), None, None, None, None).unwrap();
+        let plan = logs_export_plan(&[], Some("Warn"), None, None, None, None, None).unwrap();
         assert_eq!(
             plan.filter.min_level,
             Some(lumen_store::plugin_logs::LogLevel::Warn),
             "等级大小写不敏感"
         );
 
-        let err = logs_export_plan(&[], Some("fatal"), None, None, None, None).unwrap_err();
+        let err = logs_export_plan(&[], Some("fatal"), None, None, None, None, None).unwrap_err();
         assert_eq!(err.code(), 2, "等级写错是参数错误");
         assert!(err.message().contains("fatal"));
 
@@ -4682,6 +4752,7 @@ mod tests {
             None,
             Some("2026-11-30T00:00:00Z"),
             Some("2026-12-01T00:00:00Z"),
+            None,
             None,
             None,
         )
@@ -4696,7 +4767,7 @@ mod tests {
             Some("2026-12-01T00:00:00.000Z")
         );
 
-        let err = logs_export_plan(&[], None, Some("昨天"), None, None, None).unwrap_err();
+        let err = logs_export_plan(&[], None, Some("昨天"), None, None, None, None).unwrap_err();
         assert_eq!(err.code(), 2);
         assert_eq!(err.message(), "since 需要 RFC3339 时间：昨天");
 
@@ -4705,6 +4776,7 @@ mod tests {
             None,
             Some("2026-12-02T00:00:00Z"),
             Some("2026-12-01T00:00:00Z"),
+            None,
             None,
             None,
         )
@@ -4721,6 +4793,7 @@ mod tests {
             Some("   "),
             Some(""),
             Some("   "),
+            Some("   "),
             None,
         )
         .unwrap();
@@ -4729,12 +4802,13 @@ mod tests {
         assert!(plan.filter.since.is_none());
         assert!(plan.filter.until.is_none());
         assert!(plan.filter.search.is_none());
+        assert!(plan.filter.session_id.is_none(), "空白 --session 等于不筛");
     }
 
     /// JSON 的字段名是给下游脚本用的契约，改一个字母就毁掉兼容性。
     #[test]
     fn json_shape_matches_http_export() {
-        let plan = logs_export_plan(&[], Some("warn"), None, None, None, Some(5)).unwrap();
+        let plan = logs_export_plan(&[], Some("warn"), None, None, None, None, Some(5)).unwrap();
         let rows = [entry(
             "2026-12-01T00:00:00.000Z",
             "demo",
@@ -4884,6 +4958,7 @@ mod tests {
         let plan = logs_export_plan(
             &["demo".to_string()],
             Some("warn"),
+            None,
             None,
             None,
             None,

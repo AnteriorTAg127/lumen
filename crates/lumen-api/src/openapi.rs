@@ -441,6 +441,13 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         (
+            "POST",
+            "/api/sessions/{id}/preset/undo",
+            "sessions",
+            "撤销最近一次预设套用（只回退一步）",
+            false,
+        ),
+        (
             "GET",
             "/api/sessions/{id}/messages",
             "messages",
@@ -1588,6 +1595,38 @@ pub fn document() -> Value {
                     }
                 }
             });
+        }
+        // 撤销预设：只按 meta.presetUndo 回退一步；两次 409（没得撤 / 改过）文案不同。
+        if matches!((method, path), ("POST", "/api/sessions/{id}/preset/undo")) {
+            op["responses"]["200"] = json!({
+                "description": "撤销结果：session 为还原后的状态；restored 与 notice 冒号后的列表逐项一致",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["session", "restored", "notice"],
+                            "properties": {
+                                "session": { "type": "object" },
+                                "restored": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "真正还原的项，例如 [\"人设\", \"模型 m1\", \"技能白名单\"]；值为 null 的字段记作「<项>（已清除）」"
+                                },
+                                "notice": {
+                                    "type": "string",
+                                    "description": "例如「已撤销「深度研究」：人设、模型 m1、技能白名单」"
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            op["responses"]["409"] = json!({
+                "description": "两种冲突：会话没有 meta.presetUndo（这个会话没有可撤销的预设套用）；或套用之后又被改过，文案列出字段名（如「模型、技能白名单」）"
+            });
+            if let Some(responses) = op["responses"].as_object_mut() {
+                responses.insert("404".to_string(), json!({ "description": "会话不存在" }));
+            }
         }
         // 新建会话可以带 presetId：等价「建会话 → 立刻套用该预设」，响应形状不变。
         if matches!((method, path), ("POST", "/api/sessions")) {
