@@ -99,6 +99,8 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const [personaOverride, setPersonaOverride] = useState('');
   const [mode, setMode] = useState<ApprovalMode>(modeOf);
   const [error, setError] = useState('');
+  // 侧栏建完会话后回落取会话失败时的原文（见下面的补取 effect）。
+  const [hydrateError, setHydrateError] = useState('');
   const [requestedTrace, setRequestedTrace] = useState<{ id: string; sessionId?: string }>();
   const traceSelection = requestedTrace?.sessionId === id ? requestedTrace : undefined;
   const selectTrace = useCallback((traceId: string | undefined) => {
@@ -146,6 +148,40 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const lastFocused = useRef<number>();
   const { owned, represented } = useMemo(() => associate(chat.messages, chat.tools), [chat.messages, chat.tools]);
   useEffect(() => { void loadPresets(); }, [loadPresets]);
+  /**
+   * 侧栏「新建对话」直接调 `api.createSession`（带 presetId），只把 session id 交给上层的 `onSelect`；
+   * 上层此刻还没把新会话塞进列表（App 的 createSession 路径不在这一轮的改动范围里）。
+   * 侧栏建完会留一个一次性的 `lumen_pending_session` 标记，这里按它把会话补回来：拿到后走
+   * `onSession`（即 sessions.upsert），列表与 `sessions.active` 一起就位，徽标与消息流随后照常渲染。
+   * 没有标记就不去捞：启动时停在「空聊天」是正常状态，不该拿旧的 localStorage id 硬拉一个会话出来。
+   */
+  useEffect(() => {
+    if (id || loading) return;
+    let alive = true;
+    let timer: number | undefined;
+    let tries = 0;
+    const activeCandidate = () => {
+      // 直接认标记里的 id：App.select 在已处于聊天页时不会改写 URL，localStorage 又晚一拍，
+      // 拿它们做匹配会把刚建好的会话漏掉。
+      try { return sessionStorage.getItem('lumen_pending_session') || ''; } catch { return ''; }
+    };
+    const attempt = () => {
+      if (!alive) return;
+      const target = activeCandidate();
+      if (!target) { if (tries++ < 6) timer = window.setTimeout(attempt, 80); return; }
+      void api.session(target).then(session => {
+        if (!alive) return;
+        try { sessionStorage.removeItem('lumen_pending_session'); } catch { /* 隐私模式没有 sessionStorage */ }
+        onSession(session);
+      }).catch(cause => {
+        if (!alive) return;
+        // 创建刚落地时列表里可能还查不到，给几次重试；仍旧不行就把原文摆出来，别静默留个空页面。
+        if (tries++ < 6) timer = window.setTimeout(attempt, 80); else setHydrateError(errorText(cause));
+      });
+    };
+    timer = window.setTimeout(attempt, 0);
+    return () => { alive = false; if (timer) window.clearTimeout(timer); };
+  }, [id, loading, onSession]);
   useEffect(() => {
     let alive = true;
     void api.commands()
@@ -293,7 +329,7 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     ?? available.find(m => m.providerId === configuredProvider) ?? available[0];
   const archived = session?.status === 'archived';
   const pending = loading || chat.loading || chat.streaming || chat.recovering || chat.ownTurn || creating || removing;
-  const blocked = pending || !!(chat.error || initialError) || archived;
+  const blocked = pending || !!(chat.error || initialError || hydrateError) || archived;
   // 只有「以 / 开头且还没打空格」才算在挑指令；命中一条都没有时不显示下拉。
   const slash = text.startsWith('/') && !/\s/.test(text) ? text.slice(1) : null;
   const commandMatches = slash === null ? [] : commands.filter(item => item.name.startsWith(slash.toLowerCase()));
@@ -454,7 +490,7 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
       }}>
         {showWelcome && <Welcome onPrompt={value => { setText(value); area.current?.focus(); }}/>}
         {(chat.loading || loading) && <div className="flow-status" aria-label="载入消息"><div className="skeleton"/><div className="skeleton"/><div className="skeleton"/></div>}
-        {(initialError || chat.error) && <div className="message-error" role="alert"><CircleAlert size={16}/><span>{initialError || chat.error}</span><button className="button secondary" onClick={initialError ? onRetry : () => { if (id) void chat.reload(id); }}><RotateCcw size={14}/> 重新读取</button></div>}
+        {(initialError || hydrateError || chat.error) && <div className="message-error" role="alert"><CircleAlert size={16}/><span>{initialError || hydrateError || chat.error}</span><button className="button secondary" onClick={initialError || hydrateError ? onRetry : () => { if (id) void chat.reload(id); }}><RotateCcw size={14}/> 重新读取</button></div>}
         <div className="message-stack" aria-label="消息记录">{chat.messages.map(message => {
           if (message.foldedBlockId) {
             if (folded.has(message.foldedBlockId)) return null;

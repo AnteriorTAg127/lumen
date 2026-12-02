@@ -10,7 +10,7 @@ import type { PluginBundle, PluginImportReport,
   NetworkProbe, NetworkStatus,
   InstallOrderResult, MarketHealth, MarketIndex, MarketInstallResult, MarketPlan, MarketRepoList, MarketUpgradeReport, ScheduledCheckReport, UpgradePlan, UpgradePlanApplyReport, PageActionCancelResult, PendingPageActions, Persona, PersonaInput, PluginConfigDiff, PluginConfigHistory, PluginConfigRollback, PluginConfigSaved, PluginConfigVersionView, PluginConfigView, PluginCommandInfo, PluginCommandsView, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCleared, PluginLogCounts, PluginLogLevelCounts, PluginLogList, PluginLogOptions, PluginLogPage, PluginLogSessionsView, PluginLogTally, AggregateLogEntry, AggregateLogOptions, AggregateLogPage, LogExportFormat, PluginHookCallsView, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PluginPageActionResult, PluginPagesView, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallList, HookCallCleared,
   Provider, ProviderKind,
-  AgentPreset, PresetApplied, PresetInput, PresetList, PresetSaved,
+  AgentPreset, PresetApplied, PresetDownload, PresetImport, PresetImported, PresetInput, PresetList, PresetSaved,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
   StatsReport, ToolCallInput,
@@ -379,6 +379,32 @@ export const api = {
   applyPreset: (sessionId: string, presetId: string) => via(
     () => post<PresetApplied>(`${sessionRoute(sessionId)}/preset`, { presetId }),
     () => mock.applyPreset(sessionId, presetId),
+  ),
+  /** 复制：后端生成「原名 副本」「原名 副本 2」…，前端只把新行插进列表。 */
+  duplicatePreset: (id: string) => via(
+    () => post<PresetSaved>(`${presetRoute(id)}/duplicate`),
+    () => mock.duplicatePreset(id),
+  ),
+  /**
+   * 导出：走 `GET /api/presets/{id}/export`，文件名优先取 `content-disposition`
+   * （拿不到就返回空串，调用方自己拼 `lumen-preset-<name>.json`）。
+   */
+  exportPreset: (id: string) => via(async (): Promise<PresetDownload> => {
+    const response = await request('GET', `${presetRoute(id)}/export`);
+    const disposition = response.headers.get('content-disposition') ?? '';
+    const matched = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition);
+    const blob = await response.blob();
+    return { blob, filename: matched ? decodeURIComponent(matched[1].trim()) : '' };
+  }, () => mock.exportPreset(id)),
+  /** 导入：把导出文件的 JSON 原样回灌；`renameOnConflict` 为假时后端会对重名回 409。 */
+  importPreset: (payload: PresetImport, options: { renameOnConflict?: boolean } = {}) => via(
+    () => post<PresetImported>('/presets/import', {
+      format: payload.format || 'lumen-preset/1',
+      preset: payload.preset,
+      // 只有真要改名的场景才带这个字段：契约里它是可选的 `true`，缺省仍是 409。
+      ...(options.renameOnConflict ? { renameOnConflict: true } : {}),
+    }),
+    () => mock.importPreset(payload, options),
   ),
   settings: () => via(() => get<AppSettings>('/settings'), mock.settings),
   updateSettings: (input: Partial<AppSettings>) => via(() => patch<AppSettings>('/settings', input), () => mock.updateSettings(input)),

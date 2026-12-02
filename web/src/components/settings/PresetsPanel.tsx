@@ -1,9 +1,9 @@
-import { Pencil, Play, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Copy, Download, Pencil, Play, Plus, SlidersHorizontal, Trash2, Upload } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
 import { costApi } from '../../lib/costApi';
-import type { AgentPreset, ApprovalMode, MemoryScope, ModelRow, PresetInput, Provider, Session, ToolSpec } from '../../lib/types';
-import { DeleteConfirmation, SettingsError, SettingsLoading, SettingsNotice, useSettingsAction, useSettingsResource } from './common';
+import type { AgentPreset, ApprovalMode, MemoryScope, ModelRow, PresetImport, PresetInput, Provider, Session, ToolSpec } from '../../lib/types';
+import { DeleteConfirmation, errorMessage, SettingsError, SettingsLoading, SettingsNotice, useSettingsAction, useSettingsResource } from './common';
 
 /**
  * 提示词模板名：`GET /api/prompt-templates` 只按名字分页，这里取一页去重当选项。
@@ -41,7 +41,17 @@ const draftFor = (preset?: AgentPreset) => ({
   promptTemplate: preset?.promptTemplate ?? '', workspaceDir: preset?.workspaceDir ?? '',
 });
 
-/** 设置页「会话预设」：列表 + 行内套用/编辑/删除，表单与列表同页（不弹模态）。 */
+/** 后端没给文件名时的兜底：`lumen-preset-<name>.json`（名字里的空格与标点压成连字符）。 */
+const slugOf = (name: string) => name.trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-').replace(/^-+|-+$/g, '') || 'preset';
+/** 导出走隐藏的 `<a download>`：和聊天页 saveDownload 同一套做法，但这里不引页面模块。 */
+const saveBlob = (blob: Blob, name: string) => {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url; link.download = name.replace(/[\\/:*?"<>|]/g, '_');
+  document.body.append(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+};
+/** 设置页「会话预设」：列表 + 行内套用/编辑/删除 + 复制/导出，顶部可导入 JSON。 */
 export function PresetsPanel({ onChange }: { onChange?: () => void }) {
   const { data, setData, error, retry } = useSettingsResource(load);
   const [selected, select] = useState<string | null>();
@@ -51,6 +61,9 @@ export function PresetsPanel({ onChange }: { onChange?: () => void }) {
   const [targets, setTargets] = useState<Record<string, string>>({});
   const action = useSettingsAction();
   const removal = useSettingsAction();
+  // 复制/导出/导入共用一条反馈：结果和原文错误都落在 `.settings-feedback` 上。
+  const transfer = useSettingsAction();
+  const importInput = useRef<HTMLInputElement>(null);
   // 成功提示是轻量的：3 秒后自己消失，别把整页顶出一条常驻绿条。
   useEffect(() => {
     if (!status) return;
@@ -82,13 +95,54 @@ export function PresetsPanel({ onChange }: { onChange?: () => void }) {
       if (ok) setStatus(`${item.name} 已套用到「${session?.title ?? sessionId.slice(0, 8)}」`);
     })();
   };
+  /** 复制：后端生成「原名 副本」并在 notice 里说明；列表插一行、选中它。 */
+  const duplicate = (item: AgentPreset) => {
+    void (async () => {
+      let text = '';
+      const ok = await action.run(async () => {
+        const result = await api.duplicatePreset(item.id);
+        setData(current => current && ({ ...current, list: { items: [result.preset, ...current.list.items], count: current.list.count + 1 } }));
+        select(result.preset.id); setCreate(false); onChange?.();
+        text = result.notice || `已复制为「${result.preset.name}」`;
+        return text;
+      });
+      if (ok && text) setStatus(text);
+    })();
+  };
+  /** 导出：优先用后端的 `content-disposition` 文件名，拿不到就按名字拼一个。 */
+  const exportOne = (item: AgentPreset) => {
+    void transfer.run(async () => {
+      const { blob, filename } = await api.exportPreset(item.id);
+      saveBlob(blob, filename || `lumen-preset-${slugOf(item.name)}.json`);
+      return `已导出「${item.name}」`;
+    });
+  };
+  /** 导入：读文件原文 → JSON.parse → 交给后端；解析与 400/409 的原文都挂到 `.settings-feedback`。 */
+  const importFile = (file: File) => {
+    void transfer.run(async () => {
+      const text = await file.text();
+      let parsed: unknown;
+      try { parsed = JSON.parse(text); }
+      catch (cause) { throw new Error(`JSON 解析失败：${errorMessage(cause)}`); }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('导入文件必须是一个 JSON 对象（lumen-preset/1）');
+      const result = await api.importPreset(parsed as PresetImport, { renameOnConflict: true });
+      setData(current => current && ({ ...current, list: { items: [result.preset, ...current.list.items], count: current.list.count + 1 } }));
+      select(result.preset.id); setCreate(false); onChange?.();
+      return result.notice || (result.renamed ? `已重命名为「${result.preset.name}」并导入` : `已导入预设「${result.preset.name}」`);
+    });
+  };
   return <>
     <header className="settings-panel-header"><h2>会话预设</h2><SlidersHorizontal size={16}/></header>
     <p className="settings-help">把常用的模型、人设、工具白名单存成一套，新会话一键套上。</p>
     {status && <SettingsNotice notice={{ text: status, error: false }}/>}
+    {transfer.notice && <SettingsNotice notice={transfer.notice}/>}
     <div className="settings-grid">
       <div className="page-card provider-list settings-preset-list">
-        <h2>预设列表</h2>
+        <div className="settings-preset-toolbar">
+          <h2>预设列表</h2>
+          <button type="button" className="button secondary" data-preset-import disabled={transfer.busy} onClick={() => importInput.current?.click()}><Upload size={14}/> 导入预设…</button>
+          <input ref={importInput} type="file" accept="application/json,.json" aria-label="导入预设文件" data-preset-import-input hidden onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) importFile(file); }} />
+        </div>
         {data.list.items.map(item => <div key={item.id} className={`settings-preset${item.id === selected ? ' selected' : ''}`} data-preset-id={item.id}>
           <div className="settings-preset-head">
             <strong>{item.name}</strong>
@@ -101,6 +155,8 @@ export function PresetsPanel({ onChange }: { onChange?: () => void }) {
               {activeSessions.map(row => <option key={row.id} value={row.id}>{row.title}</option>)}
             </select>
             <button type="button" className="button secondary" data-preset-apply={item.id} aria-label={`套用预设 ${item.name}`} disabled={action.busy || !activeSessions.length} onClick={() => apply(item)}><Play size={14}/> 套用</button>
+            <button type="button" className="button secondary" data-preset-duplicate={item.id} aria-label={`复制预设 ${item.name}`} disabled={action.busy} onClick={() => duplicate(item)}><Copy size={14}/> 复制</button>
+            <button type="button" className="button secondary" data-preset-export={item.id} aria-label={`导出预设 ${item.name}`} disabled={transfer.busy} onClick={() => exportOne(item)}><Download size={14}/> 导出</button>
             <button type="button" className="button secondary" data-preset-edit={item.id} aria-label={`编辑预设 ${item.name}`} onClick={() => { select(item.id); setCreate(false); action.clear(); }}><Pencil size={14}/> 编辑</button>
             <button type="button" className="button secondary settings-danger" data-preset-delete={item.id} aria-label={`删除预设 ${item.name}`} disabled={removal.busy} onClick={() => { removal.clear(); setConfirm(item); }}><Trash2 size={14}/> 删除</button>
           </div>

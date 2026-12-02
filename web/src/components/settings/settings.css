@@ -364,3 +364,7 @@
 /* 面板标题与副标题直接铺在 tabpanel 里（不在 .page-card 里），这里补一点纵向节奏。 */
 .settings-page [role="tabpanel"] > .settings-panel-header { margin-bottom: 2px; }
 .settings-page [role="tabpanel"] > .settings-help { margin: 0 0 8px; }
+/* 预设列表顶栏：标题 + 「导入预设…」（隐藏 file input 由按钮代点）。 */
+.settings-page .settings-preset-toolbar { display: flex; align-items: center; gap: 8px; }
+.settings-page .settings-preset-toolbar h2 { margin: 0 auto 0 0; }
+.settings-page .settings-preset-toolbar .button { padding: 4px 9px; font-size: 11.5px; white-space: nowrap; }

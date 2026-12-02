@@ -92,6 +92,17 @@ export interface PresetList { items: AgentPreset[]; count: number }
 export interface PresetSaved { preset: AgentPreset; notice: string }
 export interface PresetApplied { session: Session; persona: Persona; notice: string }
 export type PresetInput = Partial<Omit<AgentPreset, 'id' | 'createdAt' | 'updatedAt'>>;
+/** 导出文件体：`GET /api/presets/{id}/export` 原样返回这份 JSON（文件名走 content-disposition）。 */
+export interface PresetExport { format: 'lumen-preset/1'; exportedAt: IsoUtc; preset: AgentPreset }
+/** 导入请求体：`preset` 里的 `id` / 时间戳由后端重建，前端只把文件里的对象递上去。 */
+export interface PresetImport {
+  format?: string; exportedAt?: string; preset: PresetInput & { id?: string };
+  renameOnConflict?: boolean;
+}
+/** 导入结果：`renamed` 为真表示重名，后端已经按「原名 副本 2」的样子改过名。 */
+export interface PresetImported { preset: AgentPreset; notice: string; renamed: boolean }
+/** 导出下载：`blob` 由调用方交给隐藏的 `<a download>`，`filename` 可能为空（那就自己拼一个）。 */
+export interface PresetDownload { blob: Blob; filename: string }
 export interface ContextBlock {
   id: string; sessionId: string; ordinal: number; level: number; title: string;
   summary: string; startSeq: number; endSeq: number; tokenEstimate: number; sourceCount: number;
@@ -1394,7 +1405,8 @@ export type ProviderInput = Partial<Pick<Provider, 'id' | 'name' | 'kind' | 'bas
   models?: (Pick<ModelSpec, 'id' | 'displayName'> & Partial<ModelSpec>)[];
 };
 export type PersonaInput = Partial<Omit<Persona, 'isDefault' | 'isBuiltin' | 'createdAt' | 'updatedAt'>>;
-export type SessionInput = Partial<Pick<Session, 'title' | 'personaId' | 'providerId' | 'modelId' | 'workspaceDir' | 'systemPromptOverride' | 'pinned'>> & { archived?: boolean };
+/** `presetId` 只在新建时认：后端按预设把人设/模型/工具落好，并把 id 记进 `session.meta.presetId`。 */
+export type SessionInput = Partial<Pick<Session, 'title' | 'personaId' | 'providerId' | 'modelId' | 'workspaceDir' | 'systemPromptOverride' | 'pinned'>> & { archived?: boolean; presetId?: string | null };
 export type MemoryInput = Partial<Pick<MemoryItem, 'id' | 'content' | 'scope' | 'scopeRef' | 'kind' | 'tags' | 'importance' | 'sourceSessionId' | 'sourceMessageId' | 'expiresAt'>>;
 export interface CompactInput { focus?: string; keepRecent?: number }
 export interface CompactResult { block: CompactBlock; context: ContextStatus }

@@ -5056,6 +5056,342 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       return checks;
     },
   },
+  {
+    // 新建会话时选预设：侧栏「新建对话」→ 小浮层（role=dialog）→ 键盘选预设 → 真鼠标点「创建」→
+    // 会话头出现 `预设 · <name>` 徽标，且后端会话上 meta.presetId 非空。
+    key: 'chat-new-session-preset',
+    path: chatPathFor(keys.cmdSession),
+    title: '聊天页 · 新建会话选预设',
+    timeout: 25000,
+    before: ({ base }) => seedPreset(base),
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const button = document.querySelector('.new-chat');
+      add('侧栏「新建对话」按钮就位', !!button && (button.textContent || '').includes('新建对话'),
+        button ? '文案=' + JSON.stringify((button.textContent || '').trim()) : '没有 .new-chat');
+      add('打开前没有新建浮层', !document.querySelector('[role=dialog][aria-label="新建会话"]'));
+      return { checks };
+    })()`,
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const waitFor = async (script, tries = 40, gap = 150) => {
+        for (let attempt = 0; attempt < tries; attempt += 1) {
+          const value = await evaluate(cdp, script);
+          if (value) return value;
+          await sleep(gap);
+        }
+        return 0;
+      };
+      const dialogState = () => evaluate(cdp, `(() => {
+        const dialog = document.querySelector('[role=dialog][aria-label="新建会话"]');
+        if (!dialog) return null;
+        const select = dialog.querySelector('select[aria-label="会话预设"]');
+        const input = dialog.querySelector('input[aria-label="会话名称"]');
+        return {
+          options: select ? [...select.options].map(option => ({ value: option.value, text: (option.textContent || '').trim() })) : [],
+          value: select ? select.value : '',
+          focused: !!input && document.activeElement === input,
+        };
+      })()`);
+
+      // ① 真鼠标点「新建对话」：不能直接建会话，得先弹浮层。
+      const opened = await clickWithScript(cdp, `
+        const button = document.querySelector('.new-chat');
+        if (!button) return { missing: '没有 .new-chat' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点「新建对话」：按钮命中自己', opened.ok, opened.ok ? '命中按钮' : opened.detail);
+      if (!opened.ok) return checks;
+
+      // 浮层一出现就返回会读到「预设还没拉回来 / rAF 还没把焦点送进去」的中间态，所以分别等到位。
+      const state = await waitFor(`(() => {
+        const dialog = document.querySelector('[role=dialog][aria-label="新建会话"]');
+        if (!dialog) return 0;
+        const select = dialog.querySelector('select[aria-label="会话预设"]');
+        if (!select || select.options.length < 2) return 0;
+        return { options: [...select.options].map(option => ({ value: option.value, text: (option.textContent || '').trim() })) };
+      })()`);
+      const focusOk = state ? await waitFor(`(() => {
+        const dialog = document.querySelector('[role=dialog][aria-label="新建会话"]');
+        const input = dialog ? dialog.querySelector('input[aria-label="会话名称"]') : null;
+        return !!input && document.activeElement === input;
+      })()`, 30, 100) : false;
+      add('点完出现浮层，role=dialog + aria-label=新建会话', !!state,
+        state ? JSON.stringify(state.options.slice(0, 3).map(option => option.text)) : '等不到 [role=dialog][aria-label="新建会话"]');
+      if (!state) return checks;
+      add('打开时焦点进入标题输入框', !!focusOk, focusOk ? 'activeElement=会话名称' : '焦点不在标题输入框（30×100ms 内没等到）');
+      add('预设下拉首项是「不用预设」', !!state.options[0] && state.options[0].text === '不用预设' && state.options[0].value === '',
+        '首项=' + JSON.stringify(state.options[0] ? state.options[0].text : ''));
+      const listed = state.options.filter(option => option.value);
+      add('预设下拉有 ≥1 个非「不用预设」的项', listed.length >= 1,
+        listed.length + ' 项 · ' + JSON.stringify(listed.slice(0, 3).map(option => option.text)));
+
+      // ② 真键盘 Escape 关闭：焦点必须回到「新建对话」按钮，再点开继续走创建。
+      for (const phase of ['rawKeyDown', 'keyUp']) {
+        await cdp.send('Input.dispatchKeyEvent', { type: phase, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+      }
+      const escaped = await waitFor(`(() => !document.querySelector('[role=dialog][aria-label="新建会话"]'))()`, 20, 100);
+      add('Escape 关闭新建浮层', !!escaped, escaped ? '已关闭' : '浮层还开着');
+      const focusBack = await waitFor(`(() => {
+        const button = document.querySelector('.new-chat');
+        return !!button && document.activeElement === button;
+      })()`, 20, 100);
+      add('关闭后焦点回到「新建对话」按钮', !!focusBack, focusBack ? 'activeElement=.new-chat' : '焦点没回按钮');
+      const reopened = escaped ? await clickWithScript(cdp, `
+        const button = document.querySelector('.new-chat');
+        if (!button) return { missing: '没有 .new-chat' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`) : { ok: false, detail: '浮层没关掉，没法重新点开' };
+      if (!reopened.ok) { add('再次点开新建浮层', false, reopened.detail); return checks; }
+      const back = await waitFor(`(() => {
+        const dialog = document.querySelector('[role=dialog][aria-label="新建会话"]');
+        return !!dialog && !!dialog.querySelector('select[aria-label="会话预设"]');
+      })()`, 20, 100);
+      add('再次点开：浮层与预设下拉都回来了', !!back, back ? '已打开' : '重新点开失败');
+      if (!back) return checks;
+
+      // ③ 键盘选中一条预设：原生 select 上 ArrowDown 会真正改选中项并触发 change。
+      await evaluate(cdp, `(() => {
+        const select = document.querySelector('[role=dialog][aria-label="新建会话"] select[aria-label="会话预设"]');
+        if (select) select.focus();
+      })()`);
+      for (const phase of ['rawKeyDown', 'keyUp']) {
+        await cdp.send('Input.dispatchKeyEvent', { type: phase, key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40, nativeVirtualKeyCode: 40 });
+      }
+      const picked = await waitFor(`(() => {
+        const select = document.querySelector('[role=dialog][aria-label="新建会话"] select[aria-label="会话预设"]');
+        if (!select || !select.value) return 0;
+        const option = select.selectedOptions[0];
+        return { value: select.value, text: option ? (option.textContent || '').trim() : '' };
+      })()`, 20, 100);
+      add('键盘选中一条预设（下拉值非空）', !!picked,
+        picked ? JSON.stringify(picked.text) + '（' + picked.value + '）' : 'ArrowDown 之后 select.value 仍是空');
+
+      // ③ 真鼠标点「创建」：走 onCreate/onSelect 那条路，浮层关掉、会话头挂上徽标。
+      const created = await clickWithScript(cdp, `
+        const dialog = document.querySelector('[role=dialog][aria-label="新建会话"]');
+        if (!dialog) return { missing: '浮层不在' };
+        const button = [...dialog.querySelectorAll('button')].find(node => (node.textContent || '').trim() === '创建');
+        if (!button) return { missing: '浮层里没有「创建」按钮' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点「创建」：按钮命中自己', created.ok, created.ok ? '命中创建按钮' : created.detail);
+      if (!created.ok) return checks;
+
+      const closed = await waitFor(`(() => !document.querySelector('[role=dialog][aria-label="新建会话"]'))()`, 30, 100);
+      add('创建成功后浮层关闭', !!closed, closed ? '已关闭' : '浮层还开着（创建失败会在浮层里留红字）');
+      const result = await waitFor(`(() => {
+        const badge = document.querySelector('.convo-preset-badge');
+        if (!badge) return 0;
+        return { text: (badge.textContent || '').replace(/\\s+/g, ' ').trim(), id: badge.getAttribute('data-preset-id') || '' };
+      })()`, 60, 150);
+      add('会话头出现「预设 · <name>」徽标', !!result && result.text.startsWith('预设 ·'),
+        result ? JSON.stringify(result.text) : '等不到 .convo-preset-badge（新会话没被 store 收养或 presetId 丢了）');
+      add('徽标的 data-preset-id 非空', !!result && !!result.id, result ? 'data-preset-id=' + JSON.stringify(result.id) : '没有徽标');
+
+      // ④ 徽标只是投影：后端会话上的 meta.presetId 才是证据。
+      let sessionId = await evaluate(cdp, "new URLSearchParams(location.search).get('session') || localStorage.getItem('lumen_session') || ''");
+      if (!sessionId) {
+        try {
+          const response = await fetch(keys.base + '/api/sessions');
+          const body = await response.json();
+          const rows = Array.isArray(body) ? body : (body && Array.isArray(body.items) ? body.items : []);
+          const found = rows.find(row => row && row.meta && row.meta.presetId);
+          sessionId = found && found.id ? found.id : '';
+        } catch {
+          sessionId = '';
+        }
+      }
+      if (!sessionId) {
+        add('后端会话 meta.presetId 非空', false, '定位不到刚建的会话（URL 无 ?session=，列表里也没有带 presetId 的行）');
+        return checks;
+      }
+      try {
+        const response = await fetch(keys.base + '/api/sessions/' + encodeURIComponent(sessionId));
+        const body = await response.json();
+        const meta = body && body.meta && typeof body.meta === 'object' ? body.meta : {};
+        add('后端会话 meta.presetId 非空', !!meta.presetId,
+          'meta.presetId=' + JSON.stringify(meta.presetId || '') + ' · 会话=' + sessionId);
+        if (picked && result) {
+          add('后端 meta.presetId 与所选预设一致', meta.presetId === picked.value || meta.presetId === result.id,
+            'meta.presetId=' + JSON.stringify(meta.presetId || '') + ' · 选中=' + picked.value + ' · 徽标=' + result.id);
+        }
+      } catch (error) {
+        add('后端会话 meta.presetId 非空', false, '读取会话失败：' + error.message);
+      }
+      return checks;
+    },
+  },
+  {
+    // 会话预设生命周期（设置页）：复制第一行 → 「副本」行出现；导出 → Browser.downloadWillBegin；
+    // 导入 → DOM.setFileInputFiles 喂临时 JSON → 列表多一行 + notice。
+    key: 'settings-preset-lifecycle',
+    path: '/settings?tab=presets',
+    title: '设置页 · 预设复制/导出/导入',
+    timeout: 25000,
+    before: ({ base }) => seedPreset(base),
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const rows = document.querySelectorAll('[data-preset-id]').length;
+      add('预设列表已加载（≥1 行）', rows >= 1, rows + ' 行');
+      add('每行带「复制」与「导出」按钮',
+        !!document.querySelector('[data-preset-duplicate]') && !!document.querySelector('[data-preset-export]'),
+        '复制=' + !!document.querySelector('[data-preset-duplicate]') + ' · 导出=' + !!document.querySelector('[data-preset-export]'));
+      add('面板顶部有「导入预设…」按钮与隐藏 file input',
+        !!document.querySelector('[data-preset-import]') && !!document.querySelector('input[data-preset-import-input]'),
+        '按钮=' + !!document.querySelector('[data-preset-import]') + ' · input=' + !!document.querySelector('input[data-preset-import-input]'));
+      return { checks };
+    })()`,
+    after: async ({ cdp, downloads, behaviorError }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const waitFor = async (script, tries = 40, gap = 150) => {
+        for (let attempt = 0; attempt < tries; attempt += 1) {
+          const value = await evaluate(cdp, script);
+          if (value) return value;
+          await sleep(gap);
+        }
+        return 0;
+      };
+      const feedback = async () => evaluate(cdp, `(() => {
+        const nodes = [...document.querySelectorAll('.settings-feedback')];
+        return nodes.map(node => (node.textContent || '').replace(/\\s+/g, ' ').trim()).filter(Boolean).join(' | ');
+      })()`);
+      const rows = () => evaluate(cdp, `[...document.querySelectorAll('[data-preset-id]')].map(node => ({
+        id: node.getAttribute('data-preset-id') || '',
+        name: (node.querySelector('strong') ? (node.querySelector('strong').textContent || '') : '').trim(),
+      }))`);
+
+      // ① 复制第一行。
+      const beforeRows = await rows();
+      const dup = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-preset-duplicate]');
+        if (!button) return { missing: '列表里没有「复制」按钮' };
+        const row = button.closest('[data-preset-id]');
+        if (row) row.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        const strong = row ? row.querySelector('strong') : null;
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '',
+          name: strong ? (strong.textContent || '').trim() : '' };`);
+      add('真鼠标点第一行「复制」：按钮命中自己', dup.ok, dup.ok ? '命中按钮（行=' + JSON.stringify(dup.spot.name) + '）' : dup.detail);
+      if (!dup.ok) return checks;
+
+      let copied = 0;
+      let copyFeedback = '';
+      for (let attempt = 0; attempt < 50 && !copied; attempt += 1) {
+        const list = await rows();
+        copied = list.find(item => item.name.includes('副本')) ?? 0;
+        copyFeedback = await feedback();
+        if (!copied) await sleep(150);
+      }
+      add('复制后列表出现「原名 副本」行', !!copied,
+        copied ? JSON.stringify(copied.name) + '（' + copied.id + '）· 行数 ' + beforeRows.length + ' → ' + (await rows()).length
+          : '没有含「副本」的行 · 反馈=' + JSON.stringify(copyFeedback || ''));
+      add('复制后出现复制结果 notice（.settings-feedback）', /复制|副本/.test(copyFeedback || ''),
+        JSON.stringify(copyFeedback || '（没有 .settings-feedback）'));
+
+      // ② 导出：记 mark → 点「导出」→ 断言 Browser.downloadWillBegin 推来的文件名。
+      const mark = downloads.length;
+      const exp = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-preset-export]');
+        if (!button) return { missing: '列表里没有「导出」按钮' };
+        const row = button.closest('[data-preset-id]');
+        if (row) row.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点「导出」：按钮命中自己', exp.ok, exp.ok ? '命中按钮' : exp.detail);
+      let download = null;
+      if (exp.ok) {
+        for (let attempt = 0; attempt < 50 && !download; attempt += 1) {
+          download = downloads.slice(mark).find(item => /^lumen-preset-.*\.json$/.test(item.suggestedFilename ?? '')) ?? null;
+          if (!download) await sleep(120);
+        }
+      }
+      add('导出触发下载：文件名 lumen-preset-*.json', !!download,
+        download ? 'suggestedFilename=' + download.suggestedFilename
+          : '8 秒内没有 Browser.downloadWillBegin' + (behaviorError ? ' · ' + behaviorError : ''));
+
+      // ③ 导入：临时 JSON 落到 tmpdir，再用 DOM.setFileInputFiles 直接喂隐藏 input。
+      const stamp = String(Date.now()).slice(-6);
+      const importName = 'E2E 导入 ' + stamp;
+      const importFile = join(tmpdir(), `lumen-preset-e2e-${stamp}.json`);
+      writeFileSync(importFile, JSON.stringify({
+        format: 'lumen-preset/1',
+        exportedAt: new Date().toISOString(),
+        preset: {
+          name: importName, description: 'e2e 导入用', systemPrompt: '你是 e2e 导入的预设',
+          temperature: 0.5, topP: 0.95, maxTokens: 1024, approval: 'ask',
+          allowedTools: [], memoryScope: 'session', timeAwareness: true, autoCompact: true,
+        },
+      }, null, 2));
+      let fileNode = 0;
+      let fileDetail = '';
+      try {
+        await cdp.send('DOM.enable');
+        const root = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
+        const found = await cdp.send('DOM.querySelector', { nodeId: root.root.nodeId, selector: 'input[data-preset-import-input]' });
+        fileNode = found && found.nodeId ? found.nodeId : 0;
+        if (fileNode) await cdp.send('DOM.setFileInputFiles', { files: [importFile], nodeId: fileNode });
+        else fileDetail = 'DOM.querySelector 没找到 input[data-preset-import-input]';
+      } catch (error) {
+        fileDetail = 'DOM.setFileInputFiles 失败：' + error.message;
+      }
+      add('隐藏 file input 收到导入文件（DOM.setFileInputFiles）', !!fileNode,
+        fileNode ? 'nodeId=' + fileNode + ' · ' + importFile : fileDetail);
+
+      const countBefore = (await rows()).length;
+      let imported = 0;
+      let importFeedback = '';
+      for (let attempt = 0; attempt < 50 && !imported; attempt += 1) {
+        const list = await rows();
+        imported = list.find(item => item.name === importName || item.name.startsWith(importName)) ?? 0;
+        importFeedback = await feedback();
+        if (!imported) await sleep(150);
+      }
+      const countAfter = (await rows()).length;
+      add('导入后列表多出一行（行数 +1）', !!imported && countAfter === countBefore + 1,
+        '行数 ' + countBefore + ' → ' + countAfter + ' · 新行=' + (imported ? JSON.stringify(imported.name) : '没找到 ' + importName));
+      add('导入后出现导入结果 notice（.settings-feedback）', /导入/.test(importFeedback || ''),
+        JSON.stringify(importFeedback || '（没有 .settings-feedback）'));
+
+      // 收尾（尽力而为，不作断言）：删掉这一轮造出来的副本与导入行，别在真库里留 E2E 痕迹。
+      for (const row of [copied, imported]) {
+        if (!row || !row.id) continue;
+        try {
+          await fetch(keys.base + '/api/presets/' + encodeURIComponent(row.id), { method: 'DELETE' });
+        } catch {
+          // 删除失败不影响断言：下一轮还会重新播种。
+        }
+      }
+      return checks;
+    },
+  },
 
 ];
 
