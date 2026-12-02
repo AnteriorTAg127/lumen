@@ -384,6 +384,7 @@ pub fn routes() -> Vec<Route> {
         ),
         ("GET", "/api/presets", "presets", "列出会话预设", false),
         ("POST", "/api/presets", "presets", "新建会话预设", false),
+        ("POST", "/api/presets/import", "presets", "导入会话预设", false),
         ("GET", "/api/presets/{id}", "presets", "查看会话预设", false),
         ("PATCH", "/api/presets/{id}", "presets", "更新会话预设", false),
         (
@@ -391,6 +392,20 @@ pub fn routes() -> Vec<Route> {
             "/api/presets/{id}",
             "presets",
             "删除会话预设",
+            false,
+        ),
+        (
+            "POST",
+            "/api/presets/{id}/duplicate",
+            "presets",
+            "复制会话预设",
+            false,
+        ),
+        (
+            "GET",
+            "/api/presets/{id}/export",
+            "presets",
+            "导出会话预设（配方 JSON）",
             false,
         ),
         ("GET", "/api/sessions", "sessions", "会话列表", false),
@@ -1496,6 +1511,136 @@ pub fn document() -> Value {
                         }
                     }
                 }
+            });
+        }
+        // 新建会话可以带 presetId：等价「建会话 → 立刻套用该预设」，响应形状不变。
+        if matches!((method, path), ("POST", "/api/sessions")) {
+            op["requestBody"] = json!({
+                "required": false,
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string" },
+                                "personaId": { "type": "string" },
+                                "providerId": { "type": "string", "description": "显式值优先于预设" },
+                                "modelId": { "type": "string", "description": "显式值优先于预设" },
+                                "workspaceDir": { "type": "string", "description": "显式值优先于预设" },
+                                "systemPromptOverride": { "type": "string" },
+                                "presetId": {
+                                    "type": "string",
+                                    "description": "存在则建会话后立刻套用：物化 persona:preset:<id>，写 meta.presetId/presetAppliedAt；不存在返回 404"
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            op["responses"]["200"] = json!({
+                "description": "Session（与不带 presetId 时形状相同；套用产生的 notice 不进响应）"
+            });
+        }
+        // 复制：名字按「副本 / 副本 2 …」顺延，试到 20 个仍被占才 409；不物化人格。
+        if matches!((method, path), ("POST", "/api/presets/{id}/duplicate")) {
+            op["responses"]["200"] = json!({
+                "description": "复制结果：preset 为新预设（名字带「副本」编号），notice 说明最终名字",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["preset", "notice"],
+                            "properties": {
+                                "preset": { "type": "object" },
+                                "notice": {
+                                    "type": "string",
+                                    "description": "例如「已复制为「深度研究 副本 2」」"
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            op["responses"]["409"] = json!({
+                "description": "「副本」编号 1..=20 全被占用"
+            });
+        }
+        // 导出：返回的是「配方」，响应头带 attachment 文件名（ASCII slug）。
+        if matches!((method, path), ("GET", "/api/presets/{id}/export")) {
+            op["responses"]["200"] = json!({
+                "description": "预设配方 JSON：{format, exportedAt, preset}，不含 id/createdAt/updatedAt；\
+                                响应头 content-type: application/json; charset=utf-8、\
+                                content-disposition: attachment; filename=\"lumen-preset-<slug>.json\"",
+                "headers": {
+                    "content-disposition": {
+                        "schema": { "type": "string" },
+                        "description": "attachment; filename=\"lumen-preset-<slug>.json\"；slug 只保留名字里的 ASCII 字母数字，空则用 preset"
+                    }
+                },
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["format", "exportedAt", "preset"],
+                            "properties": {
+                                "format": { "type": "string", "const": crate::routes::presets::PRESET_FORMAT },
+                                "exportedAt": { "type": "string", "format": "date-time" },
+                                "preset": { "type": "object", "description": "不含 id / createdAt / updatedAt" }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        // 导入：外部文件不可信，preset 整份重校验；format 不对 400，重名看 renameOnConflict。
+        if matches!((method, path), ("POST", "/api/presets/import")) {
+            let mut inner = preset_schema();
+            inner["required"] = json!(["name"]);
+            op["requestBody"] = json!({
+                "required": true,
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["format", "preset"],
+                            "properties": {
+                                "format": {
+                                    "type": "string",
+                                    "const": crate::routes::presets::PRESET_FORMAT,
+                                    "description": "不匹配 400：不认识的预设格式：X（期望 lumen-preset/1）"
+                                },
+                                "preset": inner,
+                                "renameOnConflict": {
+                                    "type": "boolean",
+                                    "default": false,
+                                    "description": "为真时重名自动改名（同 duplicate 的编号规则）；为假 409"
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            op["responses"]["200"] = json!({
+                "description": "导入结果：renamed 表示是否因重名改了名字",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["preset", "notice", "renamed"],
+                            "properties": {
+                                "preset": { "type": "object" },
+                                "notice": { "type": "string" },
+                                "renamed": { "type": "boolean" }
+                            }
+                        }
+                    }
+                }
+            });
+            op["responses"]["400"] = json!({
+                "description": "format 不是 lumen-preset/1，或 preset 任一字段非法（消息里带字段名）"
+            });
+            op["responses"]["409"] = json!({
+                "description": "名称已存在且 renameOnConflict 为 false"
             });
         }
         // 路径占位符按 `{name}` 自动补成 path 参数，省得每条手写一遍。

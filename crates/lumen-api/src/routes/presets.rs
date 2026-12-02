@@ -6,20 +6,24 @@
 //! 这样一次套用对下游是「换了个普通人物」，不需要给 agent 加任何分支，
 //! 而预设的编辑（改温度、改白名单）可以重复套用来刷新同一条人格。
 //!
-//! 两条硬规则：
+//! 三条生命周期规则：
 //! - 预设里为空的可选字段（provider/model/workspace）**不清空**会话已有值——
 //!   套预设是叠加意图，不是重置；
-//! - 提示词模板名可能是别的机器上的灰度实验，找不到就只在 notice 里提示，不报错。
+//! - 提示词模板名可能是别的机器上的灰度实验，找不到就只在 notice 里提示，不报错；
+//! - 复制/导出/导入只搬「配方」（不含 id 与时间戳），**不物化人格**——只有套用才物化。
 
 use std::collections::HashSet;
 use std::path::Path as FsPath;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, HeaderValue};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lumen_core::models::{AgentPreset, ApprovalMode, MemoryScope, Persona, Session};
 use lumen_core::time::now_iso;
+use lumen_core::Error;
 use lumen_store::{PresetPatch, PRESET_ALLOWED_TOOLS_MAX, PRESET_NAME_MAX_CHARS};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -27,13 +31,22 @@ use serde_json::{json, Value};
 use crate::error::{ApiError, ApiResult, IntoApi};
 use crate::state::AppState;
 
+/// 导出/导入的「配方」格式标记；导入端严格比对，不匹配直接 400。
+pub(crate) const PRESET_FORMAT: &str = "lumen-preset/1";
+/// 复制/改名冲突时最多试 `副本` .. `副本 20`；全被占就 409。
+const PRESET_COPY_ATTEMPTS: usize = 20;
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/presets", get(list_presets).post(create_preset))
+        // 静态路径写在这里不冲突：axum/matchit 让 `/presets/import` 优先于 `{id}`。
+        .route("/presets/import", post(import_preset))
         .route(
             "/presets/{id}",
             get(get_preset).patch(update_preset).delete(delete_preset),
         )
+        .route("/presets/{id}/duplicate", post(duplicate_preset))
+        .route("/presets/{id}/export", get(export_preset))
         .route("/sessions/{id}/preset", post(apply_preset))
 }
 
@@ -77,6 +90,19 @@ pub struct PresetInput {
 pub struct ApplyPresetBody {
     #[serde(default)]
     pub preset_id: Option<String>,
+}
+
+/// 导入请求：`preset` 直接复用 [`PresetInput`]，所以 `id` / `createdAt` / `updatedAt`
+/// 以及任何未知字段都会被 serde 忽略——导入的是「配方」，不是实例。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPresetBody {
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub preset: Option<PresetInput>,
+    #[serde(default)]
+    pub rename_on_conflict: bool,
 }
 
 fn optional_text(value: Option<String>) -> Option<String> {
@@ -423,15 +449,31 @@ async fn apply_preset(
         return Err(ApiError::bad_request("presetId 不能为空"));
     };
     let preset = state.store.get_preset(&preset_id).await.api()?;
-    let mut session: Session = state.store.get_session(&session_id).await.api()?;
+    let session: Session = state.store.get_session(&session_id).await.api()?;
+    let (session, persona, notice) = apply_preset_to_session(&state, session, &preset).await?;
+    Ok(Json(json!({
+        "session": session,
+        "persona": persona,
+        "notice": notice,
+    })))
+}
 
+/// 套用的唯一实现：`POST /api/sessions/{id}/preset` 与 `POST /api/sessions`（带
+/// `presetId`）都走这里，保证两条入口物化人格、写会话、算 notice 的行为一字不差。
+///
+/// 调用方负责取好 `session` 与 `preset`（不存在时 404 发生在建会话之前/由调用方给出）。
+pub(crate) async fn apply_preset_to_session(
+    state: &Arc<AppState>,
+    mut session: Session,
+    preset: &AgentPreset,
+) -> ApiResult<(Session, Persona, String)> {
     // 1) 物化/刷新人格。人格是 turn 组装时唯一读的地方，写它就够了。
     let previous = match state.store.get_persona(&preset.persona_id()).await {
         Ok(persona) => Some(persona),
         Err(lumen_core::Error::NotFound(_)) => None,
         Err(err) => return Err(err.into()),
     };
-    let mut materialized = persona_from_preset(&preset, previous.as_ref());
+    let mut materialized = persona_from_preset(preset, previous.as_ref());
     if let Some(old) = previous.as_ref() {
         materialized.created_at = old.created_at.clone();
     }
@@ -518,9 +560,186 @@ async fn apply_preset(
     } else {
         format!("已套用「{}」：{}", preset.name, applied.join("、"))
     };
+    Ok((session, persona, notice))
+}
+
+// ---------------------------------------------------------------------------
+// 复制 / 导出 / 导入：只搬「配方」，不物化人格
+// ---------------------------------------------------------------------------
+
+/// 复制/导入重名时的候选名：`<原名> 副本`、`<原名> 副本 2` …
+/// 原名过长时从尾部截掉原名部分给后缀让位（后缀本身不截），保证不超 40 字符。
+fn copy_name(base: &str, nth: usize) -> String {
+    let suffix = if nth <= 1 {
+        " 副本".to_string()
+    } else {
+        format!(" 副本 {nth}")
+    };
+    let budget = PRESET_NAME_MAX_CHARS.saturating_sub(suffix.chars().count());
+    let trimmed: String = base.trim().chars().take(budget).collect();
+    let trimmed = trimmed.trim_end();
+    format!("{trimmed}{suffix}")
+}
+
+/// 按 `副本` 编号找一个没被占用的名字并落库；并发下被别人抢先就顺延下一个编号。
+/// `template` 只提供内容，`id` / 时间戳每次重生成。
+async fn create_renamed_copy(
+    state: &Arc<AppState>,
+    template: &AgentPreset,
+    base: &str,
+) -> ApiResult<AgentPreset> {
+    for nth in 1..=PRESET_COPY_ATTEMPTS {
+        let name = copy_name(base, nth);
+        if state.store.preset_name_taken(&name, None).await.api()? {
+            continue;
+        }
+        let now = now_iso();
+        let candidate = AgentPreset {
+            id: AgentPreset::new_id(),
+            name,
+            created_at: now.clone(),
+            updated_at: now,
+            ..template.clone()
+        };
+        match state.store.create_preset(candidate).await {
+            Ok(saved) => return Ok(saved),
+            // 查重与写入之间被别处抢先：换下一个编号，别把唯一键错误抛给调用方。
+            Err(Error::Conflict(_)) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(ApiError::conflict(format!(
+        "「{base}」的副本名已被占满（试到 {PRESET_COPY_ATTEMPTS} 个）"
+    )))
+}
+
+async fn duplicate_preset(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let preset = state.store.get_preset(&id).await.api()?;
+    // 复制不物化人格：预设只是配置，人格只在「套用」时产生。
+    let copied = create_renamed_copy(&state, &preset, &preset.name).await?;
     Ok(Json(json!({
-        "session": session,
-        "persona": persona,
+        "preset": copied,
+        "notice": format!("已复制为「{}」", copied.name),
+    })))
+}
+
+/// 导出文件名里的 slug：只留 ASCII 字母数字，中文名全部被滤掉时回落 `preset`。
+fn filename_slug(name: &str) -> String {
+    let slug: String = name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if slug.is_empty() {
+        "preset".to_string()
+    } else {
+        slug
+    }
+}
+
+fn download(body: String, mime: &str, filename: &str) -> Response {
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(mime) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    if let Ok(value) = HeaderValue::from_str(&disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    (headers, body).into_response()
+}
+
+async fn export_preset(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let preset = state.store.get_preset(&id).await.api()?;
+    // 导出的是「配方」不是实例：id 与时间戳属于本机这一行，跨机分享没有意义。
+    let mut recipe = serde_json::to_value(&preset).map_err(ApiError::from)?;
+    if let Some(map) = recipe.as_object_mut() {
+        map.remove("id");
+        map.remove("createdAt");
+        map.remove("updatedAt");
+    }
+    let body = json!({
+        "format": PRESET_FORMAT,
+        "exportedAt": now_iso(),
+        "preset": recipe,
+    });
+    let text = serde_json::to_string_pretty(&body).map_err(ApiError::from)?;
+    Ok(download(
+        text,
+        "application/json; charset=utf-8",
+        &format!("lumen-preset-{}.json", filename_slug(&preset.name)),
+    ))
+}
+
+async fn import_preset(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ImportPresetBody>,
+) -> ApiResult<Json<Value>> {
+    let format = body.format.unwrap_or_default();
+    if format != PRESET_FORMAT {
+        let shown = if format.trim().is_empty() {
+            "<缺失>".to_string()
+        } else {
+            format
+        };
+        return Err(ApiError::bad_request(format!(
+            "不认识的预设格式：{shown}（期望 {PRESET_FORMAT}）"
+        )));
+    }
+    let Some(input) = body.preset else {
+        return Err(ApiError::bad_request("缺少 preset 对象"));
+    };
+    // 缺 name 与空 name 走同一条校验，400 文案一致（「预设名不能为空」）。
+    let raw_name = input.name.as_deref().unwrap_or_default();
+    // 导入必须整份重校验：外部文件不可信，id/时间戳已在反序列化时被忽略。
+    let name = validated_name(raw_name)?;
+    let mut preset = AgentPreset::new(name);
+    apply_input(&mut preset, input)?;
+    let base = preset.name.clone();
+
+    if state
+        .store
+        .preset_name_taken(&preset.name, None)
+        .await
+        .api()?
+    {
+        if !body.rename_on_conflict {
+            return Err(ApiError::conflict(format!(
+                "预设名「{}」已存在",
+                preset.name
+            )));
+        }
+        let saved = create_renamed_copy(&state, &preset, &base).await?;
+        let notice = format!("原名「{base}」已存在，已导入为「{}」", saved.name);
+        return Ok(Json(json!({
+            "preset": saved,
+            "notice": notice,
+            "renamed": true,
+        })));
+    }
+
+    // 查重与写入之间的并发窗口由存储层 409 兜底：允许改名时顺延编号重试。
+    let saved = match state.store.create_preset(preset.clone()).await {
+        Ok(saved) => saved,
+        Err(Error::Conflict(_)) if body.rename_on_conflict => {
+            create_renamed_copy(&state, &preset, &base).await?
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let renamed = saved.name != base;
+    let notice = if renamed {
+        format!("原名「{base}」已存在，已导入为「{}」", saved.name)
+    } else {
+        format!("已导入「{}」", saved.name)
+    };
+    Ok(Json(json!({
+        "preset": saved,
         "notice": notice,
+        "renamed": renamed,
     })))
 }

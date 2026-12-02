@@ -427,6 +427,9 @@
 | `GET /api/presets/{id}` | 单条预设 | — | `AgentPreset` | 404 `not_found` |
 | `PATCH /api/presets/{id}` | 局部更新（只传要改的字段） | `PresetInput` | `{preset, notice}` | 400 `bad_request`；404 `not_found`；409 `conflict` |
 | `DELETE /api/presets/{id}` | 删除预设 | — | `{ok, deleted}` | 404 `not_found` |
+| `POST /api/presets/{id}/duplicate` | 复制一份（名字自动加「副本」编号） | — | `{preset, notice}` | 404 `not_found`；409 `conflict`：`副本` 1..=20 全被占 |
+| `GET /api/presets/{id}/export` | 导出**配方** JSON（不含 id/时间戳） | — | `{format, exportedAt, preset}` + 下载头 | 404 `not_found` |
+| `POST /api/presets/import` | 导入配方（整份重新校验） | `{format, preset, renameOnConflict?}` | `{preset, notice, renamed}` | 400 `bad_request`：格式/字段非法；409 `conflict`：重名且 `renameOnConflict=false` |
 | `POST /api/sessions/{id}/preset` | 把预设套用到会话 | `{presetId}` | `{session, persona, notice}` | 400 `bad_request`：`presetId` 为空；404 `not_found`：预设或会话不存在 |
 
 `PresetInput`（= `AgentPreset` 去掉 `id` / `createdAt` / `updatedAt`）：
@@ -509,13 +512,51 @@
 }
 ```
 
+#### 建会话时直接套用（`POST /api/sessions` 的 `presetId`）
+
+body 可以多带一个 `presetId`：服务端先建会话，再走**与 `POST /api/sessions/{id}/preset` 完全相同**的那段套用代码（同一个 `apply_preset_to_session`），所以人格物化、`meta`、字段覆盖规则全一致。
+
+- 预设不存在 → **404**，不会静默建出一个「没套上」的会话。
+- body 里显式给了 `providerId` / `modelId` / `workspaceDir` 时**以 body 为准**（人刚在界面上选的），预设只在对应字段为空时兜底。
+- `personaId` 恒为 `preset:<presetId>`；`meta.presetId`、`meta.presetAppliedAt` 照常落库。
+- 响应仍是**裸 `Session`**，形状与不带 `presetId` 时完全一致。`notice`（「已套用…」）在这里没有字段可放，不会出现在响应里；前端要文案可自行按 `meta.presetId` 拼，或再调一次套用接口拿 `notice`。
+
+#### 复制 / 导出 / 导入
+
+三者都只搬运**配方**：不物化人格、不碰密钥（预设里本来也没有）。只有「套用」才会写人格表。
+
+**复制** —— 名字取 `"<原名> 副本"`；被占则 `"<原名> 副本 2"`、`"<原名> 副本 3"`…最多试到 20，仍冲突返回 409。
+
+```json
+{ "preset": { "id": "pres_...", "name": "深度研究 副本 2" }, "notice": "已复制为「深度研究 副本 2」" }
+```
+
+**导出** —— `{"format":"lumen-preset/1","exportedAt":"2026-12-02T09:00:00Z","preset":{…}}`。
+`preset` 里只有可搬运的配方字段，**没有 `id` / `createdAt` / `updatedAt`**。响应头：
+
+```
+content-type: application/json; charset=utf-8
+content-disposition: attachment; filename="lumen-preset-<slug>.json"
+```
+
+`slug` 取名字里的 ASCII 字母数字（`深度研究 v2` → `v2`），一个都取不到就用 `preset`。
+
+**导入** —— `format` 必须等于 `lumen-preset/1`，否则 400 `不认识的预设格式：X（期望 lumen-preset/1）`。
+`preset` 会**整份重新校验**（名字 1..=40 字符、`temperature` 0..=2、`topP` 0..=1、`maxTokens` 1..=200000、`allowedTools` 去重后 ≤64、`workspaceDir` 绝对路径、枚举取值），非法时 400 且消息点名是哪个字段。请求里的 `id` / `createdAt` / `updatedAt` 读到时忽略；新 id 由服务端生成。
+
+重名时：`renameOnConflict: true` → 按复制的编号规则改名，响应 `renamed: true`；否则（缺省 `false`）→ 409。
+
+```json
+{ "preset": { "id": "pres_...", "name": "深度研究 副本" }, "notice": "已导入为「深度研究 副本」", "renamed": true }
+```
+
 
 ### Sessions、todos、export
 
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
 | --- | --- | --- | --- | --- |
 | `GET /api/sessions` | 会话列表 | `SessionQuery` | `Session[]` | — |
-| `POST /api/sessions` | 创建会话 | `SessionInput` | `Session` | 路径仅归一化 |
+| `POST /api/sessions` | 创建会话 | `SessionInput` | `Session` | 404 `not_found`：`presetId` 不存在；路径仅归一化 |
 | `GET /api/sessions/{id}` | 会话详情 | — | `Session` | 404 `not_found` |
 | `PATCH /api/sessions/{id}` | 更新会话 | `SessionInput` | `Session` | 404 `not_found` |
 | `DELETE /api/sessions/{id}` | 删除会话 | — | `Deleted` | — |
@@ -533,6 +574,7 @@
 | `personaId` / `providerId` / `modelId` | string | 否 | 设置中的各默认 ID | 空白不更新，PATCH 的 null 不清空 |
 | `workspaceDir` | string | 否 | 启动时工作区根 | 相对启动根解析；接受绝对路径，PATCH 空串重置到根 |
 | `systemPromptOverride` | string | 否 | null | PATCH 空串清除，null 不改 |
+| `presetId` | string | 否 | 无 | **仅新建**：建会话后立刻套用该预设，等价于再调一次 `POST /api/sessions/{id}/preset`；显式 `providerId`/`modelId`/`workspaceDir` 优先，预设只兜底空字段 |
 | `archived` | boolean | 否 | PATCH 保留 | 仅 PATCH；写响应 `status: archived/active` |
 | `pinned` | boolean | 否 | PATCH 保留 | 仅 PATCH；新建为 false |
 | `uptoSeq` | integer | 否 | 全部 | `ForkBody`；复制到该 seq，含该消息 |

@@ -1583,6 +1583,62 @@ curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$PSID/preset" -H 'content-type: a
 check "$(curl -fsS "${AUTH[@]}" "$BASE/personas" | json 'sum(1 for p in d if p["id"].startswith("preset:"))')" \
   "$PERSONA_COUNT" "重复套用只刷新人格、不新增"
 
+# --- 生命周期 1：新建会话时直接套用（与上面走同一段 apply_preset_to_session）---
+NEWSID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d "{\"title\":\"预设直建\",\"presetId\":\"$P1\"}" | json 'd["id"]')
+NEWSESSION=$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$NEWSID")
+check "$(echo "$NEWSESSION" | json 'd["personaId"] == "preset:" + d["meta"].get("presetId","")')" \
+  "True" "带 presetId 建会话：personaId 即 preset:<id>"
+check "$(echo "$NEWSESSION" | json 'd["meta"].get("presetId")')" "$P1" "带 presetId 建会话：meta.presetId 落库"
+check "$(echo "$NEWSESSION" | json 'd["modelId"]')" "preset-demo-1" "带 presetId 建会话：model 来自预设"
+
+CODE=$(curl -s -o "$DATA_DIR/preset-missing.json" -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/sessions" \
+  -H 'content-type: application/json' -d '{"title":"不该建出来","presetId":"pres_nope"}')
+check "$CODE" "404" "presetId 不存在返回 404（不静默忽略）"
+grep -q '"code":"not_found"' "$DATA_DIR/preset-missing.json" && ok "404 是 JSON not_found" \
+  || bad "404 缺 not_found：$(cat "$DATA_DIR/preset-missing.json")"
+
+# --- 生命周期 2：复制（名字自动加「副本」编号）---
+COPY1=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/presets/$P1/duplicate")
+COPY1_ID=$(echo "$COPY1" | json 'd["preset"]["id"]')
+check "$(echo "$COPY1" | json 'd["preset"]["name"] == "深度研究v2 副本" and d["notice"] == "已复制为「深度研究v2 副本」"')" \
+  "True" "复制得到「深度研究v2 副本」"
+COPY2=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/presets/$P1/duplicate")
+COPY2_ID=$(echo "$COPY2" | json 'd["preset"]["id"]')
+check "$(echo "$COPY2" | json 'd["preset"]["name"] == "深度研究v2 副本 2"')" \
+  "True" "再复制一次得到「深度研究v2 副本 2」"
+# 复制只搬配方：不物化人格（人格数仍是刚才那个）。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/personas" | json 'sum(1 for p in d if p["id"].startswith("preset:"))')" \
+  "$PERSONA_COUNT" "复制不物化人格"
+
+# --- 生命周期 3：导出配方 ---
+curl -sS -D "$DATA_DIR/preset-headers.txt" -o "$DATA_DIR/preset-export.json" "${AUTH[@]}" "$BASE/presets/$P1/export"
+check "$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));p=d["preset"];print(d["format"] == "lumen-preset/1" and "exportedAt" in d and "id" not in p and "createdAt" not in p and "updatedAt" not in p and p["name"] == "深度研究v2")' \
+  "$DATA_DIR/preset-export.json")" "True" "导出是 lumen-preset/1 配方，且不含 id/时间戳"
+grep -qi 'content-disposition: attachment; filename="lumen-preset-v2.json"' "$DATA_DIR/preset-headers.txt" \
+  && ok "导出文件名 slug 只取 ASCII：lumen-preset-v2.json" || bad "导出 content-disposition 不对：$(tr -d '\r' <"$DATA_DIR/preset-headers.txt" | grep -i content-disposition)"
+
+# --- 生命周期 4：导入（重名默认 409，renameOnConflict 改名成功，非法字段 400）---
+CODE=$(curl -s -o "$DATA_DIR/preset-import-dup.json" -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/presets/import" \
+  -H 'content-type: application/json' --data-binary @"$DATA_DIR/preset-export.json")
+check "$CODE" "409" "导入重名默认 409"
+IMPORT_BODY=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));d["renameOnConflict"]=True;print(json.dumps(d,ensure_ascii=False))' \
+  "$DATA_DIR/preset-export.json")
+IMPORTED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/presets/import" -H 'content-type: application/json' --data-binary "$IMPORT_BODY")
+IMPORTED_ID=$(echo "$IMPORTED" | json 'd["preset"]["id"]')
+check "$(echo "$IMPORTED" | json 'd["renamed"] is True and d["preset"]["name"] == "深度研究v2 副本 3" and d["preset"]["id"].startswith("pres_")')" \
+  "True" "renameOnConflict 导入成功且 renamed:true（「深度研究v2 副本 3」）"
+CODE=$(curl -s -o "$DATA_DIR/preset-bad-temp.json" -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/presets/import" \
+  -H 'content-type: application/json' -d '{"format":"lumen-preset/1","preset":{"name":"坏温度","temperature":9}}')
+check "$CODE" "400" "导入非法温度返回 400"
+grep -q 'temperature' "$DATA_DIR/preset-bad-temp.json" && ok "400 点名 temperature 字段" \
+  || bad "400 没点名字段：$(cat "$DATA_DIR/preset-bad-temp.json")"
+
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/sessions/$NEWSID" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$COPY1_ID" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$COPY2_ID" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$IMPORTED_ID" >/dev/null
+
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$P2" >/dev/null && ok "删除预设 $P2" || bad "删除预设失败"
 CODE=$(curl -s -o "$DATA_DIR/preset-gone.json" -w '%{http_code}' "${AUTH[@]}" "$BASE/presets/$P2")
 check "$CODE" "404" "删除后 GET 预设 404"

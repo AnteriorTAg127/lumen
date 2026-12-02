@@ -66,6 +66,9 @@ pub struct CreateSessionBody {
     pub workspace_dir: Option<String>,
     #[serde(default)]
     pub system_prompt_override: Option<String>,
+    /// 给了就等价于「建会话 → 立刻套用该预设」；不存在返回 404。
+    #[serde(default)]
+    pub preset_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -160,6 +163,16 @@ async fn create_session(
     State(state): State<Arc<AppState>>,
     Json(body): Json<CreateSessionBody>,
 ) -> ApiResult<Json<Session>> {
+    // presetId 先查存在性：不存在就 404，不能先落一条半成品会话再报错。
+    let preset = match util::non_empty(body.preset_id.clone()) {
+        Some(preset_id) => Some(state.store.get_preset(&preset_id).await.api()?),
+        None => None,
+    };
+    // 会话 body 里显式给的值优先于预设：用户刚在界面上选过，别被预设盖回去。
+    let explicit_provider = util::non_empty(body.provider_id.clone());
+    let explicit_model = util::non_empty(body.model_id.clone());
+    let explicit_workspace = util::non_empty(body.workspace_dir.clone());
+
     let settings = state.store.app_settings().await.api()?;
     let mut session =
         Session::new(util::non_empty(body.title).unwrap_or_else(|| "新对话".to_string()));
@@ -169,7 +182,8 @@ async fn create_session(
     session.model_id = util::non_empty(body.model_id).or(settings.default_model_id.clone());
     session.system_prompt_override = util::non_empty(body.system_prompt_override);
     // 未显式指定时跟随设置里的 workspaceRoot（而不是永远用启动参数）。
-    let requested = util::non_empty(body.workspace_dir)
+    let requested = explicit_workspace
+        .clone()
         .or_else(|| util::non_empty(settings.workspace_root.clone()));
     let workspace = util::resolve_workspace(&state.config, requested.as_deref())?;
     // 目录不存在就建出来，避免工具一上手就报“路径不存在”。
@@ -180,9 +194,44 @@ async fn create_session(
         )));
     }
     session.workspace_dir = Some(workspace.to_string_lossy().to_string());
+    // 显式工作区比较的是**解析后**的绝对路径：库里存的就是绝对路径。
+    let explicit_workspace = explicit_workspace.map(|_| workspace.to_string_lossy().to_string());
 
     let saved = state.store.create_session(session).await.api()?;
-    Ok(Json(saved))
+    let Some(preset) = preset else {
+        return Ok(Json(saved));
+    };
+
+    // 与 `POST /sessions/{id}/preset` 共用同一段代码：物化人格 + 写会话 + 算 notice。
+    // `notice` 装不进 Session，这里丢弃（响应形状不变，详见 docs/API.md）。
+    let (mut session, _persona, _notice) =
+        crate::routes::presets::apply_preset_to_session(&state, saved, &preset).await?;
+
+    // 预设会覆盖 provider/model/workspace；把 body 里显式给的值还原回来。
+    let mut restored = false;
+    if let Some(provider_id) = explicit_provider {
+        if session.provider_id.as_deref() != Some(provider_id.as_str()) {
+            session.provider_id = Some(provider_id);
+            restored = true;
+        }
+    }
+    if let Some(model_id) = explicit_model {
+        if session.model_id.as_deref() != Some(model_id.as_str()) {
+            session.model_id = Some(model_id);
+            restored = true;
+        }
+    }
+    if let Some(dir) = explicit_workspace {
+        if session.workspace_dir.as_deref() != Some(dir.as_str()) {
+            session.workspace_dir = Some(dir);
+            restored = true;
+        }
+    }
+    if restored {
+        session.updated_at = now_iso();
+        return Ok(Json(state.store.update_session(session).await.api()?));
+    }
+    Ok(Json(session))
 }
 
 async fn get_session(
