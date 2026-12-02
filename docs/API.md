@@ -1227,6 +1227,8 @@ lumen plugin logs-export                                  # csv → stdout
 lumen plugin logs-export --format json | jq .count        # 直接喂管道
 lumen plugin logs-export --out logs.csv --level warn --plugin a,b --limit 2000
 lumen plugin logs-export --out logs.csv --meta            # 顺手写 logs.meta.json
+lumen plugin logs-export --all --out logs.csv            # 整个历史：logs-part01.csv、-part02.csv …
+lumen plugin logs-export --all --until 2026-11-30T00:00:00.000Z --out logs.csv   # 从这一段往前导
 ```
 
 | 参数 | 缺省 | 说明 |
@@ -1238,7 +1240,10 @@ lumen plugin logs-export --out logs.csv --meta            # 顺手写 logs.meta.
 | `--since <RFC3339>` / `--until <RFC3339>` | 无 | 严格 RFC3339，归一成定长 UTC 毫秒串再比较；`since > until` 退出码 2 |
 | `--plugin <a,b>` | 无 | `--plugin a,b` 与 `--plugin a --plugin b` 都行（可混用）；去重保序，最多 64 个，超了截断并在 stderr 提示 |
 | `--search <text>` | 无 | 大小写不敏感、`%`/`_` 按字面匹配；超过 200 字符截断并在 stderr 提示 |
-| `--limit <n>` | `5000` | 夹到 1..=5000（越界按边界，不报错）；截断判定与 HTTP 一样是 `hasMore` |
+| `--limit <n>` | `5000` | 夹到 1..=5000（越界按边界，不报错）；截断判定与 HTTP 一样是 `hasMore`；配 `--all` 时是「**每份**最多多少行」 |
+| `--all`（别名 `--full`） | 关 | 一次导出**当前筛选下的全部历史**（按 `until` 一窗一窗往前推，一窗一份文件），而不是只导最新一批。见下节 |
+| `--max-pages <n>` | `40` | 只配 `--all`：最多写几份（`40 × 5000 = 20 万` 行，与 `--max-rows` 的缺省值互为兜底）；`< 1` 退出码 2，不配 `--all` 也给退出码 2 |
+| `--max-rows <n>` | `200000` | 只配 `--all`：累计导到多少行就停；`0` 表示不限；负数或不配 `--all` 退出码 2 |
 | `--data-dir <dir>` | 系统用户数据目录 | 同其它 `lumen` 子命令 |
 
 **`--meta` 的三种形态**（旁挂文件名统一是「导出文件主干名 + `.meta.json`」，
@@ -1292,8 +1297,10 @@ lumen plugin logs-export --out logs.csv --meta            # 顺手写 logs.meta.
   **stdout 的字节不受影响**，退出码仍是 0（`hasMore` 已经写在 JSON 里，脚本按字段分支）。
 - `2` 参数错误：`--format` 不认识、`--level` 不认识、`--since`/`--until` 不是 RFC3339、
   `since > until`、`--meta` 配 `--format json`（JSON 正文自带 filters，不需要旁挂）、
-  `--out -` 与不带值的 `--meta`（没地方写）。和 clap 自身的解析失败同一个码，脚本可以
-  统一「改参数再来」。
+  `--out -` 与不带值的 `--meta`（没地方写）、`--all` 真的分出多份时的 `--out -`
+  （多份 CSV 拼到管道里会重复表头，见下节）、`--all` 配显式 `--meta <path>`
+  （多份没法共用一个路径）、`--max-pages`/`--max-rows` 不配 `--all`。和 clap 自身的
+  解析失败同一个码，脚本可以统一「改参数再来」。
 - `1` 运行错误：打开库失败、查询失败、`--out` 写不进去（目录不存在、没权限）、
   **导出文件写成功但 meta 写失败**（此时导出文件保留，不替用户删）。
 
@@ -1302,6 +1309,64 @@ lumen plugin logs-export --out logs.csv --meta            # 顺手写 logs.meta.
 所以 `lumen plugin logs-export --format json | python3 -c 'import json,sys;json.load(sys.stdin)'`
 不需要任何过滤。数据目录里没有库时不是错误：照样输出「BOM + 表头」（CSV）或
 `count: 0` 的 JSON，且**不会**顺手建库。
+
+**`--all`：一次导出完整历史**（一窗一份文件）
+
+不开 `--all` 时导出的是「最新的一批」（≤ `--limit` 行）。加 `--all` 就是同一份筛选下的
+**全部历史**：一窗一窗往前推，`--out <path>` 时写成 `<主干>-part01.csv`、`-part02.csv` …
+（扩展名随 `--format`）。**每份都是完整 CSV**——自带 UTF-8 BOM 与表头，能单独用 Excel
+打开；这不是把一个大文件砍成碎片，而是「按时间窗切好的若干份可独立归档的留档」。
+
+```bash
+lumen plugin logs-export --all --out /tmp/logs.csv
+#   ✓ 已导出 3 行到 /tmp/logs-part01.csv（csv）
+#   ✓ 已导出 3 行到 /tmp/logs-part02.csv（csv）
+#   ✓ 已导出 1 行到 /tmp/logs-part03.csv（csv）
+#   ✓ 全量导出：3 份、7 行 → /tmp/logs-part01.csv … /tmp/logs-part03.csv
+#     时间范围：2026-03-01T00:00:01.000Z ~ 2026-03-01T00:00:07.000Z（最早 ~ 最新，UTC）
+#     边界去重：--until 是闭区间，上一窗最后一毫秒的行会被再取一遍，已按 (at, id) 去重 2 行
+#     已是当前筛选下的全部历史（没有更早的行了）
+```
+
+- **推进方式**：第 1 窗用你给的 `--until`，之后每窗用「本窗最后一行的 `at`」。恰好一窗
+  装得下时（历史本来就不多），输出就是 `--out` 那一个路径（不叫 `-part01`），行为和不开
+  `--all` 完全一样，`--out -` 也照样能用。
+- **为什么按 `(at, id)` 去重、而不是只看 `at`**：`--until` 是**闭区间**
+  （`FILTER_WHERE` 里是 `at <= until`），而 SQL 的排序键是 `at DESC, id DESC`。同一毫秒
+  有多条日志时，第 N 窗只带走 id 较大的那几条；下一窗用 `until = 这一毫秒` 必然把它们
+  **再取一遍**——闭区间表达不了「同一毫秒里 id 更小的那些」。反过来「`at` 减 1 毫秒」当
+  严格小于也不行：`until` 归一成定长毫秒串，写不进 `.1229` 这种更细的刻度，同一毫秒里
+  没被上一窗带走的行会被**永久漏掉**（重了还能去重，漏了补不回来）。所以窗与窗之间按
+  `(at, id)` 去重：`at` 与游标不同的行一律是新行，`at` 相同且 id 已导出的行丢掉。重取的
+  行**不占这一份的行数额度**（否则 `--limit 3` 会变成每份 2 行），汇总里会报「已按
+  (at, id) 去重 N 行」，那是边界重取，不是重复导出。
+- **为什么多份时禁用 stdout**：多份 CSV 依次写进同一个管道，会得到「表头 → 数据 → 又一次
+  表头 → 数据」，那不是一份 CSV（Excel 会把第二段表头当成一行数据），JSON 更没法拼。所以
+  `--all` 真的分出多份时 `--out -` 是**参数错误 2**（在写出任何字节之前就报，管道不会被
+  污染）。
+- **`--meta` 与 `--all`**：每份 CSV 各配一份 `<同名>.meta.json`（`count`/`file.name`/
+  `sha256` 都是那一份自己的），所以只能用**不带值**的 `--meta`；`--all` 配显式
+  `--meta <path>` 是参数错误 2（多份没法共用一个路径）。
+- **两个安全阀**：`--max-pages`（缺省 40 份）与 `--max-rows`（缺省 200000 行，`0` = 不限）
+  在「筛选写错、历史几十万行」时把这次导出刹住，退出码仍是 `0`（文件都写全了），并在
+  stderr 打一份汇总：总行数、份数、最早/最新时间，以及**下一段该用哪个 `--until` 接着导**
+  （`--until` 是闭区间，所以给的是本段最后一行 `at` 的**前一毫秒**；某一毫秒正好被窗口
+  切开时给的是那一毫秒本身——宁可重也不能漏，重的那几行按 `(at, id)` 去重）：
+
+  ```
+  ! 达到 --max-rows（2），仍可能有更早的日志；下一段请用 --until 2026-03-01T00:00:04.999Z 接着导
+  ```
+
+  拿那个时间当 `--until` 再跑一次 `--all`，导出的就是更早的一段；把每一段的
+  `--until` 串起来，就是一次完整的、可断点续导的历史导出。`--limit` 决定每份多少行，
+  `--max-pages` 决定最多几份——要「一次导完」就把两个都往大里调（`--max-pages` 调到
+  够大、`--max-rows 0`）。
+- **同一毫秒太挤的极端情形**：某一毫秒的行把一窗装满时，这一窗会全是「已导出」的重复行
+  （闭区间 `until` 推不动）。实现上会多要几行把重复的额度让出来，所以普通情形照样往前
+  走；真撞上「一毫秒超过存储层单次取数上限（5001）行」时，命令会停下并说明「同一毫秒内
+  超过 --limit 条日志（at=…），无法用时间窗继续切分，请提高 `--limit`」，退出码仍是 `0`
+  （已写的份都留着）。这是数据形状的问题：那一毫秒需要更大的窗口，或者按 `--format json`
+  导出后自己按 id 切。
 
 `blocked` 的插件仍然在 `GET /api/plugins` 里（`status: "blocked"`、`lastError` 是「需要授权：…」），但 `GET /api/plugins/{id}/pages` 与页面 HTML 返回 409 `conflict`（插件在，只是没授权），工具、指令、钩子都不注册。风险能力目前只有 `http`；`kv`/`log`/`time` 默认授予。等价 CLI 是 `lumen plugin grants|grant|revoke`，设计见 [`docs/features/plugin-capability-grants.md`](features/plugin-capability-grants.md)。
 

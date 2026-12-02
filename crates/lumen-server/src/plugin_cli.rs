@@ -4,6 +4,7 @@
 //! 服务在跑时也能用（SQLite 走 IMMEDIATE 事务），但装完要在界面里点
 //! 「重载插件」或重启才会生效。
 
+use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -202,7 +203,13 @@ pub enum PluginAction {
     /// 和 `logs <id>` 平级、而不是它的子命令：这条命令的语义是「按当前筛选导出一份
     /// 跨插件的留档」，挂到某个插件下面会让人以为只导那一个。筛选（`--level`
     /// `--since`/`--until` `--plugin` `--search` `--limit`）与 HTTP 端点的 query
-    /// 逐字同义，导出的是「当前筛选下最新的一批」，不接游标、不续传。
+    /// 逐字同义，缺省导出的是「当前筛选下最新的一批」，不接游标、不续传。
+    ///
+    /// 要「一次导出完整历史」就加 `--all`：它把同一个筛选下的全部历史按窗往前推，
+    /// 一窗一份文件（`<主干>-part01.csv`、`-part02.csv` …，每份都是能单独打开的完整
+    /// CSV），窗与窗之间按 `(at, id)` 去重。两个安全阀 `--max-pages` / `--max-rows`
+    /// 在「筛选写错、历史几十万行」时把这一次导出刹住，并用 stderr 告诉你下一段
+    /// 该用哪个 `--until` 接着导。
     ///
     /// 退出码：`0` 成功（含「被截断但文件已写全」）／`2` 参数写错／`1` 运行出错；
     /// 被截断时 stdout 的字节不受影响，只在 **stderr** 多一行提示。
@@ -238,8 +245,25 @@ pub enum PluginAction {
         #[arg(long, value_name = "TEXT")]
         search: Option<String>,
         /// 最多导出多少行（1–5000，缺省 5000；越界按边界处理）
+        ///
+        /// 配 `--all` 时它是「**每一份**最多多少行」：一窗一份文件。
         #[arg(long, value_name = "N")]
         limit: Option<i64>,
+        /// 一次导出当前筛选下的**全部历史**（别名 `--full`），而不是只导最新一批
+        ///
+        /// 按 `until` 一窗一窗往前推，窗与窗之间按 `(at, id)` 去重（同一毫秒可能有
+        /// 多条日志，只看 `at` 会重或漏）。`--out` 是文件且真的分出多份时，命名成
+        /// `<主干>-part01.csv`、`-part02.csv` …，每份都是含表头的完整 CSV；
+        /// 配 `--meta` 时每份再配一份同名的 `.meta.json`。
+        #[arg(long, alias = "full")]
+        all: bool,
+        /// `--all` 最多导多少份（缺省 40）；每份最多 `--limit` 行，所以缺省上限是
+        /// 40 × 5000 = 20 万行，正好等于 `--max-rows` 的缺省值
+        #[arg(long, value_name = "N")]
+        max_pages: Option<i64>,
+        /// `--all` 累计导到多少行就停（缺省 200000；`0` 表示不限）
+        #[arg(long, value_name = "N")]
+        max_rows: Option<i64>,
         /// 顺手落一份「这份文件是什么」的旁挂元数据（只对 `csv`；`--format json`
         /// 时正文自带 filters，给 `--meta` 是参数错误 2）
         ///
@@ -467,6 +491,9 @@ pub fn run(action: PluginAction, data_dir: Option<PathBuf>) -> i32 {
         plugin,
         search,
         limit,
+        all,
+        max_pages,
+        max_rows,
         meta,
     } = action
     {
@@ -479,6 +506,9 @@ pub fn run(action: PluginAction, data_dir: Option<PathBuf>) -> i32 {
             plugin,
             search,
             limit,
+            all,
+            max_pages,
+            max_rows,
             meta,
             data_dir,
         });
@@ -2048,10 +2078,86 @@ struct LogsExportArgs {
     plugin: Vec<String>,
     search: Option<String>,
     limit: Option<i64>,
+    /// `--all`：一次导出当前筛选下的全部历史（分窗 + 分份），不是只导最新一批。
+    all: bool,
+    /// `--all` 的份数上限（`None` = 缺省 40）。
+    max_pages: Option<i64>,
+    /// `--all` 的行数上限（`None` = 缺省 200000；`Some(0)` = 不限）。
+    max_rows: Option<i64>,
     /// `None` = 不要旁挂；`Some("")` = `--meta` 不带值（自己算路径）；
     /// `Some(path)` = 用户指定（可能是目录）。
     meta: Option<String>,
     data_dir: Option<PathBuf>,
+}
+
+/// `--all` 分窗导出的两个安全阀（`--max-pages` / `--max-rows`）。
+///
+/// 不开 `--all` 时它就是个「关着的」占位：`enabled == false`，导出走原来那条
+/// 「取一窗、写一份」的路，行为一字不差。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExportAll {
+    enabled: bool,
+    /// 最多写几份（每份最多 `plan.rows` 行）。
+    max_pages: i64,
+    /// 累计导到多少行就停；`0` = 不设上限。
+    max_rows: i64,
+}
+
+/// `--max-pages` 的缺省值：40 × 5000 行 = 20 万，正好等于 `--max-rows` 的缺省值。
+///
+/// 两个缺省值互相兜底，是为了让「忘了加筛选条件」的那次导出不会在终端里跑上几分钟：
+/// 谁先到都算「这一批够多了，要更多就给我一个更窄的筛选」。
+const LOGS_EXPORT_ALL_MAX_PAGES: i64 = 40;
+
+/// `--max-rows` 的缺省值（`0` 在命令行上表示「不限」）。
+const LOGS_EXPORT_ALL_MAX_ROWS: i64 = 200_000;
+
+/// 校验 `--all` 那一组参数。
+///
+/// 三个都是**参数错误**（退出码 2），不是运行错误：它们和 `--format xml` 一样属于
+/// 「改命令行再来」，而且要在碰任何文件之前就报出来。特别是不开 `--all` 却给了
+/// `--max-pages` / `--max-rows`：一次导出只有一个「批」，没有「页」可数，静默忽略
+/// 会让用户以为自己设的上限生效了。
+fn logs_export_all_options(
+    all: bool,
+    max_pages: Option<i64>,
+    max_rows: Option<i64>,
+) -> std::result::Result<ExportAll, LogsExportError> {
+    if !all {
+        let stray = match (max_pages.is_some(), max_rows.is_some()) {
+            (true, true) => Some("--max-pages` / `--max-rows"),
+            (true, false) => Some("--max-pages"),
+            (false, true) => Some("--max-rows"),
+            (false, false) => None,
+        };
+        if let Some(stray) = stray {
+            return Err(LogsExportError::usage(format!(
+                "`{stray}` 只和 `--all` 一起用：不开 `--all` 只导最新一批，没有「页」可数"
+            )));
+        }
+        return Ok(ExportAll {
+            enabled: false,
+            max_pages: LOGS_EXPORT_ALL_MAX_PAGES,
+            max_rows: LOGS_EXPORT_ALL_MAX_ROWS,
+        });
+    }
+    let max_pages = max_pages.unwrap_or(LOGS_EXPORT_ALL_MAX_PAGES);
+    if max_pages < 1 {
+        return Err(LogsExportError::usage(
+            "`--max-pages` 至少是 1（一次导出至少一份；要一份都别导就别跑这条命令）".to_string(),
+        ));
+    }
+    let max_rows = max_rows.unwrap_or(LOGS_EXPORT_ALL_MAX_ROWS);
+    if max_rows < 0 {
+        return Err(LogsExportError::usage(
+            "`--max-rows` 不能是负数（0 表示不限）".to_string(),
+        ));
+    }
+    Ok(ExportAll {
+        enabled: true,
+        max_pages,
+        max_rows,
+    })
 }
 
 /// `logs-export` 的入口：参数错误 → 退出码 2，运行错误 → 退出码 1。
@@ -2084,6 +2190,19 @@ fn logs_export_inner(args: LogsExportArgs) -> std::result::Result<(), LogsExport
     // `--meta` 的落点先算明白：`--format json` 与 `--out -` 不带值都是**参数错误**，
     // 得在碰任何文件之前就退出码 2（见 [`logs_export_meta_target`] 的注释）。
     let meta = logs_export_meta_target(args.meta.as_deref(), &args.out, args.format)?;
+    // `--all` 那一组同样是纯参数校验（不碰磁盘），排在开库之前。
+    let all = logs_export_all_options(args.all, args.max_pages, args.max_rows)?;
+    // 多份文件没法共用一个显式路径：`--meta <path>` 只对「一份」有意义，所以
+    // `--all` 只接受「不带值」（每份 CSV 旁边落一份同名 .meta.json）。这是**参数
+    // 组合**的错误，不能等第一份写完、要写第二份时才发现没地方落。
+    if all.enabled {
+        if let MetaTarget::Explicit(path) = &meta {
+            return Err(LogsExportError::usage(format!(
+                "`--all` 时 `--meta` 只能不带值：一份文件配一份同名 .meta.json，而 {} 只能装一份（多份没法共用一个路径）",
+                path.display()
+            )));
+        }
+    }
 
     // 数据目录解析与 `logs` 一样走 `AppConfig::resolve`；`ensure_dirs` **不调用**：
     // 导出只读一份已有的库，不需要 `sessions/`、`files/`、`plugins/` 这几个目录。
@@ -2107,7 +2226,7 @@ fn logs_export_inner(args: LogsExportArgs) -> std::result::Result<(), LogsExport
     }
     let store =
         lumen_store::Store::open(&db_path).map_err(|e| LogsExportError::runtime(e.to_string()))?;
-    run_logs_export(&store, args.format, &args.out, plan, &meta)
+    run_logs_export(&store, args.format, &args.out, plan, &meta, &all)
 }
 
 /// 把已经取到的行渲染成 CSV / JSON 并交付（stdout 或文件）。
@@ -2125,7 +2244,54 @@ fn write_export_body(
     has_more: bool,
 ) -> std::result::Result<ExportWritten, LogsExportError> {
     let exported_at = lumen_core::time::now_iso();
-    let body = match format {
+    let body = render_export_body(format, plan, entries, has_more, &exported_at);
+    let written = ExportWritten {
+        sha256: lumen_plugins::registry::sha256_hex(body.as_bytes()),
+        bytes: body.len(),
+        exported_at,
+    };
+
+    if out == "-" {
+        // 不用 `println!`：`--out -` 的约定是「字节就是正文」，多一个换行就破坏了
+        // 「和 HTTP 下载的附件逐字节可比」这件事。
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(body.as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|e| LogsExportError::runtime(format!("写标准输出失败：{e}")))?;
+    } else {
+        std::fs::write(out, body.as_bytes())
+            .map_err(|e| LogsExportError::runtime(format!("写入 {out} 失败：{e}")))?;
+        // 落到文件时给一行人话（stdout 是干净的，这句话不会污染任何管道）。
+        eprintln!(
+            "✓ 已导出 {} 行到 {out}（{}）",
+            entries.len(),
+            format_name(format)
+        );
+    }
+    if has_more {
+        // 截断提示统一走 stderr：`--out -` 时 stdout 要给下游解析，混一行中文就废了。
+        eprintln!(
+            "… 还有更多日志（已导出前 {} 行；收窄 since/until 或降低 limit 继续）",
+            plan.rows
+        );
+    }
+    Ok(written)
+}
+
+/// 正文渲染成字符串（CSV 带 BOM + 表头，JSON 带 `exportedAt`/`filters`）。
+///
+/// 抽出来是因为一条正文要落三种地方：stdout、单个文件、`--all` 的每一份文件。
+/// 三种地方的字节必须一模一样（「附件和 stdout 逐字节可比」是这条命令的承诺），
+/// 所以**只有渲染这一个入口**，谁调用都一样。
+fn render_export_body(
+    format: LogsExportFormat,
+    plan: &LogsExportPlan,
+    entries: &[lumen_store::plugin_logs::AggregateLogEntry],
+    has_more: bool,
+    exported_at: &str,
+) -> String {
+    match format {
         LogsExportFormat::Csv => export_csv(entries),
         LogsExportFormat::Json => serde_json::json!({
             "exportedAt": exported_at,
@@ -2144,42 +2310,15 @@ fn write_export_body(
         })
         // `Value` 的 Display 就是紧凑 JSON，不会失败，所以这里是纯字符串拼装。
         .to_string(),
-    };
-    let written = ExportWritten {
-        exported_at,
-        sha256: lumen_plugins::registry::sha256_hex(body.as_bytes()),
-        bytes: body.len(),
-    };
+    }
+}
 
-    if out == "-" {
-        // 不用 `println!`：`--out -` 的约定是「字节就是正文」，多一个换行就破坏了
-        // 「和 HTTP 下载的附件逐字节可比」这件事。
-        let mut stdout = std::io::stdout().lock();
-        stdout
-            .write_all(body.as_bytes())
-            .and_then(|()| stdout.flush())
-            .map_err(|e| LogsExportError::runtime(format!("写标准输出失败：{e}")))?;
-    } else {
-        std::fs::write(out, body.as_bytes())
-            .map_err(|e| LogsExportError::runtime(format!("写入 {out} 失败：{e}")))?;
-        // 落到文件时给一行人话（stdout 是干净的，这句话不会污染任何管道）。
-        eprintln!(
-            "✓ 已导出 {} 行到 {out}（{}）",
-            entries.len(),
-            match format {
-                LogsExportFormat::Csv => "csv",
-                LogsExportFormat::Json => "json",
-            }
-        );
+/// 正文里的人话里要写格式名：`（csv）` / `（json）`。
+fn format_name(format: LogsExportFormat) -> &'static str {
+    match format {
+        LogsExportFormat::Csv => "csv",
+        LogsExportFormat::Json => "json",
     }
-    if has_more {
-        // 截断提示统一走 stderr：`--out -` 时 stdout 要给下游解析，混一行中文就废了。
-        eprintln!(
-            "… 还有更多日志（已导出前 {} 行；收窄 since/until 或降低 limit 继续）",
-            plan.rows
-        );
-    }
-    Ok(written)
 }
 
 /// 写旁挂 meta 文件：`{kind, version, exportedAt, format, filters, count, hasMore, file}`。
@@ -2302,6 +2441,511 @@ fn sidecar_name(export_path: &std::path::Path) -> String {
     format!("{stem}.meta.json")
 }
 
+/// `--all` 的分窗游标：**本窗最后一行的 `(at, id)`**。
+///
+/// 为什么不能只看 `at`（这是整个分窗逻辑里唯一的非显然处）：
+///
+/// - SQL 的排序键是 `at DESC, id DESC`，所以「翻到哪了」本来就是一个二元组；
+/// - `--until` 是**闭区间**（`AGGREGATE_WHERE` 里是 `at <= ?2`）。同一毫秒里有多条
+///   日志时，第 N 窗只可能带走其中 id 较大的那几条，下一窗若用 `until = 这一毫秒`
+///   必然把它们**再取一遍**——闭区间表达不了「同一毫秒里 id 更小的那些」；
+/// - 那用「`at` 减 1 毫秒」当严格小于行不行？不行：`until` 归一化之后是定长毫秒串
+///   （`normalize_log_since` → `.123Z`），写不进 `.1229` 这种更细的刻度，于是同一
+///   毫秒里**没被上一窗带走的行会被永久漏掉**——重了还能去重，漏了就补不回来。
+///
+/// 所以窗与窗之间按 `(at, id)` 去重：`at` 与游标不同的行一律是新行；`at` 与游标
+/// 相同、但 `id` 不在 [`ExportCursor::ids`] 里的行才是新行。得到的既不重也不漏，
+/// 而且游标永远指向「真实存在过的一行」，用户拿它当 `--until` 也说得通。
+struct ExportCursor {
+    /// 本窗最后一行的 `at`：也是下一窗的 `until`（闭区间，靠 id 去重兜住重叠）。
+    at: String,
+    /// 这一毫秒上**已经导出过**的 id。可能跨好几窗累积——同一毫秒的行比一窗还多时，
+    /// 每窗都只推得动一点点（见 [`run_logs_export_all`] 的病态数据说明）。
+    ids: HashSet<String>,
+}
+
+/// 一次分窗取数的结果。
+struct ExportWindow {
+    /// 去重之后的新行（新 → 旧），已经截到「一窗最多 `rows` 行」。
+    entries: Vec<lumen_store::plugin_logs::AggregateLogEntry>,
+    /// SQL 里还有更早的行（多要的那一行回来了）：这一窗不是终点。
+    probe: bool,
+    /// 这一窗实际用的 `until`（`--out` 那一份的 meta 要回显「这一段盖到哪」）。
+    until: Option<String>,
+    /// 被 `(at, id)` 去重丢掉的重复行数（汇总里报一次「边界重复被吃掉了多少行」）。
+    duplicates: usize,
+    /// 这一窗之后**第一行没进本窗**的行的 `at`（`None` = SQL 里没有更早的行了）。
+    /// 收尾时用它判断「最后那一毫秒是不是被切开了」——只看「本窗满没满」是判不出来的：
+    /// 满窗不代表下一行的 `at` 与最后一行相同。
+    next_at: Option<String>,
+}
+
+/// 取一窗：`until` 用游标的 `at`（首窗用用户给的 `--until`），多要一行判「还有没有」。
+fn fetch_export_window(
+    runtime: &tokio::runtime::Runtime,
+    store: &lumen_store::Store,
+    template: &lumen_store::plugin_logs::AggregateLogFilter,
+    rows: i64,
+    cursor: Option<&ExportCursor>,
+) -> std::result::Result<ExportWindow, LogsExportError> {
+    let mut filter = template.clone();
+    let until = match cursor {
+        Some(cursor) => Some(cursor.at.clone()),
+        None => template.until.clone(),
+    };
+    filter.until = until.clone();
+    // 多要几行：`+1` 是「探针」（要回这一行就说明后面还有），再 `+` 上已经被去重
+    // 吃掉的那些行（上一窗同一毫秒导出的 id 数），否则同一毫秒的行多到把一窗填满时，
+    // 这一窗会全是重复行、游标推不动。存储层把请求夹在 `PLUGIN_LOG_EXPORT_FETCH_MAX`
+    // （5001）以内，真撞上「一毫秒 > 5001 行」才需要用户提高 `--limit`。
+    //
+    // **顺序很重要**：先按 `(at, id)` 去重、再截到 `rows` 行。闭区间的 `until`
+    // 会把上一窗最后一毫秒的行再送一遍，那一行不算这一窗的额度（否则每一窗都
+    // 少给一行，`--limit 3` 会变成每份 2 行）。
+    let overlap = cursor.map_or(0, |cursor| cursor.ids.len() as i64);
+    let fetched = runtime
+        .block_on(store.export_aggregate_logs(&filter, rows + 1 + overlap))
+        .map_err(|e| LogsExportError::runtime(e.to_string()))?;
+    // 回来的行数比一窗要的多 = 后面还有行（保守判定，和不开 `--all` 时 `hasMore`
+    // 的算法是同一套；请求量被存储层夹小过时这个比较依然成立）。
+    let sql_has_more = fetched.len() as i64 > rows;
+    let mut duplicates = 0usize;
+    let mut fresh: Vec<lumen_store::plugin_logs::AggregateLogEntry> = match cursor {
+        // 首窗没有上一窗，没有「已导出的同毫秒行」这回事。
+        None => fetched,
+        Some(cursor) => fetched
+            .into_iter()
+            .filter(|row| {
+                let duplicated = row.at == cursor.at && cursor.ids.contains(&row.id);
+                if duplicated {
+                    duplicates += 1;
+                }
+                !duplicated
+            })
+            .collect(),
+    };
+    let probe = sql_has_more || fresh.len() as i64 > rows;
+    let next_at = fresh.get(rows as usize).map(|row| row.at.clone());
+    fresh.truncate(rows as usize);
+    Ok(ExportWindow {
+        entries: fresh,
+        probe,
+        until,
+        duplicates,
+        next_at,
+    })
+}
+
+/// `--all` 停下来的原因。三种都意味着「后面可能还有更早的日志」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportStop {
+    /// 累计行数到了 `--max-rows`。
+    MaxRows,
+    /// 份数到了 `--max-pages`。
+    MaxPages,
+    /// 同一毫秒的行比一窗还多，游标推不动了（病态数据，见 [`run_logs_export_all`]）。
+    Stuck,
+    /// 库里有一行的 `at` 不是定长毫秒串：拿它当 `--until` 会被归一化成 `None`
+    /// （等于不限时间），下一窗又会从最新一页重来——重复且停不下来。
+    BadCursor,
+}
+
+/// 一份文件的路径：`/tmp/x.csv` → `/tmp/x-part01.csv`；扩展名跟 `--format` 走。
+///
+/// 主干名取自 `--out` 原路径（不带扩展名那部分），所以同一批导出的每一份都落在
+/// 用户点名的那个目录里。目录部分为空（`--out x.csv`）时就是当前目录的相对名。
+fn part_path(out: &str, page: i64, format: LogsExportFormat) -> PathBuf {
+    let path = Path::new(out);
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| !stem.is_empty() && stem != "-")
+        .unwrap_or_else(|| "lumen-plugin-logs".to_string());
+    let name = format!("{stem}-part{page:02}.{}", format_name(format));
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+/// 把定长 UTC 毫秒串（`2026-12-01T00:00:00.123Z`）往前挪 1 毫秒。
+///
+/// 为什么要这条：`--until` 是闭区间，而「下一段从哪接着导」需要**严格小于**某个
+/// 时刻。`lumen-server` 没有 chrono 依赖（`Cargo.toml` 不在这条改动的范围里），而
+/// `until` 归一化之后只认毫秒串，于是「闭区间 + 往前挪 1 毫秒」就是严格小于——
+/// 日期进位只能在字符串上算。输入形状本来就只有定长 24 字符这一种（
+/// `lumen_store::plugin_logs::normalize_log_since` 的产物），别的形状一律返回 `None`，
+/// 让调用点退回闭区间的写法，而不是猜。
+fn previous_millisecond(at: &str) -> Option<String> {
+    let digits = |range: std::ops::Range<usize>| at.get(range)?.parse::<u32>().ok();
+    if at.len() != 24
+        || !at.is_char_boundary(24)
+        || at.as_bytes()[23] != b'Z'
+        || at.as_bytes()[19] != b'.'
+        || at.as_bytes()[16] != b':'
+        || at.as_bytes()[13] != b':'
+        || at.as_bytes()[10] != b'T'
+        || at.as_bytes()[7] != b'-'
+        || at.as_bytes()[4] != b'-'
+    {
+        return None;
+    }
+    let (year, month, day) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    let (hour, minute, second) = (digits(11..13)?, digits(14..16)?, digits(17..19)?);
+    let millis = digits(20..23)?;
+    if !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+        || millis > 999
+    {
+        return None;
+    }
+    let stamp = |year: u32, month: u32, day: u32, hour: u32, minute: u32, second: u32, millis| {
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+    };
+    if millis >= 1 {
+        return Some(stamp(year, month, day, hour, minute, second, millis - 1));
+    }
+    if second >= 1 {
+        return Some(stamp(year, month, day, hour, minute, second - 1, 999));
+    }
+    if minute >= 1 {
+        return Some(stamp(year, month, day, hour, minute - 1, 59, 999));
+    }
+    if hour >= 1 {
+        return Some(stamp(year, month, day, hour - 1, 59, 59, 999));
+    }
+    let (year, month, day) = previous_day(year, month, day)?;
+    Some(stamp(year, month, day, 23, 59, 59, 999))
+}
+
+/// 前一天（含跨月与跨年；闰年规则与 `lumen_core::time` 一样是公历那套）。
+fn previous_day(year: u32, month: u32, day: u32) -> Option<(u32, u32, u32)> {
+    if day > 1 {
+        return Some((year, month, day - 1));
+    }
+    if month > 1 {
+        return Some((year, month - 1, days_in_month(year, month - 1)));
+    }
+    Some((year.checked_sub(1)?, 12, 31))
+}
+
+/// 这个月的天数（只对 `1..=12` 有意义）。
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// `--all` 的一窗之后，把「这一份该写几行」收在整毫秒的边界上。
+///
+/// 为什么非要在毫秒边界上切：续导提示给的是「最后一行的 `at` 的前一毫秒」，这个
+/// 写法只在**那一毫秒的行全都进了这一份**时才不重不漏。同一毫秒里 id 更小的行本来
+/// 就在更后面（`at DESC, id DESC`），所以只要不把一毫秒切开，剩下的行就都还在
+/// 下一段里；切开了，用前一毫秒续导会漏掉被切走的那半毫秒。
+///
+/// `keep` 是「按行数算的切点」（`--max-rows` 可能就是切在这里）：把同一毫秒的行
+/// **一并带进这一份**，宁可多几行也不留半毫秒。切点若一路退到窗口末尾（`keep ==
+/// len`），说明这一毫秒可能还延续到窗口之外（`probe`），那种情况由调用点用「闭区间 +
+/// 去重」的说法提示用户，这里不猜。
+fn keep_whole_millisecond(
+    entries: &[lumen_store::plugin_logs::AggregateLogEntry],
+    keep: usize,
+) -> usize {
+    let mut cut = keep.min(entries.len());
+    while cut > 0 && cut < entries.len() && entries[cut].at == entries[cut - 1].at {
+        cut += 1;
+    }
+    cut
+}
+
+/// `--all` 的本体：一窗一窗往前推，一窗一份文件。
+///
+/// 顺序是刻意的：
+/// 1. 先把第 1 窗取回来——只有一窗时输出就是用户点名的那个文件（行为与不开 `--all`
+///    完全一致，`--out -` 也照样能用）；
+/// 2. 真的要多份时才检查「stdout 装不下多份 CSV」（那是参数错误 2，见下面）；
+/// 3. 每窗写一份完整的 CSV/JSON（自带表头与 BOM）→ 要 `--meta` 就配一份同名旁挂；
+/// 4. 最后在 stderr 打一份汇总（总行数、份数、时间范围、下一段的 `--until`）。
+///
+/// 病态数据：同一毫秒的行比一窗（`--limit`）还多时，游标只推得动 id 那一段，某窗
+/// 可能全是已导出的重复行（`entries` 为空）。这时**不往死循环里走**，明确停住并
+/// 说明「同一毫秒的行比一窗还多」——那是数据形状的问题，不是命令能解开的。
+fn run_logs_export_all(
+    runtime: &tokio::runtime::Runtime,
+    store: &lumen_store::Store,
+    format: LogsExportFormat,
+    out: &str,
+    plan: LogsExportPlan,
+    meta: &MetaTarget,
+    all: &ExportAll,
+) -> std::result::Result<(), LogsExportError> {
+    let mut window = fetch_export_window(runtime, store, &plan.filter, plan.rows, None)?;
+    if !window.probe {
+        // 一窗到底：一份，就写在 `--out` 说的那个路径上（不叫 `-part01`）。
+        let written = write_export_body(out, format, &plan, &window.entries, false)?;
+        return write_meta_sidecar(meta, out, format, &plan, &window.entries, false, &written);
+    }
+    if out == "-" {
+        // 多份 CSV 拼到 stdout 上会得到「表头 → 数据 → 又一次表头 → 数据」的东西：
+        // 那不是一份 CSV，Excel 会把第二段表头当成一行数据。JSON 更没法拼。所以
+        // 这条组合是**参数错误**，而且必须在写出任何字节之前报出来（下游可能已经把
+        // 管道接上了）。只有一窗时（上面那条路）`--all --out -` 仍然合法。
+        return Err(LogsExportError::usage(
+            "`--all` 导出多份时不能写 stdout：多份 CSV 拼在一起，中间会再出现一次表头，那就不是 CSV 了；`--out -` 只在一窗能装下时可用"
+                .to_string(),
+        ));
+    }
+
+    let mut cursor: Option<ExportCursor> = None;
+    let mut page: i64 = 0;
+    let mut total: i64 = 0;
+    let mut parts: Vec<PathBuf> = Vec::new();
+    let mut newest: Option<String> = None;
+    let mut oldest: Option<String> = None;
+    let mut stop: Option<ExportStop> = None;
+    // 累计被 `(at, id)` 去重丢掉的重复行（只用于汇总里的一句话）。
+    let mut deduped = 0usize;
+    // 最后一份的末尾是不是可能被切在同一毫秒中间（续导提示要说清「可能重复」）。
+    let mut boundary_split = false;
+
+    loop {
+        if window.entries.is_empty() {
+            if window.probe {
+                // 不是「没有数据」，是「这一毫秒太挤」：同一个 `at` 上的行比一窗还多，
+                // 闭区间 `until` 推不动，只能整毫秒重取同一批。别死循环，停在这里。
+                eprintln!(
+                    "! 同一毫秒内超过 --limit（{}）条日志（at={}），无法用时间窗继续切分，请提高 --limit",
+                    plan.rows,
+                    cursor.as_ref().map(|c| c.at.as_str()).unwrap_or("-")
+                );
+                stop = Some(ExportStop::Stuck);
+            }
+            break;
+        }
+        page += 1;
+        // 这一份写几行：默认整窗；撞上 `--max-rows` 时按剩余额度收，但只收在整毫秒
+        // 的边界上（见 [`keep_whole_millisecond`]）。
+        let mut keep = window.entries.len();
+        let over_rows = all.max_rows > 0 && total + keep as i64 > all.max_rows;
+        if over_rows {
+            keep = (all.max_rows - total).max(1) as usize;
+        }
+        let at_page_cap = page >= all.max_pages;
+        // 只有「后面确实还有行」时停下才叫截断；最后一窗写满也停，那叫导完了。
+        let reason = if !window.probe {
+            None
+        } else if over_rows {
+            Some(ExportStop::MaxRows)
+        } else if at_page_cap {
+            Some(ExportStop::MaxPages)
+        } else {
+            None
+        };
+        if reason.is_some() {
+            keep = keep_whole_millisecond(&window.entries, keep);
+        }
+        // 最后那一毫秒有没有被切开：看「紧接在这份之后的第一行」和这份最后一行的 `at`
+        // 一不一样——在窗口里是 `entries[keep]`，切在窗口末尾就是 `next_at`。
+        // 只看「这份是不是满窗」会误判：满窗也可能刚好停在整毫秒的边界上，
+        // 那样给出的续导提示会白说一句「这一毫秒只导出了一部分」。
+        let last_at_kept = window.entries[keep - 1].at.clone();
+        let after_part = window
+            .entries
+            .get(keep)
+            .map(|row| row.at.clone())
+            .or_else(|| window.next_at.clone());
+        boundary_split = after_part.as_deref() == Some(last_at_kept.as_str());
+        let kept = &window.entries[..keep];
+        // 这一段盖到哪：回显**这一窗**的 `until`（第 1 份就是用户给的 `--until`），
+        // 这样一份文件的 filters 说的是自己那一段的区间，而不是整次导出的起点。
+        let mut part_filter = plan.filter.clone();
+        part_filter.until = window.until.clone();
+        let part_plan = LogsExportPlan {
+            filter: part_filter,
+            rows: plan.rows,
+        };
+        let path = part_path(out, page, format);
+        let out_text = path.display().to_string();
+        // `hasMore` = 这一段后面还有没有更早的行；只有最后一份才是 `false`。
+        let written = write_export_part(&path, format, &part_plan, kept, window.probe)?;
+        write_meta_sidecar(
+            meta,
+            &out_text,
+            format,
+            &part_plan,
+            kept,
+            window.probe,
+            &written,
+        )?;
+        total += kept.len() as i64;
+        // 行是「新 → 旧」排的：最新的一行只可能出现在**第一份**的开头，
+        // 最早的一行只可能出现在**最后一份**的末尾（分窗只往后走，不回头）。
+        if newest.is_none() {
+            if let Some(row) = kept.first() {
+                newest = Some(row.at.clone());
+            }
+        }
+        if let Some(row) = kept.last() {
+            oldest = Some(row.at.clone());
+        }
+        parts.push(path);
+        if let Some(reason) = reason {
+            stop = Some(reason);
+            break;
+        }
+        if !window.probe {
+            // SQL 已经给不出更早的行了：不必为了「确认」再查一次空窗。
+            break;
+        }
+        // 下一窗的游标：本窗最后一行的 `at`，外加这一毫秒上已经导出过的 id
+        // （同一毫秒可能横跨两窗，所以和上一窗的集合取并集）。
+        if let Some(last) = kept.last() {
+            let at = last.at.clone();
+            // 游标必须是存储层认得的定长毫秒串：`AggregateLogFilter::normalized` 会把
+            // 认不出的 `until` 归一成 `None`（= 不限时间），下一窗就会从最新一页重来，
+            // 既重复又停不下来。库里正常写入的 `at` 都是 `now_iso()` 的产物，走到这里
+            // 说明数据被手改过——明说，而不是转 40 圈给出 81 行重复数据。
+            if lumen_store::plugin_logs::normalize_log_since(&at).as_deref() != Some(at.as_str()) {
+                eprintln!("! 有一行的 at={at} 不是定长毫秒串，没法当 --until 游标");
+                stop = Some(ExportStop::BadCursor);
+                break;
+            }
+            let mut ids: HashSet<String> = HashSet::new();
+            for row in kept.iter().filter(|row| row.at == at) {
+                ids.insert(row.id.clone());
+            }
+            if let Some(previous) = &cursor {
+                if previous.at == at {
+                    ids.extend(previous.ids.iter().cloned());
+                }
+            }
+            cursor = Some(ExportCursor { at, ids });
+        }
+        let next = fetch_export_window(runtime, store, &plan.filter, plan.rows, cursor.as_ref())?;
+        // 闭区间 `--until` 会把上一窗最后一毫秒的行再送一遍：不是错，是这套推进
+        // 方式的固有代价，汇总里报个总数（「为什么这一份只有 2 行」就解释得通）。
+        deduped += next.duplicates;
+        window = next;
+    }
+
+    // 汇总走 stderr：每份正文里不掺任何汇总行（Excel 的表头假设就是这么被毁的）。
+    let head = parts
+        .first()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let tail = parts
+        .last()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let where_to = if parts.len() <= 1 {
+        head.clone()
+    } else {
+        format!("{head} … {tail}")
+    };
+    eprintln!("✓ 全量导出：{} 份、{total} 行 → {where_to}", parts.len());
+    if let (Some(oldest), Some(newest)) = (&oldest, &newest) {
+        eprintln!("  时间范围：{oldest} ~ {newest}（最早 ~ 最新，UTC）");
+    }
+    if deduped > 0 {
+        // 如实说清这套推进方式的口径：`--until` 是**闭区间**，所以每一窗都会把
+        // 上一窗最后一毫秒的行再取一遍，靠 `(at, id)` 丢掉——不是重复导出。
+        eprintln!(
+            "  边界去重：--until 是闭区间，上一窗最后一毫秒的行会被再取一遍，已按 (at, id) 去重 {deduped} 行"
+        );
+    }
+    match stop {
+        None => eprintln!("  已是当前筛选下的全部历史（没有更早的行了）"),
+        Some(reason) => {
+            let last_at = oldest.clone().unwrap_or_default();
+            // 两种数据形状的问题：给 `--until` 也没用，别拿一句「下一段请用 …」骗人
+            // 去跑同一条命令。
+            let data_problem = match reason {
+                ExportStop::Stuck => Some("同一毫秒的日志比一窗（--limit）还多，游标推不动了"),
+                ExportStop::BadCursor => Some("库里有一行的 at 不是定长毫秒串，没法接着导"),
+                ExportStop::MaxRows | ExportStop::MaxPages => None,
+            };
+            if let Some(why) = data_problem {
+                eprintln!("! {why}（已导出 {total} 行就停在 at={last_at}）");
+                eprintln!(
+                    "  这是数据形状的问题，不是命令能绕过去的：提高 --limit（让一窗装得下这一毫秒），或按 --format json 导出后用 id 自己切"
+                );
+                return Ok(());
+            }
+            let why = match reason {
+                ExportStop::MaxRows => {
+                    format!("达到 --max-rows（{}），仍可能有更早的日志", all.max_rows)
+                }
+                ExportStop::MaxPages => {
+                    format!("达到 --max-pages（{}），仍可能有更早的日志", all.max_pages)
+                }
+                ExportStop::Stuck | ExportStop::BadCursor => unreachable!("上面已经返回"),
+            };
+            // 给出去的 `--until` 必须**不会漏行**，重复可以靠 `(at, id)` 收拾：
+            // - 停在整毫秒上（`keep_whole_millisecond` 保证）→ 给前一毫秒，严格小于，
+            //   既不重也不漏；
+            // - 停在一毫秒中间（这一毫秒的行比一窗还多，或窗口正好切在这儿）→
+            //   **只能**给这一毫秒本身（闭区间），漏不得，多出来的行按 `(at, id)` 去重。
+            let (hint, note) = match (boundary_split, previous_millisecond(&last_at)) {
+                (true, _) => (
+                    last_at.clone(),
+                    Some(format!(
+                        "这一毫秒在最后一份里只导出了一部分，--until 是闭区间，所以上面给的是 at={last_at} 本身：这一毫秒里已导出的行会再出现一次，按 (at, id) 去重即可"
+                    )),
+                ),
+                (false, Some(strict)) => (strict, None),
+                (false, None) => (
+                    last_at.clone(),
+                    Some(format!(
+                        "没能把 {last_at} 换算成前一毫秒，上面给的是闭区间的写法：这一毫秒里已导出的行会再出现一次"
+                    )),
+                ),
+            };
+            eprintln!("! {why}；下一段请用 --until {hint} 接着导");
+            if let Some(note) = note {
+                eprintln!("  （{note}）");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 一份正文写到一个**具体文件**（`--all` 的每一份都走这里）。
+///
+/// 每份都是完整文件：自带 UTF-8 BOM + 表头（CSV）或 `exportedAt`/`filters`（JSON），
+/// 单独用 Excel 打开就能用——这正是「按窗分份」的意义，而不是把一整份大文件砍成
+/// 拼起来才能读的碎片。
+fn write_export_part(
+    path: &Path,
+    format: LogsExportFormat,
+    plan: &LogsExportPlan,
+    entries: &[lumen_store::plugin_logs::AggregateLogEntry],
+    has_more: bool,
+) -> std::result::Result<ExportWritten, LogsExportError> {
+    let exported_at = lumen_core::time::now_iso();
+    let body = render_export_body(format, plan, entries, has_more, &exported_at);
+    let target = path.display().to_string();
+    std::fs::write(path, body.as_bytes())
+        .map_err(|e| LogsExportError::runtime(format!("写入 {target} 失败：{e}")))?;
+    eprintln!(
+        "✓ 已导出 {} 行到 {target}（{}）",
+        entries.len(),
+        format_name(format)
+    );
+    Ok(ExportWritten {
+        exported_at,
+        sha256: lumen_plugins::registry::sha256_hex(body.as_bytes()),
+        bytes: body.len(),
+    })
+}
+
 /// `lumen plugin logs-export`：把**当前筛选下最新的一批**跨插件日志导到文件或 stdout。
 ///
 /// 与 `GET /api/plugins/logs/export` 同一份筛选（同一个
@@ -2310,18 +2954,25 @@ fn sidecar_name(export_path: &std::path::Path) -> String {
 /// 是同一批。差别只在交付：
 /// - `--out -`（缺省）写 stdout，**不补换行**：重定向到文件时字节就是正文本身；
 /// - 截断提示走 **stderr**，退出码仍是 0。
+///
+/// 带 `--all` 时改走 [`run_logs_export_all`]：同样一份筛选，但一窗一窗往前推、
+/// 一窗一份文件，直到「当前筛选下的全部历史」或某个安全阀到顶。
 fn run_logs_export(
     store: &lumen_store::Store,
     format: LogsExportFormat,
     out: &str,
     plan: LogsExportPlan,
     meta: &MetaTarget,
+    all: &ExportAll,
 ) -> std::result::Result<(), LogsExportError> {
     // 取数要放在 tokio 运行时里：`export_aggregate_logs` 内部走 `spawn_blocking`。
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| LogsExportError::runtime(format!("创建运行时失败：{e}")))?;
+    if all.enabled {
+        return run_logs_export_all(&runtime, store, format, out, plan, meta, all);
+    }
     // 多要一行：回来的行数 > rows 就说明「还有更多」，那一行不进文件。
     let mut entries = runtime
         .block_on(store.export_aggregate_logs(&plan.filter, plan.rows + 1))
@@ -4275,5 +4926,161 @@ mod tests {
         let crlf = disk.windows(2).filter(|pair| *pair == b"\r\n").count();
         assert_eq!(crlf, 3);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `--all` 与它的别名 `--full` 都要认；不给就是「只导最新一批」。
+    #[test]
+    fn all_flag_and_its_alias_parse() {
+        for argv in [["--all"], ["--full"]] {
+            match parse_export(&argv).unwrap() {
+                PluginAction::LogsExport {
+                    all,
+                    max_pages,
+                    max_rows,
+                    ..
+                } => {
+                    assert!(all, "{argv:?} 应该打开 --all");
+                    assert_eq!(max_pages, None, "缺省不给值，靠 logs_export_all_options 补");
+                    assert_eq!(max_rows, None);
+                }
+                other => panic!("解析成了别的子命令：{other:?}"),
+            }
+        }
+        match parse_export(&[]).unwrap() {
+            PluginAction::LogsExport { all, .. } => assert!(!all, "缺省不是 --all"),
+            other => panic!("解析成了别的子命令：{other:?}"),
+        }
+    }
+
+    /// `--max-pages` / `--max-rows` 只在 `--all` 下有意义；两个缺省值是 40 与 20 万。
+    #[test]
+    fn all_options_validate_and_default() {
+        let off = logs_export_all_options(false, None, None).unwrap();
+        assert!(!off.enabled);
+
+        let err = logs_export_all_options(false, Some(2), None).unwrap_err();
+        assert_eq!(err.code(), 2, "不开 --all 给 --max-pages 是参数错误");
+        assert!(err.message().contains("--max-pages"));
+        let err = logs_export_all_options(false, None, Some(2)).unwrap_err();
+        assert_eq!(err.code(), 2);
+        assert!(err.message().contains("--max-rows"));
+
+        let on = logs_export_all_options(true, None, None).unwrap();
+        assert_eq!(on.max_pages, LOGS_EXPORT_ALL_MAX_PAGES);
+        assert_eq!(on.max_rows, LOGS_EXPORT_ALL_MAX_ROWS);
+        // 两个缺省值互相兜底：40 份 × 每份 5000 行 = 20 万行。
+        assert_eq!(
+            LOGS_EXPORT_ALL_MAX_PAGES * lumen_store::plugin_logs::PLUGIN_LOG_EXPORT_MAX,
+            LOGS_EXPORT_ALL_MAX_ROWS
+        );
+
+        assert_eq!(
+            logs_export_all_options(true, Some(3), Some(0)).unwrap(),
+            ExportAll {
+                enabled: true,
+                max_pages: 3,
+                max_rows: 0
+            },
+            "`--max-rows 0` 是「不限」，不是「一行都别导」"
+        );
+
+        let err = logs_export_all_options(true, Some(0), None).unwrap_err();
+        assert_eq!(err.code(), 2);
+        assert!(err.message().contains("--max-pages"));
+        let err = logs_export_all_options(true, None, Some(-1)).unwrap_err();
+        assert_eq!(err.code(), 2);
+    }
+
+    /// 续导提示用的「前一毫秒」：借位要从毫秒一路数到年（闰年也算）。
+    #[test]
+    fn previous_millisecond_steps_back_one_ms() {
+        let cases = [
+            ("2026-12-01T08:01:02.123Z", "2026-12-01T08:01:02.122Z"),
+            ("2026-12-01T08:01:02.000Z", "2026-12-01T08:01:01.999Z"),
+            ("2026-12-01T08:01:00.000Z", "2026-12-01T08:00:59.999Z"),
+            ("2026-12-01T08:00:00.000Z", "2026-12-01T07:59:59.999Z"),
+            ("2026-12-01T00:00:00.000Z", "2026-11-30T23:59:59.999Z"),
+            ("2026-01-01T00:00:00.000Z", "2025-12-31T23:59:59.999Z"),
+            // 闰年二月：2024 是闰年（2026-03-01 的前一天是 02-29）。
+            ("2024-03-01T00:00:00.000Z", "2024-02-29T23:59:59.999Z"),
+            // 平年：2026 的 03-01 前一天是 02-28。
+            ("2026-03-01T00:00:00.000Z", "2026-02-28T23:59:59.999Z"),
+            // 整百年不是闰年（1900 与 2000 的差别就在这儿）。
+            ("1900-03-01T00:00:00.000Z", "1900-02-28T23:59:59.999Z"),
+            ("2000-03-01T00:00:00.000Z", "2000-02-29T23:59:59.999Z"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                previous_millisecond(input).as_deref(),
+                Some(expected),
+                "{input} 的前一毫秒"
+            );
+        }
+        // 形状不认识就不猜：调用点会退回闭区间的写法。
+        for bad in [
+            "2026-12-01T08:01:02Z",
+            "2026-12-01 08:01:02.123Z",
+            "2026-13-01T08:01:02.123Z",
+            "2026-12-32T08:01:02.123Z",
+            "昨天",
+            "",
+        ] {
+            assert_eq!(previous_millisecond(bad), None, "{bad:?} 不是定长毫秒串");
+        }
+    }
+
+    /// 分份命名：主干名来自 `--out`（去扩展名），扩展名跟 `--format` 走。
+    #[test]
+    fn part_path_keeps_directory_and_switches_extension() {
+        assert_eq!(
+            part_path("/tmp/x.csv", 1, LogsExportFormat::Csv),
+            PathBuf::from("/tmp/x-part01.csv")
+        );
+        assert_eq!(
+            part_path("/tmp/x.csv", 12, LogsExportFormat::Csv),
+            PathBuf::from("/tmp/x-part12.csv"),
+            "两位补零，`ls` 的字典序就是导出顺序"
+        );
+        assert_eq!(
+            part_path("/tmp/dir/logs.csv", 2, LogsExportFormat::Json),
+            PathBuf::from("/tmp/dir/logs-part02.json")
+        );
+        // 相对路径（没有目录部分）就是当前目录里的名字，不能变成 `/x-part01.csv`。
+        assert_eq!(
+            part_path("x.csv", 1, LogsExportFormat::Csv),
+            PathBuf::from("x-part01.csv")
+        );
+        assert_eq!(
+            part_path("logs", 1, LogsExportFormat::Csv),
+            PathBuf::from("logs-part01.csv")
+        );
+    }
+
+    /// 切点落在同一毫秒中间时，把这一毫秒的行一并带进这一份（宁可多几行）。
+    #[test]
+    fn millisecond_boundary_is_never_split() {
+        let rows: Vec<AggregateLogEntry> = [
+            ("2026-12-01T00:00:03.000Z", "c"),
+            ("2026-12-01T00:00:02.000Z", "b2"),
+            ("2026-12-01T00:00:02.000Z", "b1"),
+            ("2026-12-01T00:00:01.000Z", "a"),
+        ]
+        .iter()
+        .map(|(at, id)| AggregateLogEntry {
+            id: (*id).to_string(),
+            plugin_id: "demo".to_string(),
+            level: "info".to_string(),
+            message: (*id).to_string(),
+            at: (*at).to_string(),
+            session_id: None,
+        })
+        .collect();
+        // 切在第 2 行（`02.000Z` 的第一条）之前：同一毫秒的另一条一起带进来。
+        assert_eq!(keep_whole_millisecond(&rows, 2), 3);
+        // 切点本来就在毫秒边界上：不动。
+        assert_eq!(keep_whole_millisecond(&rows, 1), 1);
+        assert_eq!(keep_whole_millisecond(&rows, 4), 4);
+        // 空窗口不能 panic（`cut - 1` 会下溢）。
+        assert_eq!(keep_whole_millisecond(&[], 0), 0);
     }
 }

@@ -895,6 +895,87 @@ check "$("$BIN" plugin logs logdemo --data-dir "$DATA_DIR" --grep 'kv 写入' 2>
 check "$("$BIN" plugin logs logdemo --data-dir "$DATA_DIR" --grep '没有这段文字' 2>/dev/null | grep -c 'kv 写入被拒' || true)" \
   "0" "CLI --grep 不命中时一行都没有"
 
+# `--all`（一次导出当前筛选下的全部历史）：`until` 一窗一窗往前推、一窗一份文件。
+# 造数：直接往 `plugin_logs` 里插 7 行（插件 id `logall`，和上面 `sync_conflicts`
+# 那条同一个手法：服务在跑也照写）。**只插在这个位置**是有讲究的：放前面会让
+# 「`levels` 不吃 search」那条断言（比的是插数之前取的那份 `levels`）当场变红。
+# 用 `--plugin logall` 把它们隔离出来，于是「7 行」是个硬数字，不会被别的检查顺手
+# 写进库里的日志搅乱；7 条时间戳互不相同（每毫秒一条），`--limit 3` 就正好切成
+# 3+3+1——「同一毫秒跨两窗」那种情形由 unit test 钉（`millisecond_boundary_is_never_split`）。
+# 五项各钉一件事：
+# 1) 退出码 0 且真的分出 3 份；
+# 2) 每份都是**完整** CSV：各有一行表头（拼起来才不会「中间又冒出一次表头」）；
+# 3) 三份数据行合计 7、无重复无遗漏（message 里的唯一标记各出现一次）；
+# 4) stderr 的汇总行把「3 份」「7 行」说清楚；
+# 5) 两个参数错误：`--all --out -`（多份 CSV 拼到 stdout 会重复表头）与
+#    `--all --meta <显式路径>`（多份没法共用一个路径）。
+python3 - "$DATA_DIR" <<'PYALLLOGS'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1] + "/lumen.db")
+db.execute("DELETE FROM plugin_logs WHERE plugin_id = 'logall'")
+rows = [
+    ("al1", "2026-03-01T00:00:07.000Z", "翻页导出标记-01"),
+    ("al2", "2026-03-01T00:00:06.000Z", "翻页导出标记-02"),
+    ("al3", "2026-03-01T00:00:05.000Z", "翻页导出标记-03"),
+    ("al4", "2026-03-01T00:00:04.000Z", "翻页导出标记-04"),
+    ("al5", "2026-03-01T00:00:03.000Z", "翻页导出标记-05"),
+    ("al6", "2026-03-01T00:00:02.000Z", "翻页导出标记-06"),
+    ("al7", "2026-03-01T00:00:01.000Z", "翻页导出标记-07"),
+]
+# 用编号占位符把「时间戳进 at、标记进 message」写死：位置参数一错，`at` 里就会
+# 装进中文标记，导出时游标推不动（那条路会明说「at 不是定长毫秒串」而不是转圈）。
+db.executemany(
+    "INSERT INTO plugin_logs (id, plugin_id, level, message, at, session_id)"
+    " VALUES (?1, 'logall', 'info', ?3, ?2, NULL)",
+    rows,
+)
+db.commit()
+PYALLLOGS
+CLI_ALL_PREFIX="/tmp/lumen-smoke-logs-all.$$"
+rm -f "$CLI_ALL_PREFIX"-part*.csv "$CLI_ALL_PREFIX".csv
+set +e
+CLI_ALL_ERR=$("$BIN" plugin logs-export --data-dir "$DATA_DIR" --limit 3 --all \
+  --plugin logall --out "$CLI_ALL_PREFIX.csv" 2>&1 >/dev/null)
+CLI_ALL_CODE=$?
+set -e
+CLI_ALL_PARTS=$( { ls "$CLI_ALL_PREFIX"-part*.csv 2>/dev/null || true; } | wc -l)
+CLI_ALL_PARTS=${CLI_ALL_PARTS// /}
+check "$CLI_ALL_CODE/$CLI_ALL_PARTS" "0/3" \
+  "CLI --all 退出码 0，且 7 行按 --limit 3 切成 3 份"
+check "$(for f in "$CLI_ALL_PREFIX"-part*.csv; do grep -c 'at,plugin,level,session,message' "$f"; done | tr '\n' ' ')" \
+  "1 1 1 " "每份 CSV 都自带表头（每份恰好 1 行，Excel 里能单独打开）"
+check "$(python3 - "$CLI_ALL_PREFIX" <<'PYALLPARTS'
+import glob, re, sys
+parts = sorted(glob.glob(sys.argv[1] + "-part*.csv"))
+per_part, marks = [], []
+for path in parts:
+    lines = [line for line in open(path, "rb").read().decode("utf-8-sig").split("\r\n") if line]
+    per_part.append(len(lines) - 1)
+    marks.extend(re.findall(r"翻页导出标记-0[1-7]", "\n".join(lines[1:])))
+want = [f"翻页导出标记-0{i}" for i in range(1, 8)]
+print(per_part, len(marks), sorted(marks) == want)
+PYALLPARTS
+)" "[3, 3, 1] 7 True" "三份数据行 3+3+1=7，且 7 个唯一标记各出现一次（不重不漏）"
+check "$(echo "$CLI_ALL_ERR" | grep -c '3 份、7 行' || true)" "1" \
+  "stderr 汇总行写明「3 份、7 行」"
+set +e
+CLI_ALL_STDOUT_ERR=$("$BIN" plugin logs-export --data-dir "$DATA_DIR" --limit 3 --all \
+  --plugin logall --out - 2>&1 >/dev/null)
+CLI_ALL_STDOUT_CODE=$?
+CLI_ALL_META_ERR=$("$BIN" plugin logs-export --data-dir "$DATA_DIR" --limit 3 --all \
+  --plugin logall --out "$CLI_ALL_PREFIX.one.csv" --meta "$CLI_ALL_PREFIX.meta.json" 2>&1 >/dev/null)
+CLI_ALL_META_CODE=$?
+set -e
+check "$CLI_ALL_STDOUT_CODE/$CLI_ALL_META_CODE/$(echo "$CLI_ALL_STDOUT_ERR" | grep -c 'stdout' || true)" \
+  "2/2/1" "CLI --all 的 --out - 与显式 --meta 都是参数错误（退出码 2，stderr 说明 stdout 装不下多份）"
+rm -f "$CLI_ALL_PREFIX"-part*.csv "$CLI_ALL_PREFIX".one.csv "$CLI_ALL_PREFIX.meta.json"
+python3 - "$DATA_DIR" <<'PYALLCLEAN'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1] + "/lumen.db")
+db.execute("DELETE FROM plugin_logs WHERE plugin_id = 'logall'")
+db.commit()
+PYALLCLEAN
+
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/plugins/logdemo/logs" >/dev/null
 check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/logdemo/logs" | json 'd["total"] == 0 and d["entries"] == []')" \
   "True" "清空后日志为空"
