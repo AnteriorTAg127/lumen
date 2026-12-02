@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.64.0-a41`，`cargo test --workspace` 804 passed、smoke 419 项、e2e 365 项（36 页），
+版本基线：`v0.65.0-b42`，`cargo test --workspace` 809 passed、smoke 424 项、e2e 367 项（36 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -489,3 +489,14 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 | 导出的口径可对账 | HTTP `?meta=1` 只加 `x-lumen-meta-sha256`（口径 JSON 的 sha256，不是 CSV 正文哈希）；`?meta=1&format=json` → 400 |
 | CLI 旁挂元数据 | `--meta`（不带值 → `<out 去扩展名>.meta.json`）、`--meta <path>`、`--meta <目录>`；内容是 `kind/version/exportedAt/format/filters/count/hasMore/file{name,bytes,sha256}`；写顺序「导出 → 回读算 hash → meta」，meta 写失败退出码 1 但不删导出文件 |
 | 我补的 | 修掉两个版本 `parse_meta_flag`/`meta` 字段的重复定义、`sha256_hex` 导入、README/engineering/audit 计数、本节 |
+
+## 三十七、0.65.0 的复核
+
+| 这一轮做了什么 | 证据 |
+|---|---|
+| 一次导出完整历史 | CLI `--all`（别名 `--full`）：一窗一份 `<主干>-partNN.csv`，每份自带 BOM + 表头、可单独用 Excel 打开；单窗时仍写 `--out` 原路径（与不开 `--all` 逐字节一致） |
+| `until` 的真实语义 | 它是**闭区间**（`FILTER_WHERE` 里 `at <= ?4`），不是我最初以为的严格小于；所以分窗按 `(at, id)` 去重，且「先去重再截断」才能做出 3+3+1 而不是 3+2+2 |
+| 停下来的三种理由 | `--max-pages 40`、`--max-rows 200000`、`Stuck`（同一毫秒超过单窗上限）；都退出码 0、文件全留，并给出**可续导的 `--until`**（切在整毫秒给前一毫秒 `…999Z`，切在毫秒中间给该毫秒并明说会重） |
+| 页面上的续导引导 | `/logs` 页 `hasMore` 为真时出现引导条：写明「更早的还没加载」、给出 `?until=<最早 at>`、可复制的 `lumen plugin logs-export --until …` 命令（只带当前真正设过的筛选）；复制被拒时选中并提示手动复制 |
+| 文档回声对齐 | 12 份停在 11-28/11-30 的特性文档补到今天：`plugin-ecosystem/capability-grants/hooks/page-actions/command-args/config-history-sync/state-sync/trust-rotation`、`approval-ledger`、`interaction`、`overview-details`、`features/README.md`；每条符号都有「出处文件:行」对照，9 条没敢写的也列了原因 |
+| 顺手修掉的矛盾 | `docs/features/README.md` 里「`SCHEMA_VERSION` 当前为 7」改为 11，并补齐 v6–v11 的一行说明 |
