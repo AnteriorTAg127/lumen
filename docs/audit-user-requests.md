@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.69.0-f46`，`cargo test --workspace` 827 passed、smoke 473 项、e2e 430 项（39 页），
+版本基线：`v0.70.0-g47`，`cargo test --workspace` 830 passed、smoke 477 项、e2e 461 项（40 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -570,7 +570,7 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 3. **`prompt_template` 不做白名单**：同上，只在 notice 里提示「本机未知」。
 4. **预设还不是「新建会话时」的选择器**：现在只能在已有会话上套用；建会话时的预设下拉是下一版的事。
 
-基线：`cargo test --workspace` **827 passed**、release smoke **473/473**、release e2e **430/430 @ 39 页**、openapi **228 ops / 185 paths**、clippy `-D warnings` 与 `fmt` 全绿；release 46,748,216 B。
+基线：`cargo test --workspace` **830 passed**、release smoke **477/477**、release e2e **461/461 @ 40 页**、openapi **228 ops / 185 paths**、clippy `-D warnings` 与 `fmt` 全绿；release 46,748,216 B。
 
 ### 0.68.0 的更正：第三条缺口其实已经收口了
 
@@ -630,3 +630,23 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 
 这一版也顺手补了 e2e 的一处真实缺陷：`settings-preset-lifecycle` 的 `after` 没解构 `seed`，
 新断言一跑就 `seed is not defined`——这类「接线漏了一个参数」只有真跑才看得见。
+
+## 四十二、0.70.0 的复核（会话自己开关技能）
+
+0.69.0 让预设能带白名单，这一版把开关放到**会话头**：不套预设也能即时收口，且和预设写同一个键。
+
+- **接口就一处**：`PATCH /api/sessions/{id}` 加 `skills?: string[]`。非空写 `meta.skills`，
+  `[]` **移除键**（= 不限），字段缺省则保持原值。校验收口在
+  `crates/lumen-api/src/routes/skills_support.rs:20 validated_skills`，与预设共用一份（没有复制）。
+- **语义**：预设套用与会话 PATCH 都写同一个键，**后写覆盖先写**（整键替换，不合并），文档写明。
+  白名单允许写当前不存在的技能名——只影响过滤，不阻断保存。
+- **前端**：会话头加 `button[data-session-skills]`（「技能 N 项 / 技能不限」），浮层里逐个
+  `input[data-session-skill="<name>"]`；保存后 `onSession(updated)` 刷新，失败留在浮层显示原文。
+  窄屏（390×844）浮层改 `position: fixed` 贴视口右缘（实测 58→378，`scrollWidth == 390`，不溢出）。
+- **顺手修的两处测试债**：①`chat-presets` 的 `.toast` 断言原来拿「徽标出现」当「响应到了」，
+  脏会话（已带 `meta.presetId`）必误报，改成等 toast 里真出现「套用」；
+  ②`panic_records_a_short_stack` 钉「栈里必须有测试函数名」，在 rustc 1.100 下 8 帧预算被
+  `capture_stack` 与短回溯垫满而稳定失败——改为断言「非空、≤8 帧、每帧 ≤220 字符」，
+  帧内容属诊断信息不作契约。
+- **验收**：`cargo test --workspace` **830 passed**、release smoke **477/477**、release e2e
+  **461/461 @ 40 页**、clippy `-D warnings` 与 `fmt` 全绿；release 46,972,344 B；7787 已重启。
