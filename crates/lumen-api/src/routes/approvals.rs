@@ -12,12 +12,18 @@
 //! 错误口径（统一端点）：
 //! - 未知 id → 404 `{error, code:"not_found"}`；
 //! - 已过期 → 410 `{error, code:"gone"}`；
-//! - 非法 decision / scope → 400。
+//! - 非法 decision / scope → 400；
+//! - 页面动作（`pa_`）+ `scope=always` → 400 `{error, code:"bad_request"}`，
+//!   且**不消费令牌**（校验发生在取令牌之前）。
 //!
 //! 0.66.0 加了 `POST /api/approvals/resolve-batch`：逐条复用同一段 [`resolve_one`]，
 //! **永远 200**，单条失败折进 `results[].{code,error}` 与 `summary.byCode`。
 //! 只有「整批都不成立」的请求才 4xx：ids 为空 / 超过 200 条 / note 配 allow /
 //! scope=always 且含页面动作（页面动作令牌一次性，不可批量始终允许）。
+//!
+//! 页面动作的 `always` 现在是**强校验**（单条与批量同一语义）：旧版单条入口把它静默降级成
+//! `once` 再打一行 warn，宿主以为「以后都放行」生效了，实际每次仍会再问——不如直接 400，
+//! 把「页面动作没有回合上下文，always 落不到任何可复用的授权上」讲清楚。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -72,7 +78,10 @@ impl Decision {
     }
 }
 
-/// 作用范围：一次性，或本会话「始终允许」。`always` 只对工具审批有意义。
+/// 作用范围：一次性，或本会话「始终允许」。
+///
+/// `always` 只对工具审批有意义：它要落进 [`ApprovalHub`] 的会话级白名单。页面动作没有
+/// 回合上下文，也没有可复用授权，带 `always` 一律 400（见 [`reject_page_action_always`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scope {
     Once,
@@ -267,8 +276,9 @@ async fn resolve_batch(
             "note 只用于 deny（拒绝时填撤回理由）",
         ));
     }
-    // 页面动作的令牌是一次性的：批量入口直接拒绝这个组合，而不是静默降级成 once。
-    // 单条 `POST /api/approvals/resolve` 的行为不变（那里仍按 once 处理 + warn）。
+    // 页面动作的令牌是一次性的：批量入口在进循环前直接拒绝这个组合，而不是静默降级成 once。
+    // 单条入口是同一语义（[`resolve_one`] 里拦得更早，同样不消费令牌），这里提前整批拒只是
+    // 为了不逐条跑完再回一堆 400——两边文案都点明「令牌一次性、改用 once」。
     if scope == Scope::Always && ids.iter().any(|id| is_page_action_id(id)) {
         return Err(ApiError::bad_request(
             "页面动作的令牌是一次性的，不能批量始终允许；请分成两批或改用 once",
@@ -358,9 +368,29 @@ async fn resolve_approval(
     }
 }
 
+/// 页面动作 + `scope=always` 的统一拒绝：调用方**必须在取令牌之前**用它。
+///
+/// 为什么不能「先取出来再判断」：`resolve_page_action` 的一次性语义是「先摘掉再校验」
+/// （允许、拒绝、过期、错配都不留第二次机会），一旦进去令牌就被消费了。一次被拒的请求
+/// 不该把用户待确认的动作吃掉，所以这里只构造错误，一个状态都不碰。
+///
+/// 为什么 400 而不是照旧降级成 `once`：页面动作没有回合上下文，「这个页面动作以后都放行」
+/// 落不到任何可复用的授权上（工具审批才有会话级白名单）。旧版静默执行让宿主以为按钮生效，
+/// 实际每次仍会再问；现在把「一次性令牌不能用 always」直接说清楚，前端才不会画错按钮。
+fn reject_page_action_always(id: &str) -> UnifiedError {
+    tracing::warn!(
+        approval = %id,
+        "页面动作不支持 scope=always：返回 400（令牌未消费，调用方可改写 once 重试）"
+    );
+    UnifiedError::Api(ApiError::bad_request(
+        "页面动作的令牌是一次性的，不能 scope=always；请改用 scope=once（页面动作没有回合上下文，always 落不到任何可复用的授权上）",
+    ))
+}
+
 /// 两个来源的统一裁决实现。
 ///
 /// - `pa_` 前缀 → 页面动作：allow 把一次性令牌换成执行，deny 作废令牌并写 deny 审计；
+///   **带 `always` 直接 400，且不消费令牌**（校验在取令牌之前）。
 /// - 其它 → 工具审批：走 [`lumen_agent::approvals::ApprovalHub::resolve_outcome`]，
 ///   `always` 记进会话级「始终允许」。
 ///
@@ -374,10 +404,10 @@ async fn resolve_one(
     note: Option<&str>,
 ) -> Result<Resolved, UnifiedError> {
     if is_page_action_id(id) {
+        // 页面动作只有 once：这里先拒，绝不降级执行、也绝不碰令牌。
+        // 放在 `resolve_page_action` 之前是这段逻辑的全部要点——后者「先摘掉再校验」。
         if scope == Scope::Always {
-            // 页面动作的令牌是一次性的：没有「该插件页面动作以后都放行」这种东西，
-            // 这里按 once 处理，只留一条告警方便发现调用方用错。
-            tracing::warn!(approval = %id, "页面动作不支持 scope=always，按 once 处理");
+            return Err(reject_page_action_always(id));
         }
         let page_decision = match decision {
             Decision::Allow => PageDecision::Allow,
