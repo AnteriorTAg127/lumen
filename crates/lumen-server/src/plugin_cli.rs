@@ -1047,19 +1047,36 @@ fn scan_manifests(config: &AppConfig) -> Vec<(String, PluginManifest)> {
     out
 }
 
-/// 列出清单里声明的钩子：每行 `tool.before  工具调用前`。
+/// 列出清单里声明的钩子：名字 + 中文说明，再跟一行声明面（做什么 / 会不会拦 / 读什么 / 写什么）。
+///
+/// 0.35.0 起清单里就有 `description` / `kind` / `reads` / `writes`，但 CLI 一直只打
+/// 名字与标签——同一份声明在插件页看得到、在终端看不到，排查「它到底声明了什么」时
+/// 得回头翻 `plugin.toml`。这里直接读已解析的清单，不走 HTTP，也不额外建库。
 fn run_hooks_list(config: &AppConfig, id: &str) -> std::result::Result<(), String> {
     let (manifest, dir) = load_plugin(config, id)?;
-    let names = manifest.hook_names();
-    if names.is_empty() {
+    if manifest.hooks.is_empty() {
         println!("· {} 没有声明钩子", manifest.name);
         return Ok(());
     }
     println!("{} 的钩子（{}）", manifest.name, dir.display());
-    for name in &names {
-        println!("{:<14} {}", name, hook_label(name));
+    for decl in &manifest.hooks {
+        println!("{:<14} {}", decl.name, hook_label(&decl.name));
+        // 声明面按「有才打」输出：空列表比一句「读写：（无）」更难读，也更容易被当成缺失。
+        let mut line = String::from("               ");
+        let kind = decl.kind.as_deref().unwrap_or("按钩子点默认");
+        line.push_str(&format!("类型 {kind}"));
+        if !decl.reads.is_empty() {
+            line.push_str(&format!(" · 读 {}", decl.reads.join(" ")));
+        }
+        if !decl.writes.is_empty() {
+            line.push_str(&format!(" · 写 {}", decl.writes.join(" ")));
+        }
+        println!("{line}");
+        if let Some(description) = decl.description.as_deref() {
+            println!("               {description}");
+        }
     }
-    println!("共 {} 个钩子", names.len());
+    println!("共 {} 个钩子", manifest.hooks.len());
     Ok(())
 }
 
