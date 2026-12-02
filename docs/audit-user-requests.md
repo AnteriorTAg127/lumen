@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.68.0-e45`，`cargo test --workspace` 823 passed、smoke 468 项、e2e 417 项（39 页），
+版本基线：`v0.69.0-f46`，`cargo test --workspace` 827 passed、smoke 473 项、e2e 430 项（39 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -553,7 +553,7 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 
 1. **页面动作与工具审批的语义尚未完全合一**：0.66.0 已经有了统一收件箱、统一 resolve、批量裁决与 `note` 透传，但页面动作没有「回合上下文」，仍是「同一张表、两条分支」。
 2. **Windows 只有交叉编译 + 单元测试，没有真机跑测**：`create_new` + 心跳仍有窄竞态（要 `CreateMutexW`/`LockFileEx` 才能对称解决）。
-3. **多进程共享同一 `--data-dir`**：台账会双计、锁在 NFS/CIFS 上语义不可靠；文档写明「一个数据目录只该有一个宿主进程」，但没有强校验。
+3. ~~**多进程共享同一 `--data-dir`**~~：已收口。`lumen.lock` 是强制的（第二个进程退出码 3，`scripts/smoke.sh` 有断言），双计只能靠显式 `LUMEN_ALLOW_MULTI=1` 旁路换来的；锁在 NFS/CIFS 上的语义仍不保证。
 
 ## 四十、0.67.0 的复核：会话预设（Agent Preset）
 
@@ -570,7 +570,7 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 3. **`prompt_template` 不做白名单**：同上，只在 notice 里提示「本机未知」。
 4. **预设还不是「新建会话时」的选择器**：现在只能在已有会话上套用；建会话时的预设下拉是下一版的事。
 
-基线：`cargo test --workspace` **823 passed**、release smoke **468/468**、release e2e **417/417 @ 39 页**、openapi **228 ops / 185 paths**、clippy `-D warnings` 与 `fmt` 全绿；release 46,748,216 B。
+基线：`cargo test --workspace` **827 passed**、release smoke **473/473**、release e2e **430/430 @ 39 页**、openapi **228 ops / 185 paths**、clippy `-D warnings` 与 `fmt` 全绿；release 46,748,216 B。
 
 ### 0.68.0 的更正：第三条缺口其实已经收口了
 
@@ -583,7 +583,7 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 所以真正剩下的缺口只有两条：
 
 1. **Windows 只有交叉编译 + CI 的 `check · windows-latest`，没有真机跑测**；锁在 Windows 上仍是 `create_new` + 心跳，`create_new` 与写 JSON 之间有窄窗口（要 `CreateMutexW`/`LockFileEx` 才能对称解决）。
-2. **多进程共享同一 `--data-dir`**：台账会双计（数字偏大，表不会坏）、锁在 NFS/CIFS 上语义不可靠；文档写明「一个数据目录只该有一个宿主进程」，但没有强校验。
+2. ~~**多进程共享同一 `--data-dir`**~~：已收口（同上，`lumen.lock` 强制独占）；NFS/CIFS 语义仍不保证。
 
 （保留这句给下一轮的自己：**先读代码再下结论**。上一节的三条里有一条是我凭印象写的。）
 
@@ -609,3 +609,24 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 
 这一版修正了上一节的一条判断偏差：新建会话入口原先只能「先建再套」，等于把「选预设」推到第二轮
 操作；现在第一步就能选，且失败时不会留下没套上的空会话。
+
+## 四十一、0.69.0 的复核（预设的技能白名单）
+
+「一切皆插件」的另一半是「插件/技能要能被按会话收口」——AstrBot 的启用/禁用管理落到 Lumen 就是
+预设带一份**技能白名单**：只允许某几套做法参与这一轮的提示与调用。
+
+- **落在哪**：预设的 `skills`（`agent_presets.skills`，迁移 v13，JSON 文本），套用时写进
+  `session.meta.skills`；`[]` 表示不限，重新套用空数组会把键**移除**（可回退，不留空壳）。
+- **收口三处**：`skill_list` 只列白名单内（`display.total` 是全量、`matched` 是过滤后，两个数都对
+  得上）；`skill_read`/`skill_write`/`skill_delete` 碰白名单外一律拒（`Error::bad_request`，
+  工具层照既有契约返回 200 + `isError`）；`render_skills` 按白名单过滤，且这段落进
+  `<runtime_state>`（system 仍然字节稳定）。
+- **校验**：名字沿用技能库规则（小写字母/数字/连字符/下划线，最长 64），去重保序、上限 32；
+  create / update / import 三条路径共用同一个 `validated_skills`。白名单里写不存在的名字**允许落库**
+  （只影响过滤，不阻断套用），文档写明。
+- **格式不变**：`lumen-preset/1` 只多一个可选 `skills`，老导出文件导入即 `[]`。
+- **验收**：`cargo test --workspace` 827 passed、release smoke **473/473**、release e2e
+  **430/430 @ 39 页**、clippy `-D warnings` 与 `fmt` 全绿；release 46,931,896 B；7787 已重启。
+
+这一版也顺手补了 e2e 的一处真实缺陷：`settings-preset-lifecycle` 的 `after` 没解构 `seed`，
+新断言一跑就 `seed is not defined`——这类「接线漏了一个参数」只有真跑才看得见。
