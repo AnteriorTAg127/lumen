@@ -950,6 +950,9 @@ pub struct AgentPreset {
     /// 空 = 不限制（与 [`Persona`] 语义一致）。
     #[serde(default)]
     pub allowed_tools: Vec<String>,
+    /// 技能白名单：只允许使用这些技能（目录名）；空 = 不限制。
+    #[serde(default)]
+    pub skills: Vec<String>,
     #[serde(default)]
     pub memory_scope: MemoryScope,
     #[serde(default)]
@@ -986,6 +989,7 @@ impl AgentPreset {
             max_tokens: 4096,
             approval: ApprovalMode::Ask,
             allowed_tools: Vec::new(),
+            skills: Vec::new(),
             memory_scope: MemoryScope::Session,
             time_awareness: true,
             auto_compact: true,

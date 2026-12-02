@@ -21,11 +21,14 @@ use crate::db::{bool_to_i64, from_json, i64_to_bool, json, Store};
 pub const PRESET_NAME_MAX_CHARS: usize = 40;
 /// `allowed_tools` 去重后的条目上限。
 pub const PRESET_ALLOWED_TOOLS_MAX: usize = 64;
+/// 技能白名单去重后的条目上限。
+pub const PRESET_SKILLS_MAX: usize = 32;
 
 fn row_to_preset(row: &Row<'_>) -> rusqlite::Result<AgentPreset> {
     let approval: String = row.get("approval")?;
     let memory_scope: String = row.get("memory_scope")?;
     let allowed: String = row.get("allowed_tools")?;
+    let skills: String = row.get("skills")?;
     Ok(AgentPreset {
         id: row.get("id")?,
         name: row.get("name")?,
@@ -38,6 +41,7 @@ fn row_to_preset(row: &Row<'_>) -> rusqlite::Result<AgentPreset> {
         max_tokens: row.get("max_tokens")?,
         approval: ApprovalMode::parse(&approval),
         allowed_tools: from_json(&allowed),
+        skills: from_json(&skills),
         memory_scope: MemoryScope::parse(&memory_scope),
         time_awareness: i64_to_bool(row.get("time_awareness")?),
         auto_compact: i64_to_bool(row.get("auto_compact")?),
@@ -80,6 +84,7 @@ pub struct PresetPatch {
     pub max_tokens: Option<u32>,
     pub approval: Option<ApprovalMode>,
     pub allowed_tools: Option<Vec<String>>,
+    pub skills: Option<Vec<String>>,
     pub memory_scope: Option<MemoryScope>,
     pub time_awareness: Option<bool>,
     pub auto_compact: Option<bool>,
@@ -119,6 +124,9 @@ impl PresetPatch {
         if let Some(value) = self.allowed_tools {
             preset.allowed_tools = value;
         }
+        if let Some(value) = self.skills {
+            preset.skills = value;
+        }
         if let Some(value) = self.memory_scope {
             preset.memory_scope = value;
         }
@@ -139,16 +147,16 @@ impl PresetPatch {
 
 const INSERT_PRESET: &str = r#"
 INSERT INTO agent_presets(id, name, description, system_prompt, provider_id, model_id,
-    temperature, top_p, max_tokens, approval, allowed_tools, memory_scope, time_awareness,
-    auto_compact, prompt_template, workspace_dir, created_at, updated_at)
-VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+    temperature, top_p, max_tokens, approval, allowed_tools, skills, memory_scope,
+    time_awareness, auto_compact, prompt_template, workspace_dir, created_at, updated_at)
+VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
 "#;
 
 const UPDATE_PRESET: &str = r#"
 UPDATE agent_presets SET name = ?2, description = ?3, system_prompt = ?4, provider_id = ?5,
     model_id = ?6, temperature = ?7, top_p = ?8, max_tokens = ?9, approval = ?10,
-    allowed_tools = ?11, memory_scope = ?12, time_awareness = ?13, auto_compact = ?14,
-    prompt_template = ?15, workspace_dir = ?16, updated_at = ?17
+    allowed_tools = ?11, skills = ?12, memory_scope = ?13, time_awareness = ?14,
+    auto_compact = ?15, prompt_template = ?16, workspace_dir = ?17, updated_at = ?18
 WHERE id = ?1
 "#;
 
@@ -213,6 +221,7 @@ impl Store {
                     preset.max_tokens,
                     preset.approval.as_str(),
                     json(&preset.allowed_tools),
+                    json(&preset.skills),
                     preset.memory_scope.as_str(),
                     bool_to_i64(preset.time_awareness),
                     bool_to_i64(preset.auto_compact),
@@ -275,6 +284,7 @@ impl Store {
                     preset.max_tokens,
                     preset.approval.as_str(),
                     json(&preset.allowed_tools),
+                    json(&preset.skills),
                     preset.memory_scope.as_str(),
                     bool_to_i64(preset.time_awareness),
                     bool_to_i64(preset.auto_compact),

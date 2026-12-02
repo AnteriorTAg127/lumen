@@ -283,3 +283,31 @@ async fn json_and_enum_columns_roundtrip() {
     assert!(loaded.workspace_dir.is_none());
     assert!(loaded.description.is_none());
 }
+
+#[tokio::test]
+async fn skills_roundtrip_as_json_column() {
+    let (_dir, store) = temp_db();
+    let mut preset = AgentPreset::new("技能白名单");
+    preset.skills = vec!["alpha-one".into(), "beta-two".into()];
+    let created = store.create_preset(preset).await.unwrap();
+    assert_eq!(created.skills, vec!["alpha-one", "beta-two"]);
+
+    let fetched = store.get_preset(&created.id).await.unwrap();
+    assert_eq!(fetched.skills, vec!["alpha-one", "beta-two"]);
+
+    let updated = store
+        .update_preset(
+            &created.id,
+            PresetPatch {
+                skills: Some(vec!["alpha-one".into()]),
+                ..PresetPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.skills, vec!["alpha-one"]);
+    assert_eq!(
+        store.get_preset(&created.id).await.unwrap().skills,
+        vec!["alpha-one"]
+    );
+}

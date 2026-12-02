@@ -11,6 +11,7 @@ pub mod db;
 mod migrate_v10;
 mod migrate_v11;
 mod migrate_v12;
+mod migrate_v13;
 mod migrate_v2;
 mod migrate_v3;
 mod migrate_v4;
@@ -72,6 +73,7 @@ pub use plugin_stats::{
 };
 pub use presets::{
     normalize_preset_name, PresetPatch, PRESET_ALLOWED_TOOLS_MAX, PRESET_NAME_MAX_CHARS,
+    PRESET_SKILLS_MAX,
 };
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use sessions::{auto_title, SessionFilter};
