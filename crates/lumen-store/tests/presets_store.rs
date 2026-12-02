@@ -2,15 +2,17 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lumen_core::models::{AgentPreset, ApprovalMode, MemoryScope};
 use lumen_core::Error;
 use lumen_store::{PresetPatch, Store};
+use rusqlite::Connection;
 
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
-fn temp_db() -> (PathBuf, Store) {
+/// 独立临时目录（迁移用例要在 `Store::open` 之前自己把库搭成 v13）。
+fn temp_path() -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -23,27 +25,39 @@ fn temp_db() -> (PathBuf, Store) {
         serial
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn temp_db() -> (PathBuf, Store) {
+    let dir = temp_path();
     let db = dir.join("lumen.db");
     let store = Store::open(&db).expect("open store");
     (dir, store)
 }
 
 #[tokio::test]
-async fn create_get_list_sorted_by_name() {
+async fn create_get_list_roundtrip() {
     let (_dir, store) = temp_db();
-    // 故意乱序插入，且混入首尾空白：列表要按 trim 后的 name 升序。
+    // 故意乱序插入，且混入首尾空白：名字要 trim 后保存。
     for name in [" 乙 ", "amber", "甲", "Zulu"] {
         store.create_preset(AgentPreset::new(name)).await.unwrap();
     }
 
     let listed = store.list_presets().await.unwrap();
     assert_eq!(listed.len(), 4);
-    // Rust 的字符串序就是 UTF-8 字节序，和 SQLite BINARY 排序一致，可直接对照。
-    let mut expected: Vec<String> = listed.iter().map(|p| p.name.clone()).collect();
-    expected.sort();
-    let names: Vec<String> = listed.iter().map(|p| p.name.clone()).collect();
-    assert_eq!(names, expected, "list_presets 应按 name 升序");
-    assert!(names.contains(&"乙".to_string()), "名字应被 trim 后保存");
+    // 四条都新建、都没套用过，顺序由 `updated_at DESC` 与 name 兜底决定——这里只对账集合，
+    // 具体顺序由 `usage_fields_read_back_but_order_stays_by_name` 覆盖。
+    let mut names: Vec<String> = listed.iter().map(|p| p.name.clone()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["Zulu", "amber", "乙", "甲"],
+        "列表应包含 trim 后的四个名字"
+    );
+    for preset in &listed {
+        assert_eq!(preset.use_count, 0, "新预设计数为 0");
+        assert!(preset.last_used_at.is_none(), "新预设从未套用");
+    }
 
     let first = &listed[0];
     assert!(
@@ -60,6 +74,8 @@ async fn create_get_list_sorted_by_name() {
     assert_eq!(fetched.approval, ApprovalMode::Ask);
     assert_eq!(fetched.memory_scope, MemoryScope::Session);
     assert!(fetched.time_awareness && fetched.auto_compact);
+    assert_eq!(fetched.use_count, 0);
+    assert!(fetched.last_used_at.is_none());
 }
 
 #[tokio::test]
@@ -309,5 +325,178 @@ async fn skills_roundtrip_as_json_column() {
     assert_eq!(
         store.get_preset(&created.id).await.unwrap().skills,
         vec!["alpha-one"]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 使用计数（迁移 v14）：计数只随真正落库的套用增长
+// ---------------------------------------------------------------------------
+
+/// 从迁移源码里抠出 `r#"..."#` 的 SQL 正文（与 `knowledge_store.rs` 同一套辅助）。
+fn sql_body(source: &str) -> &str {
+    source
+        .split_once("r#\"")
+        .unwrap()
+        .1
+        .split_once("\"#;")
+        .unwrap()
+        .0
+}
+
+/// 用源码里的迁移片段搭一个 **v13** 的库：schema v1 + v2..v13，不经过 `Store::open`。
+fn v13_db(path: &std::path::Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(sql_body(include_str!("../src/schema.rs")))
+        .unwrap();
+    for migration in [
+        include_str!("../src/migrate_v2.rs"),
+        include_str!("../src/migrate_v3.rs"),
+        include_str!("../src/migrate_v4.rs"),
+        include_str!("../src/migrate_v5.rs"),
+        include_str!("../src/migrate_v6.rs"),
+        include_str!("../src/migrate_v7.rs"),
+        include_str!("../src/migrate_v8.rs"),
+        include_str!("../src/migrate_v9.rs"),
+        include_str!("../src/migrate_v10.rs"),
+        include_str!("../src/migrate_v11.rs"),
+        include_str!("../src/migrate_v12.rs"),
+        include_str!("../src/migrate_v13.rs"),
+    ] {
+        conn.execute_batch(sql_body(migration)).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 13i64).unwrap();
+    conn
+}
+
+#[tokio::test]
+async fn migration_v14_gives_old_rows_zero_and_null() {
+    let dir = temp_path();
+    let db = dir.join("lumen.db");
+    {
+        let conn = v13_db(&db);
+        // v13 的表里还没有计数两列，这条老行就是「升级前用户已经存好的预设」。
+        conn.execute(
+            "INSERT INTO agent_presets(id, name, system_prompt, temperature, top_p, max_tokens,
+                approval, allowed_tools, skills, memory_scope, time_awareness, auto_compact,
+                created_at, updated_at)
+             VALUES ('pres_0123456789abcdef', '老方案', '', 0.7, 1.0, 4096,
+                'ask', '[]', '[]', 'session', 1, 1,
+                '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 13, "夹具必须是 v13 库");
+    }
+
+    let store = Store::open(&db).expect("打开 v13 库应自动迁移到 v14");
+    let version: i64 = {
+        let conn = Connection::open(&db).unwrap();
+        conn.pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(version, lumen_store::schema::SCHEMA_VERSION);
+    assert_eq!(version, 14, "迁移目标是 v14");
+
+    let preset = store.get_preset("pres_0123456789abcdef").await.unwrap();
+    assert_eq!(preset.name, "老方案");
+    assert_eq!(preset.use_count, 0, "老行不做回填：计数从 0 开始");
+    assert!(
+        preset.last_used_at.is_none(),
+        "老行从未被套用过，last_used_at 必须是 NULL"
+    );
+}
+
+#[tokio::test]
+async fn mark_preset_used_counts_and_stamps() {
+    let (_dir, store) = temp_db();
+    let created = store
+        .create_preset(AgentPreset::new("常用方案"))
+        .await
+        .unwrap();
+    assert_eq!(created.use_count, 0);
+    assert!(created.last_used_at.is_none());
+
+    let first = store
+        .mark_preset_used(&created.id)
+        .await
+        .unwrap()
+        .expect("预设存在时应返回更新后的行");
+    assert_eq!(first.use_count, 1);
+    let stamp = first.last_used_at.clone().expect("首次套用应回填时间");
+    assert!(stamp.ends_with('Z'), "last_used_at 应是 RFC3339：{stamp}");
+    assert_eq!(
+        first.updated_at, created.updated_at,
+        "套用没改配方内容，updated_at 不该动"
+    );
+    assert_eq!(first.name, created.name);
+
+    let second = store.mark_preset_used(&created.id).await.unwrap().unwrap();
+    assert_eq!(second.use_count, 2);
+    assert!(second.last_used_at.unwrap() >= stamp, "时间只前进不后退");
+
+    // 不存在：不写库、不报错，回 `None` 交给调用方决定。
+    assert!(store
+        .mark_preset_used("pres_missing")
+        .await
+        .unwrap()
+        .is_none());
+
+    // 复制/导入都走 `create_preset`：新行一律从 0 / NULL 起算，不继承来源的计数。
+    let mut copy = created.clone();
+    copy.id = AgentPreset::new_id();
+    copy.name = "常用方案副本".into();
+    copy.use_count = 9;
+    copy.last_used_at = Some("2026-01-01T00:00:00.000Z".into());
+    let saved = store.create_preset(copy).await.unwrap();
+    assert_eq!(saved.use_count, 0, "新行计数从 0 开始");
+    assert!(saved.last_used_at.is_none(), "新行没有「最近使用」");
+    let reread = store.get_preset(&saved.id).await.unwrap();
+    assert_eq!(reread.use_count, 0);
+    assert!(reread.last_used_at.is_none());
+}
+
+#[tokio::test]
+async fn usage_fields_read_back_but_order_stays_by_name() {
+    let (_dir, store) = temp_db();
+    let old = store
+        .create_preset(AgentPreset::new("甲：用过两次但更早"))
+        .await
+        .unwrap();
+    let recent = store
+        .create_preset(AgentPreset::new("乙：只用过一次但最近"))
+        .await
+        .unwrap();
+    let never = store
+        .create_preset(AgentPreset::new("丙：从没套用过"))
+        .await
+        .unwrap();
+
+    // 甲用两次，但最后一次比乙早：`last_used_at DESC` 要压住 `use_count DESC`。
+    store.mark_preset_used(&old.id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    store.mark_preset_used(&old.id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    store.mark_preset_used(&recent.id).await.unwrap();
+
+    let listed = store.list_presets().await.unwrap();
+    let names: Vec<&str> = listed.iter().map(|preset| preset.name.as_str()).collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(
+        names, sorted,
+        "列表顺序只按名字，不随用量重排（管理表要稳）"
+    );
+    let by_name = |name: &str| listed.iter().find(|preset| preset.name == name).unwrap();
+    assert_eq!(by_name(&old.name).use_count, 2);
+    assert_eq!(by_name(&recent.name).use_count, 1);
+    assert_eq!(by_name(&never.name).use_count, 0);
+    assert!(by_name(&old.name).last_used_at.is_some());
+    assert!(by_name(&recent.name).last_used_at.is_some());
+    assert!(
+        by_name(&never.name).last_used_at.is_none(),
+        "没用过的没有时间"
     );
 }

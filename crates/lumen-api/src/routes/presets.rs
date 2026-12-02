@@ -740,6 +740,9 @@ pub(crate) async fn apply_preset_to_session(
         .ok_or_else(|| ApiError::internal("预设计划缺少人格"))?;
     let persona = state.store.upsert_persona(materialized).await.api()?;
     let session = state.store.update_session(plan.session).await.api()?;
+    // 走到这里才是「真正落库的套用」：预览只走 plan、撤销走快照，都不经过这行。
+    // 预设可能刚被别处删掉（`None`），此时会话已经套好了，不要把它变成错误。
+    let _ = state.store.mark_preset_used(&preset.id).await.api()?;
     let notice = preset_notice("已套用", preset, &plan.applied);
     Ok((session, persona, notice))
 }
@@ -1169,12 +1172,15 @@ async fn export_preset(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let preset = state.store.get_preset(&id).await.api()?;
-    // 导出的是「配方」不是实例：id 与时间戳属于本机这一行，跨机分享没有意义。
+    // 导出的是「配方」不是实例：id、时间戳、使用计数都属于本机这一行，跨机分享没有意义。
+    // 导入端也一并不认 `useCount` / `lastUsedAt`，新行从 0 / null 起算。
     let mut recipe = serde_json::to_value(&preset).map_err(ApiError::from)?;
     if let Some(map) = recipe.as_object_mut() {
         map.remove("id");
         map.remove("createdAt");
         map.remove("updatedAt");
+        map.remove("useCount");
+        map.remove("lastUsedAt");
     }
     let body = json!({
         "format": PRESET_FORMAT,

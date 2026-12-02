@@ -47,6 +47,9 @@ fn row_to_preset(row: &Row<'_>) -> rusqlite::Result<AgentPreset> {
         auto_compact: i64_to_bool(row.get("auto_compact")?),
         prompt_template: row.get("prompt_template")?,
         workspace_dir: row.get("workspace_dir")?,
+        // 计数是 `INTEGER NOT NULL DEFAULT 0`，只可能非负；老库迁移后读回就是 0。
+        use_count: row.get::<_, i64>("use_count")?.max(0) as u32,
+        last_used_at: row.get("last_used_at")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -162,6 +165,11 @@ WHERE id = ?1
 
 impl Store {
     /// 全部预设，按 `name` 升序（同名理论上不可能；`id` 只作稳定兜底）。
+    ///
+    /// **顺序刻意不随用量变**：这是管理界面里的一张表，套用一次就重排会让正在点的行
+    /// 从光标下面跳走（e2e 真的抓到过一次「第二次点同一行，结果点到邻居」）。
+    /// 「最近用过」是挑选场景的诉求，由「新建对话」的下拉在前面按 `useCount` 排一次；
+    /// 表里靠 `useCount` / `lastUsedAt` 两列文字表达，不动顺序。
     pub async fn list_presets(&self) -> Result<Vec<AgentPreset>> {
         self.call(|conn| {
             let mut stmt = conn
@@ -206,6 +214,11 @@ impl Store {
         if preset.created_at.trim().is_empty() {
             preset.created_at = now;
         }
+        // 使用计数是**服务端历史**，不是配方内容：复制（duplicate）、导入（import）
+        // 都是新行，一律从 0 / NULL 起算。`INSERT_PRESET` 不写这两列，走表默认值；
+        // 这里同步清空内存副本，保证返回值和库里一模一样。
+        preset.use_count = 0;
+        preset.last_used_at = None;
         self.call(move |conn| {
             conn.execute(
                 INSERT_PRESET,
@@ -296,6 +309,41 @@ impl Store {
             .map_err(write_err)?;
             tx.commit().map_err(crate::db::db_err)?;
             Ok(preset)
+        })
+        .await
+    }
+
+    /// 记一次**真正落库**的套用：`use_count += 1`、`last_used_at = now`。
+    ///
+    /// 只在套用真的写进会话之后调用（`POST /api/sessions/{id}/preset`、以及带
+    /// `presetId` 建会话）。预览只算不写，撤销回退的是会话状态——两者都不动计数，
+    /// 因为计数记的是「这个配方被用过几次」的历史事实。
+    ///
+    /// 不刷新 `updated_at`：那是「配方内容改过」的时间，套用没有改内容。
+    /// 预设不存在（比如刚被删）返回 `Ok(None)`，让调用方决定要不要报错。
+    pub async fn mark_preset_used(&self, id: &str) -> Result<Option<AgentPreset>> {
+        let id = id.to_string();
+        self.call_mut(move |conn| {
+            let tx = conn.transaction().map_err(crate::db::db_err)?;
+            let changed = tx
+                .execute(
+                    "UPDATE agent_presets SET use_count = use_count + 1, last_used_at = ?2 \
+                     WHERE id = ?1",
+                    params![id, time::now_iso()],
+                )
+                .map_err(crate::db::db_err)?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            let updated = tx
+                .query_row(
+                    "SELECT * FROM agent_presets WHERE id = ?1",
+                    params![id],
+                    row_to_preset,
+                )
+                .map_err(crate::db::db_err)?;
+            tx.commit().map_err(crate::db::db_err)?;
+            Ok(Some(updated))
         })
         .await
     }

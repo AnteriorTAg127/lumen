@@ -1360,6 +1360,57 @@ fn preset_schema() -> Value {
     })
 }
 
+/// 预设实例 schema（响应侧）：与 [`preset_schema`]（请求体）不同，这里只读，
+/// 并且包含两个**服务端维护**的字段——`useCount` / `lastUsedAt`。
+///
+/// 客户端在 `POST` / `PATCH` 里传这两个键会被忽略（请求 schema 里也没有它们），
+/// 它们只随「真正落库的套用」变化，`docs/API.md` 与
+/// `docs/features/agent-presets.md` 的「使用计数」小节是同一份说明。
+fn agent_preset_schema() -> Value {
+    let mut schema = preset_schema();
+    let map = schema
+        .as_object_mut()
+        .expect("preset_schema() 恒为 JSON 对象");
+    map.insert(
+        "required".into(),
+        json!(["id", "name", "createdAt", "updatedAt"]),
+    );
+    let properties = map["properties"]
+        .as_object_mut()
+        .expect("preset_schema() 恒有 properties");
+    properties.insert(
+        "id".into(),
+        json!({ "type": "string", "description": "`pres_` + 16 个 hex 字符" }),
+    );
+    properties.insert(
+        "createdAt".into(),
+        json!({ "type": "string", "description": "RFC3339 毫秒时间戳" }),
+    );
+    properties.insert(
+        "updatedAt".into(),
+        json!({ "type": "string", "description": "RFC3339 毫秒时间戳；只有改内容才刷新" }),
+    );
+    properties.insert(
+        "useCount".into(),
+        json!({
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "description": "被真正套用（落库到会话）的次数；预览不增、撤销不回退；\
+                客户端传这个键会被忽略"
+        }),
+    );
+    properties.insert(
+        "lastUsedAt".into(),
+        json!({
+            "type": ["string", "null"],
+            "description": "最近一次真正套用的 RFC3339 毫秒时间戳；从没套用过是 null；\
+                客户端传这个键会被忽略"
+        }),
+    );
+    schema
+}
+
 pub fn document() -> Value {
     let mut paths: Map<String, Value> = Map::new();
     for (method, path, tag, summary, sse) in routes() {
@@ -1482,6 +1533,40 @@ pub fn document() -> Value {
             if let Some(responses) = op["responses"].as_object_mut() {
                 responses.remove("404");
             }
+        }
+        // 预设列表：顺序是契约（名字升序，不随用量重排），所以写进 description；
+        // 每项的 useCount / lastUsedAt 来自 `components.schemas.AgentPreset`。
+        if matches!((method, path), ("GET", "/api/presets")) {
+            op["responses"]["200"] = json!({
+                "description": "按 `name ASC, id ASC` 排序（顺序不随使用计数变化）；\
+                    每项的 `useCount` / `lastUsedAt` 只是展示用的历史事实",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["items", "count"],
+                            "properties": {
+                                "items": {
+                                    "type": "array",
+                                    "items": { "$ref": "#/components/schemas/AgentPreset" }
+                                },
+                                "count": { "type": "integer" }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        // 单条预设读回来也是可读的 `AgentPreset`（含使用计数），不是请求体形状。
+        if matches!((method, path), ("GET", "/api/presets/{id}")) {
+            op["responses"]["200"] = json!({
+                "description": "一条预设（含服务端维护的 useCount / lastUsedAt）",
+                "content": {
+                    "application/json": {
+                        "schema": { "$ref": "#/components/schemas/AgentPreset" }
+                    }
+                }
+            });
         }
         // 会话预设：可选字段多，把字段名与取值约束一次写全，前端不用回头翻 docs。
         if matches!(
@@ -1842,6 +1927,7 @@ pub fn document() -> Value {
                 "bearer": { "type": "http", "scheme": "bearer", "description": "启动时 --token 或 LUMEN_TOKEN 设置" }
             },
             "schemas": {
+                "AgentPreset": agent_preset_schema(),
                 "Error": {
                     "type": "object",
                     "required": ["error", "code", "detail"],

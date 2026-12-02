@@ -214,8 +214,39 @@ async fn openapi_documents_presets() {
             .is_some_and(|required| required.iter().any(|value| value == "notice"))
     );
 
-    // 预设列表按 name 升序的语义写在描述里，避免前端自己排。
+    // 预设列表的顺序契约写在描述里：名字升序，不随用量重排（管理表要稳）。
     assert!(paths["/api/presets"]["get"]["summary"].is_string());
+    let list = &paths["/api/presets"]["get"]["responses"]["200"];
+    assert!(
+        list["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("name ASC") && text.contains("不随使用计数变化")),
+        "列表描述要写明顺序：{list}"
+    );
+    assert_eq!(
+        list["content"]["application/json"]["schema"]["properties"]["items"]["items"]["$ref"],
+        "#/components/schemas/AgentPreset"
+    );
+    // 响应侧的 AgentPreset 带两个服务端字段，且请求体 schema 里没有它们。
+    let preset = &document["components"]["schemas"]["AgentPreset"]["properties"];
+    assert_eq!(preset["useCount"]["type"], "integer");
+    assert_eq!(preset["useCount"]["default"], 0);
+    assert!(
+        preset["useCount"]["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("撤销不回退")),
+        "useCount 要写明口径：{}",
+        preset["useCount"]
+    );
+    assert_eq!(
+        preset["lastUsedAt"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    let request_body = &paths["/api/presets"]["post"]["requestBody"]["content"]["application/json"];
+    assert!(
+        request_body["schema"]["properties"]["useCount"].is_null(),
+        "请求体不该有 useCount（客户端传了也忽略）"
+    );
 
     // 预览：只读端点，changes 的字段枚举与 persona 形状都要写清。
     let preview = &paths["/api/sessions/{id}/preset/{preset_id}/preview"]["get"];

@@ -963,6 +963,15 @@ pub struct AgentPreset {
     pub prompt_template: Option<String>,
     #[serde(default)]
     pub workspace_dir: Option<String>,
+    /// 被**真正套用**（落库到会话）的次数——服务端维护，新建为 0。
+    ///
+    /// 预览不增、撤销不回退：它记的是「这个配方被用过几次」的历史事实，
+    /// 不是会话当前状态。客户端在 `POST` / `PATCH` 里传这个键会被忽略。
+    #[serde(default)]
+    pub use_count: u32,
+    /// 最近一次真正套用的时刻（RFC3339 毫秒）；从没套用过是 `None`。
+    #[serde(default)]
+    pub last_used_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -995,6 +1004,8 @@ impl AgentPreset {
             auto_compact: true,
             prompt_template: None,
             workspace_dir: None,
+            use_count: 0,
+            last_used_at: None,
             created_at: now.clone(),
             updated_at: now,
         }
