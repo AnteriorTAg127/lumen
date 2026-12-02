@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.70.0-g47`，`cargo test --workspace` 830 passed、smoke 477 项、e2e 461 项（40 页），
+版本基线：`v0.71.0-h48`，`cargo test --workspace` 832 passed、smoke 480 项、e2e 485 项（43 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -654,3 +654,29 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
   上比 Linux 长得多，第一次把「每帧 ≤ 220 字符」踩到，实际 221（`capture_stack` 裁断时补了一个
   `…`）。上限改成「预算 + 1 个字符」并把 tag `v0.70.0-g47` 重新指向修复提交，重推后 CI 七 job
   与 Release 全绿。教训写在测试注释里：**裁断产生的省略号也占一个字符**。
+
+## 四十三、0.71.0 的复核（套用前先看差异）
+
+预设从 0.67 起就是「一根管子」：算与写混在 `apply_preset_to_session` 里。这一版把它拆成
+「先算一遍给你看（dry-run）」+「确认后才写」，前端因此能给出 before → after 的差异表。
+
+- **一份逻辑两个出口**：`crates/lumen-api/src/routes/presets.rs:537 plan_preset_to_session`
+  只算不写（只读 `store.get_persona`，`NotFound` 折成「将新建」），
+  `:708 apply_preset_to_session` = plan → 物化人格 → 落库 → 同一句 notice；
+  `:524 preset_notice` 是 notice 的唯一实现，`已套用` / `将套用` 只差前缀。用例
+  `preview_notice_matches_apply_notice_verbatim` 逐字比对两者，改文案必须两处一起改。
+- **预览真的不落库**：`GET /api/sessions/{id}/preset/{preset_id}/preview`（`:54` 注册）两次调用
+  返回逐字段相同，会话与人格列表前后不变；`personaCreated` 只在「人格还不存在」时为真。
+- **唯一的「变了却不进 notice」**：预设把技能白名单清空时 `changes.skills.after` 给 `null`
+  （语义是「移除 `meta.skills` 键」），而 notice 为了与 0.69/0.70 逐字一致不追这一项——已写进
+  `Change` 的文档注释与 `docs/API.md`。
+- **前端**：点预设条目不再直接写会话，而是 `GET .../preview` → 弹窗
+  `div[role=dialog][aria-label="套用预设预览"]` 列 `[data-preset-change]` 行 →
+  点 `[data-preset-confirm]` 才 `POST .../preset`；加载态「正在算差异…」时确认按钮禁用，
+  失败态只留「关闭」；窄屏（390×844）表格内部横向滚动、页面不溢出。
+- **顺手修的两个坑**：①关弹窗后焦点回不到「套用预设」（`rAF` 与弹窗卸载时的「还焦点」互抢），
+  改成渲染后由 `restoreFocus` 标记统一归还；②`chat-new-session-preset` 用 localStorage 定位
+  「刚建的会话」会拿到别的组留下的会话，改成「创建前快照 + 集合差 + 预设 id 双重过滤」。
+- **验收**：`cargo test --workspace` **832 passed**、release smoke **480/480**、release e2e
+  **485/485 @ 43 页**、openapi **232 ops / 189 paths**、clippy `-D warnings` 与 `fmt` 全绿；
+  release 47,030,456 B；7787 已重启为 0.71.0。
