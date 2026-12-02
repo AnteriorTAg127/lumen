@@ -81,9 +81,27 @@
 //! 时间，`source` 是 `local` 或 `remote:<url>`，`summary` 三键计数，`changes` 是这一轮
 //! [`diff_reports`] 的逐条（与终端打的是同一份 [`Line`] 列表），`report` 是这一轮的完整
 //! 报告（远端模式就是远端那份）。出网走 [`lumen_llm::net::client`]，代理设置自动生效。
+//!
+//! # 去抖与合并：`--webhook-repeat` / `--webhook-min-interval`
+//!
+//! 告警箱最怕两种噪音：同一项每轮都「还是它」，和一分钟里来三炮。两个开关各治一种
+//! （都只配 `--watch`，且都要有 `--webhook`——没有地址就没有可推的东西，退出码 2）：
+//!
+//! - `--webhook-repeat <N>`（缺省 `0` = 完全不去抖，行为与加这个参数之前逐字相同）：
+//!   同一个 **`(id, kind, level)`** 三元组在**连续 N 轮**里最多推 1 次。计数只看「这一轮的
+//!   差异行里有没有这个三元组」：出现就 +1，**没出现就清零**（中间那一轮没出现不算延续，
+//!   否则「先恢复再变差」就永远推不出来）。`N = 1` 最安静：同一项要「先恢复、再变差」才会
+//!   再推；`N > 1` 是第 1 次推、之后每 N 轮再提醒一次（第 N+1 轮还在重复 = 「已经持续 N 轮
+//!   没好」）。被去抖掉的行不进 `changes`，`report` 仍是这一轮的全量。
+//! - `--webhook-min-interval <SECS>`（缺省 `0`，范围 0–3600）：两次推送的**尝试**之间至少
+//!   隔这么久（失败也算一次：坏端点不该每轮挨一遍）。被压住的那一轮**不丢内容**：它的行并进
+//!   待发队列，等下一次真发出去时一起进 `changes`（同一 key 保留最新一条），并在那一轮的
+//!   stderr 打一行「已合并到下一次推送（--webhook-min-interval）」。只在「有内容要推但被压住」
+//!   时合并；一轮里没有变化就什么都不留。合并之后 `at` 是**实际发送**的时刻。
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Args;
 use lumen_api::routes::doctor::{self, Check, Fix, FixLevel, Level, Report, Summary};
@@ -160,6 +178,22 @@ pub struct DoctorCli {
     /// 与 --webhook 一起用：这一轮只要有变化就推（默认只推「变差」那几种）
     #[arg(long)]
     pub webhook_all: bool,
+
+    /// 去抖：同一 (id, kind, level) 连续 N 轮里最多推 1 次（0 = 不去抖；1 最安静）
+    ///
+    /// `1` = 同一项要先恢复（那一轮不再是这个 kind）、再变差才会再推；`N>1` = 第 1 次推，
+    /// 之后每 N 轮再提醒一次（第 N+1 轮还在重复 = 「已经持续 N 轮没好」）。
+    /// 「连续」的计数在该轮出现该三元组时 +1，**该轮没出现就清零**。只配 --webhook 用。
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_REPEAT)]
+    pub webhook_repeat: u64,
+
+    /// 推送最小间隔（秒，0–3600）：两次推送至少隔这么久，被压住的那轮合并进下一次
+    ///
+    /// 缺省 0 = 不合并（每轮该推就推）。被压住的那一轮不丢内容：它的行并进下一次推送的
+    /// `changes`（同一 key 保留最新一条），并在那一轮 stderr 打一行「已合并到下一次推送」。
+    /// 只配 --webhook 用。
+    #[arg(long, value_name = "SECS", default_value_t = 0)]
+    pub webhook_min_interval: u64,
 }
 
 /// 默认监视间隔（秒）。
@@ -174,6 +208,10 @@ const DIFF_CLIP_CHARS: usize = 160;
 const WEBHOOK_KIND: &str = "lumen.doctor";
 /// 单次推送的墙钟上限（含读响应体）。推送是旁路，不能把一轮监视拖住。
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
+/// `--webhook-repeat` 的缺省值：不去抖（与加这个参数之前逐字相同）。
+const DEFAULT_REPEAT: u64 = 0;
+/// 推送最小间隔的上限（秒）：一小时。再长就等于「每天一次」，不如关掉推送。
+const MAX_MIN_INTERVAL_SECS: u64 = 3600;
 
 /// 这一次是读本机库，还是读一个远程宿主。
 #[derive(Debug)]
@@ -295,13 +333,17 @@ struct Watch {
     webhook: Option<Webhook>,
 }
 
-/// 推送通道：地址 + 「推哪些轮」。
+/// 推送通道：地址 + 「推哪些轮」+ 「同一项多久之内不重复推」。
 #[derive(Debug, Clone)]
 struct Webhook {
     /// 原样保留（含可能的 query token），只用来发请求；打印一律走 [`redact_url`]。
     url: String,
     /// `--webhook-all`：这一轮只要有变化就推，而不只是「变差」。
     all: bool,
+    /// `--webhook-repeat`：同一 `(id, kind, level)` 连续 N 轮里最多推 1 次（0 = 不去抖）。
+    repeat: u64,
+    /// `--webhook-min-interval`：两次推送尝试之间的最小间隔（0 = 不限）。
+    min_interval: Duration,
 }
 
 /// 「之后每一轮打什么」的档位。只影响打印，不影响 [`diff_reports`] 的结果与退出码。
@@ -425,7 +467,8 @@ fn watch_settings(args: &DoctorCli) -> Result<Option<Watch>, String> {
 
 /// 推送参数校验：`--webhook` 只配 `--watch`，地址只收 `http://` / `https://`（退出码 2）。
 ///
-/// `--webhook-all` 单独出现也报错——它只是「推哪些轮」的开关，没有地址就没有可推的东西。
+/// `--webhook-all` / `--webhook-repeat` / `--webhook-min-interval` 单独出现也报错——它们都
+/// 只是「推哪些轮、推几次」的开关，没有地址就没有可推的东西。
 fn webhook_settings(args: &DoctorCli) -> Result<Option<Webhook>, String> {
     let Some(raw) = trimmed(args.webhook.as_deref()) else {
         if args.webhook_all {
@@ -434,10 +477,29 @@ fn webhook_settings(args: &DoctorCli) -> Result<Option<Webhook>, String> {
                     .to_string(),
             );
         }
+        if args.webhook_repeat != DEFAULT_REPEAT {
+            return Err(
+                "--webhook-repeat 只配 --webhook 用：没有推送地址，去抖没有对象（它只决定同一项推几次）"
+                    .to_string(),
+            );
+        }
+        if args.webhook_min_interval != 0 {
+            return Err(
+                "--webhook-min-interval 只配 --webhook 用：没有推送地址，间隔压住的东西也没处发"
+                    .to_string(),
+            );
+        }
         return Ok(None);
     };
     // 先验地址：`--webhook ftp://x` 无论配不配 --watch，答案都应该是「地址不对」。
     let url = parse_webhook_url(&raw)?;
+    if args.webhook_min_interval > MAX_MIN_INTERVAL_SECS {
+        return Err(format!(
+            "--webhook-min-interval 只在 0–{MAX_MIN_INTERVAL_SECS} 秒之间（给的是 {}）：\
+             再长就等于「一天一次」，不如直接关掉推送",
+            args.webhook_min_interval
+        ));
+    }
     if !args.watch {
         return Err(
             "--webhook 只配 --watch 用：只跑一轮的体检没有「下一轮」，推一次等于重跑一次 \
@@ -448,6 +510,8 @@ fn webhook_settings(args: &DoctorCli) -> Result<Option<Webhook>, String> {
     Ok(Some(Webhook {
         url,
         all: args.webhook_all,
+        repeat: args.webhook_repeat,
+        min_interval: Duration::from_secs(args.webhook_min_interval),
     }))
 }
 
@@ -532,6 +596,11 @@ fn run_watch(mode: &Mode, data_dir: Option<PathBuf>, watch: Watch) -> i32 {
     let mut round: u64 = 0;
     // 推送载荷里的 `source`：首轮就定下来（本地恒为 `local`，远程带脱敏后的宿主地址）。
     let push_source = mode.push_source();
+    // 推送通道的运行时状态：去抖计数、最小间隔、被压住待合并的行。没有 `--webhook` 就没有它。
+    let mut pusher = watch
+        .webhook
+        .clone()
+        .map(|webhook| Pusher::new(webhook, push_source.clone()));
 
     loop {
         round += 1;
@@ -551,8 +620,8 @@ fn run_watch(mode: &Mode, data_dir: Option<PathBuf>, watch: Watch) -> i32 {
                 emit(&text);
                 code = code.max(exit_code(&report));
                 // 推送排在打印之后：终端先看到，告警箱后到；推失败也只多一行警告。
-                if let Some(webhook) = &watch.webhook {
-                    maybe_push(webhook, &push_source, &report, &lines);
+                if let Some(pusher) = pusher.as_mut() {
+                    pusher.round(&report, &lines);
                 }
                 previous = Some(report);
             }
@@ -729,6 +798,20 @@ struct Change {
 }
 
 impl Line {
+    /// 这一行的 `kind`：`better` / `worse` / `changed` / `added` / `removed`。
+    ///
+    /// 只写一份：推送载荷里的 `kind` 字段与去抖 key 都用它——两处要是各写一遍，
+    /// 「载荷说 worse、去抖按 worse 以外的东西数」这种事迟早会发生。
+    fn kind(&self) -> &'static str {
+        match self {
+            Line::Better(_) => "better",
+            Line::Worse(_) => "worse",
+            Line::Changed(_) => "changed",
+            Line::Added { .. } => "added",
+            Line::Removed { .. } => "removed",
+        }
+    }
+
     /// 一行文本（不含换行）。管道里也读得懂：标记 + 标题 + `旧 → 新`。
     fn render(&self) -> String {
         match self {
@@ -876,41 +959,201 @@ fn is_regression(line: &Line) -> bool {
     }
 }
 
+/// 这一轮按口径该推的行：默认只有「变差」（[`is_regression`]），`--webhook-all` 放宽到
+/// 任意差异。顺序沿用 [`diff_reports`] 的顺序（人读与载荷里都是这个顺序）。
+fn pushable<'a>(webhook: &Webhook, lines: &'a [Line]) -> Vec<&'a Line> {
+    lines
+        .iter()
+        .filter(|line| webhook.all || is_regression(line))
+        .collect()
+}
+
 /// 这一轮推不推。`--webhook-all` = 有变化就推（仍然不推「什么都没变」那一轮：
 /// 心跳式的空包只会训练人忽略它）。
 fn should_push(webhook: &Webhook, lines: &[Line]) -> bool {
-    if webhook.all {
-        !lines.is_empty()
-    } else {
-        lines.iter().any(is_regression)
+    !pushable(webhook, lines).is_empty()
+}
+
+/// 去抖 key：`(id, kind, level)` 三元组。
+///
+/// 三个字段都是 `'static`（`id` 来自编译期常量表，`kind` 是 [`Line::kind`]，`level` 是
+/// [`Level::as_str`]），能直接当 `HashMap` 的键，不必为每一轮分配字符串。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PushKey {
+    id: &'static str,
+    kind: &'static str,
+    level: &'static str,
+}
+
+/// 一条差异的去抖 key。等级取**这一行报的那个**等级（`Change::level` / 新增项的等级 /
+/// 消失项上一轮的等级），与载荷 `changes[].level` 逐字相同。
+fn push_key(line: &Line) -> PushKey {
+    let (id, level) = match line {
+        Line::Better(change) | Line::Worse(change) | Line::Changed(change) => {
+            (change.id, change.level)
+        }
+        Line::Added { id, level, .. } | Line::Removed { id, level, .. } => (*id, *level),
+    };
+    PushKey {
+        id,
+        kind: line.kind(),
+        level: level.as_str(),
     }
 }
 
-/// 按口径决定推不推，推的时候顺带打一行「推了什么 / 为什么没成」。**不返回错误**：
-/// 推送是旁路，成败都不能影响监视循环与退出码。
-fn maybe_push(webhook: &Webhook, source: &str, report: &Report, lines: &[Line]) {
-    if !should_push(webhook, lines) {
-        return;
+/// 连续第 `streak` 次出现这个 key 时，还该不该推。
+///
+/// - `repeat == 0`：不去抖，永远推（与没有这个参数时逐字相同）；
+/// - `streak == 1`：这个 key 第一次出现（或中断过一轮之后重新出现），永远推；
+/// - `repeat == 1`：之后的重复一律压住——只有「先恢复（那一轮它不再是这个 key）、再变差」
+///   才会重新走到 `streak == 1`；
+/// - `repeat == N > 1`：第 1 次推，此后每 N 轮再推一次（`streak = N+1`、`2N+1`…），
+///   当作「已经持续 N 轮没好」的提醒。
+fn repeat_allows(repeat: u64, streak: u64) -> bool {
+    if repeat == 0 || streak <= 1 {
+        return true;
     }
-    let shown = redact_url(&webhook.url);
-    let payload = match payload_json(source, report, lines) {
-        Ok(payload) => payload,
-        Err(message) => {
-            eprintln!("⚠ 推送没发出去（{shown}）：{message}——监视继续");
+    if repeat == 1 {
+        return false;
+    }
+    (streak - 1) % repeat == 0
+}
+
+/// 去抖状态：key → 它已经**连续**出现了几轮。
+///
+/// 只做一件事：每轮把这一轮的差异行喂进来，回一句「这一轮哪些 key 还允许推」。
+#[derive(Debug)]
+struct Debounce {
+    /// `--webhook-repeat` 的 N（0 = 不去抖，但仍照常计数，好让分支只有一处）。
+    repeat: u64,
+    /// 到上一轮为止的连续轮数；本轮没出现的 key 直接删掉（= 清零，不是暂停）。
+    streaks: HashMap<PushKey, u64>,
+}
+
+impl Debounce {
+    fn new(repeat: u64) -> Self {
+        Self {
+            repeat,
+            streaks: HashMap::new(),
+        }
+    }
+
+    /// 推进一轮：返回这一轮里**允许推送**的 key（其余被 [`repeat_allows`] 滤掉）。
+    ///
+    /// 计数对象是这一轮 [`diff_reports`] 的**全部**行，不是「口径内要推的那几行」：
+    /// 「这一项这一轮还在不在变」与「这次要不要推」是两件事，前者不该被默认口径或
+    /// `--webhook-all` 左右。
+    fn observe(&mut self, lines: &[Line]) -> HashSet<PushKey> {
+        let present: HashSet<PushKey> = lines.iter().map(push_key).collect();
+        // 这一轮没出现的 key = 连续被打断：清零（而不是留着计数等它回来）。
+        self.streaks.retain(|key, _| present.contains(key));
+        let mut allowed = HashSet::with_capacity(present.len());
+        for key in present {
+            let streak = self.streaks.entry(key.clone()).or_insert(0);
+            *streak += 1;
+            if repeat_allows(self.repeat, *streak) {
+                allowed.insert(key);
+            }
+        }
+        allowed
+    }
+}
+
+/// 把一行并进待发队列：同一 key 保留**最新**那条（位置留在它第一次出现的地方）。
+fn merge_line(pending: &mut Vec<Line>, line: Line) {
+    let key = push_key(&line);
+    match pending.iter_mut().find(|item| push_key(item) == key) {
+        Some(slot) => *slot = line,
+        None => pending.push(line),
+    }
+}
+
+/// 推送通道的运行时状态：去抖计数 + 最小间隔 + 被压住待合并的行。
+///
+/// 一轮里依次做三件事：计数（[`Debounce::observe`]）→ 口径内且去抖放行的行进 `pending`
+/// → 间隔允许就 [`Pusher::send`]，不允许就只打一行「已合并到下一次推送」。
+struct Pusher {
+    webhook: Webhook,
+    /// 载荷里的 `source`（首轮定下，之后每轮相同）。
+    source: String,
+    debounce: Debounce,
+    /// 上一次**尝试**推送的时刻（失败也算一次：坏端点不该每轮挨一遍）。
+    last_sent: Option<Instant>,
+    /// 被 `--webhook-min-interval` 压住、等下一次推送合并的行（同一 key 只留最新一条）。
+    pending: Vec<Line>,
+}
+
+impl Pusher {
+    fn new(webhook: Webhook, source: String) -> Self {
+        let debounce = Debounce::new(webhook.repeat);
+        Self {
+            webhook,
+            source,
+            debounce,
+            last_sent: None,
+            pending: Vec::new(),
+        }
+    }
+
+    /// 一轮推送。**不返回错误**：推送是旁路，成败都不能影响监视循环与退出码。
+    fn round(&mut self, report: &Report, lines: &[Line]) {
+        // 先推进计数：即使这一轮没有要推的行，也要让「没出现」的 key 归零。
+        let allowed = self.debounce.observe(lines);
+        if should_push(&self.webhook, lines) {
+            for line in pushable(&self.webhook, lines) {
+                if allowed.contains(&push_key(line)) {
+                    merge_line(&mut self.pending, line.clone());
+                }
+            }
+        }
+        if self.pending.is_empty() {
             return;
         }
-    };
-    match post(&webhook.url, &payload) {
-        Ok(()) => println!(
-            "↗ {} 已推送 {} 项变化 → {shown}",
-            clock(),
-            payload["changes"].as_array().map_or(0, Vec::len)
-        ),
-        // 兜底：万一底层把原始地址原样带进错误文本，也换成脱敏那份。
-        Err(message) => eprintln!(
-            "⚠ 推送失败（{shown}）：{}——监视继续",
-            message.replace(&webhook.url, &shown)
-        ),
+        if !self.interval_open() {
+            eprintln!(
+                "… {} 推送被间隔压住：{} 项变化已合并到下一次推送（--webhook-min-interval）",
+                clock(),
+                self.pending.len()
+            );
+            return;
+        }
+        self.send(report);
+    }
+
+    /// 间隔到了没有：第一次推（`last_sent == None`）永远算到了，`0` 秒也永远算到了。
+    fn interval_open(&self) -> bool {
+        match self.last_sent {
+            None => true,
+            Some(last) => last.elapsed() >= self.webhook.min_interval,
+        }
+    }
+
+    /// 真发一次（`pending` 全带上），顺带打一行「推了什么 / 为什么没成」。
+    ///
+    /// `at` 由 [`payload_json`] 现取时间，所以合并过的推送记的是**实际发送**时刻。
+    fn send(&mut self, report: &Report) {
+        let shown = redact_url(&self.webhook.url);
+        let lines = std::mem::take(&mut self.pending);
+        self.last_sent = Some(Instant::now());
+        let payload = match payload_json(&self.source, report, &lines) {
+            Ok(payload) => payload,
+            Err(message) => {
+                eprintln!("⚠ 推送没发出去（{shown}）：{message}——监视继续");
+                return;
+            }
+        };
+        match post(&self.webhook.url, &payload) {
+            Ok(()) => println!(
+                "↗ {} 已推送 {} 项变化 → {shown}",
+                clock(),
+                payload["changes"].as_array().map_or(0, Vec::len)
+            ),
+            // 兜底：万一底层把原始地址原样带进错误文本，也换成脱敏那份。
+            Err(message) => eprintln!(
+                "⚠ 推送失败（{shown}）：{}——监视继续",
+                message.replace(&self.webhook.url, &shown)
+            ),
+        }
     }
 }
 
@@ -945,44 +1188,32 @@ fn report_summary(summary: Option<&Value>, key: &str) -> u64 {
 /// `detail` 一律取**这一轮**的说明（`Change::after` / 新增项的 `detail` / 消失项上一轮
 /// 的 `detail`）——想看前后对照就翻 `report`；`changes` 只负责「谁变了、变成什么」。
 fn line_json(line: &Line) -> Value {
-    match line {
-        Line::Better(change) => change_json("better", change),
-        Line::Worse(change) => change_json("worse", change),
-        Line::Changed(change) => change_json("changed", change),
+    let (level, id, title, detail) = match line {
+        Line::Better(change) | Line::Worse(change) | Line::Changed(change) => (
+            change.level,
+            change.id,
+            change.title.as_str(),
+            change.after.as_str(),
+        ),
         Line::Added {
             id,
             level,
             title,
             detail,
-        } => json!({
-            "kind": "added",
-            "level": level.as_str(),
-            "id": id,
-            "title": title,
-            "detail": detail,
-        }),
-        Line::Removed {
+        }
+        | Line::Removed {
             id,
             level,
             title,
             detail,
-        } => json!({
-            "kind": "removed",
-            "level": level.as_str(),
-            "id": id,
-            "title": title,
-            "detail": detail,
-        }),
-    }
-}
-
-fn change_json(kind: &str, change: &Change) -> Value {
+        } => (*level, *id, title.as_str(), detail.as_str()),
+    };
     json!({
-        "kind": kind,
-        "level": change.level.as_str(),
-        "id": change.id,
-        "title": change.title,
-        "detail": change.after,
+        "kind": line.kind(),
+        "level": level.as_str(),
+        "id": id,
+        "title": title,
+        "detail": detail,
     })
 }
 
@@ -1692,7 +1923,19 @@ mod tests {
             webhook: webhook.map(|url| Webhook {
                 url: url.to_string(),
                 all: false,
+                repeat: DEFAULT_REPEAT,
+                min_interval: Duration::ZERO,
             }),
+        }
+    }
+
+    /// 一个推送通道：只关心「推哪些轮、去抖多少」时用，真发不发得出去不在它的职责里。
+    fn hook(all: bool, repeat: u64) -> Webhook {
+        Webhook {
+            url: "http://127.0.0.1:7898/hook".to_string(),
+            all,
+            repeat,
+            min_interval: Duration::ZERO,
         }
     }
 
@@ -1984,6 +2227,9 @@ mod tests {
         let webhook = watch.webhook.expect("应当带上推送通道");
         assert_eq!(webhook.url, "http://127.0.0.1:7898/hook");
         assert!(webhook.all);
+        // 缺省：不去抖、不限间隔——加参数之前的行为逐字不变。
+        assert_eq!(webhook.repeat, DEFAULT_REPEAT);
+        assert_eq!(webhook.min_interval, Duration::ZERO);
         assert_eq!(
             run(
                 parse(&[
@@ -2003,6 +2249,205 @@ mod tests {
             "  https://example.com/hook  "
         ]))
         .is_ok());
+    }
+
+    #[test]
+    fn debounce_flags_need_a_webhook_and_an_upper_bound() {
+        // 没有地址：两个开关各自点名，退出码 2（没地方推，去抖/合并都是空转）。
+        let message = watch_settings(&parse(&["--watch", "--webhook-repeat", "1"])).unwrap_err();
+        assert!(
+            message.contains("--webhook-repeat 只配 --webhook"),
+            "文案要点名 --webhook-repeat 依赖 --webhook：{message}"
+        );
+        assert_eq!(run(parse(&["--watch", "--webhook-repeat", "1"]), None), 2);
+
+        let message =
+            watch_settings(&parse(&["--watch", "--webhook-min-interval", "60"])).unwrap_err();
+        assert!(
+            message.contains("--webhook-min-interval 只配 --webhook"),
+            "文案要点名 --webhook-min-interval 依赖 --webhook：{message}"
+        );
+        assert_eq!(
+            run(parse(&["--watch", "--webhook-min-interval", "60"]), None),
+            2
+        );
+
+        // 有地址但不是 --watch：仍然是「只配 --watch 用」那条老规矩。
+        assert_eq!(
+            run(
+                parse(&[
+                    "--webhook",
+                    "http://127.0.0.1:7898/hook",
+                    "--webhook-repeat",
+                    "2"
+                ]),
+                None
+            ),
+            2
+        );
+
+        // 间隔上限：0–3600，超了就是参数错误（不是「悄悄按 3600 算」）。
+        let message = watch_settings(&parse(&[
+            "--watch",
+            "--webhook",
+            "http://127.0.0.1:7898/hook",
+            "--webhook-min-interval",
+            "9999",
+        ]))
+        .unwrap_err();
+        assert!(
+            message.contains("0–3600") && message.contains("9999"),
+            "文案要说清范围与实际给的值：{message}"
+        );
+        assert_eq!(
+            run(
+                parse(&[
+                    "--watch",
+                    "--webhook",
+                    "http://127.0.0.1:7898/hook",
+                    "--webhook-min-interval",
+                    "9999"
+                ]),
+                None
+            ),
+            2
+        );
+
+        // 边界内通过：3600 是合法的，0 也是。
+        for secs in ["0", "3600"] {
+            let webhook = watch_settings(&parse(&[
+                "--watch",
+                "--webhook",
+                "http://127.0.0.1:7898/hook",
+                "--webhook-min-interval",
+                secs,
+                "--webhook-repeat",
+                "3",
+            ]))
+            .expect("边界内的值应当通过")
+            .expect("应当返回 Watch")
+            .webhook
+            .expect("应当带上推送通道");
+            assert_eq!(
+                webhook.min_interval,
+                Duration::from_secs(secs.parse::<u64>().unwrap())
+            );
+            assert_eq!(webhook.repeat, 3);
+        }
+    }
+
+    #[test]
+    fn repeat_ladder_matches_documented_semantics() {
+        // 0 = 不去抖：连续多少轮都推。
+        assert!((1..=6).all(|streak| repeat_allows(0, streak)));
+        // 1 = 只有第一次推；之后要「先恢复」才会重新走到 streak 1（由 Debounce 保证）。
+        assert_eq!(
+            (1..=4).map(|s| repeat_allows(1, s)).collect::<Vec<_>>(),
+            vec![true, false, false, false]
+        );
+        // 3 = 第 1 次推，之后每 3 轮再提醒一次（第 4、7 轮：「已经持续 3 轮没好」）。
+        assert_eq!(
+            (1..=7).map(|s| repeat_allows(3, s)).collect::<Vec<_>>(),
+            vec![true, false, false, true, false, false, true]
+        );
+    }
+
+    #[test]
+    fn debounce_resets_streak_when_the_key_disappears() {
+        let mut debounce = Debounce::new(1);
+        let worse = Line::Worse(change(
+            "数据库",
+            "quick_check 通过",
+            "quick_check 报错",
+            Level::Fail,
+        ));
+        let better = Line::Better(change("备份", "从没备份过", "3 小时前的备份", Level::Ok));
+        let key = push_key(&worse);
+
+        // 第 1 轮：这个 key 第一次见 → 放行。
+        assert!(debounce
+            .observe(std::slice::from_ref(&worse))
+            .contains(&key));
+        // 第 2 轮：同一 key 又出现（连续第 2 轮）→ 压住。
+        assert!(debounce.observe(std::slice::from_ref(&worse)).is_empty());
+        // 第 3 轮：它不在这一轮的差异里（恢复了）→ 计数清零；这一轮别的东西照推。
+        let allowed = debounce.observe(std::slice::from_ref(&better));
+        assert!(allowed.contains(&push_key(&better)));
+        assert!(!allowed.contains(&key));
+        assert!(!debounce.streaks.contains_key(&key), "没出现就该清零");
+        // 第 4 轮：再变差 = 重新算第一次 → 又推。
+        assert!(
+            debounce
+                .observe(std::slice::from_ref(&worse))
+                .contains(&key),
+            "先恢复再变差必须重新推"
+        );
+    }
+
+    #[test]
+    fn merge_keeps_latest_per_key_in_first_seen_order() {
+        let mut pending = vec![Line::Worse(change(
+            "数据库",
+            "quick_check 通过",
+            "quick_check 报错",
+            Level::Fail,
+        ))];
+        // 新 key 追加在后面。
+        merge_line(
+            &mut pending,
+            Line::Better(change("备份", "从没备份过", "3 小时前的备份", Level::Ok)),
+        );
+        assert_eq!(pending.len(), 2);
+        // 同 key 覆盖成最新一条，位置留在它第一次出现的地方。
+        merge_line(
+            &mut pending,
+            Line::Worse(change(
+                "数据库",
+                "quick_check 通过",
+                "数据库文件损坏",
+                Level::Fail,
+            )),
+        );
+        assert_eq!(pending.len(), 2, "同一 key 不该在待发队列里出现两次");
+        match &pending[0] {
+            Line::Worse(change) => assert_eq!(change.after, "数据库文件损坏"),
+            other => panic!("第一条应当还是那条 worse：{other:?}"),
+        }
+        match &pending[1] {
+            Line::Better(change) => assert_eq!(change.after, "3 小时前的备份"),
+            other => panic!("第二条应当是那条 better：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn pusher_holds_back_until_the_interval_opens() {
+        let (base, handle) = serve_once("200 OK", "application/json", "{}");
+        let report = report_of(vec![check("backup", "备份", Level::Warn, "从没备份过")]);
+        let worse = Line::Worse(change("备份", "从没备份过", "备份过期", Level::Warn));
+        let mut pusher = Pusher::new(
+            Webhook {
+                url: format!("{base}/hook"),
+                all: false,
+                repeat: DEFAULT_REPEAT,
+                min_interval: Duration::from_secs(60),
+            },
+            "local".to_string(),
+        );
+
+        // 第 1 轮：从没推过 → 间隔自然开着，真发出去（待发队列清空）。
+        pusher.round(&report, std::slice::from_ref(&worse));
+        assert!(pusher.pending.is_empty());
+        assert!(pusher.last_sent.is_some());
+
+        // 第 2 轮：间隔还闭着 → 不丢内容，攒在待发队列里。
+        pusher.round(&report, std::slice::from_ref(&worse));
+        assert_eq!(pusher.pending.len(), 1);
+        // 第 3 轮同一 key：仍然只有 1 条（合并保留最新）。
+        pusher.round(&report, std::slice::from_ref(&worse));
+        assert_eq!(pusher.pending.len(), 1);
+
+        // 被压住的两轮没有发第二次请求：假服务器只该等到第 1 轮那一次。
+        handle.join().expect("假服务器应当正常结束");
     }
 
     #[test]
@@ -2073,14 +2518,8 @@ mod tests {
             assert!(!is_regression(line), "{line:?} 不该触发默认推送");
         }
 
-        let strict = Webhook {
-            url: "http://127.0.0.1:7898/hook".to_string(),
-            all: false,
-        };
-        let all = Webhook {
-            url: "http://127.0.0.1:7898/hook".to_string(),
-            all: true,
-        };
+        let strict = hook(false, DEFAULT_REPEAT);
+        let all = hook(true, DEFAULT_REPEAT);
         assert!(!should_push(&strict, &[]));
         assert!(
             !should_push(&all, &[]),
