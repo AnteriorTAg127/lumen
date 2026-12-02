@@ -251,6 +251,28 @@ if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
   curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/page-actions/$BATCH_ALWAYS_AID/cancel" \
     -H 'content-type: application/json' -d '{}' >/dev/null
 
+  # 0.74.0：单条入口对齐批量的语义——页面动作 + always 强校验 400，且校验在取令牌之前。
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter" \
+    -H 'content-type: application/json' -d '{"args":{}}' >"$DATA_DIR/always-reject-202.json"
+  ALWAYS_REJECT_AID=$(json 'd["approvalId"]' <"$DATA_DIR/always-reject-202.json")
+  UNIFIED_ALWAYS=$(curl -sS -o "$DATA_DIR/unified-always.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/approvals/resolve" \
+    -H 'content-type: application/json' \
+    -d "{\"id\":\"$ALWAYS_REJECT_AID\",\"decision\":\"allow\",\"scope\":\"always\"}")
+  check "$UNIFIED_ALWAYS/$(json '"一次性" in str(d.get("error", "")) and "once" in str(d.get("error", ""))' <"$DATA_DIR/unified-always.json")" \
+    "400/True" "单条 always 且页面动作 → 400（文案说明令牌一次性、请改用 once）"
+  # 被拒的请求不能把用户的待确认动作吃掉：账本里必须还看得见这个号。
+  check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/page-actions/pending" \
+    | json "any(item.get('id') == '$ALWAYS_REJECT_AID' for item in d['items'])")" \
+    "True" "被拒的 always 没有消费令牌（账本里还在）"
+  # 同一个号改用 once 仍能裁决成功，并在裁决后从账本里消失（证明它真的被用掉了）。
+  check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/approvals/resolve" \
+    -H 'content-type: application/json' \
+    -d "{\"id\":\"$ALWAYS_REJECT_AID\",\"decision\":\"allow\",\"scope\":\"once\"}" \
+    | json 'd.get("state") == "resolved" and d.get("source") == "page"')/$(curl -fsS "${AUTH[@]}" "$BASE/plugins/page-actions/pending" \
+    | json "not any(item.get('id') == '$ALWAYS_REJECT_AID' for item in d['items'])")" \
+    "True/True" "同一令牌改用 once 裁决成功，随后从账本消失"
+
   # 会话归属：mock 回合里调 hello_greet（插件内部 host_call("log")），
   # 这些行必须记到触发它的那一轮会话上，而不是恒为 NULL。
   LOG_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
@@ -2325,6 +2347,76 @@ DOCTOR_SKIP=$("$BIN" doctor --fix --data-dir "$DEAD_DIR" 2>&1 || true)
 check "$(printf '%s' "$DOCTOR_SKIP" | grep -c '跳过（需人工确认）：sessions.preset-missing'):$(python3 -c 'import json,sqlite3,sys;print(json.loads(sqlite3.connect(sys.argv[1]).execute("SELECT meta FROM sessions WHERE id = ?", ("s_ref_smoke",)).fetchone()[0]).get("presetId"))' "$DEAD_DIR/lumen.db")" \
   "1:pres_dead00000001" "--fix 对会话引用只报告（跳过行），不改会话 meta"
 rm -rf "$DEAD_DIR"
+
+# 缺失技能清单（0.73.0 的第四件产物）：会话白名单里的名字在磁盘上找不到时，`--fix` 顺手落一份
+# `exports/skills-missing.md`。它不是一项修复：写不进去只 warn，退出码照旧看十二项检查。
+say "缺失技能清单"
+MISS_DIR=$(mktemp -d /tmp/lumen-doctor-missing-XXXXXX)
+"$BIN" doctor --json --data-dir "$MISS_DIR" >/dev/null 2>&1 || true
+# `pdf` 是真技能（`<data>/skills/<name>/SKILL.md`），它不该被算成缺失。
+mkdir -p "$MISS_DIR/skills/pdf"
+printf '%s\n' '---' 'name: pdf' '---' '正文' >"$MISS_DIR/skills/pdf/SKILL.md"
+python3 - "$MISS_DIR/lumen.db" <<'MISSMETA'
+import json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+rows = [
+    ("s_miss_smoke_1", "缺一个技能的会话", {"skills": ["pdf", "ocr"]}),
+    ("s_miss_smoke_2", "缺两个技能的会话", {"skills": ["ocr", "sheet"]}),
+]
+conn.executemany(
+    "INSERT INTO sessions(id,title,created_at,updated_at,meta) VALUES(?,?,?,?,?)",
+    [
+        (sid, title, "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z",
+         json.dumps(meta, ensure_ascii=False))
+        for sid, title, meta in rows
+    ],
+)
+conn.commit()
+MISSMETA
+MISS_MD="$MISS_DIR/exports/skills-missing.md"
+# 先试跑：`--dry-run` 只回一句「会写哪儿」，一个字节都不落盘。
+set +e
+"$BIN" doctor --fix --dry-run --json --data-dir "$MISS_DIR" >"$MISS_DIR/dry.json" 2>"$MISS_DIR/dry.err"
+DRY_STATUS=$?
+set -e
+check "$DRY_STATUS" "0" "doctor --fix --dry-run --json 退出码 0（技能缺失只是 warn）"
+check "$(test -f "$MISS_MD" && echo True || echo False)" "False" "--dry-run 不建缺失技能清单"
+check "$(grep -c '缺失技能清单：--dry-run，没有写' "$MISS_DIR/dry.err")" "1" "--dry-run 在 stderr 说明没写文件"
+check "$(json 'next(c["level"] for c in d["checks"] if c["id"] == "sessions.skill-missing")' <"$MISS_DIR/dry.json")" "warn" "两个会话缺技能是 warn"
+check "$(json '"withSkills=1" in next(c["remedy"] for c in d["checks"] if c["id"] == "sessions.skill-missing")' <"$MISS_DIR/dry.json")" "True" "JSON 里带了可照抄的 remedy（导出带正文的预设）"
+
+# 真跑：stdout 仍是那份报告（脚本可以照旧 `| jq`），清单那句走 stderr。
+set +e
+"$BIN" doctor --fix --json --data-dir "$MISS_DIR" >"$MISS_DIR/fix.json" 2>"$MISS_DIR/fix.err"
+MISS_STATUS=$?
+set -e
+check "$MISS_STATUS" "0" "doctor --fix --json 退出码 0（清单不属于退出码）"
+check "$(json 'd["checks"][0]["id"] == "data-dir" and len(d["checks"]) == 12' <"$MISS_DIR/fix.json")" "True" "--fix --json 的 stdout 仍是十二项报告（没被那行提示打断）"
+check "$(grep -c '缺失技能清单：已写入' "$MISS_DIR/fix.err")" "1" "--fix --json 把清单提示写到 stderr"
+check "$(grep -c 'exports/skills-missing.md' "$MISS_DIR/fix.err"):$(grep -c '2 个会话 · 3 个技能' "$MISS_DIR/fix.err")" "1:1" "stderr 那句点名文件与统计"
+check "$(test -f "$MISS_MD" && echo True || echo False)" "True" "--fix 建了 exports/skills-missing.md"
+check "$(grep -c '^# 缺失技能清单$' "$MISS_MD")" "1" "清单有一级标题"
+check "$(grep -c '^| 会话 | 标题 | 缺失技能 |$' "$MISS_MD")" "1" "清单是「会话 / 标题 / 缺失技能」表"
+check "$(grep -c '^| s_miss_smoke_1 | 缺一个技能的会话 | ocr |$' "$MISS_MD")" "1" "一行一个会话：id、标题、缺失技能"
+check "$(grep -c '^| s_miss_smoke_2 | 缺两个技能的会话 | ocr、sheet |$' "$MISS_MD")" "1" "同一会话的多个缺失技能并列"
+check "$(grep -c '^| s_' "$MISS_MD"):$(grep -c 'pdf' "$MISS_MD")" "2:0" "两个会话两行，还在的 pdf 不进清单"
+check "$(grep -c 'presets/{id}/export?withSkills=1' "$MISS_MD"):$(grep -c '按同名新建' "$MISS_MD")" "1:1" "末尾给两条补救路线（导出带正文 / 按同名新建）"
+# 同一天再跑一次：覆盖同一份，不堆文件、不追加行。
+"$BIN" doctor --fix --data-dir "$MISS_DIR" >/dev/null 2>&1 || true
+check "$(ls -1 "$MISS_DIR/exports" | tr -d '\n')" "skills-missing.md" "再跑一次仍然只有一份清单"
+check "$(grep -c '^| s_' "$MISS_MD")" "2" "覆盖而不是追加"
+# 人读的渲染里，`⇒` 那行就是 remedy（`→` 是 hint）。
+MISS_TEXT=$("$BIN" doctor --data-dir "$MISS_DIR" 2>&1 || true)
+check "$(printf '%s' "$MISS_TEXT" | grep -c '⇒ 两条路：①')" "1" "文本渲染把 remedy 排成 ⇒ 一行"
+# 缺口补上之后：不建新文件，也不删旧文件（删不删是人的决定）。
+mkdir -p "$MISS_DIR/skills/ocr" "$MISS_DIR/skills/sheet"
+printf '%s\n' '---' 'name: ocr' '---' '正文' >"$MISS_DIR/skills/ocr/SKILL.md"
+printf '%s\n' '---' 'name: sheet' '---' '正文' >"$MISS_DIR/skills/sheet/SKILL.md"
+CLEAN_TEXT=$("$BIN" doctor --fix --json --data-dir "$MISS_DIR" 2>"$MISS_DIR/clean.err" || true)
+check "$(grep -c '缺失技能清单' "$MISS_DIR/clean.err")" "0" "没有缺失项时不再提清单"
+check "$(printf '%s' "$CLEAN_TEXT" | json 'next(c["level"] for c in d["checks"] if c["id"] == "sessions.skill-missing")')" "ok" "补上技能后该项回到 ok"
+check "$(test -f "$MISS_MD" && echo True || echo False)" "True" "没有缺失项时不删旧清单"
+rm -rf "$MISS_DIR"
 
 # 监视模式：--watch 只打印变化。跑两轮（间隔取到下限 5 秒），首轮整表 + 一行说明，
 # 第二轮要么「无变化」一行、要么变化行——两种都算过，重点是「不再刷整表」。
