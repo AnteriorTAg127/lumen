@@ -54,6 +54,12 @@ pub struct SkillStore {
 }
 
 impl SkillStore {
+    /// 单个 `SKILL.md` 的字节上限，给调用方（预设导出/导入）复用的同一份口径。
+    ///
+    /// 不在 API 层再写一个 `256 * 1024`：两处各写一遍就会漂移，导入端放行、
+    /// 存储层拒绝，报错文案还互相对不上。
+    pub const MAX_BYTES: usize = MAX_SKILL_BYTES;
+
     /// 只记录路径，不建目录；生产上根目录是 `config.data_dir.join("skills")`。
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -155,6 +161,45 @@ impl SkillStore {
         }
         // 从磁盘回读：bytes/updated_at 以真实文件为准，也顺手复核路径约束。
         self.read(name)
+    }
+
+    /// 读 `SKILL.md` 的**原文**（不解析 frontmatter）。
+    ///
+    /// 导出「预设 + 技能」要带走原样可再导入的文件，而 `read` 只给解析后的
+    /// body 与键值表——拼不回原文（空行、引号、键顺序都丢了）。路径约束与
+    /// 大小写规则跟 `read` 完全一致。
+    pub fn read_raw(&self, name: &str) -> Result<String> {
+        Self::validate_name(name)?;
+        let path = self.file_path(name);
+        // 与 `load` 同口径：跟随符号链接判断存在性，读之前再 canonicalize 兜住逃逸。
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::not_found(format!("技能 {name}")));
+            }
+            Err(err) => return Err(Error::from(err)),
+        };
+        if !meta.is_file() {
+            return Err(Error::not_found(format!("技能 {name}")));
+        }
+        self.confine(&path)?;
+        Ok(std::fs::read_to_string(&path)?)
+    }
+
+    /// 批量读原文，按传入顺序返回 `(落地条目, 缺失/读失败的名字)`。
+    ///
+    /// 单个技能读失败只是降级（导出时记进 `skillsOmitted`），不让整次导出失败：
+    /// 技能是独立资源，一个坏目录不该带走整份配方。
+    pub fn read_raw_many(&self, names: &[String]) -> (Vec<(String, String)>, Vec<String>) {
+        let mut found = Vec::new();
+        let mut missing = Vec::new();
+        for name in names {
+            match self.read_raw(name) {
+                Ok(content) => found.push((name.clone(), content)),
+                Err(_) => missing.push(name.clone()),
+            }
+        }
+        (found, missing)
     }
 
     /// 递归删除一个技能目录；不存在时报 not_found。

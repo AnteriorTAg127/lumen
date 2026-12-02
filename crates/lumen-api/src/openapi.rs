@@ -1427,6 +1427,9 @@ pub fn document() -> Value {
                 "404": json!({"description": "资源不存在"})
             }
         });
+        // 查询参数先攒着：路径占位符是最后一并补的，这里直接写 `op["parameters"]`
+        // 会被下面的 `path_parameters` 覆盖掉。
+        let mut query_parameters: Vec<Value> = Vec::new();
         if matches!(
             (method, path),
             ("PUT", "/api/prompt-templates/{name}/release")
@@ -1821,11 +1824,24 @@ pub fn document() -> Value {
             });
         }
         // 导出：返回的是「配方」，响应头带 attachment 文件名（ASCII slug）。
+        // 默认 `/1`（只带白名单名字）；`?withSkills=1` 升到 `/2`，把技能正文一起带走。
         if matches!((method, path), ("GET", "/api/presets/{id}/export")) {
+            query_parameters.push(json!({
+                "name": "withSkills",
+                "in": "query",
+                "required": false,
+                "schema": { "type": "string", "enum": ["1", "true"] },
+                "description": "只有 `1` / `true` 生效（大小写不敏感，其余值一律当没传）：\
+                    带上技能正文时 format 为 lumen-preset/2 并多出 skills / skillsOmitted；\
+                    不带时输出与 lumen-preset/1 逐字节一致"
+            }));
             op["responses"]["200"] = json!({
-                "description": "预设配方 JSON：{format, exportedAt, preset}，不含 id/createdAt/updatedAt；\
-                                响应头 content-type: application/json; charset=utf-8、\
-                                content-disposition: attachment; filename=\"lumen-preset-<slug>.json\"",
+                "description": "预设配方 JSON：{format, exportedAt, preset}，不含 id/createdAt/updatedAt。\
+                    默认 format=lumen-preset/1、只有 preset.skills 里的名字；\
+                    withSkills=1 时 format=lumen-preset/2，额外带 skills:[{name,content}]（按 preset.skills \
+                    顺序、只含确实存在的技能）与 skillsOmitted:[name]（缺失/读失败的名字，没有则整个键省略）。\
+                    响应头 content-type: application/json; charset=utf-8、\
+                    content-disposition: attachment; filename=\"lumen-preset-<slug>.json\"",
                 "headers": {
                     "content-disposition": {
                         "schema": { "type": "string" },
@@ -1838,9 +1854,33 @@ pub fn document() -> Value {
                             "type": "object",
                             "required": ["format", "exportedAt", "preset"],
                             "properties": {
-                                "format": { "type": "string", "const": crate::routes::presets::PRESET_FORMAT },
+                                "format": {
+                                    "type": "string",
+                                    "enum": [
+                                        crate::routes::presets::PRESET_FORMAT,
+                                        crate::routes::presets::PRESET_FORMAT_V2
+                                    ],
+                                    "description": "lumen-preset/1（默认）或 lumen-preset/2（withSkills=1）"
+                                },
                                 "exportedAt": { "type": "string", "format": "date-time" },
-                                "preset": { "type": "object", "description": "不含 id / createdAt / updatedAt" }
+                                "preset": { "type": "object", "description": "不含 id / createdAt / updatedAt" },
+                                "skills": {
+                                    "type": "array",
+                                    "description": "仅 lumen-preset/2 出现；顺序与 preset.skills 一致，只收确实存在、读得出来的技能",
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["name", "content"],
+                                        "properties": {
+                                            "name": { "type": "string" },
+                                            "content": { "type": "string", "description": "SKILL.md 原文（含 frontmatter）" }
+                                        }
+                                    }
+                                },
+                                "skillsOmitted": {
+                                    "type": "array",
+                                    "description": "仅当有缺失/读失败的名字时出现：这些名字还在 preset.skills 里，但正文没带走",
+                                    "items": { "type": "string" }
+                                }
                             }
                         }
                     }
@@ -1848,6 +1888,7 @@ pub fn document() -> Value {
             });
         }
         // 导入：外部文件不可信，preset 整份重校验；format 不对 400，重名看 renameOnConflict。
+        // `/2` 额外带技能：先写技能再建预设，改名/跳过之后白名单改成实际落地的名字。
         if matches!((method, path), ("POST", "/api/presets/import")) {
             let mut inner = preset_schema();
             inner["required"] = json!(["name"]);
@@ -1861,14 +1902,40 @@ pub fn document() -> Value {
                             "properties": {
                                 "format": {
                                     "type": "string",
-                                    "const": crate::routes::presets::PRESET_FORMAT,
-                                    "description": "不匹配 400：不认识的预设格式：X（期望 lumen-preset/1）"
+                                    "enum": [
+                                        crate::routes::presets::PRESET_FORMAT,
+                                        crate::routes::presets::PRESET_FORMAT_V2
+                                    ],
+                                    "description": "只认 lumen-preset/1 与 lumen-preset/2，其余 400：\
+                                        不认识的预设格式：X（期望 lumen-preset/1 或 lumen-preset/2）。\
+                                        /1 里的 skills 不读（旧格式语义就是只搬名字）"
                                 },
                                 "preset": inner,
                                 "renameOnConflict": {
                                     "type": "boolean",
                                     "default": false,
                                     "description": "为真时重名自动改名（同 duplicate 的编号规则）；为假 409"
+                                },
+                                "skills": {
+                                    "type": "array",
+                                    "description": "lumen-preset/2 的技能正文；名字不在 preset.skills 白名单里的条目\
+                                        不落地，计入响应 skills.ignored",
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["name", "content"],
+                                        "properties": {
+                                            "name": { "type": "string", "description": "小写字母/数字/连字符/下划线，1–64 字符" },
+                                            "content": { "type": "string", "description": "SKILL.md 原文，非空且 ≤256 KiB" }
+                                        }
+                                    }
+                                },
+                                "skillConflict": {
+                                    "type": "string",
+                                    "enum": ["rename", "skip", "overwrite"],
+                                    "default": "rename",
+                                    "description": "同名技能已存在时：rename 用 名字-2…名字-21 找空位\
+                                        （20 个都占满则 409 并点名技能）；skip 保留本机的、跳过这条；\
+                                        overwrite 用包里的正文覆盖"
                                 }
                             }
                         }
@@ -1876,30 +1943,49 @@ pub fn document() -> Value {
                 }
             });
             op["responses"]["200"] = json!({
-                "description": "导入结果：renamed 表示是否因重名改了名字",
+                "description": "导入结果：renamed 表示预设是否因重名改了名字；skills 是技能落地统计。\
+                    /1 导入时 skills 恒为全 0、names 为空数组",
                 "content": {
                     "application/json": {
                         "schema": {
                             "type": "object",
-                            "required": ["preset", "notice", "renamed"],
+                            "required": ["preset", "notice", "renamed", "skills"],
                             "properties": {
                                 "preset": { "type": "object" },
                                 "notice": { "type": "string" },
-                                "renamed": { "type": "boolean" }
+                                "renamed": { "type": "boolean" },
+                                "skills": {
+                                    "type": "object",
+                                    "required": ["imported", "renamed", "skipped", "overwritten", "ignored", "names"],
+                                    "properties": {
+                                        "imported": { "type": "integer", "description": "新写入的技能数" },
+                                        "renamed": { "type": "integer", "description": "改名后写入的技能数" },
+                                        "skipped": { "type": "integer", "description": "skillConflict=skip 时保留本机、未写入的技能数" },
+                                        "overwritten": { "type": "integer", "description": "skillConflict=overwrite 覆盖写入的技能数" },
+                                        "ignored": { "type": "integer", "description": "包里有但没落地的条目数：名字不在 preset.skills 白名单里，或同名重复出现" },
+                                        "names": {
+                                            "type": "array",
+                                            "description": "预设最终引用的技能名（顺序同 preset.skills；改名/跳过后是落地后的名字）",
+                                            "items": { "type": "string" }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             });
             op["responses"]["400"] = json!({
-                "description": "format 不是 lumen-preset/1，或 preset 任一字段非法（消息里带字段名）"
+                "description": "format 不是 lumen-preset/1 或 /2、preset 任一字段非法、skillConflict 不是三个值之一，\
+                    或技能条目非法（技能名不合法 / 正文为空 / 正文 >256 KiB / 技能正文总量 >4 MiB，消息里点名是哪个技能）"
             });
             op["responses"]["409"] = json!({
-                "description": "名称已存在且 renameOnConflict 为 false"
+                "description": "名称已存在且 renameOnConflict 为 false；或 skillConflict=rename 时 名字-2…名字-21 都被占用"
             });
         }
-        // 路径占位符按 `{name}` 自动补成 path 参数，省得每条手写一遍。
-        let params = path_parameters(path);
+        // 路径占位符按 `{name}` 自动补成 path 参数，省得每条手写一遍；再拼上查询参数。
+        let mut params = path_parameters(path);
+        params.extend(query_parameters);
         if !params.is_empty() {
             op["parameters"] = Value::Array(params);
         }

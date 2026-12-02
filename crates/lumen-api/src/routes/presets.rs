@@ -12,11 +12,11 @@
 //! - 提示词模板名可能是别的机器上的灰度实验，找不到就只在 notice 里提示，不报错；
 //! - 复制/导出/导入只搬「配方」（不含 id 与时间戳），**不物化人格**——只有套用才物化。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path as FsPath;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,7 +24,7 @@ use axum::{Json, Router};
 use lumen_core::models::{AgentPreset, ApprovalMode, MemoryScope, Persona, Session};
 use lumen_core::time::now_iso;
 use lumen_core::Error;
-use lumen_store::{PresetPatch, PRESET_ALLOWED_TOOLS_MAX, PRESET_NAME_MAX_CHARS};
+use lumen_store::{PresetPatch, SkillStore, PRESET_ALLOWED_TOOLS_MAX, PRESET_NAME_MAX_CHARS};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -34,8 +34,17 @@ use crate::state::AppState;
 
 /// 导出/导入的「配方」格式标记；导入端严格比对，不匹配直接 400。
 pub(crate) const PRESET_FORMAT: &str = "lumen-preset/1";
+/// 带技能正文的格式。`/1` 只有白名单名字，跨机搬过去就是一堆「名字还在、技能没了」。
+pub(crate) const PRESET_FORMAT_V2: &str = "lumen-preset/2";
 /// 复制/改名冲突时最多试 `副本` .. `副本 20`；全被占就 409。
 const PRESET_COPY_ATTEMPTS: usize = 20;
+/// `skillConflict: "rename"` 时最多试 `名字-2` … `名字-21`（共 20 个编号）。
+const SKILL_RENAME_ATTEMPTS: usize = 20;
+/// 一份导入包携带的技能正文总量上限（4 MiB）。
+///
+/// 单文件上限是 `SkillStore::MAX_BYTES`（256 KiB），这里再压一层总量：导入是
+/// 「一个请求写一堆文件」，别让一个坏包把磁盘写满或把请求体撑爆内存。
+const PRESET_SKILLS_TOTAL_BYTES_MAX: usize = 4 * 1024 * 1024;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -104,6 +113,9 @@ pub struct ApplyPresetBody {
 
 /// 导入请求：`preset` 直接复用 [`PresetInput`]，所以 `id` / `createdAt` / `updatedAt`
 /// 以及任何未知字段都会被 serde 忽略——导入的是「配方」，不是实例。
+///
+/// `/2` 多两个顶层字段：`skills`（技能正文）与 `skillConflict`（同名技能怎么办）。
+/// `/1` 里即使出现 `skills` 也不读——旧格式的语义就是「只搬白名单名字」。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportPresetBody {
@@ -113,6 +125,76 @@ pub struct ImportPresetBody {
     pub preset: Option<PresetInput>,
     #[serde(default)]
     pub rename_on_conflict: bool,
+    #[serde(default)]
+    pub skills: Option<Vec<ImportedSkill>>,
+    #[serde(default)]
+    pub skill_conflict: Option<String>,
+}
+
+/// `lumen-preset/2` 的 `skills[]` 里的一条：名字 + `SKILL.md` 原文。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImportedSkill {
+    pub name: String,
+    /// 缺省当空串处理：正文为空一律 400，不做「尽力而为」。
+    #[serde(default)]
+    pub content: String,
+}
+
+/// 同名技能已存在时的处理策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillConflict {
+    /// 缺省：找 `名字-2` … `名字-21` 的空位。
+    Rename,
+    /// 保留本机已有的，跳过这条。
+    Skip,
+    /// 用包里的正文覆盖本机已有的。
+    Overwrite,
+}
+
+impl SkillConflict {
+    fn parse(raw: Option<&str>) -> ApiResult<Self> {
+        let raw = raw.unwrap_or_default().trim().to_ascii_lowercase();
+        match raw.as_str() {
+            "" | "rename" => Ok(Self::Rename),
+            "skip" => Ok(Self::Skip),
+            "overwrite" => Ok(Self::Overwrite),
+            other => Err(ApiError::bad_request(format!(
+                "未知的 skillConflict：{other}（可选 rename / skip / overwrite）"
+            ))),
+        }
+    }
+}
+
+/// 导入过程中各计数 + 最终落地名字，直接摊平成响应里的 `skills` 对象。
+#[derive(Debug, Default)]
+struct SkillImportTally {
+    imported: u64,
+    renamed: u64,
+    skipped: u64,
+    overwritten: u64,
+    /// 包里有、白名单里没有（或重复出现）的条目数：不落地，只报数。
+    ignored: u64,
+    names: Vec<String>,
+}
+
+impl SkillImportTally {
+    fn to_json(&self) -> Value {
+        json!({
+            "imported": self.imported,
+            "renamed": self.renamed,
+            "skipped": self.skipped,
+            "overwritten": self.overwritten,
+            "ignored": self.ignored,
+            "names": self.names,
+        })
+    }
+}
+
+/// 技能落地的计划：真正要写盘的 `(名字, 正文)` 与 `原名 → 最终名字` 的映射。
+#[derive(Debug, Default)]
+struct SkillImportPlan {
+    writes: Vec<(String, String)>,
+    landed: HashMap<String, String>,
 }
 
 fn optional_text(value: Option<String>) -> Option<String> {
@@ -1167,11 +1249,33 @@ fn download(body: String, mime: &str, filename: &str) -> Response {
     (headers, body).into_response()
 }
 
+/// 技能库句柄：与 `routes/skills.rs` 用的是同一个根目录（`<data_dir>/skills`）。
+fn skill_store(state: &AppState) -> SkillStore {
+    SkillStore::new(state.config.data_dir.join("skills"))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPresetQuery {
+    /// `1` / `true` 才算「连技能一起打包」；其余（含缺省）保持 `/1` 的输出逐字节不变。
+    #[serde(default)]
+    pub with_skills: Option<String>,
+}
+
+impl ExportPresetQuery {
+    fn wants_skills(&self) -> bool {
+        let raw = self.with_skills.as_deref().unwrap_or_default();
+        matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true")
+    }
+}
+
 async fn export_preset(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(query): Query<ExportPresetQuery>,
 ) -> ApiResult<Response> {
     let preset = state.store.get_preset(&id).await.api()?;
+    let with_skills = query.wants_skills();
     // 导出的是「配方」不是实例：id、时间戳、使用计数都属于本机这一行，跨机分享没有意义。
     // 导入端也一并不认 `useCount` / `lastUsedAt`，新行从 0 / null 起算。
     let mut recipe = serde_json::to_value(&preset).map_err(ApiError::from)?;
@@ -1182,11 +1286,31 @@ async fn export_preset(
         map.remove("useCount");
         map.remove("lastUsedAt");
     }
-    let body = json!({
-        "format": PRESET_FORMAT,
+    // 不带 withSkills 时必须与升级前逐字节一致：格式仍是 `/1`，也不多出任何键。
+    let mut body = json!({
+        "format": if with_skills { PRESET_FORMAT_V2 } else { PRESET_FORMAT },
         "exportedAt": now_iso(),
         "preset": recipe,
     });
+    if with_skills {
+        // 白名单顺序 + 只收真正读得出来的：缺失的名字进 skillsOmitted，
+        // 不让一个坏目录把整份导出变成 500。
+        let (found, omitted) = skill_store(&state).read_raw_many(&preset.skills);
+        let bundled: Vec<Value> = found
+            .into_iter()
+            .map(|(name, content)| json!({ "name": name, "content": content }))
+            .collect();
+        if let Some(map) = body.as_object_mut() {
+            map.insert("skills".to_string(), Value::Array(bundled));
+            // 没有缺失就**不出现**这个键：前端用「键存在与否」判断，而不是看空数组。
+            if !omitted.is_empty() {
+                map.insert(
+                    "skillsOmitted".to_string(),
+                    Value::Array(omitted.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
+    }
     let text = serde_json::to_string_pretty(&body).map_err(ApiError::from)?;
     Ok(download(
         text,
@@ -1195,22 +1319,162 @@ async fn export_preset(
     ))
 }
 
+/// 校验一批导入的技能条目，并排成落地顺序。
+///
+/// 返回值只含白名单（`preset.skills`）里的名字，顺序与白名单一致——这样
+/// `rename` 的编号、响应里 `names` 的顺序都是可预期的，不看包里怎么排。
+/// 校验是整包先做：任何一条非法（名字、空正文、单文件超限）都 400，不写半份。
+fn validated_skill_bundle(
+    entries: Vec<ImportedSkill>,
+    whitelist: &[String],
+    tally: &mut SkillImportTally,
+) -> ApiResult<Vec<(String, String)>> {
+    let allowed: HashSet<&str> = whitelist.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    let mut kept: Vec<(String, String)> = Vec::new();
+    let mut total = 0usize;
+    for entry in entries {
+        let name = entry.name.trim().to_string();
+        if !SkillStore::is_valid_name(&name) {
+            return Err(ApiError::bad_request(format!(
+                "技能名不合法：{name}（只允许小写字母、数字、连字符、下划线，1–64 个字符）"
+            )));
+        }
+        // 同一份包里重复出现同名条目：只认第一条，其余算「忽略」。
+        if !seen.insert(name.clone()) {
+            tally.ignored += 1;
+            continue;
+        }
+        if entry.content.trim().is_empty() {
+            return Err(ApiError::bad_request(format!("技能「{name}」的正文为空")));
+        }
+        if entry.content.len() > SkillStore::MAX_BYTES {
+            return Err(ApiError::bad_request(format!(
+                "技能「{name}」正文过大：{} 字节（单个 SKILL.md 上限 {} 字节）",
+                entry.content.len(),
+                SkillStore::MAX_BYTES
+            )));
+        }
+        // 包里多出来的条目照常校验（外部文件不可信），只是不落地、只计数。
+        if !allowed.contains(name.as_str()) {
+            tally.ignored += 1;
+            continue;
+        }
+        total += entry.content.len();
+        if total > PRESET_SKILLS_TOTAL_BYTES_MAX {
+            return Err(ApiError::bad_request(format!(
+                "技能正文总字节超过 4 MiB（加上「{name}」后 {total} 字节）"
+            )));
+        }
+        kept.push((name, entry.content));
+    }
+    kept.sort_by_key(|(name, _)| {
+        whitelist
+            .iter()
+            .position(|item| item == name)
+            .unwrap_or(usize::MAX)
+    });
+    Ok(kept)
+}
+
+/// `名字-2` … `名字-21` 里找第一个既合法又没被占用的名字。
+fn free_skill_name(taken: &HashSet<String>, base: &str) -> Option<String> {
+    for nth in 2..=SKILL_RENAME_ATTEMPTS + 1 {
+        let suffix = format!("-{nth}");
+        // 名字上限 64 字符：原名填满时截短词干，让后缀总能放进去。
+        let room = 64usize.saturating_sub(suffix.chars().count());
+        let stem: String = base.chars().take(room).collect();
+        let candidate = format!("{stem}{suffix}");
+        if SkillStore::is_valid_name(&candidate) && !taken.contains(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 算清楚每条技能最终落到哪个名字；真正写盘留给调用方（先计划、后落盘）。
+fn plan_skill_writes(
+    bundle: Vec<(String, String)>,
+    existing: &mut HashSet<String>,
+    mode: SkillConflict,
+    tally: &mut SkillImportTally,
+) -> ApiResult<SkillImportPlan> {
+    let mut plan = SkillImportPlan::default();
+    for (name, content) in bundle {
+        if !existing.contains(&name) {
+            existing.insert(name.clone());
+            tally.imported += 1;
+            plan.landed.insert(name.clone(), name.clone());
+            plan.writes.push((name, content));
+            continue;
+        }
+        match mode {
+            SkillConflict::Rename => {
+                let Some(candidate) = free_skill_name(existing, &name) else {
+                    return Err(ApiError::conflict(format!(
+                        "技能「{name}」改名失败：`{name}-2` … `{name}-{}` 都被占用",
+                        SKILL_RENAME_ATTEMPTS + 1
+                    )));
+                };
+                existing.insert(candidate.clone());
+                tally.renamed += 1;
+                plan.landed.insert(name, candidate.clone());
+                plan.writes.push((candidate, content));
+            }
+            SkillConflict::Skip => {
+                tally.skipped += 1;
+                plan.landed.insert(name.clone(), name);
+            }
+            SkillConflict::Overwrite => {
+                tally.overwritten += 1;
+                plan.landed.insert(name.clone(), name.clone());
+                plan.writes.push((name, content));
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// 导入结果的统一出口：`renamed` / `notice` 与技能计数一起给，前端不必分叉。
+fn import_payload(saved: &AgentPreset, base: &str, tally: &SkillImportTally) -> Value {
+    let renamed = saved.name != base;
+    let notice = if renamed {
+        format!("原名「{base}」已存在，已导入为「{}」", saved.name)
+    } else {
+        format!("已导入「{}」", saved.name)
+    };
+    json!({
+        "preset": saved,
+        "notice": notice,
+        "renamed": renamed,
+        "skills": tally.to_json(),
+    })
+}
+
 async fn import_preset(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ImportPresetBody>,
 ) -> ApiResult<Json<Value>> {
-    let format = body.format.unwrap_or_default();
-    if format != PRESET_FORMAT {
+    let ImportPresetBody {
+        format,
+        preset: maybe_preset,
+        rename_on_conflict,
+        skills: bundle_entries,
+        skill_conflict,
+    } = body;
+    let format = format.unwrap_or_default();
+    let is_v2 = format == PRESET_FORMAT_V2;
+    if format != PRESET_FORMAT && !is_v2 {
         let shown = if format.trim().is_empty() {
             "<缺失>".to_string()
         } else {
             format
         };
         return Err(ApiError::bad_request(format!(
-            "不认识的预设格式：{shown}（期望 {PRESET_FORMAT}）"
+            "不认识的预设格式：{shown}（期望 {PRESET_FORMAT} 或 {PRESET_FORMAT_V2}）"
         )));
     }
-    let Some(input) = body.preset else {
+    let Some(input) = maybe_preset else {
         return Err(ApiError::bad_request("缺少 preset 对象"));
     };
     // 缺 name 与空 name 走同一条校验，400 文案一致（「预设名不能为空」）。
@@ -1220,45 +1484,69 @@ async fn import_preset(
     let mut preset = AgentPreset::new(name);
     apply_input(&mut preset, input)?;
     let base = preset.name.clone();
+    let mode = SkillConflict::parse(skill_conflict.as_deref())?;
+    let mut tally = SkillImportTally::default();
 
-    if state
-        .store
-        .preset_name_taken(&preset.name, None)
-        .await
+    // `/1` 从不带正文：即使文件里塞了 `skills` 也不读——旧格式的语义就是只搬名字。
+    let entries = if is_v2 {
+        bundle_entries.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let bundle = validated_skill_bundle(entries, &preset.skills, &mut tally)?;
+    let store = skill_store(&state);
+    let mut existing: HashSet<String> = store
+        .list()
         .api()?
+        .into_iter()
+        .map(|item| item.name)
+        .collect();
+    let plan = plan_skill_writes(bundle, &mut existing, mode, &mut tally)?;
+
+    // 撞名且不许改名：在**写技能之前**就 409，别为一次注定失败的导入留下技能。
+    if !rename_on_conflict
+        && state
+            .store
+            .preset_name_taken(&preset.name, None)
+            .await
+            .api()?
     {
-        if !body.rename_on_conflict {
-            return Err(ApiError::conflict(format!(
-                "预设名「{}」已存在",
-                preset.name
-            )));
+        return Err(ApiError::conflict(format!(
+            "预设名「{}」已存在",
+            preset.name
+        )));
+    }
+
+    // 先写技能、再建预设。预设建失败时**不回滚**技能：技能是幂等的独立资源
+    // （同一个包再导一次就好），为一次失败的导入删掉用户原有的技能更糟。
+    for (skill_name, content) in &plan.writes {
+        store.save(skill_name, content).api()?;
+    }
+    // 改名/跳过之后白名单要跟着改，否则导入完立刻就是 doctor 的 sessions.skill-missing。
+    let mut remapped: Vec<String> = Vec::with_capacity(preset.skills.len());
+    for original in &preset.skills {
+        let landed = plan
+            .landed
+            .get(original)
+            .cloned()
+            .unwrap_or_else(|| original.clone());
+        if !remapped.contains(&landed) {
+            remapped.push(landed);
         }
-        let saved = create_renamed_copy(&state, &preset, &base).await?;
-        let notice = format!("原名「{base}」已存在，已导入为「{}」", saved.name);
-        return Ok(Json(json!({
-            "preset": saved,
-            "notice": notice,
-            "renamed": true,
-        })));
+    }
+    preset.skills = remapped;
+    // `/1` 恒给空 names：前端不必为兼容新旧格式分叉。
+    if is_v2 {
+        tally.names = preset.skills.clone();
     }
 
     // 查重与写入之间的并发窗口由存储层 409 兜底：允许改名时顺延编号重试。
     let saved = match state.store.create_preset(preset.clone()).await {
         Ok(saved) => saved,
-        Err(Error::Conflict(_)) if body.rename_on_conflict => {
+        Err(Error::Conflict(_)) if rename_on_conflict => {
             create_renamed_copy(&state, &preset, &base).await?
         }
         Err(err) => return Err(err.into()),
     };
-    let renamed = saved.name != base;
-    let notice = if renamed {
-        format!("原名「{base}」已存在，已导入为「{}」", saved.name)
-    } else {
-        format!("已导入「{}」", saved.name)
-    };
-    Ok(Json(json!({
-        "preset": saved,
-        "notice": notice,
-        "renamed": renamed,
-    })))
+    Ok(Json(import_payload(&saved, &base, &tally)))
 }

@@ -303,13 +303,28 @@ fn openapi_documents_preset_lifecycle() {
     assert_eq!(duplicate_required, vec!["preset", "notice"]);
     assert!(duplicate["responses"]["409"].is_object());
 
-    // 导出：format 固定、带 content-disposition、preset 是配方而非实例。
+    // 导出：format 是两种配方格式之一（默认 /1，withSkills=1 时 /2）、带 content-disposition、
+    // preset 是配方而非实例。
     let export = &paths["/api/presets/{id}/export"]["get"];
-    assert_eq!(
-        export["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["format"]
-            ["const"],
-        "lumen-preset/1"
+    let export_formats: Vec<_> = export["responses"]["200"]["content"]["application/json"]
+        ["schema"]["properties"]["format"]["enum"]
+        .as_array()
+        .expect("export 200 应声明 format enum")
+        .iter()
+        .map(|value| value.as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(export_formats, vec!["lumen-preset/1", "lumen-preset/2"]);
+    // withSkills 是这条路由上唯一的查询参数，和路径参数 {id} 一起进 parameters。
+    let export_params = export["parameters"].as_array().expect("export 应声明参数");
+    assert!(
+        export_params
+            .iter()
+            .any(|param| param["name"] == "withSkills" && param["in"] == "query"),
+        "export 要声明 withSkills 查询参数：{export_params:?}"
     );
+    assert!(export_params
+        .iter()
+        .any(|param| param["name"] == "id" && param["in"] == "path"));
     assert!(export["responses"]["200"]["headers"]["content-disposition"].is_object());
     let export_schema =
         &export["responses"]["200"]["content"]["application/json"]["schema"]["properties"];
@@ -324,10 +339,25 @@ fn openapi_documents_preset_lifecycle() {
         import_schema["required"],
         serde_json::json!(["format", "preset"])
     );
+    let import_formats: Vec<_> = import_schema["properties"]["format"]["enum"]
+        .as_array()
+        .expect("import 请求体应声明 format enum")
+        .iter()
+        .map(|value| value.as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(import_formats, vec!["lumen-preset/1", "lumen-preset/2"]);
+    // 0.73.0：/2 的技能正文与同名冲突策略。
+    let bundle_skills = &import_schema["properties"]["skills"];
     assert_eq!(
-        import_schema["properties"]["format"]["const"],
-        "lumen-preset/1"
+        bundle_skills["items"]["required"],
+        serde_json::json!(["name", "content"])
     );
+    let skill_conflict = &import_schema["properties"]["skillConflict"];
+    assert_eq!(
+        skill_conflict["enum"],
+        serde_json::json!(["rename", "skip", "overwrite"])
+    );
+    assert_eq!(skill_conflict["default"], "rename");
     assert_eq!(
         import_schema["properties"]["preset"]["required"],
         serde_json::json!(["name"])
@@ -353,7 +383,29 @@ fn openapi_documents_preset_lifecycle() {
         .iter()
         .map(|value| value.as_str().unwrap_or_default())
         .collect();
-    assert_eq!(import_required, vec!["preset", "notice", "renamed"]);
+    assert_eq!(
+        import_required,
+        vec!["preset", "notice", "renamed", "skills"]
+    );
+    // 导入结果里的技能统计对 /1、/2 都给，前端不必分叉。
+    let import_skill_stats = import["responses"]["200"]["content"]["application/json"]["schema"]
+        ["properties"]["skills"]["required"]
+        .as_array()
+        .expect("import 200 应声明 skills.required")
+        .iter()
+        .map(|value| value.as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        import_skill_stats,
+        vec![
+            "imported",
+            "renamed",
+            "skipped",
+            "overwritten",
+            "ignored",
+            "names"
+        ]
+    );
     assert!(import["responses"]["400"].is_object());
     assert!(import["responses"]["409"].is_object());
 }
