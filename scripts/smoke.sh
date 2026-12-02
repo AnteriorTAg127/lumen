@@ -1526,6 +1526,72 @@ CODE=$(curl -s -o "$DATA_DIR/404.json" -w '%{http_code}' "${AUTH[@]}" "$BASE/nop
 check "$CODE" "404" "未知接口返回 404"
 grep -q '"code":"not_found"' "$DATA_DIR/404.json" && ok "404 是 JSON 错误体" || bad "404 不是 JSON 错误体"
 
+# ---------- 会话预设 ----------
+say "会话预设"
+PRESET_PROV=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/providers" -H 'content-type: application/json' \
+  -d '{"name":"预设演示提供商","kind":"open_ai","models":[{"id":"preset-demo-1","displayName":"Preset Demo 1"}]}' | json 'd["id"]')
+[[ "$PRESET_PROV" == prov_* ]] && ok "建临时提供商 $PRESET_PROV" || bad "临时提供商创建失败：$PRESET_PROV"
+
+P2=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/presets" -H 'content-type: application/json' \
+  -d '{"name":"快速问答","temperature":0.2,"maxTokens":2048}' | json 'd["preset"]["id"]')
+P1_BODY=$(printf '{"name":"深度研究","providerId":"%s","modelId":"preset-demo-1","allowedTools":["read_file","write_file"],"promptTemplate":"research-v3"}' "$PRESET_PROV")
+P1_RESP=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/presets" -H 'content-type: application/json' -d "$P1_BODY")
+P1=$(echo "$P1_RESP" | json 'd["preset"]["id"]')
+[[ "$P1" == pres_* && "$P2" == pres_* ]] && ok "建两条预设（$P1 / $P2）" || bad "预设创建失败：$P1 / $P2"
+# 模板名来自灰度实验，本机不认识也照存，只在 notice 里提示一句。
+check "$(echo "$P1_RESP" | json 'd["notice"].startswith("已保存「深度研究」") and "未知" in d["notice"]')" \
+  "True" "未知提示词模板只提示、不报错"
+
+LIST=$(curl -fsS "${AUTH[@]}" "$BASE/presets")
+check "$(echo "$LIST" | json 'd["count"] == 2 and [p["name"] for p in d["items"]] == ["快速问答","深度研究"]')" \
+  "True" "GET /presets 按 name 升序且 count 正确"
+check "$(echo "$LIST" | json '0 < d["items"][0]["temperature"] < 1')" "True" "列表保留各自采样参数"
+
+CODE=$(curl -s -o "$DATA_DIR/preset-dup.json" -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/presets" \
+  -H 'content-type: application/json' -d '{"name":"  快速问答  "}')
+check "$CODE" "409" "重名预设（trim 后同名）返回 409"
+grep -q '"code":"conflict"' "$DATA_DIR/preset-dup.json" && ok "409 带 code:conflict" || bad "409 缺 code:conflict"
+
+# 改名：旧名不再指向它，但按 id 仍能读到新名字（“旧 id 验仍在”）。
+RENAMED=$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/presets/$P1" -H 'content-type: application/json' \
+  -d '{"name":"深度研究v2"}' | json 'd["preset"]["name"]')
+check "$RENAMED" "深度研究v2" "PATCH 改名"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/presets/$P1" | json 'd["name"]')" "深度研究v2" "改名后按旧 id 仍读得到（新名字）"
+
+# 套用到会话：物化人格 + 会话指针 + provider/model 落地。
+PSID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"预设落地"}' | json 'd["id"]')
+PROV_BEFORE=$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$PSID" | json 'd.get("providerId")')
+APPLIED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$PSID/preset" -H 'content-type: application/json' \
+  -d "{\"presetId\":\"$P1\"}")
+check "$(echo "$APPLIED" | json 'd["session"]["personaId"] == d["persona"]["id"] and d["persona"]["id"].startswith("preset:pres_")')" \
+  "True" "套用后会话指向物化人格"
+check "$(echo "$APPLIED" | json 'd["persona"]["name"] == "预设 · 深度研究v2"')" "True" "物化人格名「预设 · 深度研究v2」"
+check "$(echo "$APPLIED" | json 'd["persona"]["allowedTools"] == ["read_file","write_file"]')" "True" "工具白名单落到人格上"
+AFTER_PROV=$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$PSID" | json 'd["providerId"]')
+[[ "$AFTER_PROV" == "$PRESET_PROV" && "$AFTER_PROV" != "$PROV_BEFORE" ]] \
+  && ok "provider_id 变了：$PROV_BEFORE → $AFTER_PROV" || bad "provider_id 未变：$PROV_BEFORE → $AFTER_PROV"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$PSID" | json 'd["modelId"]')" "preset-demo-1" "model_id 来自预设"
+check "$(echo "$APPLIED" | json 'd["notice"].startswith("已套用「深度研究v2」") and "模型 preset-demo-1" in d["notice"]')" \
+  "True" "notice 说清改了哪几项"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$PSID" | json 'd["meta"].get("presetId")')" "$P1" "会话 meta 记下 presetId"
+
+# 再套一次同一条预设：人格原地刷新，不新增人格。
+PERSONA_COUNT=$(curl -fsS "${AUTH[@]}" "$BASE/personas" | json 'sum(1 for p in d if p["id"].startswith("preset:"))')
+curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$PSID/preset" -H 'content-type: application/json' \
+  -d "{\"presetId\":\"$P1\"}" >/dev/null
+check "$(curl -fsS "${AUTH[@]}" "$BASE/personas" | json 'sum(1 for p in d if p["id"].startswith("preset:"))')" \
+  "$PERSONA_COUNT" "重复套用只刷新人格、不新增"
+
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$P2" >/dev/null && ok "删除预设 $P2" || bad "删除预设失败"
+CODE=$(curl -s -o "$DATA_DIR/preset-gone.json" -w '%{http_code}' "${AUTH[@]}" "$BASE/presets/$P2")
+check "$CODE" "404" "删除后 GET 预设 404"
+grep -q '"code":"not_found"' "$DATA_DIR/preset-gone.json" && ok "404 是 JSON not_found" || bad "404 缺 not_found"
+
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/sessions/$PSID" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$P1" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/providers/$PRESET_PROV" >/dev/null
+
 # ---------- 插件市场定期检查（默认关闭；只出建议、不装、不落库） ----------
 say "插件市场定期检查：只出建议"
 LAST=$(curl -fsS "${AUTH[@]}" "$BASE/plugins/market/upgrade-plan/last")

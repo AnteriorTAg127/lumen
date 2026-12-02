@@ -921,6 +921,93 @@ pub const DEFAULT_PERSONA_PROMPT: &str = "你是 Lumen，一个可靠、直接�
 - 你有长期记忆：遇到值得记住的偏好、事实、决定时，用 memory_save 保存。";
 
 // ---------------------------------------------------------------------------
+// 会话预设（Agent Preset）
+// ---------------------------------------------------------------------------
+
+/// 可复用的「会话起点」：人格 + 模型 + 工具白名单 + 提示词模板 + 工作区。
+///
+/// 与 [`Persona`] 的关系见 `docs/features/agent-presets.md`：预设本身不参与回合
+/// 组装，套用时会**物化**成 `id = "preset:<preset_id>"` 的人格记录，agent 侧只读人格。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPreset {
+    /// `pres_` + 16 个 hex 字符（8 字节）。
+    pub id: String,
+    /// 去空白后 1..=40 个字符，全局唯一（大小写不折叠）。
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    pub temperature: f64,
+    pub top_p: f64,
+    pub max_tokens: u32,
+    pub approval: ApprovalMode,
+    /// 空 = 不限制（与 [`Persona`] 语义一致）。
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub memory_scope: MemoryScope,
+    #[serde(default)]
+    pub time_awareness: bool,
+    #[serde(default)]
+    pub auto_compact: bool,
+    #[serde(default)]
+    pub prompt_template: Option<String>,
+    #[serde(default)]
+    pub workspace_dir: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl AgentPreset {
+    /// `pres_` + 16 hex（8 字节随机数）——够短、够稳，方便前端当 key 用。
+    pub fn new_id() -> String {
+        let uuid = ids::new_id();
+        format!("pres_{}", &uuid[..16])
+    }
+
+    /// 空预设：名称由调用方补，其余字段与新建人设的默认值一致。
+    pub fn new(name: impl Into<String>) -> Self {
+        let now = now_iso();
+        Self {
+            id: Self::new_id(),
+            name: name.into(),
+            description: None,
+            system_prompt: String::new(),
+            provider_id: None,
+            model_id: None,
+            temperature: 0.7,
+            top_p: 1.0,
+            max_tokens: 4096,
+            approval: ApprovalMode::Ask,
+            allowed_tools: Vec::new(),
+            memory_scope: MemoryScope::Session,
+            time_awareness: true,
+            auto_compact: true,
+            prompt_template: None,
+            workspace_dir: None,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    /// 套用预设时物化人格用的固定 ID：一个预设对应一条人格，重复套用即刷新。
+    pub fn persona_id(&self) -> String {
+        format!("preset:{}", self.id)
+    }
+
+    /// 物化人格的展示名。
+    pub fn persona_name(&self) -> String {
+        format!("预设 · {}", self.name)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 上下文块（billion-context 风格）
 // ---------------------------------------------------------------------------
 

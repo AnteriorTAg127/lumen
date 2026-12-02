@@ -10,6 +10,7 @@ pub mod audit;
 pub mod db;
 mod migrate_v10;
 mod migrate_v11;
+mod migrate_v12;
 mod migrate_v2;
 mod migrate_v3;
 mod migrate_v4;
@@ -35,6 +36,7 @@ mod plugin_grants;
 pub mod plugin_logs;
 pub mod plugin_stats;
 mod plugins;
+mod presets;
 mod prompt_templates;
 mod providers;
 mod routing;
@@ -67,6 +69,9 @@ pub use plugin_logs::{
 };
 pub use plugin_stats::{
     DailyStats, PLUGIN_STATS_KEEP_DAYS_MAX, PLUGIN_STATS_QUERY_DAYS_MAX, PLUGIN_STATS_RETAIN_DAYS,
+};
+pub use presets::{
+    normalize_preset_name, PresetPatch, PRESET_ALLOWED_TOOLS_MAX, PRESET_NAME_MAX_CHARS,
 };
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use sessions::{auto_title, SessionFilter};

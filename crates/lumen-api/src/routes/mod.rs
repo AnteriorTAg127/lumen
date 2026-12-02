@@ -19,6 +19,7 @@ pub mod plugin_hook_log;
 pub mod plugin_stats;
 pub mod plugin_stats_history;
 pub mod plugins;
+pub mod presets;
 pub mod providers;
 pub mod remote;
 pub mod search;
@@ -48,6 +49,7 @@ pub fn protected_router() -> Router<Arc<AppState>> {
         .merge(doctor::router())
         .merge(providers::router())
         .merge(personas::router())
+        .merge(presets::router())
         .merge(sessions::router())
         .merge(chat::router())
         .merge(context::router())

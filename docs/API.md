@@ -414,6 +414,102 @@
 ```
 
 
+### 会话预设（Agent Presets）
+
+预设是一次「保存下来的会话起点」：人格文本 + 采样参数 + 模型 + 工具白名单 + 提示词模板名 + 工作区。
+它不参与回合组装——套用时被**物化**成一条普通人格（`id` 恒为 `preset:<presetId>`），会话只是换了个 `persona_id`。
+路由实现见 `crates/lumen-api/src/routes/presets.rs`。
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/presets` | 列出预设，按 `name` 升序 | — | `{items: AgentPreset[], count}` | — |
+| `POST /api/presets` | 新建预设 | `PresetInput` | `{preset, notice}` | 400 `bad_request`；409 `conflict`：名称已存在 |
+| `GET /api/presets/{id}` | 单条预设 | — | `AgentPreset` | 404 `not_found` |
+| `PATCH /api/presets/{id}` | 局部更新（只传要改的字段） | `PresetInput` | `{preset, notice}` | 400 `bad_request`；404 `not_found`；409 `conflict` |
+| `DELETE /api/presets/{id}` | 删除预设 | — | `{ok, deleted}` | 404 `not_found` |
+| `POST /api/sessions/{id}/preset` | 把预设套用到会话 | `{presetId}` | `{session, persona, notice}` | 400 `bad_request`：`presetId` 为空；404 `not_found`：预设或会话不存在 |
+
+`PresetInput`（= `AgentPreset` 去掉 `id` / `createdAt` / `updatedAt`）：
+
+| 字段 | 类型 | 必填 | 创建默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `name` | string | POST 是 | — | 去首尾空白后 1..=40 **字符**，全局唯一（大小写不折叠） |
+| `description` | string | 否 | null | 空白视为清空（PATCH） |
+| `systemPrompt` | string | 否 | `""` | 去尾部空白，可传空串 |
+| `providerId` / `modelId` | string | 否 | null | 空白视为清空；套用时为空**不动**会话原值 |
+| `temperature` / `topP` | number | 否 | 0.7 / 1 | 越界直接 400，**不裁剪** |
+| `maxTokens` | 无符号整数 | 否 | 4096 | 越界 400，不裁剪 |
+| `approval` | string | 否 | `ask` | `auto` / `ask` / `read_only`；其它非空值 400 |
+| `allowedTools` | string[] | 否 | `[]` | 逐项 trim、去空、去重（保序），最多 64 项；空 = 不限制 |
+| `memoryScope` | string | 否 | `session` | `off` / `session` / `global`；其它值 400 |
+| `timeAwareness` / `autoCompact` | boolean | 否 | true | 时间感知 / 自动折叠 |
+| `promptTemplate` | string | 否 | null | 模板名；**本机不认识也不报错**，只在 `notice` 里提示（模板是灰度实验，名字可能来自别的机器） |
+| `workspaceDir` | string | 否 | null | 必须是绝对路径，否则 400；套用时为空不动会话原值 |
+
+**套用规则**（`POST /api/sessions/{id}/preset`）：
+
+1. 以 `persona_id = "preset:<presetId>"` **物化或刷新**一条人格：已存在就按预设字段覆盖并刷新 `updatedAt`，不存在就新建（`name` 为 `预设 · <预设名>`）。人格是回合组装唯一读取的地方，所以预设只需要写成人格。
+2. 会话上写 `personaId`；`providerId` / `modelId` / `workspaceDir` 只在预设非空时覆盖——**空字段不清空会话原值**。
+3. 会话 `meta` 记 `presetId`、`presetAppliedAt`（RFC3339），有模板时再记 `promptTemplate`，前端可据此显示「来自哪个预设」。
+4. `notice` 只列出**真正变了**的项，例如 `已套用「深度研究」：人设、模型 preset-demo-1、工具白名单 3 个`；什么都没变则为 `已套用「X」：配置无变化`。
+5. 预设或会话任一不存在 → 404。重复套用同一条预设只会刷新同一条人格，不新增。
+
+**预设列表**
+
+```json
+{
+  "items": [
+    {
+      "id": "pres_a0c8bb3d9db54e95",
+      "name": "深度研究",
+      "description": null,
+      "systemPrompt": "你是一个严谨的研究助手。",
+      "providerId": "prov_mock",
+      "modelId": "preset-demo-1",
+      "temperature": 0.7,
+      "topP": 1.0,
+      "maxTokens": 4096,
+      "approval": "ask",
+      "allowedTools": ["read_file", "write_file"],
+      "memoryScope": "session",
+      "timeAwareness": true,
+      "autoCompact": true,
+      "promptTemplate": null,
+      "workspaceDir": null,
+      "createdAt": "2026-12-02T07:28:14.649Z",
+      "updatedAt": "2026-12-02T07:28:14.649Z"
+    }
+  ],
+  "count": 1
+}
+```
+
+**新建 / 更新预设**
+
+```json
+{
+  "preset": { "id": "pres_a0c8bb3d9db54e95", "name": "深度研究" },
+  "notice": "已保存「深度研究」"
+}
+```
+
+**套用到会话**
+
+```json
+{
+  "session": {
+    "id": "s_c26651a632594130bcd2b63d9c9bad99",
+    "personaId": "preset:pres_a0c8bb3d9db54e95",
+    "providerId": "prov_mock",
+    "modelId": "preset-demo-1",
+    "meta": { "presetId": "pres_a0c8bb3d9db54e95", "presetAppliedAt": "2026-12-02T07:28:16.201Z" }
+  },
+  "persona": { "id": "preset:pres_a0c8bb3d9db54e95", "name": "预设 · 深度研究" },
+  "notice": "已套用「深度研究」：人设、模型 preset-demo-1、工具白名单 2 个"
+}
+```
+
+
 ### Sessions、todos、export
 
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |

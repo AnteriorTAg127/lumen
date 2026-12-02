@@ -382,6 +382,17 @@ pub fn routes() -> Vec<Route> {
             "设为默认人设",
             false,
         ),
+        ("GET", "/api/presets", "presets", "列出会话预设", false),
+        ("POST", "/api/presets", "presets", "新建会话预设", false),
+        ("GET", "/api/presets/{id}", "presets", "查看会话预设", false),
+        ("PATCH", "/api/presets/{id}", "presets", "更新会话预设", false),
+        (
+            "DELETE",
+            "/api/presets/{id}",
+            "presets",
+            "删除会话预设",
+            false,
+        ),
         ("GET", "/api/sessions", "sessions", "会话列表", false),
         ("POST", "/api/sessions", "sessions", "新建会话", false),
         ("GET", "/api/sessions/{id}", "sessions", "会话详情", false),
@@ -398,6 +409,13 @@ pub fn routes() -> Vec<Route> {
             "/api/sessions/{id}/fork",
             "sessions",
             "分叉会话",
+            false,
+        ),
+        (
+            "POST",
+            "/api/sessions/{id}/preset",
+            "sessions",
+            "把预设套用到会话",
             false,
         ),
         (
@@ -1243,6 +1261,64 @@ fn path_parameters(path: &str) -> Vec<Value> {
         .collect()
 }
 
+/// 预设请求体 schema（POST 与 PATCH 共用；PATCH 靠“字段缺省即不改”实现局部更新）。
+fn preset_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40,
+                "description": "去首尾空白后 1..=40 个字符（按字符计），全局唯一，大小写不折叠"
+            },
+            "description": { "type": ["string", "null"] },
+            "systemPrompt": { "type": "string", "description": "缺省空串；套用时原样写进物化人格" },
+            "providerId": { "type": ["string", "null"] },
+            "modelId": { "type": ["string", "null"] },
+            "temperature": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 2,
+                "default": 0.7,
+                "description": "越界 400，不做 clamp"
+            },
+            "topP": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 1.0,
+                "description": "越界 400，不做 clamp"
+            },
+            "maxTokens": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 200000,
+                "default": 4096,
+                "description": "越界 400，不做 clamp"
+            },
+            "approval": { "type": "string", "enum": ["auto", "ask", "read_only"], "default": "ask" },
+            "allowedTools": {
+                "type": "array",
+                "maxItems": 64,
+                "items": { "type": "string" },
+                "description": "逐项 trim、去空、去重；空数组 = 不限制工具（与人设语义一致）"
+            },
+            "memoryScope": { "type": "string", "enum": ["off", "session", "global"], "default": "session" },
+            "timeAwareness": { "type": "boolean", "default": true },
+            "autoCompact": { "type": "boolean", "default": true },
+            "promptTemplate": {
+                "type": ["string", "null"],
+                "description": "提示词模板名；本机不认识也照存，只在 notice 里提示"
+            },
+            "workspaceDir": {
+                "type": ["string", "null"],
+                "description": "必须是绝对路径，否则 400；套用时写进会话，空值不动会话原值"
+            }
+        }
+    })
+}
+
 pub fn document() -> Value {
     let mut paths: Map<String, Value> = Map::new();
     for (method, path, tag, summary, sse) in routes() {
@@ -1365,6 +1441,62 @@ pub fn document() -> Value {
             if let Some(responses) = op["responses"].as_object_mut() {
                 responses.remove("404");
             }
+        }
+        // 会话预设：可选字段多，把字段名与取值约束一次写全，前端不用回头翻 docs。
+        if matches!(
+            (method, path),
+            ("POST", "/api/presets") | ("PATCH", "/api/presets/{id}")
+        ) {
+            let mut schema = preset_schema();
+            if method == "POST" {
+                schema["required"] = json!(["name"]);
+            }
+            op["requestBody"] = json!({
+                "required": method == "POST",
+                "content": { "application/json": { "schema": schema } }
+            });
+            op["responses"]["409"] = json!({
+                "description": "预设名冲突：name 已被另一条预设占用（trim 后比较，大小写不折叠）"
+            });
+        }
+        // 套用预设是唯一会同时动人格与会话的路由：响应里把两部分都回给前端。
+        if matches!((method, path), ("POST", "/api/sessions/{id}/preset")) {
+            op["requestBody"] = json!({
+                "required": true,
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["presetId"],
+                            "properties": {
+                                "presetId": {
+                                    "type": "string",
+                                    "description": "预设 id（pres_ 开头）；不存在返回 404"
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            op["responses"]["200"] = json!({
+                "description": "套用结果：session 为新状态，persona 为物化的人格（id 恒为 preset:<presetId>）",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["session", "persona", "notice"],
+                            "properties": {
+                                "session": { "type": "object" },
+                                "persona": { "type": "object" },
+                                "notice": {
+                                    "type": "string",
+                                    "description": "说明真正改了哪几项，例如「已套用「深度研究」：人设、模型 x、工具白名单 3 个」"
+                                }
+                            }
+                        }
+                    }
+                }
+            });
         }
         // 路径占位符按 `{name}` 自动补成 path 参数，省得每条手写一遍。
         let params = path_parameters(path);

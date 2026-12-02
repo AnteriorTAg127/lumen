@@ -83,13 +83,20 @@ async fn openapi_lists_every_route() {
     // `paths.len()` 是路径条数（一个路径可挂多个方法），对账看的是后者。
     assert_eq!(
         operation_count(paths),
-        222,
+        228,
         "openapi 的 method×path 条数与实际路由不一致（新增/删除端点后同步改这个数字）"
     );
-    assert_eq!(paths.len(), 182, "路径条数与实际路由去重后的路径数不一致");
+    assert_eq!(paths.len(), 185, "路径条数与实际路由去重后的路径数不一致");
 
     // 0.20.0 补登记的几条：插件页桥、冲突裁决、插件状态、出网探针。
     let documented = [
+        // 0.66.0：会话预设（预设 CRUD + 套用到会话）。
+        ("/api/presets", "get"),
+        ("/api/presets", "post"),
+        ("/api/presets/{id}", "get"),
+        ("/api/presets/{id}", "patch"),
+        ("/api/presets/{id}", "delete"),
+        ("/api/sessions/{id}/preset", "post"),
         // 0.35.0：审批日志导出（CSV 带 BOM，超 5000 条置 x-lumen-truncated）。
         ("/api/audit/export", "get"),
         // 0.58.0：市场定期检查的上次结论（只读快照）。
@@ -172,4 +179,33 @@ async fn openapi_documents_conflict_verdicts() {
             "{path} 应声明 409"
         );
     }
+}
+
+#[tokio::test]
+async fn openapi_documents_presets() {
+    let document = fetch_document().await;
+    let paths = paths(&document);
+
+    // 预设名唯一：新建与改名都可能 409，文档里必须声明。
+    for (path, method) in [("/api/presets", "post"), ("/api/presets/{id}", "patch")] {
+        assert!(
+            paths[path][method]["responses"]["409"].is_object(),
+            "{method} {path} 应声明 409"
+        );
+    }
+
+    // 套用接口的必要入参与响应三段式（session / persona / notice）。
+    let apply = &paths["/api/sessions/{id}/preset"]["post"];
+    assert_eq!(
+        apply["requestBody"]["content"]["application/json"]["schema"]["required"][0],
+        "presetId"
+    );
+    assert!(
+        apply["responses"]["200"]["content"]["application/json"]["schema"]["required"]
+            .as_array()
+            .is_some_and(|required| required.iter().any(|value| value == "notice"))
+    );
+
+    // 预设列表按 name 升序的语义写在描述里，避免前端自己排。
+    assert!(paths["/api/presets"]["get"]["summary"].is_string());
 }
