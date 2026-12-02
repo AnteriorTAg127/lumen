@@ -6142,6 +6142,97 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     },
   },
   {
+    // 预设用量：用过几次是「被真正套用过」的历史事实。这里先用 API 造两套全新预设：
+    // 页面上两行都写「还没被套用过」；套用其中一套再刷新，同一行变成「用过 1 次」且排到最前。
+    // 用 API 套用而不是点按钮：套用本身已由别的组覆盖，这里要的只是那条计数事实。
+    key: 'settings-preset-usage',
+    path: '/settings?tab=presets',
+    title: '设置页 · 会话预设用量',
+    expression: `(() => {
+      const text = document.body.innerText.replace(/\\s+/g, ' ');
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      add('.settings-preset-list 存在', !!document.querySelector('.settings-preset-list'));
+      add('正文含「预设列表」', text.includes('预设列表'));
+      const usages = [...document.querySelectorAll('[data-preset-usage]')].map(node => node.textContent.trim());
+      add('至少两行「还没被套用过」', usages.filter(text => text === '还没被套用过').length >= 2, JSON.stringify(usages));
+      return { checks };
+    })()`,
+    before: async ({ base }) => {
+      const stamp = Date.now().toString(36);
+      const name = `E2E 用量 ${stamp}`;
+      const created = [];
+      for (const label of [`${name} 甲`, `${name} 乙`]) {
+        const response = await fetch(`${base}/api/presets`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            name: label, systemPrompt: '用量测试用，回答一句话。', temperature: 0.5, topP: 1,
+            maxTokens: 1024, approval: 'ask', allowedTools: [], skills: [], memoryScope: 'session',
+            timeAwareness: true, autoCompact: true,
+          }),
+        });
+        const body = await response.json().catch(() => null);
+        if (body && body.preset) created.push({ id: body.preset.id, name: body.preset.name });
+      }
+      const sessionResponse = await fetch(`${base}/api/sessions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: `用量会话 ${stamp}` }),
+      });
+      const session = await sessionResponse.json().catch(() => null);
+      return { base, created, sessionId: session && session.id ? String(session.id) : '' };
+    },
+    after: async ({ cdp, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const textOf = async id => evaluate(cdp,
+        `(() => { const n = document.querySelector('[data-preset-usage="' + ${JSON.stringify(id)} + '"]'); return n ? n.textContent.trim() : null; })()`);
+      const idle = [];
+      for (const row of seed.created) idle.push(await textOf(row.id));
+      add('新建的预设都写「还没被套用过」',
+        idle.length === 2 && idle.every(text => text === '还没被套用过'),
+        JSON.stringify(idle));
+
+      const applied = await fetch(`${seed.base}/api/sessions/${seed.sessionId}/preset`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ presetId: seed.created[0].id }),
+      }).then(async response => ({ ok: response.ok, status: response.status, body: await response.json().catch(() => null) }));
+      add('API 套用一次成功', applied.ok, applied.ok ? `useCount=${(applied.body && applied.body.preset && applied.body.preset.useCount) ?? '?'}` : `HTTP ${applied.status}`);
+
+      // 刷新再看：计数由后端给出，前端只是把它写出来。
+      await cdp.send('Page.navigate', { url: `${seed.base}/settings?tab=presets` });
+      let used = null;
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        used = await textOf(seed.created[0].id);
+        if (used && used.startsWith('用过 1 次')) break;
+        await sleep(150);
+      }
+      await sleep(300);
+      const stillIdle = await textOf(seed.created[1].id);
+      add('套用过的预设写「用过 1 次」并带最近时间', /^用过 1 次 · 最近 /.test(used || ''), String(used));
+      add('没被套用的那套仍是「还没被套用过」', stillIdle === '还没被套用过', String(stillIdle));
+      // 顺序是契约的一部分：管理表按名字排，套用一次不重排（重排会把正在点的行挪走）。
+      const order = await evaluate(cdp, `(() => ({
+        ids: Array.from(document.querySelectorAll('.settings-preset')).map(row => row.getAttribute('data-preset-id')),
+        names: Array.from(document.querySelectorAll('.settings-preset strong')).map(node => node.textContent.trim()),
+      }))()`);
+      const names = Array.isArray(order && order.names) ? order.names : [];
+      // SQLite 的 `ORDER BY name` 是字节序（UTF-8），等价于码点序；`sort()` 默认就是码点序。
+      const sortedNames = [...names].sort();
+      add('列表顺序不随用量重排（按名字）', names.length > 1 && names.join('|') === sortedNames.join('|'),
+        names.join(' / '));
+
+      // 收尾：删掉这两套预设，别在真库里留 E2E 痕迹（会话也一并删）。
+      for (const row of seed.created) {
+        await fetch(`${seed.base}/api/presets/${encodeURIComponent(row.id)}`, { method: 'DELETE' }).catch(() => {});
+      }
+      if (seed.sessionId) await fetch(`${seed.base}/api/sessions/${seed.sessionId}`, { method: 'DELETE' }).catch(() => {});
+      return checks;
+    },
+  },
+  {
     // 撤销上次套用：用 API 建一条「创建时就套用预设」的会话（后端在这一步写下 meta.presetUndo），
     // 进页面点「撤销上次套用」→ 徽标与 meta 一起回退、按钮自己消失、notice 落到 toast。
     // 这条路刻意不走 UI 套用：UI 套用已由别的组覆盖，这里要的是「一步可逆」的证据。

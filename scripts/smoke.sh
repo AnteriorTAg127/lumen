@@ -1595,8 +1595,10 @@ check "$(echo "$P1_RESP" | json 'd["notice"].startswith("已保存「深度研�
   "True" "未知提示词模板只提示、不报错"
 
 LIST=$(curl -fsS "${AUTH[@]}" "$BASE/presets")
-check "$(echo "$LIST" | json 'd["count"] == 2 and [p["name"] for p in d["items"]] == ["快速问答","深度研究"]')" \
-  "True" "GET /presets 按 name 升序且 count 正确"
+# 排序改成「用过的在前、各自按最近使用」，两条都还没套用过，这里只对账集合与计数初值；
+# 排序本身由后面的 useCount 断言与单元测试覆盖。
+check "$(echo "$LIST" | json 'd["count"] == 2 and sorted(p["name"] for p in d["items"]) == ["快速问答","深度研究"] and all(p["useCount"] == 0 and p["lastUsedAt"] is None for p in d["items"])')" \
+  "True" "GET /presets count 正确且新预设 useCount=0 / lastUsedAt=null"
 check "$(echo "$LIST" | json '0 < d["items"][0]["temperature"] < 1')" "True" "列表保留各自采样参数"
 
 CODE=$(curl -s -o "$DATA_DIR/preset-dup.json" -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/presets" \
@@ -1636,6 +1638,9 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$PSID" | json 'd["modelId"]')" "
 check "$(echo "$APPLIED" | json 'd["notice"].startswith("已套用「深度研究v2」") and "模型 preset-demo-1" in d["notice"]')" \
   "True" "notice 说清改了哪几项"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$PSID" | json 'd["meta"].get("presetId")')" "$P1" "会话 meta 记下 presetId"
+# 使用计数：真正落库的套用才 +1，并回填最近使用时间。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/presets/$P1" | json 'd["useCount"] == 1 and isinstance(d["lastUsedAt"], str) and d["lastUsedAt"].endswith("Z")')" \
+  "True" "套用一次后 useCount=1 且 lastUsedAt 非空"
 
 # 再套一次同一条预设：人格原地刷新，不新增人格。
 PERSONA_COUNT=$(curl -fsS "${AUTH[@]}" "$BASE/personas" | json 'sum(1 for p in d if p["id"].startswith("preset:"))')
@@ -1643,6 +1648,13 @@ curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$PSID/preset" -H 'content-type: a
   -d "{\"presetId\":\"$P1\"}" >/dev/null
 check "$(curl -fsS "${AUTH[@]}" "$BASE/personas" | json 'sum(1 for p in d if p["id"].startswith("preset:"))')" \
   "$PERSONA_COUNT" "重复套用只刷新人格、不新增"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/presets/$P1" | json 'd["useCount"]')" "2" "再套一次 useCount=2"
+
+# 计数只记「真正落库的套用」：预览不增、撤销也不回退（计数是历史事实，不是会话状态）。
+curl -fsS "${AUTH[@]}" "$BASE/sessions/$PSID/preset/$P1/preview" >"$DATA_DIR/preset-count-preview.json"
+curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$PSID/preset/undo" >/dev/null
+check "$(curl -fsS "${AUTH[@]}" "$BASE/presets/$P1" | json 'd["useCount"]')/$(cat "$DATA_DIR/preset-count-preview.json" | json 'd["notice"].startswith("将套用")')" \
+  "2/True" "预览与撤销都不增计数（撤销后仍是 2）"
 
 # --- 生命周期 1：新建会话时直接套用（与上面走同一段 apply_preset_to_session）---
 NEWSID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
@@ -2257,6 +2269,31 @@ set +e
 REMOTE_FIX_STATUS=$?
 set -e
 check "$REMOTE_FIX_STATUS" "2" "CLI doctor --remote 与 --fix 互斥（退出码 2）"
+
+# 会话引用体检（0.73.0）：会话的 meta.presetId / meta.skills 指向已经不存在的东西时，doctor 只报告不动手。
+say "会话引用体检"
+check "$("$BIN" doctor --json --data-dir "$DATA_DIR" 2>/dev/null | json 'all(any(c["id"] == i and c["fixable"] is False for c in d["checks"]) for i in ("sessions.preset-missing", "sessions.skill-missing"))')" \
+  "True" "CLI doctor --json 带两项会话引用体检且都标 fixable:false"
+# 临时库：一条会话写着已经删掉的预设（pres_dead…），预设名只存在会话侧的 meta.presetName。
+DEAD_DIR=$(mktemp -d /tmp/lumen-doctor-refs-XXXXXX)
+"$BIN" doctor --json --data-dir "$DEAD_DIR" >/dev/null 2>&1 || true
+python3 - "$DEAD_DIR/lumen.db" <<'DEADMETA'
+import json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute(
+    "INSERT INTO sessions(id,title,created_at,updated_at,meta) VALUES(?,?,?,?,?)",
+    ("s_ref_smoke", "引用了删掉的预设", "2026-12-01T00:00:00Z", "2026-12-01T00:00:00Z",
+     json.dumps({"presetId": "pres_dead00000001", "presetName": "深度研究"}, ensure_ascii=False)),
+)
+conn.commit()
+DEADMETA
+check "$("$BIN" doctor --json --data-dir "$DEAD_DIR" 2>/dev/null | json 'next(c["level"] for c in d["checks"] if c["id"] == "sessions.preset-missing") + ":" + str("深度研究" in next(c["detail"] for c in d["checks"] if c["id"] == "sessions.preset-missing"))')" \
+  "warn:True" "悬空 presetId 报 warn，detail 用会话侧的预设名聚合"
+# --fix 只打一行「跳过（需人工确认）」，会话表一个字节都不动。
+DOCTOR_SKIP=$("$BIN" doctor --fix --data-dir "$DEAD_DIR" 2>&1 || true)
+check "$(printf '%s' "$DOCTOR_SKIP" | grep -c '跳过（需人工确认）：sessions.preset-missing'):$(python3 -c 'import json,sqlite3,sys;print(json.loads(sqlite3.connect(sys.argv[1]).execute("SELECT meta FROM sessions WHERE id = ?", ("s_ref_smoke",)).fetchone()[0]).get("presetId"))' "$DEAD_DIR/lumen.db")" \
+  "1:pres_dead00000001" "--fix 对会话引用只报告（跳过行），不改会话 meta"
+rm -rf "$DEAD_DIR"
 
 # 监视模式：--watch 只打印变化。跑两轮（间隔取到下限 5 秒），首轮整表 + 一行说明，
 # 第二轮要么「无变化」一行、要么变化行——两种都算过，重点是「不再刷整表」。
