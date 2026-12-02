@@ -191,7 +191,7 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M60 | 0.52.0 | 待确认收件箱 `GET /api/approvals/inbox`（工具审批 + 插件页面动作统一形状、`detail` 脱敏、GET 只读不动过期项），审计页顶部「待确认」卡（允许 / 拒绝直接打各自的 resolve 端点）；插件崩溃记录补 `op` 与 `argsPreview`（脱敏、按字符截 200）；e2e 窄屏从「看得见」升级到「点得通」（知识库弹窗 / 导出菜单 / 轨迹切换，**34 页 309 项**）；修导出菜单在 390 宽下左溢出的真 bug（`≤620px` 改左对齐并夹宽）并给菜单补「点空白 / Escape 收起」 |
 | M61 | 0.53.0 | 待确认的**唯一裁决入口** `POST /api/approvals/resolve`（按 `pa_` 前缀分流页面动作与工具审批，200/400/404/410 四种状态，过期留 5 分钟墓碑）；工具审批补 TTL（默认 600 秒、`LUMEN_APPROVAL_TTL_SECS` 可改，过期项不进收件箱但裁决回 410）；收件箱两类的 `expiresAt`/`remainingMs` 都有值，前端倒计时按秒递减、过期行灰化禁用；`scripts/smoke.sh` 363 项、e2e 34 页 311 项 |
 | M62 | 0.54.0 | `v0.54.0-q31` | 自动升级策略（patch/minor 建议 + 计划预览 + dryRun）、收件箱按来源过滤、插件详情与轨迹页窄屏真交互 |
-| M63 | 0.55.0 | `v0.55.0-r32` | 待确认只留一个读入口（旧端点带 deprecated）、`lumen doctor` 十项体检 |
+| M63 | 0.55.0 | `v0.55.0-r32` | 待确认只留一个读入口（旧端点带 deprecated）、`lumen doctor` 十项体检（现为十二项） |
 | M64 | 0.56.0 | `v0.56.0-s33` | 删除旧 `GET /api/approvals`（读只留收件箱）、`lumen doctor --fix` 三件安全动作 |
 | M65 | 0.57.0 | `v0.57.0-t34` | 审批队列事件优先（SSE 供内容、10 秒轮询只补 id、空闲不发请求） |
 | M66 | 0.58.0 | `v0.58.0-u35` | 插件日志级别/时间过滤与游标翻页、市场定期检查（只出建议）、崩溃记录带调用栈 |
@@ -233,3 +233,4 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | [agent-presets.md](agent-presets.md) | 会话预设：把模型 / 人设 / 工具白名单存成一套，套到任意会话 |
 | [plugin-management.md](plugin-management.md) | `/plugins` 页、运行时台账、备份与报告 |
 | [approval-ledger.md](approval-ledger.md) | 审批账本 v9、`/api/audit`、`/audit` 页、`lumen audit`、待确认收件箱 |
+| `lumen doctor`（无独立页，见 [API.md](../API.md) 的「体检（Doctor）」） | 十二项检查、`--fix` 三件安全动作 + 缺失技能清单、`--remote`、`--watch` 去抖、`--webhook` 推送 |
