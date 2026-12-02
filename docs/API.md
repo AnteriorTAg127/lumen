@@ -584,6 +584,7 @@ content-disposition: attachment; filename="lumen-preset-<slug>.json"
 | `presetId` | string | 否 | 无 | **仅新建**：建会话后立刻套用该预设，等价于再调一次 `POST /api/sessions/{id}/preset`；显式 `providerId`/`modelId`/`workspaceDir` 优先，预设只兜底空字段 |
 | `archived` | boolean | 否 | PATCH 保留 | 仅 PATCH；写响应 `status: archived/active` |
 | `pinned` | boolean | 否 | PATCH 保留 | 仅 PATCH；新建为 false |
+| `skills` | string[] | 否 | 不写该键 | **仅 PATCH**：技能白名单，逐项 trim、去空、去重（保序），最多 32 项，每项须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`，否则 400 `bad_request`（`技能名不合法：…`）。非空写进 `meta.skills`；`[]` 表示不限并**移除该键**；字段缺省保持原值。与预设套用写的是同一个 `meta.skills`，后写覆盖先写 |
 | `uptoSeq` | integer | 否 | 全部 | `ForkBody`；复制到该 seq，含该消息 |
 | `items` | `TodoItemInput[]` | 否 | `[]` | `TodosBody`；省略即清空，不是增量合并 |
 | `items[].content` | string | 否 | `""` | 去空白；空项丢弃 |

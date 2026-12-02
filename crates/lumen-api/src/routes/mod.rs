@@ -26,6 +26,7 @@ pub mod search;
 pub mod sessions;
 pub mod settings;
 pub mod skills;
+pub(crate) mod skills_support;
 pub mod stats;
 pub mod sync;
 pub mod teams;

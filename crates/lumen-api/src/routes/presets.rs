@@ -24,13 +24,12 @@ use axum::{Json, Router};
 use lumen_core::models::{AgentPreset, ApprovalMode, MemoryScope, Persona, Session};
 use lumen_core::time::now_iso;
 use lumen_core::Error;
-use lumen_store::{
-    PresetPatch, SkillStore, PRESET_ALLOWED_TOOLS_MAX, PRESET_NAME_MAX_CHARS, PRESET_SKILLS_MAX,
-};
+use lumen_store::{PresetPatch, PRESET_ALLOWED_TOOLS_MAX, PRESET_NAME_MAX_CHARS};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{ApiError, ApiResult, IntoApi};
+use crate::routes::skills_support::validated_skills;
 use crate::state::AppState;
 
 /// 导出/导入的「配方」格式标记；导入端严格比对，不匹配直接 400。
@@ -144,35 +143,6 @@ fn validated_tools(tools: Vec<String>) -> ApiResult<Vec<String>> {
     if out.len() > PRESET_ALLOWED_TOOLS_MAX {
         return Err(ApiError::bad_request(format!(
             "allowedTools 最多 {PRESET_ALLOWED_TOOLS_MAX} 项（当前 {} 项）",
-            out.len()
-        )));
-    }
-    Ok(out)
-}
-
-/// 技能白名单：逐项 trim、丢空、去重（保序），最多 32 项；名字规则与
-/// `lumen_store::SkillStore` 完全一致（`^[a-z0-9][a-z0-9_-]{0,63}$`）。
-///
-/// 白名单里允许出现**当前不存在**的技能名：它只影响过滤，不影响预设落库
-/// （技能是磁盘上的目录，可能稍后才建出来）。
-fn validated_skills(skills: Vec<String>) -> ApiResult<Vec<String>> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for skill in skills {
-        let skill = skill.trim().to_string();
-        if skill.is_empty() || !seen.insert(skill.clone()) {
-            continue;
-        }
-        if !SkillStore::is_valid_name(&skill) {
-            return Err(ApiError::bad_request(format!(
-                "技能名不合法：{skill}（只允许小写字母、数字、连字符、下划线，最长 64）"
-            )));
-        }
-        out.push(skill);
-    }
-    if out.len() > PRESET_SKILLS_MAX {
-        return Err(ApiError::bad_request(format!(
-            "skills 最多 {PRESET_SKILLS_MAX} 项（当前 {} 项）",
             out.len()
         )));
     }
@@ -794,37 +764,4 @@ async fn import_preset(
         "notice": notice,
         "renamed": renamed,
     })))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validated_skills_dedupes_keeps_order_and_rejects_bad_names() {
-        let ok = validated_skills(vec![
-            "beta-two".into(),
-            " alpha-one ".into(),
-            "beta-two".into(),
-            "".into(),
-        ])
-        .expect("合法白名单");
-        assert_eq!(ok, vec!["beta-two", "alpha-one"]);
-
-        let err = validated_skills(vec!["one".into(), "Bad-Name".into()]).expect_err("非法技能名");
-        assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
-        assert_eq!(err.code(), "bad_request");
-        assert!(
-            err.message().contains("技能名不合法：Bad-Name"),
-            "{}",
-            err.message()
-        );
-    }
-
-    #[test]
-    fn validated_skills_caps_at_32() {
-        let names: Vec<String> = (0..33).map(|index| format!("skill-{index}")).collect();
-        let err = validated_skills(names).expect_err("超过上限");
-        assert!(err.message().contains("最多 32 项"), "{}", err.message());
-    }
 }

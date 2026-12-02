@@ -93,6 +93,10 @@ pub struct UpdateSessionBody {
     /// 路由模式：`fixed` 或 `auto`（写入 `session.meta.routing`）。
     #[serde(default)]
     pub routing_mode: Option<String>,
+    /// 技能白名单（写入 `session.meta.skills`）：非空 = 只允许这些技能，
+    /// 空数组 = 不限制并**移除该键**；字段缺省则保持原值。
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -302,6 +306,11 @@ async fn update_session(
                 serde_json::Value::String(parsed.as_str().to_string()),
             );
         }
+    }
+    if let Some(skills) = body.skills {
+        // 预设与 PATCH 共用同一份校验（trim / 丢空 / 去重 / 名字规则 / 上限）。
+        let skills = crate::routes::skills_support::validated_skills(skills)?;
+        crate::routes::skills_support::write_session_skills(&mut session, &skills)?;
     }
     if let Some(dir) = body.workspace_dir {
         let workspace = util::resolve_workspace(&state.config, Some(dir.as_str()))?;

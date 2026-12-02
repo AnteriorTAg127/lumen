@@ -1677,6 +1677,19 @@ curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$SPSID/preset" -H 'content-type: 
   -d "{\"presetId\":\"$SP\"}" >/dev/null
 check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$SPSID" | json '"skills" not in d["meta"]')" \
   "True" "skills 改空后重新套用：meta 移除 skills（不限）"
+# 会话自己也能设白名单：与预设写同一个 meta.skills，后写覆盖先写。
+check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/sessions/$SPSID" -H 'content-type: application/json' \
+  -d '{"skills":["alpha-one"]}' | json 'd["meta"]["skills"]')" "['alpha-one']" \
+  "PATCH 会话 skills：写进 meta.skills"
+curl -fsS "${AUTH[@]}" -X PATCH "$BASE/sessions/$SPSID" -H 'content-type: application/json' \
+  -d '{"skills":[]}' >/dev/null
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$SPSID" | json '"skills" not in d["meta"]')" \
+  "True" "PATCH 会话 skills:[]：meta 移除 skills 键（不限）"
+CODE=$(curl -s -o "$DATA_DIR/session-skills-bad.json" -w '%{http_code}' "${AUTH[@]}" \
+  -X PATCH "$BASE/sessions/$SPSID" -H 'content-type: application/json' -d '{"skills":["Bad-Name"]}')
+check "$CODE" "400" "PATCH 会话 skills 非法名返回 400"
+grep -q '技能名不合法' "$DATA_DIR/session-skills-bad.json" && ok "400 文案含「技能名不合法」" \
+  || bad "400 文案不对：$(cat "$DATA_DIR/session-skills-bad.json")"
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/sessions/$SPSID" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/presets/$SP" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/alpha-one" >/dev/null

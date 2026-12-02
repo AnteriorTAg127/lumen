@@ -1553,6 +1553,61 @@ pub fn document() -> Value {
                 "description": "Session（与不带 presetId 时形状相同；套用产生的 notice 不进响应）"
             });
         }
+        // 会话 PATCH：除常规字段外，`skills` 让会话自己设技能白名单——与预设写的
+        // 是同一个 `meta.skills`，只是不走预设；后写的一方覆盖先写的。
+        if matches!((method, path), ("PATCH", "/api/sessions/{id}")) {
+            op["requestBody"] = json!({
+                "required": false,
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "title": {
+                                    "type": ["string", "null"],
+                                    "description": "空白不改；超过 120 字符截到前 120 个字符"
+                                },
+                                "personaId": { "type": ["string", "null"], "description": "空白不改" },
+                                "providerId": { "type": ["string", "null"], "description": "空白不改" },
+                                "modelId": { "type": ["string", "null"], "description": "空白不改" },
+                                "systemPromptOverride": {
+                                    "type": ["string", "null"],
+                                    "description": "空串清除，null 不改"
+                                },
+                                "archived": { "type": ["boolean", "null"], "description": "写 status: archived/active" },
+                                "pinned": { "type": ["boolean", "null"] },
+                                "workspaceDir": {
+                                    "type": ["string", "null"],
+                                    "description": "相对启动根解析；空串重置到根"
+                                },
+                                "routingMode": {
+                                    "type": ["string", "null"],
+                                    "enum": ["fixed", "auto", ""],
+                                    "description": "写 meta.routing；空白移除该键"
+                                },
+                                "skills": {
+                                    "type": "array",
+                                    "maxItems": 32,
+                                    "items": {
+                                        "type": "string",
+                                        "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                                    },
+                                    "description": concat!(
+                                        "技能白名单：逐项 trim、去空、去重（保序），最多 32 项；",
+                                        "每项须匹配 ^[a-z0-9][a-z0-9_-]{0,63}$，否则 400（技能名不合法）。",
+                                        "非空写进会话 meta.skills；空数组 [] = 不限制，并**移除 meta.skills 键**；",
+                                        "字段缺省则保持原值。与预设套用写的是同一个键，后写覆盖先写"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            op["responses"]["500"] = json!({
+                "description": "会话 meta 不是对象（数据损坏）"
+            });
+        }
         // 复制：名字按「副本 / 副本 2 …」顺延，试到 20 个仍被占才 409；不物化人格。
         if matches!((method, path), ("POST", "/api/presets/{id}/duplicate")) {
             op["responses"]["200"] = json!({
