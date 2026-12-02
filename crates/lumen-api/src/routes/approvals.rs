@@ -13,7 +13,13 @@
 //! - 未知 id → 404 `{error, code:"not_found"}`；
 //! - 已过期 → 410 `{error, code:"gone"}`；
 //! - 非法 decision / scope → 400。
+//!
+//! 0.66.0 加了 `POST /api/approvals/resolve-batch`：逐条复用同一段 [`resolve_one`]，
+//! **永远 200**，单条失败折进 `results[].{code,error}` 与 `summary.byCode`。
+//! 只有「整批都不成立」的请求才 4xx：ids 为空 / 超过 200 条 / note 配 allow /
+//! scope=always 且含页面动作（页面动作令牌一次性，不可批量始终允许）。
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -42,8 +48,13 @@ pub fn router() -> Router<Arc<AppState>> {
         // 静态段先注册：axum 0.8 的 matchit 静态段优先，`/approvals/resolve` 与
         // `/approvals/{id}` 可以共存；顺序仍然照「静态在前」写，免得后来人担心。
         .route("/approvals/resolve", post(resolve_unified))
+        // 批量裁决：逐条复用 `resolve_one`，单条失败只进 results，不把整批变成 4xx/5xx。
+        .route("/approvals/resolve-batch", post(resolve_batch))
         .route("/approvals/{id}", post(resolve_approval))
 }
+
+/// 批量入口一次最多接多少条 id。前端每页 50 行，200 是留了合并几页的余量。
+const MAX_BATCH_IDS: usize = 200;
 
 /// 裁决方向（统一词表：`allow` / `deny`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +113,59 @@ impl UnifiedError {
                 .into_response(),
         }
     }
+
+    /// 批量入口用：把单条失败折成 `(code, error)`，而不是一个 HTTP 响应。
+    ///
+    /// 口径与单条入口一致：未知 id → `not_found`，过期 → `gone`，
+    /// 其余按 [`ApiError`] 的状态码分（400 → `bad_request`，别的都算 `internal`）。
+    fn batch_parts(self) -> (FailureCode, String) {
+        match self {
+            UnifiedError::Unknown(message) => (FailureCode::NotFound, message),
+            UnifiedError::Gone => (
+                FailureCode::Gone,
+                "这条待确认已经过期，请让发起方重试".to_string(),
+            ),
+            UnifiedError::Api(err) => {
+                let code = match err.status() {
+                    StatusCode::BAD_REQUEST => FailureCode::BadRequest,
+                    StatusCode::NOT_FOUND => FailureCode::NotFound,
+                    StatusCode::GONE => FailureCode::Gone,
+                    _ => FailureCode::Internal,
+                };
+                (code, err.message())
+            }
+        }
+    }
+}
+
+/// 批量响应里单条失败的分类码（`summary.byCode` 的四个桶）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureCode {
+    NotFound,
+    Gone,
+    BadRequest,
+    Internal,
+}
+
+impl FailureCode {
+    fn slug(self) -> &'static str {
+        match self {
+            FailureCode::NotFound => "not_found",
+            FailureCode::Gone => "gone",
+            FailureCode::BadRequest => "bad_request",
+            FailureCode::Internal => "internal",
+        }
+    }
+
+    /// `byCode` 里的下标，固定四个桶的顺序。
+    fn index(self) -> usize {
+        match self {
+            FailureCode::NotFound => 0,
+            FailureCode::Gone => 1,
+            FailureCode::BadRequest => 2,
+            FailureCode::Internal => 3,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -126,6 +190,22 @@ pub struct ResolveBody {
     pub scope: Option<String>,
 }
 
+/// `POST /api/approvals/resolve-batch` 的请求体。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveBatchBody {
+    /// 待裁决的 id 列表：非空、≤ [`MAX_BATCH_IDS`]，重复的按第一次出现处理。
+    #[serde(default)]
+    pub ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub decision: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// 只对 `pa_` 页面动作的 deny 有意义：作为撤回理由透传给 `PageDecision::Deny`。
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 /// `POST /api/approvals/resolve`：两个来源的唯一裁决入口。
 async fn resolve_unified(
     State(state): State<Arc<AppState>>,
@@ -136,7 +216,7 @@ async fn resolve_unified(
     let decision = parse_decision(&raw)?;
     let scope = parse_scope(body.scope.as_deref())?;
 
-    match resolve_one(&state, &id, decision, scope).await {
+    match resolve_one(&state, &id, decision, scope, None).await {
         Ok(resolved) => Ok(Json(json!({
             "id": resolved.id,
             "source": resolved.source,
@@ -146,6 +226,108 @@ async fn resolve_unified(
         .into_response()),
         Err(err) => Ok(err.respond()),
     }
+}
+
+/// `POST /api/approvals/resolve-batch`：一次裁决多条，逐条给结果。
+///
+/// 与单条入口的关系：每一条都走**同一段** [`resolve_one`]，语义完全一致；
+/// 差别只在这里把单条失败折进 `results[].code` / `summary.byCode`，HTTP 状态固定 200——
+/// 「第 3 条已经过期」不该把同批另外 49 条的成功一起吞掉，前端要按行合并结果。
+async fn resolve_batch(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ResolveBatchBody>,
+) -> ApiResult<Response> {
+    let raw_ids = body.ids.unwrap_or_default();
+    if raw_ids.is_empty() {
+        return Err(ApiError::bad_request("ids 不能为空"));
+    }
+    if raw_ids.len() > MAX_BATCH_IDS {
+        return Err(ApiError::bad_request(format!(
+            "一次最多 {MAX_BATCH_IDS} 条（收到 {} 条）",
+            raw_ids.len()
+        )));
+    }
+
+    let raw = util::required(body.decision.as_deref(), "decision")?;
+    let decision = parse_decision(&raw)?;
+    let scope = parse_scope(body.scope.as_deref())?;
+    let note = util::non_empty(body.note);
+
+    // 去重但保序：同一行被点两次不该产生两条结果，前端仍按请求顺序合并。
+    let mut seen = HashSet::new();
+    let mut ids: Vec<String> = Vec::with_capacity(raw_ids.len());
+    for id in raw_ids {
+        if seen.insert(id.clone()) {
+            ids.push(id);
+        }
+    }
+
+    if note.is_some() && decision == Decision::Allow {
+        return Err(ApiError::bad_request(
+            "note 只用于 deny（拒绝时填撤回理由）",
+        ));
+    }
+    // 页面动作的令牌是一次性的：批量入口直接拒绝这个组合，而不是静默降级成 once。
+    // 单条 `POST /api/approvals/resolve` 的行为不变（那里仍按 once 处理 + warn）。
+    if scope == Scope::Always && ids.iter().any(|id| is_page_action_id(id)) {
+        return Err(ApiError::bad_request(
+            "页面动作的令牌是一次性的，不能批量始终允许；请分成两批或改用 once",
+        ));
+    }
+
+    let mut results: Vec<serde_json::Value> = Vec::with_capacity(ids.len());
+    let mut by_code = [0usize; 4];
+    let mut ok_count = 0usize;
+    for id in &ids {
+        if id.trim().is_empty() {
+            by_code[FailureCode::BadRequest.index()] += 1;
+            results.push(json!({
+                "id": id,
+                "ok": false,
+                "code": FailureCode::BadRequest.slug(),
+                "error": "id 不能为空",
+            }));
+            continue;
+        }
+        match resolve_one(&state, id, decision, scope, note.as_deref()).await {
+            Ok(resolved) => {
+                ok_count += 1;
+                results.push(json!({
+                    "id": resolved.id,
+                    "ok": true,
+                    "source": resolved.source,
+                    "decision": resolved.decision,
+                }));
+            }
+            Err(err) => {
+                let (code, message) = err.batch_parts();
+                by_code[code.index()] += 1;
+                results.push(json!({
+                    "id": id,
+                    "ok": false,
+                    "code": code.slug(),
+                    "error": message,
+                }));
+            }
+        }
+    }
+
+    let total = results.len();
+    Ok(Json(json!({
+        "results": results,
+        "summary": {
+            "total": total,
+            "ok": ok_count,
+            "failed": total - ok_count,
+            "byCode": {
+                "not_found": by_code[FailureCode::NotFound.index()],
+                "gone": by_code[FailureCode::Gone.index()],
+                "bad_request": by_code[FailureCode::BadRequest.index()],
+                "internal": by_code[FailureCode::Internal.index()],
+            },
+        },
+    }))
+    .into_response())
 }
 
 /// 旧端点 `POST /api/approvals/{id}`：保留，内部同样落到 [`resolve_one`]。
@@ -162,7 +344,7 @@ async fn resolve_approval(
         ApprovalDecision::Approve => (Decision::Allow, Scope::Once),
     };
 
-    match resolve_one(&state, &id, direction, scope).await {
+    match resolve_one(&state, &id, direction, scope, None).await {
         Ok(resolved) => Ok(Json(json!({
             "ok": true,
             "resolved": true,
@@ -181,11 +363,15 @@ async fn resolve_approval(
 /// - `pa_` 前缀 → 页面动作：allow 把一次性令牌换成执行，deny 作废令牌并写 deny 审计；
 /// - 其它 → 工具审批：走 [`lumen_agent::approvals::ApprovalHub::resolve_outcome`]，
 ///   `always` 记进会话级「始终允许」。
+///
+/// `note` 只喂给页面动作的 deny（作为撤回理由写审计）；工具审批忽略，传 `None` 与
+/// 0.66.0 之前的行为逐字一致。
 async fn resolve_one(
     state: &Arc<AppState>,
     id: &str,
     decision: Decision,
     scope: Scope,
+    note: Option<&str>,
 ) -> Result<Resolved, UnifiedError> {
     if is_page_action_id(id) {
         if scope == Scope::Always {
@@ -195,7 +381,7 @@ async fn resolve_one(
         }
         let page_decision = match decision {
             Decision::Allow => PageDecision::Allow,
-            Decision::Deny => PageDecision::Deny { cancel_note: None },
+            Decision::Deny => PageDecision::Deny { cancel_note: note },
         };
         return match resolve_page_action(state, id, page_decision, None, PageOrigin::Unified).await
         {

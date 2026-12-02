@@ -1041,6 +1041,13 @@ pub fn routes() -> Vec<Route> {
             false,
         ),
         (
+            "POST",
+            "/api/approvals/resolve-batch",
+            "approvals",
+            "批量裁决：逐条返回结果，单条失败不影响整批（固定 200，页面动作不支持批量 always）",
+            false,
+        ),
+        (
             "GET",
             "/api/audit",
             "approvals",
@@ -1261,6 +1268,103 @@ pub fn document() -> Value {
                 | ("POST", "/api/sync/conflicts/{id}/apply")
         ) {
             op["responses"]["409"] = json!({"description": "状态冲突"});
+        }
+        // 批量裁决：HTTP 整体 200，逐条结果自带 ok / code。这里把请求/响应形状与
+        // 400 的四种成因写清，前端不必去猜 `byCode` 里是哪四个桶。
+        if matches!((method, path), ("POST", "/api/approvals/resolve-batch")) {
+            op["requestBody"] = json!({
+                "required": true,
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["ids", "decision"],
+                            "properties": {
+                                "ids": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": 200,
+                                    "items": { "type": "string" },
+                                    "description": "待裁决的 id；按请求顺序逐条处理，重复项只处理一次"
+                                },
+                                "decision": {
+                                    "type": "string",
+                                    "enum": ["allow", "deny"],
+                                    "description": "同时收 approve / reject 作为同义词"
+                                },
+                                "scope": {
+                                    "type": "string",
+                                    "enum": ["once", "always"],
+                                    "default": "once",
+                                    "description": "always 只对工具审批有意义；批次里含页面动作（pa_）时整批 400"
+                                },
+                                "note": {
+                                    "type": "string",
+                                    "description": "只用于页面动作的 deny（撤回理由）；配 allow 时整批 400"
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            op["responses"]["200"] = json!({
+                "description": "逐条结果：200 里可能混着 ok:false，单条失败不会把整批变成 4xx/5xx",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["results", "summary"],
+                            "properties": {
+                                "results": {
+                                    "type": "array",
+                                    "description": "顺序与请求里的 ids 一致（已去重）",
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["id", "ok"],
+                                        "properties": {
+                                            "id": { "type": "string" },
+                                            "ok": { "type": "boolean" },
+                                            "source": { "type": "string", "enum": ["tool", "page"] },
+                                            "decision": { "type": "string", "enum": ["allow", "deny"] },
+                                            "code": {
+                                                "type": "string",
+                                                "enum": ["not_found", "gone", "bad_request", "internal"]
+                                            },
+                                            "error": { "type": "string" }
+                                        }
+                                    }
+                                },
+                                "summary": {
+                                    "type": "object",
+                                    "required": ["total", "ok", "failed", "byCode"],
+                                    "properties": {
+                                        "total": { "type": "integer" },
+                                        "ok": { "type": "integer" },
+                                        "failed": { "type": "integer" },
+                                        "byCode": {
+                                            "type": "object",
+                                            "required": ["not_found", "gone", "bad_request", "internal"],
+                                            "properties": {
+                                                "not_found": { "type": "integer" },
+                                                "gone": { "type": "integer" },
+                                                "bad_request": { "type": "integer" },
+                                                "internal": { "type": "integer" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            op["responses"]["400"] = json!({
+                "description": "整批请求不成立：ids 为空 / 超过 200 条 / note 配 allow / scope=always 且含页面动作"
+            });
+            // 单条 id 不存在不是 404，而是 results 里的 ok:false + code:not_found。
+            if let Some(responses) = op["responses"].as_object_mut() {
+                responses.remove("404");
+            }
         }
         // 路径占位符按 `{name}` 自动补成 path 参数，省得每条手写一遍。
         let params = path_parameters(path);

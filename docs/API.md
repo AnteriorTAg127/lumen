@@ -1881,6 +1881,7 @@ fixture
 | --- | --- | --- | --- | --- |
 | `GET /api/approvals/inbox?source=tool` | 当前进程中等待决定的工具审批（**唯一读入口**；旧的 `GET /api/approvals` 已在 0.56.0 删除，现在回 404） | — | `{items,counts,source}` | 400 `bad_request`：`source` 非法 |
 | `POST /api/approvals/resolve` | 统一裁决（工具审批与插件页面动作） | `{id,decision,scope?}` | `{id,source,decision,state}` | 400 / 404 / 410（过期） |
+| `POST /api/approvals/resolve-batch` | 批量裁决：逐条复用同一段逻辑，**固定 200**，单条失败进 `results[].code` | `{ids,decision,scope?,note?}` | `{results,summary}` | 400（整批请求不成立：`ids` 空 / >200 条 / `note` 配 allow / 含 `pa_` 的 `scope=always`） |
 | `POST /api/approvals/{id}` | 提交审批决定（旧端点，仍可用） | `DecisionBody` | `{ok,resolved,id,decision,note}` | 400 `bad_request`：缺失或未知决定；404 `not_found`：不存在或已处理 |
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
@@ -1918,6 +1919,39 @@ fixture
   "resolved": true
 }
 ```
+
+**批量裁决（`POST /api/approvals/resolve-batch`）**
+
+收件箱里一次勾了多行时用这个端点。`ids` 必填、非空、最多 200 条，按请求顺序逐条处理，重复的 id 只处理第一次出现的那次。`decision` / `scope` 与单条入口同词表；`note` 只对 `pa_` 页面动作的 deny 有意义（作为撤回理由写审计），配 `allow` 时整批 400。
+
+```jsonc
+POST /api/approvals/resolve-batch
+{
+  "ids": ["pa_915b…", "18b2e4a0f9c3475f8c6d5c2a1b0e9f8d"],
+  "decision": "deny",
+  "note": "批量驳回：这批是误触"     // 可选；只有 pa_ 页面动作的 deny 会记它
+}
+```
+
+```json
+{
+  "results": [
+    { "id": "pa_915b…", "ok": true, "source": "page", "decision": "deny" },
+    { "id": "18b2e4a0f9c3475f8c6d5c2a1b0e9f8d", "ok": false, "code": "not_found",
+      "error": "审批 18b2… 不存在或已处理（可能是等待超时自动拒绝）" }
+  ],
+  "summary": {
+    "total": 2, "ok": 1, "failed": 1,
+    "byCode": { "not_found": 1, "gone": 0, "bad_request": 0, "internal": 0 }
+  }
+}
+```
+
+- **200 里为什么混着失败**：批量是「逐条结果的收集」，不是原子事务。已过期的第 3 行不该把同批另外 49 行的成功吞掉——前端拿 `results[].ok` 按行合并、用 `summary` 出汇总条。单条 id 未知/过期/不存在 **不会**把整批变成 404/410/5xx；只有「整批请求本身不成立」才是 400（`ids` 空、超过 200 条、`note` 配 `allow`、`scope=always` 且批次里含页面动作）。
+- **与单条的关系**：每条都走单条入口的同一段实现，`source` / `decision` / 错误文案逐字一致；`results` 顺序与请求里的 `ids` 一致（前端可按行号对齐），长度等于去重后的 `ids` 条数，也就是 `summary.total`。
+- **`note` 的适用范围**：仅页面动作（`pa_`）的 deny 会把它传给 `PageDecision::Deny { cancel_note }`；工具审批忽略。想给工具审批留话，现在没有这个通道。
+- **`scope=always` 与页面动作**：页面动作的令牌是一次性的，没有「这种操作以后都放行」，所以含 `pa_` 的批次带 `always` 直接 400，而不是静默按 `once` 处理（单条入口仍按 `once` 处理并记 warn，行为未变）。
+- **并发**：同一 id 若被两个请求同时裁决，先到的那个 `ok:true`，后到的在 `results` 里是 `ok:false, code:"not_found"`——语义与单条入口的 404 一致，不是新错误。
 
 
 ### 审批日志
@@ -3354,11 +3388,22 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
 
 体检结果默认只留在终端里。`lumen doctor --watch --webhook <url>` 让「变差」离开终端：接告警箱、IM 机器人的入站口，或自己写的十几行收集器。
 
-- **只配 `--watch`**：只跑一轮的体检没有「下一轮」，推一次等于重跑一次 `doctor --json`，所以 `--webhook` / `--webhook-all` 单独出现是参数错误（退出码 2）；地址只收 `http://` / `https://`，其它同样 2。
+- **只配 `--watch`**：只跑一轮的体检没有「下一轮」，推一次等于重跑一次 `doctor --json`，所以 `--webhook` / `--webhook-all` / `--webhook-repeat` / `--webhook-min-interval` 单独出现是参数错误（退出码 2）；地址只收 `http://` / `https://`，其它同样 2。
 - **何时触发**：每一轮里只要出现「变差」就推一次——`↓` 等级下降（`ok → warn → fail`），或上一轮还是 `fail` 的那一项这一轮整个消失（fail 数看着变少，其实是覆盖面丢了）。变好、同级别换说明、新增项默认不推；`--webhook-all` 放宽成「这一轮只要有变化就推」（「什么都没变」那一轮仍然不推）。
 - **载荷**：`{"kind":"lumen.doctor","at":"<ISO>","source":"local"|"remote:<url>","summary":{"ok":n,"warn":n,"fail":n},"changes":[{"kind":"worse|removed|changed|added|better","level":"ok|warn|fail","id":"<check id>","title":"…","detail":"…"}],"report":{…}}`。`changes` 就是这一轮终端打印的那份 `Line` 列表（不另造），`report` 是**这一轮**的完整报告，形状与 `GET /api/doctor` 逐字段相同（远端模式就是远端那份）。
 - **失败不打断**：连不上、非 2xx、10 秒超时都只在 stderr 打一行警告然后继续下一轮；退出码仍只按 fail 计数算，推送成不成功不参与。出网走宿主同一套 `net::client()`，代理设置自动生效。
 - **地址会脱敏**：日志里只出现 `scheme://host[:port]/path`——`user:pass@` 与 `?query`（常放 token）一律剥掉；发请求仍用原地址。
+
+| 参数 | 取值 | 缺省 | 作用 |
+| --- | --- | --- | --- |
+| `--webhook-repeat <N>` | 0 起的整数 | `0` | 去抖：同一 `(id, kind, level)` 在**连续 N 轮**里最多推 1 次。`0` = 不去抖；`1` = 同一项要「先恢复、再变差」才会再推；`N>1` = 第 1 次推，之后每 N 轮再提醒一次（「已经持续 N 轮没好」） |
+| `--webhook-min-interval <SECS>` | 0–3600（越界 = 参数错误 2） | `0` | 两次推送（失败的尝试也算一次）的最小间隔；被压住的那一轮**不丢内容**，合并进下一次推送 |
+
+**去抖与合并的语义差别**（两个开关治的不是同一种噪音，别混着理解）：
+
+- **`--webhook-repeat` 治「同一项每轮都说一遍」**。去抖 key 是 `(id, kind, level)` 三元组，与 `changes[]` 里的 `id` / `kind` / `level` 逐字相同。「连续」的计数只有一句规则：**这一轮的差异里出现这个三元组就 +1，没出现就清零**——中间那一轮它没出现（恢复了、或者这一轮没有它）就算断，所以「隔了一轮又出现」不会被当成延续。于是 `--webhook-repeat 1` 时同一项要「先恢复、再变差」才会重新推；`--webhook-repeat 3` 时第 1 次推，之后第 4、7… 轮再推。被去抖掉的行**不进** `changes`，`report` 仍是这一轮的全量。
+- **`--webhook-min-interval` 治「一分钟里来三炮」**。它是**发送节奏**，不是内容过滤：被压住的那一轮照样算差异、照样进待发队列（同一 key 保留最新一条，早的被晚的替换），等间隔一到的那次推送里一起进 `changes`，并在那一轮的 stderr 打一行「… 已合并到下一次推送（--webhook-min-interval）」。只在「有内容要推却发不出去」时合并；间隔内什么都没发生，下一轮照常从空开始。合并后 `at` 记的是**实际发送**时刻，不是第一次攒下内容的时刻。
+- **两者叠加**：先按 key 去抖（谁允许进队列），再按间隔合并（队列什么时候真发出去）。两个参数都缺省时行为与加它们之前逐字相同。
 
 ## 运行诊断（Diagnostics）
 
@@ -3651,6 +3696,7 @@ lumen device revoke dev_xxx --yes
 | --- | --- | --- |
 | `GET` | `/api/approvals/inbox?source=tool\|page` | 待确认收件箱：两类合起来，`detail` 已脱敏（密钥/令牌 → `••••`）并截 200 字符；`source` 只返回对应来源（非法值 400），响应里的 `counts` 跟着过滤走；**只读**（不顺手清过期项） |
 | `POST` | `/api/approvals/resolve` | 唯一裁决入口，按 `id` 前缀分流（`pa_` → 页面动作，其余 → 工具审批） |
+| `POST` | `/api/approvals/resolve-batch` | 批量裁决：逐条复用同一段逻辑，固定 200，单条失败只进 `results[].code`（详见「批量裁决」一节） |
 | ~~`GET`~~ | ~~`/api/approvals`~~ | **0.56.0 已删除**，现在回 404；请用 `GET /api/approvals/inbox` |
 | `POST` | `/api/approvals/{id}` | 工具审批裁决（旧端点，保留；内部走同一段逻辑） |
 | `POST` | `/api/plugins/{id}/pages/{name}/actions/{tool}/confirm` | 页面动作确认（旧端点，保留） |
@@ -3694,7 +3740,7 @@ POST /api/approvals/resolve
 | 404 | `{"error":"待确认 … 不存在或已处理（一次性令牌可能已经用掉了）","code":"not_found"}` | id 不存在、已裁决、或被动停止收走 |
 | 410 | `{"error":"这条待确认已经过期，请让发起方重试","code":"gone"}` | 过期（页面动作 TTL 120 秒；工具审批默认 600 秒，`LUMEN_APPROVAL_TTL_SECS` 可改） |
 
-**过期语义**：过期项不再出现在收件箱里，但后端留 5 分钟「墓碑」（最多 512 条），好让裁决回 410 而不是 404——「过期」和「没这条」对用户是两件事。`scope=always` 对页面动作没有意义，后端按 `once` 处理并记一条 warn（不是报错：通用前端可能无脑带上这个字段）。
+**过期语义**：过期项不再出现在收件箱里，但后端留 5 分钟「墓碑」（最多 512 条），好让裁决回 410 而不是 404——「过期」和「没这条」对用户是两件事。单条 `scope=always` 对页面动作没有意义，后端按 `once` 处理并记一条 warn（不是报错：通用前端可能无脑带上这个字段）；**批量入口**不静默降级——批次里只要含 `pa_` 又带 `always`，整批 400，让调用方明确分成两批或改用 `once`。
 
 **待确认的三个状态码别混**：`400` 是旧的页面动作 confirm 自己的「令牌没用/用过了」，`410` 是统一入口的「过期/已裁决」，`404` 是「没有这个号」。前端统一口径：`400`/`410` 都当「这条失效了」处理。
 
