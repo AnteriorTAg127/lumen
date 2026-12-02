@@ -435,6 +435,13 @@ pub fn routes() -> Vec<Route> {
         ),
         (
             "GET",
+            "/api/sessions/{id}/preset/{preset_id}/preview",
+            "presets",
+            "预览套用预设（只读，不落库）",
+            false,
+        ),
+        (
+            "GET",
             "/api/sessions/{id}/messages",
             "messages",
             "消息列表",
@@ -1518,6 +1525,63 @@ pub fn document() -> Value {
                                 "notice": {
                                     "type": "string",
                                     "description": "说明真正改了哪几项，例如「已套用「深度研究」：人设、模型 x、工具白名单 3 个」"
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        // 预览套用：与 POST 套用共用同一份计算，但只读不写。
+        if matches!(
+            (method, path),
+            ("GET", "/api/sessions/{id}/preset/{preset_id}/preview")
+        ) {
+            op["responses"]["200"] = json!({
+                "description": "预览结果：不写会话与人格（personaCreated=true 只表示套用时会新建）",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["notice", "applied", "changes", "persona"],
+                            "properties": {
+                                "notice": {
+                                    "type": "string",
+                                    "description": "与套用同构、前缀为「将套用」，例如「将套用「深度研究」：人设、模型 x、技能白名单 2 项」"
+                                },
+                                "applied": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "将变化的项，与 notice 冒号后的列表逐项一致"
+                                },
+                                "changes": {
+                                    "type": "array",
+                                    "description": "逐字段差异；before=null 表示原来没有，after=null 表示将被移除（如清空技能白名单时 meta.skills 被删）",
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["field", "label", "before", "after"],
+                                        "properties": {
+                                            "field": {
+                                                "type": "string",
+                                                "enum": ["personaId", "providerId", "modelId", "workspaceDir", "promptTemplate", "allowedTools", "skills"]
+                                            },
+                                            "label": { "type": "string" },
+                                            "before": {},
+                                            "after": {}
+                                        }
+                                    }
+                                },
+                                "persona": {
+                                    "type": ["object", "null"],
+                                    "description": "将要物化/刷新的那条人格（id 恒为 preset:<presetId>）",
+                                    "properties": {
+                                        "id": { "type": "string" },
+                                        "name": { "type": "string" }
+                                    }
+                                },
+                                "personaCreated": {
+                                    "type": "boolean",
+                                    "description": "人格行当前不存在：套用会新建，预览不会"
                                 }
                             }
                         }

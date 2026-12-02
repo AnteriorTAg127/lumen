@@ -25,7 +25,7 @@ use lumen_core::models::{AgentPreset, ApprovalMode, MemoryScope, Persona, Sessio
 use lumen_core::time::now_iso;
 use lumen_core::Error;
 use lumen_store::{PresetPatch, PRESET_ALLOWED_TOOLS_MAX, PRESET_NAME_MAX_CHARS};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{ApiError, ApiResult, IntoApi};
@@ -49,6 +49,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/presets/{id}/duplicate", post(duplicate_preset))
         .route("/presets/{id}/export", get(export_preset))
         .route("/sessions/{id}/preset", post(apply_preset))
+        // 预览与套用共用 `plan_preset_to_session`，但这条只读不写。
+        .route(
+            "/sessions/{id}/preset/{preset_id}/preview",
+            get(preview_preset),
+        )
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -467,51 +472,132 @@ async fn apply_preset(
     })))
 }
 
-/// 套用的唯一实现：`POST /api/sessions/{id}/preset` 与 `POST /api/sessions`（带
-/// `presetId`）都走这里，保证两条入口物化人格、写会话、算 notice 的行为一字不差。
+/// 预览/套用共用的一处变化。
 ///
-/// 调用方负责取好 `session` 与 `preset`（不存在时 404 发生在建会话之前/由调用方给出）。
-pub(crate) async fn apply_preset_to_session(
+/// `before: null` 表示「原来没有」，`after: null` 表示「将被移除」——
+/// 例如预设 `skills: []` 时会把会话 `meta.skills` 删掉，此时 `after` 是 `null`
+/// 而不是 `[]`：`[]` 在协议里没有独立语义，缺失/空都表达「不限制」。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Change {
+    /// 稳定的小写标识：`personaId` / `providerId` / `modelId` / `workspaceDir` /
+    /// `promptTemplate` / `allowedTools` / `skills`。
+    pub field: String,
+    /// 中文标签：人设、供应商、模型、工作区、提示词模板、工具白名单、技能白名单。
+    pub label: String,
+    pub before: Option<Value>,
+    pub after: Option<Value>,
+}
+
+impl Change {
+    fn new(field: &str, label: &str, before: Option<Value>, after: Option<Value>) -> Self {
+        Self {
+            field: field.to_string(),
+            label: label.to_string(),
+            before,
+            after,
+        }
+    }
+}
+
+/// 一次套用的「计算稿」：只算**不落库**——会话不写、`updated_at`/`meta` 不动、
+/// 人格行也不 upsert。真正写库由 [`apply_preset_to_session`] 拿着这份计划一次完成。
+///
+/// 人格物化是唯一会碰 store 写路径的一步，所以它被拆到 apply 里；plan 只读
+/// `store.get_persona`。预览时人格不存在不会创建，只把 `persona_created = true`
+/// 和 `personaId` 的 before/after 标出来。
+pub(crate) struct PresetPlan {
+    /// 套用后的会话（内存稿）。预览绝不能把它写回 store。
+    pub session: Session,
+    /// 将要物化/刷新的人格行（内容算好，未写库）。预览只读它拿 id/name。
+    pub persona: Option<Persona>,
+    /// notice 里列的项（顺序与重构前逐字一致）。
+    pub applied: Vec<String>,
+    /// 结构化变更，供预览与前端展示。
+    pub changes: Vec<Change>,
+    /// 人格行当前不存在（预览不能因此写库；套用会新建）。
+    pub persona_created: bool,
+}
+
+/// notice 文案的唯一实现：套用用「已套用」、预览用「将套用」，
+/// 冒号后的部分完全由 `applied` 决定，保证两条入口逐字一致。
+fn preset_notice(prefix: &str, preset: &AgentPreset, applied: &[String]) -> String {
+    if applied.is_empty() {
+        format!("{prefix}「{}」：配置无变化", preset.name)
+    } else {
+        format!("{prefix}「{}」：{}", preset.name, applied.join("、"))
+    }
+}
+
+/// 算「套上去会发生什么」：唯一实现，预览与真正套用都走这里。
+///
+/// **只算不写**：人格若不存在只记 `persona_created`，不 `upsert_persona`；
+/// 会话与人格的绑定只体现在返回的 `session` / `changes` 上，不落库。
+/// 调用方负责取好 `session` 与 `preset`（不存在时 404 由调用方给出）。
+pub(crate) async fn plan_preset_to_session(
     state: &Arc<AppState>,
     mut session: Session,
     preset: &AgentPreset,
-) -> ApiResult<(Session, Persona, String)> {
-    // 1) 物化/刷新人格。人格是 turn 组装时唯一读的地方，写它就够了。
+) -> ApiResult<PresetPlan> {
+    // 1) 读人格（只读）。不存在 = 还没物化过；预览不许在这里建行。
     let previous = match state.store.get_persona(&preset.persona_id()).await {
         Ok(persona) => Some(persona),
-        Err(lumen_core::Error::NotFound(_)) => None,
+        Err(Error::NotFound(_)) => None,
         Err(err) => return Err(err.into()),
     };
     let mut materialized = persona_from_preset(preset, previous.as_ref());
     if let Some(old) = previous.as_ref() {
         materialized.created_at = old.created_at.clone();
     }
-    let persona = state.store.upsert_persona(materialized).await.api()?;
+    let persona_created = previous.is_none();
 
     let mut applied: Vec<String> = Vec::new();
-    if previous.is_none()
-        || previous
-            .as_ref()
-            .is_some_and(|old| persona_changed(old, &persona))
-    {
+    let mut changes: Vec<Change> = Vec::new();
+
+    // 人设：人格内容会变 / 第一次物化 / 会话指针不指向它，都算「人设」。
+    // 人格行本身只有 apply 才写；这里只体现在 session 与 changes 上。
+    let persona_refreshed = previous
+        .as_ref()
+        .is_none_or(|old| persona_changed(old, &materialized));
+    let pointer_changed = session.persona_id.as_deref() != Some(materialized.id.as_str());
+    if persona_refreshed || pointer_changed {
         applied.push("人设".to_string());
     }
-    if session.persona_id.as_deref() != Some(persona.id.as_str()) {
-        session.persona_id = Some(persona.id.clone());
-        if !applied.iter().any(|item| item == "人设") {
-            applied.push("人设".to_string());
-        }
+    // 人格不存在时也要给一条 personaId 变更（after 为将要物化的 id），
+    // 即便会话恰好已指向它（历史脏数据），预览也如实说「将新建这条人格」。
+    if persona_created || pointer_changed {
+        changes.push(Change::new(
+            "personaId",
+            "人设",
+            session.persona_id.clone().map(Value::String),
+            Some(Value::String(materialized.id.clone())),
+        ));
+    }
+    if pointer_changed {
+        session.persona_id = Some(materialized.id.clone());
     }
 
     // 2) 会话上的模型：预设为空则保留会话原有值（套预设不是重置）。
     if let Some(provider_id) = preset.provider_id.as_deref().map(str::trim) {
         if !provider_id.is_empty() && session.provider_id.as_deref() != Some(provider_id) {
+            changes.push(Change::new(
+                "providerId",
+                "供应商",
+                session.provider_id.clone().map(Value::String),
+                Some(Value::String(provider_id.to_string())),
+            ));
             session.provider_id = Some(provider_id.to_string());
             applied.push(format!("供应商 {provider_id}"));
         }
     }
     if let Some(model_id) = preset.model_id.as_deref().map(str::trim) {
         if !model_id.is_empty() && session.model_id.as_deref() != Some(model_id) {
+            changes.push(Change::new(
+                "modelId",
+                "模型",
+                session.model_id.clone().map(Value::String),
+                Some(Value::String(model_id.to_string())),
+            ));
             session.model_id = Some(model_id.to_string());
             applied.push(format!("模型 {model_id}"));
         }
@@ -520,6 +606,12 @@ pub(crate) async fn apply_preset_to_session(
     // 3) 工作区：同样“为空不动”。
     if let Some(dir) = preset.workspace_dir.as_deref().map(str::trim) {
         if !dir.is_empty() && session.workspace_dir.as_deref() != Some(dir) {
+            changes.push(Change::new(
+                "workspaceDir",
+                "工作区",
+                session.workspace_dir.clone().map(Value::String),
+                Some(Value::String(dir.to_string())),
+            ));
             session.workspace_dir = Some(dir.to_string());
             applied.push(format!("工作区 {dir}"));
         }
@@ -538,6 +630,12 @@ pub(crate) async fn apply_preset_to_session(
         if !template.is_empty()
             && meta.get("promptTemplate").and_then(Value::as_str) != Some(template)
         {
+            changes.push(Change::new(
+                "promptTemplate",
+                "提示词模板",
+                meta.get("promptTemplate").cloned(),
+                Some(Value::String(template.to_string())),
+            ));
             meta.insert(
                 "promptTemplate".to_string(),
                 Value::String(template.to_string()),
@@ -548,9 +646,15 @@ pub(crate) async fn apply_preset_to_session(
     // 工具白名单落在人格上；空列表 = 不限制，也要说清楚。
     if previous
         .as_ref()
-        .is_none_or(|old| old.allowed_tools != persona.allowed_tools)
+        .is_none_or(|old| old.allowed_tools != materialized.allowed_tools)
     {
-        let count = persona.allowed_tools.len();
+        changes.push(Change::new(
+            "allowedTools",
+            "工具白名单",
+            previous.as_ref().map(|old| json!(&old.allowed_tools)),
+            Some(json!(&materialized.allowed_tools)),
+        ));
+        let count = materialized.allowed_tools.len();
         applied.push(if count == 0 {
             "工具不限制".to_string()
         } else {
@@ -561,28 +665,84 @@ pub(crate) async fn apply_preset_to_session(
     // 技能白名单落在会话 meta 上（技能工具每轮读它做过滤）。空列表 = 不限制：
     // 移除该键，这样「不限」既可表达、也可回退。
     if preset.skills.is_empty() {
-        meta.remove("skills");
+        // notice 与重构前一致：清空白名单不追加一项；但 changes 里给出
+        // before=原数组、after=null，预览才看得出「白名单将被移除」。
+        if let Some(before) = meta.remove("skills") {
+            changes.push(Change::new("skills", "技能白名单", Some(before), None));
+        }
     } else {
         let next = json!(&preset.skills);
         // notice 只列真正变了的项：重复套用同一份白名单不报“变了”。
         if meta.get("skills") != Some(&next) {
+            changes.push(Change::new(
+                "skills",
+                "技能白名单",
+                meta.get("skills").cloned(),
+                Some(next.clone()),
+            ));
             applied.push(format!("技能白名单 {} 项", preset.skills.len()));
         }
         meta.insert("skills".to_string(), next);
     }
 
+    // 这两项是书签而非「配置变化」：不计入 changes / notice。
     meta.insert("presetId".to_string(), Value::String(preset.id.clone()));
     meta.insert("presetAppliedAt".to_string(), Value::String(now_iso()));
 
     session.updated_at = now_iso();
-    let session = state.store.update_session(session).await.api()?;
+    Ok(PresetPlan {
+        session,
+        persona: Some(materialized),
+        applied,
+        changes,
+        persona_created,
+    })
+}
 
-    let notice = if applied.is_empty() {
-        format!("已套用「{}」：配置无变化", preset.name)
-    } else {
-        format!("已套用「{}」：{}", preset.name, applied.join("、"))
-    };
+/// 套用的唯一写入口：`POST /api/sessions/{id}/preset` 与 `POST /api/sessions`（带
+/// `presetId`）都走这里，保证两条入口物化人格、写会话、算 notice 的行为一字不差。
+///
+/// 计算全部委托给 [`plan_preset_to_session`]；这里只做两件写操作：
+/// upsert 人格行、update 会话。人格无条件 upsert 与重构前一致——重复套用会原地
+/// 刷新 `updatedAt`，改过预设后再套一次也能覆盖回去。
+pub(crate) async fn apply_preset_to_session(
+    state: &Arc<AppState>,
+    session: Session,
+    preset: &AgentPreset,
+) -> ApiResult<(Session, Persona, String)> {
+    let plan = plan_preset_to_session(state, session, preset).await?;
+    let materialized = plan
+        .persona
+        .ok_or_else(|| ApiError::internal("预设计划缺少人格"))?;
+    let persona = state.store.upsert_persona(materialized).await.api()?;
+    let session = state.store.update_session(plan.session).await.api()?;
+    let notice = preset_notice("已套用", preset, &plan.applied);
     Ok((session, persona, notice))
+}
+
+/// `GET /api/sessions/{id}/preset/{preset_id}/preview`：只读预览。
+///
+/// 顺序与套用一致：先 404 预设、再 404 会话。plan 不写任何表，所以 `updated_at`、
+/// `meta`、人格行在预览前后逐字段不变。
+async fn preview_preset(
+    State(state): State<Arc<AppState>>,
+    Path((session_id, preset_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let preset = state.store.get_preset(&preset_id).await.api()?;
+    let session: Session = state.store.get_session(&session_id).await.api()?;
+    let plan = plan_preset_to_session(&state, session, &preset).await?;
+    let notice = preset_notice("将套用", &preset, &plan.applied);
+    let persona = plan
+        .persona
+        .as_ref()
+        .map(|persona| json!({ "id": persona.id, "name": persona.name }));
+    Ok(Json(json!({
+        "notice": notice,
+        "applied": plan.applied,
+        "changes": plan.changes,
+        "persona": persona,
+        "personaCreated": plan.persona_created,
+    })))
 }
 
 // ---------------------------------------------------------------------------

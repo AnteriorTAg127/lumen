@@ -83,10 +83,10 @@ async fn openapi_lists_every_route() {
     // `paths.len()` 是路径条数（一个路径可挂多个方法），对账看的是后者。
     assert_eq!(
         operation_count(paths),
-        231,
+        232,
         "openapi 的 method×path 条数与实际路由不一致（新增/删除端点后同步改这个数字）"
     );
-    assert_eq!(paths.len(), 188, "路径条数与实际路由去重后的路径数不一致");
+    assert_eq!(paths.len(), 189, "路径条数与实际路由去重后的路径数不一致");
 
     // 0.20.0 补登记的几条：插件页桥、冲突裁决、插件状态、出网探针。
     let documented = [
@@ -97,6 +97,8 @@ async fn openapi_lists_every_route() {
         ("/api/presets/{id}", "patch"),
         ("/api/presets/{id}", "delete"),
         ("/api/sessions/{id}/preset", "post"),
+        // 0.70.0：套用前预览（只读，不落库）。
+        ("/api/sessions/{id}/preset/{preset_id}/preview", "get"),
         // 0.68.0：预设生命周期（复制 / 导出 / 导入 + 建会话时直接套用）。
         ("/api/presets/{id}/duplicate", "post"),
         ("/api/presets/{id}/export", "get"),
@@ -212,6 +214,29 @@ async fn openapi_documents_presets() {
 
     // 预设列表按 name 升序的语义写在描述里，避免前端自己排。
     assert!(paths["/api/presets"]["get"]["summary"].is_string());
+
+    // 预览：只读端点，changes 的字段枚举与 persona 形状都要写清。
+    let preview = &paths["/api/sessions/{id}/preset/{preset_id}/preview"]["get"];
+    let required: Vec<_> = preview["responses"]["200"]["content"]["application/json"]["schema"]
+        ["required"]
+        .as_array()
+        .expect("preview 200 应声明 required")
+        .iter()
+        .map(|value| value.as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(required, vec!["notice", "applied", "changes", "persona"]);
+    let change_fields = preview["responses"]["200"]["content"]["application/json"]["schema"]
+        ["properties"]["changes"]["items"]["properties"]["field"]["enum"]
+        .as_array()
+        .expect("changes.items.field 应有 enum");
+    assert!(change_fields.iter().any(|value| value == "personaId"));
+    assert!(change_fields.iter().any(|value| value == "skills"));
+    assert!(
+        preview["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+            ["personaCreated"]["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("预览不会"))
+    );
 }
 
 /// 0.68.0 的预设生命周期：复制 / 导出 / 导入，以及建会话时直接套用。

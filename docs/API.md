@@ -431,6 +431,7 @@
 | `GET /api/presets/{id}/export` | 导出**配方** JSON（不含 id/时间戳） | — | `{format, exportedAt, preset}` + 下载头 | 404 `not_found` |
 | `POST /api/presets/import` | 导入配方（整份重新校验） | `{format, preset, renameOnConflict?}` | `{preset, notice, renamed}` | 400 `bad_request`：格式/字段非法；409 `conflict`：重名且 `renameOnConflict=false` |
 | `POST /api/sessions/{id}/preset` | 把预设套用到会话 | `{presetId}` | `{session, persona, notice}` | 400 `bad_request`：`presetId` 为空；404 `not_found`：预设或会话不存在 |
+| `GET /api/sessions/{id}/preset/{preset_id}/preview` | **预览**套用（只读，不落库） | — | `{notice, applied, changes, persona, personaCreated}` | 404 `not_found`：预设不存在（先判）或会话不存在 |
 
 `PresetInput`（= `AgentPreset` 去掉 `id` / `createdAt` / `updatedAt`）：
 
@@ -457,6 +458,24 @@
 3. 会话 `meta` 记 `presetId`、`presetAppliedAt`（RFC3339），有模板时再记 `promptTemplate`，前端可据此显示「来自哪个预设」；`skills` 非空时写 `meta.skills`，为空时**移除该键**（`skills` 缺失或缺省 = 不限制）。
 4. `notice` 只列出**真正变了**的项，例如 `已套用「深度研究」：人设、模型 preset-demo-1、工具白名单 3 个`；什么都没变则为 `已套用「X」：配置无变化`。
 5. 预设或会话任一不存在 → 404。重复套用同一条预设只会刷新同一条人格，不新增。
+
+**先看后套**（`GET /api/sessions/{id}/preset/{preset_id}/preview`）：
+
+1. 与套用共用同一份计算（`plan_preset_to_session`），区别只在最后**不落库**：不写会话 `updatedAt`、不写 `meta`，也**不物化人格**。
+2. `notice` 与套用逐字一致，只有前缀不同——预览 `将套用「X」：…`，套用 `已套用「X」：…`；连打两次预览，第二次与第一次逐字段相同，会话与人格列表也都不变。
+3. `changes` 是逐字段差异，`field` 稳定（给前端定位控件），`label` 中文（给人看）：
+
+| `field` | `label` | `before` / `after` |
+| --- | --- | --- |
+| `personaId` | 人设 | `after` 是待物化的 `preset:<presetId>`；`before` 为 `null` 表示会话原来没有人格 |
+| `providerId` / `modelId` / `workspaceDir` | 供应商 / 模型 / 工作区 | 预设为空时不出现（空字段不清空会话） |
+| `promptTemplate` | 提示词模板 | 字符串；预设为空时不出现 |
+| `allowedTools` | 工具白名单 | 数组；`[]` = 不限制 |
+| `skills` | 技能白名单 | 非空时 `after` 是数组；**为空且原来有限制时 `after` 是 `null`**（表示移除 `meta.skills` 这个键），不是 `[]` |
+
+4. `before` / `after` 为 `null` 表示「原来没有」/「将被移除」。顺序固定：`personaId` → `providerId` → `modelId` → `workspaceDir` → `promptTemplate` → `allowedTools` → `skills`。
+5. `personaCreated: true` 表示那条人格行当前不存在，**套用会新建**；预览本身不建。`persona` 是它的 `id` / `name` 预览（`null` 只会在内部错误时出现）。
+6. 预览不列 `meta.presetId` / `meta.presetAppliedAt` 的差异——它们是无条件写的，不算「可选决策」；也不保证套用一定成功（人格写盘失败仍是套用时的错误）。
 
 **技能白名单的三条拒绝语义**（套用后在该会话内生效）：
 

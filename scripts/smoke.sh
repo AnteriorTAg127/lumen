@@ -1562,6 +1562,15 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/presets/$P1" | json 'd["name"]')" "深度
 PSID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
   -d '{"title":"预设落地"}' | json 'd["id"]')
 PROV_BEFORE=$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$PSID" | json 'd.get("providerId")')
+# 先看后套：预览列出将改变的字段，且完全不落库（meta / updatedAt 都不动）。
+PREVIEW=$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$PSID/preset/$P1/preview")
+check "$(echo "$PREVIEW" | json 'len(d["changes"]) >= 2 and any(c["field"] == "modelId" for c in d["changes"])')" \
+  "True" "预览列出将改变的字段（≥2 条，含 modelId）"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$PSID" | json '(d.get("meta") or {}).get("presetId")')" \
+  "None" "预览不落库：会话 meta.presetId 仍为空"
+CODE=$(curl -s -o "$DATA_DIR/preset-preview-missing.json" -w '%{http_code}' "${AUTH[@]}" \
+  "$BASE/sessions/$PSID/preset/pres_nope/preview")
+check "$CODE" "404" "预览不存在的预设 → 404"
 APPLIED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions/$PSID/preset" -H 'content-type: application/json' \
   -d "{\"presetId\":\"$P1\"}")
 check "$(echo "$APPLIED" | json 'd["session"]["personaId"] == d["persona"]["id"] and d["persona"]["id"].startswith("preset:pres_")')" \

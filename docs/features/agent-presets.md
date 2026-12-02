@@ -26,6 +26,17 @@
 - **搬**：复制 / 导出 / 导入都只读写 `agent_presets` 表。它们**不物化人格**，也不推断「应该有哪些人格」——人格是套用这个动作的产物，不是预设的附属物。导出物是配方（`format: lumen-preset/1`），不带 `id` 与时间戳；导入时整份重新校验，任何字段非法都是 400，不做「尽力而为」的截断。
 - **建**：所有入口的字段校验共用同一套 `validated_*`。导入之所以不能走 `serde` 直接反序列化，就是因为 `AgentPreset` 的校验散在 create/update 两条路径里；复用同一套函数才保证「导入的和手建的」落库形状一致。
 
+## 先看后套
+
+套用一次会同时动人格指针、模型、工具白名单、会话 `meta`，界面在确认前得能说清「将改什么」。所以有 `GET /api/sessions/{id}/preset/{presetId}/preview`。
+
+- **一份逻辑，两个出口**：预览与套用共用 `plan_preset_to_session`，`apply_preset_to_session` 只是在计划之后落库。文案因此不可能漂移：`notice` 只差「将 / 已」前缀，冒号后逐字一致（有测试断言）。
+- **预览真的不落库**：不写 `updatedAt`、不写 `meta.presetId` / `presetAppliedAt`，也不物化人格。`personaCreated: true` 只是告诉调用方「套用时会新建」，不是已经建了。连点几次预览，会话与人格表都不会变。
+- **`changes` 的字段是稳定标识**：`personaId` / `providerId` / `modelId` / `workspaceDir` / `promptTemplate` / `allowedTools` / `skills`，配中文 `label`；`before` / `after` 给原值，`null` = 原来没有或将被移除。
+- **`skills` 清空时 `after` 是 `null`，不是 `[]`**：空数组与缺失语义相同（都是不限），但 `[]` 会让实现者写成「存一个空数组」，而套用的真实动作是**移除这个键**。预览必须如实反映这一点。
+- 预览不承诺执行成功——人格写盘失败、会话刚好被删，都是套用那一刻才暴露的错误；预览只回答「配置差异是什么」。
+- **并发**：预览读的是当时快照，套用按套用时的会话重新算 `before`。两次之间别人改了会话，实际套用的 `notice` 可能比预览多列几项（不会少）；别把预览当 CAS，它没有版本号。
+
 ## 技能白名单
 
 预设的 `skills` 是「本会话只允许用哪些技能」的名字数组：
