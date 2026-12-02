@@ -92,6 +92,10 @@ export interface AgentPreset {
   timeAwareness: boolean; autoCompact: boolean;
   promptTemplate?: string | null; workspaceDir?: string | null;
   createdAt: IsoUtc; updatedAt: IsoUtc;
+  /** 被套用过几次（服务端字段，客户端传了也会被忽略）。 */
+  useCount?: number;
+  /** 最近一次真正套用的时间；没用过是 null。 */
+  lastUsedAt?: string | null;
 }
 export interface PresetList { items: AgentPreset[]; count: number }
 export interface PresetSaved { preset: AgentPreset; notice: string }

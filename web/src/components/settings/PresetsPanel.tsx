@@ -167,6 +167,7 @@ export function PresetsPanel({ onChange }: { onChange?: () => void }) {
             {item.autoCompact && <small className="settings-tag">自动压缩</small>}
           </div>
           <p className="settings-meta">{summaryOf(item)}{item.workspaceDir ? ` · ${item.workspaceDir}` : ''}</p>
+          <p className="settings-meta preset-usage" data-preset-usage={item.id}>{usageOf(item)}</p>
           <div className="settings-preset-actions">
             <select className="settings-preset-target" aria-label={`「${item.name}」套用到哪个会话`} value={targetOf(item.id)} disabled={!activeSessions.length} onChange={event => setTargets(current => ({ ...current, [item.id]: event.target.value }))}>
               {!activeSessions.length && <option value="">没有会话</option>}
@@ -190,6 +191,20 @@ export function PresetsPanel({ onChange }: { onChange?: () => void }) {
       onClose={() => { removal.clear(); setConfirm(null); }}
       onConfirm={async () => { await api.deletePreset(confirm.id); setData(current => current && ({ ...current, list: { items: current.list.items.filter(row => row.id !== confirm.id), count: Math.max(0, current.list.count - 1) } })); if (selected === confirm.id) select(undefined); setCreate(false); setStatus('预设已删除'); onChange?.(); return '预设已删除'; }}/>}
   </>;
+}
+
+/**
+ * 用量一行：计数是「被真正套用过几次」的历史事实（预览与撤销都不加），
+ * 没用过就只说「还没被套用过」，不显示 0 次这种噪音。
+ */
+function usageOf(preset: AgentPreset): string {
+  const count = preset.useCount ?? 0;
+  if (!count) return '还没被套用过';
+  const at = preset.lastUsedAt ? new Date(preset.lastUsedAt) : null;
+  const when = at && !Number.isNaN(at.getTime())
+    ? `最近 ${at.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })}`
+    : '最近时间未知';
+  return `用过 ${count} 次 · ${when}`;
 }
 
 function PresetEditor({ preset, data, onSave, onDelete }: {

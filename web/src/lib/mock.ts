@@ -146,6 +146,7 @@ let presetRows: AgentPreset[] = [
     approval: 'ask', allowedTools: ['time_now'], skills: ['code-review'], memoryScope: 'session',
     timeAwareness: true, autoCompact: true,
     promptTemplate: null, workspaceDir: null,
+    useCount: 4, lastUsedAt: '2026-11-30T09:12:00.000Z',
     createdAt: date(), updatedAt: date(),
   },
   {
@@ -156,6 +157,7 @@ let presetRows: AgentPreset[] = [
     approval: 'auto', allowedTools: [], skills: [], memoryScope: 'off',
     timeAwareness: false, autoCompact: false,
     promptTemplate: null, workspaceDir: null,
+    useCount: 0, lastUsedAt: null,
     createdAt: date(), updatedAt: date(),
   },
 ];
@@ -190,7 +192,8 @@ function savePreset(input: PresetInput, id = makeId('preset_'), isUpdate = false
   // 技能白名单：与后端同一套归一化（去重、最多 32 项），前端按钮按字母序提交，这里也排一次。
   const skills = [...new Set((input.skills ?? base.skills ?? []).map(name => name.trim()).filter(Boolean))]
     .slice(0, 32).sort((left, right) => left.localeCompare(right));
-  const entry: AgentPreset = { ...base, ...clone(input), id, name, allowedTools, skills, updatedAt: date() };
+  const entry: AgentPreset = { ...base, ...clone(input), id, name, allowedTools, skills,
+    useCount: current?.useCount ?? 0, lastUsedAt: current?.lastUsedAt ?? null, updatedAt: date() };
   presetRows = [entry, ...presetRows.filter(item => item.id !== id)];
   return clone({ preset: entry, notice: `${isUpdate ? '已更新' : '已保存'}预设「${name}」` });
 }
@@ -268,6 +271,10 @@ function applyPresetMock(sessionId: string, presetId: string): PresetApplied {
   };
   db.sessions = db.sessions.map(item => item.id === session.id ? session : item);
   persist('sessions', db.sessions);
+  // 计数是「被真正套用过几次」的历史事实：预览与撤销都不动它（与后端一致）。
+  presetRows = presetRows.map(item => item.id === preset.id
+    ? { ...item, useCount: (item.useCount ?? 0) + 1, lastUsedAt: new Date().toISOString() }
+    : item);
   return clone({ session: sessionSnapshot(session), persona, notice: `已套用预设「${preset.name}」` });
 }
 /**
@@ -320,7 +327,7 @@ function copyName(name: string): string {
 /** 复制预设：换新 id、清时间戳，正文一字不动。 */
 function duplicatePresetMock(id: string): PresetSaved {
   const source = find(presetRows, id, '预设');
-  const entry: AgentPreset = { ...clone(source), id: makeId('preset_'), name: copyName(source.name), createdAt: date(), updatedAt: date() };
+  const entry: AgentPreset = { ...clone(source), id: makeId('preset_'), name: copyName(source.name), useCount: 0, lastUsedAt: null, createdAt: date(), updatedAt: date() };
   presetRows = [entry, ...presetRows];
   return clone({ preset: entry, notice: `已复制为「${entry.name}」` });
 }

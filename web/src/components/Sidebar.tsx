@@ -1,5 +1,5 @@
 import { Boxes, GitBranch, ScrollText, Archive, BarChart3, ChevronDown, Gauge, CircleHelp, Ellipsis, GitFork, Library, MessageSquare, Pencil, Pin, Plus, Search, Settings2, MonitorSmartphone, Trash2, Download, Users, Wand2, Puzzle, X, Sparkles } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { localDay } from '../lib/format';
 import type { AgentPreset, Session } from '../lib/types';
@@ -19,6 +19,9 @@ export function Sidebar({ sessions, activeId, page, demo, loading, creating, onN
   const [title, setTitle] = useState('');
   const [presetId, setPresetId] = useState('');
   const [presets, setPresets] = useState<AgentPreset[]>([]);
+  // 下拉里「常用的排前面」：只用过的按次数降序，次数相同按名字。管理表那边保持名字序。
+  const orderedPresets = useMemo(() => [...presets].sort((left, right) =>
+    (right.useCount ?? 0) - (left.useCount ?? 0) || left.name.localeCompare(right.name)), [presets]);
   const [presetError, setPresetError] = useState('');
   const [busy, setBusy] = useState(false);
   const [createError, setCreateError] = useState('');
@@ -79,7 +82,8 @@ export function Sidebar({ sessions, activeId, page, demo, loading, creating, onN
           <label className="field new-chat-field"><span><Sparkles size={12} aria-hidden="true"/> 会话预设</span>
             <select aria-label="会话预设" value={presetId} onChange={event => setPresetId(event.target.value)}>
               <option value="">不用预设</option>
-              {presets.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+              {/* 后端按名字给（管理表要稳）；这里只在下拉里按用量排一次，让人一眼看到常用起点。 */}
+              {orderedPresets.map(item => <option key={item.id} value={item.id} data-preset-option={item.id}>{item.useCount ? `${item.name} · 用过 ${item.useCount} 次` : item.name}</option>)}
             </select>
           </label>
           {presetError && <p className="error-label new-chat-hint" role="alert">{presetError}</p>}
