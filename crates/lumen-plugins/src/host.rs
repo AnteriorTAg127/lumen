@@ -1809,11 +1809,13 @@ mod panic_tests {
         // 不钉「栈里必须有触发它的函数名」：8 帧预算在不同 rustc / 内联策略下可能被
         // `capture_stack` 与 std 的短回溯垫满（实测 rustc 1.100 就会把测试函数挤出去）。
         // 这里要保证的是「栈能读、被裁短、每帧不失控」，具体帧内容属诊断信息，不作契约。
+        // 裁断时补一个省略号，所以上限是「预算 + 1 个字符」。Windows 的帧名比 Linux 长得多，
+        // 这条断言就是在那儿第一次真的踩到。
         assert!(
             stack
                 .iter()
-                .all(|frame| frame.chars().count() <= PANIC_FRAME_CHARS),
-            "每帧都要被裁到 {PANIC_FRAME_CHARS} 字符以内：{stack:#?}"
+                .all(|frame| frame.chars().count() <= PANIC_FRAME_CHARS + 1),
+            "每帧都要被裁到 {PANIC_FRAME_CHARS} 字符（+省略号）以内：{stack:#?}"
         );
         assert!(
             panic_stack().is_none(),
