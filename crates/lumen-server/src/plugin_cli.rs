@@ -240,6 +240,14 @@ pub enum PluginAction {
         /// 最多导出多少行（1–5000，缺省 5000；越界按边界处理）
         #[arg(long, value_name = "N")]
         limit: Option<i64>,
+        /// 顺手落一份「这份文件是什么」的旁挂元数据（只对 `csv`；`--format json`
+        /// 时正文自带 filters，给 `--meta` 是参数错误 2）
+        ///
+        /// 不带值写 `<out 去掉扩展名>.meta.json`；`--meta <path>` 写那儿（指向一个
+        /// 已存在的目录时，按 `<out 主干名>.meta.json` 落进目录）。`--out -`（stdout）
+        /// 不带值时是参数错误 2：stdout 旁边没有「旁边」，要就显式给路径。
+        #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "")]
+        meta: Option<String>,
     },
     /// 插件运行时台账：调用 / 失败 / 钩子 / 超时 / 耗时 / 最近错误
     ///
@@ -459,6 +467,7 @@ pub fn run(action: PluginAction, data_dir: Option<PathBuf>) -> i32 {
         plugin,
         search,
         limit,
+        meta,
     } = action
     {
         return logs_export_from_args(LogsExportArgs {
@@ -470,6 +479,7 @@ pub fn run(action: PluginAction, data_dir: Option<PathBuf>) -> i32 {
             plugin,
             search,
             limit,
+            meta,
             data_dir,
         });
     }
@@ -1970,6 +1980,58 @@ impl LogsExportError {
     }
 }
 
+/// `--meta` 的落点。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MetaTarget {
+    /// 没给 `--meta`。
+    Off,
+    /// `--meta` 不带值：落在导出文件旁边。
+    Beside,
+    /// `--meta <path>`：显式路径（可能是个目录）。
+    Explicit(PathBuf),
+}
+
+/// 把 `--meta` 的三种形态翻译成落点，并把不自洽的组合挡在**参数错误**（退出码 2）。
+///
+/// 之所以在这里就报而不等到写完正文：`--out - --meta` 这种组合「导出能成功、meta
+/// 没地方写」，真让它跑下去，用户从管道里拿到一份完整 CSV、却只看到一个退出码 2 的
+/// 错误——两件事都是真的，但顺序反了会让人以为文件也废了。参数错就在开跑前说。
+fn logs_export_meta_target(
+    raw: Option<&str>,
+    out: &str,
+    format: LogsExportFormat,
+) -> std::result::Result<MetaTarget, LogsExportError> {
+    let target = match raw {
+        None => return Ok(MetaTarget::Off),
+        // `--meta ""` 与 `--meta` 同义：clap 的 `default_missing_value` 就是空串。
+        Some(value) if value.trim().is_empty() => MetaTarget::Beside,
+        Some(value) => MetaTarget::Explicit(PathBuf::from(value)),
+    };
+    if format == LogsExportFormat::Json {
+        return Err(LogsExportError::usage(
+            "--meta 只对 csv 生效：json 导出本身已经带 exportedAt/filters/count/hasMore"
+                .to_string(),
+        ));
+    }
+    if target == MetaTarget::Beside && out == "-" {
+        return Err(LogsExportError::usage(
+            "--meta 不带值时得知道写在哪个文件旁边：--out - 是标准输出（改成 --meta <path>）"
+                .to_string(),
+        ));
+    }
+    Ok(target)
+}
+
+/// 一次交付的结果：写 meta 要用它对齐时间戳，`--out -` 时还要用它给摘要。
+///
+/// 落文件时 `sha256`/`bytes` 不会被直接采信——[`write_meta_sidecar`] 会回读磁盘再算
+/// 一遍，这里留一份是为了「正文只进了管道、没有文件可回读」的那条路。
+struct ExportWritten {
+    exported_at: String,
+    sha256: String,
+    bytes: usize,
+}
+
 /// 参数错误的退出码：和 clap 自己的参数解析失败一致（`2`）。
 const LOGS_EXPORT_EXIT_USAGE: i32 = 2;
 
@@ -1986,6 +2048,9 @@ struct LogsExportArgs {
     plugin: Vec<String>,
     search: Option<String>,
     limit: Option<i64>,
+    /// `None` = 不要旁挂；`Some("")` = `--meta` 不带值（自己算路径）；
+    /// `Some(path)` = 用户指定（可能是目录）。
+    meta: Option<String>,
     data_dir: Option<PathBuf>,
 }
 
@@ -2016,6 +2081,9 @@ fn logs_export_inner(args: LogsExportArgs) -> std::result::Result<(), LogsExport
         args.search.as_deref(),
         args.limit,
     )?;
+    // `--meta` 的落点先算明白：`--format json` 与 `--out -` 不带值都是**参数错误**，
+    // 得在碰任何文件之前就退出码 2（见 [`logs_export_meta_target`] 的注释）。
+    let meta = logs_export_meta_target(args.meta.as_deref(), &args.out, args.format)?;
 
     // 数据目录解析与 `logs` 一样走 `AppConfig::resolve`；`ensure_dirs` **不调用**：
     // 导出只读一份已有的库，不需要 `sessions/`、`files/`、`plugins/` 这几个目录。
@@ -2026,27 +2094,41 @@ fn logs_export_inner(args: LogsExportArgs) -> std::result::Result<(), LogsExport
         // 没有库 = 这个宿主从来没写过日志。不去 `Store::open`（那会建库 + 跑迁移），
         // 直接给一份空档案，形状仍然合法：下游脚本不用为「空库」写第二个分支。
         let empty: Vec<lumen_store::plugin_logs::AggregateLogEntry> = Vec::new();
-        return write_export_body(&args.out, args.format, &plan, &empty, false);
+        let written = write_export_body(&args.out, args.format, &plan, &empty, false)?;
+        return write_meta_sidecar(
+            &meta,
+            &args.out,
+            args.format,
+            &plan,
+            &empty,
+            false,
+            &written,
+        );
     }
     let store =
         lumen_store::Store::open(&db_path).map_err(|e| LogsExportError::runtime(e.to_string()))?;
-    run_logs_export(&store, args.format, &args.out, plan)
+    run_logs_export(&store, args.format, &args.out, plan, &meta)
 }
 
 /// 把已经取到的行渲染成 CSV / JSON 并交付（stdout 或文件）。
 ///
 /// 单独抽出来是为了「空库」那条路：它没有 `Store`，但输出形状必须和正常路径一样。
+///
+/// 返回值把 `exportedAt` 一起交出去：`--meta` 要写的时间和这份正文里的时间是同一
+/// 时刻（两处各取一次 `now_iso` 会差几毫秒，事后对账就成了「文件说 10:00:00.001、
+/// meta 说 10:00:00.004」这种没法解释的差）。
 fn write_export_body(
     out: &str,
     format: LogsExportFormat,
     plan: &LogsExportPlan,
     entries: &[lumen_store::plugin_logs::AggregateLogEntry],
     has_more: bool,
-) -> std::result::Result<(), LogsExportError> {
+) -> std::result::Result<ExportWritten, LogsExportError> {
+    let exported_at = lumen_core::time::now_iso();
     let body = match format {
         LogsExportFormat::Csv => export_csv(entries),
         LogsExportFormat::Json => serde_json::json!({
-            "exportedAt": lumen_core::time::now_iso(),
+            "exportedAt": exported_at,
             // 回显**归一后**的条件（`level` 的大小写、`since` 的毫秒串、搜索词的
             // trim + 截断都在这一层生效），字段名与 HTTP 端点完全一致。
             "filters": {
@@ -2062,6 +2144,11 @@ fn write_export_body(
         })
         // `Value` 的 Display 就是紧凑 JSON，不会失败，所以这里是纯字符串拼装。
         .to_string(),
+    };
+    let written = ExportWritten {
+        exported_at,
+        sha256: lumen_plugins::registry::sha256_hex(body.as_bytes()),
+        bytes: body.len(),
     };
 
     if out == "-" {
@@ -2092,7 +2179,127 @@ fn write_export_body(
             plan.rows
         );
     }
+    Ok(written)
+}
+
+/// 写旁挂 meta 文件：`{kind, version, exportedAt, format, filters, count, hasMore, file}`。
+///
+/// **顺序是有讲究的**：调用点保证「导出文件已经落盘」之后才进来，这里再回读它算
+/// sha256，最后才写 meta。反过来（先算 hash 再写正文）会得到一份摘要和文件对不上的
+/// meta——而这份 meta 的全部意义就是让事后核对能对上。
+///
+/// 失败语义：正文已经写成功、只有 meta 写失败时，**不删导出文件**（用户要的是它），
+/// 把「导出文件已写成功，meta 写入失败」讲清楚并返回运行错误（退出码 1）。
+fn write_meta_sidecar(
+    target: &MetaTarget,
+    out: &str,
+    format: LogsExportFormat,
+    plan: &LogsExportPlan,
+    entries: &[lumen_store::plugin_logs::AggregateLogEntry],
+    has_more: bool,
+    written: &ExportWritten,
+) -> std::result::Result<(), LogsExportError> {
+    if *target == MetaTarget::Off {
+        return Ok(());
+    }
+
+    // 落文件时**回读磁盘**再算一遍：`fs::write` 只承诺把字节交给内核，回读这一步
+    // 顺带确认「用户真能拿到这么多字节」（也是 smoke 里 `sha256sum` 对得上的前提）。
+    let (file_name, bytes, sha256) = if out == "-" {
+        // `--out -` 只认显式路径（见 [`logs_export_meta_target`]）：正文已经进了管道，
+        // 没有文件可回读，能对账的只有「我们发出去的那串字节」。
+        ("-".to_string(), written.bytes, written.sha256.clone())
+    } else {
+        let path = PathBuf::from(out);
+        let raw = std::fs::read(&path).map_err(|e| {
+            LogsExportError::runtime(format!(
+                "导出文件已写成功（{out}），但算 sha256 前读回失败：{e}"
+            ))
+        })?;
+        (
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| out.to_string()),
+            raw.len(),
+            lumen_plugins::registry::sha256_hex(&raw),
+        )
+    };
+
+    let meta_path = meta_sidecar_path(target, &PathBuf::from(out));
+    let body = serde_json::json!({
+        "kind": "lumen.plugin-logs.export",
+        "version": 1,
+        "exportedAt": written.exported_at,
+        "format": match format {
+            LogsExportFormat::Csv => "csv",
+            LogsExportFormat::Json => "json",
+        },
+        "filters": {
+            // 字段名与 JSON 导出 / HTTP 端点一致；只有 `limit` 是 meta 独有——
+            // 导出文件本身看不出「当时最多要了几行」，而它正是「我是不是漏了」的关键。
+            "level": plan.filter.min_level.map(|level| level.as_str()),
+            "since": plan.filter.since,
+            "until": plan.filter.until,
+            "plugin": plan.filter.plugins,
+            "search": plan.filter.search,
+            // 实际生效的行数上限（夹取之后），不是命令行原样传进来的那个数。
+            "limit": plan.rows,
+        },
+        "count": entries.len(),
+        "hasMore": has_more,
+        "file": {
+            "name": file_name,
+            "bytes": bytes,
+            "sha256": sha256,
+        },
+    });
+    // 美化过再落盘：这份文件是给人 `cat` 的（字段少、层级浅，紧凑省下的那几十字节
+    // 不值得让人眯着眼睛读一行）。
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string())
+    );
+    std::fs::write(&meta_path, text.as_bytes()).map_err(|e| {
+        LogsExportError::runtime(format!(
+            "导出文件已写成功（{out}），meta 写入失败：{}：{e}（导出文件保留，没删）",
+            meta_path.display()
+        ))
+    })?;
+    eprintln!(
+        "✓ 已写旁挂元数据 {}（sha256 {}）",
+        meta_path.display(),
+        sha256
+    );
     Ok(())
+}
+
+/// 旁挂文件最终落在哪。
+///
+/// 两种形态共用一套命名：导出文件的**主干名** + `.meta.json`（`logs.csv` →
+/// `logs.meta.json`）。显式路径指向一个已存在的目录时也用同一套名字——这样
+/// 「`--meta`」和「`--meta <那个目录>`」落出来的文件名一样，脚本里可以互换。
+fn meta_sidecar_path(target: &MetaTarget, export_path: &std::path::Path) -> PathBuf {
+    match target {
+        // `Off` 在调用点提前返回；这里给个和 `Beside` 一样的答案，免得写 `panic!`。
+        MetaTarget::Off | MetaTarget::Beside => {
+            export_path.with_file_name(sidecar_name(export_path))
+        }
+        MetaTarget::Explicit(path) if path.is_dir() => path.join(sidecar_name(export_path)),
+        MetaTarget::Explicit(path) => path.clone(),
+    }
+}
+
+/// `logs.csv` → `logs.meta.json`；没有扩展名（`logs`）时也是 `logs.meta.json`。
+///
+/// `--out -` 落进目录（`--meta <目录>`）时主干名是个 `-`，写出来会是 `-.meta.json`——
+/// 那是给人看的文件名里最没用的一种，所以这里回落到默认主干名。
+fn sidecar_name(export_path: &std::path::Path) -> String {
+    let stem = export_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| !stem.is_empty() && stem != "-")
+        .unwrap_or_else(|| "lumen-plugin-logs".to_string());
+    format!("{stem}.meta.json")
 }
 
 /// `lumen plugin logs-export`：把**当前筛选下最新的一批**跨插件日志导到文件或 stdout。
@@ -2108,6 +2315,7 @@ fn run_logs_export(
     format: LogsExportFormat,
     out: &str,
     plan: LogsExportPlan,
+    meta: &MetaTarget,
 ) -> std::result::Result<(), LogsExportError> {
     // 取数要放在 tokio 运行时里：`export_aggregate_logs` 内部走 `spawn_blocking`。
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2120,7 +2328,9 @@ fn run_logs_export(
         .map_err(|e| LogsExportError::runtime(e.to_string()))?;
     let has_more = entries.len() as i64 > plan.rows;
     entries.truncate(plan.rows as usize);
-    write_export_body(out, format, &plan, &entries, has_more)
+    let written = write_export_body(out, format, &plan, &entries, has_more)?;
+    // 正文已经落盘（或进了管道）才轮到 meta：见 [`write_meta_sidecar`] 的顺序说明。
+    write_meta_sidecar(meta, out, format, &plan, &entries, has_more, &written)
 }
 
 /// CLI 会话列：标题优先；找不到标题时用 id 前 12 个字符；没有会话显示 `-`。
@@ -3921,5 +4131,149 @@ mod tests {
             "最后一行以单个 CRLF 收尾：{body:?}"
         );
         assert!(!body.ends_with("\r\n\r\n"), "不能多出一个空行：{body:?}");
+    }
+
+    /// `--meta` 的三种形态：不带值（clap 的 `default_missing_value` 给空串）、显式路径、
+    /// 后面紧跟另一个开关时不能把那个开关吞成值；不给就是 `None`。
+    #[test]
+    fn meta_flag_takes_an_optional_path() {
+        match parse_export(&["--meta"]).unwrap() {
+            PluginAction::LogsExport { meta, .. } => assert_eq!(meta.as_deref(), Some("")),
+            other => panic!("解析成了别的子命令：{other:?}"),
+        }
+        match parse_export(&["--meta", "/tmp/x.meta.json"]).unwrap() {
+            PluginAction::LogsExport { meta, .. } => {
+                assert_eq!(meta.as_deref(), Some("/tmp/x.meta.json"));
+            }
+            other => panic!("解析成了别的子命令：{other:?}"),
+        }
+        match parse_export(&["--meta", "--out", "/tmp/a.csv"]).unwrap() {
+            PluginAction::LogsExport { meta, out, .. } => {
+                assert_eq!(meta.as_deref(), Some(""), "不能把后面的 --out 当成路径");
+                assert_eq!(out, "/tmp/a.csv");
+            }
+            other => panic!("解析成了别的子命令：{other:?}"),
+        }
+        match parse_export(&[]).unwrap() {
+            PluginAction::LogsExport { meta, .. } => assert_eq!(meta, None, "缺省不写 meta"),
+            other => panic!("解析成了别的子命令：{other:?}"),
+        }
+    }
+
+    /// `--meta` 与 `--format json` / `--out -` 的组合是**参数错误**（退出码 2），
+    /// 不能等正文写完才报运行错误：那时用户已经从管道里拿到一份完整 CSV 了。
+    #[test]
+    fn meta_rejects_json_and_blind_stdout() {
+        let err = logs_export_meta_target(Some(""), "/tmp/a.csv", LogsExportFormat::Json)
+            .expect_err("json + meta 是参数错误");
+        assert_eq!(err.code(), 2);
+        assert!(
+            err.message().contains("只对 csv 生效"),
+            "要说清为什么：{}",
+            err.message()
+        );
+
+        let err = logs_export_meta_target(Some(""), "-", LogsExportFormat::Csv)
+            .expect_err("stdout 旁边没有「旁边」");
+        assert_eq!(err.code(), 2);
+
+        // 显式路径可以配 stdout：正文进管道，摘要算「我们发出去的那串字节」。
+        assert_eq!(
+            logs_export_meta_target(Some("/tmp/a.meta.json"), "-", LogsExportFormat::Csv).unwrap(),
+            MetaTarget::Explicit(PathBuf::from("/tmp/a.meta.json"))
+        );
+        assert_eq!(
+            logs_export_meta_target(None, "-", LogsExportFormat::Csv).unwrap(),
+            MetaTarget::Off
+        );
+    }
+
+    /// 旁挂文件名：`logs.csv` → `logs.meta.json`；显式目录用同一套主干名。
+    #[test]
+    fn meta_sidecar_naming_strips_the_extension() {
+        let export = std::path::Path::new("/tmp/lumen/logs.csv");
+        assert_eq!(
+            meta_sidecar_path(&MetaTarget::Beside, export),
+            PathBuf::from("/tmp/lumen/logs.meta.json")
+        );
+        let dir = std::env::temp_dir();
+        assert_eq!(
+            meta_sidecar_path(&MetaTarget::Explicit(dir.clone()), export),
+            dir.join("logs.meta.json")
+        );
+        assert_eq!(
+            meta_sidecar_path(&MetaTarget::Explicit(PathBuf::from("/tmp/x.json")), export),
+            PathBuf::from("/tmp/x.json")
+        );
+        assert_eq!(
+            sidecar_name(std::path::Path::new("/tmp/logs")),
+            "logs.meta.json",
+            "没有扩展名时就是 <名字>.meta.json"
+        );
+    }
+
+    /// 端到端：先落正文、再算摘要、最后写 meta；`count` 是**数据行**（不含表头），
+    /// 摘要与磁盘上的字节一致（和 smoke 里 `sha256sum` 那条同一个口径）。
+    #[test]
+    fn meta_sidecar_matches_the_written_file() {
+        let dir = std::env::temp_dir().join(format!("lumen-meta-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("logs.csv");
+        let out = out.to_str().unwrap().to_string();
+        let rows = [
+            entry("2026-12-01T00:00:00.000Z", "demo", "warn", None, "a,b"),
+            entry(
+                "2026-12-01T00:00:01.000Z",
+                "demo",
+                "error",
+                None,
+                "换行\n也行",
+            ),
+        ];
+        let plan = logs_export_plan(
+            &["demo".to_string()],
+            Some("warn"),
+            None,
+            None,
+            None,
+            Some(10),
+        )
+        .unwrap();
+        let written = write_export_body(&out, LogsExportFormat::Csv, &plan, &rows, false).unwrap();
+        write_meta_sidecar(
+            &MetaTarget::Beside,
+            &out,
+            LogsExportFormat::Csv,
+            &plan,
+            &rows,
+            false,
+            &written,
+        )
+        .unwrap();
+
+        let text = std::fs::read_to_string(dir.join("logs.meta.json")).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(meta["kind"], "lumen.plugin-logs.export");
+        assert_eq!(meta["version"], 1);
+        assert_eq!(meta["format"], "csv");
+        assert_eq!(meta["count"], 2, "两条日志 = 两行数据（不含表头）");
+        assert_eq!(meta["hasMore"], false);
+        assert_eq!(meta["filters"]["level"], "warn");
+        assert_eq!(meta["filters"]["plugin"], serde_json::json!(["demo"]));
+        assert_eq!(meta["filters"]["limit"], 10);
+        assert_eq!(meta["file"]["name"], "logs.csv", "只记文件名，不记路径");
+
+        let disk = std::fs::read(&out).unwrap();
+        assert_eq!(meta["file"]["bytes"], disk.len());
+        assert_eq!(
+            meta["file"]["sha256"],
+            lumen_plugins::registry::file_sha256(std::path::Path::new(&out)).unwrap()
+        );
+        // `count` = 2 与「CRLF 出现 3 次（表头 + 两条数据）」并不矛盾：表头不算数据行。
+        // 也不能用「数 `\n`」来数行——第二条消息里那个裸 `\n` 是引号内的字段换行，
+        // 纪录分隔符只认 CRLF。
+        let crlf = disk.windows(2).filter(|pair| *pair == b"\r\n").count();
+        assert_eq!(crlf, 3);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

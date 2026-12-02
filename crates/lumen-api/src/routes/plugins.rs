@@ -15,7 +15,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use lumen_core::models::PluginInfo;
 use lumen_core::time;
 use lumen_plugins::config_history;
-use lumen_plugins::registry::{RegistryEntry, SignatureVerdict};
+use lumen_plugins::registry::{sha256_hex, RegistryEntry, SignatureVerdict};
 use lumen_plugins::HookEntry;
 use lumen_plugins::HookPoint;
 use lumen_store::plugin_logs::{
@@ -729,6 +729,20 @@ impl ExportFormat {
     }
 }
 
+/// 解析 `meta`：缺省关，只认「开」与「关」两组字面量。
+///
+/// 空串按「没传」处理（和本路由里 `plugin=` / `search=` / `format=` 一个口径）；
+/// 别的值一律 400——把 `meta=yes` 静默当成开或关，都会让人以为头「该在却不在」，
+/// 而这类事只有等到事后核对口径时才会发现。
+fn parse_meta_flag(raw: Option<&str>) -> ApiResult<bool> {
+    let raw = raw.map(|value| value.trim().to_ascii_lowercase());
+    match raw.as_deref() {
+        None | Some("") | Some("0") | Some("false") => Ok(false),
+        Some("1") | Some("true") => Ok(true),
+        Some(_) => Err(ApiError::bad_request("meta 只能是 1 或 true（缺省关）")),
+    }
+}
+
 /// `GET /api/plugins/logs/export` 的查询参数：列表那套筛选 + `format`。
 ///
 /// 字段是**显式列出来**的，不是 `#[serde(flatten)]` 一个 [`AggregateLogQuery`]：
@@ -739,6 +753,10 @@ impl ExportFormat {
 pub struct AggregateLogExportQuery {
     /// `csv`（缺省）或 `json`；其它值 400。
     pub format: Option<String>,
+    /// `meta=1`：给 CSV 导出加一个 `x-lumen-meta-sha256` 响应头（缺省关，见
+    /// [`parse_meta_flag`] 与 [`aggregate_logs_export`] 的注释）。**不产第二个文件**：
+    /// 浏览器下载突然变成两个文件会被拦，所以 HTTP 侧只给一个布尔和一个摘要头。
+    pub meta: Option<String>,
     /// 等级阈值，口径与 `/plugins/logs` **逐字一致**（≥ 该级别）。
     pub level: Option<String>,
     pub since: Option<String>,
@@ -871,11 +889,31 @@ fn export_csv(entries: &[AggregateLogEntry]) -> String {
 /// CSV 与 JSON 的差别只在**正文**：JSON 额外带上 `exportedAt` / `filters`（归一后的
 /// 筛选条件，便于事后核对「这份档案是按什么条件导的」）/ `count` / `hasMore`，
 /// `items` 与列表端点的 item 同形同序（新 → 旧）。
+///
+/// `meta=1`（只对 `csv` 生效，配 `json` 是 400）**不改正文一个字节**，只多一个
+/// `x-lumen-meta-sha256: <hex>` 响应头：它是「这份 CSV 的口径 JSON」的 sha256——
+/// 也就是把 `{exportedAt, filters, count, hasMore}`（与 `format=json` 的正文同形，
+/// 只是没有 `items`）按**紧凑 JSON / 键按字典序 / 非 ASCII 原样 UTF-8** 序列化出来的
+/// 那串字节。客户端照文档自己拼一份、算一遍，就知道口径对不对得上（序列化口径见
+/// `docs/API.md` 的「插件日志导出」）。
+///
+/// 为什么不是 `x-lumen-meta: <base64url(JSON)>`：头里塞大对象会被网关截断，而
+/// `filters.plugin` 装满 64 个 id 时能撑到几 KB；为什么 HTTP 侧**不产第二个文件**：
+/// 一个 URL 突然下两个文件，浏览器（和 `curl -O`）会拦掉第二个，用户手里只剩一个
+/// 没有旁挂的 CSV。要真文件请用 CLI 的 `--meta`。
 async fn aggregate_logs_export(
     State(state): State<Arc<AppState>>,
     Query(query): Query<AggregateLogExportQuery>,
 ) -> ApiResult<Response> {
     let format = ExportFormat::parse(query.format.as_deref())?;
+    let want_meta = parse_meta_flag(query.meta.as_deref())?;
+    // JSON 正文自己就带着 `exportedAt`/`filters`/`count`/`hasMore`，再挂一个摘要头是
+    // 同一件事说两遍；更糟的是客户端会以为「还有一个 meta 文件要下」。直接说清楚。
+    if want_meta && format == ExportFormat::Json {
+        return Err(ApiError::bad_request(
+            "meta 只对 csv 生效（json 自带 filters）",
+        ));
+    }
     let plan = aggregate_log_export_plan(&query)?;
     let mut entries = state
         .store
@@ -889,19 +927,21 @@ async fn aggregate_logs_export(
     let exported_at = time::now_iso();
     let date = exported_at.get(..10).unwrap_or("logs");
     let filename = format!("lumen-plugin-logs-{date}.{}", format.extension());
+    // 回显**归一后**的条件（`level` 的大小写、`since` 的毫秒串、搜索词的 trim +
+    // 截断都在这一层生效），和列表端点一个口径。JSON 正文与 `meta` 的指纹共用这一份：
+    // 两处各拼一遍 JSON，迟早会在某个字段名上分叉。
+    let filters = json!({
+        "level": plan.filter.min_level.map(LogLevel::as_str),
+        "since": plan.filter.since,
+        "until": plan.filter.until,
+        "plugin": plan.filter.plugins,
+        "search": plan.search.search,
+    });
     let body = match format {
         ExportFormat::Csv => export_csv(&entries),
         ExportFormat::Json => json!({
             "exportedAt": exported_at,
-            "filters": {
-                // 回显**归一后**的条件（`level` 的大小写、`since` 的毫秒串、
-                // 搜索词的 trim + 截断都在这一层生效），和列表端点一个口径。
-                "level": plan.filter.min_level.map(LogLevel::as_str),
-                "since": plan.filter.since,
-                "until": plan.filter.until,
-                "plugin": plan.filter.plugins,
-                "search": plan.search.search,
-            },
+            "filters": filters,
             "count": entries.len(),
             "hasMore": has_more,
             "items": entries,
@@ -924,6 +964,22 @@ async fn aggregate_logs_export(
         headers.insert(
             HeaderName::from_static("x-lumen-truncated"),
             HeaderValue::from_static("1"),
+        );
+    }
+    if want_meta {
+        // 算的是「客户端照着文档自己拼出来的那份口径 JSON」，**不是** CSV 正文的哈希：
+        // 正文里没有 `exportedAt`/`filters`/`count`，正文哈希对客户端核对口径毫无用处。
+        let meta_body = json!({
+            "exportedAt": exported_at,
+            "filters": filters,
+            "count": entries.len(),
+            "hasMore": has_more,
+        })
+        .to_string();
+        headers.insert(
+            HeaderName::from_static("x-lumen-meta-sha256"),
+            HeaderValue::from_str(&sha256_hex(meta_body.as_bytes()))
+                .unwrap_or_else(|_| HeaderValue::from_static("")),
         );
     }
     Ok((headers, body).into_response())
@@ -4653,6 +4709,20 @@ mod log_filter_tests {
             ExportFormat::Json.content_type(),
             "application/json; charset=utf-8"
         );
+    }
+
+    /// `meta` 是真/假两种取值：缺省关、空串算没传、大小写与空白不敏感、别的值 400。
+    #[test]
+    fn meta_flag_accepts_only_yes_and_no() {
+        assert!(!parse_meta_flag(None).unwrap(), "缺省关");
+        assert!(!parse_meta_flag(Some("")).unwrap(), "空串按没传");
+        assert!(!parse_meta_flag(Some("0")).unwrap());
+        assert!(!parse_meta_flag(Some(" FALSE ")).unwrap());
+        assert!(parse_meta_flag(Some("1")).unwrap());
+        assert!(parse_meta_flag(Some("True")).unwrap());
+
+        let err = parse_meta_flag(Some("yes")).expect_err("别的值一律 400");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
