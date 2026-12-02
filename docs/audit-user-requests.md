@@ -650,3 +650,7 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
   帧内容属诊断信息不作契约。
 - **验收**：`cargo test --workspace` **830 passed**、release smoke **477/477**、release e2e
   **461/461 @ 40 页**、clippy `-D warnings` 与 `fmt` 全绿；release 46,972,344 B；7787 已重启。
+- **交付后的一处红**：`check · windows-latest` 挂了上面那条重写过的栈断言——真实帧名在 Windows
+  上比 Linux 长得多，第一次把「每帧 ≤ 220 字符」踩到，实际 221（`capture_stack` 裁断时补了一个
+  `…`）。上限改成「预算 + 1 个字符」并把 tag `v0.70.0-g47` 重新指向修复提交，重推后 CI 七 job
+  与 Release 全绿。教训写在测试注释里：**裁断产生的省略号也占一个字符**。
