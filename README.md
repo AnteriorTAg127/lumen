@@ -55,6 +55,7 @@ pnpm --dir web dev                         # 终端 B：前端热更新，Vite �
 | 插件（WASM） | wasmi 沙箱 + 能力授权（`kv`/`time`/`http`/`log`）、市场与签名、自带页面与动作（只读直连、会改动机器的两步确认）、四个钩子、斜杠指令、11 种配置类型、插件日志 | [插件](docs/features/plugin-management.md) |
 | 上下文管理 | 超阈值把旧消息折成 `b1`、`b2`… 摘要块（块账本可查、原文可检索可还原），提示词分层让前缀缓存持续命中 | [细节](docs/features/overview-details.md#上下文折叠与提示词缓存) |
 | 记忆 | `global` / `session` 两种作用域 × `fact`/`preference`/`decision`/`insight`/`task` 五类，按节奏抽取、按相关度注入 | [记忆](docs/features/memory-knowledge.md) |
+| 会话预设 | 把模型 / 人设 / 工具白名单 / 提示词模板 / 工作区存成一套，一键套到任意会话（物化成 `preset:<id>` 人格，删预设不级联） | [预设](docs/features/agent-presets.md) |
 | 技能（Skills） | 磁盘上的 `SKILL.md`：清单每轮注入、全文按需读，模型可用四个工具自我维护 | [技能](docs/features/skills.md) |
 | 多模态生成 | `image` / `music` / `audio` / `video` 四个槽位，按提供商类别分派 OpenAI 兼容或 MiniMax 原生协议 | [模态与生成](docs/features/models.md) |
 | 成本与可靠性 | 路由候选链 + 回退、结构化重试与熔断、日/月/会话预算、Prompt 模板版本与灰度、每回合 Trace | [成本](docs/features/cost-reliability.md) |

@@ -217,5 +217,6 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | [plugin-config-history-sync.md](plugin-config-history-sync.md) | 配置历史 20 版、回滚、随包跨机 |
 | [plugin-trust-rotation.md](plugin-trust-rotation.md) | 当前/退役密钥三档与轮换步骤 |
 | [plugin-logs.md](plugin-logs.md) | 插件日志、崩溃栈、筛选与导出 |
+| [agent-presets.md](agent-presets.md) | 会话预设：把模型 / 人设 / 工具白名单存成一套，套到任意会话 |
 | [plugin-management.md](plugin-management.md) | `/plugins` 页、运行时台账、备份与报告 |
 | [approval-ledger.md](approval-ledger.md) | 审批账本 v9、`/api/audit`、`/audit` 页、`lumen audit`、待确认收件箱 |
