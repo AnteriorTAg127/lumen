@@ -2,7 +2,7 @@ import { Copy, Download, Pencil, Play, Plus, SlidersHorizontal, Trash2, Upload }
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../lib/api';
 import { costApi } from '../../lib/costApi';
-import type { AgentPreset, ApprovalMode, MemoryScope, ModelRow, PresetImport, PresetInput, Provider, Session, ToolSpec } from '../../lib/types';
+import type { AgentPreset, ApprovalMode, MemoryScope, ModelRow, PresetImport, PresetInput, Provider, Session, SkillListResult, SkillSummary, ToolSpec } from '../../lib/types';
 import { DeleteConfirmation, errorMessage, SettingsError, SettingsLoading, SettingsNotice, useSettingsAction, useSettingsResource } from './common';
 
 /**
@@ -17,26 +17,44 @@ const templateNames = async () => {
     return [];
   }
 };
+/**
+ * 技能库：打开面板时读一次。失败不算致命（老后端 / 演示模式），把原文交给表单里的
+ * `SettingsNotice`，别把整套预设一起顶掉——没有技能列表也还能改别的字段。
+ * 兼容两种键名：0.69 的 `{ items }` 与正在换的 `{ skills, total }`。
+ */
+const skillChoices = async (): Promise<{ items: SkillSummary[]; error: string }> => {
+  try {
+    const result = await api.listSkills() as SkillListResult & { skills?: SkillSummary[] };
+    const items = Array.isArray(result.items) ? result.items : Array.isArray(result.skills) ? result.skills : [];
+    return { items: [...items].sort((left, right) => left.name.localeCompare(right.name)), error: '' };
+  } catch (cause) {
+    return { items: [], error: errorMessage(cause) };
+  }
+};
 const load = async () => {
-  const [list, models, tools, providers, sessions, templates] = await Promise.all([
-    api.presets(), api.models(), api.tools(), api.providers(), api.sessions(true), templateNames(),
+  const [list, models, tools, providers, sessions, templates, skills] = await Promise.all([
+    api.presets(), api.models(), api.tools(), api.providers(), api.sessions(true), templateNames(), skillChoices(),
   ]);
-  return { list, models, tools, providers, sessions, templates };
+  return { list, models, tools, providers, sessions, templates, skills };
 };
 const approvals: Record<ApprovalMode, string> = { auto: '自动', ask: '询问', read_only: '只读' };
 const scopes: Record<MemoryScope, string> = { off: '关闭', session: '会话', global: '全局' };
 /** 契约校验：`workspaceDir` 非空时必须是绝对路径（`/`、盘符或 UNC 开头）。 */
 const absolutePath = (value: string) => /^(\/|[A-Za-z]:[\\/]|\\\\)/.test(value);
+/** 技能白名单上限：与后端同一条规则。 */
+const SKILL_LIMIT = 32;
 const summaryOf = (item: AgentPreset) => [
   item.providerId ? (item.modelId ? `${item.providerId}/${item.modelId}` : item.providerId) : '跟随会话',
   `温度 ${item.temperature}`,
   item.allowedTools.length ? `工具 ${item.allowedTools.length} 个` : '工具不限制',
+  item.skills?.length ? `技能白名单 ${item.skills.length} 项` : '不限技能',
 ].join(' · ');
 const draftFor = (preset?: AgentPreset) => ({
   name: preset?.name ?? '', description: preset?.description ?? '', systemPrompt: preset?.systemPrompt ?? '',
   providerId: preset?.providerId ?? '', modelId: preset?.modelId ?? '',
   temperature: preset?.temperature ?? 0.7, topP: preset?.topP ?? 1, maxTokens: preset?.maxTokens ?? 4096,
-  approval: preset?.approval ?? 'ask', allowedTools: preset?.allowedTools ?? [], memoryScope: preset?.memoryScope ?? 'session',
+  approval: preset?.approval ?? 'ask', allowedTools: preset?.allowedTools ?? [], skills: preset?.skills ?? [],
+  memoryScope: preset?.memoryScope ?? 'session',
   timeAwareness: preset?.timeAwareness ?? true, autoCompact: preset?.autoCompact ?? true,
   promptTemplate: preset?.promptTemplate ?? '', workspaceDir: preset?.workspaceDir ?? '',
 });
@@ -187,6 +205,10 @@ function PresetEditor({ preset, data, onSave, onDelete }: {
   const providerChoices: Provider[] = data.providers;
   const modelChoices: ModelRow[] = data.models.filter(model => !draft.providerId || model.providerId === draft.providerId);
   const toolNames = [...new Set([...data.tools.map((tool: ToolSpec) => tool.name), ...draft.allowedTools])].sort((left, right) => left.localeCompare(right));
+  // 技能名取「库里的 ∪ 预设里已有的」：导入的预设可能带着本机没有的技能，编辑时别把它悄悄丢掉。
+  const skillNames = [...new Set([...data.skills.items.map(item => item.name), ...draft.skills])].sort((left, right) => left.localeCompare(right));
+  const atSkillLimit = draft.skills.length >= SKILL_LIMIT;
+  const skillHint = (name: string) => data.skills.items.find(item => item.name === name)?.description ?? '';
   const templates = [...new Set([...data.templates, draft.promptTemplate].filter(Boolean))].sort((left, right) => left.localeCompare(right));
   const save = () => action.run(async () => {
     const name = draft.name.trim();
@@ -199,11 +221,14 @@ function PresetEditor({ preset, data, onSave, onDelete }: {
     if (workspaceDir && !absolutePath(workspaceDir)) throw Error('工作区必须是绝对路径（以 / 或盘符开头）');
     // 与后端同一套规则：工具去重、最多 64 个；空数组 = 不限制。
     const allowedTools = [...new Set(draft.allowedTools.map(tool => tool.trim()).filter(Boolean))].slice(0, 64);
+    // 技能白名单同一套：去重、最多 32 项、按字母序提交（后端去重保序，前端先排好便于对齐）。
+    const skills = [...new Set(draft.skills.map(name => name.trim()).filter(Boolean))]
+      .slice(0, SKILL_LIMIT).sort((left, right) => left.localeCompare(right));
     const input: PresetInput = {
       name, description: draft.description.trim() || null, systemPrompt: draft.systemPrompt,
       providerId: draft.providerId || null, modelId: draft.modelId || null,
       temperature: draft.temperature, topP: draft.topP, maxTokens: Math.round(draft.maxTokens),
-      approval: draft.approval, allowedTools, memoryScope: draft.memoryScope,
+      approval: draft.approval, allowedTools, skills, memoryScope: draft.memoryScope,
       timeAwareness: draft.timeAwareness, autoCompact: draft.autoCompact,
       promptTemplate: draft.promptTemplate || null, workspaceDir: workspaceDir || null,
     };
@@ -251,6 +276,24 @@ function PresetEditor({ preset, data, onSave, onDelete }: {
             {toolNames.length ? <div className="settings-tool-list">{toolNames.map(name => <label key={name} className="toggle-field" title={data.tools.find((tool: ToolSpec) => tool.name === name)?.description}><input type="checkbox" checked={draft.allowedTools.includes(name)} onChange={event => edit({ allowedTools: event.target.checked ? [...draft.allowedTools, name] : draft.allowedTools.filter(item => item !== name) })}/> <code>{name}</code></label>)}</div> : <p className="panel-empty">暂无可选工具</p>}
           </div>
         </details>
+        <fieldset className="settings-preset-skills" data-preset-skills>
+          <legend>技能白名单 <span className="muted">{draft.skills.length ? `已选 ${draft.skills.length} / ${SKILL_LIMIT}` : '不限技能'}</span></legend>
+          <p className="settings-help">不勾选 = 不限技能。勾中后会话里的 `skill_list` / `skill_read` 只认这些技能，最多 {SKILL_LIMIT} 个。</p>
+          {data.skills.error && <SettingsNotice notice={{ text: data.skills.error, error: true }}/>}
+          {skillNames.length ? <div className="settings-preset-skill-list">
+            {skillNames.map(name => {
+              const checked = draft.skills.includes(name);
+              const description = skillHint(name);
+              return <label key={name} className="settings-preset-skill" title={description || undefined}>
+                <input type="checkbox" data-preset-skill={name} aria-label={`技能 ${name}`} checked={checked} disabled={!checked && atSkillLimit}
+                  onChange={event => edit({ skills: event.target.checked ? [...draft.skills, name] : draft.skills.filter(item => item !== name) })}/>
+                <code>{name}</code>
+                {description && <small>{description}</small>}
+              </label>;
+            })}
+          </div> : !data.skills.error && <p className="panel-empty">技能库还没有技能：先去「设置 → 技能」建一个，或从导入的预设里继承名字。</p>}
+          {atSkillLimit && skillNames.some(name => !draft.skills.includes(name)) && <p className="settings-help">已选满 {SKILL_LIMIT} 个：取消一个已勾选项才能再选。</p>}
+        </fieldset>
       </fieldset>
       {!confirm && <SettingsNotice notice={action.notice}/>}
       <div className="form-actions settings-actions">

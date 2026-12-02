@@ -1,7 +1,7 @@
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetDownload, PresetExport, PresetImport, PresetImported, PresetInput, PresetList, PresetSaved, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetDownload, PresetExport, PresetImport, PresetImported, PresetInput, PresetList, PresetSaved, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, SkillListResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -132,7 +132,7 @@ let presetRows: AgentPreset[] = [
     systemPrompt: '你是严格的代码审查者：先给结论，再按严重程度列出问题，每条都给出可执行的修改建议。',
     providerId: null, modelId: null,
     temperature: 0.3, topP: 0.95, maxTokens: 8192,
-    approval: 'ask', allowedTools: ['time_now'], memoryScope: 'session',
+    approval: 'ask', allowedTools: ['time_now'], skills: ['code-review'], memoryScope: 'session',
     timeAwareness: true, autoCompact: true,
     promptTemplate: null, workspaceDir: null,
     createdAt: date(), updatedAt: date(),
@@ -142,10 +142,24 @@ let presetRows: AgentPreset[] = [
     systemPrompt: '你是产品文案编辑：给三个不同语气的版本，并标注各自适合的场景。',
     providerId: null, modelId: null,
     temperature: 0.8, topP: 1, maxTokens: 4096,
-    approval: 'auto', allowedTools: [], memoryScope: 'off',
+    approval: 'auto', allowedTools: [], skills: [], memoryScope: 'off',
     timeAwareness: false, autoCompact: false,
     promptTemplate: null, workspaceDir: null,
     createdAt: date(), updatedAt: date(),
+  },
+];
+/**
+ * 演示模式的技能库：真后端读的是磁盘上的 `SKILL.md`，离线没有可回放的副本，
+ * 这里给两条只读种子，让「会话预设」的技能白名单在 mock 下也能点（技能页同样受益）。
+ */
+const skillRows: SkillSummary[] = [
+  {
+    name: 'code-review', description: '按严重程度挑代码问题，每条给可执行建议。', enabled: true, bytes: 640,
+    updatedAt: date(), path: '/mock/skills/code-review/SKILL.md', warnings: [],
+  },
+  {
+    name: 'doc-draft', description: '起草与润色文档，先给结构再给正文。', enabled: true, bytes: 512,
+    updatedAt: date(), path: '/mock/skills/doc-draft/SKILL.md', warnings: [],
   },
 ];
 /** 预设名 trim 后 1–40 字符；后端是准的，这里只是先把明显不合规的挡住。 */
@@ -157,12 +171,15 @@ function savePreset(input: PresetInput, id = makeId('preset_'), isUpdate = false
   if (presetRows.some(item => item.id !== id && item.name === name)) throw new Error(`预设名称「${name}」已被占用`);
   const base: AgentPreset = current ?? {
     id, name, description: null, systemPrompt: '', providerId: null, modelId: null,
-    temperature: 0.7, topP: 1, maxTokens: 4096, approval: 'ask', allowedTools: [],
+    temperature: 0.7, topP: 1, maxTokens: 4096, approval: 'ask', allowedTools: [], skills: [],
     memoryScope: 'session', timeAwareness: true, autoCompact: true,
     promptTemplate: null, workspaceDir: null, createdAt: date(), updatedAt: date(),
   };
   const allowedTools = [...new Set((input.allowedTools ?? base.allowedTools).map(tool => tool.trim()).filter(Boolean))].slice(0, 64);
-  const entry: AgentPreset = { ...base, ...clone(input), id, name, allowedTools, updatedAt: date() };
+  // 技能白名单：与后端同一套归一化（去重、最多 32 项），前端按钮按字母序提交，这里也排一次。
+  const skills = [...new Set((input.skills ?? base.skills ?? []).map(name => name.trim()).filter(Boolean))]
+    .slice(0, 32).sort((left, right) => left.localeCompare(right));
+  const entry: AgentPreset = { ...base, ...clone(input), id, name, allowedTools, skills, updatedAt: date() };
   presetRows = [entry, ...presetRows.filter(item => item.id !== id)];
   return clone({ preset: entry, notice: `${isUpdate ? '已更新' : '已保存'}预设「${name}」` });
 }
@@ -185,7 +202,7 @@ function applyPresetMock(sessionId: string, presetId: string): PresetApplied {
   if (preset.workspaceDir) session.workspaceDir = preset.workspaceDir;
   const meta = session.meta && typeof session.meta === 'object' && !Array.isArray(session.meta)
     ? session.meta as Record<string, Json> : {};
-  session.meta = { ...meta, presetId: preset.id, presetName: preset.name };
+  session.meta = { ...meta, presetId: preset.id, presetName: preset.name, skills: [...(preset.skills ?? [])] };
   db.sessions = db.sessions.map(item => item.id === session.id ? session : item);
   persist('sessions', db.sessions);
   return clone({ session: sessionSnapshot(session), persona, notice: `已套用预设「${preset.name}」` });
@@ -982,6 +999,13 @@ export const mock = {
     find(db.personas, id, '人设');
     db.personas = db.personas.map(item => ({ ...item, isDefault: item.id === id })); persist('personas', db.personas);
     return { ok: true, defaultPersonaId: id };
+  },
+  /** 技能清单：`GET /api/skills` 的离线替身，形状对齐 `{ items, root }`；筛选口径与后端一致。 */
+  skills: (input: { query?: string; enabledOnly?: boolean } = {}): SkillListResult => {
+    const needle = input.query?.trim().toLowerCase() ?? '';
+    const items = skillRows.filter(item => (!input.enabledOnly || item.enabled)
+      && (!needle || item.name.toLowerCase().includes(needle) || item.description.toLowerCase().includes(needle)));
+    return clone({ items, root: '/mock/skills' });
   },
   /** 会话预设：列表带条数，形状对齐 `GET /api/presets` 的 `{ items, count }`。 */
   presets: (): PresetList => clone({ items: presetRows, count: presetRows.length }),

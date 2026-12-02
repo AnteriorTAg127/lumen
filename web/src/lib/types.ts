@@ -83,6 +83,11 @@ export interface AgentPreset {
   temperature: number; topP: number; maxTokens: number;
   approval: ApprovalMode;
   allowedTools: string[];
+  /**
+   * 技能白名单：只允许 `skill_list` / `skill_read` 看见这些技能；**空数组 = 不限技能**（与 `allowedTools` 同一套语义）。
+   * 名字规则 `^[a-z0-9][a-z0-9_-]{0,63}$`，最多 32 项；缺省按 `[]` 处理。
+   */
+  skills?: string[];
   memoryScope: MemoryScope;
   timeAwareness: boolean; autoCompact: boolean;
   promptTemplate?: string | null; workspaceDir?: string | null;

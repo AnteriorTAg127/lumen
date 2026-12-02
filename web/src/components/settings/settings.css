@@ -361,6 +361,29 @@
   flex: 1 1 88px; min-width: 0; padding: 4px 6px; border: 1px solid var(--line); border-radius: 7px;
   background: var(--field); color: var(--body); font-size: 11.5px;
 }
+/* 技能白名单：与「工具白名单」同一个多选思路，但技能名带一行描述，所以列表更密、单行更宽。 */
+.settings-page .settings-preset-skills {
+  display: grid; gap: 7px; min-width: 0; margin: 0; padding: 9px 11px 11px;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface);
+}
+.settings-page .settings-preset-skills > legend { padding: 0 5px; color: var(--text); font-size: 12px; }
+.settings-page .settings-preset-skills > legend .muted { color: var(--muted); font-size: 11px; }
+.settings-page .settings-preset-skills > .settings-help { margin: 0; }
+.settings-page .settings-preset-skill-list {
+  display: flex; flex-wrap: wrap; gap: 6px 14px; min-width: 0; max-height: 175px; overflow: auto;
+}
+.settings-page .settings-preset-skill {
+  display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; max-width: 100%;
+  font-size: 12px; overflow-wrap: anywhere;
+}
+.settings-page .settings-preset-skill code { overflow-wrap: anywhere; }
+.settings-page .settings-preset-skill small { min-width: 0; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+/* 窄屏：描述太长时横向排会溢出，改成一行一个、名字与描述上下叠。 */
+@media (max-width: 720px) {
+  .settings-page .settings-preset-skill-list { flex-direction: column; gap: 6px; }
+  .settings-page .settings-preset-skill { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; }
+  .settings-page .settings-preset-skill small { grid-column: 2; }
+}
 /* 面板标题与副标题直接铺在 tabpanel 里（不在 .page-card 里），这里补一点纵向节奏。 */
 .settings-page [role="tabpanel"] > .settings-panel-header { margin-bottom: 2px; }
 .settings-page [role="tabpanel"] > .settings-help { margin: 0 0 8px; }

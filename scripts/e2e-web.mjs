@@ -461,6 +461,28 @@ async function seedPreset(base) {
   }
 }
 
+async function seedSkill(base) {
+  const name = 'e2e-skill';
+  try {
+    // 技能路由只有 PUT /api/skills/{name}（没有 POST /api/skills）：同名覆盖，天然幂等。
+    const response = await fetch(`${base}/api/skills/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ description: 'e2e 播种：技能白名单用', body: 'e2e 播种的技能正文，仅供技能白名单断言。', enabled: true }),
+    });
+    const body = await response.json().catch(() => null);
+    return {
+      name,
+      status: response.status,
+      ok: response.ok,
+      detail: body && body.notice ? String(body.notice) : '',
+    };
+  } catch (error) {
+    // 旧二进制没有技能路由时，让下游断言按「找不到复选框」红，不要把整趟跑挂掉。
+    return { name, error: String(error) };
+  }
+}
+
 async function clickWithScript(cdp, script) {
   const spot = await evaluate(cdp, `(() => { ${script} })()`);
   if (!spot) return { ok: false, detail: '坐标脚本没有返回结果' };
@@ -5242,11 +5264,16 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
   {
     // 会话预设生命周期（设置页）：复制第一行 → 「副本」行出现；导出 → Browser.downloadWillBegin；
     // 导入 → DOM.setFileInputFiles 喂临时 JSON → 列表多一行 + notice。
+    // 0.69 追加：技能白名单 —— 播种技能 → 勾选保存 → 行详情 1 项 → 再编辑仍勾 → 导出导入仍 1 项。
     key: 'settings-preset-lifecycle',
     path: '/settings?tab=presets',
-    title: '设置页 · 预设复制/导出/导入',
-    timeout: 25000,
-    before: ({ base }) => seedPreset(base),
+    title: '设置页 · 预设复制/导出/导入 + 技能白名单',
+    timeout: 45000,
+    before: async ({ base }) => {
+      const preset = await seedPreset(base);
+      const skill = await seedSkill(base);
+      return { ...preset, skill };
+    },
     expression: `(() => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
@@ -5260,7 +5287,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         '按钮=' + !!document.querySelector('[data-preset-import]') + ' · input=' + !!document.querySelector('input[data-preset-import-input]'));
       return { checks };
     })()`,
-    after: async ({ cdp, downloads, behaviorError }) => {
+    after: async ({ cdp, downloads, behaviorError, seed }) => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
       const waitFor = async (script, tries = 40, gap = 150) => {
@@ -5379,6 +5406,163 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         '行数 ' + countBefore + ' → ' + countAfter + ' · 新行=' + (imported ? JSON.stringify(imported.name) : '没找到 ' + importName));
       add('导入后出现导入结果 notice（.settings-feedback）', /导入/.test(importFeedback || ''),
         JSON.stringify(importFeedback || '（没有 .settings-feedback）'));
+
+      // ④ 技能白名单（0.69）：播种预设 + 播种技能 → 编辑勾选 → 保存 → 行详情 1 项 → 再编辑仍勾
+      //    → 真点「导出」取 JSON → 改名写临时文件 → DOM.setFileInputFiles 导入 → 新行仍是 1 项。
+      const seedPresetId = seed && seed.id ? String(seed.id) : '';
+      const seededSkill = seed && seed.skill && seed.skill.name ? String(seed.skill.name) : 'e2e-skill';
+      // 每次点击都重跑坐标脚本的原因同文件顶部：浮层推挤后旧坐标会点到别的元素。
+      // 会话头/表单里还有内层滚动容器，滚动后布局可能晚一帧才稳定，所以命中失败就重测重试。
+      const clickSelector = async selector => {
+        const spotScript = `
+          const node = document.querySelector(${JSON.stringify(selector)});
+          if (!node) return { missing: '找不到 ' + ${JSON.stringify(selector)} };
+          node.scrollIntoView({ block: 'center', inline: 'nearest' });
+          const rect = node.getBoundingClientRect();
+          const x = Math.round(rect.x + rect.width / 2);
+          const y = Math.round(rect.y + rect.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          return { x, y, inside: !!hit && (hit === node || node.contains(hit)),
+            hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`;
+        let spot = { ok: false, detail: '没有尝试' };
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          spot = await clickWithScript(cdp, spotScript);
+          if (spot.ok) return spot;
+          if (attempt < 5) await sleep(120);
+        }
+        return spot;
+      };
+      const rowMeta = id => evaluate(cdp, `(() => {
+        const row = document.querySelector('[data-preset-id="' + ${JSON.stringify(id)} + '"]');
+        const meta = row ? row.querySelector('.settings-meta') : null;
+        return meta ? (meta.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+      })()`);
+      if (!seedPresetId) {
+        add('技能白名单：播种预设可用', false, seed && seed.detail ? seed.detail : 'before 没返回预设 id');
+      } else {
+        const boxSelector = `[data-preset-skill="${seededSkill}"]`;
+        const boxState = () => evaluate(cdp, `(() => {
+          const box = document.querySelector(${JSON.stringify(boxSelector)});
+          return box ? { checked: !!box.checked, disabled: !!box.disabled } : 0;
+        })()`);
+
+        const openEdit = await clickSelector(`[data-preset-edit="${seedPresetId}"]`);
+        add('真鼠标点播种行「编辑」：按钮命中自己', openEdit.ok, openEdit.ok ? '命中按钮' : openEdit.detail);
+        const listed = await waitFor(`(() => {
+          const field = document.querySelector('[data-preset-skills]');
+          if (!field) return 0;
+          const all = [...field.querySelectorAll('[data-preset-skill]')];
+          return { count: all.length, seeded: all.some(box => box.getAttribute('data-preset-skill') === ${JSON.stringify(seededSkill)}) };
+        })()`, 40, 100);
+        add('表单「技能白名单」区至少列出 1 个技能复选框', !!listed && listed.count >= 1,
+          listed ? '复选框 ' + listed.count + ' 个' : '没有 [data-preset-skills] 区');
+        add('播种技能出现在白名单里', !!listed && listed.seeded, JSON.stringify(seededSkill));
+
+        let state = await boxState();
+        if (state && !state.checked) {
+          const pick = await clickSelector(boxSelector);
+          add('真鼠标勾选技能复选框：命中自己', pick.ok, pick.ok ? '命中复选框' : pick.detail);
+          state = await waitFor(`(() => { const box = document.querySelector(${JSON.stringify(boxSelector)}); return box && box.checked ? { checked: true } : 0; })()`, 30, 100);
+        }
+        const legendText = await evaluate(cdp, `(() => {
+          const field = document.querySelector('[data-preset-skills]');
+          const legend = field ? field.querySelector('legend') : null;
+          return legend ? (legend.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+        })()`);
+        add('技能复选框已勾上，表头显示「已选 1 / 32」',
+          !!state && state.checked && /已选 1 \/ 32/.test(legendText),
+          '勾选=' + (!!state && state.checked) + ' · 表头=' + JSON.stringify(legendText));
+
+        const saveClick = await clickSelector('form.settings-form button.button.primary');
+        add('真鼠标点「保存」：按钮命中自己', saveClick.ok, saveClick.ok ? '命中按钮' : saveClick.detail);
+        const savedMeta = await waitFor(`(() => {
+          const row = document.querySelector('[data-preset-id="${seedPresetId}"]');
+          const meta = row ? row.querySelector('.settings-meta') : null;
+          const text = meta ? (meta.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+          return /技能白名单 1 项/.test(text) ? text : 0;
+        })()`, 60, 150);
+        add('保存后行详情出现「技能白名单 1 项」', !!savedMeta, savedMeta || ('行详情=' + JSON.stringify(await rowMeta(seedPresetId))));
+
+        // 先切到另一行再切回来：PresetEditor 以 id 为 key，换选中才会用预设里的值重建草稿。
+        const otherId = await evaluate(cdp, `(() => {
+          const row = [...document.querySelectorAll('[data-preset-id]')].find(node => node.getAttribute('data-preset-id') !== ${JSON.stringify(seedPresetId)});
+          return row ? (row.getAttribute('data-preset-id') || '') : '';
+        })()`);
+        if (otherId) {
+          await clickSelector(`[data-preset-edit="${otherId}"]`);
+          await waitFor(`(() => { const box = document.querySelector(${JSON.stringify(boxSelector)}); return box && !box.checked ? 1 : 0; })()`, 20, 100);
+        }
+        const reopen = await clickSelector(`[data-preset-edit="${seedPresetId}"]`);
+        add('真鼠标再点该行「编辑」：按钮命中自己', reopen.ok, reopen.ok ? '命中按钮' : reopen.detail);
+        const stillChecked = await waitFor(`(() => { const box = document.querySelector(${JSON.stringify(boxSelector)}); return box && box.checked ? { checked: true } : 0; })()`, 40, 100);
+        add('重新打开编辑：技能复选框仍勾着', !!stillChecked && stillChecked.checked, '复选框=' + JSON.stringify(await boxState()));
+
+        // 真点「导出」：沿用 ② 的下载事件观测；下载被 deny，JSON 正文另从同一路由取（浏览器里读不到落盘文件）。
+        const markSkills = downloads.length;
+        const exportClick = await clickSelector(`[data-preset-export="${seedPresetId}"]`);
+        add('真鼠标点播种行「导出」：按钮命中自己', exportClick.ok, exportClick.ok ? '命中按钮' : exportClick.detail);
+        let skillDownload = null;
+        if (exportClick.ok) {
+          for (let attempt = 0; attempt < 50 && !skillDownload; attempt += 1) {
+            skillDownload = downloads.slice(markSkills).find(item => /^lumen-preset-.*\.json$/.test(item.suggestedFilename ?? '')) ?? null;
+            if (!skillDownload) await sleep(120);
+          }
+        }
+        add('导出触发下载：文件名 lumen-preset-*.json（技能行）', !!skillDownload,
+          skillDownload ? 'suggestedFilename=' + skillDownload.suggestedFilename : '8 秒内没有 Browser.downloadWillBegin');
+
+        let exported = null;
+        try {
+          const response = await fetch(`${keys.base}/api/presets/${encodeURIComponent(seedPresetId)}/export`);
+          exported = response.ok ? await response.json() : null;
+        } catch {
+          exported = null;
+        }
+        const exportedSkills = exported && exported.preset && Array.isArray(exported.preset.skills) ? exported.preset.skills : null;
+        add('导出 JSON 的 skills 是 [播种技能]', !!exportedSkills && exportedSkills.length === 1 && exportedSkills[0] === seededSkill,
+          'skills=' + (exportedSkills ? JSON.stringify(exportedSkills) : '读取失败'));
+
+        let skillImported = 0;
+        const skillStamp = String(Date.now()).slice(-6);
+        const skillImportName = 'E2E 技能导入 ' + skillStamp;
+        const skillFile = join(tmpdir(), `lumen-preset-skills-e2e-${skillStamp}.json`);
+        if (exported) {
+          writeFileSync(skillFile, JSON.stringify({
+            ...exported,
+            format: 'lumen-preset/1',
+            exportedAt: new Date().toISOString(),
+            preset: { ...exported.preset, name: skillImportName },
+          }, null, 2));
+        }
+        let skillNode = 0;
+        let skillFileDetail = '';
+        try {
+          const root = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
+          const found = await cdp.send('DOM.querySelector', { nodeId: root.root.nodeId, selector: 'input[data-preset-import-input]' });
+          skillNode = found && found.nodeId ? found.nodeId : 0;
+          if (skillNode && exported) await cdp.send('DOM.setFileInputFiles', { files: [skillFile], nodeId: skillNode });
+          else skillFileDetail = '没找到 input[data-preset-import-input] 或导出失败';
+        } catch (error) {
+          skillFileDetail = 'DOM.setFileInputFiles 失败：' + error.message;
+        }
+        for (let attempt = 0; attempt < 50 && !skillImported; attempt += 1) {
+          const list = await rows();
+          skillImported = list.find(item => item.name === skillImportName) ?? 0;
+          if (!skillImported) await sleep(150);
+        }
+        const importedMeta = skillImported ? await rowMeta(skillImported.id) : '';
+        add('导出→导入后新行的技能数仍是 1 项', !!skillImported && /技能白名单 1 项/.test(importedMeta),
+          skillImported ? '行详情=' + JSON.stringify(importedMeta) : '没找到新行 ' + skillImportName + (skillFileDetail ? ' · ' + skillFileDetail : ''));
+
+        // 收尾：这条技能导入行也删掉。
+        if (skillImported && skillImported.id) {
+          try {
+            await fetch(keys.base + '/api/presets/' + encodeURIComponent(skillImported.id), { method: 'DELETE' });
+          } catch {
+            // 删除失败不影响断言。
+          }
+        }
+      }
 
       // 收尾（尽力而为，不作断言）：删掉这一轮造出来的副本与导入行，别在真库里留 E2E 痕迹。
       for (const row of [copied, imported]) {

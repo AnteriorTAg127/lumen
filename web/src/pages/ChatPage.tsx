@@ -340,6 +340,11 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
   const presetId = typeof presetMeta.presetId === 'string' ? presetMeta.presetId : '';
   const presetMetaName = typeof presetMeta.presetName === 'string' ? presetMeta.presetName : '';
   const presetLabel = presets.find(item => item.id === presetId)?.name || presetMetaName || presetId.slice(0, 8);
+  // 套用预设后会话 meta 会带技能白名单（空数组 = 不限）：只拼进徽标 title，不动 DOM 结构。
+  const presetSkills = Array.isArray(presetMeta.skills)
+    ? presetMeta.skills.filter((name): name is string => typeof name === 'string' && !!name.trim())
+    : [];
+  const presetTitle = `当前会话套用了预设「${presetLabel}」 · ${presetSkills.length ? `技能 ${presetSkills.length} 项` : '技能不限'}`;
   /** 套用预设：后端把预设落成人设并写回会话，这里只把返回的 session 交给上层（和改人设/改模型同一条路）。 */
   const applyPreset = async (item: AgentPreset) => {
     if (!id || presetBusy) return;
@@ -460,7 +465,7 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
       onDragOver={event => { if (!event.dataTransfer.types.includes('Files')) return; event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; if (!dragging) setDragging(true); }}
       onDragLeave={event => { const next = event.relatedTarget; if (next instanceof Node && event.currentTarget.contains(next)) return; setDragging(false); }}
       onDrop={event => { event.preventDefault(); setDragging(false); void attachFiles(Array.from(event.dataTransfer.files)); }}>
-      <div className="conversation-bar"><div><span className="section-index"><Layers3 size={15}/></span><strong>对话</strong><span className="muted convo-slash">/</span><span className="muted convo-title">{session?.title ?? '新对话'}</span>{presetId && <span className="convo-preset-badge" data-preset-id={presetId} aria-label={`当前预设 ${presetLabel}`} title={`当前会话套用了预设「${presetLabel}」`}>预设 · {presetLabel}</span>}<span className="muted approval-sync" data-mode={chat.approvalsSync} title={syncTitle[chat.approvalsSync]}>{syncLabel[chat.approvalsSync]}</span></div><div className="conversation-options">
+      <div className="conversation-bar"><div><span className="section-index"><Layers3 size={15}/></span><strong>对话</strong><span className="muted convo-slash">/</span><span className="muted convo-title">{session?.title ?? '新对话'}</span>{presetId && <span className="convo-preset-badge" data-preset-id={presetId} aria-label={`当前预设 ${presetLabel}`} title={presetTitle}>预设 · {presetLabel}</span>}<span className="muted approval-sync" data-mode={chat.approvalsSync} title={syncTitle[chat.approvalsSync]}>{syncLabel[chat.approvalsSync]}</span></div><div className="conversation-options">
         <div className="preset-menu-wrap" ref={presetBox}>
           <button type="button" className="button secondary preset-trigger" aria-haspopup="menu" aria-expanded={presetOpen} aria-label="套用预设" disabled={!id || pending} title="把一套人格、模型与工具白名单套到这个会话" onClick={() => { setPresetOpen(open => !open); if (!presetOpen) void loadPresets(); }}><Sparkles size={14}/> 套用预设</button>
           {presetOpen && <div className="preset-menu" role="menu" aria-label="会话预设">
