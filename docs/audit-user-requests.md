@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.72.0-i49`，`cargo test --workspace` 841 passed、smoke 486 项、e2e 495 项（44 页），
+版本基线：`v0.73.0-j50`，`cargo test --workspace` 847 passed、smoke 492 项、e2e 504 项（45 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -712,3 +712,29 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 - **验收**：`cargo test --workspace` **841 passed**（+5 撤销用例、+2 会话筛选用例）、release smoke
   **486/486**、release e2e **495/495 @ 44 页**、openapi **233 ops / 190 paths**、clippy `-D warnings`
   与 `fmt` 全绿；release 47,060,024 B；7787 已重启为 0.72.0。
+
+## 四十五、0.73.0 的复核（体检看引用，预设记用量）
+
+这一轮是「回过头看每个输入」的直接结果——上一轮把缺口收窄到两条（Windows 真机、跨机数据目录），
+这一轮补的是「跑到今天，库里那些引用还对不对」与「哪几套预设是真在用的」。
+
+- **两条体检项**（`GET /api/doctor` 与 `lumen doctor` 共 10 → 12 项）：`sessions.preset-missing`、
+  `sessions.skill-missing`。判据是**悬空引用的会话数**：1–4 个 `warn`、≥5 个 `fail`；`detail` 按目标
+  （`presetId` / 技能名）聚合并取前 5，重名时用 id 后 6 位区分，名字只从会话侧 `meta.presetName` 读。
+  两条都标 `fixable: false`，`--fix` 打印「跳过（需人工确认）：…」而**不动会话一字节**——改哪边由人定。
+  一次 `SELECT id, meta FROM sessions` 全表读（含归档与队友内部会话），1 万条悬空引用全流程 42–45 ms。
+- **预设使用计数**（迁移 v14）：`use_count INTEGER NOT NULL DEFAULT 0`、`last_used_at TEXT`。只有**真正
+  落库**的套用才 +1（`POST /sessions/{id}/preset` 与 `POST /sessions` 带 `presetId` 共用同一段
+  `apply_preset_to_session`）；预览不增、撤销不回退、复制/导入从 0 起、`PATCH` 只刷 `updatedAt`。
+  导出时这两个字段与 `id` / 时间戳一起被剥掉——导出的是「配方」，不是「历史」。
+- **顺序回到名字升序**（重要取舍）：最初把列表按「用过优先」排，e2e 立刻抓到「第二次点同一行、
+  结果点到邻居」——真实用户的手也会遇到同一件事（套用一次，表就重排）。于是 DB 顺序固定
+  `ORDER BY name ASC, id ASC`，用量只作两列文字；「最近用过优先」留给**挑选场景**：「新建对话」
+  的下拉在客户端按 `useCount` 排一次，管理表不动。
+- **e2e 的两次定位事故**：①我手写的组用了 `expect:` 字段（这套脚本只认 `expression:`），
+  于是 `Runtime.evaluate` 收到 `undefined` 直接抛「Invalid parameters」；②断言里拿
+  `localeCompare('zh-Hans-CN')` 当 SQLite 的顺序——SQLite 是 UTF-8 字节序（「乙」<「甲」），
+  换成默认 `sort()`（码点序）才对上。两条都是「想当然的等价」造成的假红。
+- **验收**：`cargo test --workspace` **847 passed**（+3 撤销/排序口径改写、+3 会话引用体检、+3 预设计数）、
+  release smoke **492/492**、release e2e **504/504 @ 45 页**、openapi **233 ops / 190 paths**、
+  clippy `-D warnings` 与 `fmt` 全绿；release 47,230,264 B；7787 已重启为 0.73.0。

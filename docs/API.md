@@ -422,7 +422,7 @@
 
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
 | --- | --- | --- | --- | --- |
-| `GET /api/presets` | 列出预设，按 `name` 升序 | — | `{items: AgentPreset[], count}` | — |
+| `GET /api/presets` | 列出预设：用过的在前，各自按最近使用 / 最近更新 | — | `{items: AgentPreset[], count}` | — |
 | `POST /api/presets` | 新建预设 | `PresetInput` | `{preset, notice}` | 400 `bad_request`；409 `conflict`：名称已存在 |
 | `GET /api/presets/{id}` | 单条预设 | — | `AgentPreset` | 404 `not_found` |
 | `PATCH /api/presets/{id}` | 局部更新（只传要改的字段） | `PresetInput` | `{preset, notice}` | 400 `bad_request`；404 `not_found`；409 `conflict` |
@@ -434,7 +434,7 @@
 | `GET /api/sessions/{id}/preset/{preset_id}/preview` | **预览**套用（只读，不落库） | — | `{notice, applied, changes, persona, personaCreated}` | 404 `not_found`：预设不存在（先判）或会话不存在 |
 | `POST /api/sessions/{id}/preset/undo` | **撤销**最近一次套用（只回退一步） | — | `{session, restored, notice}` | 404 `not_found`：会话不存在；409 `conflict`：没有可撤销的套用 / 套用之后又被改过（列出字段名） |
 
-`PresetInput`（= `AgentPreset` 去掉 `id` / `createdAt` / `updatedAt`）：
+`PresetInput`（= `AgentPreset` 去掉 `id` / `createdAt` / `updatedAt` / `useCount` / `lastUsedAt`）：
 
 | 字段 | 类型 | 必填 | 创建默认 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -452,6 +452,10 @@
 | `promptTemplate` | string | 否 | null | 模板名；**本机不认识也不报错**，只在 `notice` 里提示（模板是灰度实验，名字可能来自别的机器） |
 | `workspaceDir` | string | 否 | null | 必须是绝对路径，否则 400；套用时为空不动会话原值 |
 
+另外两个字段 `useCount` / `lastUsedAt` 是**服务端字段**，不在 `PresetInput` 里：
+`POST` / `PATCH` / `import` 的请求体里传了也会被**忽略**（不报错、不生效），只由服务端在
+「真正落库的套用」时维护，规则见下面的「使用计数」。
+
 **套用规则**（`POST /api/sessions/{id}/preset`）：
 
 1. 以 `persona_id = "preset:<presetId>"` **物化或刷新**一条人格：已存在就按预设字段覆盖并刷新 `updatedAt`，不存在就新建（`name` 为 `预设 · <预设名>`）。人格是回合组装唯一读取的地方，所以预设只需要写成人格。
@@ -460,6 +464,32 @@
 4. `notice` 只列出**真正变了**的项，例如 `已套用「深度研究」：人设、模型 preset-demo-1、工具白名单 3 个`；什么都没变则为 `已套用「X」：配置无变化`。
 5. 预设或会话任一不存在 → 404。重复套用同一条预设只会刷新同一条人格，不新增。
 6. 真正写库成功时在会话 `meta.presetUndo` 留一条快照（`before` / `after`），供撤销接口读；预览**不写**这条，所以预览之后直接撤销仍然是 409（见下节）。
+7. 这条路由（以及带 `presetId` 建会话）成功落库后，预设的 `useCount` **+1**、`lastUsedAt` 记为当前时刻——这是**唯一**会动这两个字段的入口。
+
+#### 使用计数与最近使用
+
+两个服务端维护的字段，回答「哪些预设是真在用的」：
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `useCount` | integer | 被**真正套用**（落库到会话）过的次数；新建 / 复制 / 导入都是 `0`，迁移上来的老预设也是 `0`（不回填） |
+| `lastUsedAt` | string \| null | 最近一次真正套用的 RFC3339 毫秒时间戳；从没套用过是 `null` |
+
+计数口径（写死在 `mark_preset_used` 的调用点上）：
+
+- **只有真正落库的套用**才 +1：`POST /api/sessions/{id}/preset`，以及 `POST /api/sessions` 带 `presetId`（两者走同一段 `apply_preset_to_session`）。
+- **预览不增**：`GET .../preset/{preset_id}/preview` 只走 `plan_preset_to_session`，一行都不写。
+- **撤销不回退**：`useCount` 是「这套配方被用过几次」的历史事实，不是会话当前状态；撤销回退的是会话，历史不改（撤销后再套一次就是 `n+1`）。
+- **复制 / 导入不继承**：`duplicate` 与 `import` 产生的是新行，`useCount = 0`、`lastUsedAt = null`（导出时这两个字段也会被剥掉，导出的只是「配方」）。
+- `PATCH` 改内容**不刷新** `lastUsedAt`（那是「最近被使用」，不是「最近被编辑」）；`updatedAt` 则照旧在改内容时刷新。
+
+**列表顺序**（`GET /api/presets`）：
+
+```sql
+ORDER BY name ASC, id ASC
+```
+
+**顺序不随用量变化**：这是管理界面里的表，套用一次就重排会让正在点的行从光标下跳走（e2e 真抓到过一次「第二次点同一行、结果点到邻居」）。「最近用过」是挑选场景的诉求——「新建对话」的下拉在客户端按 `useCount` 排一次；表里靠 `useCount` / `lastUsedAt` 两列文字表达，不动顺序。
 
 **先看后套**（`GET /api/sessions/{id}/preset/{preset_id}/preview`）：
 
@@ -517,7 +547,7 @@
 }
 ```
 
-撤销**不删预设、不删消息**，也不动 `systemPromptOverride` 等预设没写过的字段。从没套过（含 `meta` 为 `null` 的老会话）→ 409 `这个会话没有可撤销的预设套用`。
+撤销**不删预设、不删消息**，也不动 `systemPromptOverride` 等预设没写过的字段；它同样**不回退使用计数**——`useCount` / `lastUsedAt` 记的是历史事实，撤销改的是会话状态（见「使用计数」）。从没套过（含 `meta` 为 `null` 的老会话）→ 409 `这个会话没有可撤销的预设套用`。
 
 **技能白名单的三条拒绝语义**（套用后在该会话内生效）：
 
@@ -525,7 +555,7 @@
 2. `skill_read` / `skill_write` / `skill_delete` 对白名单外的技能名一律 400：`技能 <name> 不在本会话的技能白名单里`（先拒绝、再读写磁盘）。
 3. system prompt / 运行时状态里的「可用技能」小节也按白名单过滤，顺序仍是 name 升序。
 
-**预设列表**
+**预设列表**（`items` 已按上面的规则排好；两个计数字段随每项返回）
 
 ```json
 {
@@ -547,6 +577,8 @@
       "autoCompact": true,
       "promptTemplate": null,
       "workspaceDir": null,
+      "useCount": 3,
+      "lastUsedAt": "2026-12-02T07:30:02.113Z",
       "createdAt": "2026-12-02T07:28:14.649Z",
       "updatedAt": "2026-12-02T07:28:14.649Z"
     }
@@ -3355,12 +3387,14 @@ interface AttemptRecord extends Timestamped {
 
 ## 体检（Doctor）
 
-`GET /api/doctor` 需要令牌，只读。它不是「实例整体怎么样」的另一个版本（那是 `GET /api/diagnostics`：体积大、逐项脱敏的诊断包），而是回答**「现在为什么不对劲」**：固定十项检查，每项一句结论 + 一条可复制的 hint。CLI 的 `lumen doctor [--json]` 打的是**同一个函数产出的同一份报告**（`crates/lumen-api/src/routes/doctor.rs::report`），所以页面上看到什么、命令行就打印什么。
+`GET /api/doctor` 需要令牌，只读。它不是「实例整体怎么样」的另一个版本（那是 `GET /api/diagnostics`：体积大、逐项脱敏的诊断包），而是回答**「现在为什么不对劲」**：固定十二项检查，每项一句结论 + 一条可复制的 hint。CLI 的 `lumen doctor [--json]` 打的是**同一个函数产出的同一份报告**（`crates/lumen-api/src/routes/doctor.rs::report`），所以页面上看到什么、命令行就打印什么。
 
 CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同，只在顶层多一个 `fixes` 数组，列出**只做三件安全动作**的结果（建 `<dataDir>/exports/`、清超龄 `.tmp`、修剪 90 天前的按天台账，见下文）。**端点不提供修复**，`GET /api/doctor` 永远只读。
 
+每个 `checks[]` 还带一个布尔 `fixable`：`false` = **只报告、`--fix` 不碰它**，`--fix` 只多打一行 `跳过（需人工确认）：<id>`，一个字节都不改。目前 `fixable: false` 的就是两项会话引用体检（`sessions.preset-missing` / `sessions.skill-missing`，见下）。
+
 ```json
-{"checks":[{"id":"data-dir","level":"ok","title":"数据目录可写","detail":"写入并删除探针文件成功","hint":"数据目录可写，不用做什么。","facts":{"dir":"…","exists":true,"removed":true}}],"summary":{"ok":9,"warn":1,"fail":0},"generatedAt":"2026-12-01T04:01:27Z","version":"0.55.0"}
+{"checks":[{"id":"data-dir","level":"ok","title":"数据目录可写","detail":"写入并删除探针文件成功","hint":"数据目录可写，不用做什么。","facts":{"dir":"…","exists":true,"removed":true},"fixable":true}],"summary":{"ok":11,"warn":1,"fail":0},"generatedAt":"2026-12-01T04:01:27Z","version":"0.73.0"}
 ```
 
 `summary` 三项相加恒等于 `checks.len()`；`checks` 顺序固定为下表顺序，`id` 是契约（可以按 id 做断言、做前端折叠），`title/detail/hint` 是给人看的，允许改文案。
@@ -3375,7 +3409,7 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 
 **不许**把 warn 当 fail 用（用户没在受损），也**不许**为了页面好看把 warn 压成 ok（坑还在）。
 
-### 十项检查
+### 十二项检查
 
 | id | 结论来自 | `facts` 关键字段 |
 | --- | --- | --- |
@@ -3389,13 +3423,29 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 | `disk` | `dataDir` / `lumen.db` / `workspace/` 的体积（>2 GiB 给 warn），**不量 `target/`** | `dataDirBytes`,`databaseBytes`,`workspaceBytes` |
 | `backup` | `<dataDir>/exports/` 下的 bundle，最近一份是否 ≤7 天 | `exports`,`bundles`,`latest`,`latestAgeDays` |
 | `upgrade` | `plugins.autoUpgrade`：开着 + `trustRequired` + 没有任何信任公钥 = 这个策略装不了任何东西；`detail` 末尾追加一条定期检查事实：`每 N 小时自动检查（上次 …）` 或 `未开启自动检查`（只读快照，体检**不触发**检查） | `enabled`,`channel`,`trustRequired`,`trustedKeys`,`checkEveryHours`,`lastCheckedAt`,`nextCheckAt` |
+| `sessions.preset-missing` | 会话 `meta.presetId` 在 `agent_presets` 里查不到（预设被删 / 导入丢了）；1~4 个会话 → warn，≥5 → fail。**只报告，`fixable: false`** | `sessions`,`missingSessions`,`groups`,`presets[]{id,name,sessions}` |
+| `sessions.skill-missing` | 会话 `meta.skills` 里有磁盘上不存在的技能（`<dataDir>/skills/<name>/SKILL.md` 不在，或名字本身不合法）；阈值同上。**只报告，`fixable: false`** | `sessions`,`missingSessions`,`groups`,`skills[]{id,name,sessions}` |
+
+### 两条会话引用体检怎么计数
+
+两项都只读**一次** `sessions` 表（`Store::list_session_refs`，一条 `SELECT id, meta`，含归档会话与队友内部会话）和**一次** `agent_presets` 表，其余全在内存里分组——几千条会话也是毫秒级，不存在「每个会话查一次预设」的 N+1。
+
+- **计数按会话**：判定等级用的是「有悬空引用的会话数」，不是「悬空引用的条数」。一个会话写了 3 个已经不存在的技能，仍算 1。
+- **展示按目标聚合**：`detail` 形如 `3 个会话引用了已删除的预设：深度研究（2）、临时（1）`——按引用数降序，同数按名字升序；名字撞车（两个不同 `presetId` 的 `meta.presetName` 相同）时补 `·` + id 尾 6 位兜底区分（`深度研究·ab12cd（2）`）；最多列 5 个目标，多了以 `等 N 个` 收尾。
+- **预设名从会话侧取**：预设那一行已经不存在了，名字只能来自会话的 `meta.presetName`；老会话没写这个名字，就退回显示 `meta.presetId`。
+- `meta` 不是对象、`meta.skills` 不是数组、数组里不是字符串——一律当「没写」，不猜也不报错；技能白名单里同一个名字写两遍只算一次。
+- 全一致时两项都是 `ok`（`detail` 写「N 个会话的 … 都能查到」），不会因为「没有会话」就报 warn。
+
+### 为什么不动会话
+
+这两项**永远不自动修**（`fixable: false`，`--fix` 只打一行 `跳过（需人工确认）：sessions.preset-missing`）。删/改会话是破坏性的：清掉 `meta.presetId` 会把「这个会话套过哪个预设」这段历史抹掉，从 `meta.skills` 里删名字会改掉技能的权限边界，删会话更是不可逆。体检的职责是把不一致**摆出来**，怎么修（重建预设？把技能目录放回去？还是承认这条会话不再需要那个引用）只有人知道。所以这两项给的是 `hint`，不是动作。
 
 ### 它刻意不做的事
 
 - **不做出网探测**：`network` 只报配置，要真连通性走 `POST /api/network/test`（hint 直接指过去）。doctor 是给人贴进工单的，不能因为一条代理挂了就卡十秒。
 - **不扫描插件目录**：扫描会改写 `plugins.status`，体检不该改被体检的东西；状态取库里的现值（`blocked`/`error` 仍是扫描时的结论）。
 - **不改存储层**：只有 `PRAGMA` 与现成的 `Store` 方法（`app_settings` / `list_plugins` / `list_grants` / `call`）。读授权用 `list_grants` 而不是 `grant_view`——后者会顺手写授权记录。
-- 十项检查里唯一的写操作是 `data-dir` 的探针文件（写完立刻删）——「可写」只能这么验，它也是唯一一项必须落到磁盘上的检查。`--fix` 的写只发生在 CLI 那条路上（且只在 `--fix` 打开时）。
+- 十二项检查里唯一的写操作是 `data-dir` 的探针文件（写完立刻删）——「可写」只能这么验，它也是唯一一项必须落到磁盘上的检查。`--fix` 的写只发生在 CLI 那条路上（且只在 `--fix` 打开时）。
 - 不包含：`/api/network/test` 式的连通性探测、日志尾部、正在跑的任务列表、用量与计费、插件市场可达性。这些各自有专门的入口，塞进体检会让它从「一眼看结论」变成「再读一份诊断包」。
 
 ### CLI
@@ -3412,7 +3462,7 @@ lumen doctor --remote http://127.0.0.1:7787 --token …   # 读正在跑的宿�
 人读表头两行标的是**这一份报告从哪来**：
 
 ```text
-Lumen 0.58.0 体检 · 10 项检查
+Lumen 0.73.0 体检 · 12 项检查
 来源：/home/me/.lumen（本机）
 ```
 
@@ -3433,7 +3483,7 @@ LUMEN_TOKEN=… lumen doctor --remote http://127.0.0.1:7787 --watch --interval 6
 **首轮**是整张表（与不带 `--watch` 逐字相同，含 `来源：` 那行），末尾多一行说明：
 
 ```text
-Lumen 0.59.0 体检 · 10 项检查
+Lumen 0.73.0 体检 · 12 项检查
 来源：/home/me/.lumen（本机）
 
 [ok]   数据目录可写 — 写入并删除探针文件成功
@@ -3490,7 +3540,7 @@ lumen doctor --remote http://127.0.0.1:7787 --watch --fail-only
 
 四条边界与 `--watch` 本身一致，值得单独点名：
 
-1. **首轮永远整表**：两个开关都不碰第一轮的十项表与那行「之后…」说明，否则人不知道基线长什么样。收尾句会按档位改措辞（`之后只在变坏时打印，变好只报一行合计（每 30 秒；Ctrl-C 停）` / `之后只打 fail 相关（…）`），免得安静了几十轮之后以为程序卡住。
+1. **首轮永远整表**：两个开关都不碰第一轮的十二项表与那行「之后…」说明，否则人不知道基线长什么样。收尾句会按档位改措辞（`之后只在变坏时打印，变好只报一行合计（每 30 秒；Ctrl-C 停）` / `之后只打 fail 相关（…）`），免得安静了几十轮之后以为程序卡住。
 2. **退出码不变**：过滤只发生在打印前；哪一轮有 `fail`（或单轮跑不起来）最终退出码仍是 1，与开不开这两个开关无关。
 3. **只配 `--watch`**：没有 `--watch` 就给 `--only-changes` / `--fail-only` 是退出码 2（没有「之后」可过滤），且在碰数据目录之前返回；`--json` / `--fix` / `--dry-run` 的互斥沿用原有规则（同样退出码 2）。`--verbose` 只在 `--watch --only-changes` 下改变输出，别处给了不报错、也没有效果。
 4. **合计行只在真打了行的时候出现**：安静档静默的一轮连合计都不打——合计就是「没事」的另一种说法，`tail -f` 里一样是噪声。要看每轮计数就别开这两个开关。
@@ -3569,7 +3619,7 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
 
 ### `--fix`：只做三件安全动作
 
-`lumen doctor --fix` 在跑完上面十项**之后**，执行**且仅执行**下表三件事。默认（不带 `--fix`）行为完全不变；`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
+`lumen doctor --fix` 在跑完上面十二项**之后**，执行**且仅执行**下表三件事。默认（不带 `--fix`）行为完全不变；`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
 
 | id | 动作 | 什么时候算 `done` | 边界（这些不碰） |
 | --- | --- | --- | --- |
@@ -3586,20 +3636,23 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
  "fixes":[{"id":"backup-dir","level":"done","title":"创建备份目录","detail":"已创建 /home/me/.lumen/exports","facts":{"path":"/home/me/.lumen/exports","created":true,"exists":true,"dryRun":false}},
           {"id":"tmp-cleanup","level":"skipped","title":"清理临时残留","detail":"没有超过 1 小时的 .tmp（扫到 1 个，1 个还在写）","facts":{"dir":"/home/me/.lumen/plugin-config","removed":0,"wouldRemove":0,"kept":1,"dryRun":false}},
           {"id":"prune-stats","level":"done","title":"修剪按天台账","detail":"已从 plugin_stats_daily 删除 2 行（day < 2026-09-03，保留最近 90 天）","facts":{"keepDays":90,"cutoff":"2026-09-03","removed":2,"wouldRemove":0,"dryRun":false}}],
- "fixesNote":"修复在十项检查之后执行，且做完不重跑检查：上面十项仍是修复前那一刻的状态，下一轮体检才知道修好没有。"}
+ "fixesNote":"修复在十二项检查之后执行，且做完不重跑检查：上面十二项仍是修复前那一刻的状态，下一轮体检才知道修好没有。"}
 ```
 
 人读模式在「合计」后面追加一段：
 
 ```
 修复（--fix）：3 项
-  注：修复在十项检查之后执行，且做完不重跑检查：上面十项仍是修复前那一刻的状态，下一轮体检才知道修好没有。
+  注：修复在十二项检查之后执行，且做完不重跑检查：上面十二项仍是修复前那一刻的状态，下一轮体检才知道修好没有。
 [done]    创建备份目录 — 已创建 /home/me/.lumen/exports
 [skipped] 清理临时残留 — 没有超过 1 小时的 .tmp（扫到 1 个，1 个还在写）
 [done]    修剪按天台账 — 已从 plugin_stats_daily 删除 2 行（day < 2026-09-03，保留最近 90 天）
+跳过（需人工确认）：sessions.preset-missing
 ```
 
-**做完不重跑检查，这是刻意的**：顺序是「先跑十项 → 再修」，所以报告里的十项是修复**前**那一刻的状态——`backup` 项可能还在说「没有 exports/」，而 `fixes` 里已经是 `[done]`。重跑会让人以为「修好了、体检通过」，而事实是下一轮体检才知道。
+最后那几行是 `fixable: false` 的项（只有非 `ok` 时才出现）：`--fix` 一个字节都不改它们，只报一句「跳过」。见上文「为什么不动会话」。
+
+**做完不重跑检查，这是刻意的**：顺序是「先跑十二项 → 再修」，所以报告里的十二项是修复**前**那一刻的状态——`backup` 项可能还在说「没有 exports/」，而 `fixes` 里已经是 `[done]`。重跑会让人以为「修好了、体检通过」，而事实是下一轮体检才知道。
 
 ### 刻意不做进 `--fix` 的事
 
@@ -3612,6 +3665,7 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
 | 生成备份（跑 `tar`） | 备份要求「停服务或接受热备不一致」，是用户的决策，不是体检的副作用。`backup-dir` 只负责把目录建出来 |
 | 修 `providers` 的 apiKey / 代理 / 自动升级策略 | 都是用户的配置意图（可能故意留空、故意走明文内网）；体检只报，不替人做决定 |
 | 改插件授权（`plugin grant`） | 高风险能力的授权必须是人的动作；`--fix` 里放一个「顺手给 http」就是提权后门 |
+| 清掉会话的 `meta.presetId` / `meta.skills` 里悬空的名字 | 删/改会话是破坏性的：清引用等于抹掉「这个会话套过哪个预设、被允许用哪些技能」的历史。不一致摆出来就够了，改哪边（重建预设、放回技能目录、还是承认这条会话不再需要）只有人知道 |
 
 判断标准只有一条：**不做这件事，下一轮体检一定会再说一次，而且不做不会更糟，做了也不会替人做决定**。三件入选的动作都满足（空目录、本工具自己写废的 `.tmp`、自己按天攒的旧统计）。
 
