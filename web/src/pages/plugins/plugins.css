@@ -930,3 +930,104 @@
 .logs-export {
   white-space: nowrap;
 }
+
+/* 导出窗口提示条（`/logs` 筛选条与表格之间）：说清「这一屏到哪、下一段从哪导」。
+   与 `.logs-*` 同族：1px 的 `--line`、10px 圆角、`--dim` 说明字，主题色只从变量取。 */
+.logs-window-hint {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--field);
+}
+.logs-window-hint[data-boundary='older'] {
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+}
+.logs-window-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.logs-window-title { color: var(--text); font-size: 12px; font-weight: 600; }
+.logs-window-note {
+  color: var(--dim);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.logs-window-note time {
+  color: var(--body);
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.logs-window-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+.logs-window-export { white-space: nowrap; }
+.logs-window-next {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+/* 查询片段：长 ISO 时间戳不许把行撑开——自己横向滚，代码块与页面同宽。 */
+.logs-window-query {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 1px 5px;
+  border: 1px solid var(--soft-line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--body);
+  font: 11px/1.5 var(--mono);
+  white-space: pre;
+  vertical-align: bottom;
+}
+.logs-window-cmd {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+.logs-window-command {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--body);
+  font: 11.5px/1.5 var(--mono);
+  white-space: pre;
+  scrollbar-width: thin;
+}
+.logs-window-command::selection, .logs-window-command *::selection { background: var(--selection); }
+.logs-window-copy {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.logs-window-copy[data-copy-state='copied'],
+.logs-window-copy[data-copy-state='manual'] {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  color: var(--accent);
+}
+
+/* ≤620px：三块纵向堆叠（标题+说明 / 两个动作 / 命令），命令块横向滚而不是撑破容器。 */
+@media (max-width: 620px) {
+  .logs-window-row { flex-direction: column; align-items: stretch; gap: 5px; }
+  .logs-window-actions { margin-left: 0; }
+  .logs-window-actions .button { flex: 1 1 auto; justify-content: center; }
+  .logs-window-cmd { flex-direction: column; }
+  .logs-window-copy { align-self: flex-start; }
+}

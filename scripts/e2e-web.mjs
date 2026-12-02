@@ -1088,6 +1088,36 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     path: '/logs',
     title: '插件日志 · 跨插件聚合',
     timeout: 25000,
+    // 续导引导条只在 `hasMore` 为真时给「下一段」：先用页面动作往 pagedemo 写 205 条真实日志
+    // （hello_greet 是只读工具，直接执行；日志经同一张 plugin_logs 表落库），让这页的首屏
+    // 200 条之后确实还有更早的。不改 e2e-web.sh，也不 mock 列表。
+    before: async ({ base }) => {
+      const names = Array.from({ length: 205 }, (_, index) => `seed-${index + 1}`);
+      let okCount = 0;
+      let failed = 0;
+      let detail = '';
+      // 小批并发：每次动作都会进 wasm 调一次工具 + 写一行日志，串行 205 次太慢，全并发又没礼貌。
+      for (let start = 0; start < names.length; start += 10) {
+        const batch = names.slice(start, start + 10);
+        const results = await Promise.all(batch.map(name => fetch(
+          `${base}/api/plugins/pagedemo/pages/overview/actions/hello_greet`,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ args: { name } }),
+          },
+        ).then(async response => ({ status: response.status, body: await response.text() }))
+          .catch(error => ({ status: 0, body: error.message }))));
+        for (const result of results) {
+          if (result.status === 200) okCount += 1;
+          else {
+            failed += 1;
+            detail = `status=${result.status} body=${String(result.body).slice(0, 120)}`;
+          }
+        }
+      }
+      return { ok: okCount, failed, detail };
+    },
     expression: `(() => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
@@ -1136,7 +1166,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     })()`,
     // 导出：两个按钮在筛选条右侧（`LogFilters` 的 extra 槽）。点 CSV 走
     // Browser.downloadWillBegin（deny 行为，不落盘），文件名由服务端 Content-Disposition 决定。
-    after: async ({ cdp, downloads, behaviorError }) => {
+    after: async ({ cdp, downloads, behaviorError, seed }) => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : detail });
       const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -1176,6 +1206,69 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           : (behaviorError || (clicked.ok
             ? '8 秒内没有 Browser.downloadWillBegin（按钮=' + JSON.stringify(clicked.text) + '）'
             : clicked.detail)));
+
+      // 续导引导条：前面那条表达式把搜索词写成 q=error，先清掉，等第一页（200 条，hasMore=true）回来。
+      // 引导条只读列表事实（hasMore + 最早一行的 at），所以这里不 mock 任何响应。
+      const cleared = await evaluate(cdp, `(() => {
+        const button = document.querySelector('button[aria-label="清空搜索"]');
+        if (!button) return { ok: false, detail: '没有清空搜索按钮 · search=' + location.search };
+        button.click();
+        return { ok: true, detail: 'cleared' };
+      })()`);
+      const seeded = seed && typeof seed.ok === 'number' ? `播种 ${seed.ok} 条${seed.failed ? `（失败 ${seed.failed}：${seed.detail || ''}）` : ''}` : '没有播种结果';
+      const hint = await pollChecks(cdp, `(() => {
+        const node = document.querySelector('.logs-window-hint');
+        const cleanText = value => ((value && value.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const text = cleanText(node);
+        const copy = node ? node.querySelector('button[data-clipboard]') : null;
+        const clipboard = copy ? (copy.getAttribute('data-clipboard') || '') : '';
+        const exportButton = node ? node.querySelector('.logs-window-export') : null;
+        const query = node ? node.querySelector('.logs-window-query') : null;
+        return { checks: [{
+          name: '列表未到最早时出现续导引导条：写明「更早的还没加载」、给出 ?until=<最早 at> 与「接着导更早的」按钮',
+          pass: !!node && node.getAttribute('data-boundary') === 'older'
+            && text.includes('更早的还没加载')
+            && text.includes('?until=')
+            && !!exportButton && cleanText(exportButton) === '接着导更早的'
+            && !!query && (query.getAttribute('data-next-until') || '').length > 0,
+          detail: node
+            ? cleanText(node).slice(0, 200)
+            : ('没有 .logs-window-hint · search=' + location.search + ' · 行数=' + document.querySelectorAll('.logs-row').length),
+        }] };
+      })()`, 12000);
+      const hintCheck = hint.checks[0];
+      add(hintCheck.name, hintCheck.pass, `${hintCheck.detail} · ${seeded} · 清空=${cleared.ok ? 'ok' : cleared.detail}`);
+
+      // 复制按钮：`data-clipboard` 必须是完整命令（含 --until），点一下后要么写进剪贴板（copied），
+      // 要么浏览器拒绝后 fallback 把命令选中（manual）。不断言剪贴板内容——headless 的权限不可靠。
+      const triggered = await evaluate(cdp, `(() => {
+        const button = document.querySelector('.logs-window-hint button[data-clipboard]');
+        if (!button) return { ok: false, detail: '没有复制按钮' };
+        const command = button.getAttribute('data-clipboard') || '';
+        if (button.getAttribute('data-copy-state') !== 'idle') {
+          return { ok: true, detail: '已经点过：state=' + button.getAttribute('data-copy-state') + ' · 命令=' + command };
+        }
+        button.click();
+        return { ok: true, detail: '已点击 · 命令=' + command };
+      })()`);
+      const copied = await pollChecks(cdp, `(() => {
+        const node = document.querySelector('.logs-window-hint');
+        const button = node ? node.querySelector('button[data-clipboard]') : null;
+        const state = button ? button.getAttribute('data-copy-state') : '';
+        const label = button ? ((button.textContent || '').replace(/\\s+/g, ' ').trim()) : '';
+        const command = button ? (button.getAttribute('data-clipboard') || '') : '';
+        const text = ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        return { checks: [{
+          name: '「复制」按钮带着含 --until 的完整命令；点击后进入 copied 或 manual（「已选中，按 ⌘/Ctrl+C」）状态',
+          pass: !!button && command.includes('--until')
+            && (state === 'copied' || state === 'manual')
+            && label !== '复制'
+            && (state !== 'manual' || text.includes('已选中')),
+          detail: 'state=' + state + ' · 按钮=' + JSON.stringify(label) + ' · 命令=' + command,
+        }] };
+      })()`, 5000);
+      const copyCheck = copied.checks[0];
+      add(copyCheck.name, copyCheck.pass, `${copyCheck.detail} · 点击=${triggered.ok ? triggered.detail.slice(0, 100) : triggered.detail}`);
       return checks;
     },
   },

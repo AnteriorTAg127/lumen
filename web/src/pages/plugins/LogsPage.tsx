@@ -20,8 +20,8 @@
  * - 「加载更早」用上一页最后一条的 id 当游标（`(at, id)` 全序，跨插件也成立），
  *   而不是按时间戳猜——同一毫秒里不同插件的两条靠 id 决胜负。
  */
-import { CircleAlert, Download, RefreshCw, ScrollText, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { CircleAlert, Copy, Download, RefreshCw, ScrollText, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { errorMessage } from '../../components/settings/common';
 import { aggregateLogsExportUrl, api } from '../../lib/api';
 import type {
@@ -119,6 +119,15 @@ function shortSession(sessionId: string | null): string {
   return sessionId ? sessionId.slice(0, 8) : '—';
 }
 
+/**
+ * 拼进 CLI 的那一段：只加引号、不猜语义。ISO 时间戳、插件 id（`[a-z0-9-]`）本来就
+ * 落在安全字符表里，原样贴到 shell 里能直接跑；搜索词带空格/引号/`$`/反引号时才包一层
+ * 双引号，并转义 shell 在双引号里还认的三个字符。
+ */
+function cliValue(value: string): string {
+  return /^[A-Za-z0-9_./:=+-]+$/.test(value) ? value : `"${value.replace(/(["\\$`])/g, '\\$1')}"`;
+}
+
 export function LogsPage(): JSX.Element {
   const [level, setLevel] = useState<LogLevelChoice>(levelFromUrl);
   const [range, setRange] = useState<LogTimeRange>(rangeFromUrl);
@@ -139,6 +148,9 @@ export function LogsPage(): JSX.Element {
   const [olderRunning, setOlderRunning] = useState(false);
   const [olderHasMore, setOlderHasMore] = useState(false);
   const [olderError, setOlderError] = useState('');
+  // 续导命令的复制状态：`copied` = 写进剪贴板，`manual` = 浏览器拒绝后已把命令选中。
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'manual'>('idle');
+  const commandRef = useRef<HTMLElement | null>(null);
 
   // 四个筛选条件一变就重取第一页；同时把状态写回 URL（刷新/前进后退都能恢复）。
   useEffect(() => {
@@ -238,6 +250,66 @@ export function LogsPage(): JSX.Element {
   const hitNote = q
     ? `命中 ${rows.length} 条${olderHasMore ? '（还有更早的）' : ''}`
     : `匹配 ${matched} 条，已显示 ${rows.length} 条`;
+
+  // 「列表最早一条」= 当前排序（`(at, id)` 倒序）的最后一行；翻页是追加，所以它只会更早。
+  // `hasMore` 是后端取 `limit + 1` 判出来的布尔值（不是条数）：没有第二条真相可算「还差多少」。
+  const earliest = rows.length ? rows[rows.length - 1] : undefined;
+  const earliestAt = earliest?.at ?? '';
+
+  /**
+   * 导出参数：`since` 用**列表实际冻结的那个下界**（首屏定死、翻页沿用），不是点击时
+   * 重新算的时间——否则导出的窗口会比眼前这份列表滑走一截。`until` 只在续导时给。
+   */
+  const exportOptions = useCallback(
+    (until?: string) => ({
+      level: level === 'all' ? undefined : level,
+      since,
+      plugins: plugin ? [plugin] : undefined,
+      search: q || undefined,
+      until,
+    }),
+    [level, plugin, q, since],
+  );
+
+  // 续导命令：与真实 CLI 同参，且**只带当前真正设过的筛选**——`--limit`/`--out` 用
+  // 默认值（5000 / stdout），这里不替用户补参数，复制出去的就是这一屏的输入。
+  const nextCommand = useMemo(() => {
+    const parts = ['lumen', 'plugin', 'logs-export'];
+    if (level !== 'all') parts.push('--level', level);
+    if (since) parts.push('--since', cliValue(since));
+    if (earliestAt) parts.push('--until', cliValue(earliestAt));
+    if (plugin) parts.push('--plugin', cliValue(plugin));
+    if (q) parts.push('--search', cliValue(q));
+    return parts.join(' ');
+  }, [earliestAt, level, plugin, q, since]);
+
+  // 命令一变（翻页 / 换筛选）就把复制反馈退回去，别让「已复制」挂在上一条命令上。
+  useEffect(() => setCopyState('idle'), [nextCommand]);
+
+  const copyCommand = () => {
+    const select = () => {
+      const node = commandRef.current;
+      const selection = window.getSelection();
+      if (!node || !selection) return;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    };
+    const fallback = () => {
+      select();
+      setCopyState('manual');
+    };
+    if (!navigator.clipboard?.writeText) {
+      fallback();
+      return;
+    }
+    try {
+      void navigator.clipboard.writeText(nextCommand).then(() => setCopyState('copied')).catch(fallback);
+    } catch {
+      fallback();
+    }
+  };
 
   return (
     <div className="section-page logs-page">
@@ -376,6 +448,91 @@ export function LogsPage(): JSX.Element {
               <RefreshCw size={13} /> 刷新
             </button>
           </header>
+
+          {/* 「本次窗口 + 更早还有没有」：导出截断只写在响应头里，而 `window.location.assign`
+              拿到的是下载、读不到头——所以这里改用**列表自己的事实**：`hasMore` 与最早一条的
+              `at`。没有行就整条不渲染（空盒子比没有更误导）。 */}
+          {rows.length > 0 && !loading ? (
+            <section
+              className="logs-window-hint"
+              data-boundary={olderHasMore ? 'older' : 'earliest'}
+              aria-label="本次导出的窗口与续导提示"
+            >
+              <div className="logs-window-row">
+                <span className="logs-window-title">
+                  {olderHasMore ? '更早的还没加载' : '已到最早一条'}
+                </span>
+                <span className="logs-window-note">
+                  窗口{' '}
+                  <time dateTime={earliestAt} title={earliestAt}>
+                    {clock(earliestAt)}
+                  </time>{' '}
+                  → 现在
+                  {olderHasMore
+                    ? `：列表只取了最新 ${LIMIT} 条，更早的还在库里。`
+                    : `：列表已包含这个窗口的全部 ${rows.length} 条。`}
+                </span>
+                {olderHasMore ? (
+                  <div className="logs-window-actions">
+                    <button
+                      type="button"
+                      className="button secondary logs-window-export"
+                      title={`以 ${earliestAt} 为 until 再导一份 CSV（含这一条；最多 ${EXPORT_HINT} 行）`}
+                      onClick={() =>
+                        window.location.assign(
+                          aggregateLogsExportUrl('csv', exportOptions(earliestAt)),
+                        )
+                      }
+                    >
+                      <Download size={13} aria-hidden="true" /> 接着导更早的
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary"
+                      onClick={loadOlder}
+                      disabled={olderRunning}
+                    >
+                      {olderRunning ? '加载中…' : '在列表里加载更早'}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+
+              {olderHasMore ? (
+                <div className="logs-window-next">
+                  <span className="logs-window-note">
+                    下一段：{' '}
+                    <code className="logs-window-query" data-next-until={earliestAt}>
+                      ?until={earliestAt}
+                    </code>{' '}
+                    （从 <time dateTime={earliestAt}>{clock(earliestAt)}</time> 往前导，含这一条）
+                  </span>
+                  <div className="logs-window-cmd">
+                    <code className="logs-window-command" ref={commandRef} title={nextCommand}>
+                      {nextCommand}
+                    </code>
+                    <button
+                      type="button"
+                      className="button secondary logs-window-copy"
+                      data-copy-state={copyState}
+                      data-clipboard={nextCommand}
+                      onClick={copyCommand}
+                      aria-label="复制续导命令"
+                      title={nextCommand}
+                    >
+                      <Copy size={13} aria-hidden="true" />{' '}
+                      {copyState === 'copied' ? '已复制' : copyState === 'manual' ? '已选中' : '复制'}
+                    </button>
+                  </div>
+                  <span className="logs-window-note">
+                    {copyState === 'manual'
+                      ? '已选中，按 ⌘/Ctrl+C 复制。'
+                      : `没写 --out 时命令把 CSV 打到 stdout；默认最多 ${EXPORT_HINT} 行，被截断会在 stderr 说明。`}
+                  </span>
+                </div>
+              ) : null}
+            </section>
+          ) : null}
 
           {error ? (
             <div className="error-label" role="alert">
