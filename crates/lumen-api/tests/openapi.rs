@@ -83,10 +83,10 @@ async fn openapi_lists_every_route() {
     // `paths.len()` 是路径条数（一个路径可挂多个方法），对账看的是后者。
     assert_eq!(
         operation_count(paths),
-        239,
+        241,
         "openapi 的 method×path 条数与实际路由不一致（新增/删除端点后同步改这个数字）"
     );
-    assert_eq!(paths.len(), 194, "路径条数与实际路由去重后的路径数不一致");
+    assert_eq!(paths.len(), 196, "路径条数与实际路由去重后的路径数不一致");
 
     // 0.20.0 补登记的几条：插件页桥、冲突裁决、插件状态、出网探针。
     let documented = [
@@ -146,6 +146,9 @@ async fn openapi_lists_every_route() {
         ("/api/plugins/{id}/config/history", "get"),
         ("/api/plugins/{id}/config/history/{file}", "get"),
         ("/api/plugins/{id}/config/rollback", "post"),
+        // 0.78.0：技能检索索引（静态路径必须排在 `/skills/{name}` 之前）。
+        ("/api/skills/search", "get"),
+        ("/api/skills/index", "get"),
     ];
     for (path, method) in documented {
         let entry = paths
@@ -408,4 +411,94 @@ fn openapi_documents_preset_lifecycle() {
     );
     assert!(import["responses"]["400"].is_object());
     assert!(import["responses"]["409"].is_object());
+}
+
+/// 0.78.0 的技能检索索引：两条只读路由的参数、响应字段与错误码。
+#[test]
+fn openapi_documents_skill_search() {
+    let document = lumen_api::openapi::document();
+    let paths = &document["paths"];
+
+    // 静态路径必须排在 `/api/skills/{name}` 之前，否则 `search` 会被当成技能名；
+    // 文档里也就能看到这两条独立的操作，而不是 `{name}` 的一个取值。
+    let search = &paths["/api/skills/search"]["get"];
+    let params = search["parameters"].as_array().expect("search 应声明参数");
+    let q = params
+        .iter()
+        .find(|param| param["name"] == "q")
+        .expect("search 缺 q 参数");
+    assert_eq!(q["in"], "query");
+    assert_eq!(q["required"], true);
+    let limit = params
+        .iter()
+        .find(|param| param["name"] == "limit")
+        .expect("search 缺 limit 参数");
+    assert_eq!(limit["in"], "query");
+    assert_eq!(limit["required"], false);
+    assert_eq!(limit["schema"]["default"], 10);
+    assert_eq!(limit["schema"]["minimum"], 1);
+    assert_eq!(limit["schema"]["maximum"], 50);
+    assert!(
+        params.iter().all(|param| param["in"] != "path"),
+        "search 是静态路径，不该有 path 参数"
+    );
+
+    let ok = &search["responses"]["200"]["content"]["application/json"]["schema"];
+    let required: Vec<_> = ok["required"]
+        .as_array()
+        .expect("search 200 应声明 required")
+        .iter()
+        .map(|value| value.as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        required,
+        vec!["query", "total", "scanned", "refreshed", "partial", "hits"]
+    );
+    assert_eq!(ok["properties"]["partial"]["type"], "boolean");
+    assert_eq!(
+        ok["properties"]["hits"]["items"]["required"],
+        serde_json::json!(["name", "description", "enabled", "score", "lines"])
+    );
+    assert!(search["responses"]["400"].is_object());
+    assert!(
+        search["responses"]["400"]["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("q 不能为空")),
+        "400 文案要写进文档"
+    );
+    // HTTP 没有会话上下文，不套技能白名单——理由写在 200 的描述里。
+    assert!(
+        search["responses"]["200"]["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("不套") && text.contains("整个库")),
+        "要写明为什么不套白名单：{}",
+        search["responses"]["200"]["description"]
+    );
+
+    // index：六个 camelCase 字段，先 refresh 再取，所以数字是当前的。
+    let index = &paths["/api/skills/index"]["get"];
+    assert!(
+        index.get("parameters").is_none()
+            || index["parameters"].as_array().is_some_and(Vec::is_empty),
+        "index 没有查询参数"
+    );
+    let stats = &index["responses"]["200"]["content"]["application/json"]["schema"];
+    let stats_required: Vec<_> = stats["required"]
+        .as_array()
+        .expect("index 200 应声明 required")
+        .iter()
+        .map(|value| value.as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        stats_required,
+        vec![
+            "docs",
+            "tokens",
+            "postings",
+            "droppedDocs",
+            "droppedTokens",
+            "refreshed"
+        ]
+    );
+    assert_eq!(stats["properties"]["docs"]["type"], "integer");
 }

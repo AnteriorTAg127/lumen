@@ -15,7 +15,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use lumen_store::{Draft, DraftBucket, DraftOrigin, Skill, SkillStore, SkillSummary};
+use lumen_store::{shared_index, Draft, DraftBucket, DraftOrigin, Skill, SkillStore, SkillSummary};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -36,6 +36,11 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route("/skills/drafts/{name}/promote", post(promote_draft))
         .route("/skills", get(list_skills))
+        // 检索与索引体检都是静态段，必须排在 `/skills/{name}` 之前：否则
+        // `search` / `index` 会被当成技能名。matchit 本身会让静态段优先，
+        // 这里仍显式写在上方，和 drafts 的理由一样——顺序即契约。
+        .route("/skills/search", get(search_skills))
+        .route("/skills/index", get(skill_index_stats))
         .route(
             "/skills/{name}",
             get(read_skill)
@@ -56,6 +61,16 @@ pub struct SkillQuery {
     pub query: Option<String>,
     #[serde(default)]
     pub enabled_only: Option<bool>,
+}
+
+/// `GET /api/skills/search` 的查询参数：`q` 必填（trim 后为空 400），`limit` 缺省 10。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSearchQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -166,6 +181,68 @@ async fn list_skills(
         "items": items.iter().map(summary_json).collect::<Vec<_>>(),
         "root": store.root().display().to_string(),
     })))
+}
+
+/// `GET /api/skills/search?q=<text>&limit=<1..50>`：走倒排索引的按内容检索。
+///
+/// 与 `skill_search` 工具共用 `lumen_store::shared_index`（同一份进程内缓存、
+/// 同一套中文切词与打分）。差别只在「搜谁」：HTTP 没有会话上下文，**不套**
+/// 会话/预设的技能白名单，搜的是整个库——白名单是「这一轮给模型看什么」的
+/// 策略，不是检索边界。
+async fn search_skills(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SkillSearchQuery>,
+) -> ApiResult<Json<Value>> {
+    let q = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if q.is_empty() {
+        return Err(ApiError::bad_request("q 不能为空"));
+    }
+    // 缺省 10；越界夹到 1–50，与工具侧的硬上限同一口径。
+    let limit = query.limit.unwrap_or(10).clamp(1, 50);
+    let store = store(&state);
+    let index = shared_index(store.root());
+    let mut guard = index.lock().unwrap_or_else(|poison| poison.into_inner());
+    // `search` 内部先按 (name, bytes, updatedAt) 指纹刷新：目录没变就是纯查表。
+    let outcome = guard.search(&store, &q, limit).api()?;
+    let hits: Vec<Value> = outcome
+        .hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "name": hit.name,
+                "description": hit.description,
+                "enabled": hit.enabled,
+                "score": hit.score,
+                "lines": hit.lines,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "query": q,
+        "total": outcome.total,
+        "scanned": outcome.scanned,
+        "refreshed": outcome.refreshed,
+        // 有命中没放进 hits（被 limit 截掉）时置 true，前端据此提示「还有更多」。
+        "partial": outcome.total > hits.len(),
+        "hits": hits,
+    })))
+}
+
+/// `GET /api/skills/index`：索引规模与上次刷新重读的篇数。
+///
+/// 先 `refresh` 再取 `stats`：`stats` 只是把当前表摊平，自己不会去对比目录，
+/// 直接读会看到上一次搜索留下的旧数字（甚至进程刚起时的全 0）。
+async fn skill_index_stats(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let store = store(&state);
+    let index = shared_index(store.root());
+    let mut guard = index.lock().unwrap_or_else(|poison| poison.into_inner());
+    guard.refresh(&store).api()?;
+    Ok(Json(json!(guard.stats())))
 }
 
 async fn read_skill(

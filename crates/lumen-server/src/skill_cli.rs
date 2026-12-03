@@ -284,65 +284,66 @@ fn search(data_dir: &Path, json: bool, query: &str, limit: usize) -> i32 {
     }
     let store = store(data_dir);
     let limit = limit.clamp(1, 30);
-    let all = match store.list() {
-        Ok(items) => items,
-        Err(err) => return fail(&format!("读技能库失败：{err}")),
+    // 与页面、工具同一份索引：中文按字+双字切、AND 语义、目录没变就不重读正文。
+    let index = lumen_store::shared_index(store.root());
+    let outcome = {
+        let mut guard = index.lock().unwrap_or_else(|poison| poison.into_inner());
+        match guard.search(&store, query.trim(), limit) {
+            Ok(outcome) => outcome,
+            Err(err) => return fail(&format!("检索失败：{err}")),
+        }
     };
-    let scanned = all.len();
-    let mut hits = Vec::new();
-    for item in all {
-        let raw = match store.read_raw(&item.name) {
-            Ok(text) => text,
-            // 读不了就当没命中：搜索是尽力而为，不该因为一个坏文件整条命令失败。
-            Err(_) => continue,
-        };
-        let lower = raw.to_lowercase();
-        if !lower.contains(&needle) {
-            continue;
-        }
-        let lines: Vec<String> = raw
-            .lines()
-            .filter(|line| line.to_lowercase().contains(&needle))
-            .take(3)
-            .map(|line| clip(line.trim(), 160))
-            .collect();
-        hits.push((item, lines));
-        if hits.len() >= limit {
-            break;
-        }
-    }
+    let scanned = outcome.scanned;
+    let refreshed = outcome.refreshed;
+    let partial = outcome.total > outcome.hits.len();
     if json {
-        let body: Vec<String> = hits
+        let body: Vec<String> = outcome
+            .hits
             .iter()
-            .map(|(item, lines)| {
-                let lines: Vec<String> = lines.iter().map(|line| json_str(line)).collect();
+            .map(|hit| {
+                let lines: Vec<String> = hit.lines.iter().map(|line| json_str(line)).collect();
                 format!(
-                    "{{\"summary\":{},\"lines\":[{}]}}",
-                    summary_json(item),
+                    "{{\"name\":{},\"description\":{},\"enabled\":{},\"score\":{},\"lines\":[{}]}}",
+                    json_str(&hit.name),
+                    json_str(&hit.description),
+                    hit.enabled,
+                    hit.score,
                     lines.join(",")
                 )
             })
             .collect();
         println!(
-            "{{\"query\":{},\"scanned\":{},\"count\":{},\"items\":[{}]}}",
+            "{{\"query\":{},\"total\":{},\"scanned\":{},\"refreshed\":{},\"partial\":{},\"count\":{},\"items\":[{}]}}",
             json_str(query),
+            outcome.total,
             scanned,
-            hits.len(),
+            refreshed,
+            partial,
+            outcome.hits.len(),
             body.join(",")
         );
         return 0;
     }
-    if hits.is_empty() {
-        println!("没有命中（扫了 {scanned} 个技能的正文）");
+    if outcome.hits.is_empty() {
+        println!("没有命中（扫了 {scanned} 个技能，索引重读 {refreshed} 篇）");
         return 0;
     }
-    for (item, lines) in &hits {
-        println!("{} — {}", item.name, item.description);
-        for line in lines {
+    for hit in &outcome.hits {
+        println!(
+            "{} — {}{}",
+            hit.name,
+            hit.description,
+            if hit.enabled { "" } else { "（已停用）" }
+        );
+        for line in &hit.lines {
             println!("    {line}");
         }
     }
-    println!("\n{} 个技能命中（扫了 {scanned} 个正文）", hits.len());
+    println!(
+        "\n{} 个技能命中（扫了 {scanned} 个技能，索引重读 {refreshed} 篇{}）",
+        outcome.hits.len(),
+        if partial { "，只显示前几条" } else { "" }
+    );
     0
 }
 

@@ -572,6 +572,22 @@ pub fn routes() -> Vec<Route> {
         ("DELETE", "/api/memory/{id}", "memory", "删除记忆", false),
         ("GET", "/api/memory/search", "memory", "记忆检索", false),
         ("GET", "/api/skills", "skills", "技能列表", false),
+        // 检索与索引体检都是静态段，必须在 `/api/skills/{name}` 之前登记：
+        // 否则 `search` / `index` 会被当成技能名。
+        (
+            "GET",
+            "/api/skills/search",
+            "skills",
+            "按内容检索技能（倒排索引）",
+            false,
+        ),
+        (
+            "GET",
+            "/api/skills/index",
+            "skills",
+            "检索索引规模与刷新状态",
+            false,
+        ),
         // 候选技能：`/api/skills/drafts` 先于 `/api/skills/{name}` 注册，避免被当成技能名。
         ("GET", "/api/skills/drafts", "skills", "候选技能列表", false),
         ("POST", "/api/skills/drafts", "skills", "写候选技能", false),
@@ -2146,6 +2162,94 @@ pub fn document() -> Value {
             });
             op["responses"]["409"] = json!({
                 "description": "名称已存在且 renameOnConflict 为 false；或 skillConflict=rename 时 名字-2…名字-21 都被占用"
+            });
+        }
+        // 技能检索：`q` 必填（trim 后为空 400），`limit` 缺省 10、夹到 1–50。
+        // 响应里的 `partial` 由 `total > hits.length` 推出，`refreshed` 是本次
+        // 因指纹变化重读的篇数（0 = 命中进程内缓存）。
+        if method == "GET" && path == "/api/skills/search" {
+            query_parameters.push(json!({
+                "name": "q",
+                "in": "query",
+                "required": true,
+                "schema": { "type": "string" },
+                "description": "查询串。缺失或 trim 后为空 → 400「q 不能为空」"
+            }));
+            query_parameters.push(json!({
+                "name": "limit",
+                "in": "query",
+                "required": false,
+                "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+                "description": "返回条数；缺省 10，越界夹到 1–50（0 → 1，999 → 50）"
+            }));
+            op["responses"]["200"] = json!({
+                "description": "检索结果。total 是命中总数（不受 limit 影响）；scanned 是索引比对过的\
+                    篇数（技能白名单等过滤都在其后）；refreshed 是本次因 (name, bytes, updatedAt)\
+                    指纹变化而重读的篇数（0 = 全命中缓存）；partial = total > hits.length。\
+                    HTTP 没有会话上下文，不套会话/预设的技能白名单：搜的是整个库",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["query", "total", "scanned", "refreshed", "partial", "hits"],
+                            "properties": {
+                                "query": { "type": "string", "description": "原样 trim 后的查询串" },
+                                "total": { "type": "integer", "description": "命中的技能总数（可大于 hits.length）" },
+                                "scanned": { "type": "integer", "description": "本次索引比对过的篇数" },
+                                "refreshed": { "type": "integer", "description": "因指纹变化重读的篇数；0 表示命中缓存" },
+                                "partial": { "type": "boolean", "description": "total > hits.length" },
+                                "hits": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["name", "description", "enabled", "score", "lines"],
+                                        "properties": {
+                                            "name": { "type": "string" },
+                                            "description": { "type": "string" },
+                                            "enabled": { "type": "boolean" },
+                                            "score": {
+                                                "type": "integer",
+                                                "description": "命中 token 分 + 稀有词/字段加权；只用于排序"
+                                            },
+                                            "lines": {
+                                                "type": "array",
+                                                "items": { "type": "string" },
+                                                "description": "正文里的命中行（最多 3 条、每条截到 160 字符）；\
+                                                    只在名字/说明里命中时为空数组"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            op["responses"]["400"] = json!({
+                "description": "q 缺失或 trim 后为空（「q 不能为空」）；limit 不是整数"
+            });
+        }
+        // 索引体检：每次都先 refresh 再取 stats，所以数字一定是当前的。
+        if method == "GET" && path == "/api/skills/index" {
+            op["responses"]["200"] = json!({
+                "description": "索引规模。请求先按指纹 refresh 再取 stats；refreshed 是这次 refresh\
+                    重读的篇数（0 = 目录没变）",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["docs", "tokens", "postings", "droppedDocs", "droppedTokens", "refreshed"],
+                            "properties": {
+                                "docs": { "type": "integer", "description": "已索引的技能篇数（单库上限 2000）" },
+                                "tokens": { "type": "integer", "description": "词表大小（上限 10 万）" },
+                                "postings": { "type": "integer", "description": "倒排项总数（上限 200 万）" },
+                                "droppedDocs": { "type": "integer", "description": "因篇数上限而未收录的技能数" },
+                                "droppedTokens": { "type": "integer", "description": "因词表/倒排项上限而未收录的 token 数" },
+                                "refreshed": { "type": "integer", "description": "本次 refresh 重读的篇数" }
+                            }
+                        }
+                    }
+                }
             });
         }
         // 路径占位符按 `{name}` 自动补成 path 参数，省得每条手写一遍；再拼上查询参数。
