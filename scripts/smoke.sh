@@ -2312,9 +2312,9 @@ USAGE_BAD=$(curl -sS -o "$DATA_DIR/skills-usage-bad.json" -w '%{http_code}' "${A
 check "$USAGE_BAD" "400" "days 非整数返回 400"
 grep -q 'days 必须是 1–365 的整数' "$DATA_DIR/skills-usage-bad.json" && ok "400 文案含「days 必须是 1–365 的整数」" \
   || bad "400 文案不对：$(cat "$DATA_DIR/skills-usage-bad.json")"
-# 每条恰好七键：前端按固定列渲染，多一列少一列都算契约破坏（空台账时恒真）。
-check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage" | json 'isinstance(d["items"], list) and all(set(item) == {"skill","picked","searched","read","unread","lastAt","firstSeenAt"} for item in d["items"])')" \
-  "True" "items 是数组且每条 7 键（含派生 unread 与首见 firstSeenAt）"
+# 每条恰好八键：前端按固定列渲染，多一列少一列都算契约破坏（空台账时恒真）。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage" | json 'isinstance(d["items"], list) and all(set(item) == {"skill","picked","searched","read","blocked","unread","lastAt","firstSeenAt"} for item in d["items"])')" \
+  "True" "items 是数组且每条 8 键（含 blocked、派生 unread 与首见 firstSeenAt）"
 # 复盘（0.81.0）：空台账的 gaps 必须是空数组（不是 null），totals.gaps/newcomers 为 0。
 check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage" | json 'd["gaps"] == [] and d["totals"]["gaps"] == 0 and d["totals"]["newcomers"] == 0')" \
   "True" "空台账 gaps 是空数组且 totals.gaps/newcomers 为 0"
@@ -2415,6 +2415,37 @@ USAGE_PAGE_BAD=$(curl -sS -o "$DATA_DIR/skills-usage-page-bad.json" -w '%{http_c
 check "$USAGE_PAGE_BAD" "400" "limit=0 返回 400（分页参数不静默兜底）"
 grep -q 'limit 必须是 1–200 的整数' "$DATA_DIR/skills-usage-page-bad.json" && ok "400 文案是「limit 必须是 1–200 的整数」" \
   || bad "limit 的 400 文案不对：$(cat "$DATA_DIR/skills-usage-page-bad.json")"
+
+# 0.89.0：台账多一列「被白名单挡掉」。写侧仍然没有 HTTP 入口，这里照旧直改库，
+# 但用的是**与真实 UPSERT 同一条**累加语句（`blocked = blocked + excluded.blocked`）：
+# 两次插入必须得到 2，写成覆盖就会是 1——这一项钉的就是「逐列累加，不是 REPLACE」。
+say "技能使用台账：被白名单挡掉（0.89.0）"
+python3 - "$DATA_DIR/lumen.db" <<'PYBLOCK'
+import datetime, sqlite3, sys
+day = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+db = sqlite3.connect(sys.argv[1])
+for _ in range(2):
+    db.execute(
+        "INSERT INTO skill_usage_daily (day, skill, picked, searched, read, blocked, last_at)"
+        " VALUES (?, 'block-smoke', 0, 0, 0, 1, '2026-01-01T00:00:00.000Z')"
+        " ON CONFLICT(day, skill) DO UPDATE SET blocked = blocked + excluded.blocked",
+        (day,),
+    )
+db.commit()
+PYBLOCK
+USAGE_BLOCK=$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage")
+# ① 每行都带 blocked（空台账时也成立：字段恒在，不是条件下发）。
+check "$(printf '%s' "$USAGE_BLOCK" | json 'isinstance(d["items"], list) and all(isinstance(i["blocked"], int) and i["blocked"] >= 0 for i in d["items"])')" \
+  "True" "items[].blocked 存在且是 >=0 的整数（每行都带，不是条件字段）"
+# ② 造两次 blocked → 读到 2（累加，不是覆盖）。
+check "$(printf '%s' "$USAGE_BLOCK" | json 'next(i["blocked"] for i in d["items"] if i["skill"] == "block-smoke") == 2 and next(i["picked"] for i in d["items"] if i["skill"] == "block-smoke") == 0')" \
+  "True" "同一天两次 blocked → items 读到 2，且 picked 仍是 0（两列互不覆盖）"
+# ③ totals.blocked 等于各行之和——分母不能另算一份。
+check "$(printf '%s' "$USAGE_BLOCK" | json 'd["totals"]["blocked"] == sum(i["blocked"] for i in d["items"])')" \
+  "True" "totals.blocked 等于 items 各行 blocked 之和"
+# blocked 不进 gap：block-smoke 的 picked/read 都是 0，不该出现在复盘名单里。
+check "$(printf '%s' "$USAGE_BLOCK" | json 'all(g["skill"] != "block-smoke" for g in d["gaps"])')" \
+  "True" "blocked 不算「挑中没读」：block-smoke 不进 gaps"
 
 
 # 候选技能（draft）：模型只能提，采纳/丢弃只由人（页面或 HTTP）。四项覆盖
@@ -2756,6 +2787,9 @@ check "$FAIL_ONLY_JSON_STATUS" "2" "CLI doctor --fail-only 与 --json 互斥（�
 # `--webhook-all` 也就必然推一次——顺带证明「默认只推变差」这条口径真的成立。
 say "体检推送（--webhook）"
 HOOK_PORT=7897
+# 撞号让位：`PORT` 由调用方给（常见 7891 / 7897），本脚本的 webhook 桩固定 7897。
+# 两者相同时桩绑不上端口，推送类断言会集体变红却与功能无关——让出 7898 更省事。
+[ "$HOOK_PORT" = "$PORT" ] && HOOK_PORT=7898
 HOOK_FILE=$(mktemp /tmp/lumen-doctor-hook-XXXXXX.json)
 # 每条 body 追加一行：`$HOOK_FILE` 只留「最后一条」（看形状），这里数「收了几条」（看次数）。
 HOOK_POSTS=$(mktemp /tmp/lumen-doctor-hook-XXXXXX.jsonl)

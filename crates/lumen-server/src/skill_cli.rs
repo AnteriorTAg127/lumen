@@ -154,6 +154,8 @@ struct UsageRowView {
     picked: i64,
     searched: i64,
     read: i64,
+    /// 被白名单挡掉的次数（0.89.0）。与 `unread` 无关：模型根本没看见这个名字。
+    blocked: i64,
     unread: i64,
     last_at: String,
     first_seen_at: Option<String>,
@@ -176,6 +178,7 @@ struct UsageTotalsView {
     picked: i64,
     searched: i64,
     read: i64,
+    blocked: i64,
     skills: i64,
     gaps: i64,
     newcomers: i64,
@@ -364,6 +367,7 @@ fn usage(
                     picked: 0,
                     searched: 0,
                     read: 0,
+                    blocked: 0,
                     skills: 0,
                     gaps: 0,
                     newcomers: 0,
@@ -408,6 +412,7 @@ fn usage(
                     picked: row.picked,
                     searched: row.searched,
                     read: row.read,
+                    blocked: row.blocked,
                     unread: row.unread,
                     last_at: row.last_at.clone(),
                     first_seen_at: row.first_seen_at.clone(),
@@ -433,6 +438,7 @@ fn usage(
                 picked: summary.totals.picked,
                 searched: summary.totals.searched,
                 read: summary.totals.read,
+                blocked: summary.totals.blocked,
                 skills: summary.totals.skills,
                 gaps: summary.totals.gaps,
                 newcomers: summary.totals.newcomers,
@@ -447,16 +453,7 @@ fn usage(
         );
         return 0;
     }
-    println!(
-        "{:<28} {:>4} {:>6} {:>4} {:>4}  最近",
-        "技能", "挑中", "检索", "读", "未读"
-    );
-    for row in &summary.items {
-        println!(
-            "{:<28} {:>4} {:>6} {:>4} {:>4}  {}",
-            row.skill, row.picked, row.searched, row.read, row.unread, row.last_at
-        );
-    }
+    print!("{}", usage_table(&summary));
     println!(
         "\n{} 个技能 · 挑中 {} / 检索 {} / 读 {}（最近 {} 天，{} 起）",
         summary.totals.skills,
@@ -469,6 +466,31 @@ fn usage(
     // 复盘行：这一窗里「被挑中却没读过」的技能，最多列 3 个（全量要 --json）。
     println!("{}", gap_line(&summary));
     0
+}
+
+/// 人读版表格：一行表头 + 每行一个技能。
+///
+/// `挡掉` 是 0.89.0 加的第 5 列，放在**最右边**（`最近` 之前）：前四列的宽度与
+/// 0.88.0 逐字节一致，既有读者的肌肉记忆和脚本里的列位置都不用改。它和 `未读`
+/// 挨着是有意的——两者都是「没读」的不同原因，一眼能对比。
+///
+/// 抽成纯函数是为了能被测试直接断言列宽与列序：`println!` 出去的东西测不了。
+fn usage_table(summary: &lumen_store::SkillUsageSummary) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<28} {:>4} {:>6} {:>4} {:>4} {:>4}  最近",
+        "技能", "挑中", "检索", "读", "未读", "挡掉"
+    );
+    for row in &summary.items {
+        let _ = writeln!(
+            out,
+            "{:<28} {:>4} {:>6} {:>4} {:>4} {:>4}  {}",
+            row.skill, row.picked, row.searched, row.read, row.unread, row.blocked, row.last_at
+        );
+    }
+    out
 }
 
 /// 复盘摘要：分两段回答「为什么没读」——新来的还没轮到，还是老技能一直被跳过。
@@ -993,6 +1015,99 @@ mod tests {
             gaps,
             items: Vec::new(),
         }
+    }
+
+    /// 0.89.0：`挡掉` 是新加的最后一列——既有四列的宽度与顺序逐字节不变，
+    /// `--json` 的每行与 `totals` 也带 `blocked`（camelCase，与 HTTP 同名）。
+    #[test]
+    fn usage_blocked_column() {
+        let summary = lumen_store::SkillUsageSummary {
+            days: 7,
+            since: "2026-03-01".to_string(),
+            items: vec![
+                lumen_store::SkillUsageRow {
+                    skill: "wall".to_string(),
+                    picked: 1,
+                    searched: 0,
+                    read: 0,
+                    blocked: 2,
+                    unread: 1,
+                    last_at: "2026-03-02T00:00:00.000Z".to_string(),
+                    first_seen_at: None,
+                },
+                lumen_store::SkillUsageRow {
+                    skill: "open".to_string(),
+                    picked: 3,
+                    searched: 1,
+                    read: 2,
+                    blocked: 0,
+                    unread: 1,
+                    last_at: "2026-03-02T01:00:00.000Z".to_string(),
+                    first_seen_at: None,
+                },
+            ],
+            gaps: Vec::new(),
+            totals: lumen_store::SkillUsageTotals {
+                picked: 4,
+                searched: 1,
+                read: 2,
+                blocked: 2,
+                skills: 2,
+                ..Default::default()
+            },
+        };
+
+        let table = usage_table(&summary);
+        // 表头：`挡掉` 在 `未读` 之后、`最近` 之前。
+        assert!(table.contains("技能"), "{table}");
+        assert!(table.contains("未读"), "{table}");
+        assert!(table.contains("挡掉"), "{table}");
+        // 有 blocked 的那一行：技能名 / 挑中 / 检索 / 读 / 未读 / 挡掉 / 时间。
+        let line = table
+            .lines()
+            .find(|line| line.starts_with("wall"))
+            .expect("wall 该有一行");
+        assert_eq!(
+            line.split_whitespace().collect::<Vec<_>>(),
+            vec!["wall", "1", "0", "0", "1", "2", "2026-03-02T00:00:00.000Z"],
+            "挡掉是第 6 列（未读之后），数值来自 row.blocked：{line}"
+        );
+        // `blocked = 0` 的行照样有这一列，不能塌掉一格。
+        let open = table
+            .lines()
+            .find(|line| line.starts_with("open"))
+            .expect("open 该有一行");
+        assert_eq!(
+            open.split_whitespace().collect::<Vec<_>>(),
+            vec!["open", "3", "1", "2", "1", "0", "2026-03-02T01:00:00.000Z"],
+            "{open}"
+        );
+
+        // `--json`：每行与 totals 都带 `blocked`。
+        let row = serde_json::to_value(UsageRowView {
+            skill: "wall".to_string(),
+            picked: 1,
+            searched: 0,
+            read: 0,
+            blocked: 2,
+            unread: 1,
+            last_at: "2026-03-02T00:00:00.000Z".to_string(),
+            first_seen_at: None,
+        })
+        .expect("序列化行");
+        assert_eq!(row["blocked"], serde_json::json!(2), "{row}");
+        let totals = serde_json::to_value(UsageTotalsView {
+            picked: 4,
+            searched: 1,
+            read: 2,
+            blocked: 2,
+            skills: 2,
+            gaps: 0,
+            newcomers: 0,
+            thin_gaps: 0,
+        })
+        .expect("序列化 totals");
+        assert_eq!(totals["blocked"], serde_json::json!(2), "{totals}");
     }
 
     #[test]
