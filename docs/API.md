@@ -3520,7 +3520,7 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 技能清单里只有名字和一句 `description`，模型就是靠这句话判断「什么时候该用它」。描述太短（`trim` 后不足 12 个字符）的技能会被挑中却读不到——它没有足够的信息让人（或模型）判断该不该用。这一项把这类技能**按字数排出来**，仅此而已。
 
 - **口径**：`trim` 后按**字符数**（`chars().count()`，一个汉字算 1），阈值 `THIN_DESCRIPTION_CHARS = 12`（`crates/lumen-store/src/skills.rs`）。不按词：中文没有空格，按词切会把「起草文档」当一个词，而它 4 字显然不够。不按显示宽度：全角半角混排时用户没法自己数。「描述为空」也走同一条回落规则（`description` 缺省时取正文首行），空串必然算 thin。
-- **`SkillSummary.thinDescription`**：`GET /api/skills` 的每项、`GET /api/skills/{name}` 的 `summary` 都带这个布尔，由 store 在解析 frontmatter 时顺带算好（`list()` 不会为一个布尔多读一遍正文）。CLI 的 `lumen skill list --json` 仍由 `crates/lumen-server/src/skill_cli.rs` 手写 JSON 串，**暂时没有这个键**（0.83.0 没动那个 crate）。
+- **`SkillSummary.thinDescription`**：`GET /api/skills` 的每项、`GET /api/skills/{name}` 的 `summary` 都带这个布尔，由 store 在解析 frontmatter 时顺带算好（`list()` 不会为一个布尔多读一遍正文）。CLI 的 `lumen skill list --json` 与 HTTP 同名字段 `thinDescription`（0.84.0 起该命令的 JSON 已换成 `serde`，与 `SkillSummary` 逐字段对齐）；表格模式则在名字后紧跟一个 `~`，表尾汇总「N 个技能的描述不到 12 个字」，`thinCount` 只算**这一页**。
 - **等级只到 `warn`**：描述短**不阻断使用**，技能照样注入、照样能读；它只是让模型难判断。所以它既不像 `sessions.skill-missing` 那样 1~4 warn / ≥5 fail 分级（那是「引用断了」，断得越多越接近坏掉；这里 5 个和 50 个短描述是同一类问题，升级成 fail 只会逼人删技能），也不会在 `summary` 里出现 `fail`。
 - **`fixable: false`**：能修的只有那句话本身，体检不代劳。`remedy` 指向 `lumen skill show <name>` 与 `docs/features/skills.md` 的「描述怎么写」。
 - **技能库为空时不出这一项**：「没有技能」不是缺陷，给一条「0 个技能的描述太短」只会教人忽略体检。技能目录**读失败**时按既有风格记一条 `fail`（`读不出技能目录：<系统原话>`）。
@@ -4248,7 +4248,7 @@ export interface NetworkProbe {
 | DELETE | `/api/skills/{name}` | 递归删目录 |
 | GET | `/api/skills/search?q=&limit=` | 按内容检索（倒排索引，见下「技能检索索引」）；`q` 必填 |
 | GET | `/api/skills/index` | 索引规模体检：`docs` / `tokens` / `postings` / 丢弃数 / 本次重读篇数 |
-| GET | `/api/skills/usage?days=7&thinOnly=1` | 使用台账：按 UTC 天累加的 `picked` / `searched` / `read`（见下「技能使用台账」）；`days` 缺省 7，非 1–365 整数 → 400；`thinOnly` 只看描述短的缺口（缺省 0，最多 50 条），非 1/0/true/false → 400（空值视作 0） |
+| GET | `/api/skills/usage?days=7&thinOnly=1&limit=20&offset=0` | 使用台账：按 UTC 天累加的 `picked` / `searched` / `read`（见下「技能使用台账」）；`days` 缺省 7，非 1–365 整数 → 400；`thinOnly` 只看描述短的缺口（缺省 0），非 1/0/true/false → 400（空值视作 0）；`limit` / `offset` 翻页名单（缺省 20，`thinOnly=1` 时 50；`limit` 限 1–200、`offset` ≥0，越界一律 400） |
 
 ```ts
 interface SkillSummary {
@@ -4360,7 +4360,7 @@ curl -sS http://127.0.0.1:7787/api/skills/index | jq '{docs, tokens, postings, r
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/api/skills/usage?days=&thinOnly=` | `{days, thinOnly, since, items[], gaps[], totals}`；`days` 缺省 7；`thinOnly` 缺省 0（只筛 `gaps[]` 并把上限放到 50 条，`totals` 与 `items` 全量不变） |
+| GET | `/api/skills/usage?days=&thinOnly=&limit=&offset=` | `{days, thinOnly, since, items[], gaps[], totals, matched, hasMore, limit, offset}`；`days` 缺省 7；`thinOnly` 缺省 0（只筛 `gaps[]` 并把页长缺省放到 50 条，`totals` 与 `items` 全量不变）；`limit` 缺省 20（`thinOnly=1` 时 50）、限 1–200；`offset` 缺省 0、≥0 |
 
 ```ts
 interface SkillUsageRow {
@@ -4385,7 +4385,7 @@ interface SkillUsageSummary {
   thinOnly: boolean;  // 本次响应是否只筛了薄缺口；回显入参，每个响应都带
   since: string;  // 窗口起点 UTC 日期 YYYY-MM-DD（含当天）
   items: SkillUsageRow[];  // 已跨天聚合；按 picked+searched+read 降序，同分按 skill 升序
-  gaps: SkillUsageGap[];   // 复盘名单：gap>0，按 gap 降序、同 gap 时描述薄的在前、再按 skill 升序，最多 20 条（thinOnly=1 时 50 条）
+  gaps: SkillUsageGap[];   // 这一页名单：gap>0，按 gap 降序、同 gap 时描述薄的在前、再按 skill 升序；长度 = min(limit, matched - offset)
   totals: {
     picked: number;
     searched: number;
@@ -4395,6 +4395,11 @@ interface SkillUsageSummary {
     newcomers: number;  // 其中 kind=="newcomer" 的个数（同样全量，恒 ≤ gaps）
     thinGaps: number;   // 其中 thinDescription 为真的个数（同样全量，恒 ≤ gaps）
   };
+  // 0.86.0：分页元信息，每个成功响应都带（不只是翻了页的）
+  matched: number;    // 该视图下 gaps 的总条数：不筛时 = totals.gaps，thinOnly=1 时 = totals.thinGaps
+  hasMore: boolean;   // offset + gaps.length < matched；最后一页为 false
+  limit: number;      // 本次生效的页长（缺省 20，thinOnly=1 时 50）
+  offset: number;     // 本次生效的起点（缺省 0）
 }
 ```
 
@@ -4439,6 +4444,30 @@ interface SkillUsageSummary {
   其它（`yes`、`2`）一律 `400`，文案是「thinOnly 只能是 1 / 0 / true / false（空值视为不筛选）」。
   空串按缺省处理是因为页面把未勾选的开关拼成 `?thinOnly=` 很常见，回 400 会被当成接口坏了。不做「非 0 即真」：布尔开关最典型的 bug
   就是页面传 `yes`、服务端当 `true`，于是「筛了」和「没筛」的响应长得一样，谁也没发现。
+
+**名单翻页：`limit` / `offset`（0.86.0）**。薄视图把上限放到 50 条，可「薄缺口有 75 个」的库照样看不全，
+而再往上抬上限只是把问题往后推一格。`?limit=2&offset=2` 才是答案：`gaps[]` 变成**排序后的一段**。
+
+- **`limit` 缺省随视图变**：不传时用当前视图的缺省页长——`thinOnly=0` 是 20（`SKILL_USAGE_GAPS_MAX`），
+  `thinOnly=1` 是 50（`SKILL_USAGE_THIN_GAPS_MAX`）。这两个数就是 0.81–0.85 的「数组上限」，
+  所以**不传分页的响应与 0.85.0 逐字节相同**（客户端不改也不会发现多了参数）。反过来，
+  若缺省固定成 20，`thinOnly=1` 就会在用户什么都没要求的情况下悄悄从 50 缩回 20。
+- **显式值严格**：`limit` 必须是 **1–200** 的整数，否则 400「limit 必须是 1–200 的整数」；
+  `offset` 必须是 **≥0** 的整数，否则 400「offset 必须是 ≥0 的整数」。负数、小数、非数字、
+  **空串**一律 400——空串在这里不能当缺省：`?limit=&offset=` 是「页面把没填的输入框拼进来了」，
+  静默当 0 会让用户以为翻页成功，实际看到的是第一页。服务端**不 clamp**：`limit=201` 是 400
+  而不是「帮你压到 200」，越界的请求参数只有报错才能被发现。
+- **`offset` 超过 `matched` 不是错误**：回 `gaps: []`、`hasMore: false`，`matched` 照旧告诉你一共几条，
+  客户端据此退到最后一页。翻页竞态（两次请求之间台账变了、名单变短）不该让页面崩成 400。
+- **`matched` 是「该视图的总条数」**：不筛时等于 `totals.gaps`，`thinOnly=1` 时等于 `totals.thinGaps`。
+  它和 `totals` 一样是**筛选后、分页前**的口径——想知道「一共有多少条」看它，别去数 `gaps[]`。
+- **`hasMore` 由服务端算**：`offset + gaps.length < matched`。客户端自己拿 `matched` 减也行，
+  但边界（最后一页恰好装满）算错一次就会多请求一页空数据，所以让它随响应一起回来。
+- **`limit` / `offset` 每次回显**：和 `thinOnly` 一样，每个成功响应恒带四个字段
+  （`matched` / `hasMore` / `limit` / `offset`），不传分页时也带（回显缺省值）。
+- **一次扫描，一份排序**：`Store::skill_usage_page` 与旧的 `Store::skill_usage_filtered` 共用内部
+  `skill_usage_window`——先把全量数完（`totals`），再在**同一份排好序的 vec** 上切
+  `offset..offset+limit`。两个入口各算一次的话，次键（`thinDescription`、`skill`）上很容易分叉。
 
 **newcomer 的判定口径**。同一个缺口数字，处置完全不同：新技能只是还没轮到，老技能一直被绕开才是问题。
 所以 `gaps[]` 每条带 `kind`，`totals.newcomers` 数其中 `newcomer` 的个数（全量，不受 20 条截断影响）：
@@ -4489,6 +4518,8 @@ interface SkillUsageSummary {
 curl -sS 'http://127.0.0.1:7787/api/skills/usage?days=7' | jq '{days, since, totals, gaps, top: .items[:3]}'
 # 只看「改说明就能解决」的那批缺口：gaps 变短，totals 一个字都不变
 curl -sS 'http://127.0.0.1:7787/api/skills/usage?days=7&thinOnly=1' | jq '{thinOnly, gaps, totals}'
+# 0.86.0：薄缺口 75 个时翻到第 4 页；matched 恒 75，hasMore 到最后一页才 false
+curl -sS 'http://127.0.0.1:7787/api/skills/usage?days=7&thinOnly=1&limit=20&offset=60' | jq '{matched, hasMore, limit, offset, gaps: [.gaps[].skill]}'
 ```
 
 ### 候选技能（draft）
