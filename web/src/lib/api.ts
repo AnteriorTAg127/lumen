@@ -13,6 +13,7 @@ import type { PluginBundle, PluginImportReport,
   AgentPreset, PresetApplied, PresetDownload, PresetImportOptions, PresetPreview, PresetImport, PresetImported, PresetInput, PresetList, PresetSaved, PresetUndo,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary,
+  DraftBucket, DraftPurgeReport,
   SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
   StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
@@ -763,9 +764,25 @@ export const api = {
   deleteSkill: (name: string) => del<SkillDeleted>(`/skills/${segment(name)}`),
   // 候选技能：模型用 `skill_draft` 沉淀的草稿，采纳后才变成技能。这五个方法都是「人 review 用」的，
   // 模型没有采纳工具，所以这里也只在技能页调用。
-  skillDrafts: () => via(
-    () => get<SkillDraftListResult>('/skills/drafts'),
-    () => mock.skillDrafts(),
+  /**
+   * 列候选。`bucket` 传了就只回那一档（`fresh` / `stale` / `sleeping`，后端对别的值回 400）。
+   *
+   * 面板的四个计数**不走这里筛**：一次不带 `bucket` 的全量拉取就够算全部分档的条数，
+   * 切换 chip 只在前端过滤——每档发一次请求会白跑三趟，还会让四个数字读到不同时刻的快照。
+   */
+  skillDrafts: (bucket?: DraftBucket) => via(
+    () => get<SkillDraftListResult>(`/skills/drafts${bucket ? query({ bucket }) : ''}`),
+    () => mock.skillDrafts(bucket),
+  ),
+  /**
+   * 批量清理候选（`POST /api/skills/drafts/purge`）：按「多少天没动」一刀切，只由人触发。
+   *
+   * `dryRun: true` 只算不删（`deleted` 恒 0、`names` 是要删的那批），界面拿它先开确认浮层；
+   * 确认之后再用 `dryRun: false` 重发。名字按 `ageDays` 降序（先删最老的）。
+   */
+  purgeSkillDrafts: (olderThanDays: number, dryRun = false) => via(
+    () => post<DraftPurgeReport>('/skills/drafts/purge', dryRun ? { olderThanDays, dryRun: true } : { olderThanDays }),
+    () => mock.purgeSkillDrafts(olderThanDays, dryRun),
   ),
   skillDraft: (name: string) => via(
     () => get<SkillDraftDetail>(`/skills/drafts/${segment(name)}`),

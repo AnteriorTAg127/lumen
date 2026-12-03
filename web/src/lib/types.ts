@@ -1625,11 +1625,32 @@ export interface SkillDraftSummary {
   sourceSession: string | null;
   bytes: number;
   updatedAt: string;
+  /** 距最后一次改动（按 `updatedAt` 算）的整天数；未来时间按 0 算。 */
+  ageDays: number;
+  /** 沉睡分档，由 `ageDays` 派生：`< 7` / `7–29` / `>= 30` 天。 */
+  bucket: DraftBucket;
   /** 与技能同口径的软问题（名字不规范、正文可疑等）。 */
   warnings: string[];
 }
-/** `GET /api/skills/drafts` 的返回；候选上限 200。 */
+
+/**
+ * 候选技能的分档：`fresh`（`< 7` 天）/ `stale`（`7–29` 天）/ `sleeping`（`>= 30` 天）。
+ *
+ * 分档只由后端算（`ageDays` 是后端按 `updatedAt` 取整的整天数），前端拿 `bucket` 直接筛，
+ * 免得两边对「几天算陈旧」各有一套口径。
+ */
+export type DraftBucket = 'fresh' | 'stale' | 'sleeping';
+
+/** `GET /api/skills/drafts` 的返回；候选上限 200。`bucket` 传了就只回那一档。 */
 export interface SkillDraftListResult { count: number; items: SkillDraftSummary[] }
+
+/**
+ * 批量清理候选的回执（`POST /api/skills/drafts/purge`）。
+ *
+ * `dryRun: true` 时只算不删：`deleted` 恒为 0，`names` 就是要删的那批；
+ * `matched` 与 `deleted` 分开是为了让「预览里有、真删时没了」这种并发差异看得见。
+ */
+export interface DraftPurgeReport { matched: number; deleted: number; names: string[] }
 /** 单条候选全文：摘要 + 未渲染的 Markdown 原文。 */
 export interface SkillDraftDetail extends SkillDraftSummary { body: string }
 /** 新增候选用；`proposedBy` 缺省由后端按来源补。 */

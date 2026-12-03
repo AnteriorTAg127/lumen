@@ -2,7 +2,7 @@ import { ApiError } from './api';
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -193,11 +193,22 @@ let skillRows: MockSkillRow[] = [
  *
  * `body` 只在「查看 / 采纳」时用，列表响应里不带它（和真后端的 `DraftSummary` 一致）。
  */
-type MockSkillDraftRow = SkillDraftSummary & { body: string };
+type MockSkillDraftRow = Omit<SkillDraftSummary, 'ageDays' | 'bucket'> & { body: string };
 const DRAFT_LIMIT = 200;
 const DRAFT_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
 const draftBytes = (body: string) => new TextEncoder().encode(body).length;
+/** 分档阈值（天）：与后端同一口径，`< 7` 新鲜 / `7–29` 陈旧 / `>= 30` 沉睡。 */
+const DRAFT_STALE_DAYS = 7;
+const DRAFT_SLEEPING_DAYS = 30;
+/**
+ * 距最后一次改动的整天数：按 `updatedAt` 向下取整（真后端就是这么算 `ageDays` 的）。
+ * 未来时间（时钟跑偏）不出现负数，夹成 0。
+ */
+const draftAgeDays = (row: MockSkillDraftRow): number =>
+  Math.max(0, Math.floor((Date.now() - Date.parse(row.updatedAt)) / 86_400_000));
+const draftBucket = (ageDays: number): DraftBucket =>
+  ageDays < DRAFT_STALE_DAYS ? 'fresh' : ageDays < DRAFT_SLEEPING_DAYS ? 'stale' : 'sleeping';
 const seedDraft = (row: Omit<MockSkillDraftRow, 'bytes' | 'updatedAt' | 'warnings'>): MockSkillDraftRow => ({
   ...row, bytes: draftBytes(row.body), updatedAt: row.proposedAt, warnings: [],
 });
@@ -238,11 +249,36 @@ const skillDraftRows: Map<string, MockSkillDraftRow> = new Map([
 ## 复盘
 - 时间线按分钟记；根因写「机制」而不是「谁」。`,
   })],
+  // 分档的另外两档各放一条种子：界面上四个 chip 的计数才有对比（10.5 天 → 陈旧，45 天 → 沉睡）。
+  ['windows-path-quirks', seedDraft({
+    name: 'windows-path-quirks',
+    description: 'Windows 上路径与换行的一串坑：加引号、长路径、CRLF。',
+    proposedBy: 'session:s_demo',
+    proposedAt: hoursAgo(10.5 * 24),
+    sourceSession: 's_demo',
+    body: `# Windows 路径坑
+
+- 含空格的路径一律加引号，别指望 shell 帮你兜。
+- \`\\\\?\\\` 长路径前缀只在同一个卷内有效。
+- 文本比较前先归一 CRLF，否则 diff 会全是噪声。`,
+  })],
+  ['old-build-notes', seedDraft({
+    name: 'old-build-notes',
+    description: '一条放着没动的构建笔记：等确认还有没有用。',
+    proposedBy: 'session:s_demo',
+    proposedAt: hoursAgo(45 * 24),
+    sourceSession: 's_demo',
+    body: `# 构建笔记（待复核）
+
+- 交叉编译前先清 \`target/\`，否则旧产物会被当成本次结果。
+- 报错先看第一条，后面的多半是连锁反应。`,
+  })],
 ]);
-/** 候选摘要（列表不带正文）。 */
+/** 候选摘要（列表不带正文）：`ageDays` / `bucket` 在读的时候按 `updatedAt` 现算，不存副本。 */
 const draftSummary = (row: MockSkillDraftRow): SkillDraftSummary => {
   const { body: _body, ...rest } = row;
-  return clone(rest);
+  const ageDays = draftAgeDays(row);
+  return clone({ ...rest, ageDays, bucket: draftBucket(ageDays) });
 };
 const findDraft = (name: string): MockSkillDraftRow => {
   const row = skillDraftRows.get(name);
@@ -1298,14 +1334,40 @@ export const mock = {
     return clone({ items, root: '/mock/skills' });
   },
   // ------------------------------------------------------------ 候选技能（draft）
-  skillDrafts: (): SkillDraftListResult => {
-    // 与真后端一致：新的在前（proposedAt 降序），列表不带正文。
+  skillDrafts: (bucket?: DraftBucket): SkillDraftListResult => {
+    // 与真后端一致：新的在前（proposedAt 降序），列表不带正文；`bucket` 只看那一档。
     const items = [...skillDraftRows.values()]
       .sort((a, b) => b.proposedAt.localeCompare(a.proposedAt))
-      .map(draftSummary);
+      .map(draftSummary)
+      .filter(item => !bucket || item.bucket === bucket);
     return clone({ count: items.length, items });
   },
-  skillDraft: (name: string): SkillDraftDetail => clone(findDraft(name)),
+  /**
+   * 批量清理：`ageDays >= olderThanDays` 命中，`dryRun` 只算不删。
+   *
+   * 名字按 `ageDays` 降序（最老的在前），和后端「先删最老的」同一顺序；
+   * `deleted` 在 `dryRun` 下恒为 0，界面据此区分「预览」与「真删」。
+   */
+  purgeSkillDrafts: (olderThanDays: number, dryRun = false): DraftPurgeReport => {
+    if (!Number.isInteger(olderThanDays) || olderThanDays <= 0 || olderThanDays > 3650) {
+      throw new ApiError(400, 'olderThanDays 需要 1–3650 的整数');
+    }
+    const matched = [...skillDraftRows.values()]
+      .map(row => ({ row, ageDays: draftAgeDays(row) }))
+      .filter(entry => entry.ageDays >= olderThanDays)
+      .sort((a, b) => b.ageDays - a.ageDays || a.row.name.localeCompare(b.row.name));
+    if (!dryRun) for (const entry of matched) skillDraftRows.delete(entry.row.name);
+    return clone({
+      matched: matched.length,
+      deleted: dryRun ? 0 : matched.length,
+      names: matched.map(entry => entry.row.name),
+    });
+  },
+  skillDraft: (name: string): SkillDraftDetail => {
+    // 明细 = 摘要（含现算的 ageDays/bucket）+ 正文：年龄不在行里存副本，读的时候才算。
+    const row = findDraft(name);
+    return clone({ ...draftSummary(row), body: row.body });
+  },
   saveSkillDraft: (input: SkillDraftInput): SkillDraftSummary => {
     const name = input.name.trim();
     if (!DRAFT_NAME_RE.test(name)) throw new ApiError(400, `候选技能名不合法：${name || '（空）'}（要 ^[a-z0-9][a-z0-9_-]{0,63}$）`);

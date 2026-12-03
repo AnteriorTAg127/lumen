@@ -249,7 +249,7 @@
   display: grid; gap: 10px; min-width: 0; margin-bottom: 16px; padding: 12px 14px;
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow);
 }
-.skill-drafts-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.skill-drafts-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 10px; }
 .skill-drafts-title { display: flex; align-items: flex-start; gap: 9px; min-width: 0; }
 .skill-drafts-icon {
   flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 9px;
@@ -297,6 +297,53 @@
 .skill-drafts-hint { margin: 0; color: var(--muted); font-size: 12px; }
 .skill-drafts-hint code { font-family: var(--mono); color: var(--text); }
 
+/* 沉睡分档：四个计数都来自页头那一次全量拉取，chip 只是前端过滤，点一下不打接口。 */
+.skill-drafts-buckets { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+.skill-draft-bucket {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 24px; padding: 0 8px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--field);
+  color: var(--muted); font-size: 12px; white-space: nowrap; cursor: pointer;
+  transition: color var(--ease), border-color var(--ease), background var(--ease);
+}
+.skill-draft-bucket:hover { color: var(--text); border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+.skill-draft-bucket.is-active {
+  color: var(--text); border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: var(--hero-tint); font-weight: 620;
+}
+.skill-draft-bucket-count { color: var(--dim); font: 640 10.5px var(--mono); }
+.skill-draft-bucket.is-active .skill-draft-bucket-count { color: var(--accent); }
+
+/* 「N 天没动」是这一行的年龄，先读它再读描述：所以放在 meta 最前面。 */
+.skill-draft-age { color: var(--muted); font-variant-numeric: tabular-nums; }
+/* 沉睡标记带文字（不只靠颜色），色觉不同的人也能读出来。 */
+.skill-draft-sleeping {
+  display: inline-flex; align-items: center; gap: 3px; flex: none; padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--muted) 30%, var(--line)); border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 9%, var(--surface));
+  color: var(--dim); font-size: 10px; letter-spacing: .02em; white-space: nowrap;
+}
+.skill-drafts-row.is-sleeping { border-color: color-mix(in srgb, var(--muted) 32%, var(--line)); }
+.skill-drafts-row.is-sleeping .skill-drafts-desc { color: var(--muted); }
+
+/* 卡底：批量清理是「先预览再确认」的两步动作，所以按钮旁边给一句说明。 */
+.skill-drafts-foot {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+  padding-top: 9px; border-top: 1px solid var(--soft-line);
+}
+.skill-drafts-foot .skill-drafts-hint { min-width: 0; font-size: 11px; }
+.skill-drafts-purge { min-height: 28px; padding: 0 10px; font-size: 12px; }
+.skill-drafts-purge:hover:not(:disabled) { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 34%, var(--line)); }
+.skill-drafts-purge:disabled { opacity: .6; cursor: default; }
+
+/* 清理浮层：只摊前几个名字——这是「确认删的是哪一类」，不是让人逐条核对 200 行。 */
+.skill-drafts-purge-names {
+  display: grid; gap: 3px; max-height: 180px; overflow: auto; margin: 0 0 4px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--field);
+  list-style: none; color: var(--body); font-size: 12px;
+}
+.skill-drafts-purge-names code { font: 11.5px var(--mono); overflow-wrap: anywhere; }
+.skill-drafts-purge-more { color: var(--muted); }
+
 /* 查看浮层：只读原文，刻意不渲染 Markdown（草稿要让人看到模型到底写了什么）。 */
 .skill-drafts-view { width: min(100%, 720px); }
 .skill-drafts-view-body {
@@ -308,11 +355,18 @@
 /* 窄屏：按钮换行铺开，别把名字和说明挤成一列字。 */
 @media (max-width: 720px) {
   .skill-drafts { padding: 11px 12px; }
+  /* 窄屏：chip 换行铺满一行，别把自己挤出卡片；四个 chip 一行放不下就折成两行。 */
+  .skill-drafts-head { flex-direction: column; align-items: stretch; }
+  .skill-drafts-buckets { justify-content: flex-start; max-width: 100%; }
+  .skill-draft-bucket { flex: 0 0 auto; }
   .skill-drafts-row { grid-template-columns: minmax(0, 1fr); align-items: stretch; }
   .skill-drafts-desc { white-space: normal; }
   .skill-drafts-actions { justify-content: flex-start; }
   .skill-drafts-actions .skills-button { flex: 0 0 auto; }
   .skill-drafts-empty { padding-left: 0; }
+  /* 按钮独占一行、说明另起一行，免得文字被挤在按钮的缝里。 */
+  .skill-drafts-foot { flex-direction: column; align-items: flex-start; }
+  .skill-drafts-foot .skill-drafts-purge { width: 100%; justify-content: center; }
 }
 
 /* ---------------------------------------------------------------- 弹窗与提示 */

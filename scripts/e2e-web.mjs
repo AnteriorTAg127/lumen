@@ -625,6 +625,70 @@ async function cleanDrafts(base, keep, drop) {
   } catch { /* 清理失败不该把断言结果弄红 */ }
 }
 
+/**
+ * 沉睡分档的播种：走 HTTP 建 3 条候选，再把其中一条 frontmatter 的 `updated-at:` 改到 40 天前。
+ *
+ * 为什么不改文件 mtime：后端把 `updated-at` 当分档与清理的**权威值**
+ * （crates/lumen-store/src/skills.rs:897-906，缺这一行才退回 mtime），
+ * 而 HTTP 新建候选写入的就是「此刻」——线上建不出 40 天前的草稿，只能建完改这一行。
+ * 数据目录取自 LUMEN_DATA_DIR（scripts/e2e-web.sh:33 导出）；拿不到就如实返回「没播种」。
+ */
+async function seedAgingDrafts({ base }) {
+  const stamp = Date.now().toString(36);
+  const names = [`e2e-age-${stamp}-a`, `e2e-age-${stamp}-b`, `e2e-age-${stamp}-c`];
+  const seed = { ok: true, base, names, sleepy: names[2], detail: '' };
+  for (const name of names) {
+    try {
+      const response = await fetch(`${base}/api/skills/drafts`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          description: `e2e 沉睡分档的候选 ${name}`,
+          body: '# E2E-AGE-MARKER\n\n用来验证「沉睡」分档与「清理 30 天没动的候选」。\n',
+          proposedBy: 'session:s_e2e',
+          sourceSession: 's_e2e',
+        }),
+      });
+      if (!response.ok) { seed.ok = false; seed.detail += `POST ${name} → HTTP ${response.status}；`; }
+    } catch (error) {
+      seed.ok = false;
+      seed.detail += `POST ${name} 失败：${String(error)}；`;
+    }
+  }
+  const dir = process.env.LUMEN_DATA_DIR || process.env.DATA_DIR || '';
+  if (!dir) { seed.ok = false; seed.detail += '没有 LUMEN_DATA_DIR，改不了 updated-at；'; return seed; }
+  try {
+    const file = join(dir, 'skill-drafts', `${seed.sleepy}.md`);
+    const source = readFileSync(file, 'utf8');
+    if (!/^updated-at:/m.test(source)) {
+      seed.ok = false;
+      seed.detail += `${file} 里没有 updated-at: 行；`;
+    } else {
+      // 与后端 iso_from_mtime 同款：毫秒 + `Z` 的 RFC3339（time::parse_iso 认这个格式）。
+      const at = new Date(Date.now() - 40 * 86_400_000).toISOString();
+      writeFileSync(file, source.replace(/^updated-at:.*$/m, `updated-at: ${at}`));
+    }
+  } catch (error) {
+    seed.ok = false;
+    seed.detail += `改 updated-at 失败：${String(error)}；`;
+  }
+  return seed;
+}
+
+/** 沉睡组的收尾：把还剩的候选都删掉（沉睡那条多半已被 purge 删过，404 不算错）。 */
+async function cleanAgingDrafts(base, names = []) {
+  const removed = [];
+  for (const name of names) {
+    if (!base || !name) continue;
+    try {
+      await fetch(`${base}/api/skills/drafts/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      removed.push(name);
+    } catch { /* 清理失败不该把断言结果弄红 */ }
+  }
+  return removed;
+}
+
 const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version: '' },
   keys = { trusted: '', foreign: '', base: '', cmdSession: '', marketUrl: '', pagePlugin: 'pagedemo', warnPlugin: 'warndemo', traceSession: '' }) => [
   {
@@ -926,6 +990,34 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('每行都有查看/采纳/丢弃', seeded.length > 0 && seeded.every(row => labels.every(label => [...row.querySelectorAll('button')].some(button => (button.textContent || '').includes(label)))));
       add('数量徽标 ≥ 2', Number.isFinite(badgeCount) && badgeCount >= 2, badge ? 'data-draft-count=' + badgeCount : '没有徽标');
       add('查看浮层默认关闭', !document.querySelector('[data-draft-view]'));
+
+      // 沉睡分档：四个 chip 的计数全部来自页头那一次全量拉取（切换只在前端过滤，不再打接口）。
+      const chips = [...document.querySelectorAll('[data-draft-bucket]')];
+      const chipOf = key => chips.find(chip => chip.getAttribute('data-draft-bucket') === key);
+      const chipCount = key => {
+        const node = chipOf(key) ? chipOf(key).querySelector('[data-draft-bucket-count]') : null;
+        return node ? Number(String(node.textContent || '').replace(/[^0-9]/g, '')) : NaN;
+      };
+      const buckets = ['all', 'fresh', 'stale', 'sleeping'];
+      const counts = Object.fromEntries(buckets.map(key => [key, chipCount(key)]));
+      add('四个分档 chip 都在', buckets.every(key => !!chipOf(key)), chips.map(chip => chip.getAttribute('data-draft-bucket')).join(' / '));
+      add('chip 文案是全部/新鲜/陈旧/沉睡',
+        buckets.every(key => !!chipOf(key) && (chipOf(key).textContent || '').includes({ all: '全部', fresh: '新鲜', stale: '陈旧', sleeping: '沉睡' }[key])),
+        chips.map(chip => (chip.textContent || '').trim()).join(' / '));
+      add('三档计数之和 = 全部', Number.isFinite(counts.all) && counts.fresh + counts.stale + counts.sleeping === counts.all,
+        '新鲜 ' + counts.fresh + ' + 陈旧 ' + counts.stale + ' + 沉睡 ' + counts.sleeping + ' / 全部 ' + counts.all);
+      add('全部计数与徽标一致', Number.isFinite(counts.all) && counts.all === badgeCount, counts.all + ' / 徽标 ' + badgeCount);
+      add('每行都写着「N 天没动」', seeded.length > 0 && seeded.every(row => {
+        const age = row.querySelector('[data-draft-age]');
+        return !!age && /^\\d+ 天没动$/.test(String(age.textContent || '').trim());
+      }), seeded.map(row => { const age = row.querySelector('[data-draft-age]'); return age ? age.textContent.trim() : '（没有年龄）'; }).join(' / '));
+      const purge = document.querySelector('[data-drafts-purge="30"]');
+      add('卡底有「清理 30 天没动的候选」', !!purge && (purge.textContent || '').includes('清理 30 天没动的候选'),
+        purge ? (purge.textContent || '').trim() : '没有 [data-drafts-purge="30"]');
+      const list = panel ? panel.querySelector('.skill-drafts-list') : null;
+      const foot = purge ? purge.closest('.skill-drafts-foot') : null;
+      add('清理按钮在列表之后的卡底', !!foot && (!list || !!(list.compareDocumentPosition(foot) & Node.DOCUMENT_POSITION_FOLLOWING)),
+        foot ? 'foot 在列表之后' : '按钮不在 .skill-drafts-foot 里');
       return { checks };
     })()`,
     after: async ({ cdp, seed }) => {
@@ -1014,7 +1106,199 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         add('丢弃后不在候选列表里', false, String(error));
       }
 
+      // 4) 分档筛选：计数来自页头那一次全量拉取，点 chip 只是前端过滤，不会重新发请求。
+      //    这里只验证「看得见的行 == 那一档的计数」，批量清理留给 skills-drafts-aging 组。
+      const snapshot = async () => evaluate(cdp, `(() => {
+        const rows = [...document.querySelectorAll('[data-draft-name]')];
+        const chip = document.querySelector('[data-draft-bucket-count="sleeping"]');
+        const empty = document.querySelector('[data-drafts-empty]');
+        return {
+          rows: rows.length,
+          names: rows.map(row => row.getAttribute('data-draft-name')),
+          buckets: rows.map(row => row.getAttribute('data-draft-bucket-of')),
+          marked: rows.filter(row => { const mark = row.querySelector('.skill-draft-sleeping'); return !!mark && mark.textContent.includes('沉睡'); }).length,
+          want: chip ? Number(chip.textContent.replace(/[^0-9]/g, '')) : -1,
+          total: (() => { const node = document.querySelector('[data-draft-bucket-count="all"]'); return node ? Number(node.textContent.replace(/[^0-9]/g, '')) : -1; })(),
+          empty: empty ? empty.getAttribute('data-drafts-empty') + '|' + empty.textContent.split(/\\s+/).join(' ') : '',
+        };
+      })()`);
+      await clickAt('[data-draft-bucket="sleeping"]', '点「沉睡」分档');
+      const sleeping = await snapshot();
+      add('点「沉睡」后行数 = 沉睡档计数', sleeping.rows === sleeping.want, sleeping.rows + ' 行 / chip ' + sleeping.want);
+      add('筛选后每行都属于沉睡档', sleeping.buckets.every(bucket => bucket === 'sleeping'), sleeping.buckets.join(' / ') || '（没有行）');
+      add('沉睡行带「沉睡」文字标记', sleeping.rows === sleeping.marked, sleeping.marked + ' / ' + sleeping.rows + ' 行带标记');
+      // 两种空态不能混：整块没有候选说「还没有候选技能」，分档为空必须说「这一档没有」。
+      const emptyOk = sleeping.rows > 0
+        ? sleeping.empty === ''
+        : sleeping.total === 0
+          ? sleeping.empty.startsWith('all|') && sleeping.empty.includes('还没有候选技能')
+          : sleeping.empty.startsWith('sleeping|') && sleeping.empty.includes('这一档没有候选');
+      add('空态文案与档位一致', emptyOk, sleeping.empty + '（全部 ' + sleeping.total + '）');
+      await clickAt('[data-draft-bucket="all"]', '点「全部」分档');
+      const back = await snapshot();
+      add('切回「全部」后行数恢复', back.rows >= sleeping.rows, sleeping.rows + ' → ' + back.rows + ' 行');
+      add('「全部」覆盖筛选里的每一行', sleeping.names.every(name => back.names.includes(name)), back.names.join(' / '));
+
       await cleanDrafts(base, keep, drop);
+      return checks;
+    },
+  },
+  {
+    // 沉睡分档与批量清理：HTTP 建不出「40 天没动的候选」，所以 before 里建完直接改
+    // skill-drafts/<name>.md 的 `updated-at:` 行（后端以它为准，见 crates/lumen-store/src/skills.rs:897）。
+    // 桌面视口即可：窄屏的版式（chip 换行、按钮不压字）由 skills-drafts-narrow 那组管。
+    key: 'skills-drafts-aging',
+    path: '/skills',
+    title: '技能页 · 沉睡分档与批量清理',
+    timeout: 20000,
+    before: seedAgingDrafts,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : String(detail) });
+      const panel = document.querySelector('[data-skill-drafts]');
+      const rows = [...document.querySelectorAll('[data-draft-name]')].filter(row => (row.getAttribute('data-draft-name') || '').startsWith('e2e-age-'));
+      const chipOf = key => document.querySelector('[data-draft-bucket="' + key + '"]');
+      const countOf = key => {
+        const node = chipOf(key) ? chipOf(key).querySelector('[data-draft-bucket-count]') : null;
+        return node ? Number(String(node.textContent || '').replace(/[^0-9]/g, '')) : NaN;
+      };
+      const counts = { all: countOf('all'), fresh: countOf('fresh'), stale: countOf('stale'), sleeping: countOf('sleeping') };
+      const sleepingRows = rows.filter(row => row.getAttribute('data-draft-bucket-of') === 'sleeping');
+      const ages = rows.map(row => { const node = row.querySelector('[data-draft-age]'); return node ? String(node.textContent || '').trim() : ''; });
+      const purge = document.querySelector('[data-drafts-purge="30"]');
+      add('候选面板可见', !!panel);
+      add('三条播种候选都可见', rows.length === 3, rows.length + ' 行');
+      add('四个 chip 计数齐全', ['all', 'fresh', 'stale', 'sleeping'].every(key => Number.isFinite(counts[key])), JSON.stringify(counts));
+      add('三档计数之和 = 全部', counts.fresh + counts.stale + counts.sleeping === counts.all,
+        counts.fresh + ' + ' + counts.stale + ' + ' + counts.sleeping + ' / 全部 ' + counts.all);
+      add('改过 updated-at 的那条落在「沉睡」', sleepingRows.length === 1,
+        sleepingRows.map(row => row.getAttribute('data-draft-name')).join(' / ') || '（没有沉睡行）');
+      add('沉睡档计数 ≥ 1', counts.sleeping >= 1, '沉睡 ' + counts.sleeping);
+      add('每行都写着「N 天没动」', rows.length === 3 && ages.every(age => /\\d+ 天没动/.test(age)), ages.join(' / '));
+      add('那条写着 30 天以上没动', ages.some(age => Number(age.split(' ')[0]) >= 30), ages.join(' / '));
+      add('沉睡行有「沉睡」文字标记', sleepingRows.length === 1 && (() => {
+        const mark = sleepingRows[0].querySelector('.skill-draft-sleeping');
+        return !!mark && mark.textContent.includes('沉睡');
+      })());
+      add('清理按钮可用', !!purge && !purge.disabled && (purge.textContent || '').includes('清理 30 天没动的候选'),
+        purge ? (purge.textContent || '').trim() : '没有 [data-drafts-purge="30"]');
+      return { checks };
+    })()`,
+    after: async ({ cdp, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : String(detail) });
+      const base = (seed && seed.base) || '';
+      const names = (seed && seed.names) || [];
+      const sleepy = (seed && seed.sleepy) || '';
+      add('沉睡候选播种成功（含改 updated-at）', !!(seed && seed.ok), (seed && seed.detail) || names.join(' / '));
+
+      const waitFor = async (expression, timeout = 8000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if ((await evaluate(cdp, expression)) === true) return true;
+          await sleep(150);
+        }
+        return false;
+      };
+      const selector = (value) => {
+        const quoted = JSON.stringify(value);
+        return `const button = document.querySelector(${quoted});
+          if (!button) return { missing: '找不到 ' + ${quoted} + '（可能已经被点掉或列表还没刷完）' };
+          button.scrollIntoView({ block: 'center' });
+          const rect = button.getBoundingClientRect();
+          const x = Math.round(rect.x + rect.width / 2);
+          const y = Math.round(rect.y + rect.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          const inside = !!hit && (hit === button || button.contains(hit));
+          return { x, y, inside, hit: hit ? (hit.tagName + ' ' + (hit.className || '')) : '' };`;
+      };
+      const clickAt = async (target, label) => {
+        const spot = await clickWithScript(cdp, selector(target));
+        add(label, spot.ok, spot.ok ? '' : spot.detail);
+        return spot.ok;
+      };
+
+      if (seed && seed.ok) {
+        // 1) 点「沉睡」：只剩那条 40 天没动的（计数与行来自同一次全量拉取，切换不发请求）。
+        await clickAt('[data-draft-bucket="sleeping"]', '点「沉睡」分档');
+        const filtered = await evaluate(cdp, `(() => {
+          const rows = [...document.querySelectorAll('[data-draft-name]')];
+          const chip = document.querySelector('[data-draft-bucket-count="sleeping"]');
+          return {
+            names: rows.map(row => row.getAttribute('data-draft-name')),
+            marked: rows.filter(row => { const mark = row.querySelector('.skill-draft-sleeping'); return !!mark && mark.textContent.includes('沉睡'); }).length,
+            ages: rows.map(row => { const node = row.querySelector('[data-draft-age]'); return node ? String(node.textContent || '').trim() : ''; }),
+            want: chip ? Number(String(chip.textContent || '').replace(/[^0-9]/g, '')) : -1,
+          };
+        })()`);
+        add('点「沉睡」只剩那一行', filtered.names.length === 1 && filtered.names[0] === sleepy, filtered.names.join(' / '));
+        add('筛选行数 = 沉睡档计数', filtered.names.length === filtered.want, filtered.names.length + ' 行 / chip ' + filtered.want);
+        add('剩下的那条写着「N 天没动」', /\d+ 天没动/.test(filtered.ages[0] || '') && Number((filtered.ages[0] || '0 天没动').split(' ')[0]) >= 30,
+          filtered.ages.join(' / '));
+        add('剩下的那条带「沉睡」标记', filtered.marked === 1, filtered.marked + ' 行带标记');
+        // 换到空的「陈旧」档：这时整块明明有 3 条候选，空态必须说「这一档没有」，不能说「没有候选」。
+        await clickAt('[data-draft-bucket="stale"]', '点空档「陈旧」');
+        const staleEmpty = await evaluate(cdp, `(() => {
+          const node = document.querySelector('[data-drafts-empty]');
+          return {
+            rows: document.querySelectorAll('[data-draft-name]').length,
+            bucket: node ? node.getAttribute('data-drafts-empty') : '',
+            text: node ? String(node.textContent || '').trim() : '',
+          };
+        })()`);
+        add('空档文案说的是「这一档没有」而不是「没有候选」',
+          staleEmpty.rows === 0 && staleEmpty.bucket === 'stale'
+          && staleEmpty.text.includes('这一档没有候选') && !staleEmpty.text.includes('还没有候选技能'),
+          staleEmpty.bucket + '（' + staleEmpty.rows + ' 行）· ' + staleEmpty.text.slice(0, 60));
+        await clickAt('[data-draft-bucket="all"]', '点「全部」分档');
+        add('切回「全部」三条都回来', await waitFor(`(() => document.querySelectorAll('[data-draft-name]').length >= 3)()`));
+
+        // 2) 清理的第一步：dryRun 只问「会删哪些」，一条都不动。
+        await clickAt('[data-drafts-purge="30"]', '点「清理 30 天没动的候选」');
+        const preview = await waitFor(`(() => !!document.querySelector('[data-drafts-purge-names]'))()`);
+        add('dryRun 打开确认浮层', preview);
+        const listed = preview ? await evaluate(cdp, `(() => {
+          const list = document.querySelector('[data-drafts-purge-names]');
+          const modal = list ? list.closest('.modal') : null;
+          return {
+            names: list ? [...list.querySelectorAll('li code')].map(node => String(node.textContent || '').trim()) : [],
+            more: list ? [...list.querySelectorAll('.skill-drafts-purge-more')].map(node => String(node.textContent || '').trim()) : [],
+            text: modal ? String(modal.textContent || '') : '',
+          };
+        })()`) : { names: [], more: [], text: '' };
+        add('浮层列出要删的名字', listed.names.includes(sleepy), listed.names.join(' / '));
+        add('浮层说清将删几条', listed.text.includes('要清掉') && listed.text.includes('天没动的候选'), listed.text.slice(0, 90));
+        try {
+          const drafts = await (await fetch(`${base}/api/skills/drafts`)).json();
+          const remaining = (drafts.items || []).map(item => item.name);
+          add('dryRun 没删东西（GET 里还在）', remaining.includes(sleepy), remaining.length + ' 条候选');
+        } catch (error) {
+          add('dryRun 没删东西（GET 里还在）', false, String(error));
+        }
+        add('dryRun 也没把行从列表里抹掉', await evaluate(cdp, `(() => !!document.querySelector('[data-draft-name="${sleepy}"]'))()`));
+
+        // 3) 确认后真删：行消失、toast、接口里也没有了。
+        await clickAt('[data-drafts-purge-confirm]', '点「清理 N 个」');
+        add('确认后行消失', await waitFor(`(() => !document.querySelector('[data-draft-name="${sleepy}"]'))()`));
+        const toast = await evaluate(cdp, `(() => { const node = document.querySelector('.skills-toast'); return node ? String(node.textContent || '') : ''; })()`);
+        add('清理 toast 出现', typeof toast === 'string' && toast.includes('已清理') && toast.includes('个候选'), toast);
+        try {
+          const all = await (await fetch(`${base}/api/skills/drafts`)).json();
+          add('GET /api/skills/drafts 不再有它', !(all.items || []).some(item => item.name === sleepy), (all.items || []).length + ' 条候选');
+          const sleeping = await (await fetch(`${base}/api/skills/drafts?bucket=sleeping`)).json();
+          add('GET ?bucket=sleeping 也不再有它', !(sleeping.items || []).some(item => item.name === sleepy), (sleeping.count ?? 0) + ' 条沉睡候选');
+        } catch (error) {
+          add('GET /api/skills/drafts 不再有它', false, String(error));
+        }
+        // 4) 计数随刷新归位：沉睡档归零。
+        add('沉睡 chip 计数归零', await waitFor(`(() => {
+          const node = document.querySelector('[data-draft-bucket-count="sleeping"]');
+          return !!node && Number(String(node.textContent || '').replace(/[^0-9]/g, '')) === 0;
+        })()`));
+      }
+
+      const removed = await cleanAgingDrafts(base, names);
+      add('收尾：残留候选已清理', true, removed.length ? `已尝试删除 ${removed.join(' / ')}` : '没有播种结果');
       return checks;
     },
   },
