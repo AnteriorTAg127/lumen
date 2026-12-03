@@ -1696,7 +1696,23 @@ fn push_check(out: &mut String, check: &Check) {
         if let Some(remedy) = &check.remedy {
             out.push_str(&format!("        ⇒ {remedy}\n"));
         }
+        // 插件崩溃这一项多一句：栈里是 `lumen+0x…` 偏移（release 是 strip 的），不给人
+        // addr2line 那句话，拿着偏移也只能干看。只在这一项、且真的有过崩溃时打——
+        // 每次体检都提 addr2line 是噪音。
+        if has_plugin_crash(check) {
+            out.push_str(&format!("        ↳ {}\n", lumen_plugins::symbol_hint()));
+        }
     }
+}
+
+/// 这一项是不是「插件崩溃」那条：`id` 固定 `plugins`，`facts.crashes` 里有 id 才算。
+fn has_plugin_crash(check: &Check) -> bool {
+    check.id == "plugins"
+        && check
+            .facts
+            .get("crashes")
+            .and_then(Value::as_array)
+            .is_some_and(|crashes| !crashes.is_empty())
 }
 
 fn verdict(report: &Report) -> String {

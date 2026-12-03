@@ -104,7 +104,7 @@ pub use hooks::{
     run_turn_after, turn_after_payload, turn_before_payload, HookOutcome, HookPoint, ALWAYS_READS,
     HOOK_FIELDS, HOOK_KINDS, HOOK_TIMEOUT, MAX_NOTE_CHARS, MAX_TURN_NOTES,
 };
-pub use host::{is_plugin_tool, usage_line, CommandOutcome, CommandSpec, PluginHost};
+pub use host::{is_plugin_tool, symbol_hint, usage_line, CommandOutcome, CommandSpec, PluginHost};
 pub use lint::{lint_dir, LintIssue, LintLevel, LintReport};
 pub use manifest::{
     check_dependency, PluginCommandDecl, PluginConfigField, PluginHookDecl, PluginManifest,

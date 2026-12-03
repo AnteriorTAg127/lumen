@@ -1431,6 +1431,14 @@ impl HostInner {
                             panic = %detail,
                             "插件调用把宿主线程 panic 了，实例已标记为不可用"
                         );
+                        // 栈在崩溃记录里（`lastCrash.stack`），帧里是 `lumen+0x…` 偏移：
+                        // 多打一行怎么把偏移换回函数名，免得用户拿着裸地址去猜。
+                        tracing::error!(
+                            plugin = %task_plugin.info.id,
+                            op = %op_name,
+                            "{}",
+                            symbol_hint()
+                        );
                         task_plugin.mark_broken(
                             format!("在 `{op_name}` 里 panic：{detail}（重载插件后恢复）"),
                             &op_name,
@@ -1532,33 +1540,158 @@ fn panic_detail(payload: &Box<dyn std::any::Any + Send>) -> String {
     "panic（payload 不是字符串）".to_string()
 }
 
+/// 可执行文件在内存里的落点：装载基址与文件长度。
+///
+/// 基址要用来把栈里的绝对地址（`0x55d0…`）折成模块内偏移；长度用来判「这个地址根本
+/// 不在可执行文件里」（多半是 libc / 另一个 `.so` 的帧），那种地址原样留着更有用。
+#[derive(Debug, Clone, Copy)]
+struct ExeImage {
+    /// 可执行文件最低的那个映射段起点（PIE 下 ASLR 每次启动都不同）。
+    base: u64,
+    /// 可执行文件本身的字节数。
+    len: u64,
+}
+
+/// 取当前可执行文件的落点；拿不到就是 `None`（调用方原样保留地址）。
+fn exe_image() -> Option<ExeImage> {
+    image_from_proc()
+}
+
+/// Linux：读 `/proc/self/maps`，找映射到 `current_exe()` 的那几段，取最小的 `start`。
+///
+/// PIE 可执行文件会同时有 `r--p` / `r-xp` / `r--p` 三段（偏移 0 那段才是基址），所以
+/// 不能取第一条命中的——取所有命中段里最低的 `start`。
+#[cfg(target_os = "linux")]
+fn image_from_proc() -> Option<ExeImage> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let len = std::fs::metadata(&exe).ok()?.len();
+    let want = exe.to_string_lossy();
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let mut base: Option<u64> = None;
+    for line in maps.lines() {
+        // 形如 `55d0c2ff0000-55d0c3200000 r--p 00000000 08:02 1234567 /path/to/lumen`
+        let Some((range, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some((start, _end)) = range.split_once('-') else {
+            continue;
+        };
+        let Ok(start) = u64::from_str_radix(start, 16) else {
+            continue;
+        };
+        // 权限、文件偏移、设备号、inode 固定四个字段，剩下全是路径（可能为空、带空格）。
+        let mut fields = rest.split_whitespace();
+        for _ in 0..4 {
+            fields.next();
+        }
+        let path = fields.collect::<Vec<_>>().join(" ");
+        // 被删掉/替换过的可执行文件在 maps 里带 ` (deleted)` 后缀，仍然算同一个映像。
+        let path = path.trim_end_matches(" (deleted)");
+        if path.is_empty() || path != want {
+            continue;
+        }
+        base = Some(base.map_or(start, |best: u64| best.min(start)));
+    }
+    base.map(|base| ExeImage { base, len })
+}
+
+/// 非 Linux：没有 `/proc/self/maps`，`current_exe()` 只能给路径、给不出装载基址。
+///
+/// 按约定直接返回 `None`（栈里保持裸地址），不猜、不 unwrap、不 panic：
+/// 猜错一个基址比留着裸地址更难查。
+#[cfg(not(target_os = "linux"))]
+fn image_from_proc() -> Option<ExeImage> {
+    None
+}
+
+/// 把一帧里**所有**能算的绝对地址换成 `lumen+0x<偏移>`。
+///
+/// release 是 `strip = true` 的，`Backtrace` 拿不到符号，只剩 `0x55d0c3a1f2a0` 这种
+/// 每次启动都变的地址（ASLR）。折成「相对模块基址的偏移」后同一版本二进制里就固定了，
+/// 可以直接喂 `addr2line`。
+///
+/// 几个刻意的保留：
+/// - `base` 为 `None`（非 Linux / 读不到 maps）→ 整行原样，一个字节都不动。
+/// - `0x` 后面没有十六进制字符（`0xZZZ` / 孤零零的 `0x`）→ 原样。
+/// - 解析失败、地址小于基址、或偏移超过可执行文件长度（那是 libc 之类的帧）→ 原样；
+///   **绝不因为「算不出来」把整帧丢掉**。
+fn rewrite_addresses(line: &str, image: Option<&ExeImage>) -> String {
+    let Some(image) = image else {
+        return line.to_string();
+    };
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut rest = line;
+    loop {
+        let Some(pos) = rest.find("0x") else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        // 只吃连续的十六进制字符：`0x55d0… (deleted)` 里的空格/括号不算地址的一部分。
+        let digits_len = after
+            .char_indices()
+            .take_while(|(_, ch)| ch.is_ascii_hexdigit())
+            .map(|(index, ch)| index + ch.len_utf8())
+            .last()
+            .unwrap_or(0);
+        let rewritten = u64::from_str_radix(&after[..digits_len], 16)
+            .ok()
+            .and_then(|addr| addr.checked_sub(image.base))
+            .filter(|offset| *offset < image.len)
+            .map(|offset| format!("lumen+0x{offset:x}"));
+        match rewritten {
+            Some(text) => {
+                out.push_str(&text);
+                rest = &after[digits_len..];
+            }
+            None => {
+                out.push_str("0x");
+                rest = after;
+            }
+        }
+    }
+}
+
+/// 一句可复制的话：怎么把栈里的 `lumen+0x…` 换回函数名。
+///
+/// 路径不写死（安装包、`target/release/lumen`、别处的副本都可能），只给占位符
+/// `<lumen 可执行文件>`；偏移也用一个示例值——真正要填的是崩溃栈里那一帧。
+pub fn symbol_hint() -> &'static str {
+    "符号化：addr2line -f -C -e <lumen 可执行文件> 0x1a2f2a0（把 0x1a2f2a0 换成栈里 lumen+0x 后面的偏移）"
+}
+
 /// 抓当前调用栈并裁成人能看的样子。
 ///
 /// `Backtrace::force_capture()` 不依赖 `RUST_BACKTRACE`：插件 panic 时我们总要一段栈，
 /// 否则用户只看到一行「index out of bounds」而无从下手。裁剪规则：
-/// 丢掉 `std::panicking` / `backtrace` 自己的帧，去重相邻重复，最多 `PANIC_STACK_FRAMES` 帧。
+/// 丢掉 `std::panicking` / `backtrace` 自己的帧，去重相邻重复，最多 `PANIC_STACK_FRAMES` 帧；
+/// 每帧先把绝对地址折成 `lumen+0x…`（见 [`rewrite_addresses`]），再按 `PANIC_FRAME_CHARS` 截断。
 fn capture_stack() -> Vec<String> {
     let backtrace = std::backtrace::Backtrace::force_capture();
+    // 必须用 `{:#}`（alternate）：默认格式在 strip 过的 release 里对每一帧只吐
+    // `<unknown>`，连地址都不给，拿它去 addr2line 无从下手。alternate 才带绝对地址
+    // （`0x55d0… - <unknown>`），那也正是用户在日志里看到的裸地址。
+    let rendered = format!("{backtrace:#}");
+    // 一次 panic 里只读一次 maps：8 帧以内各帧用的是同一个基址。
+    let image = exe_image();
     let mut frames = Vec::new();
-    for line in backtrace.to_string().lines() {
+    for line in rendered.lines() {
         let text = line.trim();
         if text.is_empty() || !text.contains(": ") {
             continue;
         }
         let (index, rest) = text.split_once(": ").unwrap_or(("", text));
         if !index.trim().chars().all(|c| c.is_ascii_digit()) {
-            continue; // 「stack backtrace:」这类表头
+            continue; // 「stack backtrace:」表头，以及 `at file:line` 续行
         }
-        let rest = rest.trim();
-        if rest.starts_with("std::panicking")
-            || rest.starts_with("std::backtrace")
-            || rest.starts_with("core::panicking")
-            || rest.starts_with("rust_begin_unwind")
-        {
+        let rest = frame_text(rest.trim(), image.as_ref());
+        if is_std_noise(&rest) {
             continue;
         }
         let frame = if rest.chars().count() <= PANIC_FRAME_CHARS {
-            rest.to_string()
+            rest
         } else {
             rest.chars().take(PANIC_FRAME_CHARS).collect::<String>() + "…"
         };
@@ -1570,6 +1703,41 @@ fn capture_stack() -> Vec<String> {
         }
     }
     frames
+}
+
+/// `{:#}` 的一帧（去掉行号后）→ 给人看的文本。
+///
+/// alternate 格式的帧形如 `0x55d0c3a1f2a0 - <unknown>` 或 `0x55d0c3a1f2a0 - crate::f`：
+/// - **解得出符号**：只留符号名。地址是冗余的，还白占 `PANIC_FRAME_CHARS` 的字符预算；
+/// - **解不出符号**（release + strip 的常态）：把地址折成 `lumen+0x…`，折不动就原样留着。
+///
+/// 没有 ` - `（老格式、或本来就只有符号名）时整行只做地址折算，其余不动。
+fn frame_text(rest: &str, image: Option<&ExeImage>) -> String {
+    let Some((addr, symbol)) = rest.split_once(" - ") else {
+        return rewrite_addresses(rest, image);
+    };
+    let addr = addr.trim();
+    let symbol = symbol.trim();
+    let looks_like_address = addr.len() > 2
+        && addr.starts_with("0x")
+        && addr[2..].chars().all(|c| c.is_ascii_hexdigit());
+    if !looks_like_address {
+        return rewrite_addresses(rest, image);
+    }
+    if !symbol.is_empty() && symbol != "<unknown>" {
+        return symbol.to_string();
+    }
+    rewrite_addresses(addr, image)
+}
+
+/// panic 机制自己的帧（`panicking` / `backtrace` / `rust_begin_unwind`）——留着只会挤掉
+/// 真正有用的那几层。std 的符号带 hash（`std[c60ef17cbf7de79f]::panicking::…`），
+/// 所以按子串判，不做前缀匹配。
+fn is_std_noise(frame: &str) -> bool {
+    frame.contains("::panicking::")
+        || frame.contains("backtrace_rs")
+        || frame.contains("::backtrace::Backtrace")
+        || frame.contains("rust_begin_unwind")
 }
 
 /// 取走本线程最近一次 panic 的栈（没有就 `None`）。
@@ -1778,8 +1946,135 @@ impl lumen_tools::DynamicTools for PluginHost {
 #[cfg(test)]
 mod panic_tests {
     use super::{
-        install_panic_recorder, panic_detail, panic_stack, PANIC_FRAME_CHARS, PANIC_STACK_FRAMES,
+        capture_stack, frame_text, install_panic_recorder, is_std_noise, panic_detail, panic_stack,
+        rewrite_addresses, symbol_hint, ExeImage, PANIC_FRAME_CHARS, PANIC_STACK_FRAMES,
     };
+
+    /// 测试用的假映像：基址 `0x55d0c2ff0000`、长度 32 MiB（和真实 PIE 的落点同数量级）。
+    fn image() -> ExeImage {
+        ExeImage {
+            base: 0x55d0_c2ff_0000,
+            len: 32 * 1024 * 1024u64,
+        }
+    }
+
+    #[test]
+    fn relative_offsets_are_stable_across_runs() {
+        let image = image();
+        let line = "0x55d0c3a1f2a0 lumen_plugins::host::PluginHost::invoke";
+        let first = rewrite_addresses(line, Some(&image));
+        assert_eq!(
+            first, "lumen+0xa2f2a0 lumen_plugins::host::PluginHost::invoke",
+            "同一基址下偏移必须只由输入决定"
+        );
+        // 同一个输入再来一次必须逐字节相同：偏移可以比较、可以贴进报告。
+        assert_eq!(rewrite_addresses(line, Some(&image)), first);
+        // 真跑两次 `capture_stack`：带地址的帧（release 下才有）也必须是 `lumen+0x…`
+        // 形状，而不是每次不同的裸地址。debug 下 Backtrace 自带符号、没有地址，这时跳过。
+        let a = capture_stack();
+        let b = capture_stack();
+        let has_offset = |frames: &[String]| frames.iter().any(|frame| frame.contains("lumen+0x"));
+        if has_offset(&a) || has_offset(&b) {
+            for frame in a.iter().chain(b.iter()) {
+                // 折过之后只可能出现 `lumen+0x…`，不该再有 `0x55d0…` 这种绝对地址。
+                assert!(
+                    !frame.contains("0x55d0"),
+                    "绝对地址必须被折成模块内偏移：{frame}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unparsable_addresses_are_left_alone() {
+        let image = image();
+        let cases = [
+            // 十六进制里没有 `0x` 后面的合法数字
+            "0xZZZ 不是地址",
+            // 孤零零的 `0x`
+            "0x",
+            // 「mini 地址」：比基址小，折出来是负数 → 原样
+            "0x1 小数字",
+            // 比可执行文件还大：那是 libc / 另一个 .so 的帧，原样保留
+            "0x7f3c9a1b2c30 libc::start_main",
+            // 超长串：里面那个地址照换，其余一个字节不动
+            "0x55d0c3a1f2a0 后面跟着很长很长很长很长很长很长很长很长很长很长很长很长的说明",
+        ];
+        for case in cases {
+            let expected = case;
+            let got = rewrite_addresses(case, Some(&image));
+            if case.starts_with("0x55d0c3a1f2a0") {
+                assert!(got.starts_with("lumen+0xa2f2a0 "), "前缀该被换掉：{got}");
+                assert!(got.ends_with("很长的说明"), "其余部分不该动：{got}");
+            } else {
+                assert_eq!(got, expected, "算不出来的地址必须原样保留");
+            }
+        }
+        // 没有基址（非 Linux / 读不到 maps）→ 整行原样，连 `0x55…` 都不碰。
+        assert_eq!(
+            rewrite_addresses("0x55d0c3a1f2a0 f", None),
+            "0x55d0c3a1f2a0 f"
+        );
+    }
+
+    #[test]
+    fn frames_without_symbols_show_module_offsets() {
+        let image = image();
+        // release + strip 的常态：只有地址，没有符号名 → 折成偏移。
+        assert_eq!(
+            frame_text("0x55d0c3a1f2a0 - <unknown>", Some(&image)),
+            "lumen+0xa2f2a0"
+        );
+        // 有符号名时只留符号名：地址冗余，还白占字符预算。
+        assert_eq!(
+            frame_text(
+                "0x55d0c3a1f2a0 - lumen_plugins::host::PluginHost",
+                Some(&image)
+            ),
+            "lumen_plugins::host::PluginHost"
+        );
+        // 折不动的（libc / 另一个 .so）→ 原样。
+        assert_eq!(
+            frame_text("0x7f3c9a1b2c30 - <unknown>", Some(&image)),
+            "0x7f3c9a1b2c30"
+        );
+        // 没有基址（非 Linux）→ 原样。
+        assert_eq!(
+            frame_text("0x55d0c3a1f2a0 - <unknown>", None),
+            "0x55d0c3a1f2a0"
+        );
+    }
+
+    #[test]
+    fn std_noise_is_recognised_with_and_without_hashes() {
+        assert!(is_std_noise("std::panicking::rust_panic_with_hook"));
+        assert!(is_std_noise("std[c60ef17cbf7de79f]::panicking::rust_panic"));
+        assert!(is_std_noise(
+            "<std[c60ef17cbf7de79f]::backtrace::Backtrace>::create"
+        ));
+        assert!(is_std_noise("rust_begin_unwind"));
+        assert!(!is_std_noise("lumen+0xa2f2a0"));
+        assert!(!is_std_noise("lumen_plugins::host::capture_stack"));
+    }
+
+    #[test]
+    fn frames_without_addresses_pass_through() {
+        let image = image();
+        let line = "lumen_plugins::runtime::LoadedPlugin::invoke_with_session";
+        assert_eq!(rewrite_addresses(line, Some(&image)), line);
+        // 帧里有两个地址：两个都要换（`0x` 后面的十六进制按最长连续段取）。
+        assert_eq!(
+            rewrite_addresses("0x55d0c2ff0100 与 0x55d0c2ff0200", Some(&image)),
+            "lumen+0x100 与 lumen+0x200"
+        );
+    }
+
+    #[test]
+    fn symbol_hint_names_addr2line_and_says_same_binary() {
+        let hint = symbol_hint();
+        assert!(hint.contains("addr2line"), "得给出具体命令：{hint}");
+        assert!(hint.contains("<lumen"), "路径要用占位符，不能写死：{hint}");
+    }
 
     #[test]
     fn panic_payload_carries_message_and_location() {
@@ -1800,6 +2095,7 @@ mod panic_tests {
         let caught = std::panic::catch_unwind(|| panic!("记一下这一栈"));
         let _ = caught.expect_err("panic 必须被接住");
         let stack = panic_stack().expect("装过钩子就该抓到栈");
+
         assert!(!stack.is_empty(), "栈不该是空的");
         assert!(
             stack.len() <= PANIC_STACK_FRAMES,
