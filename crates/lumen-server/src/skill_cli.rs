@@ -22,6 +22,176 @@ use clap::{Args, Subcommand};
 use lumen_core::config::AppConfig;
 use lumen_store::{DraftBucket, SkillStore};
 
+/// `--json` 的输出形状：字段名与 HTTP 完全一致（camelCase）。
+///
+/// 这些结构体存在的唯一理由是**别再手写 JSON 串**。之前 `summary_json` /
+/// `draft_json` 是 `format!` 拼出来的，加一个字段就得同时改格式串、参数列表和
+/// 文档；0.83.0 加 `thinDescription` 时就漏过 CLI 一次（`skill_cli.rs` 不在那个
+/// 子代理的清单里）。用 `serde_json` 之后，字段少写一个会直接编译不过。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SkillView {
+    name: String,
+    description: String,
+    enabled: bool,
+    thin_description: bool,
+    path: String,
+    bytes: u64,
+    updated_at: String,
+    warnings: Vec<String>,
+}
+
+impl SkillView {
+    fn of(item: &lumen_store::SkillSummary) -> Self {
+        Self {
+            name: item.name.clone(),
+            description: item.description.clone(),
+            enabled: item.enabled,
+            thin_description: item.thin_description,
+            path: item.path.display().to_string(),
+            bytes: item.bytes,
+            updated_at: item.updated_at.clone(),
+            warnings: item.warnings.clone(),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SkillListView {
+    count: usize,
+    items: Vec<SkillView>,
+    root: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SkillDetailView {
+    summary: SkillView,
+    frontmatter: std::collections::BTreeMap<String, String>,
+    body: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchHitView {
+    name: String,
+    description: String,
+    enabled: bool,
+    score: u32,
+    lines: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchView {
+    query: String,
+    total: usize,
+    scanned: usize,
+    refreshed: usize,
+    partial: bool,
+    count: usize,
+    items: Vec<SearchHitView>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DraftView {
+    name: String,
+    description: String,
+    thin_description: bool,
+    proposed_by: String,
+    proposed_at: String,
+    source_session: Option<String>,
+    bytes: u64,
+    updated_at: String,
+    age_days: i64,
+    bucket: String,
+    warnings: Vec<String>,
+}
+
+impl DraftView {
+    fn of(item: &lumen_store::DraftSummary) -> Self {
+        Self {
+            name: item.name.clone(),
+            description: item.description.clone(),
+            thin_description: item.thin_description,
+            proposed_by: item.proposed_by.clone(),
+            proposed_at: item.proposed_at.clone(),
+            source_session: item.source_session.clone(),
+            bytes: item.bytes,
+            updated_at: item.updated_at.clone(),
+            age_days: item.age_days,
+            bucket: item.bucket.as_str().to_string(),
+            warnings: item.warnings.clone(),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DraftListView {
+    count: usize,
+    items: Vec<DraftView>,
+    root: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageRowView {
+    skill: String,
+    picked: i64,
+    searched: i64,
+    read: i64,
+    unread: i64,
+    last_at: String,
+    first_seen_at: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageGapView {
+    skill: String,
+    picked: i64,
+    read: i64,
+    gap: i64,
+    kind: String,
+    thin_description: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageTotalsView {
+    picked: i64,
+    searched: i64,
+    read: i64,
+    skills: i64,
+    gaps: i64,
+    newcomers: i64,
+    thin_gaps: i64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageView {
+    days: i64,
+    since: String,
+    items: Vec<UsageRowView>,
+    gaps: Vec<UsageGapView>,
+    totals: UsageTotalsView,
+}
+
+/// 打印一份 JSON 并返回退出码：序列化失败按运行期失败（1）处理，不 panic。
+fn emit<T: serde::Serialize>(value: &T) -> i32 {
+    match serde_json::to_string(value) {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(err) => fail(&format!("序列化 JSON 失败：{err}")),
+    }
+}
+
 /// 输出格式开关：每个子命令都能带 `--json`，写在子命令之后（`lumen skill list --json`）。
 #[derive(Debug, Default, Args)]
 pub struct Output {
@@ -116,15 +286,26 @@ fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
     let db_path = data_dir.join("lumen.db");
     if !db_path.is_file() {
         if json {
-            println!(
-                "{{\"days\":{days},\"since\":\"\",\"items\":[],\"gaps\":[],\"totals\":{{\"picked\":0,\"searched\":0,\"read\":0,\"skills\":0,\"gaps\":0,\"newcomers\":0}}}}"
-            );
-        } else {
-            println!(
-                "还没有台账（{} 不存在；服务跑过一轮之后才会有）",
-                db_path.display()
-            );
+            return emit(&UsageView {
+                days,
+                since: String::new(),
+                items: Vec::new(),
+                gaps: Vec::new(),
+                totals: UsageTotalsView {
+                    picked: 0,
+                    searched: 0,
+                    read: 0,
+                    skills: 0,
+                    gaps: 0,
+                    newcomers: 0,
+                    thin_gaps: 0,
+                },
+            });
         }
+        println!(
+            "还没有台账（{} 不存在；服务跑过一轮之后才会有）",
+            db_path.display()
+        );
         return 0;
     }
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -143,56 +324,44 @@ fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
         Err(err) => return fail(&format!("读台账失败：{err}")),
     };
     if json {
-        let items: Vec<String> = summary
-            .items
-            .iter()
-            .map(|row| {
-                // 没有首见登记就是 `null`（升级前的老库、或还没进过候选清单的技能）。
-                let first_seen = row
-                    .first_seen_at
-                    .as_deref()
-                    .map_or_else(|| "null".to_string(), json_str);
-                format!(
-                    "{{\"skill\":{},\"picked\":{},\"searched\":{},\"read\":{},\"unread\":{},\"lastAt\":{},\"firstSeenAt\":{}}}",
-                    json_str(&row.skill),
-                    row.picked,
-                    row.searched,
-                    row.read,
-                    row.unread,
-                    json_str(&row.last_at),
-                    first_seen
-                )
-            })
-            .collect();
-        // 复盘名单与 HTTP 同形：{skill, picked, read, gap, kind}，最多 20 条。
-        let gaps: Vec<String> = summary
-            .gaps
-            .iter()
-            .map(|gap| {
-                format!(
-                    "{{\"skill\":{},\"picked\":{},\"read\":{},\"gap\":{},\"kind\":{}}}",
-                    json_str(&gap.skill),
-                    gap.picked,
-                    gap.read,
-                    gap.gap,
-                    json_str(&gap.kind)
-                )
-            })
-            .collect();
-        println!(
-            "{{\"days\":{},\"since\":{},\"items\":[{}],\"gaps\":[{}],\"totals\":{{\"picked\":{},\"searched\":{},\"read\":{},\"skills\":{},\"gaps\":{},\"newcomers\":{}}}}}",
-            summary.days,
-            json_str(&summary.since),
-            items.join(","),
-            gaps.join(","),
-            summary.totals.picked,
-            summary.totals.searched,
-            summary.totals.read,
-            summary.totals.skills,
-            summary.totals.gaps,
-            summary.totals.newcomers
-        );
-        return 0;
+        return emit(&UsageView {
+            days: summary.days,
+            since: summary.since.clone(),
+            items: summary
+                .items
+                .iter()
+                .map(|row| UsageRowView {
+                    skill: row.skill.clone(),
+                    picked: row.picked,
+                    searched: row.searched,
+                    read: row.read,
+                    unread: row.unread,
+                    last_at: row.last_at.clone(),
+                    first_seen_at: row.first_seen_at.clone(),
+                })
+                .collect(),
+            gaps: summary
+                .gaps
+                .iter()
+                .map(|gap| UsageGapView {
+                    skill: gap.skill.clone(),
+                    picked: gap.picked,
+                    read: gap.read,
+                    gap: gap.gap,
+                    kind: gap.kind.clone(),
+                    thin_description: gap.thin_description,
+                })
+                .collect(),
+            totals: UsageTotalsView {
+                picked: summary.totals.picked,
+                searched: summary.totals.searched,
+                read: summary.totals.read,
+                skills: summary.totals.skills,
+                gaps: summary.totals.gaps,
+                newcomers: summary.totals.newcomers,
+                thin_gaps: summary.totals.thin_gaps,
+            },
+        });
     }
     if summary.items.is_empty() {
         println!(
@@ -278,10 +447,11 @@ fn list(data_dir: &Path, json: bool, query: Option<&str>, enabled_only: bool) ->
     if !store.root().is_dir() {
         // 没有库不是错误：新装、或用 `--data-dir` 指错了地方，都要能一眼看出来。
         if json {
-            println!(
-                "{{\"count\":0,\"items\":[],\"root\":{}}}",
-                json_str(&store.root().display().to_string())
-            );
+            return emit(&SkillListView {
+                count: 0,
+                items: Vec::new(),
+                root: store.root().display().to_string(),
+            });
         } else {
             println!(
                 "还没有技能库：{}（用 /skills 页或 skill_write 建第一个）",
@@ -307,14 +477,11 @@ fn list(data_dir: &Path, json: bool, query: Option<&str>, enabled_only: bool) ->
         })
         .collect();
     if json {
-        let body: Vec<String> = items.iter().map(summary_json).collect();
-        println!(
-            "{{\"count\":{},\"items\":[{}],\"root\":{}}}",
-            items.len(),
-            body.join(","),
-            json_str(&store.root().display().to_string())
-        );
-        return 0;
+        return emit(&SkillListView {
+            count: items.len(),
+            items: items.iter().map(SkillView::of).collect(),
+            root: store.root().display().to_string(),
+        });
     }
     if items.is_empty() {
         println!("没有匹配的技能（库里有 {} 个）", count_all(&store));
@@ -354,13 +521,13 @@ fn drafts(data_dir: &Path, json: bool, bucket: Option<&str>) -> i32 {
     let store = store(data_dir);
     if !store.drafts_root().is_dir() {
         if json {
-            println!(
-                "{{\"count\":0,\"items\":[],\"root\":{}}}",
-                json_str(&store.drafts_root().display().to_string())
-            );
-        } else {
-            println!("还没有候选技能（{} 不存在）", store.drafts_root().display());
+            return emit(&DraftListView {
+                count: 0,
+                items: Vec::new(),
+                root: store.drafts_root().display().to_string(),
+            });
         }
+        println!("还没有候选技能（{} 不存在）", store.drafts_root().display());
         return 0;
     }
     let items = match store.list_drafts_in(filter) {
@@ -368,14 +535,11 @@ fn drafts(data_dir: &Path, json: bool, bucket: Option<&str>) -> i32 {
         Err(err) => return fail(&format!("读候选技能失败：{err}")),
     };
     if json {
-        let body: Vec<String> = items.iter().map(draft_json).collect();
-        println!(
-            "{{\"count\":{},\"items\":[{}],\"root\":{}}}",
-            items.len(),
-            body.join(","),
-            json_str(&store.drafts_root().display().to_string())
-        );
-        return 0;
+        return emit(&DraftListView {
+            count: items.len(),
+            items: items.iter().map(DraftView::of).collect(),
+            root: store.drafts_root().display().to_string(),
+        });
     }
     if items.is_empty() {
         match filter {
@@ -420,18 +584,11 @@ fn show(data_dir: &Path, json: bool, name: &str) -> i32 {
         Err(err) => return fail(&format!("读技能失败：{err}")),
     };
     if json {
-        let values: Vec<String> = skill
-            .frontmatter
-            .iter()
-            .map(|(key, value)| format!("{}:{}", json_str(key), json_str(value)))
-            .collect();
-        println!(
-            "{{\"summary\":{},\"frontmatter\":{{{}}},\"body\":{}}}",
-            summary_json(&skill.summary),
-            values.join(","),
-            json_str(&skill.body)
-        );
-        return 0;
+        return emit(&SkillDetailView {
+            summary: SkillView::of(&skill.summary),
+            frontmatter: skill.frontmatter.clone().into_iter().collect(),
+            body: skill.body.clone(),
+        });
     }
     println!(
         "# {}  ·  {}",
@@ -477,32 +634,25 @@ fn search(data_dir: &Path, json: bool, query: &str, limit: usize) -> i32 {
     let refreshed = outcome.refreshed;
     let partial = outcome.total > outcome.hits.len();
     if json {
-        let body: Vec<String> = outcome
-            .hits
-            .iter()
-            .map(|hit| {
-                let lines: Vec<String> = hit.lines.iter().map(|line| json_str(line)).collect();
-                format!(
-                    "{{\"name\":{},\"description\":{},\"enabled\":{},\"score\":{},\"lines\":[{}]}}",
-                    json_str(&hit.name),
-                    json_str(&hit.description),
-                    hit.enabled,
-                    hit.score,
-                    lines.join(",")
-                )
-            })
-            .collect();
-        println!(
-            "{{\"query\":{},\"total\":{},\"scanned\":{},\"refreshed\":{},\"partial\":{},\"count\":{},\"items\":[{}]}}",
-            json_str(query),
-            outcome.total,
+        return emit(&SearchView {
+            query: query.to_string(),
+            total: outcome.total,
             scanned,
             refreshed,
             partial,
-            outcome.hits.len(),
-            body.join(",")
-        );
-        return 0;
+            count: outcome.hits.len(),
+            items: outcome
+                .hits
+                .iter()
+                .map(|hit| SearchHitView {
+                    name: hit.name.clone(),
+                    description: hit.description.clone(),
+                    enabled: hit.enabled,
+                    score: hit.score,
+                    lines: hit.lines.clone(),
+                })
+                .collect(),
+        });
     }
     if outcome.hits.is_empty() {
         println!("没有命中（扫了 {scanned} 个技能，索引重读 {refreshed} 篇）");
@@ -531,43 +681,6 @@ fn count_all(store: &SkillStore) -> usize {
     store.list().map(|items| items.len()).unwrap_or(0)
 }
 
-fn summary_json(item: &lumen_store::SkillSummary) -> String {
-    let warnings: Vec<String> = item.warnings.iter().map(|text| json_str(text)).collect();
-    format!(
-        "{{\"name\":{},\"description\":{},\"enabled\":{},\"thinDescription\":{},\"path\":{},\"bytes\":{},\"updatedAt\":{},\"warnings\":[{}]}}",
-        json_str(&item.name),
-        json_str(&item.description),
-        item.enabled,
-        item.thin_description,
-        json_str(&item.path.display().to_string()),
-        item.bytes,
-        json_str(&item.updated_at),
-        warnings.join(",")
-    )
-}
-
-fn draft_json(item: &lumen_store::DraftSummary) -> String {
-    let warnings: Vec<String> = item.warnings.iter().map(|text| json_str(text)).collect();
-    let session = match &item.source_session {
-        Some(id) => json_str(id),
-        None => "null".to_string(),
-    };
-    format!(
-        "{{\"name\":{},\"description\":{},\"thinDescription\":{},\"proposedBy\":{},\"proposedAt\":{},\"sourceSession\":{},\"bytes\":{},\"updatedAt\":{},\"ageDays\":{},\"bucket\":{},\"warnings\":[{}]}}",
-        json_str(&item.name),
-        json_str(&item.description),
-        item.thin_description,
-        json_str(&item.proposed_by),
-        json_str(&item.proposed_at),
-        session,
-        item.bytes,
-        json_str(&item.updated_at),
-        item.age_days,
-        json_str(item.bucket.as_str()),
-        warnings.join(",")
-    )
-}
-
 /// 人读输出里的字节数：技能都很小，超过 1 KiB 才换算。
 fn human_bytes(bytes: u64) -> String {
     if bytes < 1024 {
@@ -584,25 +697,6 @@ fn clip(text: &str, limit: usize) -> String {
     }
     let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
     out.push('…');
-    out
-}
-
-/// 极简 JSON 字符串转义：本仓不引 `serde_json` 到这个只读命令里也够用。
-fn json_str(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out.push('"');
     out
 }
 
@@ -625,10 +719,26 @@ mod tests {
     }
 
     #[test]
-    fn json_strings_escape_quotes_and_newlines() {
-        assert_eq!(json_str("a\"b"), "\"a\\\"b\"");
-        assert_eq!(json_str("a\nb"), "\"a\\nb\"");
-        assert_eq!(json_str("中文"), "\"中文\"");
+    fn draft_json_keeps_null_session_and_camel_case() {
+        let item = lumen_store::DraftSummary {
+            name: "demo".to_string(),
+            description: "起草与润色文档，先给结构再给正文。".to_string(),
+            thin_description: false,
+            proposed_by: "session:s1".to_string(),
+            proposed_at: "2026-12-03T00:00:00.000Z".to_string(),
+            source_session: None,
+            bytes: 512,
+            updated_at: "2026-12-03T00:00:00.000Z".to_string(),
+            age_days: 0,
+            bucket: lumen_store::DraftBucket::Fresh,
+            warnings: Vec::new(),
+        };
+        let text = serde_json::to_string(&DraftView::of(&item)).expect("serialize");
+        // 键名与 HTTP 一致，且没有来源会话时是 `null` 而不是缺键。
+        assert!(text.contains("\"thinDescription\":false"), "{text}");
+        assert!(text.contains("\"sourceSession\":null"), "{text}");
+        assert!(text.contains("\"bucket\":\"fresh\""), "{text}");
+        assert!(text.contains("\"ageDays\":0"), "{text}");
     }
 
     #[test]
@@ -644,6 +754,7 @@ mod tests {
             read: 0,
             gap: picked,
             kind: kind.to_string(),
+            thin_description: false,
         }
     }
 
