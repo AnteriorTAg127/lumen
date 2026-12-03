@@ -4358,8 +4358,9 @@ curl -sS http://127.0.0.1:7787/api/skills/index | jq '{docs, tokens, postings, r
 
 ### 技能使用台账
 
-「这个技能到底有没有被用上」不该靠感觉。`skill_usage_daily` 表按 **UTC 天 + 技能名** 记三列
-计数，`GET /api/skills/usage` 是它唯一的读出窗口（只读）。
+「这个技能到底有没有被用上」不该靠感觉。`skill_usage_daily` 表按 **UTC 天 + 技能名** 记四列
+计数（`picked` / `searched` / `read`，0.89.0 起加 `blocked`），`GET /api/skills/usage` 是它唯一的
+读出窗口（只读）。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
@@ -4371,7 +4372,8 @@ interface SkillUsageRow {
   picked: number;   // 被提示词挑中（进了 <runtime_state> 的技能清单）
   searched: number; // 出现在 skill_search 的检索结果里
   read: number;     // skill_read 成功读到正文
-  unread: number;   // 派生列：max(picked - read, 0)，被挑中却没读过多少次
+  blocked: number;  // 被白名单挡掉：本该凭话题进 12 个槽位，却不在白名单里（0.89.0）
+  unread: number;   // 派生列：max(picked - read, 0)，被挑中却没读过多少次（blocked 不参与）
   lastAt: string;   // 该技能在本窗口内最后一次计数的 UTC RFC3339（毫秒）
   firstSeenAt: string | null;  // 首见（第一次被提示词装配看见）UTC RFC3339；null = 没登记
 }
@@ -4393,6 +4395,7 @@ interface SkillUsageSummary {
     picked: number;
     searched: number;
     read: number;
+    blocked: number;    // 各行 blocked 之和（与 items 同一次扫描算出）
     skills: number;  // 窗口里出现过的不同技能数（= items.length），不是行数
     gaps: number;    // gap>0 的技能总数，不受 gaps 数组 20 条上限影响
     newcomers: number;  // 其中 kind=="newcomer" 的个数（同样全量，恒 ≤ gaps）
@@ -4405,6 +4408,20 @@ interface SkillUsageSummary {
   offset: number;     // 本次生效的起点（缺省 0）
 }
 ```
+
+**被白名单挡掉（0.89.0）**。`items[].blocked` 与 `totals.blocked` 记的是另一件事：这一轮有多少个
+技能**本该凭话题进 12 个槽位、却因为会话/预设的白名单（`meta.skills`）而没进候选清单**。
+
+- **白名单为空时恒 0**。空 = 不限（`session_skills` 对空数组同样返回 `None`）：没有白名单就没有
+  「挡掉」这种状态，服务端一个都不记。凭空记数会让这一列退化成「这一轮挑了几个」的同义词，
+  与它要回答的问题（白名单是不是紧得过分）无关。
+- **它不算 `picked`，也不进 `unread` / `gaps`**。被挡掉的技能模型**根本没看见**：记进 `picked`
+  会把「挑中没读」的缺口算到白名单头上，复盘名单跟着变脏。两列分开，才能对比
+  `blocked / (blocked + picked)`——这个比例高，说明白名单在替话题挑技能，而不是在补一刀。
+- **`blocked` 不与 `picked` 相加超过 12**。槽位一共 12 个，被挡掉的技能原本只占空着的位置，
+  所以计数截到「`12 - picked`」；否则白名单外的高分技能会把同一批槽位重数一遍。
+- 写入点只有一个：`render_skills` 挑完成员后，与 `Picked` **同一批一次** `bump_skill_usage`
+  （分两次写会留下「picked 写了、blocked 没写」的半截台账）。
 
 **复盘：被挑中却没读过**。`unread` / `gaps` / `totals.gaps` 都不入库、也不是新列：它们由已经聚合好的
 `items` 在读窗口时现算（`max(picked - read, 0)`），所以窗口口径只有一份，不会出现「主表说读了 3 次、

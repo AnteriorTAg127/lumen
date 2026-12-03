@@ -184,7 +184,7 @@ frontmatter 是扁平 `key: value`（与技能同风格，值统一加引号）�
 
 ## 使用台账
 
-「这个技能有没有被用上」需要数字，不是感觉。`skill_usage_daily` 按 **UTC 天 × 技能名** 记三列计数，一次 `ON CONFLICT DO UPDATE` 累加：
+「这个技能有没有被用上」需要数字，不是感觉。`skill_usage_daily` 按 **UTC 天 × 技能名** 记四列计数（0.89.0 起多了 `blocked`），一次 `ON CONFLICT DO UPDATE` 累加：
 
 | 列 | 含义 |
 | --- | --- |
@@ -193,17 +193,19 @@ frontmatter 是扁平 `key: value`（与技能同风格，值统一加引号）�
 | `picked` | 被提示词挑进 `<runtime_state>` 技能清单的次数 |
 | `searched` | 出现在 `skill_search` 命中里的次数（命中即计，不看后续读没读） |
 | `read` | `skill_read` **成功**拿到正文的次数 |
+| `blocked` | 本该凭话题进 12 个槽位、却被会话/预设白名单挡在候选清单之外的次数（0.89.0，迁移 v18；白名单为空时恒 0，不进 `unread` 也不算 `picked`） |
 | `last_at` | 该 (day, skill) 最后一次计数的 UTC RFC3339（毫秒） |
 
 写入只有一条 SQL：
 
 ```sql
-INSERT INTO skill_usage_daily(day, skill, picked, searched, read, last_at)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+INSERT INTO skill_usage_daily(day, skill, picked, searched, read, blocked, last_at)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 ON CONFLICT(day, skill) DO UPDATE SET
   picked = picked + excluded.picked,
   searched = searched + excluded.searched,
   read = read + excluded.read,
+  blocked = blocked + excluded.blocked,
   last_at = excluded.last_at
 ```
 
@@ -222,8 +224,11 @@ ON CONFLICT(day, skill) DO UPDATE SET
 | `picked` | `crates/lumen-agent/src/prompt.rs` 的 `render_skills`（`pick` 之后） | 这一轮进了 `<runtime_state>` 技能清单的那些名字；排在 12 个槽位之外的不记 |
 | `searched` | `crates/lumen-tools/src/skill_tools.rs` 的 `skill_search`（白名单过滤 + `limit` 截断之后） | 真正返回给模型的那几条；索引里被截掉的不记 |
 | `read` | `crates/lumen-tools/src/skill_tools.rs` 的 `skill_read`（成功读到正文之后） | 只记成功；读失败不计数 |
+| `blocked` | `crates/lumen-agent/src/prompt.rs` 的 `render_skills`（与 `picked` **同一批**一次写入） | 不带白名单时会被挑中、实际却不在白名单里的那些名字；白名单为空（= 不限）时一个都不记 |
 
-三处都是「旁路观测」：写台账失败只 `tracing::warn!`，绝不让这一轮对话或这次工具调用失败。这也是「后台计数」该有的态度——它是观察结果，不是业务状态。
+被白名单挡掉是**第四个**信号，但它回答的不是「用上了吗」而是「白名单紧不紧」：它刻意不并进 `picked`——模型根本没看见那些名字，混进去会把「挑中没读」的缺口算到白名单头上，`gaps` 也跟着变脏。
+
+四处都是「旁路观测」：写台账失败只 `tracing::warn!`，绝不让这一轮对话或这次工具调用失败。这也是「后台计数」该有的态度——它是观察结果，不是业务状态。
 
 ### 为什么不做实时计数器
 

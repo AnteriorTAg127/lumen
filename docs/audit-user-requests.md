@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.88.0-y65`，`cargo test --workspace` 996 passed、smoke 583 项、e2e 782 项（57 组），
+版本基线：`v0.89.0-z66`，`cargo test --workspace` 1002 passed、smoke 587 项、e2e 800 项（57 组），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -1050,3 +1050,17 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 **数字**：`cargo test --workspace` **996 passed**（992 → +4：store 2、api 1、cli 1）、release smoke **583/583**（+3）、release e2e **782/782 @ 57 组**（+32）、openapi 243 ops / 198 paths（没加路由，只补 schema 与 required）、clippy（含 `--all-targets`）/fmt/tsc/build 全绿；release 48,424,248 B；7787 = 0.88.0（线上那个真实技能 `release-notes` 现在回 `descriptionChars: 11 / thinDescription: true`）。
 
 **教训**：①`crates/lumen-api/src/routes/skills.rs` 的响应是手写 `json!`，加字段**不会**自动带出——子代理第一版漏了这一行，靠 curl 才发现；②`crates/lumen-api/tests/skills.rs` 并不存在，同类测试得放进 `skill_drafts.rs`（fixture 轻）而不是 `doctor.rs`（会真扫插件目录）；③编辑器组必须独立成 `skills-editor-desc`：「首屏快照」型断言经不起任何交互改动。
+
+## 六十一、0.89.0 的复核：谁把技能挡在了门外
+
+前面三个版本一直在算「挑中了没读」，但漏了一种更前置的情况：技能**根本没进提示词**——被会话或预设的技能白名单挡住。这时台账一行都没有，看数据的人只会以为「这个技能没人用」。
+
+这一版把它记成第四列 `blocked`（迁移 v18）。两个边界定死了口径：白名单为空是「不限」，不是「全挡」，所以恒 0；`blocked` 不进 `gap` —— gap 的定义是「挑中没读」，主语是模型**看见过**的技能，把挡掉的算进去等于把「白名单太紧」记成「模型冷落」。
+
+前端原本没有台账表（只有左栏小字与复盘条），这次补了一张五列表。`0` 显示 `—`：`0` 是「挡过 0 次」这个断言，`—` 是「这里没有数字」，旧后端缺字段时印 0 等于替后端宣称「一次都没挡过」。解释句只在合计 >0 时出现，否则它在解释一个空列。
+
+**顺手修的真 bug**：演示模式（`?demo=1`）里 `readSkill` / `saveSkill` / `toggleSkill` / `deleteSkill` 四个没有 mock 替身，仍打真接口——新表的 e2e 一开控制台就抓到 `GET /api/skills/code-review 404`。这类缺口不会让页面崩，只会让「离线演示」在开发者面板里看起来像坏了。
+
+**数字**：1002 tests（996 → +6）、release smoke 587（+4）、release e2e 800（+18）、clippy/fmt/tsc/build 全绿；release 48,381,240 B；7787 = 0.89.0。
+
+**教训**：①`scripts/smoke.sh` 的 `HOOK_PORT` 与调用方 `PORT` 撞号时 webhook 桩绑不上，6 项 doctor 断言会集体红——子代理顺手改成撞号自动 +1；②e2e 的 console 门禁比功能断言更早发现「演示模式偷偷打真接口」。
