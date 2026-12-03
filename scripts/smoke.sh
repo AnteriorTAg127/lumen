@@ -36,6 +36,22 @@ PID=$!
 cleanup() { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
 trap cleanup EXIT
 
+# 用同一个 DATA_DIR 重启实例：页面动作令牌落库之后，「没确认的」与「已裁决的」
+# 都必须跨进程保持原样——这是 0.75.0 唯一的行为变化，所以冒烟里真重启一次。
+restart_server() {
+  kill "$PID" 2>/dev/null || true
+  wait "$PID" 2>/dev/null || true
+  "$BIN" >>"$DATA_DIR/server.log" 2>&1 &
+  PID=$!
+  for _ in $(seq 1 100); do
+    curl -fsS "$BASE/health" >/dev/null 2>&1 && return 0
+    sleep 0.2
+  done
+  echo "重启后服务没起来，日志：" >&2
+  tail -40 "$DATA_DIR/server.log" >&2
+  exit 1
+}
+
 say "等待 $BASE 就绪（数据目录 $DATA_DIR）"
 for _ in $(seq 1 100); do
   curl -fsS "$BASE/health" >/dev/null 2>&1 && break
@@ -163,11 +179,12 @@ if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
     -H 'content-type: application/json' -d "{\"approvalId\":\"$AID\",\"approve\":true}")
   check "$PAGE_ACTION_CONFIRM/$(json 'd.get("ok") is True and d.get("display", {}).get("count") == 1' <"$DATA_DIR/page-action-confirm.json")" \
     "200/True" "confirm 允许后执行，且 202 确实没执行过"
+  # 令牌一次性：「已经裁决过」现在写在库里的 resolved_at 上，重放回 410（不是 400）。
   PAGE_ACTION_REPLAY=$(curl -sS -o "$DATA_DIR/page-action-replay.json" -w '%{http_code}' \
     "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter/confirm" \
     -H 'content-type: application/json' -d "{\"approvalId\":\"$AID\",\"approve\":true}")
   check "$PAGE_ACTION_REPLAY/$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("code"))' <"$DATA_DIR/page-action-replay.json")" \
-    "400/bad_request" "同一令牌重放返回 400"
+    "410/gone" "同一令牌重放返回 410（已裁决是库里的事实）"
 
   # 取消：回 {ok:false,cancelled:true}，工具不执行（count 仍为 1）。
   curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter" \
@@ -190,6 +207,44 @@ if [[ -f "$PLUGIN_SRC/hello.wasm" ]]; then
   check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/page-actions/pending" \
     | json 'isinstance(d.get("items"), list) and len(d["items"]) == 0')" \
     "True" "令牌消耗完后账本 items 为空（GET 不伪造条目）"
+
+  # 0.75.0：令牌落库。重启之后「没确认的」还能确认，「已裁决的」仍是 410。
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter" \
+    -H 'content-type: application/json' -d '{"args":{}}' >"$DATA_DIR/persist-202.json"
+  PERSIST_AID=$(json 'd["approvalId"]' <"$DATA_DIR/persist-202.json")
+  restart_server
+  check "$(curl -fsS "${AUTH[@]}" "$BASE/plugins/page-actions/pending" \
+    | json "any(item.get('id') == '$PERSIST_AID' and (item.get('remainingMs') or 0) > 0 for item in d['items'])")" \
+    "True" "重启后 pending 仍能看到未确认的令牌"
+  PERSIST_CONFIRM=$(curl -sS -o "$DATA_DIR/persist-confirm.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter/confirm" \
+    -H 'content-type: application/json' -d "{\"approvalId\":\"$PERSIST_AID\",\"approve\":true}")
+  check "$PERSIST_CONFIRM/$(json 'd.get("ok") is True' <"$DATA_DIR/persist-confirm.json")" \
+    "200/True" "重启后 confirm 仍能执行（令牌跨进程有效）"
+  restart_server
+  PERSIST_REPLAY=$(curl -sS -o "$DATA_DIR/persist-replay.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter/confirm" \
+    -H 'content-type: application/json' -d "{\"approvalId\":\"$PERSIST_AID\",\"approve\":true}")
+  check "$PERSIST_REPLAY/$(json 'd.get("code") == "gone"' <"$DATA_DIR/persist-replay.json")" \
+    "410/True" "已裁决的令牌重启后仍是 410（不是 400）"
+
+  # 过期：等 120 秒不现实，直接改库里的 expires_at —— 过期判据就是这一列。
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter" \
+    -H 'content-type: application/json' -d '{"args":{}}' >"$DATA_DIR/expire-202.json"
+  EXPIRE_AID=$(json 'd["approvalId"]' <"$DATA_DIR/expire-202.json")
+  python3 -c 'import datetime,sqlite3,sys
+db, token = sys.argv[1], sys.argv[2]
+past = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=30))
+past = past.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+conn = sqlite3.connect(db, timeout=10)
+with conn:
+    conn.execute("UPDATE page_action_tokens SET expires_at = ? WHERE id = ?", (past, token))
+' "$DATA_DIR/lumen.db" "$EXPIRE_AID"
+  EXPIRE_CONFIRM=$(curl -sS -o "$DATA_DIR/expire-confirm.json" -w '%{http_code}' \
+    "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter/confirm" \
+    -H 'content-type: application/json' -d "{\"approvalId\":\"$EXPIRE_AID\",\"approve\":true}")
+  check "$EXPIRE_CONFIRM/$(json 'd.get("code") == "gone" and ("过期" in str(d.get("error")) or "已失效" in str(d.get("error")))' <"$DATA_DIR/expire-confirm.json")" \
+    "410/True" "过期的令牌 confirm 返回 410（文案点明过期）"
 
   # 0.53.0：唯一裁决入口。按 id 前缀分流：pa_ → 页面动作，其余 → 工具审批。
   curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/hello/pages/overview/actions/hello_counter" \
