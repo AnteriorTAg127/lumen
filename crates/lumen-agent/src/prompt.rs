@@ -475,13 +475,20 @@ async fn render_skills(
     }
     // 台账：这一轮模型**有机会**看到这些技能（被写进 `<runtime_state>`）。
     // 记在这里而不是记在「模型读了」上：两者回答不同问题，`read` 由 skill_read 记。
-    let bumped: Vec<(&str, SkillUsageKind)> = rows
+    let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+    let bumped: Vec<(&str, SkillUsageKind)> = names
         .iter()
-        .map(|row| (row.name.as_str(), SkillUsageKind::Picked))
+        .map(|name| (*name, SkillUsageKind::Picked))
         .collect();
     if let Err(err) = db.bump_skill_usage(&bumped).await {
         // 旁路观测失败不能影响提示词：少了这一条计数比少了一段技能清单轻得多。
         tracing::warn!(error = %err, "技能使用台账写入失败（picked）");
+    }
+    // 首见：同一批名字，只在这里写。技能的「第一次被看见」就是它第一次进候选清单——
+    // 写在 skill_search 里会把首见提前到「第一次被搜到」，那不代表它进过上下文；
+    // 模型随后读没读（skill_read）也只影响 read，不改首见。
+    if let Err(err) = db.touch_skill_seen(&names).await {
+        tracing::warn!(error = %err, "技能首见登记失败");
     }
 
     let mut out = String::from("\n### 可用技能\n");

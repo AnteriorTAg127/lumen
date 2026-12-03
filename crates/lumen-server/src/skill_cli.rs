@@ -117,7 +117,7 @@ fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
     if !db_path.is_file() {
         if json {
             println!(
-                "{{\"days\":{days},\"since\":\"\",\"items\":[],\"gaps\":[],\"totals\":{{\"picked\":0,\"searched\":0,\"read\":0,\"skills\":0,\"gaps\":0}}}}"
+                "{{\"days\":{days},\"since\":\"\",\"items\":[],\"gaps\":[],\"totals\":{{\"picked\":0,\"searched\":0,\"read\":0,\"skills\":0,\"gaps\":0,\"newcomers\":0}}}}"
             );
         } else {
             println!(
@@ -147,33 +147,40 @@ fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
             .items
             .iter()
             .map(|row| {
+                // 没有首见登记就是 `null`（升级前的老库、或还没进过候选清单的技能）。
+                let first_seen = row
+                    .first_seen_at
+                    .as_deref()
+                    .map_or_else(|| "null".to_string(), json_str);
                 format!(
-                    "{{\"skill\":{},\"picked\":{},\"searched\":{},\"read\":{},\"unread\":{},\"lastAt\":{}}}",
+                    "{{\"skill\":{},\"picked\":{},\"searched\":{},\"read\":{},\"unread\":{},\"lastAt\":{},\"firstSeenAt\":{}}}",
                     json_str(&row.skill),
                     row.picked,
                     row.searched,
                     row.read,
                     row.unread,
-                    json_str(&row.last_at)
+                    json_str(&row.last_at),
+                    first_seen
                 )
             })
             .collect();
-        // 复盘名单与 HTTP 同形：{skill, picked, read, gap}，最多 20 条。
+        // 复盘名单与 HTTP 同形：{skill, picked, read, gap, kind}，最多 20 条。
         let gaps: Vec<String> = summary
             .gaps
             .iter()
             .map(|gap| {
                 format!(
-                    "{{\"skill\":{},\"picked\":{},\"read\":{},\"gap\":{}}}",
+                    "{{\"skill\":{},\"picked\":{},\"read\":{},\"gap\":{},\"kind\":{}}}",
                     json_str(&gap.skill),
                     gap.picked,
                     gap.read,
-                    gap.gap
+                    gap.gap,
+                    json_str(&gap.kind)
                 )
             })
             .collect();
         println!(
-            "{{\"days\":{},\"since\":{},\"items\":[{}],\"gaps\":[{}],\"totals\":{{\"picked\":{},\"searched\":{},\"read\":{},\"skills\":{},\"gaps\":{}}}}}",
+            "{{\"days\":{},\"since\":{},\"items\":[{}],\"gaps\":[{}],\"totals\":{{\"picked\":{},\"searched\":{},\"read\":{},\"skills\":{},\"gaps\":{},\"newcomers\":{}}}}}",
             summary.days,
             json_str(&summary.since),
             items.join(","),
@@ -182,7 +189,8 @@ fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
             summary.totals.searched,
             summary.totals.read,
             summary.totals.skills,
-            summary.totals.gaps
+            summary.totals.gaps,
+            summary.totals.newcomers
         );
         return 0;
     }
@@ -217,25 +225,52 @@ fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
     0
 }
 
-/// 一行复盘摘要：让人读完表格立刻知道「有哪些技能被挑中过、但一次都没被翻开」。
+/// 复盘摘要：分两段回答「为什么没读」——新来的还没轮到，还是老技能一直被跳过。
 ///
-/// 只列前 3 个是为了让这行保持一行；`totals.gaps` 才是全量计数（它可以大于 3，
-/// 也可以大于数组里的条数——数组最多 20 条）。
+/// 每段最多列 3 个名字（多了加省略号），全量计数看 `totals` / `--json`；两段都为空
+/// （即没有缺口）时才回到原来那句。`totals.newcomers` 是全量，数组只到 20 条，
+/// 所以「列出来的」和「数出来的」可以不一样，这里只报数、不假装名字齐全。
 fn gap_line(summary: &lumen_store::SkillUsageSummary) -> String {
     if summary.totals.gaps == 0 {
         return "没有被挑中却没读过的技能".to_string();
     }
-    let shown: Vec<String> = summary
-        .gaps
-        .iter()
-        .take(3)
-        .map(|gap| format!("{}({})", gap.skill, gap.gap))
-        .collect();
-    format!(
-        "被挑中却没读过 {} 个：{}（最多列 3 个，全量看 --json）",
-        summary.totals.gaps,
-        shown.join("、")
-    )
+    let names = |kind: &str| -> String {
+        let shown: Vec<String> = summary
+            .gaps
+            .iter()
+            .filter(|gap| gap.kind == kind)
+            .take(3)
+            .map(|gap| format!("{}({})", gap.skill, gap.gap))
+            .collect();
+        let more = summary.gaps.iter().filter(|gap| gap.kind == kind).count() > shown.len();
+        if more {
+            format!("{}…", shown.join("、"))
+        } else {
+            shown.join("、")
+        }
+    };
+    let newcomers = summary.totals.newcomers.clamp(0, summary.totals.gaps);
+    let stale = summary.totals.gaps - newcomers;
+    let mut lines: Vec<String> = Vec::new();
+    if newcomers > 0 {
+        lines.push(format!(
+            "新来的 {} 个（窗口内才出现，还没轮到）：{}",
+            newcomers,
+            names(lumen_store::SKILL_USAGE_KIND_NEWCOMER)
+        ));
+    }
+    if stale > 0 {
+        lines.push(format!(
+            "一直被跳过的 {} 个：{}",
+            stale,
+            names(lumen_store::SKILL_USAGE_KIND_STALE)
+        ));
+    }
+    // gaps>0 时两段里必有一段非空；留个不 panic 的兜底。
+    if lines.is_empty() {
+        return "没有被挑中却没读过的技能（明细看 --json）".to_string();
+    }
+    lines.join("\n")
 }
 
 fn list(data_dir: &Path, json: bool, query: Option<&str>, enabled_only: bool) -> i32 {
@@ -598,5 +633,69 @@ mod tests {
     fn human_bytes_switches_at_one_kib() {
         assert_eq!(human_bytes(1023), "1023 B");
         assert_eq!(human_bytes(2048), "2.0 KiB");
+    }
+
+    fn gap(skill: &str, picked: i64, kind: &str) -> lumen_store::SkillUsageGap {
+        lumen_store::SkillUsageGap {
+            skill: skill.to_string(),
+            picked,
+            read: 0,
+            gap: picked,
+            kind: kind.to_string(),
+        }
+    }
+
+    fn summary_with(gaps: Vec<lumen_store::SkillUsageGap>) -> lumen_store::SkillUsageSummary {
+        let newcomers = gaps
+            .iter()
+            .filter(|gap| gap.kind == lumen_store::SKILL_USAGE_KIND_NEWCOMER)
+            .count() as i64;
+        lumen_store::SkillUsageSummary {
+            days: 7,
+            since: "2026-03-01".to_string(),
+            totals: lumen_store::SkillUsageTotals {
+                gaps: gaps.len() as i64,
+                newcomers,
+                ..Default::default()
+            },
+            gaps,
+            items: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn gap_line_splits_newcomers_from_stale() {
+        let line = gap_line(&summary_with(vec![
+            gap("gap-stale", 3, lumen_store::SKILL_USAGE_KIND_STALE),
+            gap("gap-new", 1, lumen_store::SKILL_USAGE_KIND_NEWCOMER),
+        ]));
+        assert_eq!(
+            line,
+            "新来的 1 个（窗口内才出现，还没轮到）：gap-new(1)\n一直被跳过的 1 个：gap-stale(3)"
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn gap_line_lists_at_most_three_per_segment() {
+        let gaps = (0..5)
+            .map(|index| {
+                gap(
+                    &format!("s-{index}"),
+                    1,
+                    lumen_store::SKILL_USAGE_KIND_STALE,
+                )
+            })
+            .collect();
+        let line = gap_line(&summary_with(gaps));
+        assert_eq!(line, "一直被跳过的 5 个：s-0(1)、s-1(1)、s-2(1)…");
+    }
+
+    #[test]
+    fn gap_line_keeps_old_sentence_when_no_gaps() {
+        assert_eq!(
+            gap_line(&summary_with(Vec::new())),
+            "没有被挑中却没读过的技能"
+        );
     }
 }

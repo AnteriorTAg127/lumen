@@ -43,7 +43,27 @@
 //! 所以窗口口径只有一份（SQL 的 `WHERE day >= since` + `GROUP BY skill`），复盘不会
 //! 和主表给出互相矛盾的数字。
 //!
+//! # 首见：新来的 vs 一直被跳过
+//!
+//! 「挑中 3 次、读 0 次」有两种完全不同的解释：这个技能是这几天才进库的（12 个槽位还
+//! 没轮到它），还是它一直在清单里、模型每次绕开？前者只要等，后者说明说明写坏了。
+//! 台账本身回答不了，得有一个「第一次被看见」的时刻——那就是 `skill_registry`
+//! （迁移 v17）：
+//!
+//! - 写入只有一处（`render_skills`，与 `bump_skill_usage(Picked)` 同一批名字）；
+//! - `first_seen_at` **只写一次**，之后只刷新 `last_seen_at`；
+//! - 复盘名单每行因此多一个 `kind`：`first_seen_at` 的日期前缀落在窗口内（`>= since`）
+//!   **或根本没有登记** → `newcomer`，其余 → `stale`；
+//! - 没登记按 `newcomer` 算：v17 之前就在库里的技能没有首见记录，把它们当成「老技能」
+//!   会让升级后的第一个窗口把所有缺口都判成 stale（那是猜测，不是观测）。判成
+//!   newcomer 只会在升级后多报几条「新来的」——一次性偏差，方向已知（偏保守），
+//!   等它们第一次被挑中登记后就自然收敛。
+//! - 窗口边界按字符串前缀比（`YYYY-MM-DD`），不解析时间、不换算时区：`since` 与
+//!   `first_seen_at` 都是 UTC，字典序即时间序，跨时区/夏令时都不该影响「哪天」。
+//!
 //! 时间一律走 [`chrono`]，日期字符串交给库算，不手拼——跨月、闰年都归它管。
+
+use std::collections::HashMap;
 
 use chrono::{Duration, Utc};
 use lumen_core::{time, Result};
@@ -61,6 +81,10 @@ pub const SKILL_USAGE_DAYS_MAX: i64 = 365;
 ///
 /// **只管数组长度**：`totals.gaps` 永远是全部 `gap > 0` 的技能数，截断不影响它。
 pub const SKILL_USAGE_GAPS_MAX: usize = 20;
+/// `gaps[].kind`：首见落在窗口内（或根本没有登记）——「还没轮到它」。
+pub const SKILL_USAGE_KIND_NEWCOMER: &str = "newcomer";
+/// `gaps[].kind`：首见在窗口之前——「一直在清单里、一直被跳过」。
+pub const SKILL_USAGE_KIND_STALE: &str = "stale";
 
 /// 一次 bump 记哪种信号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +124,12 @@ pub struct SkillUsageRow {
     pub unread: i64,
     /// 窗口内这一行最后一次被更新的时刻（UTC RFC3339 毫秒）。
     pub last_at: String,
+    /// 首次被提示词装配看见的时刻（UTC RFC3339 毫秒，来自 `skill_registry`）。
+    ///
+    /// `None` = 这个技能从来没有被挑进过候选清单（老库升级上来的技能、或只在检索/
+    /// 读取里出现过）。序列化成 `null`，不是空串——前端可以据此区分「没有登记」与
+    /// 「登记了但是空」。
+    pub first_seen_at: Option<String>,
 }
 
 /// 复盘名单里的一条：被挑中过、却一次都没读过的技能。
@@ -113,9 +143,13 @@ pub struct SkillUsageGap {
     pub read: i64,
     /// `picked - read`，恒 `> 0`（等于 [`SkillUsageRow::unread`]）。
     pub gap: i64,
+    /// 新旧判定：`"newcomer"`（首见在窗口内，或没有登记）或 `"stale"`（首见在窗口之前）。
+    ///
+    /// 同一个 `gap` 数字，两种处置：newcomer 再等几轮，stale 该改说明或换掉。
+    pub kind: String,
 }
 
-/// 窗口合计：三列之和 + 不同技能数 + 复盘技能数。
+/// 窗口合计：三列之和 + 不同技能数 + 复盘技能数 + 其中新来的个数。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillUsageTotals {
@@ -126,6 +160,8 @@ pub struct SkillUsageTotals {
     pub skills: i64,
     /// `unread > 0` 的技能总数（**不受** [`SKILL_USAGE_GAPS_MAX`] 截断影响）。
     pub gaps: i64,
+    /// `gaps` 里 `kind == "newcomer"` 的个数（同样是全量，不受 20 条截断影响）。
+    pub newcomers: i64,
 }
 
 /// 一次窗口读的完整结果。
@@ -167,6 +203,16 @@ ORDER BY (COALESCE(SUM(picked), 0) + COALESCE(SUM(searched), 0) + COALESCE(SUM(r
          skill ASC
 "#;
 
+/// 首见登记：只在没有行时写入 `first_seen_at`，有行时**只**刷新 `last_seen_at`。
+///
+/// `?2` 用了两次（`first_seen_at` 与 `last_seen_at` 首次同值），SQLite 允许编号参数
+/// 重复引用，不用把时间戳绑两遍。
+const TOUCH_SEEN: &str = r#"
+INSERT INTO skill_registry(skill, first_seen_at, last_seen_at)
+VALUES (?1, ?2, ?2)
+ON CONFLICT(skill) DO UPDATE SET last_seen_at = excluded.last_seen_at
+"#;
+
 /// 今天（UTC）的 `YYYY-MM-DD`。
 fn utc_today() -> String {
     Utc::now().format("%Y-%m-%d").to_string()
@@ -188,7 +234,50 @@ fn row_to_usage(row: &Row<'_>) -> rusqlite::Result<SkillUsageRow> {
         read,
         unread: unread_of(picked, read),
         last_at: row.get("last_at")?,
+        // 首见不在台账里，聚合完再回查一次 `skill_registry` 补上。
+        first_seen_at: None,
     })
+}
+
+/// 一次回查窗口内所有技能的首见时间：`skill -> first_seen_at`。
+///
+/// 只有一次查询（`WHERE skill IN (...)`，走主键），不是每个技能一次——`items` 里最多
+/// 是「窗口天数 × 技能数」行，逐个查会把读接口变成 N+1。
+/// 空 `skills` 直接返回空表，连 SQL 都不拼。
+fn first_seen_map(conn: &rusqlite::Connection, skills: &[&str]) -> Result<HashMap<String, String>> {
+    if skills.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = std::iter::repeat_n("?", skills.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql =
+        format!("SELECT skill, first_seen_at FROM skill_registry WHERE skill IN ({placeholders})");
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(skills.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(db_err)?;
+    let mut out = HashMap::with_capacity(skills.len());
+    for row in rows {
+        let (skill, first_seen_at) = row.map_err(db_err)?;
+        out.insert(skill, first_seen_at);
+    }
+    Ok(out)
+}
+
+/// 新旧判定：`first_seen_at` 的日期前缀 `>= since`（或没有登记）就是 newcomer。
+///
+/// 只比 `YYYY-MM-DD` 前缀（前 10 个字节），不解析时间也不换算时区：`since` 与
+/// `first_seen_at` 都是 UTC，同一天的两个字符串前缀必然相等。短于 10 个字节的脏值
+/// 按「没有登记」处理——宁可多报一个新来的，也不要让一条脏数据把老技能判死。
+fn kind_of(first_seen_at: Option<&str>, since: &str) -> &'static str {
+    match first_seen_at.and_then(|seen| seen.get(..10)) {
+        Some(day) if day >= since => SKILL_USAGE_KIND_NEWCOMER,
+        Some(_) => SKILL_USAGE_KIND_STALE,
+        None => SKILL_USAGE_KIND_NEWCOMER,
+    }
 }
 
 /// 「被挑中却没读过」的次数：`picked - read`，负数按 0。
@@ -199,13 +288,14 @@ fn unread_of(picked: i64, read: i64) -> i64 {
     (picked - read).max(0)
 }
 
-/// 从已聚合的 `items` 算复盘名单与总数：`(gaps, totals.gaps)`。
+/// 从已聚合的 `items` 算复盘名单与计数：`(gaps, totals.gaps, totals.newcomers)`。
 ///
 /// 纯函数、不碰库：窗口口径（`day >= since` / `GROUP BY skill`）只由 [`LIST`] 定义一次，
 /// 复盘跟着同一批行走，不会出现「主表说 read 了 3 次、复盘说没读」这种自相矛盾。
 ///
 /// 排序：`gap` 降序、同分按 `skill` 升序（名字稳定，两天的报表能对着看）。
-fn gaps_from(items: &[SkillUsageRow]) -> (Vec<SkillUsageGap>, i64) {
+/// 两个计数都在截断**之前**算：`totals` 回答「一共有几个」，数组回答「先看哪几个」。
+fn gaps_from(items: &[SkillUsageRow], since: &str) -> (Vec<SkillUsageGap>, i64, i64) {
     let mut gaps: Vec<SkillUsageGap> = items
         .iter()
         .filter(|item| item.unread > 0)
@@ -214,13 +304,18 @@ fn gaps_from(items: &[SkillUsageRow]) -> (Vec<SkillUsageGap>, i64) {
             picked: item.picked,
             read: item.read,
             gap: item.unread,
+            kind: kind_of(item.first_seen_at.as_deref(), since).to_string(),
         })
         .collect();
     gaps.sort_by(|a, b| b.gap.cmp(&a.gap).then_with(|| a.skill.cmp(&b.skill)));
-    // 先记住全量，再截断：`totals.gaps` 回答「有几个」，数组回答「先看哪几个」。
+    // 先记住全量，再截断：`totals` 回答「有几个」，数组回答「先看哪几个」。
     let total = gaps.len() as i64;
+    let newcomers = gaps
+        .iter()
+        .filter(|gap| gap.kind == SKILL_USAGE_KIND_NEWCOMER)
+        .count() as i64;
     gaps.truncate(SKILL_USAGE_GAPS_MAX);
-    (gaps, total)
+    (gaps, total, newcomers)
 }
 
 impl Store {
@@ -257,28 +352,69 @@ impl Store {
         .await
     }
 
+    /// 首见登记：一个写事务里对每个名字做 upsert，**只增不改 `first_seen_at`**。
+    ///
+    /// 与 [`Store::bump_skill_usage`] 同一口径：空切片直接 `Ok`（不碰库）、非法技能名
+    /// 跳过、失败由调用方 `warn` 掉——这是旁路观测，不该让一轮对话失败。
+    ///
+    /// 调用点只有一个：[`crate::SkillStore`] 之外没有写入口，`render_skills` 在挑中
+    /// 技能之后与 `bump_skill_usage(Picked)` 并排调用。**不要挪到搜索路径**：那会把
+    /// 首见提前到「第一次被搜到」，而搜到不等于进过候选清单。
+    pub async fn touch_skill_seen(&self, names: &[&str]) -> Result<()> {
+        let rows: Vec<String> = names
+            .iter()
+            .filter(|name| SkillStore::is_valid_name(name))
+            .map(|name| (*name).to_string())
+            .collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let now = time::now_iso();
+        self.call_mut(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            {
+                let mut stmt = tx.prepare_cached(TOUCH_SEEN).map_err(db_err)?;
+                for skill in &rows {
+                    stmt.execute(params![skill, &now]).map_err(db_err)?;
+                }
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     /// 读窗口台账：`days` 夹到 1–365，`since = 今天 - (days - 1)`（UTC）。
     ///
     /// 窗口按 `day >= since` 过滤，所以 `days = 1` 只看今天这一行；跨天聚合在 SQL 里
     /// 做，`last_at` 取窗口内最大值（同一格式的 RFC3339 字符串，字典序即时间序）。
+    /// 首见时间在同一把锁里再回查一次 `skill_registry`（一次 `IN (...)`，不是 N+1）。
     pub async fn skill_usage(&self, days: i64) -> Result<SkillUsageSummary> {
         let days = days.clamp(SKILL_USAGE_DAYS_MIN, SKILL_USAGE_DAYS_MAX);
         let since = utc_day_before(days - 1);
         let since_for_query = since.clone();
         self.call(move |conn| {
             let mut stmt = conn.prepare(LIST).map_err(db_err)?;
-            let items = stmt
+            let mut items = stmt
                 .query_map(params![since_for_query], row_to_usage)
                 .map_err(db_err)?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(db_err)?;
-            let (gaps, gap_count) = gaps_from(&items);
+            let names: Vec<&str> = items.iter().map(|item| item.skill.as_str()).collect();
+            let seen = first_seen_map(conn, &names)?;
+            for item in &mut items {
+                item.first_seen_at = seen.get(&item.skill).cloned();
+            }
+            let (gaps, gap_count, newcomers) = gaps_from(&items, &since);
             let totals = SkillUsageTotals {
                 picked: items.iter().map(|item| item.picked).sum(),
                 searched: items.iter().map(|item| item.searched).sum(),
                 read: items.iter().map(|item| item.read).sum(),
                 skills: items.len() as i64,
                 gaps: gap_count,
+                newcomers,
             };
             Ok(SkillUsageSummary {
                 days,
@@ -304,6 +440,7 @@ mod tests {
             read,
             unread: unread_of(picked, read),
             last_at: "2026-01-01T00:00:00.000Z".to_string(),
+            first_seen_at: None,
         }
     }
 
@@ -313,6 +450,30 @@ mod tests {
         assert_eq!(unread_of(2, 2), 0);
         // 脏库：读的次数比挑中还多，压成 0 而不是负数。
         assert_eq!(unread_of(1, 4), 0);
+    }
+
+    #[test]
+    fn kind_of_treats_missing_and_same_day_as_newcomer() {
+        let since = "2026-03-01";
+        // 没有登记 → newcomer（升级前的老技能也走这条路，见模块文档）。
+        assert_eq!(kind_of(None, since), SKILL_USAGE_KIND_NEWCOMER);
+        // 首见当天（前缀与 since 相同）→ 窗口内。
+        assert_eq!(
+            kind_of(Some("2026-03-01T23:59:59.999Z"), since),
+            SKILL_USAGE_KIND_NEWCOMER
+        );
+        // 窗口内更晚的一天 → 还是 newcomer。
+        assert_eq!(
+            kind_of(Some("2026-03-05T00:00:00.000Z"), since),
+            SKILL_USAGE_KIND_NEWCOMER
+        );
+        // 早一天就是窗口外，哪怕只差一秒。
+        assert_eq!(
+            kind_of(Some("2026-02-28T23:59:59.999Z"), since),
+            SKILL_USAGE_KIND_STALE
+        );
+        // 过短的脏值按「没有登记」处理：宁可多报一个新来的，也不误判成老技能。
+        assert_eq!(kind_of(Some("2026-03"), since), SKILL_USAGE_KIND_NEWCOMER);
     }
 
     #[test]
@@ -326,12 +487,15 @@ mod tests {
         // 让最后一条的缺口最大，验证排序不看插入顺序。
         items[20] = row("gap-20", 9, 0);
 
-        let (gaps, total) = gaps_from(&items);
+        let (gaps, total, newcomers) = gaps_from(&items, "2026-01-01");
         // totals 数的是全部 gap>0 的技能，不受 20 条上限影响。
         assert_eq!(total, 21, "gap>0 的技能共 21 个");
+        // 这批全都没有登记，所以 newcomers 也应该是全量 21，而不是截断后的 20。
+        assert_eq!(newcomers, 21, "newcomers 同样不受 20 条上限影响");
         assert_eq!(gaps.len(), SKILL_USAGE_GAPS_MAX, "数组截到 20 条");
         assert_eq!(gaps[0].skill, "gap-20", "gap 最大的排最前");
         assert_eq!(gaps[0].gap, 9);
+        assert_eq!(gaps[0].kind, SKILL_USAGE_KIND_NEWCOMER);
         assert!(
             gaps.iter().all(|gap| gap.gap > 0),
             "名单里不该有 gap<=0 的技能"
@@ -347,5 +511,19 @@ mod tests {
         let mut sorted = tied.clone();
         sorted.sort_unstable();
         assert_eq!(tied, sorted);
+    }
+
+    #[test]
+    fn gaps_from_splits_newcomers_by_first_seen() {
+        let mut items = vec![row("old", 3, 0), row("fresh", 2, 0)];
+        items[0].first_seen_at = Some("2026-01-01T00:00:00.000Z".to_string());
+        items[1].first_seen_at = Some("2026-03-02T00:00:00.000Z".to_string());
+
+        let (gaps, total, newcomers) = gaps_from(&items, "2026-03-01");
+        assert_eq!(total, 2);
+        assert_eq!(newcomers, 1, "只有 fresh 落在窗口内");
+        assert_eq!(gaps[0].skill, "old", "gap 大的排前面");
+        assert_eq!(gaps[0].kind, SKILL_USAGE_KIND_STALE);
+        assert_eq!(gaps[1].kind, SKILL_USAGE_KIND_NEWCOMER);
     }
 }
