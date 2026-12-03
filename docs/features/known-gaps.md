@@ -58,9 +58,9 @@
 
 | 层 | 现状 |
 | --- | --- |
-| Rust 单元/集成 | `cargo test --workspace` **936 passed**（0.79.0） |
-| API 冒烟 | `scripts/smoke.sh` **551 项**，跑真实二进制（debug 或 release） |
-| 浏览器 e2e | `scripts/e2e-web.sh` **636 项 / 51 页**，headless Chromium 走 CDP |
+| Rust 单元/集成 | `cargo test --workspace` **943 passed**（0.80.0） |
+| API 冒烟 | `scripts/smoke.sh` **556 项**，跑真实二进制（debug 或 release） |
+| 浏览器 e2e | `scripts/e2e-web.sh` **651 项 / 52 页**，headless Chromium 走 CDP |
 | 未覆盖 | Windows 的**运行期**（独占锁、WAL、路径拼接）仍没有真机跑测——`scripts/verify-windows.ps1` 已写好六节 16 项，缺的只是一台机器；窄屏覆盖 `/plugins`、`/skills`（含候选分档）、`/models`、`/collab`、`/settings`、`/traces`、`/audit`、`/knowledge`（390×844），其余页面只按桌面宽度断言 |
 
 ## 七、插件日志与体检（0.59–0.60 新增能力的边界）

@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.79.0-p56`，`cargo test --workspace` 936 passed、smoke 551 项、e2e 636 项（51 页），
+版本基线：`v0.80.0-q57`，`cargo test --workspace` 943 passed、smoke 556 项、e2e 651 项（52 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -883,3 +883,33 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 2. `/api/skills/index` 每次都先 refresh 再取数，所以连续调用时 `refreshed` 会归 0——「数字必须是当前的」的必然结果，不是 bug。
 3. 中文仍没有分词、同义词、拼音：这一版只把「每轮读全部正文」换成了「整词/双字查表」。
 4. Windows 真机仍未跑（脚本已含检索与索引两项，机器还没有）。
+
+## 五十二、0.80.0 的复核（技能使用台账：把「有没有用上」变成数字）
+
+**为什么这版**
+
+0.79.0 把检索从「每轮读一遍盘」换成倒排表，但那之后仍然回答不了一个问题：**这些技能到底有没有被用上**。技能库在磁盘上，从文件看不出使用；`/skills` 页只能看到「有多少篇」。没有数字，「技能有没有用」就只能靠感觉。
+
+**做了什么**
+
+- 迁移 v16 建 `skill_usage_daily(day, skill, picked, searched, read, last_at)`，主键 `(day, skill)`，写入是一条 `ON CONFLICT DO UPDATE ... picked = picked + excluded.picked`。**`REPLACE INTO` 在这里是错的**：它先删后插，同一天已有的计数会被清零，台账就变成「最后一次长什么样」。
+- 三个信号各回答一个问题（漏斗，不是重复）：
+
+  | 信号 | 写入点 | 回答 |
+  | --- | --- | --- |
+  | `picked` | `crates/lumen-agent/src/prompt.rs` 的 `render_skills` | 这一轮模型**有机会**看到它吗（排 12 槽位外的不记） |
+  | `searched` | `crates/lumen-tools/src/skill_tools.rs` 的 `skill_search` | 模型主动找过、并且找到了吗（被 `limit` 截掉的不记） |
+  | `read` | 同文件的 `skill_read`（成功之后） | 正文**真的**进了上下文吗 |
+
+- **没有 HTTP 写入口**：台账由程序写，用户改不了计数。写入失败只 `tracing::warn!`——它是旁路观测，不该让一轮对话或一次工具调用失败。
+- 读：`Store::skill_usage(days)` 夹 `1..=365`、`since = 今天(UTC) − (days−1)`、按三列之和降序同分按名字升序；`GET /api/skills/usage?days=7`、`lumen skill usage [--days N] [--json]`、`/skills` 页每行「7 天：挑中 X · 检索 Y · 读 Z」/「7 天：没被用上」（没被用过的技能**不出现在 items 里**，页面据此显示「没被用上」而不是三个 0——后者会让人以为统计过）。
+
+**数字**：`cargo test --workspace` **943 passed**（936 → +7：store 侧 6 条 API 测试覆盖累加/窗口/非法 days、工具侧台账 1 条、agent 侧「挑中就记」）、release smoke **556/556**（+5）、release e2e **651/651 @ 52 页**（+15：桌面台账组 + 窄屏组）、openapi **242 ops / 197 paths**、clippy（含 `--all-targets`）/fmt/tsc/build 全绿；release 47,941,560 B；7787 = 0.80.0（`/api/skills/usage?days=7` → `{"days":7,"items":[],"since":"2026-11-27","totals":{"picked":0,"read":0,"searched":0,"skills":0}}`，`days=abc` → 400）。
+
+**这版没解决的**
+
+1. `last_at` 三列共用一行：看不出「最后一次读」与「最后一次被挑中」的差别。要按 kind 看时间，稳妥的加法是加 `last_read_at` / `last_picked_at` 两列，而不是拆表（拆表会让同天聚合变复杂、读路径从一次范围扫变成三次 join）。
+2. 同一轮里同一个技能被计两次就是 2（检索调用两次），不做按轮去重——去重需要请求 id，台账不值得为它引入会话状态。
+3. 台账按 **UTC 天**翻页：东八区早上八点前后「今天」会跳。聚合需要无歧义基准，本地日历的代价（夏令时、出差、容器 UTC）远大于收益；接口把 `since` 原样给出，要本地日历自己换算。
+4. 只在「程序走到那三处」时记账：直接改 `SKILL.md`、外部脚本读技能，都不会出现在台账里——它记的是**这个服务里**的使⽤。
+5. Windows 真机仍未跑。
