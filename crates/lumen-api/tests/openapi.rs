@@ -578,3 +578,66 @@ fn openapi_documents_skill_usage() {
     assert_eq!(totals["properties"]["newcomers"]["minimum"], 0);
     assert!(usage["responses"]["400"].is_object());
 }
+
+/// 0.83.0：技能描述体检的字段与 schema。
+///
+/// `thinDescription` 是服务端算好的派生布尔，不是客户端猜的，所以两份 schema 都把它
+/// 列进 `required`——真实响应里它永远在（`SkillSummary` 与 `DraftSummary` 都由
+/// `assemble`/`assemble_draft` 填）。schema 一旦跟响应漂了，页面与脚本的 if 判断就会
+/// 静默走另一支。
+#[test]
+fn openapi_documents_thin_description() {
+    let document = lumen_api::openapi::document();
+    let paths = &document["paths"];
+    let schemas = &document["components"]["schemas"];
+
+    let skill = &schemas["SkillSummary"];
+    assert!(
+        skill["required"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|field| field == "thinDescription")),
+        "SkillSummary.thinDescription 必须 required（服务端永远下发）：{skill}"
+    );
+    assert_eq!(skill["properties"]["thinDescription"]["type"], "boolean");
+    assert!(
+        skill["properties"]["thinDescription"]["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("< 12") && text.contains("skills.thin-description")),
+        "要写清口径与它和 doctor 那一项的关系：{}",
+        skill["properties"]["thinDescription"]
+    );
+
+    // 列表响应真的指向这份 schema，而不是只写句描述。
+    let list = &paths["/api/skills"]["get"]["responses"]["200"]["content"]["application/json"];
+    assert_eq!(
+        list["schema"]["properties"]["items"]["items"]["$ref"],
+        "#/components/schemas/SkillSummary"
+    );
+    assert_eq!(
+        list["schema"]["required"],
+        serde_json::json!(["items", "root"]),
+        "列表恒有 items 与 root：{list}"
+    );
+
+    let draft = &schemas["DraftSummary"];
+    assert!(
+        draft["required"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|field| field == "thinDescription")),
+        "DraftSummary.thinDescription 必须 required：{draft}"
+    );
+    assert_eq!(draft["properties"]["thinDescription"]["type"], "boolean");
+    assert!(
+        draft["properties"]["thinDescription"]["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("空描述")),
+        "草稿允许空描述，schema 里要说明白：{}",
+        draft["properties"]["thinDescription"]
+    );
+    let drafts =
+        &paths["/api/skills/drafts"]["get"]["responses"]["200"]["content"]["application/json"];
+    assert_eq!(
+        drafts["schema"]["properties"]["items"]["items"]["$ref"],
+        "#/components/schemas/DraftSummary"
+    );
+}

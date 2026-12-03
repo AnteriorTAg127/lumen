@@ -256,3 +256,76 @@ fn missing_skill_file_reports_not_found_not_empty_skill() {
     assert!(store.list().unwrap().is_empty());
     assert!(root.join("half-made").is_dir());
 }
+
+// ---------------------------------------------------------------------------
+// 0.83.0：description 太短的单一判据
+// ---------------------------------------------------------------------------
+
+#[test]
+fn thin_description_counts_chars_not_words_or_width() {
+    use lumen_store::{thin_description, THIN_DESCRIPTION_CHARS};
+
+    assert_eq!(THIN_DESCRIPTION_CHARS, 12, "门槛是对外口径，别悄悄改数");
+
+    // 11 个字符 → thin；12 个 → 不 thin。边界两侧各一个，防止 `<` 写成 `<=`。
+    assert!(thin_description("一二三四五六七八九十一"));
+    assert!(!thin_description("一二三四五六七八九十一二"));
+
+    // 空串 / 全空白必然 thin（先 trim 再数：空白不该把空描述凑成够长）。
+    assert!(thin_description(""));
+    assert!(thin_description("   \t\n  "));
+
+    // 中英混排按字符数算：`PDF 转图片` 是 3 + 1 + 3 = 7 个字符（空格也算一个）。
+    assert!(thin_description("PDF 转图片"));
+    assert_eq!("PDF 转图片".chars().count(), 7);
+    // 补到 12 个字符就不再 thin——不按字节（UTF-8 下这些字远不止 12 字节），
+    // 也不按显示宽度（否则 6 个汉字就该判 thin，用户没法自己数）。
+    assert!(!thin_description("PDF 转图片，按页拆分输出 png"));
+    assert!("PDF 转图片，按页拆分输出 png".chars().count() >= 12);
+
+    // 首尾空白不算字数：两边各加一堆空格仍然是 11 个字符 → thin。
+    assert!(thin_description("  一二三四五六七八九十一  \n"));
+}
+
+#[test]
+fn summaries_carry_thin_description_from_frontmatter() {
+    let tmp = TempDir::new();
+    let root = tmp.skills();
+    let store = SkillStore::new(&root);
+    store.ensure().unwrap();
+
+    store
+        .save(
+            "short",
+            "---\nname: short\ndescription: 起草文档\n---\n\n正文\n",
+        )
+        .unwrap();
+    store
+        .save(
+            "long",
+            "---\nname: long\ndescription: 把会议记录整理成带负责人的待办清单\n---\n\n正文\n",
+        )
+        .unwrap();
+
+    // list() 与 read() 走同一个 assemble：两边的布尔必须一致，且不需要为它多读一遍正文。
+    let listed: Vec<(String, bool)> = store
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|item| (item.name, item.thin_description))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![("long".to_string(), false), ("short".to_string(), true),]
+    );
+    assert!(store.read("short").unwrap().summary.thin_description);
+    assert!(!store.read("long").unwrap().summary.thin_description);
+
+    // 没写 description 的技能回落正文首行（`# 起草文档` → `起草文档`，4 字）→ thin。
+    store
+        .save("bare", "---\nname: bare\n---\n\n# 起草文档\n\n正文\n")
+        .unwrap();
+    let bare = store.read("bare").unwrap();
+    assert_eq!(bare.summary.description, "起草文档");
+    assert!(bare.summary.thin_description);
+}

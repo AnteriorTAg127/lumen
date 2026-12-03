@@ -1421,6 +1421,80 @@ fn preset_schema() -> Value {
 /// 客户端在 `POST` / `PATCH` 里传这两个键会被忽略（请求 schema 里也没有它们），
 /// 它们只随「真正落库的套用」变化，`docs/API.md` 与
 /// `docs/features/agent-presets.md` 的「使用计数」小节是同一份说明。
+/// `SkillSummary`：`GET /api/skills` 的每项、`GET /api/skills/{name}` 的 `summary`，
+/// 以及 `skill list --json` 的同一份形状。
+///
+/// `thinDescription` 是 0.83.0 新增的派生布尔：**由服务端算好、永远下发**（不是客户端的
+/// 判断），口径是「description trim 后按字符数 < 12」。所以它是 `required`。
+fn skill_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": [
+            "name", "description", "thinDescription", "enabled",
+            "bytes", "updatedAt", "path", "warnings"
+        ],
+        "properties": {
+            "name": { "type": "string", "description": "技能名，也是目录名" },
+            "description": { "type": "string", "description": "一行说明；缺这段就由正文首行回落" },
+            "thinDescription": {
+                "type": "boolean",
+                "description": "description 去空白后按字符数 < 12（中文字按 1 个字符算，不按显示宽度）。\
+                    只是启发式：短描述的技能照样能用，只说明模型难判断什么时候该用它；\
+                    `GET /api/doctor` 的 skills.thin-description 汇总的就是这个布尔"
+            },
+            "enabled": { "type": "boolean", "description": "是否注入清单" },
+            "bytes": { "type": "integer", "description": "SKILL.md 字节数" },
+            "updatedAt": { "type": "string", "description": "文件 mtime（RFC3339 毫秒）；取不到时退回读取时刻" },
+            "path": { "type": "string", "description": "SKILL.md 的绝对路径（不是技能目录）" },
+            "warnings": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "解析期间的软问题（frontmatter 名不一致、enabled 值不认识等）"
+            }
+        }
+    })
+}
+
+/// `DraftSummary`：候选技能的列表项与详情头（详情只多一个 `body`）。
+///
+/// 与 [`skill_summary_schema`] 一样把 `thinDescription` 声明成 `required`：草稿允许空描述
+/// （半成品也值得先落下来），所以这个字段在草稿里几乎总是 `true`，它说的是「采纳前记得补
+/// 一句什么时候该用它」，不是「这份草稿坏了」。
+fn draft_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": [
+            "name", "description", "thinDescription", "proposedBy", "proposedAt",
+            "sourceSession", "bytes", "updatedAt", "ageDays", "bucket", "warnings"
+        ],
+        "properties": {
+            "name": { "type": "string", "description": "候选名（文件名），与技能名同规则" },
+            "description": { "type": "string", "description": "一行说明；**允许为空串**" },
+            "thinDescription": {
+                "type": "boolean",
+                "description": "与 SkillSummary.thinDescription 同一口径（trim 后 < 12 字符）；\
+                    空描述的草稿必然是 true"
+            },
+            "proposedBy": { "type": "string", "description": "谁提的：session:s_xxx / agent / api" },
+            "proposedAt": { "type": "string", "description": "提议时间（RFC3339）；frontmatter 坏了就退回 mtime" },
+            "sourceSession": { "type": ["string", "null"], "description": "来自哪个会话；没有就 null" },
+            "bytes": { "type": "integer", "description": "候选文件的字符数（含 frontmatter）" },
+            "updatedAt": { "type": "string", "description": "沉睡分档的权威时间（RFC3339）" },
+            "ageDays": { "type": "integer", "description": "updatedAt 距今天数（向下取整，未来时间算 0）" },
+            "bucket": {
+                "type": "string",
+                "enum": ["fresh", "stale", "sleeping"],
+                "description": "fresh < 7 天 ≤ stale < 30 天 ≤ sleeping"
+            },
+            "warnings": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "解析期间的软问题"
+            }
+        }
+    })
+}
+
 fn agent_preset_schema() -> Value {
     let mut schema = preset_schema();
     let map = schema
@@ -1495,6 +1569,30 @@ pub fn document() -> Value {
         ) {
             op["responses"]["409"] = json!({"description": "状态冲突"});
         }
+        // 技能列表：每项是 SkillSummary（含 0.83.0 的 `thinDescription`）。
+        // 列表本身不做分页（技能是本地磁盘上几十个文件，`?query=` 在服务端过滤）。
+        if method == "GET" && path == "/api/skills" {
+            op["responses"]["200"] = json!({
+                "description": "技能列表：{ items: [SkillSummary…], root }；items 按 name 升序，\
+                    `thinDescription` 由服务端算好（trim 后按字符数 < 12）。\
+                    ?enabledOnly=true 只留启用的，?query= 按名字或描述做小写子串过滤",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["items", "root"],
+                            "properties": {
+                                "items": {
+                                    "type": "array",
+                                    "items": { "$ref": "#/components/schemas/SkillSummary" }
+                                },
+                                "root": { "type": "string", "description": "技能根目录（<dataDir>/skills）" }
+                            }
+                        }
+                    }
+                }
+            });
+        }
         // 候选技能：模型只能「提」，采纳与丢弃只由人在页面/HTTP 触发。
         // 这里把五个接口的形状写清：`proposedBy` 缺省记 `api`，`overwrite` 缺省 false
         // （同名技能已存在时 409，指向 skill_write / /skills 页）。
@@ -1515,7 +1613,22 @@ pub fn document() -> Value {
                     }));
                     op["responses"]["200"] = json!({
                         "description": "候选列表：{ count, items: [DraftSummary…] }；count 是过滤后的条数；\
-                            items 按 proposedAt 降序、同名升序"
+                            items 按 proposedAt 降序、同名升序。每项带 thinDescription（空描述的草稿必然是 true）",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["count", "items"],
+                                    "properties": {
+                                        "count": { "type": "integer" },
+                                        "items": {
+                                            "type": "array",
+                                            "items": { "$ref": "#/components/schemas/DraftSummary" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     });
                 }
                 ("POST", "/purge") => {
@@ -1585,7 +1698,7 @@ pub fn document() -> Value {
                         }
                     });
                     op["responses"]["200"] = json!({
-                        "description": "DraftSummary（name/description/proposedBy/proposedAt/sourceSession/bytes/updatedAt/ageDays/bucket/warnings）；同名候选覆盖，同名真技能 409"
+                        "description": "DraftSummary（name/description/thinDescription/proposedBy/proposedAt/sourceSession/bytes/updatedAt/ageDays/bucket/warnings）；同名候选覆盖，同名真技能 409"
                     });
                     op["responses"]["409"] = json!({
                         "description": "同名技能已经存在：要改它用 PUT /api/skills/{name}（skill_write）"
@@ -2426,6 +2539,8 @@ pub fn document() -> Value {
             },
             "schemas": {
                 "AgentPreset": agent_preset_schema(),
+                "SkillSummary": skill_summary_schema(),
+                "DraftSummary": draft_summary_schema(),
                 "Error": {
                     "type": "object",
                     "required": ["error", "code", "detail"],

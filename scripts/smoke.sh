@@ -34,7 +34,20 @@ export LUMEN_STATS_FLUSH_SECS=1
 "$BIN" >"$DATA_DIR/server.log" 2>&1 &
 PID=$!
 cleanup() { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }
-trap cleanup EXIT
+# 收尾只认这一处 trap：远程插件仓库的两个 `python3 -m http.server`（7813/7814）与
+# doctor webhook 桩（7897）都是本脚本起的，必须一起收掉——之前的写法在脚本后段被
+# 第二个 `trap … EXIT` 覆盖，前者起的那两个 server 会活成孤儿继续占端口。
+kill_all() {
+  cleanup
+  local pid
+  for pid in "${HTTP_PID:-}" "${BAD_PID:-}"; do
+    [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+  done
+  # 桩的 pid 只能从端口反查（python 由函数体里内联脚本起，变量在子 shell 里）。
+  if declare -F kill_doctor_hook >/dev/null 2>&1; then kill_doctor_hook; fi
+  return 0
+}
+trap kill_all EXIT
 
 # 用同一个 DATA_DIR 重启实例：页面动作令牌落库之后，「没确认的」与「已裁决的」
 # 都必须跨进程保持原样——这是 0.75.0 唯一的行为变化，所以冒烟里真重启一次。
@@ -1503,7 +1516,6 @@ cp -r "$MKT_REPO" "$DATA_DIR/bad-repo"
 python3 -c "import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); [e.update(sha256='0'*64) for e in d['plugins'] if e['id']=='hello']; p.write_text(json.dumps(d))" "$DATA_DIR/bad-repo/index.json"
 python3 -m http.server "$BAD_PORT" --bind 127.0.0.1 --directory "$DATA_DIR/bad-repo" >"$DATA_DIR/http-bad.log" 2>&1 &
 BAD_PID=$!
-trap 'cleanup; kill "$HTTP_PID" "$BAD_PID" 2>/dev/null || true' EXIT
 sleep 1
 curl -fsS "${AUTH[@]}" "$BASE/plugins/market?repo=http://127.0.0.1:$REMOTE_PORT" | grep -q '"compatible":false' && ok "远程仓库索引可读取" || bad "远程索引读取失败"
 curl -fsS "${AUTH[@]}" -X POST "$BASE/plugins/market/install" -H 'content-type: application/json' -d "{\"repo\":\"http://127.0.0.1:$REMOTE_PORT\",\"id\":\"hello\"}" | grep -q '"id":"hello"' && ok "远程仓库安装成功" || bad "远程安装失败"
@@ -2611,7 +2623,7 @@ set +e
 MISS_STATUS=$?
 set -e
 check "$MISS_STATUS" "0" "doctor --fix --json 退出码 0（清单不属于退出码）"
-check "$(json 'd["checks"][0]["id"] == "data-dir" and len(d["checks"]) == 12' <"$MISS_DIR/fix.json")" "True" "--fix --json 的 stdout 仍是十二项报告（没被那行提示打断）"
+check "$(json 'd["checks"][0]["id"] == "data-dir" and len(d["checks"]) == 13' <"$MISS_DIR/fix.json")" "True" "--fix --json 的 stdout 仍是完整报告：十二项固定 + skills.thin-description（MISS_DIR 里 pdf/ocr/sheet 都没 description）"
 check "$(grep -c '缺失技能清单：已写入' "$MISS_DIR/fix.err")" "1" "--fix --json 把清单提示写到 stderr"
 check "$(grep -c 'exports/skills-missing.md' "$MISS_DIR/fix.err"):$(grep -c '2 个会话 · 3 个技能' "$MISS_DIR/fix.err")" "1:1" "stderr 那句点名文件与统计"
 check "$(test -f "$MISS_MD" && echo True || echo False)" "True" "--fix 建了 exports/skills-missing.md"
@@ -2720,7 +2732,6 @@ kill_doctor_hook() {
   if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; fi
   return 0
 }
-trap 'cleanup; kill_doctor_hook' EXIT
 for _ in $(seq 1 100); do
   ss -ltn 2>/dev/null | grep -q ":$HOOK_PORT " && break
   sleep 0.1
@@ -2892,6 +2903,31 @@ set -e
 check "$SKILL_BAD_NAME/$SKILL_MISSING" "2/1" \
   "CLI skill show：非法名退出码 2、不存在退出码 1（脚本能靠退出码分支）"
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/smoke-cli-skill" >/dev/null
+
+# ---- 0.83.0：描述太短是「被挑中却没读过」的头号原因，得能体检出来 ----
+# 派生布尔经 HTTP 透出、doctor 有一条 warn、写入侧只拦「空」不拦「短」。
+say "技能描述体检（thinDescription / skills.thin-description）"
+# 直接写文件造一个没有 description 的技能：store 会回落到正文首行（「正文」2 字）。
+mkdir -p "$DATA_DIR/skills/thin-smoke"
+printf '%s\n' '---' 'name: thin-smoke' '---' '' '正文' >"$DATA_DIR/skills/thin-smoke/SKILL.md"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills" | json 'next(i["thinDescription"] for i in d["items"] if i["name"] == "thin-smoke")')" \
+  "True" "GET /api/skills 每项带 thinDescription（空描述 → true）"
+# 两项各取一次 `/api/doctor`：`json` 把结果按 Python 字面量打出来（不是 JSON），不能回灌。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/doctor" | json 'next(c["level"] + "/" + str(c["fixable"]) for c in d["checks"] if c["id"] == "skills.thin-description")')" \
+  "warn/False" "doctor 有 skills.thin-description：warn 且 fixable:false（改描述是人的事）"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/doctor" | json 'any("lumen skill show" in c["remedy"] and "thin-smoke（2 字）" in c["detail"] for c in d["checks"] if c["id"] == "skills.thin-description")')" \
+  "True" "该条 remedy 指向 lumen skill show，detail 点名「thin-smoke（2 字）」"
+# 写入侧：空描述 200 + isError（工具调用的 HTTP 契约），短描述照写、只在 display 里标出来。
+BLANK=$(curl -sS "${AUTH[@]}" -X POST "$BASE/tools/skill_write/call" \
+  -H 'content-type: application/json' -d '{"arguments":{"name":"blank-smoke","description":"   ","body":"正文"}}')
+check "$(echo "$BLANK" | json 'd["isError"] is True and "技能描述不能为空" in d["content"]')" \
+  "True" "skill_write 空描述被拒，文案说清为什么拦"
+SHORT=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/tools/skill_write/call" \
+  -H 'content-type: application/json' -d '{"arguments":{"name":"short-smoke","description":"一二三四五六七八九十一","body":"正文"}}')
+check "$(echo "$SHORT" | json 'd["display"]["thin_description"] is True')" "True" \
+  "skill_write 11 字描述放行，display 里标 thin_description"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/short-smoke" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/thin-smoke" >/dev/null
 
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
 [[ "$FAIL" -eq 0 ]]

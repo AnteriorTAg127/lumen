@@ -13,7 +13,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use chrono::Utc;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use lumen_agent::AgentService;
@@ -833,4 +833,234 @@ async fn checklist_escapes_text_that_would_break_the_table() {
     // 表头 + 分隔行 + 一行数据：没有多出来的行。
     let table_lines = body.lines().filter(|line| line.starts_with('|')).count();
     assert_eq!(table_lines, 3, "{body}");
+}
+
+// ---------------------------------------------------------------------------
+// 技能描述体检：`skills.thin-description`（0.83.0）
+// ---------------------------------------------------------------------------
+//
+// 它**按需出现**：技能库为空时连行都不占，所以不在 `CHECK_IDS` 里；
+// 上限是 `Warn`，永远不升 `Fail`（见 doctor.rs 里那三条取舍）。
+
+/// 写一个描述可控的技能；`description` 为空时连 `description:` 行都不写
+/// （回落到正文首行 `正文`，2 个字 → 必然 thin）。
+fn write_skill_with(dir: &std::path::Path, name: &str, description: &str) {
+    let root = dir.join("skills").join(name);
+    std::fs::create_dir_all(&root).unwrap();
+    let document = if description.is_empty() {
+        format!("---\nname: {name}\n---\n\n正文\n")
+    } else {
+        format!("---\nname: {name}\ndescription: {description}\n---\n\n正文\n")
+    };
+    std::fs::write(root.join("SKILL.md"), document).unwrap();
+}
+
+#[tokio::test]
+async fn three_thin_descriptions_are_one_warn_that_names_them() {
+    let (dir, app, _store) = fixture().await;
+    write_skill_with(&dir.0, "draft-doc", "起草文档"); // 4 字
+    write_skill_with(&dir.0, "ocr", "把图片转成文字"); // 7 字
+    write_skill_with(&dir.0, "standup", ""); // 回落「正文」= 2 字
+    write_skill_with(&dir.0, "fine", "把会议记录整理成带负责人的待办清单"); // 17 字，不 thin
+
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "skills.thin-description");
+
+    assert_eq!(item["level"], "warn", "短描述只是警告，不阻断使用：{item}");
+    assert_eq!(
+        item["fixable"], false,
+        "改的是人写的描述，体检不代劳：{item}"
+    );
+    let detail = item["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("3 个技能的描述太短（< 12 字），模型难判断何时该用"),
+        "{detail}"
+    );
+    // 按字符数升序：standup（2 字）在前，然后 draft-doc（4）、ocr（7）。
+    assert!(
+        detail.contains("standup（2 字）、draft-doc（4 字）、ocr（7 字）"),
+        "detail 要按字符数升序给前 5 个：{detail}"
+    );
+    assert!(!detail.contains("fine"), "够长的技能不该被点名：{detail}");
+
+    let remedy = item["remedy"].as_str().unwrap_or_default();
+    assert!(
+        remedy.contains("lumen skill show"),
+        "remedy 要给现成命令：{remedy}"
+    );
+    assert!(
+        remedy.contains("docs/features/skills.md"),
+        "remedy 要指向写法说明：{remedy}"
+    );
+    assert!(
+        remedy.contains("不阻断"),
+        "要说清这只是警告，否则会被当成硬失败：{remedy}"
+    );
+
+    assert_eq!(item["facts"]["skills"], 4, "{item}");
+    assert_eq!(item["facts"]["thin"], 3, "{item}");
+    assert_eq!(item["facts"]["threshold"], 12, "{item}");
+    assert_eq!(item["facts"]["items"][0]["name"], "standup", "{item}");
+    assert_eq!(item["facts"]["items"][0]["chars"], 2, "{item}");
+
+    // 全绿那一项不带 remedy 的规矩在这里同样成立的反面：非 ok 才带。
+    assert!(
+        check(&body, "sessions.skill-missing")["remedy"].is_null(),
+        "别的项不该被带出 remedy"
+    );
+}
+
+#[tokio::test]
+async fn empty_skill_library_reports_no_thin_check_at_all() {
+    let (_dir, app, _store) = fixture().await;
+    let body = get(&app, "/api/doctor").await;
+
+    let ids: Vec<&str> = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, CHECK_IDS, "没有技能就没有诊断意义：不该多出第 13 项");
+    assert!(
+        !ids.contains(&"skills.thin-description"),
+        "空技能库不出现这一项"
+    );
+}
+
+#[tokio::test]
+async fn long_descriptions_turn_the_thin_check_green() {
+    let (dir, app, _store) = fixture().await;
+    write_skill_with(
+        &dir.0,
+        "standup",
+        "把每天的站会记录整理成带负责人的待办清单",
+    );
+    write_skill_with(&dir.0, "ocr", "把扫描件和图片里的文字转成可检索的纯文本");
+
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "skills.thin-description");
+    assert_eq!(item["level"], "ok", "{item}");
+    assert!(
+        item["detail"].as_str().unwrap().contains("描述都够长"),
+        "{item}"
+    );
+    assert!(item["remedy"].is_null(), "ok 的项不带 remedy：{item}");
+    assert_eq!(item["facts"]["thin"], 0, "{item}");
+}
+
+#[tokio::test]
+async fn many_thin_descriptions_stay_warn_and_never_fail() {
+    let (dir, app, _store) = fixture().await;
+    // 8 个短描述：远超 `sessions.skill-missing` 的 4 个 warn 上限。
+    for index in 0..8 {
+        // 字数故意做成长短不一，验证「字符数升序、同分名字升序」的排序。
+        let description = match index {
+            0 => "甲乙丙丁戊", // 5 字
+            1 => "甲乙丙丁戊", // 5 字，与上一个同分 → 按名字排
+            2 => "甲",         // 1 字
+            3 => "甲乙",       // 2 字
+            _ => "甲乙丙",     // 3 字
+        };
+        write_skill_with(&dir.0, &format!("thin-{index}"), description);
+    }
+
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "skills.thin-description");
+
+    // 与 `sessions.skill-missing` 的 1–4 / ≥5 分级**不同**：8 个短描述也还是 warn。
+    // 那边攒到 5 个是批量事故（整批导入丢了预设目录），这边攒到 8 条只是 8 段待补的
+    // 文案，报 fail 只会把收尾的「全绿」结论拖脏，却换不来额外动作。
+    assert_eq!(item["level"], "warn", "{item}");
+    assert_eq!(check(&body, "sessions.skill-missing")["level"], "ok");
+
+    let detail = item["detail"].as_str().unwrap();
+    assert!(detail.starts_with("8 个技能的描述太短"), "{detail}");
+    // 1 字、2 字、3 字…，只列前 5 个，其余用「还有 N 个」收尾。
+    assert!(detail.contains("thin-2（1 字）"), "{detail}");
+    assert!(
+        detail.contains("（还有 3 个）"),
+        "超过 5 个要收尾：{detail}"
+    );
+    assert_eq!(item["facts"]["thin"], 8, "{item}");
+    assert_eq!(
+        item["facts"]["items"].as_array().unwrap().len(),
+        5,
+        "facts 只带前 5 个：{item}"
+    );
+
+    let summary = &body["summary"];
+    let total = summary["ok"].as_u64().unwrap()
+        + summary["warn"].as_u64().unwrap()
+        + summary["fail"].as_u64().unwrap();
+    assert_eq!(
+        total,
+        body["checks"].as_array().unwrap().len() as u64,
+        "summary 三项之和 = checks 条数（第 13 项也算进来）"
+    );
+}
+
+/// 0.83.0：描述体检的两个出入口是同一个布尔。
+///
+/// `GET /api/skills` 的每项带 `thinDescription`（`GET /api/skills/{name}` 的 `summary`
+/// 复用它），`GET /api/skills/drafts` 的每项也带——草稿允许空描述，所以候选列表里
+/// 几乎全是 `true`，这个字段说的是「采纳前记得补一句什么时候该用它」。
+/// 断言只钉 HTTP 形状，口径由 store 的单测负责。
+#[tokio::test]
+async fn skill_lists_carry_thin_description() {
+    let (dir, app, _store) = fixture().await;
+
+    write_skill_with(&dir.0, "ocr", "识别图片里的文字");
+    write_skill_with(
+        &dir.0,
+        "release-notes",
+        "把本版本的变更整理成给用户看的发布说明",
+    );
+
+    // 候选目录手工铺一份：文件名即身份，frontmatter 只做提示（description 空 → 回落正文首行）。
+    let drafts = dir.0.join("skill-drafts");
+    std::fs::create_dir_all(&drafts).unwrap();
+    std::fs::write(
+        drafts.join("half-baked.md"),
+        "---\nname: half-baked\n---\n\n还没想好\n",
+    )
+    .unwrap();
+
+    let list = get(&app, "/api/skills").await;
+    let items = list["items"].as_array().expect("items 是数组");
+    assert_eq!(items.len(), 2, "{list}");
+    let find = |name: &str| {
+        items
+            .iter()
+            .find(|item| item["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("列表里没有 `{name}`：{list}"))
+    };
+    assert_eq!(find("ocr")["thinDescription"], json!(true), "{list}");
+    assert_eq!(
+        find("release-notes")["thinDescription"],
+        json!(false),
+        "{list}"
+    );
+
+    let detail = get(&app, "/api/skills/ocr").await;
+    assert_eq!(
+        detail["summary"]["thinDescription"],
+        json!(true),
+        "详情里的 summary 与列表同一份形状：{detail}"
+    );
+
+    let candidates = get(&app, "/api/skills/drafts").await;
+    let items = candidates["items"].as_array().expect("items 是数组");
+    assert_eq!(items.len(), 1, "{candidates}");
+    assert_eq!(items[0]["thinDescription"], json!(true), "{candidates}");
+    assert_eq!(
+        items[0]["description"], "还没想好",
+        "空 descrption 的草稿回落到正文首行：{candidates}"
+    );
+
+    // 同一个布尔驱动 doctor 的那一项：一个 thin、一个够长。
+    let body = get(&app, "/api/doctor").await;
+    let thin = check(&body, "skills.thin-description");
+    assert_eq!(thin["facts"]["thin"], json!(1), "{thin}");
+    assert_eq!(thin["level"], "warn", "{thin}");
 }
