@@ -399,8 +399,8 @@ async fn migration_v14_gives_old_rows_zero_and_null() {
     };
     assert_eq!(version, lumen_store::schema::SCHEMA_VERSION);
     assert_eq!(
-        version, 17,
-        "迁移目标是当前 head（v17 加了 skill_registry）"
+        version, 18,
+        "迁移目标是当前 head（v18 给 skill_usage_daily 加了 blocked 列）"
     );
 
     let preset = store.get_preset("pres_0123456789abcdef").await.unwrap();

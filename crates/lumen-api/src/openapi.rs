@@ -2443,7 +2443,8 @@ pub fn document() -> Value {
                     没有登记为 null）；gaps 是「被挑中却没读过」的复盘名单（gap>0，按 gap 降序、\
                     同 gap 时描述薄的在前、再按 skill 升序，最多 20 条），每条带 kind\
                     （newcomer/stale）与 thinDescription（描述是否短于 12 字符——这个缺口的\
-                    已知原因）；thinOnly=1 时 gaps 只含 thinDescription 为真的条目，\
+                    已知原因）；每行与 totals 另带 blocked（被白名单挡掉的次数，0.89.0；\
+                    白名单为空时恒 0，不进 unread 也不算被挑中）；thinOnly=1 时 gaps 只含 thinDescription 为真的条目，\
                     totals.gaps、totals.newcomers 与 totals.thinGaps 仍是全量计数\
                     （既不受分页影响，也不受 thinOnly 筛选影响）。0.86.0：gaps 可翻页——\
                     limit/offset 切的是同一份排好序的名单，matched 是该视图下的总条数、\
@@ -2468,7 +2469,7 @@ pub fn document() -> Value {
                                     "type": "array",
                                     "items": {
                                         "type": "object",
-                                        "required": ["skill", "picked", "searched", "read", "unread", "lastAt", "firstSeenAt"],
+                                        "required": ["skill", "picked", "searched", "read", "blocked", "unread", "lastAt", "firstSeenAt"],
                                         "properties": {
                                             "skill": {
                                                 "type": "string",
@@ -2485,6 +2486,14 @@ pub fn document() -> Value {
                                             "read": {
                                                 "type": "integer",
                                                 "description": "skill_read 成功读到正文的次数"
+                                            },
+                                            "blocked": {
+                                                "type": "integer",
+                                                "minimum": 0,
+                                                "description": "被白名单挡掉的次数（迁移 v18）：本该凭话题进 12 个槽位、\
+                                                    却因为会话/预设的白名单而不在候选清单里的次数。**白名单为空时恒 0**——\
+                                                    没有白名单就挡不掉任何东西，不凭空记数。它不参与 unread，\
+                                                    也不算被挑中：模型根本没看见那些名字"
                                             },
                                             "unread": {
                                                 "type": "integer",
@@ -2548,11 +2557,17 @@ pub fn document() -> Value {
                                 },
                                 "totals": {
                                     "type": "object",
-                                    "required": ["picked", "searched", "read", "skills", "gaps", "newcomers", "thinGaps"],
+                                    "required": ["picked", "searched", "read", "blocked", "skills", "gaps", "newcomers", "thinGaps"],
                                     "properties": {
                                         "picked": { "type": "integer" },
                                         "searched": { "type": "integer" },
                                         "read": { "type": "integer" },
+                                        "blocked": {
+                                            "type": "integer",
+                                            "minimum": 0,
+                                            "description": "被白名单挡掉的次数合计（各行 blocked 之和，与 items 来自同一次扫描）。\
+                                                白名单为空的轮次不贡献任何数字"
+                                        },
                                         "skills": {
                                             "type": "integer",
                                             "description": "窗口里出现过的不同技能数（items.length）"

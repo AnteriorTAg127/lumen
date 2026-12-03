@@ -461,28 +461,63 @@ async fn render_skills(
 ) -> String {
     let store = SkillStore::new(config.data_dir.join("skills"));
     let index = lumen_store::shared_index(store.root());
-    let picked = {
+    let (rows, total, blocked) = {
         let mut guard = index.lock().unwrap_or_else(|poison| poison.into_inner());
-        match guard.pick(&store, query, SKILL_SLOTS, allowed) {
+        let (rows, total) = match guard.pick(&store, query, SKILL_SLOTS, allowed) {
             Ok(picked) => picked,
             // 技能库读不出来不该让整轮对话失败：跳过这一小节即可。
             Err(_) => return String::new(),
-        }
+        };
+        // 被白名单挡掉的那些（0.89.0）。`pick` 是**带**白名单挑的，被挡掉的名字
+        // 在它的结果里根本不存在，所以只能再问一次「不带白名单时会挑谁」，取差集：
+        // 落在白名单里的已经记成 `Picked`，剩下的才是被挡掉的。
+        //
+        // 两件事必须同时成立：
+        // 1. 白名单为空 = 不限（`session_skills` 对空数组也返回 `None`）：没有「挡掉」
+        //    这种状态，一个都不记——否则 `blocked` 会退化成「这一轮挑了几个」的同义词，
+        //    而且与「白名单是不是紧得过分」这个用途彻底无关；
+        // 2. 结果截到「还空着的槽位」（`SKILL_SLOTS - 已挑中个数`）：槽位一共 12 个，
+        //    被挡掉的技能原本只占空位。不截这一刀的话，白名单里那 3 个技能若排在 12 名
+        //    之外，`blocked(12) + picked(3) = 15` 就超过槽位数了——那不是「这一轮被挡掉
+        //    几个」，而是把整份名单重数了一遍。
+        let blocked: Vec<String> = match allowed {
+            Some(names) if !names.is_empty() => {
+                let slots_left = SKILL_SLOTS.saturating_sub(rows.len());
+                match guard.pick(&store, query, SKILL_SLOTS, None) {
+                    Ok((free, _)) => free
+                        .iter()
+                        .filter(|row| !names.iter().any(|name| name == &row.name))
+                        .take(slots_left)
+                        .map(|row| row.name.clone())
+                        .collect(),
+                    // 第二次索引读失败就干脆不记：宁可少一列，也不要记半份。
+                    Err(_) => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        (rows, total, blocked)
     };
-    let (rows, total) = picked;
     if rows.is_empty() {
         return String::new();
     }
     // 台账：这一轮模型**有机会**看到这些技能（被写进 `<runtime_state>`）。
     // 记在这里而不是记在「模型读了」上：两者回答不同问题，`read` 由 skill_read 记。
     let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
-    let bumped: Vec<(&str, SkillUsageKind)> = names
+    let mut bumped: Vec<(&str, SkillUsageKind)> = names
         .iter()
         .map(|name| (*name, SkillUsageKind::Picked))
         .collect();
+    // `blocked` 与 `picked` 同一批、一次写入：分两次写会留下「picked 写了、blocked 没写」
+    // 的半截台账，而这两列本来描述的是同一次挑技能。
+    bumped.extend(
+        blocked
+            .iter()
+            .map(|name| (name.as_str(), SkillUsageKind::Blocked)),
+    );
     if let Err(err) = db.bump_skill_usage(&bumped).await {
         // 旁路观测失败不能影响提示词：少了这一条计数比少了一段技能清单轻得多。
-        tracing::warn!(error = %err, "技能使用台账写入失败（picked）");
+        tracing::warn!(error = %err, "技能使用台账写入失败（picked/blocked）");
     }
     // 首见：同一批名字，只在这里写。技能的「第一次被看见」就是它第一次进候选清单——
     // 写在 skill_search 里会把首见提前到「第一次被搜到」，那不代表它进过上下文；
@@ -766,6 +801,91 @@ mod tests {
         let alpha_at = state.find("- alpha：").expect("不限时列出 alpha");
         let zeta_at = state.find("- zeta：").expect("不限时列出 zeta");
         assert!(alpha_at < zeta_at, "仍按 name 升序：{state}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 0.89.0：能被话题挑中、却被白名单挡在 12 个槽位之外的技能，记 `Blocked`。
+    ///
+    /// 16 个技能、白名单只留 3 个：`pick` 带白名单挑，所以那 3 个全进（`total = 3`），
+    /// 而「不带白名单时会被挑中的 12 个」里落在外面的那些就是被挡掉的。断言三件事：
+    ///
+    /// 1. `blocked > 0`——真有东西被挡了，不是恒 0 的装饰列；
+    /// 2. 被挡掉的名字**不在**返回的提示词里（记了台账不等于给了模型看）；
+    /// 3. `blocked + picked <= 12`：槽位一共 12 个，两列描述的是同一批槽位的去向。
+    #[tokio::test]
+    async fn blocked_counts_skills_the_allowlist_filters_out() {
+        let dir = std::env::temp_dir().join(format!("lumen-agent-blocked-{}", ids::new_id()));
+        let config = AppConfig::resolve(Some(dir.clone()), None).expect("配置");
+        let store = Store::open(config.db_path()).expect("库");
+        let skills = SkillStore::new(config.data_dir.join("skills"));
+        for index in 0..16 {
+            let name = format!("skill-{index:02}");
+            skills
+                .save(
+                    &name,
+                    &format!("---\ndescription: 第 {index} 个技能\n---\n正文"),
+                )
+                .expect("写技能");
+        }
+
+        let allow = vec![
+            "skill-00".to_string(),
+            "skill-01".to_string(),
+            "skill-02".to_string(),
+        ];
+        let mut session = Session::new("白名单会话");
+        session.meta = json!({ "skills": allow });
+        let session = store.create_session(session).await.expect("会话");
+        let settings = AppSettings::default();
+        let state = build_turn_state(&store, &config, &session, &settings).await;
+
+        for name in ["skill-00", "skill-01", "skill-02"] {
+            assert!(
+                state.contains(&format!("- {name}：")),
+                "白名单内的该出现：{state}"
+            );
+        }
+
+        let summary = store.skill_usage_filtered(7, false).await.expect("读台账");
+        let picked: i64 = summary.items.iter().map(|item| item.picked).sum();
+        let blocked: i64 = summary.items.iter().map(|item| item.blocked).sum();
+        assert!(blocked > 0, "16 个里只留 3 个白名单，必然有技能被挡掉");
+        assert_eq!(picked, 3, "白名单内 3 个全被挑中");
+        assert!(
+            blocked + picked <= SKILL_SLOTS as i64,
+            "挡掉 + 挑中不能超过 12 个槽位：blocked={blocked} picked={picked}"
+        );
+        assert_eq!(summary.totals.blocked, blocked, "totals 与各行之和一致");
+
+        // 记了台账 ≠ 给了模型看：被挡掉的名字一个都不该出现在这段提示词里。
+        let blocked_names: Vec<&str> = summary
+            .items
+            .iter()
+            .filter(|item| item.blocked > 0)
+            .map(|item| item.skill.as_str())
+            .collect();
+        assert!(!blocked_names.is_empty(), "至少要有一个被挡掉的名字可查");
+        for name in blocked_names {
+            assert!(
+                !state.contains(&format!("- {name}：")),
+                "被挡掉的 {name} 不该出现在提示词里：{state}"
+            );
+        }
+
+        // 白名单为空 = 不限：这一轮没有任何东西被挡，`blocked` 不该凭空长出来。
+        let mut open = session.clone();
+        open.meta = json!({ "skills": [] });
+        let open = store.update_session(open).await.expect("改 meta");
+        let _ = build_turn_state(&store, &config, &open, &settings).await;
+        let after = store
+            .skill_usage_filtered(7, false)
+            .await
+            .expect("再读台账");
+        assert_eq!(
+            after.totals.blocked, blocked,
+            "白名单为空时不再新增 blocked（数字停在上一轮的值）"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -10,6 +10,7 @@
 //! | [`SkillUsageKind::Picked`] | 这一轮把技能写进 `<runtime_state>` 的候选 | 模型**有机会**看到它吗 |
 //! | [`SkillUsageKind::Searched`] | `skill_search` 的命中结果里出现它 | 模型主动找过、并且找到了吗 |
 //! | [`SkillUsageKind::Read`] | `skill_read` 成功返回正文 | 正文**真的**进了上下文吗 |
+//! | [`SkillUsageKind::Blocked`] | 能被话题挑中、却被白名单挡在候选清单之外 | 白名单是不是紧得过分 |
 //!
 //! 三者是漏斗不是重复：被挑中但没读 = 「模型没觉得需要」；搜到但没读 = 「看了摘要就
 //! 够」；读了 = 真正用上。按天聚合而不是逐次打点，是因为这张表只服务「最近 N 天的
@@ -186,15 +187,21 @@ pub enum SkillUsageKind {
     Searched,
     /// 被 `skill_read` 真正读过。
     Read,
+    /// 本该凭话题进候选清单、却被白名单挡掉（0.89.0）。
+    ///
+    /// 它**不算**被挑中：模型根本没看见这些名字，记进 `picked` 会把「没读过」的
+    /// 缺口算到白名单头上。单独一列才能回答「这轮白名单卡掉了几个」。
+    Blocked,
 }
 
 impl SkillUsageKind {
-    /// 这一种 kind 对应 `(picked, searched, read)` 的增量：一次只加一列。
-    fn counts(self) -> (i64, i64, i64) {
+    /// 这一种 kind 对应 `(picked, searched, read, blocked)` 的增量：一次只加一列。
+    fn counts(self) -> (i64, i64, i64, i64) {
         match self {
-            Self::Picked => (1, 0, 0),
-            Self::Searched => (0, 1, 0),
-            Self::Read => (0, 0, 1),
+            Self::Picked => (1, 0, 0, 0),
+            Self::Searched => (0, 1, 0, 0),
+            Self::Read => (0, 0, 1, 0),
+            Self::Blocked => (0, 0, 0, 1),
         }
     }
 }
@@ -207,6 +214,10 @@ pub struct SkillUsageRow {
     pub picked: i64,
     pub searched: i64,
     pub read: i64,
+    /// 窗口里被白名单挡掉的次数（0.89.0，迁移 v18）：能被话题挑中、却没进清单。
+    ///
+    /// 它**不参与** `unread`：被挡掉的技能模型根本没看见，不该算成「挑中没读」。
+    pub blocked: i64,
     /// 派生列：`picked - read`，负数按 0 算。
     ///
     /// 语义是「被挑中、但正文一次都没被取过」的次数。它不进库：任何一天的行数都可能
@@ -253,6 +264,8 @@ pub struct SkillUsageTotals {
     pub picked: i64,
     pub searched: i64,
     pub read: i64,
+    /// 窗口里被白名单挡掉的次数合计（全量，与 `items` 同一次扫描算出）。
+    pub blocked: i64,
     /// 窗口里出现过的不同技能数（不是行数）。
     pub skills: i64,
     /// `unread > 0` 的技能总数（**不受** [`SKILL_USAGE_GAPS_MAX`] 截断影响）。
@@ -302,12 +315,13 @@ pub struct SkillUsagePage {
 }
 
 const UPSERT: &str = r#"
-INSERT INTO skill_usage_daily(day, skill, picked, searched, read, last_at)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+INSERT INTO skill_usage_daily(day, skill, picked, searched, read, blocked, last_at)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
 ON CONFLICT(day, skill) DO UPDATE SET
     picked   = picked + excluded.picked,
     searched = searched + excluded.searched,
     read     = read + excluded.read,
+    blocked  = blocked + excluded.blocked,
     last_at  = excluded.last_at
 "#;
 
@@ -316,6 +330,7 @@ SELECT skill,
        COALESCE(SUM(picked), 0)   AS picked,
        COALESCE(SUM(searched), 0) AS searched,
        COALESCE(SUM(read), 0)     AS read,
+       COALESCE(SUM(blocked), 0)  AS blocked,
        MAX(last_at)               AS last_at
 FROM skill_usage_daily
 WHERE day >= ?1
@@ -353,6 +368,7 @@ fn row_to_usage(row: &Row<'_>) -> rusqlite::Result<SkillUsageRow> {
         picked,
         searched: row.get("searched")?,
         read,
+        blocked: row.get("blocked")?,
         unread: unread_of(picked, read),
         last_at: row.get("last_at")?,
         // 首见不在台账里，聚合完再回查一次 `skill_registry` 补上。
@@ -515,9 +531,11 @@ impl Store {
             {
                 let mut stmt = tx.prepare_cached(UPSERT).map_err(db_err)?;
                 for (skill, kind) in &rows {
-                    let (picked, searched, read) = kind.counts();
-                    stmt.execute(params![&day, skill, picked, searched, read, &last_at])
-                        .map_err(db_err)?;
+                    let (picked, searched, read, blocked) = kind.counts();
+                    stmt.execute(params![
+                        &day, skill, picked, searched, read, blocked, &last_at
+                    ])
+                    .map_err(db_err)?;
                 }
             }
             tx.commit().map_err(db_err)?;
@@ -654,6 +672,7 @@ impl Store {
                 picked: items.iter().map(|item| item.picked).sum(),
                 searched: items.iter().map(|item| item.searched).sum(),
                 read: items.iter().map(|item| item.read).sum(),
+                blocked: items.iter().map(|item| item.blocked).sum(),
                 skills: items.len() as i64,
                 gaps: gap_count,
                 newcomers,
@@ -713,6 +732,7 @@ mod tests {
             picked,
             searched: 0,
             read,
+            blocked: 0,
             unread: unread_of(picked, read),
             last_at: "2026-01-01T00:00:00.000Z".to_string(),
             first_seen_at: None,
@@ -1123,5 +1143,85 @@ mod tests {
             "这一页就是同一份排序的第 8–11 条"
         );
         assert!(page.has_more, "23 条里翻到第 12 条，后面还有");
+    }
+
+    // ---- 0.89.0：被白名单挡掉的那一列（迁移 v18） ----
+    //
+    // 三个用例都建真库、走真 SQL：这列的风险全在 `ON CONFLICT DO UPDATE` 的写法上
+    // （写成覆盖就把这一天的早先计数抹了），纯函数测不出来。
+
+    /// 同一天两次 `Blocked` → 2；再补一次 `Picked` → `picked = 1`、`blocked = 2`。
+    /// 两列各加各的，谁也不覆盖谁——这正是「逐列累加」要钉住的地方。
+    #[tokio::test]
+    async fn blocked_is_summed_not_replaced() {
+        let dir = TempDir::new();
+        let store = dir.store();
+        store
+            .bump_skill_usage(&[("wall", SkillUsageKind::Blocked)])
+            .await
+            .expect("第一次 blocked");
+        store
+            .bump_skill_usage(&[("wall", SkillUsageKind::Blocked)])
+            .await
+            .expect("第二次 blocked");
+        store
+            .bump_skill_usage(&[("wall", SkillUsageKind::Picked)])
+            .await
+            .expect("再记一次 picked");
+
+        let summary = store.skill_usage_filtered(7, false).await.expect("读台账");
+        let row = summary
+            .items
+            .iter()
+            .find(|item| item.skill == "wall")
+            .expect("wall 这一行该在");
+        assert_eq!(row.blocked, 2, "两次 blocked 累加成 2，不是覆盖成 1");
+        assert_eq!(row.picked, 1, "picked 自己累加，不被 blocked 覆盖");
+        assert_eq!(row.searched, 0);
+        assert_eq!(row.read, 0);
+        assert_eq!(row.unread, 1, "unread 只看 picked-read，blocked 不参与");
+        assert_eq!(summary.totals.blocked, 2, "totals.blocked 是各行之和");
+        assert_eq!(summary.totals.picked, 1);
+    }
+
+    /// 只有 `blocked`、`picked` / `read` 为 0 → 复盘名单是空的。
+    /// 「被挡掉」和「挑中没读」是两件事：前者模型连名字都没看见。
+    #[tokio::test]
+    async fn blocked_does_not_change_gaps() {
+        let dir = TempDir::new();
+        let store = dir.store();
+        for _ in 0..5 {
+            store
+                .bump_skill_usage(&[("shut-out", SkillUsageKind::Blocked)])
+                .await
+                .expect("写 blocked");
+        }
+
+        let summary = store.skill_usage_filtered(7, false).await.expect("读台账");
+        assert_eq!(summary.items.len(), 1, "台账里确实有一行");
+        assert_eq!(summary.items[0].blocked, 5);
+        assert_eq!(summary.items[0].unread, 0, "picked/read 都是 0 → 没有缺口");
+        assert!(summary.gaps.is_empty(), "blocked 不进复盘名单");
+        assert_eq!(summary.totals.gaps, 0);
+        assert_eq!(summary.totals.newcomers, 0);
+        assert_eq!(summary.totals.blocked, 5, "但 totals 照样数它");
+    }
+
+    /// 迁移 v18 之后老口径照旧：同一天两次 `Picked` 还是 2。
+    #[tokio::test]
+    async fn upsert_still_accumulates_after_v18() {
+        let dir = TempDir::new();
+        let store = dir.store();
+        for _ in 0..2 {
+            store
+                .bump_skill_usage(&[("counted", SkillUsageKind::Picked)])
+                .await
+                .expect("写 picked");
+        }
+
+        let summary = store.skill_usage_filtered(7, false).await.expect("读台账");
+        let row = &summary.items[0];
+        assert_eq!(row.picked, 2, "两次 picked 累加成 2");
+        assert_eq!(row.blocked, 0, "没写 blocked 就是 0（DEFAULT 也在起作用）");
     }
 }

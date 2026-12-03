@@ -624,11 +624,16 @@ fn openapi_documents_skill_usage() {
             "picked",
             "searched",
             "read",
+            "blocked",
             "unread",
             "lastAt",
             "firstSeenAt"
         ])
     );
+    // 0.89.0：被白名单挡掉的次数。整数、minimum 0，且 required——服务端永远下发，
+    // 客户端不用按「缺字段 = 老服务端」分叉。
+    assert_eq!(row["properties"]["blocked"]["type"], "integer");
+    assert_eq!(row["properties"]["blocked"]["minimum"], 0);
     assert_eq!(row["properties"]["unread"]["type"], "integer");
     assert_eq!(row["properties"]["unread"]["minimum"], 0);
     // 首见是「字符串或 null」：老库升级上来的技能没有登记，必须允许 null。
@@ -667,12 +672,15 @@ fn openapi_documents_skill_usage() {
             "picked",
             "searched",
             "read",
+            "blocked",
             "skills",
             "gaps",
             "newcomers",
             "thinGaps"
         ])
     );
+    assert_eq!(totals["properties"]["blocked"]["type"], "integer");
+    assert_eq!(totals["properties"]["blocked"]["minimum"], 0);
     assert_eq!(totals["properties"]["gaps"]["type"], "integer");
     // 全量计数：可以大于 gaps 数组条数（数组最多 20 条）。
     assert_eq!(totals["properties"]["newcomers"]["type"], "integer");

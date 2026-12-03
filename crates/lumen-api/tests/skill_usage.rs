@@ -229,6 +229,64 @@ async fn read_as_many_as_picked_is_not_a_gap() {
     assert_eq!(body["totals"]["gaps"], json!(0), "{body}");
 }
 
+/// ②′ 0.89.0：被白名单挡掉的次数透到 `items[].blocked` 与 `totals.blocked`，
+/// 且**不影响** `unread` / `gaps`（被挡掉的技能模型根本没看见，不算「挑中没读」）。
+#[tokio::test]
+async fn usage_carries_blocked() {
+    let (_dir, app, store) = fixture().await;
+    store
+        .bump_skill_usage(&[
+            ("shut-out", SkillUsageKind::Blocked),
+            ("shut-out", SkillUsageKind::Blocked),
+            ("in-list", SkillUsageKind::Picked),
+        ])
+        .await
+        .unwrap();
+
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 每行都带 blocked：两行一起看，一真一零。
+    let items = body["items"].as_array().expect("items 该是数组");
+    let shut_out = items
+        .iter()
+        .find(|item| item["skill"] == json!("shut-out"))
+        .expect("shut-out 这一行该在");
+    assert_eq!(shut_out["blocked"], json!(2), "{body}");
+    assert_eq!(shut_out["picked"], json!(0), "{body}");
+    assert_eq!(shut_out["unread"], json!(0), "blocked 不进 unread：{body}");
+    let in_list = items
+        .iter()
+        .find(|item| item["skill"] == json!("in-list"))
+        .expect("in-list 这一行该在");
+    assert_eq!(in_list["blocked"], json!(0), "{body}");
+    // totals 是各行之和，与 items 同一次扫描。
+    assert_eq!(body["totals"]["blocked"], json!(2), "{body}");
+    assert_eq!(body["totals"]["picked"], json!(1), "{body}");
+    // 复盘名单只认 picked/read：`blocked` 再大也不制造缺口——名单里只有 `in-list`
+    // 那一条（挑中 1 读 0），`shut-out` 虽然被挡了 2 次也不进来。
+    assert_eq!(
+        body["gaps"],
+        json!([{
+            "skill": "in-list",
+            "picked": 1,
+            "read": 0,
+            "gap": 1,
+            "kind": "newcomer",
+            "thinDescription": false,
+        }]),
+        "{body}"
+    );
+    assert_eq!(body["totals"]["gaps"], json!(1), "{body}");
+    assert!(
+        !body["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|gap| gap["skill"] == json!("shut-out")),
+        "被挡掉的技能不该进 gaps：{body}"
+    );
+}
+
 /// ③ `read > picked`（只可能来自被直改的库）→ `unread` 取 0，且不进 gaps。
 ///
 /// 不做负数：负的「未读次数」既没法渲染，也会把 `totals.gaps` 和别的技能的缺口混着算。
@@ -343,7 +401,7 @@ async fn empty_ledger_has_expected_shape() {
     assert_eq!(body["gaps"], json!([]), "{body}");
     assert_eq!(
         body["totals"],
-        json!({ "picked": 0, "searched": 0, "read": 0, "skills": 0, "gaps": 0, "newcomers": 0, "thinGaps": 0 }),
+        json!({ "picked": 0, "searched": 0, "read": 0, "blocked": 0, "skills": 0, "gaps": 0, "newcomers": 0, "thinGaps": 0 }),
         "{body}"
     );
 }
@@ -374,14 +432,15 @@ async fn bump_counts_each_kind() {
     assert_eq!(items[0]["read"], json!(2), "{body}");
     // picked == read：读了，不算缺口。
     assert_eq!(items[0]["unread"], json!(0), "{body}");
-    // 七键齐全，一个不多一个不少：前端按固定列渲染。
+    // 八键齐全，一个不多一个不少：前端按固定列渲染（blocked 是 0.89.0 加的）。
     let keys: Vec<&String> = items[0].as_object().unwrap().keys().collect();
-    assert_eq!(keys.len(), 7, "{body}");
+    assert_eq!(keys.len(), 8, "{body}");
     for key in [
         "skill",
         "picked",
         "searched",
         "read",
+        "blocked",
         "unread",
         "lastAt",
         "firstSeenAt",
@@ -398,7 +457,7 @@ async fn bump_counts_each_kind() {
     assert!(last_at.ends_with('Z'), "lastAt 应是 UTC：{last_at}");
     assert_eq!(
         body["totals"],
-        json!({ "picked": 2, "searched": 2, "read": 2, "skills": 1, "gaps": 0, "newcomers": 0, "thinGaps": 0 }),
+        json!({ "picked": 2, "searched": 2, "read": 2, "blocked": 0, "skills": 1, "gaps": 0, "newcomers": 0, "thinGaps": 0 }),
         "{body}"
     );
     assert_eq!(body["gaps"], json!([]), "{body}");
@@ -464,7 +523,7 @@ async fn days_one_only_sees_today() {
     assert_eq!(names, vec!["today-skill"], "{one}");
     assert_eq!(
         one["totals"],
-        json!({ "picked": 0, "searched": 0, "read": 1, "skills": 1, "gaps": 0, "newcomers": 0, "thinGaps": 0 }),
+        json!({ "picked": 0, "searched": 0, "read": 1, "blocked": 0, "skills": 1, "gaps": 0, "newcomers": 0, "thinGaps": 0 }),
         "{one}"
     );
 
@@ -481,7 +540,7 @@ async fn days_one_only_sees_today() {
     assert_eq!(names, vec!["old-skill", "today-skill"], "{week}");
     assert_eq!(
         week["totals"],
-        json!({ "picked": 9, "searched": 9, "read": 10, "skills": 2, "gaps": 0, "newcomers": 0, "thinGaps": 0 }),
+        json!({ "picked": 9, "searched": 9, "read": 10, "blocked": 0, "skills": 2, "gaps": 0, "newcomers": 0, "thinGaps": 0 }),
         "{week}"
     );
 }
