@@ -1,7 +1,7 @@
 # 已知缺口与「故意没做」的边界
 
 > 这份清单是给「要不要现在就补」用的，不是待办列表的装饰。每条都写清**现在是什么样、为什么这样、要补的话动哪里**。
-> 最近更新：0.76.0（`v0.76.0-m53`）。历史逐条对账见 [审计表](../audit-user-requests.md)。
+> 最近更新：0.78.0（`v0.78.0-o55`）。历史逐条对账见 [审计表](../audit-user-requests.md)。
 
 ## 一、插件与钩子
 
@@ -58,10 +58,10 @@
 
 | 层 | 现状 |
 | --- | --- |
-| Rust 单元/集成 | `cargo test --workspace` **878 passed**（0.76.0） |
-| API 冒烟 | `scripts/smoke.sh` **526 项**，跑真实二进制（debug 或 release） |
-| 浏览器 e2e | `scripts/e2e-web.sh` **523 项 / 46 页**，headless Chromium 走 CDP |
-| 未覆盖 | Windows 只有交叉编译 + `clippy --all-targets` 验证，没有真机跑测；窄屏覆盖 `/plugins`、`/skills`、`/models`、`/collab`、`/settings`、`/traces`、`/audit`、`/knowledge`（390×844），其余页面只按桌面宽度断言 |
+| Rust 单元/集成 | `cargo test --workspace` **915 passed**（0.78.0） |
+| API 冒烟 | `scripts/smoke.sh` **541 项**，跑真实二进制（debug 或 release） |
+| 浏览器 e2e | `scripts/e2e-web.sh` **605 项 / 49 页**，headless Chromium 走 CDP |
+| 未覆盖 | Windows 的**运行期**（独占锁、WAL、路径拼接）仍没有真机跑测——`scripts/verify-windows.ps1` 已写好六节 16 项，缺的只是一台机器；窄屏覆盖 `/plugins`、`/skills`（含候选分档）、`/models`、`/collab`、`/settings`、`/traces`、`/audit`、`/knowledge`（390×844），其余页面只按桌面宽度断言 |
 
 ## 七、插件日志与体检（0.59–0.60 新增能力的边界）
 

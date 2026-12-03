@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.77.0-n54`，`cargo test --workspace` 902 passed、smoke 535 项、e2e 556 项（48 页），
+版本基线：`v0.78.0-o55`，`cargo test --workspace` 915 passed、smoke 541 项、e2e 605 项（49 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -833,3 +833,29 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 
 **这一轮没有解决的**：候选没有任何「淘汰」机制（垃圾候选会一直躺在 200 个上限里，直到人手动丢弃）；
 `skill_search` 的中文命中只看字面，没做同义/拼音；Windows 真机跑测仍缺一台机器。
+
+## 五十、0.78.0 的复核（候选技能沉睡分档 + 批量清理 + 真机校验脚本）
+
+这一版只做一件事：**让「候选技能」不靠人整天盯着**。0.77.0 把采纳权交给了人，代价是候选会堆；`MAX_DRAFTS=200` 一到，新草稿就写不进去，而人并不知道哪几条该清。
+
+| 需求（追溯） | 这版怎么落的 |
+| --- | --- |
+| 候选无淘汰机制（0.77.0 遗留） | 按 `updatedAt` 分三档：`fresh`（<7 天）/ `stale`（7–29 天）/ `sleeping`（≥30 天）；`GET /api/skills/drafts?bucket=` 过滤，非法值 400 |
+| 清理要人点，模型不能删别人的草稿 | `POST /api/skills/drafts/purge` 只由 HTTP 暴露，**没有对应工具**；支持 `dryRun` 先算 `matched` 再真删，`names` 最多 200 |
+| 终端里也要能看（与 `/skills` 同源） | `lumen skill drafts [--bucket fresh\|stale\|sleeping] [--json]`，只读、退出码 0/1/2 |
+| Windows 只有交叉编译 | `scripts/verify-windows.ps1`（六节 16 项：`--version`、`doctor --json`、health、**第二实例退出码 3**、硬杀后接管 + WAL 里会话还在、技能/候选读写、`lumen skill` 读同一份目录、`doctor` 形状），默认临时目录自建自删 |
+
+**分档只看「多久没动」，不看「什么时候提的」**：刚改过的草稿是活的，哪怕 40 天前提；提完没再碰的，30 天后就该清。这条选择写进了 `crates/lumen-store/src/skills.rs:452-492` 的注释与 `docs/features/skills.md`，并用一个单测钉住（`updated-at` 覆盖 `proposed-at`）。
+
+**清理动作的两个边界**：①`olderThanDays` 必须显式给 1–3650 的整数，缺省不补默认值——删数据的接口不该有「忘了传就删 30 天」这种惊喜；②单个删失败只 `warn` 并继续，`deleted` 如实报少一条（`PurgeReport.matched` 与 `deleted` 分开就是为了这个）。
+
+**顺带修的两处工具链问题**：
+1. `scripts/e2e-web.sh` 以前固定拼参数、不转发 `"$@"`，于是「只跑一组」只能绕开脚本直接调 node——那也绕开了播种与收尾断言。现在额外参数原样透传（`scripts/e2e-web.sh:815`），`--only skills-drafts` 这类用法走脚本也能生效。
+2. `lumen skill drafts` 的两条 smoke 断言第一次写在了**清理之后**，夹具已被删掉，自然红；同时「这一档只有 1 条」的断言会被无关夹具的增减弄红。改成「放在清理之前 + 断言都在 fresh 档且包含自己那条」。
+
+**数字**：`cargo test --workspace` **915 passed**（902 → +13）、release smoke **541/541**（+6：4 项分档与清理 + 2 项 CLI）、release e2e **605/605 @ 49 页**（+49：候选分档组 33 + 原候选组扩 14 + 窄屏 6 的净增）、openapi **239 ops / 194 paths**、clippy `-D warnings`（含 `--all-targets`）/fmt/tsc/build 全绿；release 47,731,256 B；7787 = 0.78.0；`target` 峰值 62 G → 回收后 17 G。
+
+**这版没解决的**：
+1. `skill_search` 的中文仍是字面匹配（没有同义词、没有拼音、没有分词）——真正的检索要等一个倒排索引，而技能库现在还在几百条量级。
+2. 批量清理只按「天数」，不按「提议者/来源会话」；想按谁提的清，得再加一个维度（存储侧只是多一个 where）。
+3. Windows 真机校验**脚本有了、机器还没有**——这一步只能由人插一台 Windows 跑 `.\scripts\verify-windows.ps1 -Exe .\lumen.exe`。
