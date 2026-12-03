@@ -2272,7 +2272,59 @@ curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/drafts/smoke-taken" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/smoke-taken" >/dev/null
 
 check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/skills/drafts" -H 'content-type: application/json' -d '{"name":"Bad-Name","body":"x"}')" "400" "非法候选名被拒"
+
+# 沉睡分档与批量清理：分档看 `updatedAt`（多久没动），不看 `proposedAt`；
+# 清理只由人触发，模型没有 purge 工具。四项覆盖「bucket 过滤 → 非法 bucket 400 →
+# purge dryRun 只算不删 → purge 真删」，名字带时间戳避免和别的段撞车。
+DRAFT_STAMP=$(date +%s)
+DRAFT_OLD="smoke-old-$DRAFT_STAMP"
+DRAFT_FRESH="smoke-fresh-$DRAFT_STAMP"
+for draft_name in "$DRAFT_OLD" "$DRAFT_FRESH"; do
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/skills/drafts" -H 'content-type: application/json' \
+    -d "{\"name\":\"$draft_name\",\"description\":\"分档候选\",\"body\":\"正文\",\"proposedBy\":\"session:smoke\"}" >/dev/null
+done
+# 把老候选的 updated-at 改成 45 天前：frontmatter 是扁平 key: value 文本，直接改行即可。
+python3 - "$DATA_DIR/skill-drafts/$DRAFT_OLD.md" <<'BACKDATE'
+import datetime, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+stamp = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=45)).strftime(
+    "%Y-%m-%dT%H:%M:%S.000Z"
+)
+lines = path.read_text(encoding="utf-8").splitlines()
+out = [f"updated-at: {stamp}" if line.startswith("updated-at:") else line for line in lines]
+path.write_text("\n".join(out) + "\n", encoding="utf-8")
+BACKDATE
+
+DRAFT_FRESH_LIST=$(curl -fsS "${AUTH[@]}" "$BASE/skills/drafts?bucket=fresh")
+DRAFT_SLEEPING_LIST=$(curl -fsS "${AUTH[@]}" "$BASE/skills/drafts?bucket=sleeping")
+check "$(printf '%s' "$DRAFT_FRESH_LIST" | json 'd["count"] == 1 and d["items"][0]["name"] == "'"$DRAFT_FRESH"'" and d["items"][0]["bucket"] == "fresh" and d["items"][0]["ageDays"] == 0' >/dev/null && printf '%s' "$DRAFT_SLEEPING_LIST" | json 'd["count"] == 1 and d["items"][0]["name"] == "'"$DRAFT_OLD"'" and d["items"][0]["bucket"] == "sleeping" and d["items"][0]["ageDays"] >= 45' >/dev/null && echo True || echo False)" "True" "候选按 updatedAt 分档：?bucket=fresh / sleeping 能过滤"
+
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/skills/drafts?bucket=zombie")" "400" "非法 bucket 被拒"
+
+DRAFT_DRY=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/skills/drafts/purge" -H 'content-type: application/json' -d '{"olderThanDays":30,"dryRun":true}')
+DRAFT_AFTER_DRY=$(curl -fsS "${AUTH[@]}" "$BASE/skills/drafts")
+check "$(printf '%s' "$DRAFT_DRY" | json 'd["matched"] == 1 and d["deleted"] == 0 and d["names"] == ["'"$DRAFT_OLD"'"]' >/dev/null && printf '%s' "$DRAFT_AFTER_DRY" | json 'd["count"] == 2' >/dev/null && echo True || echo False)" "True" "purge dryRun 报 matched 但不删"
+
+DRAFT_PURGED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/skills/drafts/purge" -H 'content-type: application/json' -d '{"olderThanDays":30}')
+DRAFT_AFTER_PURGE=$(curl -fsS "${AUTH[@]}" "$BASE/skills/drafts")
+check "$(printf '%s' "$DRAFT_PURGED" | json 'd["matched"] == 1 and d["deleted"] == 1' >/dev/null && printf '%s' "$DRAFT_AFTER_PURGE" | json 'd["count"] == 1 and d["items"][0]["name"] == "'"$DRAFT_FRESH"'"' >/dev/null && echo True || echo False)" "True" "purge 真删后候选少一条"
+# 同一条信息在终端里也要能看见：`lumen skill drafts` 读的是同一份磁盘目录，
+# 两条断言覆盖「分档过滤」与「非法分档退出码 2」。
+DRAFT_CLI_JSON=$("$BIN" skill --data-dir "$DATA_DIR" drafts --bucket fresh --json)
+# 这一档里可能还有别的候选（前面的段建过），所以断言「都在 fresh 档、且包含自己那条」，
+# 不钉死条数——钉死条数会被无关夹具的增减弄红。
+check "$(printf '%s' "$DRAFT_CLI_JSON" | json 'all(i["bucket"] == "fresh" for i in d["items"]) and any(i["name"] == "'"$DRAFT_FRESH"'" for i in d["items"])')" \
+  "True" "CLI skill drafts --bucket fresh：只列这一档"
+set +e
+"$BIN" skill --data-dir "$DATA_DIR" drafts --bucket zombie >/dev/null 2>&1
+DRAFT_CLI_BAD=$?
+set -e
+check "$DRAFT_CLI_BAD" "2" "CLI skill drafts：非法分档退出码 2"
+
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/drafts/$DRAFT_FRESH" >/dev/null || true
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/smoke-draft" >/dev/null
+
+
 
 # ---- 出网与代理 ------------------------------------------------------------
 check "$(curl -fsS "${AUTH[@]}" "$BASE/network" | json 'isinstance(d["usesProxy"], bool) and d["connectTimeoutSecs"] >= 3 and d["defaultProbeUrl"].startswith("http")')" "True" "出网状态可读"
