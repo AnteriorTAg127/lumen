@@ -1661,22 +1661,50 @@ export interface SkillUsageRow {
   searched: number;
   /** 被 `skill_read` 真正读过的次数。 */
   read: number;
+  /**
+   * 派生列：`max(picked - read, 0)`，即「被挑中、但正文一次都没取过」的次数。
+   *
+   * 不进库：每一次读窗口都由后端现算（`crates/lumen-store/src/skill_usage.rs` 的 `unread_of`），
+   * 所以它永远和同一行的 `picked`/`read` 自洽。负数只可能来自被直改过的库，后端已就地压成 0。
+   */
+  unread: number;
   /** 窗口内最后一次被用到的时刻（UTC RFC3339）。 */
   lastAt: IsoUtc;
 }
-/** 台账合计：`skills` 是窗口内出现过的技能篇数（`items.length`）。 */
-export interface SkillUsageTotals { picked: number; searched: number; read: number; skills: number }
+/**
+ * 复盘名单里的一条：被挑中过、却一次都没读过的技能。
+ *
+ * 语义上等于 `items` 里 `unread > 0` 的那几行，只是换了排序（`gap` 降序、同分名字升序），
+ * 并且最多 20 条——「先看哪 20 个」和「总共有几个」（`totals.gaps`）是两个问题。
+ */
+export interface SkillUsageGap {
+  skill: string;
+  /** 窗口里被挑中的次数（原样带出，方便人读「挑中 3 读 0」）。 */
+  picked: number;
+  /** 窗口里真正读过正文的次数。 */
+  read: number;
+  /** `picked - read`，恒 `> 0`（等于同一技能的 `SkillUsageRow.unread`）。 */
+  gap: number;
+}
+/**
+ * 台账合计：`skills` 是窗口内出现过的技能篇数（`items.length`），
+ * `gaps` 是 `unread > 0` 的技能总数（**不受** `gaps` 数组的 20 条截断影响）。
+ */
+export interface SkillUsageTotals { picked: number; searched: number; read: number; skills: number; gaps: number }
 /**
  * `GET /api/skills/usage?days=7` 的返回。
  *
  * 只读：台账由程序在挑技能 / 检索 / 读技能时写入，没有面向用户的写入口。
  * `items` 按 `picked + searched + read` 降序、再按 `skill` 升序；没被用过的技能不出现在里面。
+ * `gaps` 只含 `unread > 0` 的技能（空窗口时是 `[]`，不是 `null`）。
  */
 export interface SkillUsageSummary {
   days: number;
   /** 窗口起点（按 UTC 日期截断），只用于展示。 */
   since: string;
   items: SkillUsageRow[];
+  /** 复盘名单：`gap` 降序、同分名字升序，最多 20 条。 */
+  gaps: SkillUsageGap[];
   totals: SkillUsageTotals;
 }
 

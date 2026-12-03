@@ -2479,6 +2479,87 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     },
   },
   {
+    // 技能复盘条（桌面）：页头下方那条「最近 N 天：M 个技能被挑中却没读过」。
+    //
+    // 数据从哪来：这组不另造回合，也没有可复用的「POST 一条消息 + 等 SSE」helper
+    // （聊天组走的是 CDP 真实敲键）。但 e2e-web.sh 的播种里已经跑过一轮 mock 对话（"ping"）：
+    // 提示词装配（crates/lumen-agent/src/prompt.rs 的 render_skills）会把启用的技能写进
+    // <runtime_state> 并记 `picked`，而没有任何 `skill_read`，所以播种技能 e2e-demo 天然就是
+    // 一条 gap（picked ≥ 1 / read 0），复盘条在真实实例里本来就该出现。
+    //
+    // 断言是「数据驱动」的：先 GET 同一份台账，再按 totals.gaps 判定 DOM 该有还是没有。
+    // 这样空实例（没有 picked）不会被硬拗成假通过，也不会把「该出现却没出现」放过。
+    key: 'skills-usage-review',
+    path: '/skills',
+    title: '技能复盘条 · 桌面（被挑中却没读过）',
+    timeout: 25000,
+    expression: `(async () => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const review = document.querySelector('[data-skill-review]');
+      let body = null;
+      try {
+        const response = await fetch('/api/skills/usage?days=7');
+        body = response.ok ? await response.json() : null;
+      } catch { body = null; }
+      add('GET /api/skills/usage?days=7 可在页面里读到', !!body, body ? '' : '请求失败或非 2xx');
+      if (!body) return { checks };
+      const gaps = Array.isArray(body.gaps) ? body.gaps : null;
+      const total = body.totals && typeof body.totals.gaps === 'number' ? body.totals.gaps : null;
+      add('gaps 是数组、totals.gaps 是数字', !!gaps && typeof total === 'number',
+        'gaps=' + (gaps ? gaps.length + ' 条' : typeof body.gaps) + ' · totals.gaps=' + String(total));
+      if (!gaps || typeof total !== 'number') return { checks };
+      add('gaps 只含 gap>0 的行、条数 = min(totals.gaps, 20)、按 gap 降序同分名字升序',
+        gaps.length === Math.min(total, 20)
+        && gaps.every(item => item.gap === item.picked - item.read && item.gap > 0)
+        && gaps.every((item, index) => index === 0
+          || gaps[index - 1].gap > item.gap
+          || (gaps[index - 1].gap === item.gap && gaps[index - 1].skill < item.skill)),
+        'gaps=' + gaps.map(item => item.skill + '(' + item.gap + ')').join(' · '));
+
+      // 无 gap：整块不渲染，也不许留空占位。
+      if (total === 0) {
+        add('无 gap 时整块不渲染（没有 [data-skill-review]）', !review,
+          review ? '却出现了：' + clean(review).slice(0, 120) : '没有复盘条');
+        return { checks };
+      }
+
+      add('有 gap 时复盘条出现', !!review, review ? clean(review).slice(0, 160) : '没有 [data-skill-review]');
+      if (!review) return { checks };
+      const lead = clean(review.querySelector('.skill-review-lead'));
+      add('文案是「最近 N 天：M 个技能被挑中却没读过」（M = totals.gaps）',
+        new RegExp('^最近 ' + body.days + ' 天：' + total + ' 个技能被挑中却没读过$').test(lead), JSON.stringify(lead));
+      const chips = [...review.querySelectorAll('[data-skill-gap]')].map(node => ({
+        name: node.getAttribute('data-skill-gap'), text: clean(node),
+      }));
+      const want = gaps.slice(0, 5).map(item => ({ name: item.skill, text: item.skill + '(' + item.gap + ')' }));
+      add('名字最多 5 个、形如 name(gap)、顺序与 gaps 一致',
+        chips.length === want.length
+        && chips.every((chip, index) => chip.name === want[index].name && chip.text === want[index].text),
+        chips.map(chip => chip.text).join(' · ') || '没有 [data-skill-gap]');
+      const more = clean(review.querySelector('.skill-review-more'));
+      add('超过 5 个补「等 N 个」', total > 5 ? more === '等 ' + total + ' 个' : more === '',
+        'totals.gaps=' + total + ' · 补充文案=' + JSON.stringify(more));
+      // 位置：复盘条在页头之下、技能列表之上（同一批节点按文档序取第一个）。
+      const order = [...document.querySelectorAll('[data-skill-review], .skills-layout')];
+      add('复盘条排在技能列表之上', order.length >= 2 && order[0] === review,
+        order.map(node => node.hasAttribute('data-skill-review') ? '复盘条' : '列表').join(' → ') || '没有节点');
+      // 同一份台账也渲染在左栏小字里：gap 技能那行必须写着「读 0」。
+      const firstGap = chips.length ? chips[0].name : '';
+      const row = [...document.querySelectorAll('.skills-item:not(.is-ghost)')]
+        .find(node => clean(node.querySelector('.skills-item-head b')) === firstGap);
+      const usage = row ? clean(row.querySelector('.skills-item-usage')) : '';
+      add('左栏同一技能的小字也写着「读 0」（一次请求喂两处）',
+        !!row && /读 0$/.test(usage) || (!!row && /读 0\\b/.test(usage)),
+        firstGap + ' → ' + (usage || '（这一行不在当前清单里）'));
+      const rect = review.getBoundingClientRect();
+      add('复盘条不越出视口', rect.left >= -2 && rect.right <= window.innerWidth + 2,
+        'left=' + Math.round(rect.left) + ' · right=' + Math.round(rect.right) + ' · innerWidth=' + window.innerWidth);
+      return { checks };
+    })()`,
+  },
+  {
     // 模型页窄屏（390×844）：既量布局（无横向溢出 / 卡片可见 / 模态 chip 行不越界），也量真实交互。
     // 交互为什么点「移除」而不是「设为默认」：播种数据里只有一张卡，且它已经是默认模型，
     // 「设为默认」是 disabled（点了也没反应，等于假通过）；「移除」会打开该模型的详情确认弹窗，

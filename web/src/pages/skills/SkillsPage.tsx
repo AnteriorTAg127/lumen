@@ -16,6 +16,8 @@ interface Notice { message: string; error?: boolean }
 
 /** 台账窗口：后端缺省也是 7，文案里的「7 天」跟着请求的 days 走，不另写死。 */
 const USAGE_DAYS = 7;
+/** 复盘条最多摊几个名字：再多就把这一条变成报表，只报总数、点进左栏看。 */
+const REVIEW_NAME_MAX = 5;
 
 /**
  * 清单里那行小字：有用过就报三个计数，完全没用过就直说。
@@ -219,6 +221,19 @@ export function SkillsPage(): JSX.Element {
       <SkillSearch onOpen={select}/>
 
       <SkillDrafts reloadKey={reloadKey} notify={notify} onPromoted={promoted}/>
+
+      {/* 复盘：被挑中却没读过 = 漏斗里唯一「有损」的那段。数据就是上面那一次 skillUsage(7)，
+          没有第二个请求；点名字走和左栏同一套 select（技能已被删掉时 select 会落回列表第一项）。 */}
+      {usage && usage.gaps.length > 0 && <div className="skill-review" data-skill-review data-skill-gaps={usage.totals.gaps}>
+        <span className="skill-review-lead">最近 {usage.days} 天：{usage.totals.gaps} 个技能被挑中却没读过</span>
+        <span className="skill-review-gaps">
+          {usage.gaps.slice(0, REVIEW_NAME_MAX).map(gap => <button key={gap.skill} type="button" className="skill-review-chip"
+            data-skill-gap={gap.skill} title={`挑中 ${gap.picked} · 读 ${gap.read}`} onClick={() => select(gap.skill)}>
+            {gap.skill}({gap.gap})
+          </button>)}
+          {usage.totals.gaps > REVIEW_NAME_MAX && <span className="skill-review-more">等 {usage.totals.gaps} 个</span>}
+        </span>
+      </div>}
 
       <div className="skills-layout">
         <aside className="skills-list" aria-label="技能清单">
