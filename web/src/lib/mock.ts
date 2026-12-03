@@ -54,6 +54,11 @@ const mockPageConfirm = (plugin: PluginInfo) =>
 const mockPageApprovals = new Map<string, { plugin: string; page: string; tool: string; args: Record<string, unknown>; created: number }>();
 /** 演示模式下的令牌寿命，与后端 `PAGE_APPROVAL_TTL` 对齐。 */
 const MOCK_PAGE_APPROVAL_TTL_MS = 120_000;
+/**
+ * 演示模式下「已经裁决过」的令牌：真后端把它落库了（迁移 v15），重启也不忘；
+ * 这里只记 id，够区分「没发过 / 已裁决 / 已过期」三种失败——它们在前端是三条不同文案。
+ */
+const mockPageResolved = new Set<string>();
 const MOCK_PAGE_APPROVAL_MAX = 50;
 /** 演示模式的种子只放一次：撤掉之后列表就该真的变空，而不是下一轮又冒出来一条。 */
 let mockPageSeeded = false;
@@ -1641,11 +1646,18 @@ export const mock = {
   },
   /** 确认/取消演示动作：一次性令牌，错配或重放直接报错。 */
   pluginPageActionConfirm: (id: string, page: string, tool: string, approvalId: string, approve: boolean): PluginPageActionConfirmResult => {
+    if (mockPageResolved.has(approvalId)) throw new Error('这条待确认已经裁决过，令牌已作废');
     const pending = mockPageApprovals.get(approvalId);
     if (!pending || pending.plugin !== id || pending.page !== page || pending.tool !== tool) {
       throw new Error('确认令牌不存在或已被使用');
     }
+    if (Date.now() - pending.created >= MOCK_PAGE_APPROVAL_TTL_MS) {
+      mockPageApprovals.delete(approvalId);
+      mockPageResolved.add(approvalId);
+      throw new Error('这条待确认已过期（有效期 120 秒），请重新发起');
+    }
     mockPageApprovals.delete(approvalId);
+    mockPageResolved.add(approvalId);
     if (!approve) return { ok: false, cancelled: true };
     const plugin = find(db.plugins, id, '插件');
     const declared = plugin.tools.find(item => item.name === tool);
@@ -1687,10 +1699,16 @@ export const mock = {
   },
   /** 撤回（演示）：令牌一次性，撤完就没了；文案跟真接口一样，方便对着看 404/410。 */
   cancelPageAction: (id: string, _note?: string): PageActionCancelResult => {
+    if (mockPageResolved.has(id)) throw new Error('确认号不存在或已处理');
     const entry = mockPageApprovals.get(id);
     if (!entry) throw new Error('确认号不存在或已处理');
-    if (Date.now() - entry.created >= MOCK_PAGE_APPROVAL_TTL_MS) throw new Error('确认号已过期');
+    if (Date.now() - entry.created >= MOCK_PAGE_APPROVAL_TTL_MS) {
+      mockPageApprovals.delete(id);
+      mockPageResolved.add(id);
+      throw new Error('确认号已过期');
+    }
     mockPageApprovals.delete(id);
+    mockPageResolved.add(id);
     return { ok: true, id, cancelled: true };
   },
   pluginConfig: (id: string) => {
