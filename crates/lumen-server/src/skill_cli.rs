@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use lumen_core::config::AppConfig;
-use lumen_store::{DraftBucket, SkillStore};
+use lumen_store::{DraftBucket, SkillStore, SkillSummary};
 
 /// `--json` 的输出形状：字段名与 HTTP 完全一致（camelCase）。
 ///
@@ -59,7 +59,11 @@ impl SkillView {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SkillListView {
+    /// 本页条数（`--limit` / `--offset` 之后实际打出来的那几条）。
     count: usize,
+    /// 本页里「描述太短」技能的个数。**只算这一页**：加了 `--limit` 就不是全库口径，
+    /// 想知道全库有几个去 `lumen doctor`（`skills.thin-description` 永远看全库）。
+    thin_count: usize,
     items: Vec<SkillView>,
     root: String,
 }
@@ -180,6 +184,12 @@ struct UsageView {
     since: String,
     items: Vec<UsageRowView>,
     gaps: Vec<UsageGapView>,
+    /// 该视图（含 thinOnly）下 gap 的总条数；分页只改 `gaps`。
+    matched: usize,
+    has_more: bool,
+    /// 实际生效的每页条数（默认随视图：20 / 50）。
+    limit: usize,
+    offset: usize,
     totals: UsageTotalsView,
 }
 
@@ -204,7 +214,7 @@ pub struct Output {
 
 #[derive(Debug, Subcommand)]
 pub enum SkillAction {
-    /// 列出技能库里的技能
+    /// 列出技能库里的技能（名字后的 `~` 表示描述不到 12 个字，模型难判断何时该用）
     List {
         /// 只看名字或说明里含这个词的技能（大小写不敏感）
         #[arg(long, value_name = "TEXT")]
@@ -212,6 +222,12 @@ pub enum SkillAction {
         /// 只列启用中的技能
         #[arg(long)]
         enabled_only: bool,
+        /// 每页条数（1–200；缺省全量）。`thinCount` 与表格里的 `~` 都按这一页算
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// 跳过前几条（从 0 开始，用来翻页）
+        #[arg(long, default_value_t = 0, value_name = "N")]
+        offset: usize,
         #[command(flatten)]
         out: Output,
     },
@@ -235,9 +251,15 @@ pub enum SkillAction {
         /// 看最近几天（UTC 天，1–365，默认 7）
         #[arg(long, default_value_t = 7, value_name = "N")]
         days: i64,
-        /// 只看「描述太短」的缺口（最多 50 条；与 HTTP 的 `?thinOnly=1` 同一份数据）
+        /// 只看「描述太短」的缺口（与 HTTP 的 `?thinOnly=1` 同一份数据）
         #[arg(long)]
         thin_only: bool,
+        /// 每页条数（1–200；缺省按视图：全量 20、只看薄 50）
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// 跳过前几条（从 0 开始，用来翻页）
+        #[arg(long, default_value_t = 0, value_name = "N")]
+        offset: usize,
         #[command(flatten)]
         out: Output,
     },
@@ -264,16 +286,27 @@ pub fn run(action: SkillAction, data_dir: Option<PathBuf>) -> i32 {
         SkillAction::List {
             query,
             enabled_only,
+            limit,
+            offset,
             out,
-        } => list(&data_dir, out.json, query.as_deref(), enabled_only),
+        } => list(
+            &data_dir,
+            out.json,
+            query.as_deref(),
+            enabled_only,
+            limit,
+            offset,
+        ),
         SkillAction::Show { name, out } => show(&data_dir, out.json, &name),
         SkillAction::Drafts { bucket, out } => drafts(&data_dir, out.json, bucket.as_deref()),
         SkillAction::Search { query, limit, out } => search(&data_dir, out.json, &query, limit),
         SkillAction::Usage {
             days,
             thin_only,
+            limit,
+            offset,
             out,
-        } => usage(&data_dir, out.json, days, thin_only),
+        } => usage(&data_dir, out.json, days, thin_only, limit, offset),
     }
 }
 
@@ -285,11 +318,26 @@ fn store(data_dir: &Path) -> SkillStore {
 ///
 /// 台账由程序写（提示词挑中 / 检索命中 / `skill_read`），所以这里没有写入口——
 /// 手工补一条计数只会让「这个技能到底有没有被用上」这件事失去意义。
-fn usage(data_dir: &Path, json: bool, days: i64, thin_only: bool) -> i32 {
+fn usage(
+    data_dir: &Path,
+    json: bool,
+    days: i64,
+    thin_only: bool,
+    limit: Option<usize>,
+    offset: usize,
+) -> i32 {
     if !(1..=365).contains(&days) {
         eprintln!("--days 必须是 1–365 的整数（收到：{days}）");
         return 2;
     }
+    // 上限口径与 HTTP 一致：1–200；缺省按视图（全量 20、只看薄 50）。
+    if let Some(value) = limit {
+        if !(1..=200).contains(&value) {
+            eprintln!("--limit 必须是 1–200 的整数（收到：{value}）");
+            return 2;
+        }
+    }
+    let limit = limit.unwrap_or(if thin_only { 50 } else { 20 });
     // 库不存在时按「还没有台账」处理，不建库：新机器上 `lumen skill usage` 不该
     // 顺手创建一个空的 lumen.db。
     let db_path = data_dir.join("lumen.db");
@@ -301,6 +349,10 @@ fn usage(data_dir: &Path, json: bool, days: i64, thin_only: bool) -> i32 {
                 since: String::new(),
                 items: Vec::new(),
                 gaps: Vec::new(),
+                matched: 0,
+                has_more: false,
+                limit,
+                offset,
                 totals: UsageTotalsView {
                     picked: 0,
                     searched: 0,
@@ -329,10 +381,13 @@ fn usage(data_dir: &Path, json: bool, days: i64, thin_only: bool) -> i32 {
         Ok(store) => store,
         Err(err) => return fail(&format!("打开数据库失败：{err}")),
     };
-    let summary = match runtime.block_on(store.skill_usage_filtered(days, thin_only)) {
-        Ok(summary) => summary,
-        Err(err) => return fail(&format!("读台账失败：{err}")),
-    };
+    // 一次扫描同时给出摘要（totals/items，永远是全量）与这一页名单：两个入口共用
+    // 同一份排好序的 vec，别在这里再算一遍排序。
+    let (summary, page) =
+        match runtime.block_on(store.skill_usage_window(days, thin_only, limit, offset)) {
+            Ok(pair) => pair,
+            Err(err) => return fail(&format!("读台账失败：{err}")),
+        };
     if json {
         return emit(&UsageView {
             days: summary.days,
@@ -351,7 +406,11 @@ fn usage(data_dir: &Path, json: bool, days: i64, thin_only: bool) -> i32 {
                     first_seen_at: row.first_seen_at.clone(),
                 })
                 .collect(),
-            gaps: summary
+            matched: page.matched as usize,
+            has_more: page.has_more,
+            limit: page.limit,
+            offset: page.offset,
+            gaps: page
                 .gaps
                 .iter()
                 .map(|gap| UsageGapView {
@@ -453,13 +512,28 @@ fn gap_line(summary: &lumen_store::SkillUsageSummary) -> String {
     lines.join("\n")
 }
 
-fn list(data_dir: &Path, json: bool, query: Option<&str>, enabled_only: bool) -> i32 {
+fn list(
+    data_dir: &Path,
+    json: bool,
+    query: Option<&str>,
+    enabled_only: bool,
+    limit: Option<usize>,
+    offset: usize,
+) -> i32 {
+    // 与 `usage` 同一套上限口径：1–200，越界是参数错误而不是静默夹取。
+    if let Some(value) = limit {
+        if !(1..=200).contains(&value) {
+            eprintln!("--limit 必须是 1–200 的整数（收到：{value}）");
+            return 2;
+        }
+    }
     let store = store(data_dir);
     if !store.root().is_dir() {
         // 没有库不是错误：新装、或用 `--data-dir` 指错了地方，都要能一眼看出来。
         if json {
             return emit(&SkillListView {
                 count: 0,
+                thin_count: 0,
                 items: Vec::new(),
                 root: store.root().display().to_string(),
             });
@@ -487,10 +561,15 @@ fn list(data_dir: &Path, json: bool, query: Option<&str>, enabled_only: bool) ->
             }
         })
         .collect();
+    // 分页只在这一处切：`--json` 的 `thinCount`、表格里的 `~` 与表尾提醒读的都是
+    // `page`，三处不许各切一次——切法一旦不一致，「~」的个数和 `thinCount` 就会对不上。
+    let page = page_of(&items, limit, offset);
+    let thin_count = page.iter().filter(|item| item.thin_description).count();
     if json {
         return emit(&SkillListView {
-            count: items.len(),
-            items: items.iter().map(SkillView::of).collect(),
+            count: page.len(),
+            thin_count,
+            items: page.iter().map(SkillView::of).collect(),
             root: store.root().display().to_string(),
         });
     }
@@ -498,20 +577,113 @@ fn list(data_dir: &Path, json: bool, query: Option<&str>, enabled_only: bool) ->
         println!("没有匹配的技能（库里有 {} 个）", count_all(&store));
         return 0;
     }
-    for item in &items {
-        let flag = if item.enabled { " " } else { "停" };
+    if page.is_empty() {
         println!(
-            "{flag} {:<28} {}  {}",
-            item.name,
+            "这一页没有技能（共 {} 个；--offset {offset} 跳过头了）",
+            items.len()
+        );
+        return 0;
+    }
+    print!(
+        "{}",
+        render_table(
+            page,
+            items.len(),
+            store.root(),
+            limit.is_some() || offset > 0
+        )
+    );
+    0
+}
+
+/// 取一页：`--offset` 先跳、`--limit` 再截；两者都不给就是全量（过滤之后的全量）。
+fn page_of(items: &[SkillSummary], limit: Option<usize>, offset: usize) -> &[SkillSummary] {
+    let start = offset.min(items.len());
+    let end = match limit {
+        Some(limit) => (start + limit).min(items.len()),
+        None => items.len(),
+    };
+    &items[start..end]
+}
+
+/// 表格里最多点名几个薄描述技能：再多也只是重复「去补描述」，全量看 `--json`。
+const THIN_NAMES_SHOWN: usize = 5;
+
+/// 名字单元格：薄描述技能的名字**紧跟**一个 `~`（`release-notes~`）。
+///
+/// 为什么不另起一列：`~` 是「这条说明太短」的附注，不是技能的一个属性列。单独一列
+/// 会让每一行都多出一个几乎总为空的列，把 28 字宽的名字列和人读的说明列一起推歪；
+/// 按列取字段的 `awk` / `cut` 脚本也得跟着改。跟在名字后面不占宽（技能名很少到
+/// 27 字），而且一眼就能把它和名字对上——看不出是哪一条的标记等于没标。
+fn name_cell(item: &SkillSummary) -> String {
+    if item.thin_description {
+        format!("{}~", item.name)
+    } else {
+        item.name.clone()
+    }
+}
+
+/// 表尾的「描述太短」提醒；没有薄描述技能时返回 `None`——「一切正常」不值得占一行，
+/// 打出来只会教人忽略这一行。
+fn thin_line(page: &[SkillSummary]) -> Option<String> {
+    let names: Vec<&str> = page
+        .iter()
+        .filter(|item| item.thin_description)
+        .map(|item| item.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let shown = names
+        .iter()
+        .take(THIN_NAMES_SHOWN)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("、");
+    // 句首与 `等 N 个` 用同一个数（这一页的总数），不写「还有几个没列」——
+    // 两个数字并存会让人先做减法再看懂这句话。
+    let more = if names.len() > THIN_NAMES_SHOWN {
+        format!(" 等 {} 个", names.len())
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "⚠ {} 个技能的描述不到 {} 个字（model 难以判断何时该用）：{shown}{more}",
+        names.len(),
+        lumen_store::THIN_DESCRIPTION_CHARS
+    ))
+}
+
+/// 人读表格：每行一个技能，末尾是先摘要行、再（有的话）一整行提醒。
+fn render_table(page: &[SkillSummary], total: usize, root: &Path, paged: bool) -> String {
+    let mut out = String::new();
+    for item in page {
+        let flag = if item.enabled { " " } else { "停" };
+        out.push_str(&format!(
+            "{flag} {:<28} {}  {}\n",
+            name_cell(item),
             human_bytes(item.bytes),
             item.description
-        );
+        ));
         for warning in &item.warnings {
-            println!("    ! {warning}");
+            out.push_str(&format!("    ! {warning}\n"));
         }
     }
-    println!("\n{} 个技能（{}）", items.len(), store.root().display());
-    0
+    // 分页时把「这一页」和「一共多少」都说清，别让 `--limit 2` 的输出看起来像库里只有两条。
+    if paged {
+        out.push_str(&format!(
+            "\n本页 {} 个技能（共 {total} 个；{}）\n",
+            page.len(),
+            root.display()
+        ));
+    } else {
+        out.push_str(&format!("\n{} 个技能（{}）\n", page.len(), root.display()));
+    }
+    if let Some(line) = thin_line(page) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
 }
 
 /// 候选技能：**只读**一份清单，不做采纳也不做清理。
@@ -821,5 +993,132 @@ mod tests {
             gap_line(&summary_with(Vec::new())),
             "没有被挑中却没读过的技能"
         );
+    }
+
+    /// 每个用例一个临时数据目录，`Drop` 时删掉。
+    ///
+    /// 与 `instance` 的测试同一个形状：本 crate 没有 `tempfile` 依赖，为一个夹具引
+    /// 一个新依赖不值得；名字里带 pid + 纳秒，并行跑也不会撞。
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default();
+            let path = std::env::temp_dir().join(format!(
+                "lumen-skill-cli-{}-{tag}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn store(&self) -> SkillStore {
+            SkillStore::new(self.path.join("skills"))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// 真落一个 `SKILL.md`：走 `SkillStore::save`（与 HTTP / 工具同一条写路径），
+    /// 这样 `thin_description` 是 store 算出来的，不在测试里手写那个布尔。
+    fn seed(store: &SkillStore, name: &str, description: &str) -> SkillSummary {
+        let text = format!(
+            "---\nname: {name}\ndescription: \"{description}\"\nenabled: true\n---\n\n## 步骤\n1. 读一遍。\n"
+        );
+        store.save(name, &text).expect("save skill").summary
+    }
+
+    #[test]
+    fn thin_skills_get_a_tilde_in_the_table() {
+        let dir = TempDir::new("tilde");
+        let store = dir.store();
+        // 32 字（不薄）与 4 字（薄）：阈值是 12 个字符，中文按 1 算。
+        seed(
+            &store,
+            "release-notes",
+            "把一次发布整理成给人看的变更摘要，写清影响面、验证步骤与回滚方式",
+        );
+        seed(&store, "doc-draft", "起草文档");
+        let items = store.list().expect("list");
+        let table = render_table(&items, items.len(), store.root(), false);
+
+        assert!(table.contains("doc-draft~"), "{table}");
+        assert!(table.contains("release-notes "), "{table}");
+        // 只有薄的那个带 `~`：不薄的后面是补白的空格，不能跟 `~`。
+        assert!(!table.contains("release-notes~"), "{table}");
+        assert!(
+            table.contains("1 个技能的描述不到 12 个字（model 难以判断何时该用）：doc-draft"),
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn thin_count_only_counts_this_page() {
+        // 名字升序就是分页顺序：前两条落在 `--limit 2` 的第一页。
+        let dir = TempDir::new("page");
+        let store = dir.store();
+        for name in ["a-thin", "b-thin", "c-thin"] {
+            seed(&store, name, "太短");
+        }
+        seed(
+            &store,
+            "d-long",
+            "把季度目标拆成可交付的里程碑，标明负责人与验收口径",
+        );
+        let items = store.list().expect("list");
+
+        // 「本页」口径：`--limit 2` 的第一页两条都是薄的 → thinCount == 2。
+        let page = page_of(&items, Some(2), 0);
+        assert_eq!(page.len(), 2);
+        assert_eq!(
+            page.iter().filter(|item| item.thin_description).count(),
+            2,
+            "本页两条都是薄描述"
+        );
+        // 全库 3 条薄的：thinCount 不按全库算——那是体检项 skills.thin-description 的口径。
+        assert_eq!(items.iter().filter(|item| item.thin_description).count(), 3);
+        // 第二页（跳 2 取 2）：1 薄 + 1 不薄，说明它确实是「本页」而不是「全库」。
+        let second = page_of(&items, Some(2), 2);
+        assert_eq!(second.len(), 2);
+        assert_eq!(
+            second.iter().filter(|item| item.thin_description).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn json_view_carries_thin_flag() {
+        let dir = TempDir::new("json");
+        let store = dir.store();
+        seed(&store, "doc-draft", "起草文档");
+        seed(
+            &store,
+            "release-notes",
+            "把一次发布整理成给人看的变更摘要，写清影响面与回滚方式",
+        );
+        let items = store.list().expect("list");
+        let page = page_of(&items, None, 0);
+        let text = serde_json::to_string(&SkillListView {
+            count: page.len(),
+            thin_count: page.iter().filter(|item| item.thin_description).count(),
+            items: page.iter().map(SkillView::of).collect(),
+            root: store.root().display().to_string(),
+        })
+        .expect("serialize");
+
+        // 字段名与 `GET /api/skills` 完全一致：顶层 `thinCount`、每项 `thinDescription`。
+        assert!(text.contains("\"thinCount\":1"), "{text}");
+        assert!(text.contains("\"thinDescription\":true"), "{text}");
+        assert!(text.contains("\"thinDescription\":false"), "{text}");
+        assert!(!text.contains("thin_description"), "{text}");
     }
 }

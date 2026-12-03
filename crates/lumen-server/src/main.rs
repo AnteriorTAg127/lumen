@@ -106,7 +106,7 @@ enum Command {
     Audit(audit_cli::AuditCli),
     /// 体检：十三项检查（其中「技能描述太短」只在有技能时出现）一次问清「现在为什么不对劲」（默认只读，不启服务；`--fix` 多做三件安全动作，并落一份缺失技能清单）
     Doctor(doctor_cli::DoctorCli),
-    /// 技能库：只读地列出、查看、搜索磁盘上的技能（写与采纳留在 /skills 页）
+    /// 技能库：只读地列出、查看、搜索磁盘上的技能（列表里名字后的 `~` 表示描述太短，<12 字；写与采纳留在 /skills 页）
     Skill {
         #[command(subcommand)]
         action: skill_cli::SkillAction,
