@@ -1596,6 +1596,15 @@ export interface SkillSummary {
   updatedAt: string; path: string;
   /** 解析期间的软问题（frontmatter 名不一致、`enabled` 值不认识等）。 */
   warnings: string[];
+  /**
+   * 描述「太短」：后端按 `description` trim 之后**少于 12 个字符**判 true（空串必然 true）。
+   *
+   * 为什么要这个字段：`skill_write` 只拒**空**描述（400），1–11 个字的短描述照样能存下来，
+   * 于是技能库会长期留着「存在、但模型看不出何时该用」的条目。判据留在后端一处——
+   * 前端只管把布尔翻成一句人话，不自己数字符（否则两边对「太短」会各有一套口径）。
+   * 旧后端没有该字段，统一按 `false` 处理。
+   */
+  thinDescription?: boolean;
 }
 /** `GET /api/skills` 的返回；`root` 是技能库所在目录。 */
 export interface SkillListResult { items: SkillSummary[]; root: string }
@@ -1753,6 +1762,11 @@ export interface SkillDraftSummary {
   bucket: DraftBucket;
   /** 与技能同口径的软问题（名字不规范、正文可疑等）。 */
   warnings: string[];
+  /**
+   * 与 [`SkillSummary.thinDescription`] **同一个判据**（后端算 `description` trim 后 < 12 字符）。
+   * 候选采纳后会变成技能，所以两处判据必须一致，不能各算一遍。旧后端没有该字段，按 `false` 处理。
+   */
+  thinDescription?: boolean;
 }
 
 /**

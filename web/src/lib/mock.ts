@@ -169,21 +169,34 @@ let presetRows: AgentPreset[] = [
 ];
 /**
  * 演示模式的技能库：真后端读的是磁盘上的 `SKILL.md`，离线没有可回放的副本，
- * 这里给两条只读种子，让「会话预设」的技能白名单在 mock 下也能点（技能页同样受益）。
+ * 这里给几条只读种子，让「会话预设」的技能白名单在 mock 下也能点（技能页同样受益）。
  * `content` 是正文（`SKILL.md` 原文）：只在「连同技能一起导出」与导入落盘时用，
  * `GET /api/skills` 的列表响应里不带它。
+ *
+ * `thinDescription` 是**手写的演示值**，不改判据：真判据（`description` trim 后 < 12 字符）
+ * 只在后端算，这里直接给布尔，免得 mock 里出现第二套「几个字算短」的口径。
+ * `quick-note` 就是那条「已存在但描述太短」的演示条目，其余是 false。
  */
 type MockSkillRow = SkillSummary & { content: string };
 let skillRows: MockSkillRow[] = [
   {
     name: 'code-review', description: '按严重程度挑代码问题，每条给可执行建议。', enabled: true, bytes: 640,
     updatedAt: date(), path: '/mock/skills/code-review/SKILL.md', warnings: [],
+    thinDescription: false,
     content: '按严重程度挑代码问题：先给结论，再按 P0/P1/P2 列出问题，每条都给出可执行的修改建议。',
   },
   {
     name: 'doc-draft', description: '起草与润色文档，先给结构再给正文。', enabled: true, bytes: 512,
     updatedAt: date(), path: '/mock/skills/doc-draft/SKILL.md', warnings: [],
+    thinDescription: false,
     content: '起草文档：先列三级结构，再逐节写正文；润色时保留原意，只改措辞与顺序。',
+  },
+  {
+    // 演示「描述太短」：3 个字，模型看不出什么时候该挑它——这正是列表里要提示的那类条目。
+    name: 'quick-note', description: '随手记', enabled: true, bytes: 288,
+    updatedAt: date(), path: '/mock/skills/quick-note/SKILL.md', warnings: [],
+    thinDescription: true,
+    content: '随手记：把用户临时交代的事记成一行，带上负责人和截止时间，回报时逐条对账。',
   },
 ];
 
@@ -476,6 +489,9 @@ function mockSkillUsage(days = 7): SkillUsageSummary {
  * 界面会把它渲染成「来自会话 · MM-DD HH:mm」，用未来时间当种子会露馅。
  *
  * `body` 只在「查看 / 采纳」时用，列表响应里不带它（和真后端的 `DraftSummary` 一致）。
+ *
+ * `thinDescription` 同样是手写的演示值（判据在后端，见 `SkillSummary` 的注释）：
+ * `old-build-notes` 的描述故意只有 9 个字，用来演示候选列表里的「描述太短」提示。
  */
 type MockSkillDraftRow = Omit<SkillDraftSummary, 'ageDays' | 'bucket'> & { body: string };
 const DRAFT_LIMIT = 200;
@@ -499,6 +515,7 @@ const seedDraft = (row: Omit<MockSkillDraftRow, 'bytes' | 'updatedAt' | 'warning
 const skillDraftRows: Map<string, MockSkillDraftRow> = new Map([
   ['release-checklist', seedDraft({
     name: 'release-checklist',
+    thinDescription: false,
     description: '发版前按顺序过一遍：版本号、变更日志、回归、回滚点。',
     proposedBy: 'session:s_demo',
     proposedAt: hoursAgo(15),
@@ -517,6 +534,7 @@ const skillDraftRows: Map<string, MockSkillDraftRow> = new Map([
   })],
   ['incident-triage', seedDraft({
     name: 'incident-triage',
+    thinDescription: false,
     description: '线上故障先定影响面再定位：止血、通报、复盘三段。',
     proposedBy: 'session:s_demo',
     proposedAt: hoursAgo(3),
@@ -536,6 +554,7 @@ const skillDraftRows: Map<string, MockSkillDraftRow> = new Map([
   // 分档的另外两档各放一条种子：界面上四个 chip 的计数才有对比（10.5 天 → 陈旧，45 天 → 沉睡）。
   ['windows-path-quirks', seedDraft({
     name: 'windows-path-quirks',
+    thinDescription: false,
     description: 'Windows 上路径与换行的一串坑：加引号、长路径、CRLF。',
     proposedBy: 'session:s_demo',
     proposedAt: hoursAgo(10.5 * 24),
@@ -548,7 +567,9 @@ const skillDraftRows: Map<string, MockSkillDraftRow> = new Map([
   })],
   ['old-build-notes', seedDraft({
     name: 'old-build-notes',
-    description: '一条放着没动的构建笔记：等确认还有没有用。',
+    // 9 个字：模型很难从中判断「什么时候该用」，正是要在候选列表里提示的那类条目。
+    thinDescription: true,
+    description: '构建笔记（待复核）',
     proposedBy: 'session:s_demo',
     proposedAt: hoursAgo(45 * 24),
     sourceSession: 's_demo',
@@ -574,10 +595,12 @@ const draftToSkill = (row: MockSkillDraftRow) => {
   const summary: SkillSummary = {
     name: row.name, description: row.description, enabled: true, bytes: row.bytes,
     updatedAt: date(), path: `/mock/skills/${row.name}/SKILL.md`, warnings: [...row.warnings],
+    // 判据在后端，演示里只搬运候选上那个手写的布尔，不重新数字符。
+    thinDescription: row.thinDescription,
   };
   const content = row.body;
   const existing = skillRows.find(item => item.name === row.name);
-  if (existing) Object.assign(existing, { description: summary.description, enabled: true, bytes: summary.bytes, updatedAt: summary.updatedAt, warnings: summary.warnings, content });
+  if (existing) Object.assign(existing, { description: summary.description, enabled: true, bytes: summary.bytes, updatedAt: summary.updatedAt, warnings: summary.warnings, thinDescription: summary.thinDescription, content });
   else skillRows = [...skillRows, { ...summary, content }];
   const skill: SkillDetail = {
     summary: clone(summary),
@@ -1677,6 +1700,8 @@ export const mock = {
       bytes: draftBytes(body),
       updatedAt: now,
       warnings: previous?.warnings ?? [],
+      // `thinDescription` 故意不在这里算：判据在后端，mock 只搬运种子上手写的布尔，
+      // 新写入的候选留空（前端按 false 处理），免得演示端出现第二套「几个字算短」。
       body,
     };
     skillDraftRows.set(name, row);

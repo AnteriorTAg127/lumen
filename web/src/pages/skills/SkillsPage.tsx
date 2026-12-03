@@ -293,6 +293,9 @@ export function SkillsPage(): JSX.Element {
                 <b>{item.name}</b>
               </span>
               <span className="skills-item-desc">{item.description || '（没有描述）'}</span>
+              {/* 描述太短（判据在后端 `thinDescription`）：这一行只把布尔翻成一句人话。
+                  插在描述与台账之间，台账那行的位置与结构保持不变（e2e 有断言依赖）。 */}
+              {item.thinDescription === true && <span className="skills-item-thin" data-skill-thin={item.name}>描述太短，模型难判断何时该用</span>}
               {/* 台账还没回来时整行不渲染：不占位，列表高度就不会先撑开再跳。 */}
               {usage && <span className="skills-item-usage" data-skill-usage={usageRows.has(item.name) ? 'used' : 'unused'}>
                 {usageText(usage, usageRows.get(item.name))}

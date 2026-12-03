@@ -1026,7 +1026,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     key: 'skills',
     path: '/skills',
     title: '技能页',
-    expression: `(() => {
+    expression: `(async () => {
       const text = document.body.innerText.replace(/\\s+/g, ' ');
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
@@ -1039,6 +1039,39 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         textarea ? '' : '没有找到 textarea');
       add('保存按钮初始 disabled', save ? save.disabled === true : false,
         save ? \`disabled=\${save.disabled}\` : '没有找到保存按钮');
+
+      // 「描述太短」提示（0.83.0）：判据在后端（description trim 后 < 12 字符），所以真值只从
+      // GET /api/skills 的 thinDescription 取，DOM 里数条数。旧后端还没有这个字段时，下面每条都
+      // 按「没有短描述技能」退化：期望 0 个元素——一样是断言，不是跳过。
+      let skillBody = null;
+      try {
+        const response = await fetch('/api/skills');
+        skillBody = response.ok ? await response.json() : null;
+      } catch { skillBody = null; }
+      add('GET /api/skills 可在页面里读到（thinDescription 的真值来源）', !!skillBody,
+        skillBody ? '' : '请求失败或非 2xx');
+      const apiItems = skillBody && Array.isArray(skillBody.items) ? skillBody.items : [];
+      const thinNames = apiItems.filter(item => item && item.thinDescription === true).map(item => item.name);
+      const thinNodes = [...document.querySelectorAll('[data-skill-thin]')];
+      const domThin = thinNodes.map(node => node.getAttribute('data-skill-thin') || '');
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const rowNames = [...document.querySelectorAll('.skills-item:not(.is-ghost)')]
+        .map(row => clean(row.querySelector('.skills-item-head b')));
+      add('提示条数 = API 里 thinDescription===true 的条数', domThin.length === thinNames.length,
+        'dom=' + domThin.length + ' · api=' + thinNames.length
+        + (thinNames.length ? '（' + thinNames.join(' | ') + '）' : ''));
+      add('提示与短描述技能名一一对应',
+        domThin.length === thinNames.length && domThin.every(name => thinNames.includes(name)),
+        'dom=' + (domThin.join(' | ') || '无') + ' · api=' + (thinNames.join(' | ') || '无'));
+      add('每条提示都落在同名的清单行里（同一行不重复）',
+        domThin.every(name => rowNames.filter(row => row === name).length === 1),
+        domThin.map(name => name + '×' + rowNames.filter(row => row === name).length).join(' · ') || '（没有提示）');
+      add('提示文案固定为「描述太短，模型难判断何时该用」',
+        thinNodes.every(node => clean(node) === '描述太短，模型难判断何时该用'),
+        thinNodes.map(clean).join(' | ') || '（没有提示）');
+      add('没有短描述技能时提示元素数为 0（后端未落地时安全退化）',
+        thinNames.length > 0 || thinNodes.length === 0,
+        'dom=' + thinNodes.length + ' · api=' + thinNames.length);
       return { checks };
     })()`,
   },
@@ -2249,6 +2282,19 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const doc = document.documentElement;
       add('没有横向溢出（scrollWidth 不超过视口）',
         doc.scrollWidth <= window.innerWidth + 2, 'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      // 「描述太短」提示：一行小字也得老实待在视口里——窄屏只截断，不换行、不把整页撑宽。
+      // 没有短描述技能时（旧后端 / 后端还没落地）这一条只验整页不溢出，条数 0 在桌面组里单列断言。
+      const thin = [...document.querySelectorAll('[data-skill-thin]')];
+      const firstThin = thin[0] || null;
+      const thinRect = box(firstThin);
+      add('「描述太短」提示不导致横向溢出（scrollWidth ≤ innerWidth+2）',
+        doc.scrollWidth <= window.innerWidth + 2 && (!thinRect || thinRect.right <= window.innerWidth + 2),
+        'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth + ' · thin=' + thin.length
+        + (thinRect ? ' · firstRight=' + Math.round(thinRect.right) : ''));
+      if (firstThin) {
+        add('窄屏提示保持单行（nowrap，不用换行撑高）', getComputedStyle(firstThin).whiteSpace === 'nowrap',
+          'white-space=' + getComputedStyle(firstThin).whiteSpace + ' · height=' + Math.round(thinRect.height));
+      }
       const list = document.querySelector('.skills-list');
       const main = document.querySelector('.skills-main');
       add('清单与编辑器都渲染了', !!list && !!main);
