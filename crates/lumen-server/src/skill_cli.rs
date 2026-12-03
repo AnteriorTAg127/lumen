@@ -175,6 +175,8 @@ struct UsageTotalsView {
 #[serde(rename_all = "camelCase")]
 struct UsageView {
     days: i64,
+    /// 回显：与 HTTP 的 `thinOnly` 一样，让调用方确认「服务端理解成了什么」。
+    thin_only: bool,
     since: String,
     items: Vec<UsageRowView>,
     gaps: Vec<UsageGapView>,
@@ -233,6 +235,9 @@ pub enum SkillAction {
         /// 看最近几天（UTC 天，1–365，默认 7）
         #[arg(long, default_value_t = 7, value_name = "N")]
         days: i64,
+        /// 只看「描述太短」的缺口（最多 50 条；与 HTTP 的 `?thinOnly=1` 同一份数据）
+        #[arg(long)]
+        thin_only: bool,
         #[command(flatten)]
         out: Output,
     },
@@ -264,7 +269,11 @@ pub fn run(action: SkillAction, data_dir: Option<PathBuf>) -> i32 {
         SkillAction::Show { name, out } => show(&data_dir, out.json, &name),
         SkillAction::Drafts { bucket, out } => drafts(&data_dir, out.json, bucket.as_deref()),
         SkillAction::Search { query, limit, out } => search(&data_dir, out.json, &query, limit),
-        SkillAction::Usage { days, out } => usage(&data_dir, out.json, days),
+        SkillAction::Usage {
+            days,
+            thin_only,
+            out,
+        } => usage(&data_dir, out.json, days, thin_only),
     }
 }
 
@@ -276,7 +285,7 @@ fn store(data_dir: &Path) -> SkillStore {
 ///
 /// 台账由程序写（提示词挑中 / 检索命中 / `skill_read`），所以这里没有写入口——
 /// 手工补一条计数只会让「这个技能到底有没有被用上」这件事失去意义。
-fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
+fn usage(data_dir: &Path, json: bool, days: i64, thin_only: bool) -> i32 {
     if !(1..=365).contains(&days) {
         eprintln!("--days 必须是 1–365 的整数（收到：{days}）");
         return 2;
@@ -288,6 +297,7 @@ fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
         if json {
             return emit(&UsageView {
                 days,
+                thin_only,
                 since: String::new(),
                 items: Vec::new(),
                 gaps: Vec::new(),
@@ -319,13 +329,14 @@ fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
         Ok(store) => store,
         Err(err) => return fail(&format!("打开数据库失败：{err}")),
     };
-    let summary = match runtime.block_on(store.skill_usage(days)) {
+    let summary = match runtime.block_on(store.skill_usage_filtered(days, thin_only)) {
         Ok(summary) => summary,
         Err(err) => return fail(&format!("读台账失败：{err}")),
     };
     if json {
         return emit(&UsageView {
             days: summary.days,
+            thin_only,
             since: summary.since.clone(),
             items: summary
                 .items
