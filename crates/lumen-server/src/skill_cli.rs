@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use lumen_core::config::AppConfig;
-use lumen_store::SkillStore;
+use lumen_store::{DraftBucket, SkillStore};
 
 /// 输出格式开关：每个子命令都能带 `--json`，写在子命令之后（`lumen skill list --json`）。
 #[derive(Debug, Default, Args)]
@@ -50,6 +50,14 @@ pub enum SkillAction {
         #[command(flatten)]
         out: Output,
     },
+    /// 列出候选技能（模型提的草稿，采纳权在人；这里也能按沉睡分档过滤）
+    Drafts {
+        /// 只看某一档：fresh（7 天内动过）/ stale（7–29 天）/ sleeping（≥30 天）
+        #[arg(long, value_name = "BUCKET")]
+        bucket: Option<String>,
+        #[command(flatten)]
+        out: Output,
+    },
     /// 在名字、说明与正文里做子串搜索，命中行一并打出来
     Search {
         /// 要搜的词（大小写不敏感）
@@ -76,6 +84,7 @@ pub fn run(action: SkillAction, data_dir: Option<PathBuf>) -> i32 {
             out,
         } => list(&data_dir, out.json, query.as_deref(), enabled_only),
         SkillAction::Show { name, out } => show(&data_dir, out.json, &name),
+        SkillAction::Drafts { bucket, out } => drafts(&data_dir, out.json, bucket.as_deref()),
         SkillAction::Search { query, limit, out } => search(&data_dir, out.json, &query, limit),
     }
 }
@@ -144,6 +153,72 @@ fn list(data_dir: &Path, json: bool, query: Option<&str>, enabled_only: bool) ->
         }
     }
     println!("\n{} 个技能（{}）", items.len(), store.root().display());
+    0
+}
+
+/// 候选技能：**只读**一份清单，不做采纳也不做清理。
+///
+/// 采纳与清理留在 `/skills` 页（HTTP）：前者把草稿变成能力，后者删掉别人的草稿，
+/// 两个动作都该由人点一下。这条命令存在的意义是「在终端里先看看有什么」。
+fn drafts(data_dir: &Path, json: bool, bucket: Option<&str>) -> i32 {
+    let filter = match bucket {
+        None => None,
+        Some(text) => match DraftBucket::parse(text) {
+            Some(bucket) => Some(bucket),
+            None => {
+                eprintln!("bucket 只能是 fresh / stale / sleeping（收到：{text}）");
+                return 2;
+            }
+        },
+    };
+    let store = store(data_dir);
+    if !store.drafts_root().is_dir() {
+        if json {
+            println!(
+                "{{\"count\":0,\"items\":[],\"root\":{}}}",
+                json_str(&store.drafts_root().display().to_string())
+            );
+        } else {
+            println!("还没有候选技能（{} 不存在）", store.drafts_root().display());
+        }
+        return 0;
+    }
+    let items = match store.list_drafts_in(filter) {
+        Ok(items) => items,
+        Err(err) => return fail(&format!("读候选技能失败：{err}")),
+    };
+    if json {
+        let body: Vec<String> = items.iter().map(draft_json).collect();
+        println!(
+            "{{\"count\":{},\"items\":[{}],\"root\":{}}}",
+            items.len(),
+            body.join(","),
+            json_str(&store.drafts_root().display().to_string())
+        );
+        return 0;
+    }
+    if items.is_empty() {
+        match filter {
+            Some(bucket) => println!("「{}」这一档没有候选技能", bucket.as_str()),
+            None => println!("还没有候选技能——模型可以在任务里用 skill_draft 沉淀经验"),
+        }
+        return 0;
+    }
+    for item in &items {
+        println!(
+            "{:<28} {:>4} 天没动  {:<8} {}",
+            item.name,
+            item.age_days,
+            item.bucket.as_str(),
+            clip(&item.description, 60)
+        );
+        println!("    {} · {}", item.proposed_by, item.proposed_at);
+    }
+    println!(
+        "\n{} 个候选（{}）",
+        items.len(),
+        store.drafts_root().display()
+    );
     0
 }
 
@@ -285,6 +360,27 @@ fn summary_json(item: &lumen_store::SkillSummary) -> String {
         json_str(&item.path.display().to_string()),
         item.bytes,
         json_str(&item.updated_at),
+        warnings.join(",")
+    )
+}
+
+fn draft_json(item: &lumen_store::DraftSummary) -> String {
+    let warnings: Vec<String> = item.warnings.iter().map(|text| json_str(text)).collect();
+    let session = match &item.source_session {
+        Some(id) => json_str(id),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"name\":{},\"description\":{},\"proposedBy\":{},\"proposedAt\":{},\"sourceSession\":{},\"bytes\":{},\"updatedAt\":{},\"ageDays\":{},\"bucket\":{},\"warnings\":[{}]}}",
+        json_str(&item.name),
+        json_str(&item.description),
+        json_str(&item.proposed_by),
+        json_str(&item.proposed_at),
+        session,
+        item.bytes,
+        json_str(&item.updated_at),
+        item.age_days,
+        json_str(item.bucket.as_str()),
         warnings.join(",")
     )
 }
