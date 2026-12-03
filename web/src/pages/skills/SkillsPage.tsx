@@ -6,6 +6,7 @@ import { api } from '../../lib/api';
 import type { SkillDetail, SkillSummary } from '../../lib/types';
 import { SkillDrafts } from './SkillDrafts';
 import { SkillEditor } from './SkillEditor';
+import { SkillSearch } from './SkillSearch';
 import {
   EMPTY_DRAFT, SKILL_TEMPLATES, seedFrom, sizeText, skillError, updatedText, type SkillDraft, type SkillTemplate,
 } from './skillMeta';
@@ -98,6 +99,13 @@ export function SkillsPage(): JSX.Element {
     setCreating(false);
     setSeed(undefined);
     setSelected(name);
+    // SkillEditor 只在挂载时读一次 detail（key 是「名字:重读轮次」）。换技能时若把上一条详情
+    // 留着，它会先被 key 重挂载成「新名字 + 上一条正文」，等新详情回来 key 又没变、也不重挂，
+    // 于是右侧一直停在上一条的正文上。先摘掉旧详情，让下面的详情请求把新的挂回来。
+    if (name !== selected) {
+      setDetail(undefined);
+      setDetailLoading(true);
+    }
   }
 
   async function toggle(enabled: boolean): Promise<void> {
@@ -178,6 +186,9 @@ export function SkillsPage(): JSX.Element {
           <span><b>{totals.enabled}</b> 启用</span>
         </div>
       </header>
+
+      {/* 检索是整页的入口：命中直接落到右侧详情（和左栏点一条走同一个 select）。 */}
+      <SkillSearch onOpen={select}/>
 
       <SkillDrafts reloadKey={reloadKey} notify={notify} onPromoted={promoted}/>
 

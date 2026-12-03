@@ -14,7 +14,7 @@ import type { PluginBundle, PluginImportReport,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
   SkillDeleted, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary,
   DraftBucket, DraftPurgeReport,
-  SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
+  SkillIndexStats, SkillListResult, SkillSaveInput, SkillSaveResult, SkillSearchResult, SkillToggleResult,
   StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
 } from './types';
@@ -757,6 +757,21 @@ export const api = {
   listSkills: (input: { query?: string; enabledOnly?: boolean } = {}) => via(
     () => get<SkillListResult>(`/skills${query({ query: input.query, enabledOnly: input.enabledOnly })}`),
     () => mock.skills(input),
+  ),
+  /**
+   * 全文检索：`GET /api/skills/search`（`q` 空由后端回 400，界面不该发这种请求）。
+   *
+   * `limit` 缺省 10、后端夹到 1–50；返回值里的 `partial` 说明「还有更多没放进来」，
+   * 面板据此把「只显示前 N 个」写进摘要。演示模式用同一套 tokenize 规则在内存里回放。
+   */
+  searchSkills: (q: string, limit = 10) => via(
+    () => get<SkillSearchResult>(`/skills/search${query({ q, limit })}`),
+    () => mock.searchSkills(q, limit),
+  ),
+  /** 索引体检：`GET /api/skills/index`，打开检索面板时拉一次。 */
+  skillIndex: () => via(
+    () => get<SkillIndexStats>('/skills/index'),
+    () => mock.skillIndex(),
   ),
   readSkill: (name: string) => get<SkillDetail>(`/skills/${segment(name)}`),
   saveSkill: (name: string, input: SkillSaveInput) => json<SkillSaveResult>('PUT', `/skills/${segment(name)}`, input),

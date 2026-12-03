@@ -1607,6 +1607,44 @@ export interface SkillSaveResult { skill: SkillDetail; notice: string }
 export interface SkillToggleResult { skill: SkillDetail; notice: string }
 export interface SkillDeleted { deleted: string }
 
+/**
+ * 检索命中：`lines` 是正文里命中的那几行（最多 3 条，超长截断），前端只负责高亮。
+ *
+ * 为什么高亮词由前端算、而不是后端直接给带标记的 HTML：后端只回纯文本，
+ * 页面拿到命中行后仍要按「查询里真实出现过的子串」自己标 `<mark>`——
+ * 命中可能是 token 命中（例如「构建流程」拆出的双字），直接整行染色会把
+ * 不存在的子串也点亮。
+ */
+export interface SkillSearchHit {
+  name: string;
+  description: string;
+  enabled: boolean;
+  /** 命中分：命中 token 各计一次、稀有词加权、名字/说明命中再加权。 */
+  score: number;
+  lines: string[];
+}
+/** `GET /api/skills/search` 的返回；`partial` 表示还有更多命中没放进 `hits`。 */
+export interface SkillSearchResult {
+  query: string;
+  /** 命中的技能总数（可能大于 `hits.length`）。 */
+  total: number;
+  /** 本次比对过的技能篇数（索引里的全部文档）。 */
+  scanned: number;
+  /** 本次因指纹变化而重读的篇数；重读缓存命中时为 0。 */
+  refreshed: number;
+  partial: boolean;
+  hits: SkillSearchHit[];
+}
+/** `GET /api/skills/index` 的返回：索引规模与上次刷新的重读篇数。 */
+export interface SkillIndexStats {
+  docs: number;
+  tokens: number;
+  postings: number;
+  droppedDocs: number;
+  droppedTokens: number;
+  refreshed: number;
+}
+
 // ---------------------------------------------------------------- 候选技能（Skill drafts）
 /**
  * 候选技能：模型在任务里用 `skill_draft` 沉淀的经验草稿。

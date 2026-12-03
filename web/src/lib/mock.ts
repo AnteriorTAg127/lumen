@@ -2,7 +2,7 @@ import { ApiError } from './api';
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -186,6 +186,188 @@ let skillRows: MockSkillRow[] = [
     content: '起草文档：先列三级结构，再逐节写正文；润色时保留原意，只改措辞与顺序。',
   },
 ];
+
+/**
+ * 检索索引的离线替身，规则与 `crates/lumen-store/src/skill_index.rs` 逐条对齐：
+ *
+ * - 中日韩按「单字 + 相邻双字」切，拉丁/数字整词小写（单字符词丢弃）；
+ * - 查询里只要有双字/整词，就把单字全丢掉（「关键词」不会命中「关键字」）；
+ * - AND 语义，命中分 = 每个 token 计 1（df ≤ 3 的稀有词计 2）+ 名字/说明命中每题 3；
+ * - 命中行最多 3 条、每行截 160 字符，只回纯文本，高亮由页面按查询子串自己算。
+ *
+ * 演示模式没有磁盘可读，每次按当前 `skillRows` 重建索引；`refreshed` 恒 0
+ * （真后端也只有指纹变了的篇才算重读）。
+ */
+const MOCK_HIT_LINES = 3;
+const MOCK_HIT_LINE_CHARS = 160;
+const MOCK_RARE_DF = 3;
+const MOCK_FIELD_WEIGHT = 3;
+
+/** 中日韩统一表意文字 + 假名 + 谚文：这些文字没有空格分词，只能按字切。 */
+const CJK_RANGES: ReadonlyArray<readonly [number, number]> = [
+  [0x3040, 0x30ff], [0x3400, 0x4dbf], [0x4e00, 0x9fff],
+  [0xf900, 0xfaff], [0xac00, 0xd7af], [0x20000, 0x2fa1f],
+];
+const isCjkCode = (code: number): boolean => CJK_RANGES.some(([from, to]) => code >= from && code <= to);
+const isWordChar = (ch: string): boolean => /[\p{L}\p{N}]/u.test(ch);
+
+/** 把一段文本切成检索用的 token。 */
+function tokenizeText(text: string): string[] {
+  const out: string[] = [];
+  let word = '';
+  let lastCjk: string | undefined;
+  const flush = (): void => {
+    // 长度 < 2 的单字母/单数字噪声太大，直接丢。
+    if ([...word].length >= 2) out.push(word);
+    word = '';
+  };
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    const lower = ch.toLowerCase();
+    if (isCjkCode(code)) {
+      flush();
+      out.push(lower);
+      if (lastCjk !== undefined) out.push(lastCjk + lower);
+      lastCjk = lower;
+    } else if (isWordChar(ch)) {
+      lastCjk = undefined;
+      word += lower;
+    } else {
+      flush();
+      lastCjk = undefined;
+    }
+  }
+  flush();
+  return out;
+}
+
+/** 去重（保留首次出现顺序），打分与命中行才稳定。 */
+function uniqueTokens(text: string): string[] {
+  return [...new Set(tokenizeText(text))];
+}
+
+/** 单个中日韩字符。 */
+function isSingleCjk(token: string): boolean {
+  const chars = [...token];
+  return chars.length === 1 && isCjkCode(chars[0].codePointAt(0) ?? 0);
+}
+
+/** 查询 token：有双字/整词时丢掉单字，只查单字时才退回单字。 */
+function queryTokensOf(text: string): string[] {
+  const all = uniqueTokens(text);
+  const strong = all.filter(token => !isSingleCjk(token));
+  return strong.length > 0 ? strong : all;
+}
+
+const clipHitLine = (line: string): string => {
+  const chars = [...line];
+  return chars.length > MOCK_HIT_LINE_CHARS ? `${chars.slice(0, MOCK_HIT_LINE_CHARS).join('')}…` : line;
+};
+
+interface MockSkillDoc {
+  name: string;
+  description: string;
+  enabled: boolean;
+  tokens: string[];
+  fieldTokens: string[];
+  lines: string[];
+}
+
+interface MockSkillIndex {
+  key: string;
+  docs: MockSkillDoc[];
+  postings: Map<string, number[]>;
+}
+
+let mockSkillIndexCache: MockSkillIndex | undefined;
+
+/**
+ * 按当前技能行建表；`name:bytes:updatedAt` 没变就复用上次的表（与后端指纹同一口径）。
+ * 行被改过（保存/导入）时 key 变化，自动重建。
+ */
+function mockSkillIndexNow(): MockSkillIndex {
+  const key = skillRows.map(row => `${row.name}:${row.bytes}:${row.updatedAt}`).sort().join('|');
+  if (mockSkillIndexCache?.key === key) return mockSkillIndexCache;
+  const docs = [...skillRows]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(row => ({
+      name: row.name,
+      description: row.description,
+      enabled: row.enabled,
+      tokens: uniqueTokens(row.content),
+      fieldTokens: uniqueTokens(`${row.name} ${row.description}`),
+      lines: row.content.split('\n').map(line => line.trim()).filter(line => line.length > 0),
+    }));
+  const postings = new Map<string, number[]>();
+  docs.forEach((doc, index) => {
+    // 字段 token 也进倒排：只出现在名字里的词同样要搜得到，查询侧再按字段命中加权。
+    for (const token of [...doc.fieldTokens, ...doc.tokens]) {
+      const list = postings.get(token) ?? [];
+      if (list[list.length - 1] !== index) list.push(index);
+      postings.set(token, list);
+    }
+  });
+  mockSkillIndexCache = { key, docs, postings };
+  return mockSkillIndexCache;
+}
+
+/** `GET /api/skills/search` 的离线替身：形状与打分口径都对齐后端。 */
+function mockSkillSearch(input: string, limit = 10): SkillSearchResult {
+  const queryText = input.trim();
+  if (!queryText) throw new ApiError(400, 'q 不能为空');
+  const clamped = Math.min(50, Math.max(1, Math.trunc(limit) || 10));
+  const index = mockSkillIndexNow();
+  const tokens = queryTokensOf(queryText);
+  const scanned = index.docs.length;
+  const empty: SkillSearchResult = { query: queryText, total: 0, scanned, refreshed: 0, partial: false, hits: [] };
+  if (tokens.length === 0) return empty;
+  const lists = tokens.map(token => index.postings.get(token));
+  // 任何一个 token 全库都没有 → 不可能有命中（AND 语义）。
+  if (lists.some(list => !list)) return empty;
+  const postings = lists as number[][];
+  const shortest = postings.reduce((best, list, at) => (list.length < postings[best].length ? at : best), 0);
+  const lower = queryText.toLowerCase();
+  const ranked: Array<{ doc: MockSkillDoc; score: number }> = [];
+  for (const docIndex of postings[shortest]) {
+    if (!postings.every(list => list.includes(docIndex))) continue;
+    const doc = index.docs[docIndex];
+    let score = 0;
+    tokens.forEach((token, at) => { score += postings[at].length <= MOCK_RARE_DF ? 2 : 1; });
+    // 名字/说明命中再加权：字段命中比正文命中更说明「这篇讲的就是它」。
+    for (const token of tokens) if (doc.fieldTokens.includes(token)) score += MOCK_FIELD_WEIGHT;
+    ranked.push({ doc, score });
+  }
+  ranked.sort((a, b) => b.score - a.score || a.doc.name.localeCompare(b.doc.name));
+  const hits = ranked.slice(0, clamped).map(({ doc, score }) => ({
+    name: doc.name,
+    description: doc.description,
+    enabled: doc.enabled,
+    score,
+    lines: doc.lines
+      .filter(line => {
+        const lowerLine = line.toLowerCase();
+        return lowerLine.includes(lower) || tokens.some(token => lowerLine.includes(token));
+      })
+      .slice(0, MOCK_HIT_LINES)
+      .map(clipHitLine),
+  }));
+  return clone({ query: queryText, total: ranked.length, scanned, refreshed: 0, partial: ranked.length > hits.length, hits });
+}
+
+/** `GET /api/skills/index` 的离线替身：按当前技能行算一篇合理的索引规模。 */
+function mockSkillIndexStats(): SkillIndexStats {
+  const index = mockSkillIndexNow();
+  let postings = 0;
+  for (const list of index.postings.values()) postings += list.length;
+  return {
+    docs: index.docs.length,
+    tokens: index.postings.size,
+    postings,
+    droppedDocs: 0,
+    droppedTokens: 0,
+    refreshed: 0,
+  };
+}
 /**
  * 演示模式的候选技能（draft）：真后端把它们存在 `<data_dir>/skills/_drafts/<name>.md`，
  * 这里用一张内存 Map 同构地回放。种子 1–2 条，`proposedAt` 必须是过去的时间——
@@ -1333,6 +1515,9 @@ export const mock = {
       .map(({ content: _content, ...rest }) => rest);
     return clone({ items, root: '/mock/skills' });
   },
+  /** 检索与索引体检：与 `GET /api/skills/search` / `/index` 同构，规则见上面的 tokenize 实现。 */
+  searchSkills: (q: string, limit?: number): SkillSearchResult => mockSkillSearch(q, limit),
+  skillIndex: (): SkillIndexStats => mockSkillIndexStats(),
   // ------------------------------------------------------------ 候选技能（draft）
   skillDrafts: (bucket?: DraftBucket): SkillDraftListResult => {
     // 与真后端一致：新的在前（proposedAt 降序），列表不带正文；`bucket` 只看那一档。

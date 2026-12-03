@@ -532,6 +532,42 @@ async function seedSkill(base, name = 'e2e-skill') {
   }
 }
 
+/**
+ * 技能检索组的播种：两条技能的中文正文只差一个双字（构建流程 / 构建脚本）。
+ * 查询「构建流程」在 AND 语义下只该命中前一条——这是 tokenize + AND 的可观察行为。
+ */
+async function seedSearchSkillPair(base) {
+  const flow = 'e2e-search-flow';
+  const script = 'e2e-search-script';
+  const put = async (name, description, body) => {
+    const response = await fetch(`${base}/api/skills/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ description, body, enabled: true }),
+    });
+    return { name, status: response.status, ok: response.ok };
+  };
+  try {
+    const flowRow = await put(flow, '构建流程的固定步骤', '## 构建流程\n1. 先跑 lint，再跑单测。\n2. 两条都绿才允许合并。');
+    const scriptRow = await put(script, '构建脚本的位置说明', '## 构建脚本\n构建脚本放在 scripts/build.sh，别在正文里写死路径。');
+    return {
+      base, flow, script,
+      ok: flowRow.ok && scriptRow.ok,
+      detail: `${flow}=${flowRow.status} · ${script}=${scriptRow.status}`,
+    };
+  } catch (error) {
+    return { base, flow, script, ok: false, detail: `PUT 失败：${error.message}` };
+  }
+}
+
+/** 收尾：两条播种技能都删掉，别留在数据目录里污染后续运行。 */
+async function cleanSearchSkillPair(seed) {
+  if (!seed || !seed.flow) return;
+  for (const name of [seed.flow, seed.script]) {
+    await fetch(`${seed.base}/api/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }).catch(() => null);
+  }
+}
+
 async function clickWithScript(cdp, script) {
   const spot = await evaluate(cdp, `(() => { ${script} })()`);
   if (!spot) return { ok: false, detail: '坐标脚本没有返回结果' };
@@ -2008,6 +2044,153 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     },
   },
   {
+    // 技能检索面板：真的建两条中文技能，搜「构建流程」验证 AND 语义只命中一条，
+    // 再验命中行高亮、点整条打开右侧详情、两种空态、索引底栏，以及「空查询不发请求」。
+    // 播种放在导航前：首帧加载时左栏列表与检索索引都能看到这两条真实技能。
+    key: 'skills-search',
+    path: '/skills',
+    title: '技能检索 · 桌面（搜索 / 高亮 / 空态）',
+    timeout: 25000,
+    before: async ({ base }) => seedSearchSkillPair(base),
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const input = document.querySelector('input[data-skill-search]');
+      const stats = document.querySelector('[data-skill-index-stats]');
+      const idle = document.querySelector('[data-skill-search-empty="idle"]');
+      add('检索输入框带 data-skill-search', !!input, input ? 'placeholder=' + input.placeholder : '没有 input[data-skill-search]');
+      add('placeholder 是「搜技能名、说明或正文…」', !!input && input.placeholder === '搜技能名、说明或正文…',
+        input ? input.placeholder : '缺输入框');
+      add('未搜索时是 idle 空态', !!idle && (idle.textContent || '').includes('输入关键词开始搜索'),
+        idle ? (idle.textContent || '').trim() : '缺 idle 空态');
+      add('未搜索时没有结果容器', !document.querySelector('[data-skill-search-results]'));
+      add('索引底栏已拉到数字', !!stats && /索引\\s*\\d+\\s*篇\\s*·\\s*\\d+\\s*词\\s*·\\s*\\d+\\s*倒排项/.test(stats.textContent || ''),
+        stats ? (stats.textContent || '').replace(/\\s+/g, ' ').trim() : '缺底栏（/api/skills/index 没有返回）');
+      return { checks };
+    })()`,
+    after: async ({ cdp, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail == null ? '' : String(detail) });
+      if (!seed || !seed.ok) {
+        add('播种两条中文技能（构建流程 / 构建脚本）', false, seed ? seed.detail : '没有播种结果');
+        return checks;
+      }
+      const snapshot = () => evaluate(cdp, `(() => {
+        const input = document.querySelector('input[data-skill-search]');
+        const box = document.querySelector('[data-skill-search-results]');
+        const hits = [...document.querySelectorAll('[data-skill-search-hit]')];
+        const summary = document.querySelector('[data-skill-search-summary]');
+        const stats = document.querySelector('[data-skill-index-stats]');
+        const idle = document.querySelector('[data-skill-search-empty="idle"]');
+        const none = document.querySelector('[data-skill-search-empty="none"]');
+        const area = document.querySelector('.skills-main textarea');
+        const main = document.querySelector('.skills-main');
+        return {
+          value: input ? input.value : null,
+          results: !!box,
+          names: hits.map(node => node.getAttribute('data-skill-search-hit')),
+          marks: [...document.querySelectorAll('[data-skill-search-hit] mark')].map(node => (node.textContent || '')),
+          summary: summary ? (summary.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          stats: stats ? (stats.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          idle: idle ? (idle.textContent || '').trim() : '',
+          none: none ? (none.textContent || '').trim() : '',
+          detailBody: area ? area.value : '',
+          detailText: main ? (main.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 180) : '',
+        };
+      })()`);
+      const waitFor = async (predicate, timeout = 9000) => {
+        const deadline = Date.now() + timeout;
+        let snap = await snapshot();
+        while (Date.now() < deadline) {
+          if (predicate(snap)) return snap;
+          await sleep(200);
+          snap = await snapshot();
+        }
+        return snap;
+      };
+      const pressKey = async (key, code, virtualKeyCode, text) => {
+        const payload = { key, code, windowsVirtualKeyCode: virtualKeyCode, nativeVirtualKeyCode: virtualKeyCode };
+        await cdp.send('Input.dispatchKeyEvent', text === undefined
+          ? { type: 'rawKeyDown', ...payload }
+          : { type: 'keyDown', ...payload, text, unmodifiedText: text });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...payload });
+      };
+      // 像用户一样改输入框：聚焦 → 全选 → 退格 → 插入文本（受控组件不吃直接写 value）。
+      const type = async (value, { enter = false } = {}) => {
+        const focused = await evaluate(cdp, `(() => {
+          const input = document.querySelector('input[data-skill-search]');
+          if (!input) return false;
+          input.focus();
+          input.select();
+          return document.activeElement === input;
+        })()`);
+        if (!focused) return false;
+        await pressKey('Backspace', 'Backspace', 8);
+        if (value) await cdp.send('Input.insertText', { text: value });
+        if (enter) await pressKey('Enter', 'Enter', 13, '\\r');
+        return true;
+      };
+      try {
+        // 1) AND 语义：只含「构建脚本」的那条缺「流程」双字，必须被挡掉。
+        const typed = await type('构建流程');
+        const searched = await waitFor(snap => snap.names.includes(seed.flow));
+        add('键入「构建流程」后出现命中', typed && searched.names.includes(seed.flow),
+          `输入=${typed ? 'ok' : '输入框不可聚焦'} · hits=${searched.names.join(' | ') || '无'}`);
+        add('结果里没有 e2e-search-script（AND 语义挡掉只含「构建脚本」的那条）',
+          !searched.names.includes(seed.script), `hits=${searched.names.join(' | ') || '无'}`);
+        add('只命中一条', searched.names.length === 1, `hits=${searched.names.join(' | ') || '无'}`);
+        add('摘要文案「N 个命中 · 扫了 N 篇 · 索引重读 N 篇」',
+          /^\d+ 个命中 · 扫了 \d+ 篇 · 索引重读 \d+ 篇/.test(searched.summary), searched.summary || '缺摘要');
+        add('命中行用 <mark> 高亮查询词「构建流程」',
+          searched.marks.length >= 1 && searched.marks.join('').includes('构建流程'),
+          `marks=${searched.marks.join(' | ') || '无'}`);
+
+        // 2) 点整条 → 复用页面已有的「选中技能」打开右侧详情：编辑器正文里能读到播种文本。
+        const clicked = await clickWithScript(cdp, `
+          const hit = document.querySelector('[data-skill-search-hit="${seed.flow}"]');
+          if (!hit) return { missing: '检索结果里没有 ${seed.flow}' };
+          hit.scrollIntoView({ block: 'center' });
+          const rect = hit.getBoundingClientRect();
+          const x = Math.round(rect.x + rect.width / 2);
+          const y = Math.round(rect.y + rect.height / 2);
+          const top = document.elementFromPoint(x, y);
+          return { x, y, inside: !!top && (top === hit || hit.contains(top)), hit: top ? (top.className || top.tagName) : '' };
+        `);
+        const opened = clicked.ok ? await waitFor(snap => snap.detailBody.includes('构建流程')) : { detailBody: '', detailText: '' };
+        add('点检索命中能打开右侧详情（正文含「构建流程」）',
+          !!clicked.ok && opened.detailBody.includes('构建流程'),
+          clicked.ok ? `正文=${opened.detailBody.replace(/\s+/g, ' ').slice(0, 60) || '空'}` : clicked.detail);
+
+        // 3) 清空 → idle 空态，结果容器整个撤掉（不是渲染空列表）。
+        await type('');
+        const idle = await waitFor(snap => !snap.results && !!snap.idle);
+        add('清空查询显示 idle 空态', idle.idle.includes('输入关键词开始搜索'), idle.idle || '缺 idle 空态');
+        add('清空查询后结果容器不渲染', !idle.results);
+
+        // 4) 有查询但没命中 → none 空态，文案带回查询词。
+        await type('零命中词zzz');
+        const none = await waitFor(snap => !!snap.none);
+        add('无命中显示 none 空态', none.none.includes('没有匹配「零命中词zzz」的技能'), none.none || '缺 none 空态');
+        add('无命中时结果容器不渲染', !none.results);
+
+        // 5) 负向：空输入回车不该发 /api/skills/search。先清 Resource Timing 缓冲，
+        //    再看这一小段时间里有没有该路径的资源条目（fetch 一定会留条目）。
+        await evaluate(cdp, "performance.clearResourceTimings(); 'cleared'");
+        const cleared = await type('', { enter: true });
+        await sleep(900); // 盖住 250ms 防抖与 Enter 立即搜两条路径
+        const requests = await evaluate(cdp, `performance.getEntriesByType('resource')
+          .map(entry => entry.name)
+          .filter(name => name.includes('/api/skills/search'))`);
+        add('空输入回车不发检索请求（资源条目里没有 /api/skills/search）',
+          cleared && Array.isArray(requests) && requests.length === 0,
+          `requests=${(requests || []).join(', ') || '无'}`);
+        return checks;
+      } finally {
+        await cleanSearchSkillPair(seed);
+      }
+    },
+  },
+  {
     // 技能页窄屏：竖屏手机上左清单 + 右编辑器要让位成上下堆叠，且不能横向溢出。
     // 断言只看布局事实（有没有溢出、两块是否都还在、编辑器是否够高），不看具体技能内容。
     key: 'skills-narrow',
@@ -2043,6 +2226,115 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('编辑器里有正文区域', !!document.querySelector('.skills-main textarea, .skills-main .skills-editor'));
       return { checks };
     })()`,
+  },
+  {
+    // 技能检索的窄屏组：390×844 下搜索出结果，摘要与索引底栏要能换行、整页仍不横向溢出。
+    // 单独成组（而不是塞进 skills-narrow）：检索要有命中才看得到摘要，得有自己的一份中文播种。
+    key: 'skills-search-narrow',
+    path: '/skills',
+    title: '技能检索 · 窄屏（390×844 换行不溢出）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 25000,
+    before: async ({ base }) => seedSearchSkillPair(base),
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const panel = document.querySelector('.skills-search-panel');
+      const input = document.querySelector('input[data-skill-search]');
+      const stats = document.querySelector('[data-skill-index-stats]');
+      add('窄屏下检索面板渲染了', !!panel);
+      add('窄屏下检索输入框可聚焦', !!input);
+      add('窄屏下索引底栏有数字', !!stats && /\\d+/.test(stats.textContent || ''),
+        stats ? (stats.textContent || '').replace(/\\s+/g, ' ').trim() : '缺底栏');
+      if (panel) {
+        const rect = panel.getBoundingClientRect();
+        add('窄屏下检索面板不超出视口', rect.right <= window.innerWidth + 2,
+          'right=' + Math.round(rect.right) + ' · innerWidth=' + window.innerWidth);
+      }
+      add('窄屏下没有横向溢出（scrollWidth 不超过视口）',
+        document.documentElement.scrollWidth <= window.innerWidth + 2,
+        'scrollWidth=' + document.documentElement.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      return { checks };
+    })()`,
+    after: async ({ cdp, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail == null ? '' : String(detail) });
+      if (!seed || !seed.ok) {
+        add('窄屏播种两条中文技能', false, seed ? seed.detail : '没有播种结果');
+        return checks;
+      }
+      const snapshot = () => evaluate(cdp, `(() => {
+        const input = document.querySelector('input[data-skill-search]');
+        const hits = [...document.querySelectorAll('[data-skill-search-hit]')];
+        const summary = document.querySelector('[data-skill-search-summary]');
+        const stats = document.querySelector('[data-skill-index-stats]');
+        const range = node => {
+          if (!node) return null;
+          const rect = node.getBoundingClientRect();
+          return { left: Math.round(rect.left), right: Math.round(rect.right), height: Math.round(rect.height) };
+        };
+        const wrap = node => node ? getComputedStyle(node).flexWrap : '';
+        return {
+          results: !!document.querySelector('[data-skill-search-results]'),
+          names: hits.map(node => node.getAttribute('data-skill-search-hit')),
+          summary: summary ? (summary.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          stats: stats ? (stats.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          summaryBox: range(summary),
+          statsBox: range(stats),
+          summaryWrap: wrap(summary),
+          statsWrap: wrap(stats),
+          docWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+          hitRight: hits.length ? Math.round(Math.max(...hits.map(node => node.getBoundingClientRect().right))) : 0,
+        };
+      })()`);
+      const waitFor = async (predicate, timeout = 9000) => {
+        const deadline = Date.now() + timeout;
+        let snap = await snapshot();
+        while (Date.now() < deadline) {
+          if (predicate(snap)) return snap;
+          await sleep(200);
+          snap = await snapshot();
+        }
+        return snap;
+      };
+      const type = async value => {
+        const focused = await evaluate(cdp, `(() => {
+          const input = document.querySelector('input[data-skill-search]');
+          if (!input) return false;
+          input.focus();
+          input.select();
+          return document.activeElement === input;
+        })()`);
+        if (!focused) return false;
+        for (const phase of ['rawKeyDown', 'keyUp']) {
+          await cdp.send('Input.dispatchKeyEvent', {
+            type: phase, key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8,
+          });
+        }
+        if (value) await cdp.send('Input.insertText', { text: value });
+        return true;
+      };
+      try {
+        const typed = await type('构建流程');
+        const snap = await waitFor(state => state.names.includes(seed.flow));
+        add('窄屏下键入「构建流程」出命中', typed && snap.names.includes(seed.flow),
+          `输入=${typed ? 'ok' : '输入框不可聚焦'} · hits=${snap.names.join(' | ') || '无'}`);
+        add('窄屏下只命中一条（AND 语义没被丢）', snap.names.length === 1, `hits=${snap.names.join(' | ') || '无'}`);
+        add('窄屏下摘要文案完整', /^\d+ 个命中 · 扫了 \d+ 篇 · 索引重读 \d+ 篇/.test(snap.summary), snap.summary || '缺摘要');
+        add('窄屏摘要可换行（flex-wrap: wrap）', snap.summaryWrap === 'wrap', `flex-wrap=${snap.summaryWrap || '无'}`);
+        add('窄屏索引底栏可换行（flex-wrap: wrap）', snap.statsWrap === 'wrap', `flex-wrap=${snap.statsWrap || '无'}`);
+        const inside = box => !!box && box.left >= -2 && box.right <= snap.innerWidth + 2;
+        add('窄屏摘要与底栏都没越出视口', inside(snap.summaryBox) && inside(snap.statsBox),
+          `summary=${JSON.stringify(snap.summaryBox)} · stats=${JSON.stringify(snap.statsBox)} · innerWidth=${snap.innerWidth}`);
+        add('窄屏命中卡不越出视口', snap.hitRight <= snap.innerWidth + 2, `hitRight=${snap.hitRight} · innerWidth=${snap.innerWidth}`);
+        add('窄屏出结果后整页仍无横向溢出', snap.docWidth <= snap.innerWidth + 2,
+          'scrollWidth=' + snap.docWidth + ' · innerWidth=' + snap.innerWidth);
+        return checks;
+      } finally {
+        await cleanSearchSkillPair(seed);
+      }
+    },
   },
   {
     // 模型页窄屏（390×844）：既量布局（无横向溢出 / 卡片可见 / 模态 chip 行不越界），也量真实交互。
