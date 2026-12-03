@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.87.0-x64`，`cargo test --workspace` 992 passed、smoke 580 项、e2e 750 项（56 组），
+版本基线：`v0.88.0-y65`，`cargo test --workspace` 996 passed、smoke 583 项、e2e 782 项（57 组），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -1038,3 +1038,15 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 **数字**：`cargo test --workspace` **992 passed**（983 → +9：store 4、api 2、cli 3）、release smoke **580/580**（+5）、release e2e **750/750 @ 56 组**（+46：翻页 6、概览 28、窄屏 12）、openapi 243 ops / 198 paths、clippy（含 `--all-targets`）/fmt/tsc/build 全绿；release 48,406,968 B；7787 = 0.87.0（`/api/skills/usage?days=7&limit=2&offset=0` → `matched 0 / hasMore false / limit 2 / offset 0`）。
 
 **教训**：①`scripts/e2e-web.sh` 默认端口 7811 被另一趟占着时会以「端口已被占用」失败，看着像功能红；②截图链路里 headless shell 没有中文字体、demo 的全局审批弹窗会盖住页面、滚动容器是 `.section-page` 而不是 window——三件事都要单独处理，否则截图对不上断言；③子代理用 `pkill -f <自己的脚本名>` 停临时服务时会把执行它的 bash 一起杀掉（本轮真发生一次），停服务要用 `ps -eo pid,cmd` 精确查。
+
+## 六十、0.88.0 的复核：描述字数是算出来的，不是数出来的
+
+前三版一直在解释「描述太短为什么没人读」：0.83 给出阈值与体检项、0.84 把标记接进复盘、0.87 让终端与概览也看得见。但**编辑器里仍然什么都不说**——人写完 5 个字按保存，直到清单把它标红才知道不够。
+
+这一版把「几个字」做成字段：`SkillSummary`/`DraftSummary` 的 `descriptionChars`，与 `thinDescription` 由**同一次** `trim().chars().count()` 算出（`description_metrics` 是唯一判据，两个公开出口各取一半）。前端编辑器只显示、不算；CLI `skill show` 打「描述 11 字（不到 12 字，模型难判断何时该用）」。
+
+**一处刻意的自相矛盾**：编辑器显示不 trim、判定 trim。11 个字加一个尾随空格时屏幕上写着「12 / 12 字」，警告却仍在——两句话都是真的（屏幕上是 12 个字符，内容是 11 个字）。若显示也 trim，用户按空格时数字会跳；若判定不 trim，补个空格就能让警告消失而保存后照样被判薄。e2e 用「11 字 + 1 空格」这条用例把这个不对称钉住，避免以后有人「顺手修一下」。
+
+**数字**：`cargo test --workspace` **996 passed**（992 → +4：store 2、api 1、cli 1）、release smoke **583/583**（+3）、release e2e **782/782 @ 57 组**（+32）、openapi 243 ops / 198 paths（没加路由，只补 schema 与 required）、clippy（含 `--all-targets`）/fmt/tsc/build 全绿；release 48,424,248 B；7787 = 0.88.0（线上那个真实技能 `release-notes` 现在回 `descriptionChars: 11 / thinDescription: true`）。
+
+**教训**：①`crates/lumen-api/src/routes/skills.rs` 的响应是手写 `json!`，加字段**不会**自动带出——子代理第一版漏了这一行，靠 curl 才发现；②`crates/lumen-api/tests/skills.rs` 并不存在，同类测试得放进 `skill_drafts.rs`（fixture 轻）而不是 `doctor.rs`（会真扫插件目录）；③编辑器组必须独立成 `skills-editor-desc`：「首屏快照」型断言经不起任何交互改动。

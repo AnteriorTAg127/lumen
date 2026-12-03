@@ -3519,8 +3519,9 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 
 技能清单里只有名字和一句 `description`，模型就是靠这句话判断「什么时候该用它」。描述太短（`trim` 后不足 12 个字符）的技能会被挑中却读不到——它没有足够的信息让人（或模型）判断该不该用。这一项把这类技能**按字数排出来**，仅此而已。
 
+- **字数是字段，不是让你自己数**：`SkillSummary.descriptionChars`（0.88.0）就是这个字符数，`thinDescription` 是它 `< 12` 的结果——两个字段出自**同一次** `trim`（`lumen_store::description_metrics`）。编辑器、CLI、接口一律读字段，不再各自 `chars().count()`：数一遍就是多一套口径，`list` 说 12 字而 `doctor` 说 thin 的那天，没人知道该信谁。
 - **口径**：`trim` 后按**字符数**（`chars().count()`，一个汉字算 1），阈值 `THIN_DESCRIPTION_CHARS = 12`（`crates/lumen-store/src/skills.rs`）。不按词：中文没有空格，按词切会把「起草文档」当一个词，而它 4 字显然不够。不按显示宽度：全角半角混排时用户没法自己数。「描述为空」也走同一条回落规则（`description` 缺省时取正文首行），空串必然算 thin。
-- **`SkillSummary.thinDescription`**：`GET /api/skills` 的每项、`GET /api/skills/{name}` 的 `summary` 都带这个布尔，由 store 在解析 frontmatter 时顺带算好（`list()` 不会为一个布尔多读一遍正文）。CLI 的 `lumen skill list --json` 与 HTTP 同名字段 `thinDescription`（0.84.0 起该命令的 JSON 已换成 `serde`，与 `SkillSummary` 逐字段对齐）；表格模式则在名字后紧跟一个 `~`，表尾汇总「N 个技能的描述不到 12 个字」，`thinCount` 只算**这一页**。
+- **`SkillSummary.thinDescription`**：`GET /api/skills` 的每项、`GET /api/skills/{name}` 的 `summary`、`GET /api/skills/drafts` 的每项都带这个布尔（与同项的 `descriptionChars` 同源），由 store 在解析 frontmatter 时顺带算好（`list()` 不会为一个布尔多读一遍正文）。CLI 的 `lumen skill list --json` 与 HTTP 同名字段 `thinDescription`（0.84.0 起该命令的 JSON 已换成 `serde`，与 `SkillSummary` 逐字段对齐）；表格模式则在名字后紧跟一个 `~`，表尾汇总「N 个技能的描述不到 12 个字」，`thinCount` 只算**这一页**。
 - **等级只到 `warn`**：描述短**不阻断使用**，技能照样注入、照样能读；它只是让模型难判断。所以它既不像 `sessions.skill-missing` 那样 1~4 warn / ≥5 fail 分级（那是「引用断了」，断得越多越接近坏掉；这里 5 个和 50 个短描述是同一类问题，升级成 fail 只会逼人删技能），也不会在 `summary` 里出现 `fail`。
 - **`fixable: false`**：能修的只有那句话本身，体检不代劳。`remedy` 指向 `lumen skill show <name>` 与 `docs/features/skills.md` 的「描述怎么写」。
 - **技能库为空时不出这一项**：「没有技能」不是缺陷，给一条「0 个技能的描述太短」只会教人忽略体检。技能目录**读失败**时按既有风格记一条 `fail`（`读不出技能目录：<系统原话>`）。
@@ -4241,7 +4242,7 @@ export interface NetworkProbe {
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/api/skills?query=&enabledOnly=` | `{items: SkillSummary[], root}`；顺带 `ensure` 出根目录。每项带 `thinDescription`（描述 `trim` 后 < 12 字符，服务端算好，见「技能描述体检」） |
+| GET | `/api/skills?query=&enabledOnly=` | `{items: SkillSummary[], root}`；顺带 `ensure` 出根目录。每项带 `descriptionChars`（描述 `trim` 后的字符数）与 `thinDescription`（该数 < 12；两者由同一次 `trim` 算出，见「技能描述体检」） |
 | GET | `/api/skills/{name}` | `{summary, frontmatter, body}` |
 | PUT | `/api/skills/{name}` | 新建或覆盖：`{description?, body, enabled?, allowedTools?}` |
 | PATCH | `/api/skills/{name}` | 只改启用位：`{enabled: bool}`，正文与其它 frontmatter 键原样保留 |
@@ -4254,6 +4255,8 @@ export interface NetworkProbe {
 interface SkillSummary {
   name: string;
   description: string;
+  descriptionChars: number; // description.trim().chars().count()，一个汉字算 1（0.88.0）
+  thinDescription: boolean; // descriptionChars < 12；与上面同一个 trim 结果
   enabled: boolean;
   bytes: number;
   updatedAt: string;   // 文件 mtime 的 RFC3339；取不到时退回读取时刻
@@ -4530,7 +4533,7 @@ curl -sS 'http://127.0.0.1:7787/api/skills/usage?days=7&thinOnly=1&limit=20&offs
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/api/skills/drafts?bucket=` | `{count, items: DraftSummary[]}`，按 `proposedAt` 降序、同名升序；`bucket` 是过滤后的条数。每项带 `thinDescription`（草稿允许空描述，此时必为 `true`） |
+| GET | `/api/skills/drafts?bucket=` | `{count, items: DraftSummary[]}`，按 `proposedAt` 降序、同名升序；`bucket` 是过滤后的条数。每项带 `descriptionChars` 与 `thinDescription`（草稿允许空描述，此时是 `0 字` + `true`） |
 | POST | `/api/skills/drafts` | `{name, description?, body, sourceSession?, proposedBy?}` → `DraftSummary`；`description` 可以空（半成品也值得先落下来，列表里标 `thinDescription`），同名候选覆盖、同名真技能 409 |
 | POST | `/api/skills/drafts/purge` | `{olderThanDays, dryRun?}` → `PurgeReport`；批量清沉睡候选（只给人用） |
 | GET | `/api/skills/drafts/{name}` | `{ ...DraftSummary, body }`；名字非法 400、不存在 404 |
@@ -4541,6 +4544,8 @@ curl -sS 'http://127.0.0.1:7787/api/skills/usage?days=7&thinOnly=1&limit=20&offs
 interface DraftSummary {
   name: string;
   description: string;
+  descriptionChars: number; // 与 SkillSummary.descriptionChars 同一口径；空描述是 0
+  thinDescription: boolean; // descriptionChars < 12
   proposedBy: string;      // session:s_xxx / agent / api（POST 缺省记 api）
   proposedAt: string;      // UTC RFC3339（毫秒）
   sourceSession: string | null;

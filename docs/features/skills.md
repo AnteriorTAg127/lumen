@@ -42,7 +42,7 @@
 
 `<runtime_state>` 里的技能清单只有「name + description」两列（见下「缓存友好」）。模型没有别的信息可用来判断「这个请求该不该用这个技能」——正文要等它调用 `skill_read` 才看得到，而决定要不要读，靠的就是这一句描述。所以描述太短不是文风问题，它是**「被挑中却没读过」的头号原因**：清单里只有「起草文档」四个字，模型既不知道什么场景算起草、也不知道产出是什么，只能靠猜，猜错就漏读。
 
-`SkillSummary.thinDescription`（`GET /api/skills`、`skill list --json` 都带）与体检项 `skills.thin-description` 就是给这件事的**启发式体检**。0.84.0 起，使用台账的复盘条（`GET /api/skills/usage` 的 `gaps[]`）也用同一把尺子：**复盘条会用这个判据给 gap 标上已知原因**（`thinDescription`，全量计数在 `totals.thinGaps`），于是「被挑中却没读过」里有多少条是补一句说明就能解决的，不用逐条去猜。
+`SkillSummary.descriptionChars`（`trim` 后的字符数）与 `thinDescription`（它 `< 12`）是一对：**字数是服务端算的**——store 解析 frontmatter 时数一次，HTTP、`skill list --json`、`skill show`、体检全都读同一个数，编辑器（`/skills` 页面）只显示它，不再自己数一遍。数两遍就有两套口径，迟早出现「页面上写着 12 字、体检却说这条太短」。这两个字段与服务端的体检项 `skills.thin-description` 就是给这件事的**启发式体检**。0.84.0 起，使用台账的复盘条（`GET /api/skills/usage` 的 `gaps[]`）也用同一把尺子：**复盘条会用这个判据给 gap 标上已知原因**（`thinDescription`，全量计数在 `totals.thinGaps`），于是「被挑中却没读过」里有多少条是补一句说明就能解决的，不用逐条去猜。
 
 - **口径**：`description` 去首尾空白后按**字符数** `< 12`（`THIN_DESCRIPTION_CHARS`，`crates/lumen-store/src/skills.rs`）。空串、全空白必然算 thin；没写 `description` 的技能回落成正文首行后照同一把尺子量。
 - **为什么按字符，不按词**：中文不用空格分词，按词切会把「起草文档」当成一个词（1 个"词"），阈值被迫定在 2–3，英文那边又不够用。按字符简单、可解释、用户能自己数：12 个汉字或 12 个字母，是「一句能被读懂的话」而不是「一句足够长的话」的下限。也不按显示宽度——全角半角混排时宽度没人算得清，「我写了 12 个字」必须和经验一致。
@@ -68,6 +68,7 @@
 
 - **`~` 长在名字里，不另起一列**：它是「这条说明太短」的附注，不是技能的一个属性列。单独一列会让每一行都多出一个几乎总为空的列，把 28 字宽的名字列和人读的说明列一起推歪；按列取字段的 `awk` / `cut` 脚本也得跟着改。技能名很少到 27 字，跟在名字后面既不占宽，也能一眼对上是谁。
 - **`thin == 0` 时没有那一行**：正常的库不该每次都被提醒「一切正常」，打出来只会教人忽略这一行。
+- **`skill show <name>` 多一行字数**：头部两行（名字 · 字节、`SKILL.md` 路径）之后、`---` 之前打一行 `描述 32 字`；不到 12 字时写成 `描述 11 字（不到 12 字，模型难判断何时该用）`。数字就是 `descriptionChars`，CLI 不另数——`list` 的 `~`、`show` 的这一行、`--json` 的字段三处永远一致。`skill show --json` 的 `summary` 里同样是 `descriptionChars`（与 `GET /api/skills` 逐字段对齐）。
 - **`--json` 的 `thinCount` 是「本页」口径**：只算 `--limit` / `--offset` 之后真正打出来的那几条，**不是全库**——全库有几个薄描述技能看 `lumen doctor` 的 `skills.thin-description`（那一项永远看全库）。同一页里每项还带 `thinDescription`，与 `GET /api/skills` 完全同名字段。
 - **最多点名 5 个**，再多就在名单后面写「等 N 个」（N 与句首的数字相同，是这一页的总数），全量名单看 `--json`。
 
