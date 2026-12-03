@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.80.0-q57`，`cargo test --workspace` 943 passed、smoke 556 项、e2e 651 项（52 页），
+版本基线：`v0.81.0-r58`，`cargo test --workspace` 951 passed、smoke 560 项、e2e 662 项（53 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -913,3 +913,27 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 3. 台账按 **UTC 天**翻页：东八区早上八点前后「今天」会跳。聚合需要无歧义基准，本地日历的代价（夏令时、出差、容器 UTC）远大于收益；接口把 `since` 原样给出，要本地日历自己换算。
 4. 只在「程序走到那三处」时记账：直接改 `SKILL.md`、外部脚本读技能，都不会出现在台账里——它记的是**这个服务里**的使⽤。
 5. Windows 真机仍未跑。
+
+## 五十三、0.81.0 的复核（技能复盘：被挑中却没读过）
+
+**为什么这版**
+
+0.80.0 有了 `picked / searched / read` 三个计数，但数字还得人自己去读表。这版把它变成一句结论：**哪些技能模型看到了却没去取正文**。`picked` 高、`read` 低的技能，要么说明名与描述已经够用（可以不写正文），要么说明清单写得让人不想点开——两种都值得看一眼。
+
+**做了什么**
+
+- `SkillUsageRow.unread = max(picked − read, 0)`（派生列，不进库）；
+- `SkillUsageSummary.gaps[]`：只含 `unread > 0` 的技能，`gap` 降序、同分按名字升序，最多 20 条；`totals.gaps` 是**全部**满足条件的技能数，跟着截断就没有意义（21 个与 200 个会看起来一样）；
+- `gaps` 从已经聚合好的 `items` 现算（私有纯函数 `gaps_from`），**不新增 SQL、不加列**：窗口口径只有一份，复盘与主表不会互相矛盾；
+- `read > picked`（库被直改才会出现）压成 0：负数没法渲染，还会抵掉别的技能的真实缺口、把 `totals.gaps` 算小；
+- CLI `lumen skill usage` 人读表加「未读」列，末尾一行 `被挑中却没读过 N 个：a(3)、b(2)…（最多列 3 个，全量看 --json）`；
+- `/skills` 页复盘条 `[data-skill-review]`：`最近 7 天：N 个技能被挑中却没读过` + 最多 5 个 `name(gap)` chip（点击即选中该技能），无 gap 时整块不渲染。
+
+**数字**：`cargo test --workspace` **951 passed**（943 → +8：store 纯函数 2、API 用例 5、openapi 契约 1）、release smoke **560/560**（+4）、release e2e **662/662 @ 53 页**（+11：复盘条）、openapi 242 ops / 197 paths（没加路由）、clippy（含 `--all-targets`）/fmt/tsc/build 全绿；release 48,171,960 B；7787 = 0.81.0（`/api/skills/usage?days=7` → `{"days":7,"gaps":[],"items":[],"since":"2026-11-27","totals":{"gaps":0,"picked":0,"read":0,"searched":0,"skills":0}}`）。
+
+**这版没解决的**
+
+1. `picked` 与 `read` 只回答「有没有」，不回答「为什么」——模型是因为摘要够用才不读，还是因为清单没吸引力，得靠人读对话；
+2. 复盘条只按窗口总量，不区分技能是「新加的还没被用过」还是「老技能被冷落」——后者才是真要改的，需要按技能的创建时间做对照（下一步）；
+3. `gaps` 上限 20 仍在 `skills.md` 里写着「先修哪几个」，没有做「按类型/目录分组」的归因；
+4. Windows 真机仍未跑。

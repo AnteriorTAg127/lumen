@@ -214,6 +214,7 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M83 | 0.76.0 | `v0.76.0-m53` | 页面动作令牌**落库**（迁移 v15 `page_action_tokens`，120 秒 TTL 跨重启仍可确认，裁决走 CAS；不存在 400 / 已裁决或过期 410）+ release 崩溃栈偏移（`/proc/self/maps` 折 `lumen+0x…`、附 `addr2line` 一行；抓栈改 `{:#}`，因为默认 `Display` 在 strip 后每帧只吐 `<unknown>`） |
 | M84 | 0.77.0 | `v0.77.0-n54` | **候选技能（draft）**：模型用 `skill_draft` 提、人才能采纳（页面或 `POST /api/skills/drafts/{name}/promote`），没有 promote 工具；宏观上把「自我管理」切成「模型能提、人能验收」两半；`skill_search` 与 `lumen skill` CLI 一并进 |
 | M85 | 0.78.0 | `v0.78.0-o55` | 候选按**多久没动**分档（`fresh`/`stale` 7 天/`sleeping` 30 天，按 `updatedAt` 而不是提议时间）+ 批量清理（先 dryRun 再确认，只由人触发）；`lumen skill drafts`；`scripts/verify-windows.ps1` 真机校验 16 项 |
+| M88 | 0.81.0 | `v0.81.0-r58` | **技能复盘**：`SkillUsageRow.unread = max(picked − read, 0)` + `gaps[]`（只含 `unread > 0`，`gap` 降序同分名字升序，最多 20 条）+ `totals.gaps`（全量，不受截断）；`gaps` 从已聚合的 `items` 现算，不新增 SQL/列；`/skills` 页复盘条「最近 7 天：N 个技能被挑中却没读过」+ 名字 chip（点击选中该技能） |
 | M87 | 0.80.0 | `v0.80.0-q57` | **技能使用台账**：迁移 v16 `skill_usage_daily`（UTC 天 × 技能，`picked`/`searched`/`read` 三列 + `last_at`，`ON CONFLICT DO UPDATE` 累加）；三个写入点都在程序里（提示词挑中、检索命中、`skill_read` 成功），**没有 HTTP 写入口**；`GET /api/skills/usage?days=7`、`lumen skill usage`、`/skills` 页每行「7 天：挑中 X · 检索 Y · 读 Z / 没被用上」 |
 | M86 | 0.79.0 | `v0.79.0-p56` | 技能检索换成**倒排索引**（`crates/lumen-store/src/skill_index.rs`：CJK 单字+双字切词、`len+mtime` 指纹增量刷新、字段命中 ×3、稀有词 ×2）；工具短查询 AND、提示词按本轮话题挑 12 个；`GET /api/skills/search` 与 `/api/skills/index`；`/skills` 页检索面板 |
 
