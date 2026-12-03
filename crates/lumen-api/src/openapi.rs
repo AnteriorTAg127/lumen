@@ -2391,8 +2391,10 @@ pub fn document() -> Value {
                     窗口里出现过的不同技能数（不是行数）。since = 今天-(days-1)，UTC 日期。\
                     每行另带派生列 unread = max(picked-read, 0) 与 firstSeenAt（首见登记，\
                     没有登记为 null）；gaps 是「被挑中却没读过」的复盘名单（gap>0，按 gap 降序、\
-                    同分按 skill 升序，最多 20 条），每条带 kind（newcomer/stale），\
-                    totals.gaps 与 totals.newcomers 都是全量计数（不受 20 条截断影响）",
+                    同 gap 时描述薄的在前、再按 skill 升序，最多 20 条），每条带 kind\
+                    （newcomer/stale）与 thinDescription（描述是否短于 12 字符——这个缺口的\
+                    已知原因）；totals.gaps、totals.newcomers 与 totals.thinGaps 都是全量计数\
+                    （不受 20 条截断影响）",
                 "content": {
                     "application/json": {
                         "schema": {
@@ -2447,12 +2449,13 @@ pub fn document() -> Value {
                                 },
                                 "gaps": {
                                     "type": "array",
-                                    "description": "复盘名单：gap>0 的技能，按 gap 降序、同分按 skill 升序；\
-                                        最多 20 条（SKILL_USAGE_GAPS_MAX），空台账时是空数组",
+                                    "description": "复盘名单：gap>0 的技能，按 gap 降序、同 gap 时\
+                                        描述薄的在前、再按 skill 升序；最多 20 条\
+                                        （SKILL_USAGE_GAPS_MAX），空台账时是空数组",
                                     "maxItems": 20,
                                     "items": {
                                         "type": "object",
-                                        "required": ["skill", "picked", "read", "gap", "kind"],
+                                        "required": ["skill", "picked", "read", "gap", "kind", "thinDescription"],
                                         "properties": {
                                             "skill": {
                                                 "type": "string",
@@ -2471,13 +2474,21 @@ pub fn document() -> Value {
                                                 "description": "newcomer = first_seen_at 的日期前缀 ≥ since（窗口内才出现），\
                                                     或根本没有登记——「还没轮到它」；stale = 首见在窗口之前——\
                                                     「一直在清单里、一直被跳过」"
+                                            },
+                                            "thinDescription": {
+                                                "type": "boolean",
+                                                "description": "描述是否短于 12 字符（trim 后按字符数，与\
+                                                    SkillSummary.thinDescription 同口径）——这是这个缺口的\
+                                                    已知原因：模型没有足够信息判断该不该用它。由\
+                                                    SkillStore::list() 一次性算出；技能库里查不到（只有台账）\
+                                                    时为 false，不伪造已知原因"
                                             }
                                         }
                                     }
                                 },
                                 "totals": {
                                     "type": "object",
-                                    "required": ["picked", "searched", "read", "skills", "gaps", "newcomers"],
+                                    "required": ["picked", "searched", "read", "skills", "gaps", "newcomers", "thinGaps"],
                                     "properties": {
                                         "picked": { "type": "integer" },
                                         "searched": { "type": "integer" },
@@ -2495,6 +2506,13 @@ pub fn document() -> Value {
                                             "minimum": 0,
                                             "description": "gaps 里 kind == \"newcomer\" 的个数（同样是全量，\
                                                 不受 gaps 数组 20 条上限影响；恒 ≤ gaps）"
+                                        },
+                                        "thinGaps": {
+                                            "type": "integer",
+                                            "minimum": 0,
+                                            "description": "gap>0 的技能里描述薄的条数（同样是全量，\
+                                                不受 gaps 数组 20 条上限影响；恒 ≤ gaps）。\
+                                                这是「被挑中却没读过」里唯一能靠改说明解决的那部分"
                                         }
                                     }
                                 }

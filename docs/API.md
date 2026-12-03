@@ -4378,12 +4378,13 @@ interface SkillUsageGap {
   read: number;
   gap: number;      // picked - read，恒 > 0（等于对应行的 unread）
   kind: "newcomer" | "stale";  // 首见在窗口内（或没登记）= newcomer，否则 stale
+  thinDescription: boolean;  // 描述短于 12 字符（与 SkillSummary.thinDescription 同口径）
 }
 interface SkillUsageSummary {
   days: number;   // 实际生效的窗口天数（1–365）
   since: string;  // 窗口起点 UTC 日期 YYYY-MM-DD（含当天）
   items: SkillUsageRow[];  // 已跨天聚合；按 picked+searched+read 降序，同分按 skill 升序
-  gaps: SkillUsageGap[];   // 复盘名单：gap>0，按 gap 降序、同分按 skill 升序，最多 20 条
+  gaps: SkillUsageGap[];   // 复盘名单：gap>0，按 gap 降序、同 gap 时描述薄的在前、再按 skill 升序，最多 20 条
   totals: {
     picked: number;
     searched: number;
@@ -4391,6 +4392,7 @@ interface SkillUsageSummary {
     skills: number;  // 窗口里出现过的不同技能数（= items.length），不是行数
     gaps: number;    // gap>0 的技能总数，不受 gaps 数组 20 条上限影响
     newcomers: number;  // 其中 kind=="newcomer" 的个数（同样全量，恒 ≤ gaps）
+    thinGaps: number;   // 其中 thinDescription 为真的个数（同样全量，恒 ≤ gaps）
   };
 }
 ```
@@ -4400,6 +4402,24 @@ interface SkillUsageSummary {
 复盘说没读」这种自相矛盾。`read` 大于 `picked`（只可能来自被直改的库）按 `0` 算，不出现负数。
 `gaps` 数组**最多 20 条**（`SKILL_USAGE_GAPS_MAX`），而 `totals.gaps` 数的是**全部** `gap > 0` 的技能：
 「有几个技能被冷落」和「先看哪 20 个」是两个问题。空台账时 `gaps` 是 `[]` 而不是 `null`。
+
+**描述太短：复盘里的一个已知原因（0.84.0）**。`gaps[].thinDescription` 用的是和
+`GET /api/skills` 完全相同的那把尺子（`crate::skills::thin_description`：`trim()` 后按**字符数** < 12），
+只是这里把结论挂到了缺口上：清单里只有「起草文档」四个字，模型没有足够信息判断该不该用它，
+漏读就不奇怪——这是**可解释**的漏读，和「一直没人提它」是两回事。
+
+- **服务端算，不是客户端拿 `description` 自己量**：判据由 `SkillStore::list()` 一次性读出
+  （`list()` 只解析 frontmatter，0.83.0 起顺手算好这个布尔），不是每条 gap 回读一次正文——
+  `items` 在长窗口里可能上千行，`gaps` 最多 20 条，两者代价差一个数量级。
+- **读不到技能库按「未知 = 不薄」**：目录不存在、`list()` 失败都只记一条 `warn`，接口仍然 `200`，
+  所有技能判 `false`。这是加分信息，判不出来时不能反过来断言描述有问题。
+  只有台账、没有技能文件的孤立技能名同样落在 `false`。
+- **同 `gap` 时薄的排前面**：排序是 `gap` 降序 → `thinDescription` 为真在前 → `skill` 升序。
+  薄只是**多一个已知原因**，不是新的一档，所以它不能盖过 `gap` 大小：`gap` 更大的（即便描述很全）
+  仍然排在前面。
+- **`totals.thinGaps` 是全量口径**：和 `totals.gaps` / `totals.newcomers` 一样在**截断之前**算，
+  不受 `gaps` 数组 20 条上限影响。想回答「有多少个冷落是改说明就能解决的」就看它；
+  `gaps[]` 里那 20 条只够告诉你先改哪几篇。
 
 **newcomer 的判定口径**。同一个缺口数字，处置完全不同：新技能只是还没轮到，老技能一直被绕开才是问题。
 所以 `gaps[]` 每条带 `kind`，`totals.newcomers` 数其中 `newcomer` 的个数（全量，不受 20 条截断影响）：

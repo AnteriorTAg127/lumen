@@ -134,6 +134,20 @@ async fn insert_first_seen(store: &Store, skill: &'static str, first_seen_at: St
         .unwrap();
 }
 
+/// 往 `<data_dir>/skills/<name>/SKILL.md` 写一个真技能。
+///
+/// `thinDescription` 由 store 解析 frontmatter 时现算（trim 后 < 12 字符），测试不能
+/// 自己塞假值——那样验证的就不是接口口径了。
+fn write_skill(dir: &TempDir, name: &str, description: &str) {
+    let root = dir.0.join("skills").join(name);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {description}\n---\n\n正文\n"),
+    )
+    .unwrap();
+}
+
 /// 首见表的全部行（按 skill 升序）：`(skill, first_seen_at, last_seen_at)`。
 async fn registry_rows(store: &Store) -> Vec<(String, String, String)> {
     store
@@ -175,7 +189,15 @@ async fn picked_without_read_shows_up_in_gaps() {
     assert_eq!(body["items"][0]["unread"], json!(2), "{body}");
     assert_eq!(
         body["gaps"],
-        json!([{ "skill": "never-read", "picked": 2, "read": 0, "gap": 2, "kind": "newcomer" }]),
+        json!([{
+            "skill": "never-read",
+            "picked": 2,
+            "read": 0,
+            "gap": 2,
+            "kind": "newcomer",
+            // 技能库里没有这个技能（只有台账）→ 未知按「不薄」。
+            "thinDescription": false,
+        }]),
         "{body}"
     );
     assert_eq!(body["totals"]["gaps"], json!(1), "{body}");
@@ -321,7 +343,7 @@ async fn empty_ledger_has_expected_shape() {
     assert_eq!(body["gaps"], json!([]), "{body}");
     assert_eq!(
         body["totals"],
-        json!({ "picked": 0, "searched": 0, "read": 0, "skills": 0, "gaps": 0, "newcomers": 0 }),
+        json!({ "picked": 0, "searched": 0, "read": 0, "skills": 0, "gaps": 0, "newcomers": 0, "thinGaps": 0 }),
         "{body}"
     );
 }
@@ -376,7 +398,7 @@ async fn bump_counts_each_kind() {
     assert!(last_at.ends_with('Z'), "lastAt 应是 UTC：{last_at}");
     assert_eq!(
         body["totals"],
-        json!({ "picked": 2, "searched": 2, "read": 2, "skills": 1, "gaps": 0, "newcomers": 0 }),
+        json!({ "picked": 2, "searched": 2, "read": 2, "skills": 1, "gaps": 0, "newcomers": 0, "thinGaps": 0 }),
         "{body}"
     );
     assert_eq!(body["gaps"], json!([]), "{body}");
@@ -442,7 +464,7 @@ async fn days_one_only_sees_today() {
     assert_eq!(names, vec!["today-skill"], "{one}");
     assert_eq!(
         one["totals"],
-        json!({ "picked": 0, "searched": 0, "read": 1, "skills": 1, "gaps": 0, "newcomers": 0 }),
+        json!({ "picked": 0, "searched": 0, "read": 1, "skills": 1, "gaps": 0, "newcomers": 0, "thinGaps": 0 }),
         "{one}"
     );
 
@@ -459,7 +481,7 @@ async fn days_one_only_sees_today() {
     assert_eq!(names, vec!["old-skill", "today-skill"], "{week}");
     assert_eq!(
         week["totals"],
-        json!({ "picked": 9, "searched": 9, "read": 10, "skills": 2, "gaps": 0, "newcomers": 0 }),
+        json!({ "picked": 9, "searched": 9, "read": 10, "skills": 2, "gaps": 0, "newcomers": 0, "thinGaps": 0 }),
         "{week}"
     );
 }
@@ -669,4 +691,128 @@ async fn touch_skill_seen_skips_invalid_names() {
     let rows = registry_rows(&store).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].0, "good-name");
+}
+
+// ---- 0.84.0：复盘里把「描述太短」这个已知原因标出来 ----
+//
+// `thinDescription` 由服务端算（`SkillStore::list()` 一次读 frontmatter），不是客户端
+// 拿 description 自己量；这里造真技能文件，走的是和 `GET /api/skills` 同一条路径。
+
+/// ① 薄描述的 gap 带 `thinDescription: true`，不薄的 false。
+#[tokio::test]
+async fn gaps_flag_thin_description() {
+    let (dir, app, store) = fixture().await;
+    // 4 字 vs 17 字：同一个 12 字门槛，两侧各取一个。
+    write_skill(&dir, "thin-one", "起草文档");
+    write_skill(&dir, "fat-one", "把会议记录整理成带负责人的待办清单");
+    store
+        .bump_skill_usage(&[
+            ("thin-one", SkillUsageKind::Picked),
+            ("thin-one", SkillUsageKind::Picked),
+            ("fat-one", SkillUsageKind::Picked),
+        ])
+        .await
+        .unwrap();
+
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let gaps = body["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 2, "{body}");
+
+    let find = |name: &str| {
+        gaps.iter()
+            .find(|gap| gap["skill"] == name)
+            .unwrap_or_else(|| panic!("缺 {name}：{body}"))
+    };
+    assert_eq!(find("thin-one")["thinDescription"], json!(true), "{body}");
+    assert_eq!(find("fat-one")["thinDescription"], json!(false), "{body}");
+
+    assert_eq!(body["totals"]["gaps"], json!(2), "{body}");
+    assert_eq!(body["totals"]["thinGaps"], json!(1), "{body}");
+}
+
+/// ② 同 `gap` 时描述薄的排前面（薄 = 多一个已知原因），再按名字升序。
+///
+/// 不给这条规则，`a-fat` 会排在 `z-thin` 前面（名字升序）——那正是要钉住的差别。
+#[tokio::test]
+async fn thin_gap_sorts_before_fat_gap_with_same_gap() {
+    let (dir, app, store) = fixture().await;
+    write_skill(&dir, "z-thin", "起草");
+    write_skill(&dir, "a-fat", "把会议记录整理成带负责人的待办清单");
+    // gap 都是 3：排序只能由「薄在前」决定，不能由名字或插入顺序决定。
+    store
+        .bump_skill_usage(&[
+            ("a-fat", SkillUsageKind::Picked),
+            ("a-fat", SkillUsageKind::Picked),
+            ("a-fat", SkillUsageKind::Picked),
+            ("z-thin", SkillUsageKind::Picked),
+            ("z-thin", SkillUsageKind::Picked),
+            ("z-thin", SkillUsageKind::Picked),
+        ])
+        .await
+        .unwrap();
+
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let gaps = body["gaps"].as_array().unwrap();
+    let order: Vec<&str> = gaps
+        .iter()
+        .map(|gap| gap["skill"].as_str().unwrap())
+        .collect();
+    assert_eq!(order, vec!["z-thin", "a-fat"], "同 gap 薄描述在前：{body}");
+    assert_eq!(gaps[0]["gap"], gaps[1]["gap"], "两条的缺口必须相同：{body}");
+    assert_eq!(gaps[0]["thinDescription"], json!(true), "{body}");
+    assert_eq!(gaps[1]["thinDescription"], json!(false), "{body}");
+    assert_eq!(body["totals"]["thinGaps"], json!(1), "{body}");
+}
+
+/// ③ `totals.thinGaps` 在全量上算：21 个薄描述 gap → 数组 20 条而计数 21。
+#[tokio::test]
+async fn totals_thin_gaps_counts_before_truncation() {
+    let (dir, app, store) = fixture().await;
+    for index in 0..21 {
+        let name = format!("thin-{index:02}");
+        write_skill(&dir, &name, "起草");
+        store
+            .bump_skill_usage(&[(name.as_str(), SkillUsageKind::Picked)])
+            .await
+            .unwrap();
+    }
+
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let gaps = body["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 20, "数组截到 20 条：{body}");
+    assert_eq!(
+        body["totals"]["thinGaps"],
+        json!(21),
+        "全量计数不受 20 条上限影响：{body}"
+    );
+    assert_eq!(body["totals"]["gaps"], json!(21), "{body}");
+    assert!(
+        gaps.iter().all(|gap| gap["thinDescription"] == json!(true)),
+        "留下的 20 条全是薄描述：{body}"
+    );
+}
+
+/// ④ 技能目录不存在（只有台账、没有技能文件）→ 仍 200，薄判为 false。
+///
+/// 复盘不是体检：读不到技能库是「未知」，不该反过来断言描述有问题，更不该 500。
+#[tokio::test]
+async fn missing_skill_dir_still_200_and_not_thin() {
+    let (_dir, app, store) = fixture().await;
+    store
+        .bump_skill_usage(&[("ghost", SkillUsageKind::Picked)])
+        .await
+        .unwrap();
+
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["gaps"][0]["skill"], json!("ghost"), "{body}");
+    assert_eq!(
+        body["gaps"][0]["thinDescription"],
+        json!(false),
+        "未知 = 不薄：{body}"
+    );
+    assert_eq!(body["totals"]["thinGaps"], json!(0), "{body}");
 }

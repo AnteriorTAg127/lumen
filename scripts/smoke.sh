@@ -2338,7 +2338,7 @@ db.executemany(
 db.commit()
 PYGAP
 USAGE_GAP=$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage")
-check "$(printf '%s' "$USAGE_GAP" | json 'd["gaps"] == [{"skill":"gap-smoke","picked":3,"read":0,"gap":3,"kind":"newcomer"},{"skill":"gap-stale","picked":1,"read":0,"gap":1,"kind":"stale"}] and d["totals"]["gaps"] == 2 and d["totals"]["newcomers"] == 1 and d["totals"]["skills"] == 2')" \
+check "$(printf '%s' "$USAGE_GAP" | json 'd["gaps"] == [{"skill":"gap-smoke","picked":3,"read":0,"gap":3,"kind":"newcomer","thinDescription":False},{"skill":"gap-stale","picked":1,"read":0,"gap":1,"kind":"stale","thinDescription":False}] and d["totals"]["gaps"] == 2 and d["totals"]["newcomers"] == 1 and d["totals"]["skills"] == 2')" \
   "True" "直插两条缺口后 gaps 按 gap 降序带 kind、totals.gaps=2/newcomers=1"
 check "$(printf '%s' "$USAGE_GAP" | json 'len(d["gaps"]) == 2 and all(g["kind"] in ("newcomer","stale") for g in d["gaps"])')" \
   "True" "gaps[].kind 存在且取值在 newcomer/stale 内"
@@ -2350,6 +2350,33 @@ check "$("$BIN" skill usage --data-dir "$DATA_DIR" 2>/dev/null | grep -c '新来
   "1" "lumen skill usage 人读版打出「新来的」段"
 check "$("$BIN" skill usage --data-dir "$DATA_DIR" 2>/dev/null | grep -c '一直被跳过的 1 个：gap-stale(1)')" \
   "1" "lumen skill usage 人读版把老技能放进「一直被跳过」段"
+
+# 0.84.0：描述太短是复盘里的一个**已知原因**——同一把 12 字尺子（0.83.0 的
+# thinDescription），这里由服务端一次性从技能库算出，落到每条 gap 上。
+# 造一个只有两个字的技能进复盘：它自己的 gap 是 2（gap-smoke 3 / gap-thin 2 / gap-stale 1）。
+mkdir -p "$DATA_DIR/skills/gap-thin"
+printf '%s\n' '---' 'name: gap-thin' 'description: 起草' '---' '' '正文' >"$DATA_DIR/skills/gap-thin/SKILL.md"
+python3 - "$DATA_DIR/lumen.db" <<'PYTHIN'
+import datetime, sqlite3, sys
+day = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+db = sqlite3.connect(sys.argv[1])
+db.execute(
+    "INSERT INTO skill_usage_daily (day, skill, picked, searched, read, last_at)"
+    " VALUES (?, 'gap-thin', 2, 0, 0, '2026-01-01T00:00:00.000Z')",
+    (day,),
+)
+db.execute(
+    "INSERT INTO skill_registry (skill, first_seen_at, last_seen_at) VALUES ('gap-thin', ?, ?)",
+    (now, now),
+)
+db.commit()
+PYTHIN
+USAGE_THIN=$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage")
+check "$(printf '%s' "$USAGE_THIN" | json 'next(g["thinDescription"] for g in d["gaps"] if g["skill"] == "gap-thin") is True and all(g["thinDescription"] is False for g in d["gaps"] if g["skill"] != "gap-thin")')" \
+  "True" "薄描述技能进 gap 时 gaps[].thinDescription 为 true，其余技能为 false"
+check "$(printf '%s' "$USAGE_THIN" | json 'd["totals"]["thinGaps"] == 1 and d["totals"]["gaps"] >= d["totals"]["thinGaps"]')" \
+  "True" "totals.thinGaps 数全部 gap 里的薄描述（这里 1，且不超过 gaps）"
 
 
 # 候选技能（draft）：模型只能提，采纳/丢弃只由人（页面或 HTTP）。四项覆盖

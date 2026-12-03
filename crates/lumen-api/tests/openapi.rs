@@ -506,7 +506,8 @@ fn openapi_documents_skill_search() {
 }
 
 /// 0.81.0 的技能使用台账：派生列 `unread`、复盘名单 `gaps` 与 `totals.gaps`；
-/// 0.82.0 再补 `firstSeenAt`（可空）、`gaps[].kind`（newcomer/stale）、`totals.newcomers`。
+/// 0.82.0 再补 `firstSeenAt`（可空）、`gaps[].kind`（newcomer/stale）、`totals.newcomers`；
+/// 0.84.0 补 `gaps[].thinDescription`（布尔）与 `totals.thinGaps`（全量计数）。
 ///
 /// 这一片只加字段、不加路由，所以 ops/paths 计数不变（由 `openapi_lists_every_route` 守）。
 #[test]
@@ -557,7 +558,7 @@ fn openapi_documents_skill_usage() {
     assert_eq!(gaps["maxItems"], 20);
     assert_eq!(
         gaps["items"]["required"],
-        serde_json::json!(["skill", "picked", "read", "gap", "kind"])
+        serde_json::json!(["skill", "picked", "read", "gap", "kind", "thinDescription"])
     );
     assert_eq!(gaps["items"]["properties"]["gap"]["minimum"], 1);
     // 新旧判定是闭集：客户端可以按枚举分支，不用猜未知值。
@@ -566,16 +567,33 @@ fn openapi_documents_skill_usage() {
         gaps["items"]["properties"]["kind"]["enum"],
         serde_json::json!(["newcomer", "stale"])
     );
+    // 0.84.0：描述太短是「被挑中却没读过」的已知原因。布尔且 required——服务端永远下发，
+    // 客户端不用按「缺字段 = 未知」分叉。
+    assert_eq!(
+        gaps["items"]["properties"]["thinDescription"]["type"],
+        "boolean"
+    );
 
     let totals = &ok["properties"]["totals"];
     assert_eq!(
         totals["required"],
-        serde_json::json!(["picked", "searched", "read", "skills", "gaps", "newcomers"])
+        serde_json::json!([
+            "picked",
+            "searched",
+            "read",
+            "skills",
+            "gaps",
+            "newcomers",
+            "thinGaps"
+        ])
     );
     assert_eq!(totals["properties"]["gaps"]["type"], "integer");
     // 全量计数：可以大于 gaps 数组条数（数组最多 20 条）。
     assert_eq!(totals["properties"]["newcomers"]["type"], "integer");
     assert_eq!(totals["properties"]["newcomers"]["minimum"], 0);
+    // thinGaps 同样全量（不受 20 条截断），所以也声明 minimum 0 的整数。
+    assert_eq!(totals["properties"]["thinGaps"]["type"], "integer");
+    assert_eq!(totals["properties"]["thinGaps"]["minimum"], 0);
     assert!(usage["responses"]["400"].is_object());
 }
 

@@ -39,6 +39,22 @@
 //! [`SKILL_USAGE_GAPS_MAX`] 条。`totals.gaps` 数的是**全部**满足 `gap > 0` 的技能数，
 //! 不受 20 条截断影响——「有几个技能被冷落了」和「先看哪 20 个」是两个问题。
 //!
+//! # 描述太短：复盘里的一个已知原因
+//!
+//! 0.84.0 起 `gaps[]` 每条多一个 `thinDescription`：这个技能的说明是不是短于
+//! `THIN_DESCRIPTION_CHARS`（与 `GET /api/skills` 的 `SkillSummary.thinDescription`
+//! 同一把尺子，见 `crate::skills::thin_description`）。判据由 `SkillStore::list()`
+//! **一次性**读出：`list()` 只解析 frontmatter，0.83.0 起顺手算好这个布尔，不需要
+//! 为了它逐行回读正文——`gaps` 最多 20 条，可 `items` 能上千行。
+//!
+//! 读不到技能库（目录不存在、`list()` 失败）按「未知 = 不薄」处理并 `warn`：这个布尔
+//! 是**加分项**（多一条已知原因），判不出来时不该反过来断言技能说明有问题，更不该让
+//! 一个低频的复盘接口 500。
+//!
+//! 同一个 `gap` 数字，描述薄的排前面——它比不薄的多一个**已知原因**。所以排序是
+//! `gap` 降序 → 薄在前 → `skill` 升序；`totals.thinGaps` 是全部 `gap > 0` 的技能里
+//! 描述薄的条数，与 `totals.gaps` / `totals.newcomers` 一样在截断**之前**算。
+//!
 //! `gaps` 不另写 SQL、也不加列：它完全由已经聚合好的 `items` 在同一处纯函数里算出来，
 //! 所以窗口口径只有一份（SQL 的 `WHERE day >= since` + `GROUP BY skill`），复盘不会
 //! 和主表给出互相矛盾的数字。
@@ -64,6 +80,7 @@
 //! 时间一律走 [`chrono`]，日期字符串交给库算，不手拼——跨月、闰年都归它管。
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use chrono::{Duration, Utc};
 use lumen_core::{time, Result};
@@ -147,9 +164,15 @@ pub struct SkillUsageGap {
     ///
     /// 同一个 `gap` 数字，两种处置：newcomer 再等几轮，stale 该改说明或换掉。
     pub kind: String,
+    /// 描述是否短于 `THIN_DESCRIPTION_CHARS`（与 `SkillSummary::thin_description` 同口径）。
+    ///
+    /// 这是同一个缺口数字的**已知原因**：清单里只有「起草文档」四个字，模型没足够信息
+    /// 判断该不该用它，漏读就不奇怪。技能库里查不到这个技能（只有台账、没有目录）时为
+    /// `false`——「不知道」不等于「描述有问题」。
+    pub thin_description: bool,
 }
 
-/// 窗口合计：三列之和 + 不同技能数 + 复盘技能数 + 其中新来的个数。
+/// 窗口合计：三列之和 + 不同技能数 + 复盘技能数 + 其中新来的个数 + 其中描述薄的个数。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillUsageTotals {
@@ -162,6 +185,8 @@ pub struct SkillUsageTotals {
     pub gaps: i64,
     /// `gaps` 里 `kind == "newcomer"` 的个数（同样是全量，不受 20 条截断影响）。
     pub newcomers: i64,
+    /// `gaps` 里 `thin_description` 为真的个数（同样是全量，不受 20 条截断影响）。
+    pub thin_gaps: i64,
 }
 
 /// 一次窗口读的完整结果。
@@ -174,8 +199,8 @@ pub struct SkillUsageSummary {
     pub since: String,
     /// 按 `picked + searched + read` 降序、再按 `skill` 升序。
     pub items: Vec<SkillUsageRow>,
-    /// 复盘名单：`unread > 0` 的技能，按 `gap` 降序、同分按 `skill` 升序，
-    /// 最多 [`SKILL_USAGE_GAPS_MAX`] 条（空窗口时是空数组，不是 `null`）。
+    /// 复盘名单：`unread > 0` 的技能，按 `gap` 降序、同 `gap` 时描述薄的在前、
+    /// 再按 `skill` 升序，最多 [`SKILL_USAGE_GAPS_MAX`] 条（空窗口时是空数组，不是 `null`）。
     pub gaps: Vec<SkillUsageGap>,
     pub totals: SkillUsageTotals,
 }
@@ -288,14 +313,24 @@ fn unread_of(picked: i64, read: i64) -> i64 {
     (picked - read).max(0)
 }
 
-/// 从已聚合的 `items` 算复盘名单与计数：`(gaps, totals.gaps, totals.newcomers)`。
+/// 从已聚合的 `items` 算复盘名单与计数：
+/// `(gaps, totals.gaps, totals.newcomers, totals.thin_gaps)`。
 ///
 /// 纯函数、不碰库：窗口口径（`day >= since` / `GROUP BY skill`）只由 [`LIST`] 定义一次，
 /// 复盘跟着同一批行走，不会出现「主表说 read 了 3 次、复盘说没读」这种自相矛盾。
 ///
-/// 排序：`gap` 降序、同分按 `skill` 升序（名字稳定，两天的报表能对着看）。
-/// 两个计数都在截断**之前**算：`totals` 回答「一共有几个」，数组回答「先看哪几个」。
-fn gaps_from(items: &[SkillUsageRow], since: &str) -> (Vec<SkillUsageGap>, i64, i64) {
+/// 排序：`gap` 降序 → 描述薄的在前 → `skill` 升序（名字稳定，两天的报表能对着看）。
+/// 「薄在前」在同 `gap` 时才生效：它比不薄的多一个**已知原因**，先看它更省事。
+/// 三个计数都在截断**之前**算：`totals` 回答「一共有几个」，数组回答「先看哪几个」。
+///
+/// `thin` 是「技能名 → 描述是否过短」，由调用方一次性查好（见
+/// [`thin_description_map`]）；缺项按「未知 = 不薄」处理，不让台账里孤立的名字
+/// 伪造出一个已知原因。
+fn gaps_from(
+    items: &[SkillUsageRow],
+    since: &str,
+    thin: &HashMap<String, bool>,
+) -> (Vec<SkillUsageGap>, i64, i64, i64) {
     let mut gaps: Vec<SkillUsageGap> = items
         .iter()
         .filter(|item| item.unread > 0)
@@ -305,17 +340,49 @@ fn gaps_from(items: &[SkillUsageRow], since: &str) -> (Vec<SkillUsageGap>, i64, 
             read: item.read,
             gap: item.unread,
             kind: kind_of(item.first_seen_at.as_deref(), since).to_string(),
+            thin_description: thin.get(&item.skill).copied().unwrap_or(false),
         })
         .collect();
-    gaps.sort_by(|a, b| b.gap.cmp(&a.gap).then_with(|| a.skill.cmp(&b.skill)));
+    gaps.sort_by(|a, b| {
+        b.gap
+            .cmp(&a.gap)
+            .then_with(|| b.thin_description.cmp(&a.thin_description))
+            .then_with(|| a.skill.cmp(&b.skill))
+    });
     // 先记住全量，再截断：`totals` 回答「有几个」，数组回答「先看哪几个」。
     let total = gaps.len() as i64;
     let newcomers = gaps
         .iter()
         .filter(|gap| gap.kind == SKILL_USAGE_KIND_NEWCOMER)
         .count() as i64;
+    let thin_gaps = gaps.iter().filter(|gap| gap.thin_description).count() as i64;
     gaps.truncate(SKILL_USAGE_GAPS_MAX);
-    (gaps, total, newcomers)
+    (gaps, total, newcomers, thin_gaps)
+}
+
+/// 一次性读出「技能名 → 描述是否过短」，给复盘名单标已知原因。
+///
+/// `SkillStore::list()` 只解析 frontmatter（`thinDescription` 在那里顺手算好），一次目录
+/// 扫描就够；**不要**退化成「每条 gap 读一次正文」——`items` 在长窗口里可能上千行。
+///
+/// 目录不存在时 `list()` 返回空 vec（不是错误），所有技能按「不薄」处理；真读失败也
+/// 只 `warn` 后返回空表：这是加分信息，判不出来时不能反过来断言描述有问题，更不能让
+/// 复盘接口 500。
+fn thin_description_map(root: &Path) -> HashMap<String, bool> {
+    match SkillStore::new(root).list() {
+        Ok(items) => items
+            .into_iter()
+            .map(|item| (item.name, item.thin_description))
+            .collect(),
+        Err(err) => {
+            tracing::warn!(
+                root = %root.display(),
+                %err,
+                "读技能目录失败，复盘一律按「描述不短」处理"
+            );
+            HashMap::new()
+        }
+    }
 }
 
 impl Store {
@@ -391,10 +458,15 @@ impl Store {
     /// 窗口按 `day >= since` 过滤，所以 `days = 1` 只看今天这一行；跨天聚合在 SQL 里
     /// 做，`last_at` 取窗口内最大值（同一格式的 RFC3339 字符串，字典序即时间序）。
     /// 首见时间在同一把锁里再回查一次 `skill_registry`（一次 `IN (...)`，不是 N+1）。
+    /// 描述体检同样在算 `gaps` 之前一次性取（[`thin_description_map`]，一次 `list()`），
+    /// 失败按「不薄」处理——复盘不是体检，不能因为它 500。
     pub async fn skill_usage(&self, days: i64) -> Result<SkillUsageSummary> {
         let days = days.clamp(SKILL_USAGE_DAYS_MIN, SKILL_USAGE_DAYS_MAX);
         let since = utc_day_before(days - 1);
         let since_for_query = since.clone();
+        // 技能库与库文件同属一个数据目录（`<data_dir>/lumen.db` + `<data_dir>/skills`）；
+        // 没有父目录的怪路径按「读不到技能库」处理，所有技能判为不薄。
+        let skills_root = self.path().parent().map(|dir| dir.join("skills"));
         self.call(move |conn| {
             let mut stmt = conn.prepare(LIST).map_err(db_err)?;
             let mut items = stmt
@@ -407,7 +479,11 @@ impl Store {
             for item in &mut items {
                 item.first_seen_at = seen.get(&item.skill).cloned();
             }
-            let (gaps, gap_count, newcomers) = gaps_from(&items, &since);
+            let thin = match skills_root.as_deref() {
+                Some(root) => thin_description_map(root),
+                None => HashMap::new(),
+            };
+            let (gaps, gap_count, newcomers, thin_gaps) = gaps_from(&items, &since, &thin);
             let totals = SkillUsageTotals {
                 picked: items.iter().map(|item| item.picked).sum(),
                 searched: items.iter().map(|item| item.searched).sum(),
@@ -415,6 +491,7 @@ impl Store {
                 skills: items.len() as i64,
                 gaps: gap_count,
                 newcomers,
+                thin_gaps,
             };
             Ok(SkillUsageSummary {
                 days,
@@ -487,7 +564,7 @@ mod tests {
         // 让最后一条的缺口最大，验证排序不看插入顺序。
         items[20] = row("gap-20", 9, 0);
 
-        let (gaps, total, newcomers) = gaps_from(&items, "2026-01-01");
+        let (gaps, total, newcomers, _thin_gaps) = gaps_from(&items, "2026-01-01", &HashMap::new());
         // totals 数的是全部 gap>0 的技能，不受 20 条上限影响。
         assert_eq!(total, 21, "gap>0 的技能共 21 个");
         // 这批全都没有登记，所以 newcomers 也应该是全量 21，而不是截断后的 20。
@@ -519,11 +596,50 @@ mod tests {
         items[0].first_seen_at = Some("2026-01-01T00:00:00.000Z".to_string());
         items[1].first_seen_at = Some("2026-03-02T00:00:00.000Z".to_string());
 
-        let (gaps, total, newcomers) = gaps_from(&items, "2026-03-01");
+        let (gaps, total, newcomers, _thin_gaps) = gaps_from(&items, "2026-03-01", &HashMap::new());
         assert_eq!(total, 2);
         assert_eq!(newcomers, 1, "只有 fresh 落在窗口内");
         assert_eq!(gaps[0].skill, "old", "gap 大的排前面");
         assert_eq!(gaps[0].kind, SKILL_USAGE_KIND_STALE);
         assert_eq!(gaps[1].kind, SKILL_USAGE_KIND_NEWCOMER);
+    }
+
+    /// 同 `gap` 时描述薄的排前面，再按名字升序；薄是「已知原因」，不是新的一档。
+    #[test]
+    fn gaps_from_puts_thin_first_only_within_same_gap() {
+        // 插入顺序与期望顺序全都不同：结果只能由 (gap desc, thin first, skill asc) 决定。
+        let items = vec![
+            row("z-thin", 3, 0),
+            row("a-fat", 3, 0),
+            row("m-fat", 3, 0),
+            // 描述薄，但缺口更小：仍然排在三者之后。
+            row("b-thin-small", 1, 0),
+        ];
+        let thin = HashMap::from([
+            ("z-thin".to_string(), true),
+            ("b-thin-small".to_string(), true),
+        ]);
+
+        let (gaps, total, _newcomers, thin_gaps) = gaps_from(&items, "2026-01-01", &thin);
+        assert_eq!(total, 4);
+        assert_eq!(thin_gaps, 2, "thinGaps 数的是全部 gap 里的薄描述条数");
+        let order: Vec<&str> = gaps.iter().map(|gap| gap.skill.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["z-thin", "a-fat", "m-fat", "b-thin-small"],
+            "同 gap 薄在前，其余按名字升序；薄不能盖过 gap 大小"
+        );
+        assert!(gaps[0].thin_description, "z-thin 应被标成描述薄");
+        assert!(!gaps[1].thin_description, "a-fat 不在 thin 表里 → 不薄");
+    }
+
+    /// 技能库查不到（只有台账、没有目录）时按「未知 = 不薄」：不伪造已知原因。
+    #[test]
+    fn gaps_from_treats_missing_thin_entry_as_not_thin() {
+        let items = vec![row("orphan", 2, 0)];
+        let (gaps, _total, _newcomers, thin_gaps) =
+            gaps_from(&items, "2026-01-01", &HashMap::new());
+        assert!(!gaps[0].thin_description);
+        assert_eq!(thin_gaps, 0);
     }
 }

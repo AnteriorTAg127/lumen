@@ -42,7 +42,7 @@
 
 `<runtime_state>` 里的技能清单只有「name + description」两列（见下「缓存友好」）。模型没有别的信息可用来判断「这个请求该不该用这个技能」——正文要等它调用 `skill_read` 才看得到，而决定要不要读，靠的就是这一句描述。所以描述太短不是文风问题，它是**「被挑中却没读过」的头号原因**：清单里只有「起草文档」四个字，模型既不知道什么场景算起草、也不知道产出是什么，只能靠猜，猜错就漏读。
 
-`SkillSummary.thinDescription`（`GET /api/skills`、`skill list --json` 都带）与体检项 `skills.thin-description` 就是给这件事的**启发式体检**。
+`SkillSummary.thinDescription`（`GET /api/skills`、`skill list --json` 都带）与体检项 `skills.thin-description` 就是给这件事的**启发式体检**。0.84.0 起，使用台账的复盘条（`GET /api/skills/usage` 的 `gaps[]`）也用同一把尺子：**复盘条会用这个判据给 gap 标上已知原因**（`thinDescription`，全量计数在 `totals.thinGaps`），于是「被挑中却没读过」里有多少条是补一句说明就能解决的，不用逐条去猜。
 
 - **口径**：`description` 去首尾空白后按**字符数** `< 12`（`THIN_DESCRIPTION_CHARS`，`crates/lumen-store/src/skills.rs`）。空串、全空白必然算 thin；没写 `description` 的技能回落成正文首行后照同一把尺子量。
 - **为什么按字符，不按词**：中文不用空格分词，按词切会把「起草文档」当成一个词（1 个"词"），阈值被迫定在 2–3，英文那边又不够用。按字符简单、可解释、用户能自己数：12 个汉字或 12 个字母，是「一句能被读懂的话」而不是「一句足够长的话」的下限。也不按显示宽度——全角半角混排时宽度没人算得清，「我写了 12 个字」必须和经验一致。
