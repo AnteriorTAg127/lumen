@@ -3,7 +3,7 @@ import { Check, CircleAlert, Filter, Plus, Search, Wand2, X } from 'lucide-react
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Modal } from '../../components/Modal';
 import { api } from '../../lib/api';
-import type { SkillDetail, SkillSummary, SkillUsageRow, SkillUsageSummary } from '../../lib/types';
+import type { SkillDetail, SkillSummary, SkillUsageGap, SkillUsageRow, SkillUsageSummary } from '../../lib/types';
 import { SkillDrafts } from './SkillDrafts';
 import { SkillEditor } from './SkillEditor';
 import { SkillSearch } from './SkillSearch';
@@ -16,8 +16,21 @@ interface Notice { message: string; error?: boolean }
 
 /** 台账窗口：后端缺省也是 7，文案里的「7 天」跟着请求的 days 走，不另写死。 */
 const USAGE_DAYS = 7;
-/** 复盘条最多摊几个名字：再多就把这一条变成报表，只报总数、点进左栏看。 */
-const REVIEW_NAME_MAX = 5;
+/** 每股最多摊几个名字：两组各 3 个，合计 6 —— 再多就把这一条变成报表，点进左栏看。 */
+const REVIEW_GROUP_MAX = 3;
+
+/**
+ * 复盘条里的一颗名字：`name(gap)`，点了走和左栏同一个 `select`。
+ *
+ * 为什么 `gap` 只放在 chip 上、不放进标题：标题里已经有整组的全量个数
+ * （`totals.newcomers` / `totals.gaps - totals.newcomers`），名字只是「先看哪几个」。
+ */
+function reviewChip(gap: SkillUsageGap, onPick: (name: string) => void): JSX.Element {
+  return <button key={gap.skill} type="button" className="skill-review-chip"
+    data-skill-gap={gap.skill} title={`挑中 ${gap.picked} · 读 ${gap.read}`} onClick={() => onPick(gap.skill)}>
+    {gap.skill}({gap.gap})
+  </button>;
+}
 
 /**
  * 清单里那行小字：有用过就报三个计数，完全没用过就直说。
@@ -202,6 +215,16 @@ export function SkillsPage(): JSX.Element {
   const beforeSaved = creating ? `new:${seed?.name ?? 'blank'}` : selected;
   // 台账 items 只含用过的技能：查不到就是「没被用上」，不是数据缺失。
   const usageRows = new Map((usage?.items ?? []).map(row => [row.skill, row]));
+  // 复盘分两组：新来的（窗口内首次被看见，还没轮到读）与一直被跳过的（窗口之前就在、一直跳过）。
+  // 组内沿用 gaps 原序（gap 降序）只取前三个；某组空就不渲染那一组，两组都空整块不渲染。
+  // `kind` 缺失（旧后端）时按 stale 兜底：newcomer 分组宁可不显示，也不把老技能谎报成新来的。
+  const gapList = usage?.gaps ?? [];
+  const newcomerGaps = gapList.filter(gap => gap.kind === 'newcomer');
+  const staleGaps = gapList.filter(gap => gap.kind !== 'newcomer');
+  // 标题里的个数取 totals（不受 gaps 20 条上限影响）：`newcomers` 是 newcomer 全量，
+  // stale 的全量 = gaps - newcomers。旧后端这两个字段缺失时按 0 / 全部 stale 处理。
+  const newcomerTotal = usage?.totals.newcomers ?? 0;
+  const staleTotal = usage ? Math.max(usage.totals.gaps - newcomerTotal, 0) : 0;
 
   return <div className="section-page skills-page">
     <div className="page-inner skills-shell">
@@ -223,16 +246,23 @@ export function SkillsPage(): JSX.Element {
       <SkillDrafts reloadKey={reloadKey} notify={notify} onPromoted={promoted}/>
 
       {/* 复盘：被挑中却没读过 = 漏斗里唯一「有损」的那段。数据就是上面那一次 skillUsage(7)，
-          没有第二个请求；点名字走和左栏同一套 select（技能已被删掉时 select 会落回列表第一项）。 */}
+          没有第二个请求；点名字走和左栏同一套 select（技能已被删掉时 select 会落回列表第一项）。
+          分两组摆：同一个「没读」数字，处置完全不同——「新来的」只要再等一轮（自动进入装配后
+          通常当轮就被读），「一直被跳过的」才是要人判断的（技能描述写得不够、或者该停用）。 */}
       {usage && usage.gaps.length > 0 && <div className="skill-review" data-skill-review data-skill-gaps={usage.totals.gaps}>
         <span className="skill-review-lead">最近 {usage.days} 天：{usage.totals.gaps} 个技能被挑中却没读过</span>
-        <span className="skill-review-gaps">
-          {usage.gaps.slice(0, REVIEW_NAME_MAX).map(gap => <button key={gap.skill} type="button" className="skill-review-chip"
-            data-skill-gap={gap.skill} title={`挑中 ${gap.picked} · 读 ${gap.read}`} onClick={() => select(gap.skill)}>
-            {gap.skill}({gap.gap})
-          </button>)}
-          {usage.totals.gaps > REVIEW_NAME_MAX && <span className="skill-review-more">等 {usage.totals.gaps} 个</span>}
-        </span>
+        {newcomerGaps.length > 0 && <div className="skill-review-group" data-skill-gap-group="newcomer">
+          <span className="skill-review-group-title">新来的 {newcomerTotal} 个（还没轮到）</span>
+          <span className="skill-review-gaps">
+            {newcomerGaps.slice(0, REVIEW_GROUP_MAX).map(gap => reviewChip(gap, select))}
+          </span>
+        </div>}
+        {staleGaps.length > 0 && <div className="skill-review-group" data-skill-gap-group="stale">
+          <span className="skill-review-group-title">一直被跳过的 {staleTotal} 个</span>
+          <span className="skill-review-gaps">
+            {staleGaps.slice(0, REVIEW_GROUP_MAX).map(gap => reviewChip(gap, select))}
+          </span>
+        </div>}
       </div>}
 
       <div className="skills-layout">

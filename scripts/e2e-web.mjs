@@ -2507,9 +2507,13 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       if (!body) return { checks };
       const gaps = Array.isArray(body.gaps) ? body.gaps : null;
       const total = body.totals && typeof body.totals.gaps === 'number' ? body.totals.gaps : null;
-      add('gaps 是数组、totals.gaps 是数字', !!gaps && typeof total === 'number',
-        'gaps=' + (gaps ? gaps.length + ' 条' : typeof body.gaps) + ' · totals.gaps=' + String(total));
-      if (!gaps || typeof total !== 'number') return { checks };
+      // 分组靠 totals.newcomers：旧后端（0.81.0）没有这个字段时这里是 null，下面会如实报缺，不静默跳过。
+      const newcomers = body.totals && typeof body.totals.newcomers === 'number' ? body.totals.newcomers : null;
+      add('gaps 是数组、totals.gaps / totals.newcomers 都是数字',
+        !!gaps && typeof total === 'number' && typeof newcomers === 'number',
+        'gaps=' + (gaps ? gaps.length + ' 条' : typeof body.gaps)
+        + ' · totals.gaps=' + String(total) + ' · totals.newcomers=' + String(newcomers));
+      if (!gaps || typeof total !== 'number' || typeof newcomers !== 'number') return { checks };
       add('gaps 只含 gap>0 的行、条数 = min(totals.gaps, 20)、按 gap 降序同分名字升序',
         gaps.length === Math.min(total, 20)
         && gaps.every(item => item.gap === item.picked - item.read && item.gap > 0)
@@ -2517,6 +2521,10 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           || gaps[index - 1].gap > item.gap
           || (gaps[index - 1].gap === item.gap && gaps[index - 1].skill < item.skill)),
         'gaps=' + gaps.map(item => item.skill + '(' + item.gap + ')').join(' · '));
+      // 分组判据只有两个值：多出第三个值说明后端口径漂了，页面会把它当 stale 兜底。
+      add('gaps[].kind 只出现 newcomer / stale 两个值',
+        gaps.every(item => item.kind === 'newcomer' || item.kind === 'stale'),
+        gaps.map(item => item.skill + '=' + String(item.kind)).join(' · ') || '（gaps 为空）');
 
       // 无 gap：整块不渲染，也不许留空占位。
       if (total === 0) {
@@ -2528,34 +2536,87 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('有 gap 时复盘条出现', !!review, review ? clean(review).slice(0, 160) : '没有 [data-skill-review]');
       if (!review) return { checks };
       const lead = clean(review.querySelector('.skill-review-lead'));
-      add('文案是「最近 N 天：M 个技能被挑中却没读过」（M = totals.gaps）',
+      add('首行是「最近 N 天：M 个技能被挑中却没读过」（M = totals.gaps）',
         new RegExp('^最近 ' + body.days + ' 天：' + total + ' 个技能被挑中却没读过$').test(lead), JSON.stringify(lead));
-      const chips = [...review.querySelectorAll('[data-skill-gap]')].map(node => ({
-        name: node.getAttribute('data-skill-gap'), text: clean(node),
-      }));
-      const want = gaps.slice(0, 5).map(item => ({ name: item.skill, text: item.skill + '(' + item.gap + ')' }));
-      add('名字最多 5 个、形如 name(gap)、顺序与 gaps 一致',
-        chips.length === want.length
-        && chips.every((chip, index) => chip.name === want[index].name && chip.text === want[index].text),
-        chips.map(chip => chip.text).join(' · ') || '没有 [data-skill-gap]');
-      const more = clean(review.querySelector('.skill-review-more'));
-      add('超过 5 个补「等 N 个」', total > 5 ? more === '等 ' + total + ' 个' : more === '',
-        'totals.gaps=' + total + ' · 补充文案=' + JSON.stringify(more));
+
+      const groupOf = kind => review.querySelector('[data-skill-gap-group="' + kind + '"]');
+      const chipsOf = kind => {
+        const group = groupOf(kind);
+        return group ? [...group.querySelectorAll('[data-skill-gap]')] : [];
+      };
+      const titleOf = kind => {
+        const group = groupOf(kind);
+        return group ? clean(group.querySelector('.skill-review-group-title')) : '';
+      };
+      const textOf = nodes => nodes.map(node => clean(node)).join(' · ');
+      // 名单里的两组（gaps 已被 20 条截断，所以「名单里有几条」不等于全量）。
+      const seenNew = gaps.filter(item => item.kind === 'newcomer');
+      const seenStale = gaps.filter(item => item.kind !== 'newcomer');
+      const staleTotal = total - newcomers;
+      const wantNew = seenNew.slice(0, 3).map(item => item.skill + '(' + item.gap + ')');
+      const wantStale = seenStale.slice(0, 3).map(item => item.skill + '(' + item.gap + ')');
+
+      // 新来的：标题里的个数是全量（totals.newcomers），chips 只取前三个。
+      // 期望 chip 数 = min(newcomers, 3)，再被名单长度兜一次（20 条截断可能把 newcomer 挡在半路）。
+      if (newcomers > 0) {
+        const chips = chipsOf('newcomer');
+        const want = Math.min(newcomers, 3, seenNew.length);
+        add('totals.newcomers>0：「新来的 N 个（还没轮到）」组在、chip 数 = min(newcomers,3)、形如 name(gap)',
+          !!groupOf('newcomer')
+          && titleOf('newcomer') === '新来的 ' + newcomers + ' 个（还没轮到）'
+          && chips.length === want
+          && textOf(chips) === wantNew.join(' · '),
+          '组=' + (groupOf('newcomer') ? '有' : '无') + ' · 标题=' + JSON.stringify(titleOf('newcomer'))
+          + ' · chips=' + (textOf(chips) || '无') + ' · 期望 ' + want + ' 个（newcomers='
+          + newcomers + ' / 名单里 ' + seenNew.length + ' 条）');
+      } else {
+        add('totals.newcomers==0：「新来的」组不渲染（空组不留壳）', !groupOf('newcomer'),
+          groupOf('newcomer') ? '却出现了：' + clean(groupOf('newcomer')).slice(0, 100) : '没有该组');
+      }
+
+      // 一直被跳过的：全量 = totals.gaps - totals.newcomers。
+      // 20 条截断若把 stale 全挡光，页面也渲染不出这一组——那时按「不该有」判。
+      if (staleTotal > 0 && seenStale.length > 0) {
+        const chips = chipsOf('stale');
+        const want = Math.min(staleTotal, 3, seenStale.length);
+        add('stale 全量>0：「一直被跳过的 M 个」组在、chip 数 = min(M,3)、形如 name(gap)',
+          !!groupOf('stale')
+          && titleOf('stale') === '一直被跳过的 ' + staleTotal + ' 个'
+          && chips.length === want
+          && textOf(chips) === wantStale.join(' · '),
+          '组=' + (groupOf('stale') ? '有' : '无') + ' · 标题=' + JSON.stringify(titleOf('stale'))
+          + ' · chips=' + (textOf(chips) || '无') + ' · 期望 ' + want + ' 个（M='
+          + staleTotal + ' / 名单里 ' + seenStale.length + ' 条）');
+      } else {
+        add('stale 全量为 0（或被 20 条截断挡光）：「一直被跳过的」组不渲染', !groupOf('stale'),
+          groupOf('stale') ? '却出现了：' + clean(groupOf('stale')).slice(0, 100)
+            : '没有该组（M=' + staleTotal + ' / 名单里 ' + seenStale.length + ' 条）');
+      }
+
+      const allChips = [...review.querySelectorAll('[data-skill-gap]')];
+      add('两组 chip 合计 ≤ 6（每组最多 3 个）', allChips.length <= 6,
+        'chips=' + allChips.length + ' · ' + (textOf(allChips) || '无'));
       // 位置：复盘条在页头之下、技能列表之上（同一批节点按文档序取第一个）。
       const order = [...document.querySelectorAll('[data-skill-review], .skills-layout')];
       add('复盘条排在技能列表之上', order.length >= 2 && order[0] === review,
         order.map(node => node.hasAttribute('data-skill-review') ? '复盘条' : '列表').join(' → ') || '没有节点');
-      // 同一份台账也渲染在左栏小字里：gap 技能那行必须写着「读 0」。
-      const firstGap = chips.length ? chips[0].name : '';
+      // 同一份台账也渲染在左栏小字里：第一颗 chip 的技能那行必须写着「读 0」。
+      const firstGap = allChips.length ? allChips[0].getAttribute('data-skill-gap') : '';
       const row = [...document.querySelectorAll('.skills-item:not(.is-ghost)')]
         .find(node => clean(node.querySelector('.skills-item-head b')) === firstGap);
       const usage = row ? clean(row.querySelector('.skills-item-usage')) : '';
       add('左栏同一技能的小字也写着「读 0」（一次请求喂两处）',
         !!row && /读 0$/.test(usage) || (!!row && /读 0\\b/.test(usage)),
         firstGap + ' → ' + (usage || '（这一行不在当前清单里）'));
-      const rect = review.getBoundingClientRect();
-      add('复盘条不越出视口', rect.left >= -2 && rect.right <= window.innerWidth + 2,
-        'left=' + Math.round(rect.left) + ' · right=' + Math.round(rect.right) + ' · innerWidth=' + window.innerWidth);
+      // 「每块仍在视口内」：复盘条本体与两个组（存在才算）都不许横向越界，也都要落在可见高度里。
+      const boxes = [review, groupOf('newcomer'), groupOf('stale')].filter(Boolean)
+        .map(node => node.getBoundingClientRect());
+      add('复盘条与两个组都在视口内（左右不越界、整体在可见高度里）',
+        boxes.every(rect => rect.left >= -2 && rect.right <= window.innerWidth + 2
+          && rect.top >= -2 && rect.bottom <= window.innerHeight + 2),
+        boxes.map(rect => '[' + Math.round(rect.left) + ',' + Math.round(rect.top) + ' → '
+          + Math.round(rect.right) + ',' + Math.round(rect.bottom) + ']').join(' · ')
+        + ' · 视口=' + window.innerWidth + 'x' + window.innerHeight);
       return { checks };
     })()`,
   },

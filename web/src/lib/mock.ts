@@ -369,10 +369,26 @@ function mockSkillIndexStats(): SkillIndexStats {
   };
 }
 
-/** 演示台账的「从没被用上」规则：名字升序后每隔一条当没被用过，保证两种状态都能看到。 */
-const MOCK_USAGE_UNUSED_EVERY = 2;
+/**
+ * 演示台账的「从没被用上」规则：名字升序后每三条跳过一条。
+ *
+ * 演示里只有两条种子技能（`code-review` / `doc-draft`），所以两条都会进台账——
+ * 跳过规则留到演示里有人采纳草稿、技能变成三条时才生效。
+ * 若仍按「每隔一条」跳，`doc-draft` 就永远进不了 items，复盘条只剩一条 gap，
+ * 「新来的 / 一直被跳过」这两组分不出来。
+ */
+const MOCK_USAGE_UNUSED_EVERY = 3;
 /** 演示台账的「冷落」规则：用过的技能里每三条挑一条记成「一次都没读过」，保证复盘条不是空态。 */
 const MOCK_USAGE_COLD_EVERY = 3;
+/**
+ * 演示台账的「新来的」规则：名字里带这些片段的技能（`doc-draft`）算窗口内首次被看见，
+ * 其余算窗口之前就存在。按名字取而不是按下标取，是因为 items 会按计数重排、下标不稳。
+ */
+const MOCK_USAGE_NEWCOMER_HINTS = ['draft', 'new'];
+/** 「新来的」首次被看见落在窗口里的位置：6 小时前（任何 `days ≥ 1` 都在窗口内）。 */
+const MOCK_USAGE_NEWCOMER_AGE_HOURS = 6;
+/** 「一直被跳过」的首次被看见时刻：窗口起点再往前 30 天，任何 `days` 都算窗口之前。 */
+const MOCK_USAGE_STALE_BACK_DAYS = 30;
 /** 复盘名单的长度上限（与后端 `SKILL_USAGE_GAPS_MAX` 同一个数：数组截断，不影响 totals.gaps）。 */
 const MOCK_USAGE_GAPS_MAX = 20;
 
@@ -382,8 +398,11 @@ const MOCK_USAGE_GAPS_MAX = 20;
  * 与后端同构的几点：没被用过的技能**不出现在 items 里**；`totals` 是 items 的求和
  * （`skills` 即用过的那几条）；`unread = max(picked - read, 0)` 是派生列；
  * `gaps` 由同一批 items 现算（过滤 `unread > 0` → 按 `gap` 降序、同分名字升序 → 截 20），
- * `totals.gaps` 数的是截断前的全量，和 `crates/lumen-store/src/skill_usage.rs` 的
+ * `totals.gaps` / `totals.newcomers` 数的是截断前的全量，和 `crates/lumen-store/src/skill_usage.rs` 的
  * `gaps_from` 逐条对齐。计数由技能名的散列推导，所以同一个技能每次回放的数字稳定，只是随 `days` 略增。
+ *
+ * `kind` 与后端同一判据：`firstSeenAt` 落在窗口内 → `newcomer`（还没轮到），否则 `stale`（一直被跳过）。
+ * 演示里至少有一条 newcomer（名字带 `draft`/`new` 的那条），所以复盘条两组都非空。
  */
 function mockSkillUsage(days = 7): SkillUsageSummary {
   if (!Number.isInteger(days) || days < 1 || days > 365) {
@@ -392,19 +411,23 @@ function mockSkillUsage(days = 7): SkillUsageSummary {
   const now = Date.now();
   const sinceMs = now - (days - 1) * 86_400_000;
   const since = new Date(sinceMs).toISOString().slice(0, 10);
+  const newcomerAt = new Date(now - MOCK_USAGE_NEWCOMER_AGE_HOURS * 3_600_000).toISOString();
+  const staleAt = new Date(sinceMs - MOCK_USAGE_STALE_BACK_DAYS * 86_400_000).toISOString();
   const rows: SkillUsageRow[] = [];
   // 只数「真正进了台账」的行：被跳过的条目不参与冷落分档，否则空档会跟着技能总数漂移。
   let used = 0;
   [...skillRows]
     .sort((left, right) => left.name.localeCompare(right.name))
     .forEach((row, index) => {
-      if (index % MOCK_USAGE_UNUSED_EVERY === 1) return;
+      if (index % MOCK_USAGE_UNUSED_EVERY === MOCK_USAGE_UNUSED_EVERY - 1) return;
       let seed = 7;
       for (const ch of row.name) seed = (seed * 31 + (ch.codePointAt(0) ?? 0)) % 1_000_003;
       const picked = 1 + (seed % 3) + Math.floor(days / 7);
       const searched = picked + 2 + (seed % 4) + Math.floor(days / 7);
+      // 新来的：刚被装配看见，本来就没轮到读，read 恒 0 —— 这是「还没轮到」，不是「冷落」。
+      const newcomer = MOCK_USAGE_NEWCOMER_HINTS.some(hint => row.name.toLowerCase().includes(hint));
       // read 恒 ≤ picked：读过的一定先被挑中过。冷落档整条 read = 0，演示里才有一个真缺口。
-      const cold = used % MOCK_USAGE_COLD_EVERY === 0;
+      const cold = newcomer || used % MOCK_USAGE_COLD_EVERY === 0;
       const read = cold ? 0 : 1 + (seed % picked);
       const ageHours = 1 + (seed % Math.max(1, Math.floor(days * 20)));
       used += 1;
@@ -415,15 +438,20 @@ function mockSkillUsage(days = 7): SkillUsageSummary {
         read,
         unread: Math.max(picked - read, 0),
         lastAt: new Date(Math.max(sinceMs, now - ageHours * 3_600_000)).toISOString(),
+        firstSeenAt: newcomer ? newcomerAt : staleAt,
       });
     });
   const items = rows.sort((left, right) =>
     (right.picked + right.searched + right.read) - (left.picked + left.searched + left.read)
     || left.skill.localeCompare(right.skill));
   // 复盘：和主表同一批行，先记住全量再截断——`totals.gaps` 回答「有几个」，数组回答「先看哪几个」。
+  // `kind` 与后端同一个判据：首次被看见落在窗口内（含从没登记过、`firstSeenAt` 为空）→ newcomer。
   const allGaps = items
     .filter(item => item.unread > 0)
-    .map(item => ({ skill: item.skill, picked: item.picked, read: item.read, gap: item.unread }))
+    .map(item => ({
+      skill: item.skill, picked: item.picked, read: item.read, gap: item.unread,
+      kind: (item.firstSeenAt && Date.parse(item.firstSeenAt) >= sinceMs ? 'newcomer' : 'stale') as 'newcomer' | 'stale',
+    }))
     .sort((left, right) => right.gap - left.gap || left.skill.localeCompare(right.skill));
   const gaps = allGaps.slice(0, MOCK_USAGE_GAPS_MAX);
   const sum = items.reduce(
@@ -435,7 +463,11 @@ function mockSkillUsage(days = 7): SkillUsageSummary {
     }),
     { picked: 0, searched: 0, read: 0, skills: 0 },
   );
-  const totals = { ...sum, gaps: allGaps.length };
+  const totals = {
+    ...sum,
+    gaps: allGaps.length,
+    newcomers: allGaps.filter(gap => gap.kind === 'newcomer').length,
+  };
   return clone({ days, since, items, gaps, totals });
 }
 /**

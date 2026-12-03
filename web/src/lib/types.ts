@@ -1670,6 +1670,14 @@ export interface SkillUsageRow {
   unread: number;
   /** 窗口内最后一次被用到的时刻（UTC RFC3339）。 */
   lastAt: IsoUtc;
+  /**
+   * 这个技能**第一次**被提示词装配看见的时刻（UTC RFC3339）；从没登记过时是 `null`。
+   *
+   * 复盘条用它把「新来的」和「一直被跳过的」分开：落在窗口内的算 newcomer（还没来得及读），
+   * 窗口之前就存在的算 stale（存在挺久却一直跳过）。升级前就有的老技能没有登记时刻，
+   * 后端会先把它们当 newcomer（一次性的偏差），下一次写入就补上了真值。
+   */
+  firstSeenAt?: string | null;
 }
 /**
  * 复盘名单里的一条：被挑中过、却一次都没读过的技能。
@@ -1685,12 +1693,25 @@ export interface SkillUsageGap {
   read: number;
   /** `picked - read`，恒 `> 0`（等于同一技能的 `SkillUsageRow.unread`）。 */
   gap: number;
+  /**
+   * 这一条为什么还没被读：
+   * - `newcomer`：首次被提示词装配看见的时刻落在窗口内（或从没登记过），是「还没轮到」；
+   * - `stale`：窗口之前就存在、一直被跳过。
+   *
+   * 两组在页面上分开列——同一个数字，处置完全不同（一个只要等，一个得看）。
+   */
+  kind: 'newcomer' | 'stale';
 }
 /**
  * 台账合计：`skills` 是窗口内出现过的技能篇数（`items.length`），
- * `gaps` 是 `unread > 0` 的技能总数（**不受** `gaps` 数组的 20 条截断影响）。
+ * `gaps` 是 `unread > 0` 的技能总数（**不受** `gaps` 数组的 20 条截断影响），
+ * `newcomers` 是这些 gap 里 `kind === "newcomer"` 的全量个数（同样不受 20 条截断影响）。
  */
-export interface SkillUsageTotals { picked: number; searched: number; read: number; skills: number; gaps: number }
+export interface SkillUsageTotals {
+  picked: number; searched: number; read: number; skills: number; gaps: number;
+  /** gap 里「窗口内首次被看见」的个数；`gaps - newcomers` 就是「一直被跳过」的个数。 */
+  newcomers: number;
+}
 /**
  * `GET /api/skills/usage?days=7` 的返回。
  *

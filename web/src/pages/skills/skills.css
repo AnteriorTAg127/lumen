@@ -106,15 +106,22 @@
 
 /* ---------------------------------------------------------------- 复盘条 */
 /* 「被挑中却没读过」：页头下方一整条，底色比卡片更沉一点，名字做成 chip 可点。
+   分两组（新来的 N 个 / 一直被跳过的 M 个）：组标题独占一行，chip 在组内换行，组间 6px。
    数字只有一份来源（页面那次 skillUsage(7)），这里不做任何自己的统计。 */
 .skill-review {
-  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 9px; min-width: 0;
+  display: flex; flex-direction: column; align-items: stretch; gap: 6px; min-width: 0;
   margin: 0 0 16px; padding: 9px 12px;
   border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--line)); border-radius: 10px;
   background: color-mix(in srgb, var(--field) 74%, var(--surface)); color: var(--body);
   font-size: 12px; line-height: 1.65;
 }
 .skill-review-lead { min-width: 0; color: var(--text); font-weight: 560; overflow-wrap: anywhere; }
+/* 一组 = 标题一行 + chip 行；列向排列，标题不会被 chip 挤到同一行去。 */
+.skill-review-group { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.skill-review-group-title {
+  min-width: 0; color: var(--dim); font: 11px var(--mono);
+  overflow-wrap: anywhere;
+}
 .skill-review-gaps { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
 .skill-review-chip {
   display: inline-flex; align-items: center; max-width: 100%; min-height: 22px; padding: 0 8px;
@@ -125,12 +132,13 @@
   color: var(--text); border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
   background: var(--surface-hover);
 }
-.skill-review-more { color: var(--dim); font: 10.5px var(--mono); white-space: nowrap; }
 
-/* 窄屏（含 390×844）：文案独占一行，chip 换行铺满，名字再长也不许把自己顶出卡片。 */
+/* 窄屏（含 390×844）：组标题 10.5px 但仍独占一行，chip 换行铺满，名字再长也不许把自己顶出卡片。 */
 @media (max-width: 720px) {
-  .skill-review { gap: 3px 6px; padding: 8px 10px; font-size: 11.5px; }
-  .skill-review-lead { flex: 1 1 100%; font-weight: 540; }
+  .skill-review { gap: 6px; padding: 8px 10px; font-size: 11.5px; }
+  .skill-review-lead { font-weight: 540; }
+  .skill-review-group { gap: 3px; }
+  .skill-review-group-title { font: 10.5px var(--mono); }
   .skill-review-chip { font: 10.5px var(--mono); min-height: 21px; padding: 0 7px; }
 }
 
