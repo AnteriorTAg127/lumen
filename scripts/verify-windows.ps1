@@ -132,6 +132,12 @@ try {
     Check "写候选技能成功" "verify-draft" $draft.name
     $bucket = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/skills/drafts?bucket=fresh"
     Check "候选按分档过滤（fresh）" "1" $bucket.count
+
+    # 索引在 Windows 上要能建立并用文件元数据判断变化：mtime 精度、路径大小写都不同。
+    $hit = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/skills/search?q=%E6%A0%A1%E9%AA%8C&limit=5"
+    Check "检索能命中刚写的技能" "1" (@($hit.hits | Where-Object { $_.name -eq "verify-skill" }).Count)
+    $stats = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/skills/index"
+    Check "索引统计有 docs" "True" ($stats.docs -ge 1)
 }
 finally {
     if (-not $proc2.HasExited) { Stop-Process -Id $proc2.Id -Force; Start-Sleep -Milliseconds 500 }

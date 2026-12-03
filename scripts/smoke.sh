@@ -2251,6 +2251,44 @@ check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X PUT "$BASE/skil
 check "$(curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/smoke-skill" | json 'd["deleted"] == "smoke-skill"')" "True" "删除技能"
 check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/skills/smoke-skill")" "404" "删掉的技能读不到"
 
+# ---------- 技能检索索引（0.79.0） ----------
+say "技能检索索引"
+# 空 q 是 400，不是「返回全部」；`/skills/search` 也必须先于 `/skills/{name}` 匹配。
+check "$(curl -sS -o "$DATA_DIR/skills-search-empty.json" -w '%{http_code}' "${AUTH[@]}" "$BASE/skills/search?q=%20%20")" "400" "空 q 返回 400"
+grep -q 'q 不能为空' "$DATA_DIR/skills-search-empty.json" && ok "400 文案含「q 不能为空」" \
+  || bad "400 文案不对：$(cat "$DATA_DIR/skills-search-empty.json")"
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/skills/index")" "200" "GET /skills/index"
+# 只在本段出现的两篇：一篇正文命中，一篇说明命中（说明命中应该排在前面）。
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/search-body" -H 'content-type: application/json' \
+  -d '{"description":"检索用：正文命中","body":"## 步骤\n1. 先跑构建流程再发版。"}' >/dev/null
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/search-field" -H 'content-type: application/json' \
+  -d '{"description":"构建流程说明","body":"## 步骤\n1. 这里没有那个词。"}' >/dev/null
+SEARCH=$(curl -fsS "${AUTH[@]}" "$BASE/skills/search?q=%E6%9E%84%E5%BB%BA%E6%B5%81%E7%A8%8B&limit=5")
+# 不复用数据目录里的其他技能：只要求这两篇都在，且说明命中排第一。
+check "$(echo "$SEARCH" | json 'd["query"] == "构建流程" and d["total"] >= 2 and any(h["name"] == "search-body" for h in d["hits"]) and any(h["name"] == "search-field" for h in d["hits"]) and [h["name"] for h in d["hits"]].index("search-field") < [h["name"] for h in d["hits"]].index("search-body")')" \
+  "True" "搜「构建流程」：两篇命中，说明命中排在正文命中之前"
+check "$(echo "$SEARCH" | json 'all(set(h) == {"name","description","enabled","score","lines"} for h in d["hits"]) and isinstance(d["scanned"], int) and isinstance(d["refreshed"], int) and d["partial"] is False')" \
+  "True" "search 响应字段齐全（query/total/scanned/refreshed/partial/hits）"
+# 同字不同词：AND 语义下「构建脚本」不该命中「构建流程」。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/search?q=%E6%9E%84%E5%BB%BA%E8%84%9A%E6%9C%AC" | json 'd["total"] == 0 and d["hits"] == []')" \
+  "True" "搜「构建脚本」不命中「构建流程」"
+# 索引体检：六个 camelCase 字段齐全，且 docs 跟着库走（别的段建过技能，不钉死条数）。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/index" | json 'all(k in d for k in ("docs","tokens","postings","droppedDocs","droppedTokens","refreshed")) and d["docs"] >= 2 and d["tokens"] > 0 and d["postings"] > 0')" \
+  "True" "GET /skills/index 字段齐全且 docs 覆盖刚建的两篇"
+# 刚 refresh 过：再搜一次应是纯查表。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/search?q=search-body" | json 'd["refreshed"] == 0 and d["total"] == 1')" \
+  "True" "目录没变：refreshed 为 0（命中进程内缓存）"
+# 改正文（字节数也变）：指纹刷新才会重读，新词立刻可搜。
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/search-body" -H 'content-type: application/json' \
+  -d '{"description":"检索用：正文命中","body":"## 步骤\n1. 先跑构建流程再发版，末尾补一句冒烟检查。"}' >/dev/null
+REFRESHED=$(curl -fsS "${AUTH[@]}" "$BASE/skills/search?q=%E5%86%92%E7%83%9F%E6%A3%80%E6%9F%A5" | json 'd["refreshed"]')
+check "$([ "${REFRESHED:-0}" -ge 1 ] && echo True || echo False)" "True" "改技能正文后 refreshed 变正面（实际 $REFRESHED）"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/search?q=%E5%86%92%E7%83%9F%E6%A3%80%E6%9F%A5" | json 'd["refreshed"] == 0 and d["total"] == 1 and d["hits"][0]["name"] == "search-body"')" \
+  "True" "新内容可搜，第二次又回 refreshed 0"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/search-body" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/search-field" >/dev/null
+
+
 # 候选技能（draft）：模型只能提，采纳/丢弃只由人（页面或 HTTP）。四项覆盖
 # 「建 → 采纳 → 同名 409 → 非法名 400」。
 DRAFT_CREATED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/skills/drafts" -H 'content-type: application/json' \
