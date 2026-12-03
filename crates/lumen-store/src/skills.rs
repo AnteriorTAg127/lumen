@@ -23,12 +23,35 @@ pub const MAX_SKILL_BYTES: usize = 256 * 1024;
 const DESCRIPTION_CHARS: usize = 120;
 /// 技能名长度上限（字符数）。
 const MAX_NAME_CHARS: usize = 64;
+/// 「描述太短」的门槛：description 少于这么多**字符**就算 thin。
+///
+/// 12 这个数是按「够不够说清什么时候该用」定的：`起草文档` 只有 4 个字，
+/// `把会议记录整理成待办清单` 有 13 个，后者模型才挑得准。它是个启发式，
+/// 不是校验——写入不拦（见 `skill_write`：只拦空描述），只在体检里报到脸上。
+pub const THIN_DESCRIPTION_CHARS: usize = 12;
+
+/// description 是否短到「模型难判断什么时候该用这个技能」。
+///
+/// **按字符数，不按词数，也不按显示宽度**：
+/// - 中文没有空格，按词切会把「起草文档」当成一个词，「一个词」看起来很够，其实只有 4 个字；
+/// - 按显示宽度（东亚字符算 2 列）会把门槛变成「6 个汉字」，用户没法自己数，
+///   而 `chars().count()` 是人能一眼看懂的口径，中英混排也一致（`PDF 转图片` = 7 个字符）。
+///
+/// 先 `trim` 再数：前后空白不该把一条空描述凑成「够长」。空串/全空白必然 thin。
+pub fn thin_description(description: &str) -> bool {
+    description.trim().chars().count() < THIN_DESCRIPTION_CHARS
+}
 
 /// 技能目录列表里的一条摘要：够渲染 `<runtime_state>` 里的「名称 + 一行描述」。
 #[derive(Debug, Clone)]
 pub struct SkillSummary {
     pub name: String,
     pub description: String,
+    /// 描述短于 [`THIN_DESCRIPTION_CHARS`]：模型难判断什么时候该用。
+    ///
+    /// 由 [`assemble`] 在解析 frontmatter 时顺带算好——`list()` 已经读过正文，
+    /// 不需要为了这一个布尔再回读一遍文件。
+    pub thin_description: bool,
     pub enabled: bool,
     /// `SKILL.md` 的路径（不是技能目录）。
     pub path: PathBuf,
@@ -303,10 +326,12 @@ fn assemble(name: &str, path: &Path, meta: &std::fs::Metadata, content: String) 
             }
         },
     };
+    let thin = thin_description(&description);
     Skill {
         summary: SkillSummary {
             name: name.to_string(),
             description,
+            thin_description: thin,
             enabled,
             path: path.to_path_buf(),
             bytes: meta.len(),
@@ -526,6 +551,9 @@ impl DraftOrigin {
 pub struct DraftSummary {
     pub name: String,
     pub description: String,
+    /// 同 [`SkillSummary::thin_description`]：草稿允许空描述，所以这里几乎总是 true，
+    /// 作用是让「看到草稿的人」知道它还没到能用的程度。
+    pub thin_description: bool,
     pub proposed_by: String,
     pub proposed_at: String,
     pub source_session: Option<String>,
@@ -870,6 +898,7 @@ fn assemble_draft(name: &str, meta: &std::fs::Metadata, content: &str) -> Draft 
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| first_line_description(&body));
+    let thin = thin_description(&description);
     let proposed_by = frontmatter
         .get("proposed-by")
         .map(|text| text.trim().to_string())
@@ -912,6 +941,7 @@ fn assemble_draft(name: &str, meta: &std::fs::Metadata, content: &str) -> Draft 
         summary: DraftSummary {
             name: name.to_string(),
             description,
+            thin_description: thin,
             proposed_by,
             proposed_at,
             source_session,

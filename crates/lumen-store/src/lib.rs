@@ -91,8 +91,9 @@ pub use skill_usage::{
     SKILL_USAGE_DAYS_MAX, SKILL_USAGE_DAYS_MIN, SKILL_USAGE_KIND_NEWCOMER, SKILL_USAGE_KIND_STALE,
 };
 pub use skills::{
-    Draft, DraftBucket, DraftOrigin, DraftSummary, PurgeReport, Skill, SkillStore, SkillSummary,
-    MAX_DRAFTS, SLEEPING_AFTER_DAYS, STALE_AFTER_DAYS,
+    thin_description, Draft, DraftBucket, DraftOrigin, DraftSummary, PurgeReport, Skill,
+    SkillStore, SkillSummary, MAX_DRAFTS, SLEEPING_AFTER_DAYS, STALE_AFTER_DAYS,
+    THIN_DESCRIPTION_CHARS,
 };
 pub use traces::TraceFilter;
 

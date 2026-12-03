@@ -292,6 +292,7 @@ fn render_display(skill: &Skill) -> Value {
         "enabled": skill.summary.enabled,
         "bytes": skill.summary.bytes,
         "updated_at": skill.summary.updated_at,
+        "thin_description": skill.summary.thin_description,
         "frontmatter": skill.frontmatter,
         "body_chars": skill.body.chars().count(),
         "path": skill.summary.path.display().to_string(),
@@ -315,7 +316,7 @@ impl Tool for SkillWrite {
             object_schema(
                 json!({
                     "name": string_prop("技能名，也是目录名：1–64 字符，小写字母或数字开头，只允许 a-z、0-9、_、-"),
-                    "description": string_prop("一行说明，会出现在技能清单里；换行会被压成空格"),
+                    "description": string_prop("一行说明，会出现在技能清单里；写清「什么时候该用这个技能」，至少 12 个字（少于 12 字不会拦，但会进 doctor 的 skills.thin-description）。换行会被压成空格"),
                     "body": string_prop("Markdown 正文（不含 frontmatter），单文件上限 256 KiB"),
                     "enabled": bool_prop("可选。写入后是否启用，默认 true；false 表示只存不注入"),
                     "allowed_tools": string_prop("可选。建议可用的工具名，逗号分隔，写进 `allowed-tools` 键供人参考"),
@@ -330,7 +331,17 @@ impl Tool for SkillWrite {
     async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
         let name = require_str(&args, &["name"])?.trim().to_string();
         ensure_allowed(ctx, &name).await?;
-        let description = one_line(&require_str(&args, &["description"])?);
+        // 不用 require_str：它会把「全空白」报成「缺少必填参数: description」，
+        // 而缺 description 和给了一串空格是同一个问题，都该拿到那句能照着改的提示。
+        let description = one_line(&arg_str(&args, &["description"]).unwrap_or_default());
+        // 空描述必拦：清单里只剩个名字，模型没法判断「什么时候该用它」，等于白建。
+        // 短于 12 字**不拦**——只报进 doctor；拦了会把已有技能逼成不可写（改一行正文
+        // 就得先编出一段描述），那是把启发式当校验用。
+        if description.is_empty() {
+            return Err(Error::bad_request(
+                "技能描述不能为空：模型靠它判断什么时候该用这个技能",
+            ));
+        }
         let body = require_str(&args, &["body"])?;
         let enabled = arg_bool(&args, &["enabled"], true);
         let allowed_tools = normalize_tools(arg_str(&args, &["allowed_tools", "allowedTools"]));
@@ -580,11 +591,13 @@ impl Tool for SkillDraft {
             "把一条经验写成**候选技能**（`<data>/skill-drafts/<name>.md`），不会进入技能清单。\n\
              什么时候用：这轮摸索出一套可复用的做法，值得沉淀，但该不该进库应由人决定。\n\
              候选要由人在 /skills 页或 `POST /api/skills/drafts/{name}/promote` 采纳后才生效；\
-             本工具没有采纳/丢弃能力。同名技能已经存在时会失败——要改真技能请用 skill_write。",
+             本工具没有采纳/丢弃能力。同名技能已经存在时会失败——要改真技能请用 skill_write。\n\
+             description 写清「什么时候该用它」，至少 12 个字；草稿允许先空着（半成品也值得先落下来），\
+             但空着/太短的草稿在列表里会标 thinDescription，采纳前记得补。",
             object_schema(
                 json!({
                     "name": string_prop("候选技能名：1–64 字符，小写字母或数字开头，只允许 a-z、0-9、_、-"),
-                    "description": string_prop("一行说明（会显示在候选列表里）；换行会被压成空格"),
+                    "description": string_prop("一行说明（会显示在候选列表里）；写清「什么时候该用它」，至少 12 个字；草稿允许先空着，换行会被压成空格"),
                     "body": string_prop("Markdown 正文（不含 frontmatter），单文件上限 256 KiB"),
                     "sourceSession": string_prop("可选。这条经验来自哪个会话；缺省记当前会话"),
                 }),
@@ -599,7 +612,9 @@ impl Tool for SkillDraft {
         let name = require_str(&args, &["name"])?.trim().to_string();
         // 与其它读写工具同一道闸门：白名单外连提都不该提。
         ensure_allowed(ctx, &name).await?;
-        let description = one_line(&require_str(&args, &["description"])?);
+        // 草稿允许没有描述：它是半成品，先落下来比不落好；`thin_description`
+        // 会在候选列表里标出来，采纳前再补。
+        let description = one_line(&arg_str(&args, &["description"]).unwrap_or_default());
         let body = require_str(&args, &["body"])?;
         let source_session = arg_str(&args, &["sourceSession", "source_session"])
             .map(|text| text.trim().to_string())
@@ -617,6 +632,7 @@ impl Tool for SkillDraft {
         .with_display(json!({
             "name": summary.name,
             "description": summary.description,
+            "thin_description": summary.thin_description,
             "proposed_by": summary.proposed_by,
             "proposed_at": summary.proposed_at,
             "path": store
@@ -689,6 +705,7 @@ impl Tool for SkillDrafts {
                 .map(|item| json!({
                     "name": item.name,
                     "description": item.description,
+                    "thin_description": item.thin_description,
                     "proposed_by": item.proposed_by,
                     "proposed_at": item.proposed_at,
                     "source_session": item.source_session,
@@ -1290,5 +1307,91 @@ mod tests {
         let drafts = SkillDrafts.spec();
         assert!(drafts.read_only && !drafts.dangerous, "列候选只读");
         assert_eq!(drafts.parameters["required"], json!([]));
+    }
+
+    /// 0.83.0：description 只拦「空」，不拦「短」。
+    ///
+    /// 空描述必拦（清单里只剩个名字，模型没法判断什么时候该用）；短于 12 字放行、
+    /// 只在 display 里标 `thin_description`，由 doctor 的 `skills.thin-description` 汇总。
+    /// 拦短描述会把已有技能逼成不可写——改一行正文也得先编出一段够长的说明。
+    #[tokio::test]
+    async fn blank_description_is_rejected_but_thin_one_is_allowed_and_flagged() {
+        let dir = TempDir::new("thin-desc");
+        let ctx = context(dir.path());
+
+        // 1) 全空白：`one_line` 压完是空串 → 400，且一个字节都不落盘。
+        let blank = SkillWrite
+            .call(
+                &ctx,
+                json!({ "name": "blank-skill", "description": "   \t  ", "body": "正文" }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(blank.status_code(), 400, "{blank}");
+        assert!(
+            blank
+                .to_string()
+                .contains("技能描述不能为空：模型靠它判断什么时候该用这个技能"),
+            "错误文案要说明白为什么拦：{blank}"
+        );
+        assert!(
+            !ctx.config
+                .data_dir
+                .join("skills/blank-skill/SKILL.md")
+                .exists(),
+            "400 不该留下半个技能"
+        );
+
+        // 2) 11 个字符：放行，但 display 里 thin_description 是 true。
+        let thin = SkillWrite
+            .call(
+                &ctx,
+                json!({
+                    "name": "short-skill",
+                    "description": "一二三四五六七八九十一",
+                    "body": "正文",
+                }),
+            )
+            .await
+            .expect("短描述允许写（只警告，不阻断）");
+        let display = thin.display.expect("skill_write 带结构化结果");
+        assert_eq!(display["thin_description"], json!(true), "{display}");
+        assert_eq!(display["name"], "short-skill", "{display}");
+
+        // 3) 12 个字符：同一个工具，布尔翻成 false（边界只差一个字）。
+        let enough = SkillWrite
+            .call(
+                &ctx,
+                json!({
+                    "name": "ok-skill",
+                    "description": "一二三四五六七八九十一二",
+                    "body": "正文",
+                }),
+            )
+            .await
+            .expect("写成功");
+        let display = enough.display.expect("skill_write 带结构化结果");
+        assert_eq!(display["thin_description"], json!(false), "{display}");
+
+        // 4) 草稿允许空描述（半成品也值得先落下来），但同样标出来。
+        let draft = SkillDraft
+            .call(
+                &ctx,
+                json!({ "name": "half-draft", "description": "", "body": "还没想好" }),
+            )
+            .await
+            .expect("草稿允许空描述");
+        let display = draft.display.expect("skill_draft 带结构化结果");
+        assert_eq!(display["thin_description"], json!(true), "{display}");
+
+        let listed = SkillDrafts.call(&ctx, json!({})).await.expect("列候选");
+        let display = listed.display.expect("有结构化结果");
+        assert_eq!(
+            display["drafts"][0]["thin_description"],
+            json!(true),
+            "候选列表也要透出这个布尔：{display}"
+        );
+        // 空描述的草稿：store 会回落到正文首行，所以描述本身不是空串。
+        assert_eq!(display["drafts"][0]["description"], "还没想好", "{display}");
     }
 }

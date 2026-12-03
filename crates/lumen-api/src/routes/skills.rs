@@ -153,6 +153,7 @@ fn summary_json(summary: &SkillSummary) -> Value {
     json!({
         "name": summary.name,
         "description": summary.description,
+        "thinDescription": summary.thin_description,
         "enabled": summary.enabled,
         "bytes": summary.bytes,
         "updatedAt": summary.updated_at,

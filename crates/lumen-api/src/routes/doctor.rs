@@ -42,7 +42,7 @@ use lumen_core::config::AppConfig;
 use lumen_core::models::{AgentPreset, AppSettings, PluginInfo, Provider, ProviderKind};
 use lumen_plugins::grants::declared_of;
 use lumen_plugins::registry::dependency_graph;
-use lumen_store::{SessionRefs, Store};
+use lumen_store::{SessionRefs, SkillStore, Store, THIN_DESCRIPTION_CHARS};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -108,10 +108,18 @@ pub const FIX_IDS: [&str; 3] = ["backup-dir", "tmp-cleanup", "prune-stats"];
 
 /// **只报告、`--fix` 不动**的检查项（`Check::fixable == false` 的那几项）。
 ///
-/// 目前只有两项会话引用体检。为什么不动：这两项一旦"修"，改的就是会话本身
+/// 两项会话引用体检 + 一项技能描述体检。为什么不动：前两项一旦"修"，改的就是会话本身
 /// （清 `meta.presetId`、从 `meta.skills` 里删名字、甚至删会话），而会话是用户的
-/// 内容，删改不可逆；体检只负责把不一致摆出来，怎么修由人决定。
-pub const MANUAL_CHECK_IDS: [&str; 2] = ["sessions.preset-missing", "sessions.skill-missing"];
+/// 内容，删改不可逆；`skills.thin-description` 要改的是人写的描述文本，体检更没理由
+/// 替人编一句「什么时候该用这个技能」。三者都只负责把问题摆出来，怎么修由人决定。
+pub const MANUAL_CHECK_IDS: [&str; 3] = [
+    "sessions.preset-missing",
+    "sessions.skill-missing",
+    "skills.thin-description",
+];
+
+/// 「描述太短」体检项的 id。**按需出现**（技能库为空时不报），所以不在 [`CHECK_IDS`] 里。
+pub const SKILLS_THIN_CHECK_ID: &str = "skills.thin-description";
 
 /// 会话引用体检的等级阈值：1~4 个会话 → `Warn`，5 个及以上 → `Fail`。
 ///
@@ -121,7 +129,7 @@ const SESSION_REF_WARN_MAX: usize = 4;
 
 /// `--fix` 报告里那句必须写清的话：修完不重跑检查。
 pub const FIXES_NOTE: &str =
-    "修复在十二项检查之后执行，且做完不重跑检查：上面十二项仍是修复前那一刻的状态，下一轮体检才知道修好没有。";
+    "修复在十二项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（技能描述那条是按需出现的第 13 项，不计入那十二项），下一轮体检才知道修好没有。";
 
 /// 检查项的等级。序列化成 `ok` / `warn` / `fail`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -299,7 +307,7 @@ async fn run_checks(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -
         .map_err(|err| err.to_string());
     let presets = store.list_presets().await.map_err(|err| err.to_string());
 
-    let checks = vec![
+    let mut checks = vec![
         data_dir_check(config),
         instance_lock_check(config),
         database_check(store, config).await,
@@ -313,9 +321,17 @@ async fn run_checks(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -
         sessions_preset_check(session_refs.as_deref(), presets.as_deref()),
         sessions_skill_check(config, session_refs.as_deref()),
     ];
+    // 第 13 项按需出现：技能库为空时它没有诊断意义，连行都不占。
+    if let Some(item) = skills_thin_check(&config.data_dir.join(SKILLS_DIR)) {
+        checks.push(item);
+    }
     debug_assert!(
-        checks.iter().map(|item| item.id).eq(CHECK_IDS),
-        "检查项顺序与 CHECK_IDS 不一致"
+        checks
+            .iter()
+            .map(|item| item.id)
+            .take(CHECK_IDS.len())
+            .eq(CHECK_IDS),
+        "检查项顺序与 CHECK_IDS 不一致（第 13 项之前必须逐项对齐）"
     );
     checks
 }
@@ -2087,6 +2103,104 @@ fn ref_facts(sessions: usize, missing: usize, items: &[RefGroup], key: &str) -> 
         object.insert(key.to_string(), Value::Array(listed));
     }
     facts
+}
+
+// ---------------------------------------------------------------------------
+// 13) skills.thin-description：描述太短，模型挑不准
+// ---------------------------------------------------------------------------
+//
+// 它是**按需出现的第 13 项**：技能库为空时连行都不占，所以不在 [`CHECK_IDS`] 里。
+
+/// `skills.thin-description`：有几条技能的 description 短到模型难判断什么时候该用。
+///
+/// 三条取舍写在这里，免得下一个人"顺手统一"：
+/// - **技能库为空 → 不出现**（返回 `None`）。没有技能就没有可诊断的东西，硬塞一条 `ok`
+///   只是让报告多一行噪音；这也是它进不了 [`CHECK_IDS`] 的原因。
+/// - **最多 `Warn`，不分级**。`sessions.skill-missing` 按 1~4 / ≥5 分档，是因为攒到 5 个
+///   意味着批量事故（整批导入丢了预设目录）；而 20 条短描述只是 20 段待补的文案，
+///   不是事故。报 `Fail` 会把「全绿」这个结论被文案拖脏，却换不来任何一个额外动作。
+///   上下分成多少档也都没有意义——每一项都是独立的一句人话，不存在"批量"这回事。
+/// - **`fixable: false`**（在 [`MANUAL_CHECK_IDS`] 里）：要改的是人写的描述，体检不代人
+///   编一句「什么时候该用这个技能」，那是替人做主。
+fn skills_thin_check(root: &Path) -> Option<Check> {
+    const ID: &str = SKILLS_THIN_CHECK_ID;
+    const TITLE: &str = "技能描述够不够模型挑";
+    let items = match SkillStore::new(root).list() {
+        Ok(items) => items,
+        Err(err) => return Some(read_fail(ID, TITLE, "技能目录", &err.to_string())),
+    };
+    if items.is_empty() {
+        return None;
+    }
+
+    let mut thin: Vec<(&str, usize)> = items
+        .iter()
+        .filter(|item| item.thin_description)
+        .map(|item| (item.name.as_str(), description_chars(&item.description)))
+        .collect();
+    // 字符数升序、同分按名字升序：同一份库每次体检列出的前 5 个逐字相同。
+    thin.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(right.0)));
+
+    let facts = json!({
+        "skills": items.len(),
+        "thin": thin.len(),
+        "threshold": THIN_DESCRIPTION_CHARS,
+        "items": thin
+            .iter()
+            .take(TOP_N)
+            .map(|(name, chars)| json!({ "name": clip(name), "chars": chars }))
+            .collect::<Vec<_>>(),
+    });
+
+    if thin.is_empty() {
+        return Some(check(
+            ID,
+            Level::Ok,
+            TITLE,
+            format!(
+                "{} 个技能的描述都够长（≥ {} 字）",
+                items.len(),
+                THIN_DESCRIPTION_CHARS
+            ),
+            "不用做什么；以后新增技能时照样写清「什么时候该用」就行。",
+            facts,
+        ));
+    }
+
+    let listed: Vec<String> = thin
+        .iter()
+        .take(TOP_N)
+        .map(|(name, chars)| format!("{}（{chars} 字）", clip(name)))
+        .collect();
+    let mut detail = format!(
+        "{} 个技能的描述太短（< {} 字），模型难判断何时该用：{}",
+        thin.len(),
+        THIN_DESCRIPTION_CHARS,
+        listed.join("、")
+    );
+    if thin.len() > TOP_N {
+        detail.push_str(&format!("（还有 {} 个）", thin.len() - TOP_N));
+    }
+
+    Some(with_remedy(
+        check(
+            ID,
+            Level::Warn,
+            TITLE,
+            detail,
+            "挑一个短的：`lumen skill show <name>` 看正文，把 frontmatter 的 `description` \
+             补成「什么时候该用它、产出什么」（≥ 12 个字）再写回去；`skill_write` 或编辑器都行。",
+            facts,
+        ),
+        "`lumen skill show <name>` 看一眼正文，改 `description` 后整篇 `skill_write` 回去；\
+         怎么写见 `docs/features/skills.md` 的「描述怎么写（12 字门槛的由来）」。\
+         只是警告、不阻断：短描述的技能照样能用，只是模型在清单里容易漏挑它。",
+    ))
+}
+
+/// 描述字数：与 `lumen_store::thin_description` 同一口径（先 `trim` 再数**字符**）。
+fn description_chars(description: &str) -> usize {
+    description.trim().chars().count()
 }
 
 // ---------------------------------------------------------------------------

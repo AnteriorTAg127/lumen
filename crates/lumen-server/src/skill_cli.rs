@@ -534,10 +534,11 @@ fn count_all(store: &SkillStore) -> usize {
 fn summary_json(item: &lumen_store::SkillSummary) -> String {
     let warnings: Vec<String> = item.warnings.iter().map(|text| json_str(text)).collect();
     format!(
-        "{{\"name\":{},\"description\":{},\"enabled\":{},\"path\":{},\"bytes\":{},\"updatedAt\":{},\"warnings\":[{}]}}",
+        "{{\"name\":{},\"description\":{},\"enabled\":{},\"thinDescription\":{},\"path\":{},\"bytes\":{},\"updatedAt\":{},\"warnings\":[{}]}}",
         json_str(&item.name),
         json_str(&item.description),
         item.enabled,
+        item.thin_description,
         json_str(&item.path.display().to_string()),
         item.bytes,
         json_str(&item.updated_at),
@@ -552,9 +553,10 @@ fn draft_json(item: &lumen_store::DraftSummary) -> String {
         None => "null".to_string(),
     };
     format!(
-        "{{\"name\":{},\"description\":{},\"proposedBy\":{},\"proposedAt\":{},\"sourceSession\":{},\"bytes\":{},\"updatedAt\":{},\"ageDays\":{},\"bucket\":{},\"warnings\":[{}]}}",
+        "{{\"name\":{},\"description\":{},\"thinDescription\":{},\"proposedBy\":{},\"proposedAt\":{},\"sourceSession\":{},\"bytes\":{},\"updatedAt\":{},\"ageDays\":{},\"bucket\":{},\"warnings\":[{}]}}",
         json_str(&item.name),
         json_str(&item.description),
+        item.thin_description,
         json_str(&item.proposed_by),
         json_str(&item.proposed_at),
         session,
