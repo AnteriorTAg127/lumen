@@ -19,14 +19,15 @@ const USAGE_DAYS = 7;
 /** 每股最多摊几个名字：两组各 3 个，合计 6 —— 再多就把这一条变成报表，点进左栏看。 */
 const REVIEW_GROUP_MAX = 3;
 /**
- * 「只看描述短」时每组最多摊 8 个名字。
+ * 薄视图一页取几颗：「只看描述短」开启时整条名单按页取，按钮点一次往后翻一页。
  *
- * 为什么不是 3：薄缺口本来就是块状的——同一个（写坏了的）描述风格一次污染好几条，
- * 而组内只摊 3 颗时，第 4 颗之后的薄缺口永远轮不到人看，正好把这次要修的「被截断」留在原地。
- * 为什么不是全部：筛选态下两组最多 16 颗，1440 宽下大约占两到三行 chip；再多就把复盘条
- * 撑成一屏报表，反而挤掉下面的技能清单——剩下的用「还有 N 条」交给左栏点开。
+ * 为什么筛选态不再按每组 8 颗收口：薄缺口本来就是块状的——同一个（写坏了的）描述风格一次
+ * 污染好几条，而组内只摊 8 颗、剩下的收成一行「还有 N 条」，第 9 颗之后永远轮不到人看。
+ * 0.86.0 起那行字变成按钮：只要服务端说还有（`hasMore`），就继续往后取，一页页翻完。
+ * 为什么是 50：和后端薄视图的缺省页大小同一个数，按钮上的「再取 50」与实际发出的
+ * `limit=50` 逐字对得上——文案不许比请求更慷慨。
  */
-const REVIEW_THIN_MAX = 8;
+const REVIEW_PAGE = 50;
 
 /**
  * 复盘条里的一颗名字：`name(gap)`，点了走和左栏同一个 `select`。
@@ -51,6 +52,29 @@ function reviewChip(gap: SkillUsageGap, onPick: (name: string) => void): JSX.Ele
     {gap.skill}({gap.gap})
     {thin && <span className="skill-review-thin-mark">描述短</span>}
   </button>;
+}
+
+/**
+ * 把新取的一页并进当前薄视图：**追加**，不是替换。
+ *
+ * 替换会把第 1 页的 50 颗直接抹掉（屏幕上正读着的名字凭空消失），
+ * 而「取下一页」的语义是「在已有的后面再添几条」——所以 `gaps` 拼起来、
+ * 按技能名去重（服务端分页边界如果因为并发写入漂了，宁可少一颗也不重复渲染同一颗）。
+ *
+ * 分页三件套（`matched` / `hasMore` / `limit` / `offset`）一律取**新那一页的回显**：
+ * 它们描述的是「服务端视角下这一屏还能翻多远」，旧的 `offset` 已经过期了。
+ * 反过来 `totals` / `items` / `since` 保留旧的：契约里它们不随分页变，翻页途中
+ * 标题上的分母与左栏的标注也不该跳——真变了说明那一屏已经不可信，那种情况要整份重取。
+ */
+function mergeUsagePage(current: SkillUsageSummary, next: SkillUsageSummary): SkillUsageSummary {
+  const seen = new Set(current.gaps.map(gap => gap.skill));
+  return {
+    ...next,
+    gaps: [...current.gaps, ...next.gaps.filter(gap => !seen.has(gap.skill))],
+    totals: current.totals,
+    items: current.items,
+    since: current.since,
+  };
 }
 
 /**
@@ -87,11 +111,16 @@ export function SkillsPage(): JSX.Element {
   const [deleting, setDeleting] = useState(false);
   const [toast, setToast] = useState<Notice>();
   const [usage, setUsage] = useState<SkillUsageSummary>();
-  // 薄视图（复盘条上「只看描述短」开启时渲染的那份）：懒加载一次就缓存，
+  // 薄视图（复盘条上「只看描述短」开启时渲染的那份）：懒加载一页就缓存，
   // 来回切开关不重复请求，也不会在响应回来之前把整块闪成空的。
   const [thinOnly, setThinOnly] = useState(false);
   const [usageThin, setUsageThin] = useState<SkillUsageSummary>();
+  // 翻页的三态：正在取（按钮 disabled）、取失败了（按钮恢复 + 一行原因）、以及「关筛选后作废在飞请求」
+  // 用的 epoch（`thinEpoch`）——`setState` 是异步的，光看 `thinOnly` 判不出来这是不是上一轮的回包。
+  const [usagePaging, setUsagePaging] = useState(false);
+  const [usagePageError, setUsagePageError] = useState<string>();
   const thinRequest = useRef<Promise<void>>();
+  const thinEpoch = useRef(0);
   const toastTimer = useRef<number>();
 
   const notify = useCallback((message: string, error?: boolean) => {
@@ -146,19 +175,65 @@ export function SkillsPage(): JSX.Element {
    *
    * 关闭时切回已有的全量 `usage`：全量那份一直在内存里（初始那次请求拿的），
    * 没有理由为了「回到不看筛选」再拉一趟。
+   *
+   * 分页（0.86.0）：薄视图现在是**有状态的一摞页**（`usageThin.gaps` = 已经翻到的那几页拼起来的）。
+   * 关筛选时把这一摞连同「正在取 / 取失败」一起清掉——理由见下面那段注释。
    */
   async function toggleThinOnly(): Promise<void> {
-    if (thinOnly) { setThinOnly(false); return; }
+    if (thinOnly) {
+      // 关筛选 = 回到「只取一次的全量视图」。薄视图那份是分页攒出来的，留着它只会让下次
+      // 「只看描述短」从一个不再是第一页的 offset 接着翻（按钮上写着「还有 N 条」，N 却是上一轮
+      // 剩下的），也可能把上一轮翻到一半的失败状态带回来。所以连 epoch 一起作废：
+      // 在飞的那一页回包时 epoch 已经变了，直接丢掉，不会在关掉以后又把旧页写回去。
+      thinEpoch.current += 1;
+      setThinOnly(false);
+      setUsageThin(undefined);
+      setUsagePaging(false);
+      setUsagePageError(undefined);
+      return;
+    }
     setThinOnly(true);
     if (usageThin || thinRequest.current) return;
-    thinRequest.current = api.skillUsage({ days: USAGE_DAYS, thinOnly: true })
-      .then(result => { setUsageThin(result); })
+    const epoch = thinEpoch.current;
+    thinRequest.current = api.skillUsage({ days: USAGE_DAYS, thinOnly: true, limit: REVIEW_PAGE, offset: 0 })
+      .then(result => { if (epoch === thinEpoch.current) setUsageThin(result); })
       .catch(reason => {
         // 拉不到薄视图就把开关拨回去：宁可回到全量，也不留一个「亮着但没有数据」的按钮。
+        if (epoch !== thinEpoch.current) return;
         setThinOnly(false);
         notify(skillError(reason), true);
       })
       .finally(() => { thinRequest.current = undefined; });
+  }
+
+  /**
+   * 「还有 N 条 · 再取 50」：把下一页拼到已经渲染的那几颗后面。
+   *
+   * `offset` 取**已加载条数**（`usageThin.gaps.length`），不是「已渲染条数」：
+   * 筛选态下两块名单都全量渲染了，两个数此时相等；但用 `gaps.length` 更稳——它只依赖
+   * 「服务端给过我几条」，不依赖渲染逻辑（哪天再给某组加个收口语，翻页也不会跳条）。
+   *
+   * 失败不清空：已渲染的 50 颗留在原地，只把按钮恢复可点、旁边补一行原因。
+   * 「取下一页失败」是**增量的失败**，不是「这一屏作废」——把看得见的东西撤掉，
+   * 等于用一次网络抖动惩罚用户已经读到的内容。
+   */
+  async function loadMoreGaps(): Promise<void> {
+    const current = usageThin;
+    if (!current || usagePaging) return;
+    const epoch = thinEpoch.current;
+    setUsagePaging(true);
+    setUsagePageError(undefined);
+    try {
+      const next = await api.skillUsage({
+        days: USAGE_DAYS, thinOnly: true, limit: REVIEW_PAGE, offset: current.gaps.length,
+      });
+      if (epoch !== thinEpoch.current) return;
+      setUsageThin(previous => previous ? mergeUsagePage(previous, next) : next);
+    } catch (reason) {
+      if (epoch === thinEpoch.current) setUsagePageError(skillError(reason));
+    } finally {
+      if (epoch === thinEpoch.current) setUsagePaging(false);
+    }
   }
 
   // 当前选中被筛掉或删掉时，落到列表第一项。
@@ -263,6 +338,17 @@ export function SkillsPage(): JSX.Element {
   }
 
   const filtered = query.trim().length > 0 || enabledOnly;
+  /**
+   * 顶栏那条「N 个描述太短」的数字（0.87.0）：只数**当前清单里** `thinDescription === true` 的条目。
+   *
+   * 为什么不在这里数字符：判据（`description` trim 后 < 12）只有后端一份（`THIN_DESCRIPTION_CHARS`），
+   * 前端再数一遍就成了第二套口径——同一颗技能完全可能「条目上有标记、顶栏不认它」。
+   * 不另发请求：清单就是唯一数据源，`items` 已经在手上，多拉一次只会多一个会漂的数字。
+   *
+   * 空库/筛成空时不渲染（见下面 `items.length > 0` 那道门）：「描述都够长」是个**结论**，
+   * 一条技能都没有时它无从得出——「没有技能」不等于「每条描述都合格」，那种时候应该什么都不说。
+   */
+  const thinCount = items.filter(item => item.thinDescription === true).length;
   const beforeSaved = creating ? `new:${seed?.name ?? 'blank'}` : selected;
   // 台账 items 只含用过的技能：查不到就是「没被用上」，不是数据缺失。
   const usageRows = new Map((usage?.items ?? []).map(row => [row.skill, row]));
@@ -277,8 +363,10 @@ export function SkillsPage(): JSX.Element {
     : undefined;
   const view = thinOnly ? usageThin ?? thinFallback : usage;
   const gapList = view?.gaps ?? [];
-  // 筛选态每组摊 8 颗（多出来的用「还有 N 条」收尾），全量态仍是 3 颗：关闭筛选后一字不差。
-  const groupMax = thinOnly ? REVIEW_THIN_MAX : REVIEW_GROUP_MAX;
+  // 全量态仍是每组 3 颗（关闭筛选后一字不差）；筛选态不再收口：已经翻到的每一颗都渲染出来，
+  // 没翻到的交给下面那颗「还有 N 条 · 再取 50」。`offset` 也就等于这里渲染的条数，
+  // 不会出现「按钮说还有 10 条、点了却取回已经渲染过的那几颗」。
+  const groupMax = thinOnly ? Number.POSITIVE_INFINITY : REVIEW_GROUP_MAX;
   const newcomerGaps = gapList.filter(gap => gap.kind === 'newcomer');
   const staleGaps = gapList.filter(gap => gap.kind !== 'newcomer');
   // 真正渲染出来的那几颗（每组前三个）：组标题右侧的「N 条描述短」数的是**这一批**，
@@ -286,13 +374,16 @@ export function SkillsPage(): JSX.Element {
   // 否则会出现「写着 3 条描述短、组里一颗标记都没有」的错位。
   const shownNewcomers = newcomerGaps.slice(0, groupMax);
   const shownStale = staleGaps.slice(0, groupMax);
-  // 「还有 N 条」：N = 该组在**薄视图**里的条数 − 已经摊出来的颗数（只有筛选态才出现）。
-  // 分母不直接取 `totals`：契约里 totals 是全量分母、不随筛选变，拿它减已渲染数会把
-  // 「被筛掉的非薄条」也算成「还有 N 条」，点开一看却是空的。它回答的是
-  // 「这 8 颗后面还藏着几条同类」，所以只数当前视图里的那几条；而 totals 照旧当分母
-  // 显示在标题里（`newcomerTotal` / `staleTotal`），两者各答各的问题。
-  const moreNewcomers = thinOnly ? newcomerGaps.length - shownNewcomers.length : 0;
-  const moreStale = thinOnly ? staleGaps.length - shownStale.length : 0;
+  // 「还有 N 条」：N = 服务端回显的这一屏总数（`matched`）− 已经加载到手的颗数。
+  // 不拿 `totals` 减：totals 是全量分母（筛选态下它照样数着非薄条），减出来会把
+  // 「被筛掉的那些」也算成「还有」，点一下却只添几颗。`matched` 才是「这一屏一共几条」。
+  // 只在**服务端那一页已经到手**（`usageThin`）之后才给按钮：退化成 `thinFallback` 的那几帧里
+  // `hasMore` 是从全量视图借来的，手里却没有 `usageThin`、`offset` 也无从算起——点了等于没点，
+  // 还会把按钮卡在「正在取…」。旧后端没有这四个字段（`undefined`）→ 按钮不出现，
+  // 也不谎报「没有了」。
+  const reviewMatched = view?.matched ?? gapList.length;
+  const reviewRemaining = Math.max(reviewMatched - gapList.length, 0);
+  const reviewHasMore = thinOnly && usageThin !== undefined && usageThin.hasMore === true;
   const thinShown = (list: SkillUsageGap[]): number => list.filter(gap => gap.thinDescription === true).length;
   const thinNewcomers = thinShown(shownNewcomers);
   const thinStale = thinShown(shownStale);
@@ -326,8 +417,9 @@ export function SkillsPage(): JSX.Element {
           通常当轮就被读），「一直被跳过的」才是要人判断的（技能描述写得不够、或者该停用）。
 
           「只看描述短」开启时块还在，只是名单换成薄视图（第二次请求，`thinOnly=1`）：
-          20 条截断会把薄缺口挡在外面，所以在服务端筛；筛选态下每组摊 8 颗、多出来的收成
-          「还有 N 条」。`thinOnly` 为真时块不跟着 `gaps.length` 消失——「没有薄缺口」本身
+          20 条截断会把薄缺口挡在外面，所以在服务端筛；筛选态下一页 50 颗全部摊开，
+          还有剩下的就收成一颗「还有 N 条 · 再取 50」按钮，点一次往后翻一页（0.86.0）。
+          `thinOnly` 为真时块不跟着 `gaps.length` 消失——「没有薄缺口」本身
           是个结论，得让用户看见，而不是让整块凭空不见。 */}
       {usage && (usage.gaps.length > 0 || thinOnly) && <div className="skill-review" data-skill-review data-skill-gaps={usage.totals.gaps}>
         <div className="skill-review-head">
@@ -338,9 +430,9 @@ export function SkillsPage(): JSX.Element {
               全量——标题数字必须和背后那份名单对得上，否则「写着 5 条」点开只有 2 颗。 */}
           <button type="button" className="skill-review-filter" data-skill-review-thin="1"
             aria-pressed={thinOnly}
-            title={thinOnly ? '回到全部缺口（每组 3 颗）' : '只列描述太短的缺口（每组最多 8 颗）'}
+            title={thinOnly ? '回到全部缺口（每组 3 颗）' : '只列描述太短的缺口（一页 50 颗，可翻页）'}
             onClick={() => { void toggleThinOnly(); }}>
-            只看描述短{thinOnly ? ` · ${gapList.length} 条` : ''}
+            只看描述短{thinOnly ? ` · ${reviewMatched} 条` : ''}
           </button>
         </div>
         {/* 筛选开启但一条薄缺口都没有：整块留着，组内给一行结论（否则会看成「筛选把数据弄丢了」）。 */}
@@ -356,7 +448,6 @@ export function SkillsPage(): JSX.Element {
           </span>
           <span className="skill-review-gaps">
             {shownNewcomers.map(gap => reviewChip(gap, select))}
-            {moreNewcomers > 0 && <span className="skill-review-more">还有 {moreNewcomers} 条</span>}
           </span>
         </div>}
         {staleGaps.length > 0 && <div className="skill-review-group" data-skill-gap-group="stale">
@@ -366,8 +457,20 @@ export function SkillsPage(): JSX.Element {
           </span>
           <span className="skill-review-gaps">
             {shownStale.map(gap => reviewChip(gap, select))}
-            {moreStale > 0 && <span className="skill-review-more">还有 {moreStale} 条</span>}
           </span>
+        </div>}
+        {/* 翻页：服务端说还有（`hasMore`）才出现。按钮文案里的 N 是**没取到的条数**
+            （`matched - 已加载`），后半截「再取 50」是这次真要发的 `limit`——
+            两者都对得上，才不会出现「写着还有 10 条、点一下多出 40 颗」。
+            取失败时按钮旁边补一行原因、按钮本身恢复可点：已渲染的那几颗一颗不动。 */}
+        {(reviewHasMore || usagePageError) && <div className="skill-review-more-row">
+          {reviewHasMore && <button type="button" className="skill-review-more" data-skill-review-more
+            disabled={usagePaging}
+            title={usagePaging ? '正在取下一页' : `从第 ${gapList.length + 1} 条开始再取 ${REVIEW_PAGE} 颗`}
+            onClick={() => { void loadMoreGaps(); }}>
+            {usagePaging ? '正在取…' : `还有 ${reviewRemaining} 条 · 再取 ${REVIEW_PAGE}`}
+          </button>}
+          {usagePageError && <span className="skill-review-more-error">没取到下一页：{usagePageError}</span>}
         </div>}
       </div>}
 
@@ -387,6 +490,16 @@ export function SkillsPage(): JSX.Element {
                 <Plus size={14} aria-hidden="true"/> 新建技能
               </button>
             </div>
+            {/* 描述太短的页级统计（0.87.0）：与条目上那行小字、复盘条里的薄 chip **同一把尺子**
+                （后端 `thinDescription`，前端只数布尔、不数字符）。只在清单加载完成且非空时出现：
+                空库/筛成空时说「描述都够长」是把「没有技能」谎报成「都很合格」。
+                文案是「结论 + 括注」两截：结论在 `strong` 里，括注只说判据（12 字）与后果，
+                不重复数字——数字只有 `strong` 里那一处，和 `data-skills-thin-summary` 逐字对得上。 */}
+            {!loading && items.length > 0 && <span className="skills-thin-summary" data-skills-thin-summary={thinCount}>
+              {thinCount === 0
+                ? <><strong>描述都够长</strong><span className="skills-thin-summary-hint">（12 字以上，模型更容易判断何时该用）</span></>
+                : <><strong>{thinCount} 个描述太短</strong><span className="skills-thin-summary-hint">（不到 12 字，模型难判断何时该用）</span></>}
+            </span>}
             {root && <p className="skills-root" title={root}>{root}</p>}
           </div>
 

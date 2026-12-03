@@ -1748,6 +1748,21 @@ export interface SkillUsageOptions {
   days?: number;
   /** 名单只留 `thinDescription === true` 的 gap；缺省 `false`。 */
   thinOnly?: boolean;
+  /**
+   * 一页取几条 `gaps`（1–200，缺省按视图：`thinOnly` 真 50、假 20）。
+   *
+   * 只切 `gaps`：`items` 与 `totals` 不随分页变——全量分母在翻页途中必须稳。
+   * 服务端对越界值报 400（「limit 必须是 1–200 的整数」），不静默夹取：
+   * 静默夹取会让前端以为「我要 500 拿到了 200」，翻页边界永远对不上。
+   */
+  limit?: number;
+  /**
+   * 从头跳过几条 `gaps`（≥0，缺省 0）。
+   *
+   * 传空串也算错（400「offset 必须是 ≥0 的整数」）：分页参数缺省和「明确给了个空值」
+   * 是两件事，把后者当 0 会让「URL 里参数丢了」这种事故看起来一切正常。
+   */
+  offset?: number;
 }
 /**
  * `GET /api/skills/usage?days=7` 的返回。
@@ -1770,6 +1785,20 @@ export interface SkillUsageSummary {
    * 旧后端没有这个字段，读的时候按 `false` 处理。
    */
   thinOnly?: boolean;
+  /**
+   * 该视图 `gaps` 的**总条数**（分页不分页都是这个数）：`matched − offset` 就是还剩多少没取。
+   *
+   * 它和 `totals` 的分工：`totals` 是全量分母（筛选/分页都不动它），`matched` 是「这一屏视图
+   * 一共有几条」，翻页按钮上的「还有 N 条」只能用它算——拿 `totals` 减会多减掉被筛掉的那些。
+   * 旧后端没有这个字段（`undefined`），读的时候按「不知道还有多少」处理。
+   */
+  matched?: number;
+  /** 后面还有没有下一页（`offset + gaps.length < matched`）。旧后端缺失 → 按「没有」处理。 */
+  hasMore?: boolean;
+  /** 服务端回显的页大小（缺省值也算回显：薄视图 50、全量视图 20）。 */
+  limit?: number;
+  /** 服务端回显的起始下标。 */
+  offset?: number;
 }
 
 // ---------------------------------------------------------------- 候选技能（Skill drafts）

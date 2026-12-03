@@ -105,6 +105,23 @@
   color: var(--warn, #d08a3a); font-size: 10.5px; line-height: 1.3;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* 顶栏「N 个描述太短」统计（0.87.0）：与上面那行小字同一色系（`--warn`），但整体更弱一档——
+   它是概览，不是告警：结论用 `--warn` 与 `--muted` 的混色 + 620 字重，括注退回 `--dim`。
+   与条目上的提示刻意不同：那条是「这一颗有问题」，这条是「整页有几颗」。
+   换行策略相反：条目上的提示 nowrap + 省略号，这里 `white-space: normal` 允许折行——
+   390px 窄屏里「62 个描述太短（不到 12 字，模型难判断何时该用）」一行放不下，
+   宁可多占一行，也不许把左栏撑出横向滚动。 */
+.skills-thin-summary {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 5px;
+  min-width: 0; max-width: 100%;
+  color: var(--dim); font-size: 10.5px; line-height: 1.45;
+  white-space: normal; overflow-wrap: anywhere;
+}
+.skills-thin-summary strong {
+  color: color-mix(in srgb, var(--warn, #d08a3a) 62%, var(--muted));
+  font-weight: 620;
+}
+.skills-thin-summary-hint { min-width: 0; color: var(--dim); }
 .skills-item.is-ghost {
   height: 52px; border-color: transparent;
   background: linear-gradient(90deg, var(--field), var(--surface-hover), var(--field));
@@ -146,12 +163,32 @@
   border-style: solid; border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
   background: var(--hero-tint); color: var(--text);
 }
-/* 筛选态每组末尾的「还有 N 条」：不可点，所以不收 chip 的边框和底色（它不是一个名字），
-   只用虚线把它和真 chip 分开，字号比 chip 小半点。 */
+/* 筛选态末尾的「还有 N 条 · 再取 50」：0.86.0 起是**能点的按钮**（0.85.0 时是不可点的 span）。
+   外观仍是一行小字而不是 chip：虚线下划线 + 次要色足够表达「这里还有，可以继续」，
+   不去抢 chip 的边框语言（带边框的是名字，带下划线的是动作）。
+   hover 才上底色；`[disabled]`（正在取）降一档、光标换 progress，但按钮不消失——
+   取下一页的过程中按钮若消失，整条复盘条的高度会跟着跳。 */
+.skill-review-more-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
 .skill-review-more {
-  display: inline-flex; align-items: center; min-height: 22px; padding: 0 2px 0 6px;
-  border-left: 1px dashed var(--soft-line); color: var(--dim);
+  flex: 0 0 auto; display: inline-flex; align-items: center; min-height: 22px; padding: 0 2px;
+  border: 0; background: transparent; color: var(--dim); cursor: pointer;
   font: 10.5px var(--mono); white-space: nowrap;
+  text-decoration: underline dashed color-mix(in srgb, var(--accent) 42%, var(--dim));
+  text-underline-offset: 3px;
+}
+.skill-review-more:hover {
+  color: var(--text); border-radius: 4px; background: var(--surface-hover);
+  text-decoration-color: var(--accent);
+}
+.skill-review-more[disabled] {
+  color: var(--muted); cursor: progress; background: transparent;
+  text-decoration-color: var(--soft-line);
+}
+/* 取下一页失败：一行原因紧挨着按钮（按钮留着，可以再点一次重试）。
+   警示色和「描述短」标记同一族，但不加边框——这里说的是「这一趟没取到」，
+   不是「这条数据有问题」。 */
+.skill-review-more-error {
+  min-width: 0; color: light-dark(#8a5210, #e8b46d); font: 10.5px var(--mono); overflow-wrap: anywhere;
 }
 /* 「没有描述太短的缺口」：筛选态的空结论，不是错误——用次要色、不戴警示色，
    和下面 `skills-list-empty` 那种「真没有数据」的一个语感。 */
@@ -208,7 +245,11 @@
      「还有 N 条」跟着 chip 一起缩，虚线隔断在换行后仍然贴着最后一颗 chip。 */
   .skill-review-head { gap: 3px 6px; }
   .skill-review-filter { min-height: 21px; padding: 0 8px; font: 10px var(--mono); }
-  .skill-review-more { min-height: 21px; padding: 0 1px 0 5px; font: 10px var(--mono); }
+  /* 390 宽：翻页按钮跟着 chip 一起缩一档；下划线短一行、原因那行独占整宽（`anywhere` 让它换行
+     而不是把复盘条顶出横向滚动）。 */
+  .skill-review-more { min-height: 21px; padding: 0 1px; font: 10px var(--mono); }
+  .skill-review-more-row { gap: 3px 6px; }
+  .skill-review-more-error { flex: 1 1 100%; font: 10px var(--mono); }
   .skill-review-empty-thin { font: 10.5px var(--mono); }
 }
 
@@ -565,6 +606,8 @@
   /* 窄屏（含 390×844）：台账小字再缩一点、严格限制在卡片内，避免横向溢出。 */
   .skills-item-usage { max-width: 100%; font-size: 10px; }
   .skills-item-thin { max-width: 100%; }
+  /* 顶栏统计：窄屏只多占一行，不 nowrap、不把左栏撑宽（`anywhere` 兜住没有空格的长串）。 */
+  .skills-thin-summary { max-width: 100%; font-size: 10px; white-space: normal; overflow-wrap: anywhere; }
 }
 
 /* ---------------------------------------------------------------- 弹窗与提示 */

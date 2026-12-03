@@ -168,6 +168,27 @@ let presetRows: AgentPreset[] = [
   },
 ];
 /**
+ * 演示用的「描述都够长」开关（0.87.0，只服务 e2e 的负向断言）。
+ *
+ * 为什么开关必须在 mock 里、而不是页面上：`thinDescription` 的真判据（`description` trim 后
+ * 少于 12 个字符）只在后端算一份，页面只负责把布尔翻成人话。要验「一条薄技能都没有」时的
+ * 顶栏文案，能改的只能是「后端会回什么」——也就是这里手写的演示布尔；页面上不许有
+ * 「自己把 short 当 thick」的分支，否则那两个判据当场分家。
+ *
+ * 两种拨法，都只影响**下一次** `GET /api/skills`（以及台账里的薄标记）：
+ * - 打开 `/skills?demo=1&thin=none`：URL 开关，给人手动看空结论；
+ * - e2e 里 `window.__lumenThinSuppressed = true` 再让页面重取一次清单：不用导航，
+ *   所以能在同一个页组里先看正向、再看负向（页面本身不新增任何状态）。
+ */
+const thinSuppressed = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  if ((window as { __lumenThinSuppressed?: boolean }).__lumenThinSuppressed === true) return true;
+  return new URLSearchParams(window.location.search).get('thin') === 'none';
+};
+/** 演示里的「这颗技能描述算不算短」：种子上手写的布尔 + 上面那个演示开关，仍不是字符数判据。 */
+const thinOf = (row: { thinDescription?: boolean }): boolean =>
+  row.thinDescription === true && !thinSuppressed();
+/**
  * 演示模式的技能库：真后端读的是磁盘上的 `SKILL.md`，离线没有可回放的副本，
  * 这里给几条只读种子，让「会话预设」的技能白名单在 mock 下也能点（技能页同样受益）。
  * `content` 是正文（`SKILL.md` 原文）：只在「连同技能一起导出」与导入落盘时用，
@@ -203,6 +224,33 @@ let skillRows: MockSkillRow[] = [
     thinDescription: true,
     content: '随手记：把用户临时交代的事记成一行，带上负责人和截止时间，回报时逐条对账。',
   },
+];
+
+/**
+ * 演示翻页用的薄缺口：60 条「描述太短、被挑中却一次没读」的种子技能。
+ *
+ * 为什么要这么多：真后端把薄缺口名单按页切（缺省一页 50），而演示里原来只有两条薄技能——
+ * 「还有 N 条 · 再取 50」在 demo 下永远不会出现，翻页这条路径等于没得看。60 条正好跨过
+ * 一页（第一页 50、第二页 10）：`matched = 60`、`hasMore` 先真后假，演示能走完一次完整翻页。
+ *
+ * 为什么也塞进 `skillRows`（而不是只活在台账里）：chip 点了要走和左栏同一个 `select` →
+ * `readSkill(name)`，技能库里没有这个名字会当场弹「读不到」。它们只能是**真的技能**，
+ * 只是描述短得没法让模型判断该不该用——这正是复盘条要解释的那类条目。
+ * `thinDescription` 仍是手写的演示布尔（判据在后端），和这里的五个字说明自洽。
+ */
+const MOCK_THIN_PAGE_COUNT = 60;
+const MOCK_THIN_PAGE_PREFIX = 'demo-thin-';
+skillRows = [
+  ...skillRows,
+  ...Array.from({ length: MOCK_THIN_PAGE_COUNT }, (_, index): MockSkillRow => {
+    const name = `${MOCK_THIN_PAGE_PREFIX}${String(index + 1).padStart(2, '0')}`;
+    return {
+      name, description: '演示薄缺口', enabled: true, bytes: 256,
+      updatedAt: date(), path: `/mock/skills/${name}/SKILL.md`, warnings: [],
+      thinDescription: true,
+      content: '演示用技能：只用来演示复盘条的分页，不参与任何真实流程。',
+    };
+  }),
 ];
 
 /**
@@ -410,6 +458,13 @@ const MOCK_USAGE_NEWCOMER_AGE_HOURS = 6;
 const MOCK_USAGE_STALE_BACK_DAYS = 30;
 /** 复盘名单的长度上限（与后端 `SKILL_USAGE_GAPS_MAX` 同一个数：数组截断，不影响 totals.gaps）。 */
 const MOCK_USAGE_GAPS_MAX = 20;
+/**
+ * 薄视图一页的缺省条数（与后端 `SKILL_USAGE_THIN_GAPS_MAX` 同一个数：50）。
+ *
+ * 0.86.0 起这不是「数组上限」而是「页大小」：`limit` 可以显式给到 200，`offset` 往后翻，
+ * 所以演示里的 60 条薄缺口能分两页看完（50 + 10）。
+ */
+const MOCK_USAGE_THIN_PAGE = 50;
 
 /**
  * `GET /api/skills/usage` 的离线替身：从当前演示技能列表推导，不写死假数字。
@@ -430,10 +485,25 @@ const MOCK_USAGE_GAPS_MAX = 20;
  * `thinDescription === true` 的那几条（截断上限仍是 20），`items` 与 `totals` 原样返回
  * （`totals.gaps` / `newcomers` / `thinGaps` 都是全量，筛选态下继续当分母用），
  * 并在响应里回显 `thinOnly`，让前端能确认自己拿到的是筛过的视图。
+ *
+ * `limit` / `offset`（0.86.0）与后端同一套分页语义：**先筛（薄）→ 排序 → 再切片**，
+ * 所以第 2 页的条目和第 1 页不会重样、也不会因为「先截断再筛」而漏掉；`totals` 仍是全量，
+ * `matched` 才是「这一屏视图一共几条」，`hasMore` 由 `offset + gaps.length < matched` 算。
+ * 越界值不静默夹取：`limit` 不在 1–200、`offset` 不是 ≥0 的整数都按 400 抛，
+ * 与真后端同文案——演示模式下也能提前撞出前端拼接的错误。
  */
-function mockSkillUsage(days = 7, { thinOnly = false }: { thinOnly?: boolean } = {}): SkillUsageSummary {
+function mockSkillUsage(
+  days = 7,
+  { thinOnly = false, limit, offset }: { thinOnly?: boolean; limit?: number; offset?: number } = {},
+): SkillUsageSummary {
   if (!Number.isInteger(days) || days < 1 || days > 365) {
     throw new ApiError(400, 'days 必须是 1–365 的整数', 'bad_request');
+  }
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 200)) {
+    throw new ApiError(400, 'limit 必须是 1–200 的整数', 'bad_request');
+  }
+  if (offset !== undefined && (!Number.isInteger(offset) || offset < 0)) {
+    throw new ApiError(400, 'offset 必须是 ≥0 的整数', 'bad_request');
   }
   const now = Date.now();
   const sinceMs = now - (days - 1) * 86_400_000;
@@ -446,7 +516,9 @@ function mockSkillUsage(days = 7, { thinOnly = false }: { thinOnly?: boolean } =
   [...skillRows]
     .sort((left, right) => left.name.localeCompare(right.name))
     .forEach((row, index) => {
-      if (index % MOCK_USAGE_UNUSED_EVERY === MOCK_USAGE_UNUSED_EVERY - 1) return;
+      // 分页演示的那 60 条不受「每三条跳一条」影响：它们是这一页的素材，少一条就凑不满两页。
+      const paging = row.name.startsWith(MOCK_THIN_PAGE_PREFIX);
+      if (!paging && index % MOCK_USAGE_UNUSED_EVERY === MOCK_USAGE_UNUSED_EVERY - 1) return;
       let seed = 7;
       for (const ch of row.name) seed = (seed * 31 + (ch.codePointAt(0) ?? 0)) % 1_000_003;
       const picked = 1 + (seed % 3) + Math.floor(days / 7);
@@ -454,7 +526,8 @@ function mockSkillUsage(days = 7, { thinOnly = false }: { thinOnly?: boolean } =
       // 新来的：刚被装配看见，本来就没轮到读，read 恒 0 —— 这是「还没轮到」，不是「冷落」。
       const newcomer = MOCK_USAGE_NEWCOMER_HINTS.some(hint => row.name.toLowerCase().includes(hint));
       // read 恒 ≤ picked：读过的一定先被挑中过。冷落档整条 read = 0，演示里才有一个真缺口。
-      const cold = newcomer || used % MOCK_USAGE_COLD_EVERY === 0;
+      // 分页演示的那 60 条也固定 read = 0：翻页素材必须条条都是缺口，否则第二页会缩水。
+      const cold = paging || newcomer || used % MOCK_USAGE_COLD_EVERY === 0;
       const read = cold ? 0 : 1 + (seed % picked);
       const ageHours = 1 + (seed % Math.max(1, Math.floor(days * 20)));
       used += 1;
@@ -475,7 +548,7 @@ function mockSkillUsage(days = 7, { thinOnly = false }: { thinOnly?: boolean } =
   // `kind` 与后端同一个判据：首次被看见落在窗口内（含从没登记过、`firstSeenAt` 为空）→ newcomer。
   // `thinDescription` 也不在这里算判据：照抄技能种子上那个手写的布尔（判据在后端），
   // 台账里有、技能库里没有的名字按 `false`（「不知道」不等于「描述有问题」）。
-  const thinNames = new Set(skillRows.filter(row => row.thinDescription === true).map(row => row.name));
+  const thinNames = new Set(skillRows.filter(row => thinOf(row)).map(row => row.name));
   const allGaps = items
     .filter(item => item.unread > 0)
     .map(item => ({
@@ -488,8 +561,12 @@ function mockSkillUsage(days = 7, { thinOnly = false }: { thinOnly?: boolean } =
       || Number(right.thinDescription) - Number(left.thinDescription)
       || left.skill.localeCompare(right.skill));
   // 先筛再截断：薄条可能排在 20 条之外（gap 小的那些），先截断会把它们直接丢掉——
-  // 这正是这次要修的那个「被截断在组内几颗之外」的缺口。
-  const gaps = (thinOnly ? allGaps.filter(gap => gap.thinDescription) : allGaps).slice(0, MOCK_USAGE_GAPS_MAX);
+  // 这正是 0.85.0 修的那个「被截断在组内几颗之外」的缺口。0.86.0 起「截断」变成「分页」：
+  // 同一个顺序上按 `offset/limit` 切片，`matched` 记下这一屏一共几条，供翻页用。
+  const viewGaps = thinOnly ? allGaps.filter(gap => gap.thinDescription) : allGaps;
+  const pageLimit = limit ?? (thinOnly ? MOCK_USAGE_THIN_PAGE : MOCK_USAGE_GAPS_MAX);
+  const pageOffset = offset ?? 0;
+  const gaps = viewGaps.slice(pageOffset, pageOffset + pageLimit);
   const sum = items.reduce(
     (acc, item) => ({
       picked: acc.picked + item.picked,
@@ -506,7 +583,14 @@ function mockSkillUsage(days = 7, { thinOnly = false }: { thinOnly?: boolean } =
     // 与 `totals.gaps` 同口径：截断前的全量（数组里的薄条数只回答「先看哪几颗」）。
     thinGaps: allGaps.filter(gap => gap.thinDescription).length,
   };
-  return clone({ days, thinOnly, since, items, gaps, totals });
+  return clone({
+    days, thinOnly, since, items, gaps, totals,
+    // 分页三件套与页参数一起回显：前端不自己算边界（`offset + 本页条数` 才是它已经拿到的前缀长度）。
+    matched: viewGaps.length,
+    hasMore: pageOffset + gaps.length < viewGaps.length,
+    limit: pageLimit,
+    offset: pageOffset,
+  });
 }
 /**
  * 演示模式的候选技能（draft）：真后端把它们存在 `<data_dir>/skills/_drafts/<name>.md`，
@@ -1662,7 +1746,7 @@ export const mock = {
     const items = skillRows.filter(item => (!input.enabledOnly || item.enabled)
       && (!needle || item.name.toLowerCase().includes(needle) || item.description.toLowerCase().includes(needle)))
       // 列表响应不带正文（真后端只给 bytes），正文只在导出 / 导入时用。
-      .map(({ content: _content, ...rest }) => rest);
+      .map(({ content: _content, ...rest }) => ({ ...rest, thinDescription: thinOf(rest) }));
     return clone({ items, root: '/mock/skills' });
   },
   /** 检索与索引体检：与 `GET /api/skills/search` / `/index` 同构，规则见上面的 tokenize 实现。 */
@@ -1671,9 +1755,10 @@ export const mock = {
   /** 使用台账：`GET /api/skills/usage` 的离线替身，没被用过的技能不出现在 items 里。 */
   /**
    * 使用台账。`thinOnly` 只筛 `gaps`（薄缺口名单），`items` / `totals` 不筛，
-   * 与真后端 `?thinOnly=1` 一模一样，所以演示模式下这个开关的行为可以直接拿去验收。
+   * 与真后端 `?thinOnly=1` 一模一样；`limit` / `offset` 也只切 `gaps`（先筛 → 排序 → 切片），
+   * 所以演示模式下这个开关和翻页的行为可以直接拿去验收。
    */
-  skillUsage: (days?: number, options?: { thinOnly?: boolean }): SkillUsageSummary =>
+  skillUsage: (days?: number, options?: { thinOnly?: boolean; limit?: number; offset?: number }): SkillUsageSummary =>
     mockSkillUsage(days, options),
   // ------------------------------------------------------------ 候选技能（draft）
   skillDrafts: (bucket?: DraftBucket): SkillDraftListResult => {

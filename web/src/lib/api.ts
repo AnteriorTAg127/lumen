@@ -786,12 +786,22 @@ export const api = {
    * 老的 `skillUsage(7)` 仍按 days 处理，新的 `skillUsage({ days: 7, thinOnly: true })`
    * 拼成 `?days=7&thinOnly=1`。`thinOnly` 只拼真值：关掉时 URL 里干脆不出现这个参数，
    * 免得同一份全量数据因为 `thinOnly=0` 而变成一个「新 URL」，白白丢掉缓存。
+   *
+   * 0.86.0 起多了分页：`limit` / `offset` 原样拼进 query（`?thinOnly=1&limit=50&offset=50`），
+   * 响应里的 `matched` / `hasMore` / `limit` / `offset` 都由服务端回显——前端不自己算边界，
+   * 否则「服务端按 50 截断、前端以为拿了 60」这种错位会一直藏着。
    */
   skillUsage: (options?: number | SkillUsageOptions) => {
-    const { days, thinOnly } = typeof options === 'number' ? { days: options, thinOnly: false } : options ?? {};
+    const { days, thinOnly, limit, offset }: SkillUsageOptions =
+      typeof options === 'number' ? { days: options, thinOnly: false } : options ?? {};
+    // `limit` / `offset` 只在调用方给了才拼：缺省值由服务端按视图决定（薄 50 / 全量 20），
+    // 前端写死一份就等于把「缺省」也变成一个会漂的常量。`offset: 0` 照样拼进去——
+    // 第一页显式写 0，URL 里才看得见「这次是从头取」，翻页时前后两趟也能直接对比。
     return via(
-      () => get<SkillUsageSummary>(`/skills/usage${query({ days, thinOnly: thinOnly ? 1 : undefined })}`),
-      () => mock.skillUsage(days, { thinOnly }),
+      () => get<SkillUsageSummary>(
+        `/skills/usage${query({ days, thinOnly: thinOnly ? 1 : undefined, limit, offset })}`,
+      ),
+      () => mock.skillUsage(days, { thinOnly, limit, offset }),
     );
   },
   readSkill: (name: string) => get<SkillDetail>(`/skills/${segment(name)}`),
