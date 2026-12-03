@@ -4,14 +4,18 @@
 //! 「带校验与原子写的文件操作」：不落库、不做迁移，用户拿编辑器改也一样生效。
 //! 提示词侧只注入「名称 + 一行描述」，全文靠 `skill_read` 按需取——增删技能
 //! 不会改动 system 前缀，缓存照旧命中。
+//!
+//! 候选技能（draft）落在 `<data_dir>/skill-drafts/<name>.md`，与技能库平级：
+//! 模型只能「提」（`skill_draft` 工具），**采纳与丢弃只在这里发生**——写接口
+//! 把人保留为唯一裁决者。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use lumen_store::{Skill, SkillStore, SkillSummary};
+use lumen_store::{Draft, DraftOrigin, Skill, SkillStore, SkillSummary};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -19,13 +23,24 @@ use crate::error::{ApiResult, IntoApi};
 use crate::state::AppState;
 
 pub fn router() -> Router<Arc<AppState>> {
-    Router::new().route("/skills", get(list_skills)).route(
-        "/skills/{name}",
-        get(read_skill)
-            .put(save_skill)
-            .patch(toggle_skill)
-            .delete(delete_skill),
-    )
+    // 路由顺序有意为之：`/skills/drafts` 必须排在 `/skills/{name}` 之前。
+    // matchit 会把静态段优先匹配，但显式排序让「drafts 不是技能名」这件事在
+    // 代码里一眼可见；以后再加静态子路径也照这个位置往上插。
+    Router::new()
+        .route("/skills/drafts", get(list_drafts).post(create_draft))
+        .route(
+            "/skills/drafts/{name}",
+            get(read_draft).delete(delete_draft),
+        )
+        .route("/skills/drafts/{name}/promote", post(promote_draft))
+        .route("/skills", get(list_skills))
+        .route(
+            "/skills/{name}",
+            get(read_skill)
+                .put(save_skill)
+                .patch(toggle_skill)
+                .delete(delete_skill),
+        )
 }
 
 fn store(state: &AppState) -> SkillStore {
@@ -60,6 +75,31 @@ pub struct SkillInput {
 #[serde(rename_all = "camelCase")]
 pub struct ToggleInput {
     pub enabled: bool,
+}
+
+/// 写候选技能的 body。`proposedBy` 缺省记成 `api`，由 API 侧补。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftInput {
+    pub name: String,
+    /// 一行说明；缺省时由正文首行回落。
+    #[serde(default)]
+    pub description: Option<String>,
+    /// 正文（不含 frontmatter）。
+    pub body: String,
+    #[serde(default)]
+    pub source_session: Option<String>,
+    /// 谁提的：`session:s_xxx` / `agent` / `api`。
+    #[serde(default)]
+    pub proposed_by: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromoteInput {
+    /// 同名技能已存在时是否覆盖；默认 `false`（409 + 让人自己决定）。
+    #[serde(default)]
+    pub overwrite: Option<bool>,
 }
 
 /// 把一条摘要摊平成 JSON：前端表格直接用。
@@ -179,6 +219,77 @@ async fn delete_skill(
 ) -> ApiResult<Json<Value>> {
     store(&state).delete(&name).api()?;
     Ok(Json(json!({ "deleted": name })))
+}
+
+async fn list_drafts(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    // 不顺手建目录：候选目录存在与否本身就是「有没有人提过」的信号。
+    let items = store(&state).list_drafts().api()?;
+    Ok(Json(json!({
+        "count": items.len(),
+        "items": items,
+    })))
+}
+
+async fn create_draft(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<DraftInput>,
+) -> ApiResult<Json<Value>> {
+    let proposed_by = input
+        .proposed_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("api");
+    let origin = DraftOrigin::new(proposed_by, input.source_session.clone());
+    let summary = store(&state)
+        .save_draft(
+            &input.name,
+            input.description.as_deref().unwrap_or(""),
+            &input.body,
+            &origin,
+        )
+        .api()?;
+    Ok(Json(json!(summary)))
+}
+
+async fn read_draft(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let draft = store(&state).read_draft(&name).api()?;
+    let mut value = draft_json(&draft);
+    // 形状是 `{...summary, body}`：前端拿一个对象就能渲染详情。
+    if let Value::Object(map) = &mut value {
+        map.insert("body".to_string(), json!(draft.body));
+    }
+    Ok(Json(value))
+}
+
+async fn promote_draft(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(input): Json<PromoteInput>,
+) -> ApiResult<Json<Value>> {
+    let skill = store(&state)
+        .promote_draft(&name, input.overwrite.unwrap_or(false))
+        .api()?;
+    Ok(Json(json!({
+        "skill": skill_json(&skill),
+        "promoted": true,
+    })))
+}
+
+async fn delete_draft(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    store(&state).delete_draft(&name).api()?;
+    Ok(Json(json!({ "deleted": true, "name": name })))
+}
+
+/// 候选详情的 JSON：`DraftSummary` 已经是 camelCase 序列化，这里只补一个 `body`。
+fn draft_json(draft: &Draft) -> Value {
+    json!(draft.summary)
 }
 
 /// 生成 frontmatter 块（含首尾 `---`）。

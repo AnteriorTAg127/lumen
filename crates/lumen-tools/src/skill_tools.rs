@@ -1,10 +1,15 @@
 //! 技能工具：把 `<data>/skills/<name>/SKILL.md` 这套「做法」暴露给模型。
 //!
-//! 读取侧（`skill_list` / `skill_read`）是只读的：清单只回 name + description，
-//! 正文按需取。写入侧（`skill_write` / `skill_delete`）改的是 `<data>/skills`
-//! 下的 Markdown 文件，不执行代码、不越出数据目录，所以**都不走审批**：技能是
-//! 用户自己攒的「做法」，模型读写它应当是日常行为而不是危险操作。删除仍要求
-//! `confirm: true`，避免误删。
+//! 读取侧（`skill_list` / `skill_read` / `skill_search`）是只读的：清单只回
+//! name + description，正文按需取，`skill_search` 才在正文里找。写入侧
+//! （`skill_write` / `skill_delete`）改的是 `<data>/skills` 下的 Markdown 文件，
+//! 不执行代码、不越出数据目录，所以**都不走审批**：技能是用户自己攒的「做法」，
+//! 模型读写它应当是日常行为而不是危险操作。删除仍要求 `confirm: true`，避免误删。
+//!
+//! 候选技能（`skill_draft`）是另一条通道：写进 `<data>/skill-drafts/<name>.md`，
+//! 与技能库平级但**不在库内**，所以清单、注入、页面都看不见它。模型只能提，
+//! 采纳（`POST /api/skills/drafts/{name}/promote` 或 /skills 页）只由人做——
+//! 这是「确认权只属于宿主」的同一刀：模型没有 skill_promote / skill_discard。
 //!
 //! 真正的落盘规则全在 [`lumen_store::SkillStore`]：名字校验、原子写、路径约束。
 //! 这里只做参数解析、文案与截断——校验只有一份，工具和 UI 的行为才不会分叉。
@@ -14,24 +19,35 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use lumen_core::models::{ToolSource, ToolSpec};
 use lumen_core::{Error, Result};
-use lumen_store::{Skill, SkillStore};
+use lumen_store::{DraftOrigin, DraftSummary, Skill, SkillStore};
 use serde_json::{json, Value};
 
 use crate::{
-    arg_bool, arg_str, bool_prop, object_schema, require_str, string_prop, truncate_chars, Tool,
-    ToolContext, ToolOutput, ToolRegistry,
+    arg_bool, arg_i64, arg_str, bool_prop, integer_prop, object_schema, require_str, string_prop,
+    truncate_chars, Tool, ToolContext, ToolOutput, ToolRegistry,
 };
 
 /// 清单最多列出的条数：再多就该用 query 过滤了。
 const MAX_LIST_LINES: usize = 50;
+/// `skill_search` 默认返回条数与硬上限。
+const DEFAULT_SEARCH_LIMIT: usize = 10;
+const MAX_SEARCH_LIMIT: usize = 30;
+/// 每个命中技能最多给几条命中行，以及每行的字符上限。
+const MAX_HIT_LINES: usize = 3;
+const HIT_LINE_CHARS: usize = 160;
+/// `skill_drafts` 一次最多列多少条候选。
+const MAX_DRAFT_LINES: usize = 50;
 /// 单次读取返回的正文上限（字符）。
 const MAX_BODY_CHARS: usize = 8_000;
 
 pub fn register(reg: &mut ToolRegistry) {
     reg.register(Arc::new(SkillList));
+    reg.register(Arc::new(SkillSearch));
     reg.register(Arc::new(SkillRead));
     reg.register(Arc::new(SkillWrite));
     reg.register(Arc::new(SkillDelete));
+    reg.register(Arc::new(SkillDraft));
+    reg.register(Arc::new(SkillDrafts));
 }
 
 /// 技能库根目录与 agent 侧注入用的路径一致：`<data_dir>/skills`。
@@ -410,6 +426,270 @@ impl Tool for SkillDelete {
     }
 }
 
+// ---------------------------------------------------------------------------
+// skill_search
+// ---------------------------------------------------------------------------
+
+struct SkillSearch;
+
+#[async_trait]
+impl Tool for SkillSearch {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "skill_search",
+            "按内容搜索技能：在技能名、description 与**正文**里做大小写不敏感的子串匹配，\
+             每个命中技能最多回 3 条命中行（每行截到 160 字符）。\n\
+             什么时候用：技能多起来之后想知道「哪个技能讲过 X」，先用它缩小范围，再 skill_read 读全文。\n\
+             代价：它会逐个读技能正文文件，所以是 O(n) 读盘；技能库很大时比 skill_list 慢，\
+             但结果更准。只扫启用与停用的全部技能（停用的会标出来）。",
+            object_schema(
+                json!({
+                    "query": string_prop("要搜索的子串，大小写不敏感；例如「提交历史」或「release」"),
+                    "limit": integer_prop("可选。最多返回多少个命中技能，默认 10，上限 30"),
+                }),
+                &["query"],
+            ),
+            true,
+            false,
+        )
+    }
+
+    async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let query = require_str(&args, &["query"])?.trim().to_lowercase();
+        let limit = arg_i64(&args, &["limit"], DEFAULT_SEARCH_LIMIT as i64)
+            .clamp(1, MAX_SEARCH_LIMIT as i64) as usize;
+        let store = store(ctx);
+        let allowed = allowlist(ctx).await;
+        let all = store.list()?;
+
+        let mut hits: Vec<Value> = Vec::new();
+        let mut scanned = 0usize;
+        let mut total = 0usize;
+        for entry in &all {
+            if let Some(names) = &allowed {
+                if !names.iter().any(|name| name == &entry.name) {
+                    continue;
+                }
+            }
+            let skill = match store.read(&entry.name) {
+                Ok(skill) => skill,
+                // 扫描中途读到坏文件：跳过，不让一次搜索整体失败。
+                Err(err) => {
+                    tracing::warn!(skill = %entry.name, %err, "搜索技能时读取失败，已跳过");
+                    continue;
+                }
+            };
+            scanned += 1;
+            let name_hit = skill.summary.name.to_lowercase().contains(&query);
+            let description_hit = skill.summary.description.to_lowercase().contains(&query);
+            let body_lower = skill.body.to_lowercase();
+            let body_hit = body_lower.contains(&query);
+            if !(name_hit || description_hit || body_hit) {
+                continue;
+            }
+            total += 1;
+            if hits.len() >= limit {
+                // 已经够了：继续数 total，但不再构造命中行。
+                continue;
+            }
+            let mut lines: Vec<String> = Vec::new();
+            for line in skill.body.lines() {
+                if lines.len() >= MAX_HIT_LINES {
+                    break;
+                }
+                if line.to_lowercase().contains(&query) {
+                    lines.push(hit_line(line));
+                }
+            }
+            hits.push(json!({
+                "name": skill.summary.name,
+                "description": skill.summary.description,
+                "enabled": skill.summary.enabled,
+                "lines": lines,
+            }));
+        }
+
+        if total == 0 {
+            return Ok(ToolOutput::ok(format!(
+                "没有匹配「{}」的技能（扫描 {scanned} 个技能）",
+                args.get("query").and_then(Value::as_str).unwrap_or("")
+            ))
+            .with_display(json!({ "total": 0, "scanned": scanned, "hits": [] })));
+        }
+
+        let mut text = String::new();
+        for hit in &hits {
+            let name = hit["name"].as_str().unwrap_or_default();
+            let description = hit["description"].as_str().unwrap_or_default();
+            let enabled = hit["enabled"].as_bool().unwrap_or(true);
+            text.push_str(&format!(
+                "{} — {}{}\n",
+                name,
+                one_line(description),
+                if enabled { "" } else { "（已停用）" }
+            ));
+            for line in hit["lines"].as_array().into_iter().flatten() {
+                text.push_str(&format!("  · {}\n", line.as_str().unwrap_or_default()));
+            }
+        }
+        text.push_str(&format!(
+            "共 {total} 个命中（扫描 {scanned} 个技能{}）",
+            if total > hits.len() {
+                format!("，仅显示前 {} 个", hits.len())
+            } else {
+                String::new()
+            }
+        ));
+        Ok(ToolOutput::ok(text).with_display(json!({
+            "total": total,
+            "scanned": scanned,
+            "hits": hits,
+        })))
+    }
+}
+
+/// 命中行：去掉行首空白，按字符截到 [`HIT_LINE_CHARS`]。
+fn hit_line(line: &str) -> String {
+    let trimmed = line.trim_start();
+    let mut text: String = trimmed.chars().take(HIT_LINE_CHARS).collect();
+    if trimmed.chars().count() > HIT_LINE_CHARS {
+        text.push('…');
+    }
+    text
+}
+
+// ---------------------------------------------------------------------------
+// skill_draft（候选：模型只能提，采纳权在人）
+// ---------------------------------------------------------------------------
+
+struct SkillDraft;
+
+#[async_trait]
+impl Tool for SkillDraft {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "skill_draft",
+            "把一条经验写成**候选技能**（`<data>/skill-drafts/<name>.md`），不会进入技能清单。\n\
+             什么时候用：这轮摸索出一套可复用的做法，值得沉淀，但该不该进库应由人决定。\n\
+             候选要由人在 /skills 页或 `POST /api/skills/drafts/{name}/promote` 采纳后才生效；\
+             本工具没有采纳/丢弃能力。同名技能已经存在时会失败——要改真技能请用 skill_write。",
+            object_schema(
+                json!({
+                    "name": string_prop("候选技能名：1–64 字符，小写字母或数字开头，只允许 a-z、0-9、_、-"),
+                    "description": string_prop("一行说明（会显示在候选列表里）；换行会被压成空格"),
+                    "body": string_prop("Markdown 正文（不含 frontmatter），单文件上限 256 KiB"),
+                    "sourceSession": string_prop("可选。这条经验来自哪个会话；缺省记当前会话"),
+                }),
+                &["name", "description", "body"],
+            ),
+            false,
+            false,
+        )
+    }
+
+    async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let name = require_str(&args, &["name"])?.trim().to_string();
+        // 与其它读写工具同一道闸门：白名单外连提都不该提。
+        ensure_allowed(ctx, &name).await?;
+        let description = one_line(&require_str(&args, &["description"])?);
+        let body = require_str(&args, &["body"])?;
+        let source_session = arg_str(&args, &["sourceSession", "source_session"])
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| ctx.session_id.clone());
+        let origin = DraftOrigin::new(format!("session:{}", ctx.session_id), Some(source_session));
+
+        let store = store(ctx);
+        let summary = store.save_draft(&name, &description, &body, &origin)?;
+        Ok(ToolOutput::ok(format!(
+            "已存为候选技能 `{}`，需要在 /skills 页（或 `POST /api/skills/drafts/{}/promote`）\
+             由人采纳后才会进入清单。",
+            summary.name, summary.name
+        ))
+        .with_display(json!({
+            "name": summary.name,
+            "description": summary.description,
+            "proposed_by": summary.proposed_by,
+            "proposed_at": summary.proposed_at,
+            "path": store
+                .drafts_root()
+                .join(format!("{}.md", summary.name))
+                .display()
+                .to_string(),
+        })))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// skill_drafts（列候选：只读）
+// ---------------------------------------------------------------------------
+
+struct SkillDrafts;
+
+#[async_trait]
+impl Tool for SkillDrafts {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "skill_drafts",
+            "列出候选技能（名字 — 说明 — 提议者 — 时间），最多 50 条，按提议时间倒序。\n\
+             什么时候用：想确认自己提的候选还在不在、有没有被别人采纳。注意候选不会出现在 skill_list 里，\
+             也不会注入提示词——它们只是等人裁决的草稿。",
+            object_schema(json!({}), &[]),
+            true,
+            false,
+        )
+    }
+
+    async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
+        let _ = &args;
+        let store = store(ctx);
+        let allowed = allowlist(ctx).await;
+        let mut items: Vec<DraftSummary> = store.list_drafts()?;
+        if let Some(names) = &allowed {
+            items.retain(|item| names.iter().any(|name| name == &item.name));
+        }
+        if items.is_empty() {
+            return Ok(ToolOutput::ok(format!(
+                "还没有候选技能（`{}`）",
+                store.drafts_root().display()
+            ))
+            .with_display(json!({ "total": 0, "drafts": [] })));
+        }
+        let total = items.len();
+        let mut text = String::new();
+        for item in items.iter().take(MAX_DRAFT_LINES) {
+            text.push_str(&format!(
+                "{} — {}（{}，{}）\n",
+                item.name,
+                one_line(&item.description),
+                item.proposed_by,
+                item.proposed_at
+            ));
+        }
+        text.push_str(&format!(
+            "共 {total} 个候选{}",
+            if total > MAX_DRAFT_LINES {
+                format!("，仅列出前 {MAX_DRAFT_LINES} 条")
+            } else {
+                String::new()
+            }
+        ));
+        Ok(ToolOutput::ok(text).with_display(json!({
+            "total": total,
+            "drafts": items
+                .iter()
+                .map(|item| json!({
+                    "name": item.name,
+                    "description": item.description,
+                    "proposed_by": item.proposed_by,
+                    "proposed_at": item.proposed_at,
+                    "source_session": item.source_session,
+                }))
+                .collect::<Vec<_>>(),
+        })))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,6 +972,210 @@ mod tests {
         assert!(missing.to_string().contains("skill_list"), "{missing}");
     }
 
+    #[tokio::test]
+    async fn search_trims_hit_lines_and_clamps_limit() {
+        let dir = TempDir::new("search");
+        let ctx = context(dir.path());
+        let long_line = format!("   前缀{}", "很".repeat(400));
+        SkillWrite
+            .call(
+                &ctx,
+                json!({
+                    "name": "alpha-one",
+                    "description": "含关键字 前缀",
+                    "body": format!("## 步骤\n\n{long_line}\n收尾"),
+                }),
+            )
+            .await
+            .expect("写成功");
+        SkillWrite
+            .call(
+                &ctx,
+                json!({ "name": "beta-two", "description": "无关", "body": "没关系" }),
+            )
+            .await
+            .expect("写成功");
+
+        let out = SkillSearch
+            .call(&ctx, json!({ "query": "前缀" }))
+            .await
+            .expect("搜索成功");
+        let display = out.display.clone().expect("有结构化结果");
+        assert_eq!(display["total"], 1, "{display}");
+        assert_eq!(display["scanned"], 2, "两个技能都读过");
+        let lines = display["hits"][0]["lines"].as_array().expect("命中行");
+        assert_eq!(lines.len(), 1, "{display}");
+        let line = lines[0].as_str().unwrap();
+        // 行首空白被去掉，按字符截到 160 再加一个省略号。
+        assert!(line.starts_with("前缀"), "{line}");
+        assert_eq!(line.chars().count(), HIT_LINE_CHARS + 1, "{line}");
+
+        // limit 夹取：0 → 1 条；超过上限按 30 算（这里只有 3 个命中，仍是 3）。
+        for name in ["gamma", "delta", "epsilon"] {
+            SkillWrite
+                .call(
+                    &ctx,
+                    json!({ "name": name, "description": "关键词", "body": "关键词" }),
+                )
+                .await
+                .expect("写成功");
+        }
+        let limited = SkillSearch
+            .call(&ctx, json!({ "query": "关键词", "limit": 0 }))
+            .await
+            .expect("搜索成功");
+        let display = limited.display.clone().expect("有结构化结果");
+        assert_eq!(display["total"], 3, "total 是命中总数，不受 limit 影响");
+        assert_eq!(
+            display["hits"].as_array().unwrap().len(),
+            1,
+            "limit 被夹到 1"
+        );
+
+        // 大小写不敏感 + 无命中不是错误。
+        let none = SkillSearch
+            .call(&ctx, json!({ "query": "NOTHING-here" }))
+            .await
+            .expect("搜不到不是错误");
+        assert!(none.content.contains("没有匹配"), "{}", none.content);
+        assert!(none.content.contains("扫描 5 个技能"), "{}", none.content);
+    }
+
+    #[tokio::test]
+    async fn draft_tool_never_touches_existing_skill() {
+        let dir = TempDir::new("draft");
+        let ctx = context(dir.path());
+        SkillWrite
+            .call(
+                &ctx,
+                json!({ "name": "already-there", "description": "真技能", "body": "正文" }),
+            )
+            .await
+            .expect("写成功");
+
+        let err = SkillDraft
+            .call(
+                &ctx,
+                json!({ "name": "already-there", "description": "候选", "body": "候选正文" }),
+            )
+            .await
+            .expect_err("同名真技能要报错");
+        assert_eq!(err.code(), "conflict");
+        assert!(err.to_string().contains("skill_write"), "{err}");
+        // 冲突时不该在候选目录里留下东西，也不该改真技能。
+        assert!(!store(&ctx).drafts_root().join("already-there.md").exists());
+        assert_eq!(
+            store(&ctx).read("already-there").unwrap().body.trim(),
+            "正文"
+        );
+
+        // 成功路径：候选写入 + 可列出 + 不进技能清单。
+        let ok = SkillDraft
+            .call(
+                &ctx,
+                json!({
+                    "name": "fresh-idea",
+                    "description": "聊过的新做法",
+                    "body": "先看现状\n再动手",
+                }),
+            )
+            .await
+            .expect("写成功");
+        assert!(!ok.is_error, "{}", ok.content);
+        assert!(
+            ok.content.contains("已存为候选技能 `fresh-idea`"),
+            "{}",
+            ok.content
+        );
+        assert!(ok.content.contains("/skills 页"), "{}", ok.content);
+        assert!(ok.content.contains("promote"), "{}", ok.content);
+        let listed = SkillDrafts.call(&ctx, json!({})).await.expect("列成功");
+        assert!(
+            listed.content.contains("fresh-idea — 聊过的新做法"),
+            "{}",
+            listed.content
+        );
+        assert!(
+            listed.content.contains("session:s_skill_tools"),
+            "{}",
+            listed.content
+        );
+        let skills = SkillList.call(&ctx, json!({})).await.expect("列技能");
+        assert!(!skills.content.contains("fresh-idea"), "{}", skills.content);
+        // 再提一次同名候选是覆盖，不是错误。
+        SkillDraft
+            .call(
+                &ctx,
+                json!({ "name": "fresh-idea", "description": "改过", "body": "改过" }),
+            )
+            .await
+            .expect("覆盖候选");
+        assert!(listed.display.is_some());
+    }
+
+    #[tokio::test]
+    async fn allowlist_guards_search_drafts_and_draft_creation() {
+        let dir = TempDir::new("draft-allowlist");
+        let base = context(dir.path());
+        for name in ["alpha-one", "beta-two"] {
+            SkillWrite
+                .call(
+                    &base,
+                    json!({ "name": name, "description": "白名单测试", "body": "共同关键字" }),
+                )
+                .await
+                .expect("写成功");
+        }
+        // 候选必须用还没进库的名字：和真技能同名会被 store 直接 409。
+        for name in ["draft-alpha", "draft-beta"] {
+            SkillDraft
+                .call(
+                    &base,
+                    json!({ "name": name, "description": "候选说明", "body": "候选正文" }),
+                )
+                .await
+                .expect("建候选");
+        }
+
+        let created = base
+            .store
+            .create_session(lumen_core::models::Session::new("候选白名单会话"))
+            .await
+            .expect("建会话");
+        let mut session = created;
+        session.meta = json!({ "skills": ["alpha-one", "draft-alpha"] });
+        let session = base.store.update_session(session).await.expect("写 meta");
+        let ctx = ToolContext::new(base.store.clone(), base.config.clone(), session.id.clone());
+
+        // 搜索只看白名单内的技能。
+        let hit = SkillSearch
+            .call(&ctx, json!({ "query": "共同关键字" }))
+            .await
+            .expect("搜索成功");
+        let display = hit.display.clone().expect("结构化结果");
+        assert_eq!(display["scanned"], 1, "{display}");
+        assert_eq!(display["hits"][0]["name"], "alpha-one", "{display}");
+
+        // 列候选同样过滤。
+        let listed = SkillDrafts.call(&ctx, json!({})).await.expect("列成功");
+        assert!(listed.content.contains("draft-alpha"), "{}", listed.content);
+        assert!(!listed.content.contains("draft-beta"), "{}", listed.content);
+
+        // 白名单外不许提候选。
+        let denied = SkillDraft
+            .call(
+                &ctx,
+                json!({ "name": "gamma-three", "description": "越权", "body": "正文" }),
+            )
+            .await
+            .expect_err("白名单外拒绝");
+        assert_eq!(denied.code(), "bad_request");
+        assert!(
+            denied.to_string().contains("不在本会话的技能白名单里"),
+            "{denied}"
+        );
+    }
+
     #[test]
     fn specs_declare_read_only_and_approval_free() {
         let list = SkillList.spec();
@@ -716,5 +1200,23 @@ mod tests {
             "删技能不走审批，但有 confirm 兜底"
         );
         assert_eq!(delete.parameters["required"], json!(["name"]));
+
+        let search = SkillSearch.spec();
+        assert!(search.read_only && !search.dangerous, "搜索只读");
+        assert_eq!(search.parameters["required"], json!(["query"]));
+
+        let draft = SkillDraft.spec();
+        assert!(
+            !draft.read_only && !draft.dangerous,
+            "候选只写 skill-drafts，不碰真技能库，所以不走审批"
+        );
+        assert_eq!(
+            draft.parameters["required"],
+            json!(["name", "description", "body"])
+        );
+
+        let drafts = SkillDrafts.spec();
+        assert!(drafts.read_only && !drafts.dangerous, "列候选只读");
+        assert_eq!(drafts.parameters["required"], json!([]));
     }
 }

@@ -425,3 +425,362 @@ fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
         Err(err) => Err(err),
     }
 }
+
+// ---------------------------------------------------------------------------
+// 候选技能（draft）
+//
+// 模型可以把经验写成「候选」，但采纳权只属于人：候选落在 `skill-drafts/`，
+// 而不是 `skills/`——只要它还在候选目录里，清单、提示词注入、技能页都看不到它。
+// 采纳（promote）由 API/页面触发，模型没有对应的工具。
+// ---------------------------------------------------------------------------
+
+/// 候选技能目录名：与技能库根目录 `skills/` 平级。
+const DRAFTS_DIR: &str = "skill-drafts";
+/// 一个候选就是一个 `<name>.md` 文件。
+const DRAFT_EXT: &str = "md";
+/// 候选技能数量上限：候选是草稿，堆太多说明该清一清了。
+pub const MAX_DRAFTS: usize = 200;
+
+/// 候选的来历：谁提的、从哪个会话提的。采纳权在人，这里只做记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftOrigin {
+    pub proposed_by: String,
+    pub source_session: Option<String>,
+}
+
+impl DraftOrigin {
+    pub fn new(proposed_by: impl Into<String>, source_session: Option<String>) -> Self {
+        Self {
+            proposed_by: proposed_by.into(),
+            source_session: source_session.filter(|text| !text.trim().is_empty()),
+        }
+    }
+}
+
+/// 候选技能列表项：和技能列表同风格，外加提议者与提议时间。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftSummary {
+    pub name: String,
+    pub description: String,
+    pub proposed_by: String,
+    pub proposed_at: String,
+    pub source_session: Option<String>,
+    pub bytes: u64,
+    pub updated_at: String,
+    pub warnings: Vec<String>,
+}
+
+/// 一个候选技能：列表项 + 正文。
+#[derive(Debug, Clone)]
+pub struct Draft {
+    pub summary: DraftSummary,
+    pub body: String,
+}
+
+impl SkillStore {
+    /// 候选目录：`<root>` 的同级目录 `skill-drafts/`。
+    pub fn drafts_root(&self) -> PathBuf {
+        match self.root.parent() {
+            Some(parent) => parent.join(DRAFTS_DIR),
+            None => PathBuf::from(DRAFTS_DIR),
+        }
+    }
+
+    fn draft_path(&self, name: &str) -> PathBuf {
+        self.drafts_root().join(format!("{name}.{DRAFT_EXT}"))
+    }
+
+    fn ensure_drafts(&self) -> Result<()> {
+        std::fs::create_dir_all(self.drafts_root())?;
+        Ok(())
+    }
+
+    fn confine_draft(&self, path: &Path) -> Result<()> {
+        let root = std::fs::canonicalize(self.drafts_root())?;
+        let real = std::fs::canonicalize(path)?;
+        if !real.starts_with(&root) {
+            return Err(Error::bad_request(format!(
+                "候选技能路径逃出了候选目录: {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn load_draft(&self, name: &str) -> Result<Option<Draft>> {
+        let path = self.draft_path(name);
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(Error::Io(err)),
+        };
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        self.confine_draft(&path)?;
+        let content = std::fs::read_to_string(&path)?;
+        Ok(Some(assemble_draft(name, &meta, &content)))
+    }
+
+    /// 读一个候选。名字不合法 → `bad_request`，不存在 → `not_found`。
+    pub fn read_draft(&self, name: &str) -> Result<Draft> {
+        Self::validate_name(name)?;
+        self.load_draft(name)?
+            .ok_or_else(|| Error::not_found(format!("候选技能 {name} 不存在")))
+    }
+
+    /// 列候选：按 `proposed-at` 降序、同名升序。读坏的文件跳过并 warn，不整批失败。
+    pub fn list_drafts(&self) -> Result<Vec<DraftSummary>> {
+        let dir = self.drafts_root();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(Error::Io(err)),
+        };
+        let mut items = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some(DRAFT_EXT) {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if !Self::is_valid_name(name) {
+                tracing::warn!(path = %path.display(), "候选技能文件名不合法，已跳过");
+                continue;
+            }
+            match self.load_draft(name) {
+                Ok(Some(draft)) => items.push(draft.summary),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), %err, "读取候选技能失败，已跳过")
+                }
+            }
+        }
+        items.sort_by(|a, b| {
+            b.proposed_at
+                .cmp(&a.proposed_at)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(items)
+    }
+
+    /// 写候选：同名候选直接覆盖（草稿改是常态），同名真技能存在则 `conflict`。
+    pub fn save_draft(
+        &self,
+        name: &str,
+        description: &str,
+        body: &str,
+        origin: &DraftOrigin,
+    ) -> Result<DraftSummary> {
+        Self::validate_name(name)?;
+        // 同名真技能存在时没有「候选」这回事：候选只是还没被采纳的草稿。
+        if self.load(name)?.is_some() {
+            return Err(Error::conflict(format!(
+                "技能 {name} 已经存在；要改它用 skill_write，或在 /skills 页编辑。候选技能只用于还没进库的新名字"
+            )));
+        }
+        let existing = self.load_draft(name)?;
+        if existing.is_none() && self.list_drafts()?.len() >= MAX_DRAFTS {
+            return Err(Error::bad_request(format!(
+                "候选技能已经有 {MAX_DRAFTS} 个（上限）；先采纳或丢弃一些，再写新的候选"
+            )));
+        }
+        let proposed_at = time::now_iso();
+        let content = render_draft(name, description, body, origin, &proposed_at);
+        if content.len() > MAX_SKILL_BYTES {
+            return Err(Error::bad_request(format!(
+                "候选技能正文过大（{} 字节，上限 {MAX_SKILL_BYTES} 字节）",
+                content.len()
+            )));
+        }
+        self.ensure_drafts()?;
+        let root = self.drafts_root();
+        let path = root.join(format!("{name}.{DRAFT_EXT}"));
+        // 已存在的候选可能是符号链接：先确认它没跑出候选目录，避免写穿到外面。
+        if std::fs::symlink_metadata(&path).is_ok() {
+            self.confine_draft(&path)?;
+        }
+        let tmp = root.join(format!("{name}.{DRAFT_EXT}.tmp"));
+        std::fs::write(&tmp, &content)?;
+        if let Err(err) = replace_file(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::Io(err));
+        }
+        self.read_draft(name).map(|draft| draft.summary)
+    }
+
+    /// 丢弃候选。不存在 → `not_found`。
+    pub fn delete_draft(&self, name: &str) -> Result<()> {
+        Self::validate_name(name)?;
+        let path = self.draft_path(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::not_found(format!("候选技能 {name} 不存在")));
+            }
+            Err(err) => return Err(Error::Io(err)),
+        }
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    /// 采纳候选：渲染成技能正文 → `save` 进技能库 → 删掉候选文件。
+    ///
+    /// `overwrite == false` 且同名技能已存在 → `conflict`；`true` 则覆盖真实技能。
+    pub fn promote_draft(&self, name: &str, overwrite: bool) -> Result<Skill> {
+        Self::validate_name(name)?;
+        let draft = self.read_draft(name)?;
+        if !overwrite && self.load(name)?.is_some() {
+            return Err(Error::conflict(format!(
+                "技能 {name} 已经存在；要覆盖请带 overwrite: true（或先在 /skills 页删掉旧版本）"
+            )));
+        }
+        let content = render_promoted(&draft);
+        let skill = self.save(name, &content)?;
+        // 技能已经落地，候选文件继续留着只会让人以为它还没被采纳。
+        self.delete_draft(name)?;
+        Ok(skill)
+    }
+}
+
+/// 渲染候选文件：frontmatter（扁平 key: value，与技能同风格）+ 正文。
+fn render_draft(
+    name: &str,
+    description: &str,
+    body: &str,
+    origin: &DraftOrigin,
+    proposed_at: &str,
+) -> String {
+    let description = if description.trim().is_empty() {
+        first_line_description(body)
+    } else {
+        description.trim().to_string()
+    };
+    let proposed_by = if origin.proposed_by.trim().is_empty() {
+        "unknown".to_string()
+    } else {
+        origin.proposed_by.trim().to_string()
+    };
+    let mut text = String::new();
+    text.push_str("---\n");
+    text.push_str(&format!("name: {name}\n"));
+    text.push_str(&format!("description: {}\n", quote_value(&description)));
+    text.push_str(&format!("proposed-by: {}\n", quote_value(&proposed_by)));
+    text.push_str(&format!("proposed-at: {proposed_at}\n"));
+    if let Some(session) = origin
+        .source_session
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        text.push_str(&format!("source-session: {}\n", quote_value(session)));
+    }
+    text.push_str("---\n\n");
+    text.push_str(body.trim_end());
+    text.push('\n');
+    text
+}
+
+/// 渲染采纳后的技能正文：description 用候选的、正文原样，另带溯源字段。
+fn render_promoted(draft: &Draft) -> String {
+    let summary = &draft.summary;
+    let mut text = String::new();
+    text.push_str("---\n");
+    text.push_str(&format!("name: {}\n", summary.name));
+    text.push_str(&format!(
+        "description: {}\n",
+        quote_value(&summary.description)
+    ));
+    text.push_str("enabled: true\n");
+    text.push_str(&format!(
+        "proposed-by: {}\n",
+        quote_value(&summary.proposed_by)
+    ));
+    text.push_str(&format!("proposed-at: {}\n", summary.proposed_at));
+    if let Some(session) = summary.source_session.as_deref() {
+        text.push_str(&format!("source-session: {}\n", quote_value(session)));
+    }
+    text.push_str("---\n\n");
+    text.push_str(draft.body.trim_end());
+    text.push('\n');
+    text
+}
+
+/// frontmatter 取值统一加引号：说明里常有冒号，裸写会截断解析。
+fn quote_value(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// 把一个候选文件解析成 [`Draft`]。文件名是唯一身份，frontmatter 只做提示。
+fn assemble_draft(name: &str, meta: &std::fs::Metadata, content: &str) -> Draft {
+    let (frontmatter, body, mut warnings) = parse_document(content);
+    match frontmatter.get("name") {
+        Some(declared) if declared.trim() != name => warnings.push(format!(
+            "frontmatter 的 name「{}」与文件名「{name}」不一致，以文件名为准",
+            declared.trim()
+        )),
+        Some(_) => {}
+        None => warnings.push("缺少 name 字段，按文件名处理".to_string()),
+    }
+    let description = frontmatter
+        .get("description")
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| first_line_description(&body));
+    let proposed_by = frontmatter
+        .get("proposed-by")
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| {
+            warnings.push("缺少 proposed-by 字段".to_string());
+            "unknown".to_string()
+        });
+    let proposed_at = match frontmatter.get("proposed-at").map(|text| text.trim()) {
+        Some(text) if !text.is_empty() && time::parse_iso(text).is_some() => text.to_string(),
+        Some(text) if !text.is_empty() => {
+            warnings.push(format!(
+                "proposed-at「{text}」不是 RFC3339 时间，改用文件修改时间"
+            ));
+            iso_from_mtime(meta)
+        }
+        _ => {
+            warnings.push("缺少 proposed-at 字段".to_string());
+            iso_from_mtime(meta)
+        }
+    };
+    let source_session = frontmatter
+        .get("source-session")
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let updated_at = iso_from_mtime(meta);
+    Draft {
+        summary: DraftSummary {
+            name: name.to_string(),
+            description,
+            proposed_by,
+            proposed_at,
+            source_session,
+            bytes: content.len() as u64,
+            updated_at,
+            warnings,
+        },
+        body,
+    }
+}

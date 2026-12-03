@@ -572,6 +572,30 @@ pub fn routes() -> Vec<Route> {
         ("DELETE", "/api/memory/{id}", "memory", "删除记忆", false),
         ("GET", "/api/memory/search", "memory", "记忆检索", false),
         ("GET", "/api/skills", "skills", "技能列表", false),
+        // 候选技能：`/api/skills/drafts` 先于 `/api/skills/{name}` 注册，避免被当成技能名。
+        ("GET", "/api/skills/drafts", "skills", "候选技能列表", false),
+        ("POST", "/api/skills/drafts", "skills", "写候选技能", false),
+        (
+            "GET",
+            "/api/skills/drafts/{name}",
+            "skills",
+            "候选技能详情",
+            false,
+        ),
+        (
+            "DELETE",
+            "/api/skills/drafts/{name}",
+            "skills",
+            "丢弃候选技能",
+            false,
+        ),
+        (
+            "POST",
+            "/api/skills/drafts/{name}/promote",
+            "skills",
+            "采纳候选技能（人的动作）",
+            false,
+        ),
         ("GET", "/api/skills/{name}", "skills", "技能全文", false),
         (
             "PUT",
@@ -1439,6 +1463,95 @@ pub fn document() -> Value {
                 | ("POST", "/api/sync/conflicts/{id}/apply")
         ) {
             op["responses"]["409"] = json!({"description": "状态冲突"});
+        }
+        // 候选技能：模型只能「提」，采纳与丢弃只由人在页面/HTTP 触发。
+        // 这里把五个接口的形状写清：`proposedBy` 缺省记 `api`，`overwrite` 缺省 false
+        // （同名技能已存在时 409，指向 skill_write / /skills 页）。
+        if let Some(rest) = path.strip_prefix("/api/skills/drafts") {
+            match (method, rest) {
+                ("GET", "") => {
+                    op["responses"]["200"] = json!({
+                        "description": "候选列表：{ count, items: [DraftSummary…] }；items 按 proposedAt 降序、同名升序"
+                    });
+                }
+                ("POST", "") => {
+                    op["requestBody"] = json!({
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["name", "body"],
+                                    "properties": {
+                                        "name": {
+                                            "type": "string",
+                                            "description": "候选名：1–64 字符，小写字母或数字开头，只允许 a-z、0-9、_、-；与技能名同规则"
+                                        },
+                                        "description": {
+                                            "type": "string",
+                                            "description": "一行说明；缺省由正文首行回落"
+                                        },
+                                        "body": {
+                                            "type": "string",
+                                            "description": "Markdown 正文（不含 frontmatter），上限 256 KiB"
+                                        },
+                                        "sourceSession": {
+                                            "type": "string",
+                                            "description": "可选。这条经验来自哪个会话"
+                                        },
+                                        "proposedBy": {
+                                            "type": "string",
+                                            "description": "可选。谁提的：session:s_xxx / agent / api；缺省记 api"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    op["responses"]["200"] = json!({
+                        "description": "DraftSummary（name/description/proposedBy/proposedAt/sourceSession/bytes/updatedAt/warnings）；同名候选覆盖，同名真技能 409"
+                    });
+                    op["responses"]["409"] = json!({
+                        "description": "同名技能已经存在：要改它用 PUT /api/skills/{name}（skill_write）"
+                    });
+                }
+                ("GET", "/{name}") => {
+                    op["responses"]["200"] = json!({
+                        "description": "候选详情：{ ...DraftSummary, body }；名字不合法 400，不存在 404"
+                    });
+                }
+                ("DELETE", "/{name}") => {
+                    op["responses"]["200"] = json!({
+                        "description": "{ deleted: true, name }；候选是人裁决出来的草稿，这里就是「丢弃」"
+                    });
+                }
+                ("POST", "/{name}/promote") => {
+                    op["requestBody"] = json!({
+                        "required": false,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "overwrite": {
+                                            "type": "boolean",
+                                            "default": false,
+                                            "description": "同名技能已存在时是否覆盖；默认 false → 409"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    op["responses"]["200"] = json!({
+                        "description": "{ skill: <与 GET /api/skills/{name} 同形状>, promoted: true }；候选文件随即删除"
+                    });
+                    op["responses"]["409"] = json!({
+                        "description": "同名技能已存在且 overwrite 不为 true"
+                    });
+                }
+                _ => {}
+            }
         }
         // 批量裁决：HTTP 整体 200，逐条结果自带 ok / code。这里把请求/响应形状与
         // 400 的四种成因写清，前端不必去猜 `byCode` 里是哪四个桶。

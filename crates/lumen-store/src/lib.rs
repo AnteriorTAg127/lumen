@@ -81,7 +81,7 @@ pub use presets::{
 };
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use sessions::{auto_title, SessionFilter, SessionRefs};
-pub use skills::{Skill, SkillStore, SkillSummary};
+pub use skills::{Draft, DraftOrigin, DraftSummary, Skill, SkillStore, SkillSummary, MAX_DRAFTS};
 pub use traces::TraceFilter;
 
 use rusqlite::{types::Type, Row};
