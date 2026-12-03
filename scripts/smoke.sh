@@ -2393,6 +2393,29 @@ check "$USAGE_ONLY_BAD" "400" "thinOnly 非 1/0 返回 400"
 grep -q 'thinOnly 只能是 1 / 0 / true / false' "$DATA_DIR/skills-usage-thin-bad.json" && ok "400 文案含四个合法字面量" \
   || bad "400 文案不对：$(cat "$DATA_DIR/skills-usage-thin-bad.json")"
 
+# 0.86.0：名单能翻页。台账只有 3 条 gap，`limit=2` 正好切成 2 + 1 —— 用「两页拼起来
+# 等于不分页」和「越界回空不是 400」两头夹住分页逻辑，再钉一条参数校验的文案。
+USAGE_PAGE_ONE=$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage?days=7&limit=2&offset=0")
+USAGE_PAGE_TWO=$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage?days=7&limit=2&offset=2")
+USAGE_PAGED_OK=$(python3 - "$USAGE_PAGE_ONE" "$USAGE_PAGE_TWO" "$USAGE_THIN" <<'PY'
+import json, sys
+
+one, two, whole = (json.loads(body) for body in sys.argv[1:4])
+paged = [gap["skill"] for gap in one["gaps"] + two["gaps"]]
+print(paged == [gap["skill"] for gap in whole["gaps"]] and one["hasMore"] is True)
+PY
+)
+check "$USAGE_PAGED_OK" "True" \
+  "limit=2 的 offset=0 / offset=2 两页拼起来 = 不分页的整份名单（第一页 hasMore=true）"
+check "$(printf '%s' "$USAGE_PAGE_TWO" | json 'd["hasMore"] is False and d["offset"] == 2 and d["limit"] == 2 and d["matched"] == 3')" \
+  "True" "最后一页（offset=2）hasMore=false，limit/offset/matched 原样回显"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage?days=7&limit=2&offset=30" | json 'd["gaps"] == [] and d["hasMore"] is False and d["matched"] == 3')" \
+  "True" "越界 offset=30 回空数组 + hasMore=false，仍是 200（matched 说一共 3 条）"
+USAGE_PAGE_BAD=$(curl -sS -o "$DATA_DIR/skills-usage-page-bad.json" -w '%{http_code}' "${AUTH[@]}" "$BASE/skills/usage?limit=0")
+check "$USAGE_PAGE_BAD" "400" "limit=0 返回 400（分页参数不静默兜底）"
+grep -q 'limit 必须是 1–200 的整数' "$DATA_DIR/skills-usage-page-bad.json" && ok "400 文案是「limit 必须是 1–200 的整数」" \
+  || bad "limit 的 400 文案不对：$(cat "$DATA_DIR/skills-usage-page-bad.json")"
+
 
 # 候选技能（draft）：模型只能提，采纳/丢弃只由人（页面或 HTTP）。四项覆盖
 # 「建 → 采纳 → 同名 409 → 非法名 400」。

@@ -569,6 +569,38 @@ async function cleanSearchSkillPair(seed) {
 }
 
 /**
+ * demo 组的前置（0.87.0）：`/skills?demo=1` 一进来就会自动选上清单第一条——mock 里的 `code-review`——
+ * 详情那一枪走的是**真** `GET /api/skills/code-review`：`api.readSkill` 没有 mock 分支
+ * （`web/src/lib/api.ts` 不在这一片的文件清单里，也不该为了演示在页面上再开一条读取路径）。
+ * 临时数据目录里没有这颗技能，浏览器就把响应记成 `log[network]: … 404`，整组的
+ * 「无 console / 异常」门禁会因此判红。所以先在临时库里写出一颗同名技能，组后再删掉：
+ * 404 从源头消失，就不用给这两组开 `allowErrors` 白名单——白名单会把真事故一起放进来。
+ */
+async function seedDemoSelectedSkill(base) {
+  const name = 'code-review';
+  try {
+    const response = await fetch(`${base}/api/skills/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        description: '审查改动：先读 diff，再挑问题，最后给结论',
+        body: '## 审查改动\n1. 先看测试覆盖，再看实现。\n2. 只提能落地的意见。',
+        enabled: true,
+      }),
+    });
+    return { base, name, ok: response.ok, detail: `${name}=${response.status}` };
+  } catch (error) {
+    return { base, name, ok: false, detail: `PUT 失败：${error.message}` };
+  }
+}
+
+/** 收尾：把上面那颗临时技能删掉，别留在数据目录里污染后续组（例如技能数、台账分母）。 */
+async function cleanDemoSelectedSkill(seed) {
+  if (!seed || !seed.name) return;
+  await fetch(`${seed.base}/api/skills/${encodeURIComponent(seed.name)}`, { method: 'DELETE' }).catch(() => null);
+}
+
+/**
  * 技能使用台账组的播种：两条名字带固定前缀的技能，从没被提示词挑中 / 检索到 / 读过。
  * 台账是程序写的、没有用户写入口，所以「没用过」只能用刚建出来的技能来验：
  * 它们不该出现在 `/api/skills/usage` 的 items 里，左栏也应当直说「没被用上」。
@@ -608,6 +640,109 @@ async function cleanUsageSkills(seed) {
   for (const name of seed.names ?? []) {
     await fetch(`${seed.base}/api/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }).catch(() => null);
   }
+}
+
+/**
+ * 0.86.0 分页组的播种：把「薄缺口」补到 60 条，量复盘条的「还有 N 条 · 再取 50」能不能一页页翻完。
+ *
+ * 台账（`skill_usage_daily`）**没有写入口**——计数是程序观测的结果，不是用户能填的表单
+ * （见 crates/lumen-store/src/skill_usage.rs 的「没有 HTTP 写入口」）。所以造缺口只有两条路：
+ *
+ * 1. 真跑几十轮提示词装配，每轮把这批技能都写进 `<runtime_state>`——慢，而且会把 picked
+ *    记进别的组也在读的同一份台账；
+ * 2. 直接往**测试实例**的 lumen.db 里写台账行（形状与程序写的一模一样：按天一行、picked=1、
+ *    read=0）。
+ *
+ * 这里选 2：零依赖（Node 24 自带 `node:sqlite`），而且只写 `LUMEN_DATA_DIR` 指向的临时目录
+ * （e2e-web.sh 用 mktemp 建的，跑完就删）。技能本体仍然走正规的 `PUT /api/skills/<name>`：
+ * 「描述短不短」是后端的判据（< 12 字），那一条不能靠写库伪造。
+ */
+const THIN_PAGE_TOTAL = 60;             // 目标：60 条薄缺口（> 50，必然跨页）
+const THIN_PAGE_PREFIX = 'e2e-thin-';
+const THIN_PAGE_DESCRIPTION = 'E2E薄';   // 3 个字，远短于后端 `THIN_DESCRIPTION_CHARS`（12）
+
+/** 播种技能本体：描述只有 3 个字 → 后端 `list()` 会把它判成 thinDescription。 */
+async function seedThinPageSkills(base, names) {
+  const rows = [];
+  for (const name of names) {
+    try {
+      const response = await fetch(`${base}/api/skills/${encodeURIComponent(name)}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          description: THIN_PAGE_DESCRIPTION,
+          body: '## 分页\n这条技能只用来演示复盘条翻页，没有别的用途。',
+          enabled: true,
+        }),
+      });
+      rows.push({ name, status: response.status, ok: response.ok });
+    } catch (error) {
+      rows.push({ name, status: String(error.message), ok: false });
+    }
+  }
+  const bad = rows.filter(row => !row.ok);
+  return {
+    ok: bad.length === 0,
+    names: [...names],
+    detail: `${rows.length - bad.length}/${rows.length} 条 PUT 成功`
+      + (bad.length ? ` · 失败：${bad.map(row => `${row.name}=${row.status}`).join(' ')}` : ''),
+  };
+}
+
+/**
+ * 台账行：今天（UTC，和后端 `since` 同一把尺子）各写一行 picked=1 / read=0。
+ * `ON CONFLICT` 覆盖而不是累加：这组的期望值是「正好 N 条薄缺口、每条 gap=1」，
+ * 重跑时不能因为上一次的残留把 gap 越堆越大（gap 只影响排序，不影响条数，但期望值要稳）。
+ */
+async function seedThinPageLedger(names) {
+  const dir = process.env.LUMEN_DATA_DIR;
+  if (!dir) return { ok: false, detail: '没有 LUMEN_DATA_DIR（这组要从 scripts/e2e-web.sh 跑），跳过写库' };
+  const file = join(dir, 'lumen.db');
+  if (!existsSync(file)) return { ok: false, detail: `台账库还没建出来：${file}` };
+  let sqlite = null;
+  try { sqlite = await import('node:sqlite'); } catch (error) {
+    return { ok: false, detail: `这个 Node 没有 node:sqlite：${error.message}` };
+  }
+  const db = new sqlite.DatabaseSync(file);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    db.exec(`DELETE FROM skill_usage_daily WHERE skill LIKE '${THIN_PAGE_PREFIX}%'`);
+    db.exec(`DELETE FROM skill_registry WHERE skill LIKE '${THIN_PAGE_PREFIX}%'`);
+    const day = new Date().toISOString().slice(0, 10);
+    const at = new Date().toISOString();
+    const insert = db.prepare(`INSERT INTO skill_usage_daily (day, skill, picked, searched, read, last_at)
+      VALUES (?, ?, 1, 0, 0, ?)
+      ON CONFLICT(day, skill) DO UPDATE SET picked = 1, searched = 0, read = 0, last_at = excluded.last_at`);
+    for (const name of names) insert.run(day, name, at);
+    return { ok: true, detail: `${names.length} 行写入 ${file}（day=${day}，picked=1 / read=0）` };
+  } catch (error) {
+    return { ok: false, detail: `写 ${file} 失败：${error.message}` };
+  } finally {
+    try { db.close(); } catch { /* 已经关了 */ }
+  }
+}
+
+/** 收尾：播种的技能与台账行都清掉，别把 60 条假缺口留给后面的页组。 */
+async function cleanThinPage(seed) {
+  if (!seed) return { ok: true, detail: '没有播种结果' };
+  for (const name of seed.names ?? []) {
+    await fetch(`${seed.base}/api/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }).catch(() => null);
+  }
+  const dir = process.env.LUMEN_DATA_DIR;
+  let ledger = '跳过（没有 LUMEN_DATA_DIR）';
+  if (dir && existsSync(join(dir, 'lumen.db'))) {
+    try {
+      const sqlite = await import('node:sqlite');
+      const db = new sqlite.DatabaseSync(join(dir, 'lumen.db'));
+      try {
+        db.exec('PRAGMA busy_timeout = 5000');
+        db.exec(`DELETE FROM skill_usage_daily WHERE skill LIKE '${THIN_PAGE_PREFIX}%'`);
+        db.exec(`DELETE FROM skill_registry WHERE skill LIKE '${THIN_PAGE_PREFIX}%'`);
+        ledger = '台账行已删';
+      } finally { try { db.close(); } catch { /* 已经关了 */ } }
+    } catch (error) { ledger = `台账清理失败：${error.message}`; }
+  }
+  return { ok: true, names: seed.names ?? [], detail: `${(seed.names ?? []).length} 条技能已删 · ${ledger}` };
 }
 
 async function clickWithScript(cdp, script) {
@@ -2316,6 +2451,152 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     })()`,
   },
   {
+    // 顶栏「N 个描述太短」统计（0.87.0）。`?demo=1` 把前端整页切回 mock：种子里 62 条薄技能
+    // （doc-draft / quick-note + 60 条专门翻页的 demo-thin-*），所以这一组不播种、也不 fetch `/api/skills`——
+    // demo 下页面读的是 mock，拿真接口的数字来对照只会是两套数据互相打架。
+    // 真值只有 DOM 里那两处：顶栏的 `data-skills-thin-summary` 与条目上的 `[data-skill-thin]`；
+    // 它们必须逐条数得上，否则就是「统计一套判据、标记另一套判据」。
+    key: 'skills-thin-overview',
+    path: '/skills?demo=1',
+    title: '技能页 · 描述太短概览（demo，顶栏统计与条目标记同口径）',
+    timeout: 20000,
+    // demo 页面会自动选中 mock 清单第一条并读它的详情（走真接口），临时库里先种出这颗，见 helper 注释。
+    before: async ({ base }) => seedDemoSelectedSkill(base),
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : String(detail) });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const summaryNodes = [...document.querySelectorAll('[data-skills-thin-summary]')];
+      const summary = summaryNodes[0];
+      add('顶栏统计只渲染一个', summaryNodes.length === 1, 'nodes=' + summaryNodes.length);
+      add('顶栏统计元素存在', !!summary, summary ? 'text=' + clean(summary) : '缺少 .skills-thin-summary');
+      const items = [...document.querySelectorAll('.skills-item:not(.is-ghost)')];
+      add('清单先加载出了技能（非空才会显示统计）', items.length > 0, 'items=' + items.length);
+      const marks = [...document.querySelectorAll('[data-skill-thin]')];
+      const markParents = new Set(marks.map(node => node.closest('.skills-item')));
+      add('每个薄条目都带标记（标记都挂在清单条目里）', marks.length > 0 && markParents.size === marks.length,
+        'marks=' + marks.length + ' · 宿主条目=' + markParents.size);
+      const count = summary ? summary.getAttribute('data-skills-thin-summary') : null;
+      add('统计数字等于页面上薄标记的个数', count !== null && count === String(marks.length),
+        'data-skills-thin-summary=' + count + ' · [data-skill-thin]=' + marks.length);
+      add('数字 > 0（demo 种子确实有薄技能）', Number(count) > 0, 'count=' + count);
+      const text = clean(summary);
+      add('文案说的是「描述」', /描述/.test(text), 'text=' + text);
+      add('文案里有条数（3 个描述太短 这种）', new RegExp(count + ' 个描述太短').test(text), 'text=' + text);
+      add('文案带判据括注（不到 12 字）', /不到 12 字/.test(text), 'text=' + text);
+      // 数字必须和清单里真的薄条目一一对应：逐条数一遍，而不是信顶栏那个 attribute。
+      const thinInList = items.filter(item => !!item.querySelector('[data-skill-thin]')).length;
+      add('逐条数出来的薄条目数也等于顶栏数字', String(thinInList) === count, 'list=' + thinInList + ' · 顶栏=' + count);
+      // 条目标记与「同一条目里没有第二套判据」：标记只出现在数据说薄的条目上，
+      // 这里顺手确认标记文本是那句固定人话（不是前端算出来的字符数）。
+      add('薄标记文案固定（不带动数字）', marks.every(node => /描述太短/.test(clean(node))), 'sample=' + clean(marks[0]));
+      return { checks };
+    })()`,
+    // 负向（不新增页面状态）：把 mock 的演示布尔整体关掉，再看顶栏改不改口「描述都够长」。
+    // 拨开关之后必须逼清单重取一次——`thinCount` 只数手里那份 `items`；点「只看启用」两次
+    // 正好触发两次 listSkills（demo 里全部技能都启用，清单内容不变，变的只有薄标记）。
+    after: async ({ cdp, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : String(detail) });
+      const snapshot = () => evaluate(cdp, `(() => {
+        const summary = document.querySelector('[data-skills-thin-summary]');
+        const marks = document.querySelectorAll('[data-skill-thin]').length;
+        return {
+          present: !!summary,
+          value: summary ? summary.getAttribute('data-skills-thin-summary') : null,
+          text: summary ? (summary.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          marks,
+          rows: document.querySelectorAll('.skills-item:not(.is-ghost)').length,
+        };
+      })()`);
+      const toggle = async () => {
+        const chip = `[...document.querySelectorAll('.skills-list-bar .skills-chip')].find(node => (node.textContent || '').includes('只看启用'))`;
+        const first = await evaluate(cdp, `(() => { const chip = ${chip}; if (chip) chip.click(); return !!chip; })()`);
+        if (!first) return false;
+        await sleep(250);
+        await evaluate(cdp, `(() => { const chip = ${chip}; if (chip) chip.click(); return !!chip; })()`);
+        return true;
+      };
+      const waitUntil = async (predicate, timeout = 12000) => {
+        const deadline = Date.now() + timeout;
+        let last = null;
+        while (Date.now() < deadline) {
+          last = await snapshot();
+          if (last && predicate(last)) return last;
+          await sleep(200);
+        }
+        return last;
+      };
+      const before = await snapshot();
+      add('负向前置：demo 页面本来有薄技能', !!before && before.marks > 0 && Number(before.value) > 0,
+        before ? 'count=' + before.value + ' · marks=' + before.marks : '取不到快照');
+      await evaluate(cdp, 'window.__lumenThinSuppressed = true');
+      const toggled = await toggle();
+      add('能触发清单重取（只看启用 切两下）', toggled, toggled ? '' : '找不到 .skills-chip');
+      const none = await waitUntil(state => state && state.present && state.value === '0' && state.marks === 0 && state.rows > 0);
+      add('负向：全部够长时顶栏改口「描述都够长」',
+        !!none && none.value === '0' && /描述都够长/.test(none.text) && /12 字/.test(none.text),
+        none ? 'count=' + none.value + ' · text=' + none.text : '取不到快照');
+      add('负向：条目上一颗薄标记都不剩（顶栏与标记同一判据）', !!none && none.marks === 0 && none.rows > 0,
+        none ? 'marks=' + none.marks + ' · rows=' + none.rows : '取不到快照');
+      // 还原：截图与后续组都该看到 demo 原本的样子。
+      await evaluate(cdp, 'window.__lumenThinSuppressed = false');
+      await toggle();
+      const back = await waitUntil(state => state && Number(state.value) > 0 && state.marks > 0);
+      add('还原开关后顶栏回到 demo 的薄条数（截图拍到的是正向状态）',
+        !!back && Number(back.value) === back.marks && Number(back.value) > 0,
+        back ? 'count=' + back.value + ' · marks=' + back.marks : '取不到快照');
+      add('前置的临时详情技能已种进临时库（否则详情那一枪是 404）', !!seed && seed.ok, seed ? seed.detail : '没有播种结果');
+      await cleanDemoSelectedSkill(seed);
+      return checks;
+    },
+  },
+  {
+    // 同一份 demo 数据在 390×844 下：顶栏统计允许折到第二行，但不许把整页撑出横向滚动。
+    // 条目上的小字是 nowrap + 省略号，顶栏这条刻意反过来（white-space: normal）——
+    // 这条断言就是在守这个差别。
+    key: 'skills-thin-narrow',
+    path: '/skills?demo=1',
+    title: '技能页 · 描述太短概览窄屏（390×844 换行不溢出）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 20000,
+    // 同上一组：demo 页面读详情走真接口，临时库里先种出第一条技能，组后删掉。
+    before: async ({ base }) => seedDemoSelectedSkill(base),
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : String(detail) });
+      add('视口确实是 390 宽（<= 420）', window.innerWidth <= 420, 'innerWidth=' + window.innerWidth);
+      add('整页没有横向溢出（scrollWidth <= innerWidth + 2）',
+        document.documentElement.scrollWidth <= window.innerWidth + 2,
+        'scrollWidth=' + document.documentElement.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      const summary = document.querySelector('[data-skills-thin-summary]');
+      add('窄屏下顶栏统计仍在', !!summary, summary ? '' : '缺少 .skills-thin-summary');
+      if (summary) {
+        const rect = summary.getBoundingClientRect();
+        const style = getComputedStyle(summary);
+        add('顶栏统计不越过视口右边界', rect.right <= window.innerWidth + 2,
+          'right=' + Math.round(rect.right) + ' · innerWidth=' + window.innerWidth);
+        add('顶栏统计自身没有横向溢出（scrollWidth <= clientWidth + 2）',
+          summary.scrollWidth <= summary.clientWidth + 2,
+          'scrollWidth=' + summary.scrollWidth + ' · clientWidth=' + summary.clientWidth);
+        add('窄屏允许换行（white-space 不是 nowrap）', style.whiteSpace !== 'nowrap',
+          'white-space=' + style.whiteSpace + ' · height=' + Math.round(rect.height));
+        add('宽度被限制在卡片内（max-width 生效）', rect.width <= summary.parentElement.clientWidth + 2,
+          'width=' + Math.round(rect.width) + ' · parent=' + Math.round(summary.parentElement.clientWidth));
+        const marks = document.querySelectorAll('[data-skill-thin]').length;
+        add('窄屏下统计数字仍等于条目标记数',
+          summary.getAttribute('data-skills-thin-summary') === String(marks),
+          'count=' + summary.getAttribute('data-skills-thin-summary') + ' · marks=' + marks);
+      }
+      return { checks };
+    })()`,
+    // 这一组只看布局，收尾只负责把临时技能删掉（下一组要看到干净的分母）。
+    after: async ({ seed }) => {
+      await cleanDemoSelectedSkill(seed);
+      return [{ name: '收尾：临时详情技能已删除', pass: !!seed && seed.ok, detail: seed ? seed.detail : '没有播种结果' }];
+    },
+  },
+  {
     // 技能检索的窄屏组：390×844 下搜索出结果，摘要与索引底栏要能换行、整页仍不横向溢出。
     // 单独成组（而不是塞进 skills-narrow）：检索要有命中才看得到摘要，得有自己的一份中文播种。
     key: 'skills-search-narrow',
@@ -2639,6 +2920,8 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     // 断言是「数据驱动」的：先 GET 同一份台账，再按 totals.gaps 判定 DOM 该有还是没有。
     // 这样空实例（没有 picked）不会被硬拗成假通过，也不会把「该出现却没出现」放过。
     key: 'skills-usage-review',
+    // 播种放在 after 里（要等旧断言跑完才补 60 条薄缺口），所以 before 只把 base 传下去。
+    before: async ({ base }) => ({ ok: true, base }),
     path: '/skills',
     title: '技能复盘条 · 桌面（被挑中却没读过）',
     timeout: 25000,
@@ -2867,7 +3150,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     // resource timing 已经在页面里留了完整 URL（含 query），一次 evaluate 就能拿到这个页面发过的
     // 全部 /api/skills/usage 请求，而且不需要我自己再 fetch 一遍（自己 fetch 会凭空造出一条
     // thinOnly=1 记录，把「点击触发」这个因果搅浑）。
-    after: async ({ cdp }) => {
+    after: async ({ cdp, seed }) => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail == null ? '' : String(detail) });
       const waitFor = async (script, tries = 40, gap = 150) => {
@@ -3003,11 +3286,13 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         && totalsKeys.every(key => thinFull.totals[key] === thinBody.totals[key]),
         '全量 ' + totalsText(thinFull) + ' · 薄视图 ' + totalsText(thinBody));
 
-      // 筛选态该渲染的名单：服务端薄视图里该组前 8 条（页面同一个 slice），第 9 颗起收成「还有 N 条」。
+      // 筛选态该渲染的名单：服务端薄视图里该组的**全部**条目。
+      // 0.85.0 是「每组前 8 条 + 组内收一个『还有 N 条』」，0.86.0 把收口挪到复盘条末尾的
+      // 翻页按钮上（一页 50 颗一页页翻），所以组内不再截断、组里也不再有自己的「还有 N 条」。
       const expectGroup = kind => {
         const list = thinGaps.filter(item => (kind === 'newcomer'
           ? item.kind === 'newcomer' : item.kind !== 'newcomer'));
-        return { names: list.slice(0, 8).map(item => item.skill), hidden: Math.max(list.length - 8, 0) };
+        return { names: list.map(item => item.skill) };
       };
       const wantNew = expectGroup('newcomer');
       const wantStale = expectGroup('stale');
@@ -3043,17 +3328,16 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const groupOk = (group, want) => {
         if (!want.names.length) return group === null;            // 该组没有薄 gap：整组不渲染
         return !!group && group.chips.join('|') === want.names.join('|')
-          && group.more === (want.hidden ? '还有 ' + want.hidden + ' 条' : '');
+          && group.more === '';                                   // 0.86.0：组内不再收口
       };
-      add('每组最多 8 颗：第 9 颗起收成「还有 N 条」（N = 该组薄视图条数 − 已渲染颗数）',
+      add('筛选态一页全摊开：组内 chip = 服务端薄视图里该组的全部条目（0.86.0 翻页挪到条末）',
         (thinGaps.length === 0 ? !groupsOn.newcomer && !groupsOn.stale : groupOk(groupsOn.newcomer, wantNew))
         && (thinGaps.length === 0 || groupOk(groupsOn.stale, wantStale)),
         '新来的=' + (groupsOn.newcomer
           ? groupsOn.newcomer.chips.length + ' 颗 · ' + JSON.stringify(groupsOn.newcomer.more) : '无组')
         + ' · 一直被跳过的=' + (groupsOn.stale
           ? groupsOn.stale.chips.length + ' 颗 · ' + JSON.stringify(groupsOn.stale.more) : '无组')
-        + ' · 期望 新来的 ' + wantNew.names.length + ' 颗/' + JSON.stringify(wantNew.hidden)
-        + ' · 一直被跳过的 ' + wantStale.names.length + ' 颗/' + JSON.stringify(wantStale.hidden));
+        + ' · 期望 新来的 ' + wantNew.names.length + ' 颗 · 一直被跳过的 ' + wantStale.names.length + ' 颗');
       // 筛选态整排都是薄的，「N 条描述短」这句提示没有信息量，必须撤掉；组标题里的全量数字不许变。
       add('筛选态组标题右侧的「N 条描述短」全部撤掉（整排都是薄的，提示没信息量）',
         !!after && after.hints === 0, after ? '提示节点 ' + after.hints + ' 个' : '复盘条不见了');
@@ -3098,6 +3382,215 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('关掉后「N 条描述短」提示与点开之前一致（回到原行为）',
         !!restored && restored.hints === before.hints,
         (restored ? restored.hints : '?') + ' 个 · 点开之前 ' + before.hints + ' 个');
+
+      // ------------------------------------------ 0.86.0：薄缺口多到一页装不下也得能看完
+      //
+      // 这一段**故意排在旧断言之后**：一播种 60 条薄缺口，上面那几条「筛选态一页全摊开」
+      // 「关掉之后回到 ≤3 颗」的期望值就全变了——先播种等于把旧断言变成自欺。所以顺序是
+      // 旧断言全部跑完 → 补数据 → 重载页面 → 量翻页。
+      //
+      // 数据怎么来：台账（`skill_usage_daily`）没有写入口，所以技能本体走 `PUT /api/skills`
+      // （描述 3 个字，够短），台账行直接写测试实例的 lumen.db（见上面 seedThinPageLedger 的注释）。
+      const thinBase = seed && seed.base ? seed.base : '';
+      let baseThin = 0;
+      let baseThinDetail = '没有播种上下文（before 没跑？）';
+      if (thinBase) {
+        try {
+          const response = await fetch(`${thinBase}/api/skills/usage?days=7&thinOnly=1`);
+          const payload = response.ok ? await response.json() : null;
+          baseThin = payload
+            ? (typeof payload.matched === 'number' ? payload.matched
+              : (Array.isArray(payload.gaps) ? payload.gaps.length : 0))
+            : 0;
+          baseThinDetail = payload
+            ? `matched=${String(payload.matched)} · hasMore=${String(payload.hasMore)}`
+              + ` · gaps=${Array.isArray(payload.gaps) ? payload.gaps.length : '?'}`
+            : `HTTP ${response.status}`;
+        } catch (error) { baseThinDetail = `请求失败：${error.message}`; }
+      }
+      // 目标是「整屏正好 60 条薄缺口」：实例里本来就有一条（播种回合挑中的 e2e-demo），
+      // 所以补 59 条。期望值只认这一个数——「写着 60、实际 61」的断言等于没断言。
+      const wantThinTotal = Math.max(THIN_PAGE_TOTAL, baseThin + 1);
+      const thinNames = Array.from({ length: wantThinTotal - baseThin },
+        (_, index) => `${THIN_PAGE_PREFIX}${String(index + 1).padStart(2, '0')}`);
+      const putSeed = await seedThinPageSkills(thinBase, thinNames);
+      const ledgerSeed = await seedThinPageLedger(thinNames);
+      add('播种：把薄缺口补到 60 条（技能走 PUT、台账行直接写测试实例的 lumen.db）',
+        !!thinBase && putSeed.ok && ledgerSeed.ok,
+        `播种前 ${baseThin} 条（${baseThinDetail}）· ${putSeed.detail} · ${ledgerSeed.detail}`);
+
+      try {
+        // 重载：页面是在播种之前加载的，不重载看不见这 60 条。重载顺带清掉 resource timing，
+        // 下面「offset 从 0 到 50」的取证就只数这一次的请求。
+        await cdp.send('Page.reload', { ignoreCache: false });
+        let fresh = null;
+        for (let attempt = 0; attempt < 80 && !fresh; attempt += 1) {
+          await sleep(150);
+          try { fresh = await evaluate(cdp, SNAPSHOT); } catch { fresh = null; }  // 导航中上下文会被销毁
+          if (fresh && fresh.pressed !== 'false') fresh = null;
+        }
+        add('重载后复盘条回到默认态（筛选关着、全量视图）',
+          !!fresh && fresh.pressed === 'false' && fresh.chips.length <= 6,
+          fresh ? `aria-pressed=${fresh.pressed} · chips=${fresh.chips.length}` : '重载后 12s 内没有复盘条');
+        if (!fresh) return checks;
+
+        const reopen = await clickFilter();
+        add('分页：真实鼠标再点开「只看描述短」', reopen.ok,
+          reopen.ok ? `坐标 ${reopen.spot.x},${reopen.spot.y}` : String(reopen.detail));
+        if (!reopen.ok) return checks;
+
+        // 第一页：chip 数 = min(总条数, 50)、按钮在（`<button>`，不是 0.85.0 的 span）。
+        // 为什么等「正好 50 颗」而不是「有 chip 有按钮就行」：请求在路上时页面先退化成
+        // 「全量那 20 条里的薄条」，那几帧里也有 chip——早早取样会把兜底当第一页
+        // （第一版就是这么假通过的）。按钮现在只在服务端那一页到手后才渲染，两个条件一起等。
+        const firstPageSize = Math.min(wantThinTotal, 50);
+        const page1 = await waitFor(`(() => {
+          const review = document.querySelector('[data-skill-review]');
+          const button = document.querySelector('[data-skill-review-more]');
+          if (!review || !button) return null;
+          const chips = [...review.querySelectorAll('[data-skill-gap]')];
+          if (chips.length !== ${firstPageSize}) return null;
+          const flat = text => String(text || '').replace(/\\s+/g, ' ').trim();
+          return {
+            chips: chips.length,
+            allThin: chips.every(node => node.getAttribute('data-skill-gap-thin') === '1'),
+            label: flat(button.textContent),
+            disabled: button.disabled === true,
+            tag: String(button.tagName),
+            attr: button.getAttribute('data-skill-review-more') !== null,
+          };
+        })()`);
+        const wantLabel = page1 ? `还有 ${Math.max(wantThinTotal - page1.chips, 0)} 条 · 再取 50` : '（没有第一页）';
+        add('第一页最多 50 颗、整排都是薄缺口，末尾的「还有 N 条」是能点的 <button> 而不是 span',
+          !!page1 && page1.chips > 0 && page1.chips <= 50 && page1.allThin
+          && page1.tag === 'BUTTON' && page1.attr && page1.disabled === false,
+          page1 ? `chips=${page1.chips} · 全薄=${page1.allThin} · 元素=${page1.tag}`
+            + ` · data-skill-review-more=${page1.attr} · disabled=${page1.disabled}`
+            : '12s 内没有 [data-skill-review-more]');
+        add('按钮文案把「还有几条」和「这次再取几条」都说出来（N = matched − 已渲染，页长 50）',
+          !!page1 && page1.label === wantLabel,
+          page1 ? JSON.stringify(page1.label) + ' · 期望 ' + JSON.stringify(wantLabel) : '没有按钮');
+
+        const thinPaging = async () => {
+          const urls = (await usageRequests()) || [];
+          return urls.filter(name => name.includes('thinOnly=1')).map(name => {
+            try {
+              const url = new URL(name);
+              return { limit: url.searchParams.get('limit'), offset: url.searchParams.get('offset'), name };
+            } catch { return null; }
+          }).filter(Boolean);
+        };
+        const pageOneRequests = await thinPaging();
+        add('第一页的请求带 limit=50&offset=0（分页参数是页面自己发的，不是这里补的）',
+          pageOneRequests.length === 1
+          && pageOneRequests[0].limit === '50' && pageOneRequests[0].offset === '0',
+          pageOneRequests.map(item => `offset=${item.offset}&limit=${item.limit}`).join(' · ') || '没有 thinOnly=1 请求');
+
+        // 点「还有 N 条 · 再取 50」：追加第二页。
+        const clickMore = await clickWithScript(cdp, `
+          const button = document.querySelector('[data-skill-review-more]');
+          if (!button) return { missing: '复盘条上没有翻页按钮' };
+          button.scrollIntoView({ block: 'center' });
+          const rect = button.getBoundingClientRect();
+          const x = Math.round(rect.x + rect.width / 2);
+          const y = Math.round(rect.y + rect.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+            hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+        add('能用真实鼠标点中翻页按钮（命中点没被别的元素挡住）', clickMore.ok,
+          clickMore.ok ? `坐标 ${clickMore.spot.x},${clickMore.spot.y}` : String(clickMore.detail));
+
+        const lastPage = await waitFor(`(() => {
+          const review = document.querySelector('[data-skill-review]');
+          if (!review) return null;
+          const chips = [...review.querySelectorAll('[data-skill-gap]')];
+          const button = document.querySelector('[data-skill-review-more]');
+          const error = review.querySelector('.skill-review-more-error');
+          // 还在取：按钮还在、也没有错误行 → 继续等。
+          if (button && !error) return null;
+          const flat = text => String(text || '').replace(/\\s+/g, ' ').trim();
+          return {
+            chips: chips.length,
+            thin: chips.filter(node => node.getAttribute('data-skill-gap-thin') === '1').length,
+            button: !!button,
+            error: error ? flat(error.textContent) : '',
+          };
+        })()`, 80, 200);
+        add('点一下就把下一页**追加**进来：chip 数增加、最后正好 60 颗、仍然全是薄缺口',
+          !!lastPage && lastPage.chips === wantThinTotal && lastPage.thin === wantThinTotal,
+          lastPage ? `chips=${lastPage.chips}（其中薄 ${lastPage.thin}）· 期望 ${wantThinTotal}`
+            : '16s 后还在「正在取…」');
+        add('翻到最后一页按钮就消失（hasMore=false），也没有留下错误行（已渲染的一颗不丢）',
+          !!lastPage && lastPage.button === false && lastPage.error === '',
+          lastPage ? `按钮还在=${lastPage.button} · 错误行=${JSON.stringify(lastPage.error)}` : '没有终态');
+
+        const pageTwoRequests = await thinPaging();
+        add('第二页请求的 offset 从 0 递增到 50（翻的是下一页，不是从头再来）',
+          pageTwoRequests.length === 2
+          && pageTwoRequests[0].offset === '0' && pageTwoRequests[1].offset === '50'
+          && pageTwoRequests[1].limit === '50',
+          pageTwoRequests.map(item => `offset=${item.offset}&limit=${item.limit}`).join(' → ') || '没有 thinOnly=1 请求');
+        add('两页之间只发了两趟请求（翻页不是每帧重发、也不是轮询）',
+          pageTwoRequests.length === 2, `${pageTwoRequests.length} 条 thinOnly=1 请求`);
+
+        // 关掉筛选 → 再打开：**分页累积必须清零**。
+        // 不清零的话，下次点开「只看描述短」会把上一轮的 61 颗当成第一页：按钮上写着
+        // 「还有 0 条」却还挂着半个名单，或者更糟——`offset` 从 61 起跳，中间那段永远看不见
+        // （比如期间又冒出新薄缺口，它们排在中段，翻页直接从 61 开始就整段漏掉）。
+        // 所以关掉时连 `usageThin` 一起丢掉，再打开必须重新 `offset=0` 取一趟。
+        const closeAgain = await clickFilter();
+        add('分页之后还能正常关掉筛选（真实鼠标）', closeAgain.ok,
+          closeAgain.ok ? `坐标 ${closeAgain.spot.x},${closeAgain.spot.y}` : String(closeAgain.detail));
+        const backToFull = closeAgain.ok ? await waitFor(SNAPSHOT, 40, 150) : null;
+        add('关掉后回到只取一次的全量视图（aria-pressed=false、每组 ≤3 颗，累到的 61 颗不留在屏上）',
+          !!backToFull && backToFull.pressed === 'false' && backToFull.chips.length <= 6,
+          backToFull ? `aria-pressed=${backToFull.pressed} · chips=${backToFull.chips.length}` : '1 秒内没回到全量态');
+
+        const reopenAgain = await clickFilter();
+        const freshPage = reopenAgain.ok ? await waitFor(`(() => {
+          const review = document.querySelector('[data-skill-review]');
+          const button = document.querySelector('[data-skill-review-more]');
+          if (!review || !button) return null;
+          const chips = [...review.querySelectorAll('[data-skill-gap]')];
+          if (chips.length !== ${firstPageSize}) return null;
+          return { chips: chips.length, label: String(button.textContent || '').replace(/\\s+/g, ' ').trim() };
+        })()`) : null;
+        add('再打开时从第一页重新取（累积清零：又是 50 颗 + 「还有 N 条」，不是上一轮剩下的 61 颗）',
+          !!freshPage && freshPage.label === wantLabel,
+          freshPage ? `chips=${freshPage.chips} · ${JSON.stringify(freshPage.label)}` : '没有重新取到第一页');
+
+        const pageThreeRequests = await thinPaging();
+        add('重新打开确实又发了一趟 offset=0（复用的是「重取」而不是上一轮的缓存）',
+          pageThreeRequests.length === 3 && pageThreeRequests[2].offset === '0'
+          && pageThreeRequests[2].limit === '50',
+          pageThreeRequests.map(item => `offset=${item.offset}&limit=${item.limit}`).join(' → ') || '没有 thinOnly=1 请求');
+
+        // 负向：把手里的 limit 抠成 201，服务端必须 400。
+        // 这一枪在 **Node 侧** 打：从页面发 4xx 会在 DevTools 里留一条 `Failed to load resource`，
+        // 这组没有 allowErrors 白名单，console 门禁会把有意的探测判成事故。
+        const rejectOne = async query => {
+          try {
+            const response = await fetch(`${thinBase}/api/skills/usage?days=7&${query}`);
+            const payload = await response.json().catch(() => null);
+            const message = payload
+              ? (typeof payload.error === 'string' ? payload.error
+                : (payload.error && typeof payload.error.message === 'string' ? payload.error.message : ''))
+              : '';
+            return { status: response.status, message };
+          } catch (error) { return { status: 0, message: `请求失败：${error.message}` }; }
+        };
+        const limitBad = await rejectOne('thinOnly=1&limit=201&offset=0');
+        add('limit=201 被拒：400「limit 必须是 1–200 的整数」（在 Node 侧发，页面不留 4xx）',
+          limitBad.status === 400 && limitBad.message.includes('limit 必须是 1–200 的整数'),
+          `HTTP ${limitBad.status} · ${JSON.stringify(limitBad.message)}`);
+        const offsetBad = await rejectOne('thinOnly=1&limit=50&offset=');
+        add('offset 空串被拒：400「offset 必须是 ≥0 的整数」（分页参数不静默当 0）',
+          offsetBad.status === 400 && offsetBad.message.includes('offset 必须是 ≥0 的整数'),
+          `HTTP ${offsetBad.status} · ${JSON.stringify(offsetBad.message)}`);
+      } finally {
+        const cleanedUp = await cleanThinPage({ base: thinBase, names: putSeed.names ?? thinNames });
+        add('收尾：播种技能与台账行都删掉（60 条假缺口不留给后面的页组）', cleanedUp.ok, cleanedUp.detail);
+      }
       return checks;
     },
   },
@@ -8157,7 +8650,10 @@ async function main() {
           record(`exception: ${details.exception?.description ?? details.text ?? '未知异常'}`);
         });
         cdp.on('Log.entryAdded', params => {
-          if (params.entry?.level === 'error') record(`log[${params.entry.source}]: ${params.entry.text}`);
+          // 带上 URL：`log[network]` 只给一句「Failed to load resource: 404」，不说清是哪一个
+          // 请求——排查时要靠猜（这条文案本身就是 0.86.0 那组 404 断言写不下去的原因）。
+          const where = params.entry?.url ? ` （${params.entry.url}）` : '';
+          if (params.entry?.level === 'error') record(`log[${params.entry.source}]: ${params.entry.text}${where}`);
         });
         cdp.on('Runtime.consoleAPICalled', params => {
           if (params.type !== 'error') return;
