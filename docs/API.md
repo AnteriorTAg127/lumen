@@ -4349,12 +4349,14 @@ interface SkillUsageRow {
   read: number;     // skill_read 成功读到正文
   unread: number;   // 派生列：max(picked - read, 0)，被挑中却没读过多少次
   lastAt: string;   // 该技能在本窗口内最后一次计数的 UTC RFC3339（毫秒）
+  firstSeenAt: string | null;  // 首见（第一次被提示词装配看见）UTC RFC3339；null = 没登记
 }
 interface SkillUsageGap {
   skill: string;
   picked: number;
   read: number;
   gap: number;      // picked - read，恒 > 0（等于对应行的 unread）
+  kind: "newcomer" | "stale";  // 首见在窗口内（或没登记）= newcomer，否则 stale
 }
 interface SkillUsageSummary {
   days: number;   // 实际生效的窗口天数（1–365）
@@ -4367,6 +4369,7 @@ interface SkillUsageSummary {
     read: number;
     skills: number;  // 窗口里出现过的不同技能数（= items.length），不是行数
     gaps: number;    // gap>0 的技能总数，不受 gaps 数组 20 条上限影响
+    newcomers: number;  // 其中 kind=="newcomer" 的个数（同样全量，恒 ≤ gaps）
   };
 }
 ```
@@ -4376,6 +4379,26 @@ interface SkillUsageSummary {
 复盘说没读」这种自相矛盾。`read` 大于 `picked`（只可能来自被直改的库）按 `0` 算，不出现负数。
 `gaps` 数组**最多 20 条**（`SKILL_USAGE_GAPS_MAX`），而 `totals.gaps` 数的是**全部** `gap > 0` 的技能：
 「有几个技能被冷落」和「先看哪 20 个」是两个问题。空台账时 `gaps` 是 `[]` 而不是 `null`。
+
+**newcomer 的判定口径**。同一个缺口数字，处置完全不同：新技能只是还没轮到，老技能一直被绕开才是问题。
+所以 `gaps[]` 每条带 `kind`，`totals.newcomers` 数其中 `newcomer` 的个数（全量，不受 20 条截断影响）：
+
+| `first_seen_at` | `kind` | 含义 |
+|---|---|---|
+| 日期前缀 `>= since` | `newcomer` | 窗口内才第一次进候选清单，「还没轮到它」 |
+| 早于 `since` | `stale` | 窗口之前就在清单里了，「一直没被读过」 |
+| 没有登记（`firstSeenAt: null`） | `newcomer` | 还没进过候选清单；老库升级上来的技能也落在这里 |
+
+三个细节：
+
+- **只比日期前缀**：`since`（`YYYY-MM-DD`）与 `first_seen_at`（UTC RFC3339）都是 UTC，取前 10 个字节做
+  字符串比较，不解析时间、不换算时区——「哪天」不该被运行时区影响。首见当天算窗口内。
+- **没有登记按 newcomer 算**：v17 之前就在库里的技能没有首见记录，把它们当成 stale 等于凭空断言
+  「它被跳过很久了」（那是猜测，不是观测）。判成 newcomer 只会在升级后多报几条「新来的」，
+  等它们下一次被提示词挑中、写进 `skill_registry` 之后就自然收敛。**这是一次性的、方向已知的偏差**，
+  写在这里而不是藏起来。
+- **`first_seen_at` 永不更新**：只在没有行时写入，之后每次装配只刷新 `last_seen_at`。否则「首见」
+  会跟着最后一次装配走，`stale` 永远判不出来。
 
 三个计数的**精确触发点**（都由程序写，见下「为什么没有写入口」）：
 

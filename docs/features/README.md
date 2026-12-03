@@ -41,7 +41,7 @@ Web 版已经把「对话 + 工具 + 上下文 + 记忆 + 会话 + wasm 插件�
 
 | M10 模型与能力（Q） | ✅ 已完成（`v0.10.0-q`） | 模型模态（`ModelSpec.modality` 8 种 + 关键词猜测）、`/models` 模型管理页（按模态筛选/搜索/拉取/设为默认）、`AppSettings.capabilities` 六槽位能力绑定与设置页「能力模型」、`ProviderKind::jev` 决策适配器（`POST {base}/decisions`）、`decision_ask` 工具（noul/choice/score/text 四题型）；smoke 168 项 |
 
-`SCHEMA_VERSION` 当前为 15（v1 基线 + B/C/E/F + v6 `memory_entries.content_key` + v7 放宽 `sync_conflicts` + v8 `plugin_grants` + v9 `approval_events` + v10 `plugin_logs` + v11 `plugin_stats_daily` + v12 `agent_presets` + v13 `agent_presets.skills` + v14 预设使用计数 `use_count`/`last_used_at` + v15 `page_action_tokens`）；新里程碑继续按顺序占号，不重排已发布条目。
+`SCHEMA_VERSION` 当前为 17（v1 基线 + B/C/E/F + v6 `memory_entries.content_key` + v7 放宽 `sync_conflicts` + v8 `plugin_grants` + v9 `approval_events` + v10 `plugin_logs` + v11 `plugin_stats_daily` + v12 `agent_presets` + v13 `agent_presets.skills` + v14 预设使用计数 `use_count`/`last_used_at` + v15 `page_action_tokens` + v16 `skill_usage_daily` + v17 `skill_registry`）；新里程碑继续按顺序占号，不重排已发布条目。
 
 ## 里程碑
 
@@ -214,6 +214,7 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M83 | 0.76.0 | `v0.76.0-m53` | 页面动作令牌**落库**（迁移 v15 `page_action_tokens`，120 秒 TTL 跨重启仍可确认，裁决走 CAS；不存在 400 / 已裁决或过期 410）+ release 崩溃栈偏移（`/proc/self/maps` 折 `lumen+0x…`、附 `addr2line` 一行；抓栈改 `{:#}`，因为默认 `Display` 在 strip 后每帧只吐 `<unknown>`） |
 | M84 | 0.77.0 | `v0.77.0-n54` | **候选技能（draft）**：模型用 `skill_draft` 提、人才能采纳（页面或 `POST /api/skills/drafts/{name}/promote`），没有 promote 工具；宏观上把「自我管理」切成「模型能提、人能验收」两半；`skill_search` 与 `lumen skill` CLI 一并进 |
 | M85 | 0.78.0 | `v0.78.0-o55` | 候选按**多久没动**分档（`fresh`/`stale` 7 天/`sleeping` 30 天，按 `updatedAt` 而不是提议时间）+ 批量清理（先 dryRun 再确认，只由人触发）；`lumen skill drafts`；`scripts/verify-windows.ps1` 真机校验 16 项 |
+| M89 | 0.82.0 | `v0.82.0-s59` | **技能复盘分清新旧**：迁移 v17 `skill_registry(skill, first_seen_at, last_seen_at)`（upsert 只更新 `last_seen_at`，首见永不改写）+ `Store::touch_skill_seen`，唯一写入点是提示词装配（与 `Picked` 同批）；`skill_usage` 行加 `firstSeenAt`、`gaps[].kind`（`newcomer`/`stale`，窗口边界只比日期前缀）、`totals.newcomers`（全量、不受 20 条截断）；`/skills` 复盘条分两组、每组最多 3 个 chip |
 | M88 | 0.81.0 | `v0.81.0-r58` | **技能复盘**：`SkillUsageRow.unread = max(picked − read, 0)` + `gaps[]`（只含 `unread > 0`，`gap` 降序同分名字升序，最多 20 条）+ `totals.gaps`（全量，不受截断）；`gaps` 从已聚合的 `items` 现算，不新增 SQL/列；`/skills` 页复盘条「最近 7 天：N 个技能被挑中却没读过」+ 名字 chip（点击选中该技能） |
 | M87 | 0.80.0 | `v0.80.0-q57` | **技能使用台账**：迁移 v16 `skill_usage_daily`（UTC 天 × 技能，`picked`/`searched`/`read` 三列 + `last_at`，`ON CONFLICT DO UPDATE` 累加）；三个写入点都在程序里（提示词挑中、检索命中、`skill_read` 成功），**没有 HTTP 写入口**；`GET /api/skills/usage?days=7`、`lumen skill usage`、`/skills` 页每行「7 天：挑中 X · 检索 Y · 读 Z / 没被用上」 |
 | M86 | 0.79.0 | `v0.79.0-p56` | 技能检索换成**倒排索引**（`crates/lumen-store/src/skill_index.rs`：CJK 单字+双字切词、`len+mtime` 指纹增量刷新、字段命中 ×3、稀有词 ×2）；工具短查询 AND、提示词按本轮话题挑 12 个；`GET /api/skills/search` 与 `/api/skills/index`；`/skills` 页检索面板 |

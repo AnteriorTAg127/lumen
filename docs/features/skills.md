@@ -210,7 +210,7 @@ HTTP 层（`GET /api/skills/usage?days=7`）只是把它原样透出，并负责
 
 ### 复盘：被挑中却没读过
 
-三列里只有一段是「有损」的：技能被挑进了这一轮的候选清单（`picked`），模型却没去取正文（`read`）。这不是错误，但它是最值得每周看一眼的信号——**放进了清单却没人翻开**，说明挑人的规则在往 `<runtime_state>` 里塞模型不需要的东西，或者技能的名字/说明写得让人提不起兴趣。所以窗口里每行多一个派生列 `unread = max(picked − read, 0)`，摘要里再多一份 `gaps`（`{skill, picked, read, gap}`，只留 `gap > 0`，按 `gap` 降序、同分按名字升序），CLI 的人读表格末尾也多一列「未读」和一行复盘摘要。
+三列里只有一段是「有损」的：技能被挑进了这一轮的候选清单（`picked`），模型却没去取正文（`read`）。这不是错误，但它是最值得每周看一眼的信号——**放进了清单却没人翻开**，说明挑人的规则在往 `<runtime_state>` 里塞模型不需要的东西，或者技能的名字/说明写得让人提不起兴趣。所以窗口里每行多一个派生列 `unread = max(picked − read, 0)`，摘要里再多一份 `gaps`（`{skill, picked, read, gap, kind}`，只留 `gap > 0`，按 `gap` 降序、同分按名字升序），CLI 的人读表格末尾也多一列「未读」和一行复盘摘要（`kind` 见下一节）。
 
 几处取舍值得写下来：
 
@@ -218,6 +218,67 @@ HTTP 层（`GET /api/skills/usage?days=7`）只是把它原样透出，并负责
 - **为什么不再加一列**：`unread` 完全能由同一行的 `picked/read` 现算。入库就变成「同一事实存两遍」——写入点要维护、库被直改（测试造数、手工修数）时列会和主键数据打架，而这张表的口径本来就只有一条 SQL（`WHERE day >= since` + `GROUP BY skill`）。现算的代价是每次读窗口一次 O(n) 过滤，n ≤ 365 × 技能数，可以忽略。`gaps` 同理：从已聚合的 `items` 里算，不另写 SQL，复盘和主表永远同一批数字。
 - **为什么数组上限 20、`totals.gaps` 却不设上限**：数组回答「先修哪几个」，一屏放不下就是没人读的报表；`totals.gaps` 回答「一共有几个技能被冷落」，是健康度指标，如果它跟着数组一起截断，21 个和 200 个在仪表盘上看起来一样。所以先数全量、再 `truncate(20)`。
 - **`read > picked` 怎么办**：理论上不该出现（读之前必然先被挑中或被检索到），但库能被直接改。这时 `unread` 压成 `0` 而不是负数：负数不但没法渲染，还会去抵掉别的技能的真实缺口，把「一共几个技能被冷落」算小。这一列是给人看的信号，不是账本。
+
+### 首见时间与新旧判定
+
+「挑中 3 次、读 0 次」有两种完全不同的解释，而台账本身回答不了：
+
+- 这个技能是这几天才进库的——12 个槽位还没轮到它，等就是了；
+- 它一直在清单里，模型每次都绕开——说明说明写坏了，或者它根本不该在这。
+
+区别只在「第一次被看见」是什么时候。所以 v17 新增一张 `skill_registry`：
+
+```sql
+CREATE TABLE skill_registry(
+  skill TEXT PRIMARY KEY,
+  first_seen_at TEXT NOT NULL,   -- 只写一次，之后永不更新
+  last_seen_at  TEXT NOT NULL    -- 每次装配刷新
+);
+CREATE INDEX IF NOT EXISTS idx_skill_registry_first ON skill_registry(first_seen_at);
+```
+
+写入只有一个点：`render_skills` 里挑完 12 个技能之后，与 `bump_skill_usage(Picked)` **同一批名字**调
+`Store::touch_skill_seen`。upsert 的形状决定了语义：
+
+```sql
+INSERT INTO skill_registry(skill, first_seen_at, last_seen_at)
+VALUES (?1, ?2, ?2)
+ON CONFLICT(skill) DO UPDATE SET last_seen_at = excluded.last_seen_at
+```
+
+三个取舍：
+
+- **为什么首见记在提示词装配，而不是搜索**：`skill_search` 的频次高得多，但「被搜到」不等于「进过候选
+  清单」——搜到却没读的技能可能一次都没被模型看见。把首见挂在文件系统遍历（`skill_list`）上更糟：
+  那是「存在」，不是「被看见」。装配是唯一一次「这些名字真的进了这一轮上下文」的时刻，也是唯一
+  不会把首见提前的地方。
+- **为什么 `first_seen_at` 永不更新**：如果每次装配都刷新它，首见就等于「最后一次被挑中」，
+  `stale` 永远判不出来——所有缺口都会显得是新的。只写一次，才有「从哪天起它就在这儿」。
+- **为什么没登记按 newcomer 算**：v17 之前就在库里的技能没有首见记录。把它们当 `stale` 等于凭空断言
+  「它被跳过很久了」，那是猜测；判成 `newcomer` 只会让升级后的第一个窗口多报几条「新来的」，
+  它们下一次被装配挑中、写进 `skill_registry` 之后就自然收敛。**这是一次性的、方向已知的偏差**
+  （偏保守：宁可多报新的，也不误伤老的），用户会看到一次，之后消失。
+
+判定口径（`Store::skill_usage` 里 `kind_of`）：
+
+| `first_seen_at` | `kind` |
+| --- | --- |
+| 日期前缀 `>= since` | `newcomer` |
+| 早于 `since` | `stale` |
+| 没有登记（`null`） | `newcomer` |
+
+只比 `YYYY-MM-DD` 前缀（两侧都是 UTC，取前 10 字节做字符串比较），不解析时间、不换算时区：
+「哪天」不该被运行时区影响。首见当天算窗口内。`totals.newcomers` 数全部 `kind == "newcomer"` 的缺口，
+和 `totals.gaps` 一样在 `truncate(20)` **之前**统计，所以它可以大于 `gaps` 数组里能看到的条数。
+
+CLI（`lumen skill usage`）的人读摘要因此分两段，每段最多列 3 个：
+
+```
+新来的 2 个（窗口内才出现，还没轮到）：fresh-a(1)、fresh-b(1)
+一直被跳过的 1 个：old-skill(3)
+```
+
+没有缺口时仍是原来那句「没有被挑中却没读过的技能」；全量数字看 `--json`。
 
 ## 缓存友好
 

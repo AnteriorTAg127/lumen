@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.81.0-r58`，`cargo test --workspace` 951 passed、smoke 560 项、e2e 662 项（53 页），
+版本基线：`v0.82.0-s59`，`cargo test --workspace` 962 passed、smoke 563 项、e2e 664 项（54 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -936,4 +936,26 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 1. `picked` 与 `read` 只回答「有没有」，不回答「为什么」——模型是因为摘要够用才不读，还是因为清单没吸引力，得靠人读对话；
 2. 复盘条只按窗口总量，不区分技能是「新加的还没被用过」还是「老技能被冷落」——后者才是真要改的，需要按技能的创建时间做对照（下一步）；
 3. `gaps` 上限 20 仍在 `skills.md` 里写着「先修哪几个」，没有做「按类型/目录分组」的归因；
+4. Windows 真机仍未跑。
+
+## 五十五、0.82.0 的复核：复盘条要能分清「新的还没轮到」和「老的被跳过」
+
+上一版留的第 2 条是这版的全部内容：`picked` 与 `read` 只回答「有没有」，不回答「是不是该急了」。一条 3 天前才加进来、还没被读过的技能，和一条存在三个月、每次都被跳过只读摘要的技能，在 0.81.0 的复盘条里长得一模一样。
+
+**做法**
+
+1. 迁移 v17 建 `skill_registry(skill, first_seen_at, last_seen_at)`；`Store::touch_skill_seen` 的 upsert **只更新 `last_seen_at`**，`first_seen_at` 永不改写——否则首见会退化成「最后一次被挑中」，`stale` 永远判不出来；
+2. 唯一的写入点是**提示词装配**（`crates/lumen-agent/src/prompt.rs:478` 与 `bump_skill_usage(Picked)` 同批）。写在 `skill_search` 会把首见提前到「第一次被搜到」，写在 `skill_list` 则是「存在」而不是「被看见」；
+3. `gaps[].kind` 取 `newcomer`（首见在窗口内、或从没登记过）/ `stale`（窗口之前就在）；`totals.newcomers` 与 `totals.gaps` 一样是**截断前**的全量；
+4. `/skills` 复盘条分两组，各最多 3 个 chip，两组都空则整块不渲染；组标题里的数字用全量。
+
+**为什么「没登记算 newcomer」**：v17 之前就在库里的技能没有首见记录，判 stale 是凭空断言「它被跳过很久」（猜测），判 newcomer 只会让升级后第一个窗口多报几条「新来的」，它们下次被装配挑中写入登记后自然收敛。方向已知、一次性，比误伤老技能好。
+
+**数字**：`cargo test --workspace` **962 passed**（951 → +11：API 6、store 2、CLI 3）、release smoke **563/563**（+3，另把 6 键/单段断言改成 7 键与两段式）、release e2e **664/664 @ 54 组**、openapi 242 ops / 197 paths（没加路由，只补 schema）、clippy（含 `--all-targets`）/fmt/tsc/build 全绿；release 48,227,000 B；7787 = 0.82.0（`/api/skills/usage?days=7` → `{"days":7,"gaps":[],"items":[],"since":"2026-11-27","totals":{"gaps":0,"newcomers":0,"picked":0,"read":0,"searched":0,"skills":0}}`）。
+
+**这版没解决的**
+
+1. 首见是「第一次进上下文」，不是文件创建时间：从没被挑中的技能永远没有首见，会一直算 newcomer（要真按创建时间，得在 `skill_list` 落盘时也记一次，代价是「存在」被当成「被看见」）；
+2. `stale` 只说明「存在够久且没读」，不说明「为什么没读」——摘要写得差、名字不像有用、还是话题太窄，仍要人看对话；
+3. 窗口固定 7 天，没有按技能活跃度自适应；
 4. Windows 真机仍未跑。
