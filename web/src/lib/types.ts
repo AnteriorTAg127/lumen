@@ -1605,6 +1605,15 @@ export interface SkillSummary {
    * 旧后端没有该字段，统一按 `false` 处理。
    */
   thinDescription?: boolean;
+  /**
+   * 描述的字符数（0.88.0 后端起下发）：`description` **trim 后**按字符（码点）数，
+   * 与 [`SkillSummary.thinDescription`] 由后端同一次 trim 得出，不会出现「12 字但太短」的矛盾。
+   *
+   * 这是**磁盘上那份 SKILL.md** 的数，不是编辑器里的实时草稿——用户还在打字时后端没有结论，
+   * 所以 `SkillEditor` 自己数（见那里的 `descChars` / `descContentChars`），口径与这里对齐。
+   * 旧后端没有该字段，按 `undefined` 处理。
+   */
+  descriptionChars?: number;
 }
 /** `GET /api/skills` 的返回；`root` 是技能库所在目录。 */
 export interface SkillListResult { items: SkillSummary[]; root: string }
@@ -1830,6 +1839,8 @@ export interface SkillDraftSummary {
    * 候选采纳后会变成技能，所以两处判据必须一致，不能各算一遍。旧后端没有该字段，按 `false` 处理。
    */
   thinDescription?: boolean;
+  /** 与 [`SkillSummary.descriptionChars`] 同口径（`trim` 后按字符数）；旧后端按 `undefined` 处理。 */
+  descriptionChars?: number;
 }
 
 /**

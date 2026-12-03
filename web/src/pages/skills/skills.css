@@ -340,6 +340,22 @@
 .skills-invalid { color: var(--danger); font-size: 10.5px; line-height: 1.5; }
 .skills-caution { color: var(--accent-third); font-size: 10.5px; line-height: 1.5; }
 
+/* 描述实时字数（0.88.0）：紧贴输入框的一行小字。等宽字体让数字本身不带着后面那句
+   「再写 N 个字」左右抖；`> span` 是为了压过上面 `.skills-field > span` 的字段标题样式。 */
+.skills-field > span.skill-desc-count {
+  display: block; min-width: 0; color: var(--dim);
+  font: 10.5px/1.5 var(--mono); font-weight: 500;
+  white-space: normal; overflow-wrap: anywhere;
+}
+/* 不到 12 字：换成 `--warn`（与清单里「描述太短」那行同一个警示别名，不新造色板）。 */
+.skills-field > span.skill-desc-count[data-skill-desc-thin='true'] { color: var(--warn, #d08a3a); }
+
+/* 保存按钮旁的一句话：偏短 / 空描述共用这个槽位；窄屏靠 `.skills-actions` 的 flex-wrap 折行。 */
+.skill-desc-warn {
+  min-width: 0; color: var(--warn, #d08a3a);
+  font-size: 11px; line-height: 1.5; overflow-wrap: anywhere;
+}
+
 .skills-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 12px; border-top: 1px solid var(--soft-line); }
 .skills-actions-hint { margin-right: auto; color: var(--dim); font-size: 11.5px; }
 .skills-actions-hint.is-bad { color: var(--danger); }
@@ -608,6 +624,9 @@
   .skills-item-thin { max-width: 100%; }
   /* 顶栏统计：窄屏只多占一行，不 nowrap、不把左栏撑宽（`anywhere` 兜住没有空格的长串）。 */
   .skills-thin-summary { max-width: 100%; font-size: 10px; white-space: normal; overflow-wrap: anywhere; }
+  /* 描述字数与保存前的警告：允许折行、不横向溢出；警告独占一行，别和按钮挤在同一行里断字。 */
+  .skills-field > span.skill-desc-count { white-space: normal; overflow-wrap: anywhere; }
+  .skill-desc-warn { flex: 1 1 100%; }
 }
 
 /* ---------------------------------------------------------------- 弹窗与提示 */

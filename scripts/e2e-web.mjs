@@ -1211,6 +1211,212 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     })()`,
   },
   {
+    // 0.88.0：编辑器描述字数（实时计数 + 保存前的「偏短 / 空」提示）。
+    //
+    // 为什么单独开一组、而不是塞进上面的 `skills` 组：那组是「首屏快照」——假设右栏停在被播种的
+    // 已有技能上，改一处就会牵动它的 8 条断言；而计数必须真的打字才能验证（受控输入只吃
+    // `Input.insertText`，`expression` 里没有 CDP），交互只能放 `after`。单独一组还能用
+    // `--only skills-editor-desc` 单独跑，改字数显示时不必等整趟四十多组。
+    //
+    // 这组全程待在「新建技能」草稿态：计数是纯前端草稿状态，不落盘（没有 PUT /api/skills），
+    // 所以不需要播种；收尾只防御性删掉一个「万一上一趟被打断留下」的同名技能，并回读清单确认
+    // 没有 `e2e-desc-*` 残留。末尾把描述改回 5 个汉字，让本组截图（1440×1000）正好是
+    // 「输入 5 字」这个状态。
+    key: 'skills-editor-desc',
+    path: '/skills',
+    title: '技能编辑器 · 描述字数（实时计数 / 偏短 / 空）',
+    timeout: 25000,
+    before: async ({ base }) => {
+      // 上一趟若在「保存」之后被打断，可能留下这个测试名：先清掉，收尾断言才不会被历史数据打红。
+      try { await fetch(`${base}/api/skills/e2e-desc-editor`, { method: 'DELETE' }); } catch { /* 本来就没有 */ }
+      return { base, ok: true };
+    },
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : String(detail) });
+      const input = document.querySelector('[data-skill-desc-input]');
+      const counts = [...document.querySelectorAll('[data-skill-desc-count]')];
+      const node = counts[0];
+      const countText = node ? (node.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+      const chars = input ? Array.from(input.value).length : -1;
+      const warn = document.querySelector('[data-skill-desc-warn]');
+      add('编辑器里有描述输入框 [data-skill-desc-input]', !!input);
+      // 首屏自动选中了播种技能（e2e-demo），右栏就是编辑态：计数该在，且全页只有这一处。
+      add('编辑态只有一个描述计数（列表行 / 只读浮层都没有）', counts.length === 1, counts.length + ' 个');
+      add('计数紧跟在描述输入框之后', !!input && !!node
+        && !!(input.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING));
+      add('计数长在编辑器里，不在清单行里', !!node && !!node.closest('.skills-editor')
+        && !document.querySelector('.skills-items [data-skill-desc-count]'));
+      add('文案是「N / 12 字 · 再写 M 个字…」（N = 输入框的码点数）',
+        !!node && countText.startsWith(chars + ' / 12 字 · 再写 '), '文案=' + countText + ' · 码点=' + chars);
+      add('首屏那条描述不够 12 字：data-skill-desc-thin="true" 且带「模型就更容易判断」',
+        !!node && node.getAttribute('data-skill-desc-thin') === 'true'
+        && countText.includes('模型就更容易判断何时该用'), node ? node.getAttribute('data-skill-desc-thin') : '缺节点');
+      add('保存按钮旁有「描述偏短」提示，且就在 .skills-actions 里',
+        !!warn && (warn.textContent || '').includes('描述偏短，保存后模型仍难判断')
+        && !!warn.closest('.skills-actions'));
+      return { checks };
+    })()`,
+    after: async ({ cdp, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined || detail === null ? '' : String(detail) });
+      const base = (seed && seed.base) || '';
+
+      // 计数是 React 状态派生出来的：打字后要等它跟上，别在两次 render 之间读 DOM。
+      const snapshot = () => evaluate(cdp, `(() => {
+        const input = document.querySelector('[data-skill-desc-input]');
+        const count = document.querySelector('[data-skill-desc-count]');
+        const warn = document.querySelector('[data-skill-desc-warn]');
+        const heading = document.querySelector('.skills-editor h2');
+        return {
+          heading: heading ? (heading.textContent || '').trim() : '',
+          value: input ? input.value : null,
+          chars: input ? Array.from(input.value).length : -1,
+          units: input ? input.value.length : -1,
+          count: count ? (count.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          thin: count ? count.getAttribute('data-skill-desc-thin') : null,
+          warn: warn ? (warn.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          warnKind: warn ? warn.getAttribute('data-skill-desc-warn-kind') : null,
+          warns: document.querySelectorAll('[data-skill-desc-warn]').length,
+        };
+      })()`);
+      const waitCount = async (predicate, timeout = 7000) => {
+        const deadline = Date.now() + timeout;
+        let snap = await snapshot();
+        while (Date.now() < deadline && !predicate(snap)) { await sleep(120); snap = await snapshot(); }
+        return snap;
+      };
+      // 像用户一样改描述框：聚焦 → 全选 → 退格 → 插入文本（受控组件不吃直接写 value）。
+      const pressKey = async (key, code, virtualKeyCode) => {
+        const payload = { key, code, windowsVirtualKeyCode: virtualKeyCode, nativeVirtualKeyCode: virtualKeyCode };
+        await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...payload });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...payload });
+      };
+      const typeDesc = async text => {
+        const focused = await evaluate(cdp, `(() => {
+          const input = document.querySelector('[data-skill-desc-input]');
+          if (!input) return false;
+          input.focus();
+          input.select();
+          return document.activeElement === input;
+        })()`);
+        if (!focused) return false;
+        await pressKey('Backspace', 'Backspace', 8);
+        if (text) await cdp.send('Input.insertText', { text });
+        return true;
+      };
+
+      const spot = await clickWithScript(cdp, `
+        const button = [...document.querySelectorAll('button')].find(node => (node.textContent || '').includes('新建技能'));
+        if (!button) return { missing: '找不到「新建技能」按钮' };
+        button.scrollIntoView({ block: 'center' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('点「新建技能」进入草稿态', spot.ok, spot.ok ? '' : spot.detail);
+      if (!spot.ok) return checks;
+
+      const blank = await waitCount(snap => snap.heading === '新建技能' && snap.value === '');
+      add('新建态：标题是「新建技能」、描述框为空', blank.heading === '新建技能' && blank.value === '',
+        'heading=' + blank.heading + ' · value=' + JSON.stringify(blank.value));
+      add('空描述：计数显示「0 / 12 字」', blank.count.startsWith('0 / 12 字'), blank.count);
+      add('空描述：data-skill-desc-thin="true"', blank.thin === 'true', blank.thin);
+      add('空描述：保存旁提示是「描述不能为空」', blank.warn === '描述不能为空' && blank.warnKind === 'empty' && blank.warns === 1,
+        blank.warn + ' · kind=' + blank.warnKind + ' · ' + blank.warns + ' 处');
+
+      add('描述框可以聚焦并输入', await typeDesc('一二三四五'));
+      const five = await waitCount(snap => snap.chars === 5);
+      add('输入 5 个汉字：计数含「5 / 12 字」', five.count.includes('5 / 12 字'), five.count);
+      add('输入 5 个汉字：data-skill-desc-thin="true"', five.thin === 'true', five.thin);
+      add('输入 5 个汉字：警告是「描述偏短，保存后模型仍难判断」（只有一处）',
+        five.warn === '描述偏短，保存后模型仍难判断' && five.warnKind === 'thin' && five.warns === 1,
+        five.warn + ' · ' + five.warns + ' 处');
+      add('输入 5 个汉字：仍写着「再写 7 个字」（12 - 5）', five.count.includes('再写 7 个字'), five.count);
+
+      // 码点口径：3 个 emoji 在 UTF-16 里是 6 个 code unit，界面上必须是 3 字。
+      await typeDesc('😀😀😀');
+      const emoji = await waitCount(snap => snap.chars === 3 && snap.units === 6);
+      add('按码点数：3 个 emoji =「3 / 12 字」（value.length 会是 6）',
+        emoji.chars === 3 && emoji.units === 6 && emoji.count.includes('3 / 12 字'),
+        '码点=' + emoji.chars + ' · value.length=' + emoji.units + ' · ' + emoji.count);
+
+      await typeDesc('一二三四五六七八九十一二三');
+      const thirteen = await waitCount(snap => snap.chars === 13);
+      add('输入 13 个汉字：文案变成「13 字」', thirteen.count === '13 字', thirteen.count);
+      add('输入 13 个汉字：data-skill-desc-thin="false"', thirteen.thin === 'false', thirteen.thin);
+      add('输入 13 个汉字：警告消失', thirteen.warns === 0 && thirteen.warn === '', thirteen.warns + ' 处 · ' + JSON.stringify(thirteen.warn));
+
+      await typeDesc('');
+      const cleared = await waitCount(snap => snap.chars === 0);
+      add('清空：计数回到「0 / 12 字」', cleared.count.startsWith('0 / 12 字'), cleared.count);
+      add('清空：警告回到「描述不能为空」', cleared.warn === '描述不能为空' && cleared.warnKind === 'empty', cleared.warn);
+
+      await typeDesc('一二三四五六七八九十一');
+      const eleven = await waitCount(snap => snap.chars === 11);
+      add('11 个汉字（正好差 1）：仍是 thin', eleven.thin === 'true', eleven.thin);
+      add('11 个汉字：计数含「11 / 12 字 · 再写 1 个字」', eleven.count.includes('11 / 12 字 · 再写 1 个字'), eleven.count);
+
+      // 不对称口径的护栏：显示不 trim（尾随空格照样进数字），判定 trim（空格不凑字数）。
+      await typeDesc('一二三四五六七八九十一 ');
+      const spaced = await waitCount(snap => snap.chars === 12);
+      add('11 字 + 1 个尾随空格：数字走到「12 / 12 字」，但仍 thin、警告还在',
+        spaced.count.includes('12 / 12 字') && spaced.thin === 'true' && spaced.warn !== '',
+        spaced.count + ' · thin=' + spaced.thin + ' · 警告=' + JSON.stringify(spaced.warn));
+
+      // 回到 5 个汉字收尾：本组截图（1440×1000）就是「输入 5 字」的状态。
+      await typeDesc('一二三四五');
+      const back = await waitCount(snap => snap.chars === 5);
+      add('改回 5 个汉字：计数与警告都回到 5 字那一档',
+        back.count.includes('5 / 12 字') && back.thin === 'true' && back.warn.startsWith('描述偏短'),
+        back.count + ' · thin=' + back.thin);
+
+      // ≤720px：计数与「偏短」警告都只许折行，不许横向溢出（`.skill-desc-warn` 独占一行）。
+      // 视口压到 700 再量 scrollWidth，比看截图靠谱；量完恢复 1440×1000，让本组截图仍是默认版式。
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 700, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await sleep(400);
+      const narrow = await evaluate(cdp, `(() => {
+        const node = document.querySelector('[data-skill-desc-count]');
+        const warn = document.querySelector('[data-skill-desc-warn]');
+        const field = node ? node.closest('.skills-field') : null;
+        const actions = warn ? warn.closest('.skills-actions') : null;
+        return {
+          count: node ? { overflow: node.scrollWidth - node.clientWidth, lines: Math.round(node.getBoundingClientRect().height) } : null,
+          warn: warn ? { overflow: warn.scrollWidth - warn.clientWidth, width: Math.round(warn.getBoundingClientRect().width) } : null,
+          field: field ? field.scrollWidth - field.clientWidth : -1,
+          actions: actions ? actions.scrollWidth - actions.clientWidth : -1,
+          actionsWidth: actions ? Math.round(actions.clientWidth) : -1,
+          page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          text: node ? (node.textContent || '').trim() : '',
+        };
+      })()`);
+      add('≤720px：计数 / 警告 / 字段都不横向溢出，页面也不出横向滚动条',
+        !!narrow.count && narrow.count.overflow <= 0 && !!narrow.warn && narrow.warn.overflow <= 0
+        && narrow.field <= 0 && narrow.actions <= 0 && narrow.page <= 0,
+        JSON.stringify(narrow));
+      add('≤720px：警告独占一行（宽度铺满操作栏，不和按钮挤）',
+        !!narrow.warn && narrow.actionsWidth > 0 && Math.abs(narrow.warn.width - narrow.actionsWidth) <= 2,
+        JSON.stringify({ warnWidth: narrow.warn && narrow.warn.width, actionsWidth: narrow.actionsWidth }));
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await sleep(300);
+      const restored = await waitCount(snap => snap.chars === 5 && snap.thin === 'true');
+      add('恢复 1440×1000 后计数仍是「5 / 12 字」（截图即此状态）', restored.count.includes('5 / 12 字'), restored.count);
+
+      // 这组没有保存任何东西（纯草稿态 UI）：只防御性清掉同名残留并回读清单。
+      try { await fetch(`${base}/api/skills/e2e-desc-editor`, { method: 'DELETE' }); } catch { /* 本来就没有 */ }
+      try {
+        const list = await (await fetch(`${base}/api/skills`)).json();
+        const stray = (list.items || []).map(item => item.name).filter(name => String(name).startsWith('e2e-desc-'));
+        add('收尾：技能清单里没有 e2e-desc-* 残留', stray.length === 0, stray.join(' / ') || '（无）');
+      } catch (error) {
+        add('收尾：技能清单里没有 e2e-desc-* 残留', false, String(error));
+      }
+      return checks;
+    },
+  },
+  {
     // 候选技能：模型提、人裁决。播种两件事——一条同名技能（逼出 409 覆盖确认）和两条候选
     // （一条采纳、一条丢弃），跑完在 after 里把技能和残留候选都清掉。
     key: 'skills-drafts',

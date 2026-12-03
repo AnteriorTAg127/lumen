@@ -24,6 +24,15 @@ export interface SkillEditorProps {
   onDelete: () => void;
 }
 
+/**
+ * 描述「够不够长」的门槛：与后端 `THIN_DESCRIPTION_CHARS` 同一个数（`description` trim 后 < 12 字符即偏短）。
+ *
+ * 为什么在编辑器里重算一遍而不是读 `SkillSummary.thinDescription`：那个布尔说的是**磁盘上**那份
+ * SKILL.md，用户还在打字时没有后端结论可用。门槛值只能是 12，两边对不齐就会「编辑器说够长、保存后
+ * 清单说太短」，所以这个数写死在这里并注明来源，不引第三方常量。
+ */
+const DESC_THIN_CHARS = 12;
+
 export function SkillEditor({ mode, detail, seed, existingNames, toggling, notify, onSaved, onToggle, onDelete }: SkillEditorProps): JSX.Element {
   const initial = seed ?? (detail ? toDraft(detail) : EMPTY_DRAFT);
   const [baseline, setBaseline] = useState<SkillDraft>(initial);
@@ -41,6 +50,23 @@ export function SkillEditor({ mode, detail, seed, existingNames, toggling, notif
   const collision = mode === 'new' && !nameError && existingNames.includes(draft.name.trim());
   const enabled = mode === 'existing' ? detail?.summary.enabled ?? true : true;
   const warnings = detail?.summary.warnings ?? [];
+
+  // 描述计数：两个数故意不同口径，别「顺手统一」——
+  //  · 显示的数字按 `Array.from(...)` 数**码点**（`value.length` 会把 emoji / 代理对算成 2），
+  //    且**不 trim**：屏幕上有一个空格，数字里就得有一个字，否则删字/打空格时数字纹丝不动，看着像卡住了；
+  //  · 是否偏短按 `trim()` 之后的码点数判：后端的判据就是 trim 后 < 12，尾随空格不算内容，
+  //    否则用户随手补个空格就会把「描述偏短」警告闪没（保存后照样被清单打回太短）。
+  // 为什么不一致：正在打字的空格不算内容（判定走 trim），但也不该让光标下的数字闪（显示不走 trim）——
+  // 两者各让一步，代价是「3 个空格」会显示 `3 / 12 字 · 再写 12 个字`：屏幕上确实有 3 个字符，
+  // 内容确实是 0 个，两句话都是真的。
+  const descChars = Array.from(draft.description).length;
+  const descContentChars = Array.from(draft.description.trim()).length;
+  const descThin = descContentChars < DESC_THIN_CHARS;
+  /** 只剩空格也算空：后端空描述的判据同样是 trim 后为空，这里跟着它走。 */
+  const descEmpty = descContentChars === 0;
+  const descCountText = descThin
+    ? `${descChars} / ${DESC_THIN_CHARS} 字 · 再写 ${DESC_THIN_CHARS - descContentChars} 个字，模型就更容易判断何时该用`
+    : `${descChars} 字`;
 
   const patch = (part: Partial<SkillDraft>) => setDraft(current => ({ ...current, ...part }));
 
@@ -140,8 +166,13 @@ export function SkillEditor({ mode, detail, seed, existingNames, toggling, notif
         </div>}
         <label className="skills-field">
           <span>描述 <small>清单里显示的一行</small></span>
-          <input value={draft.description} placeholder="一句话说明这个技能做什么" maxLength={200}
+          <input value={draft.description} placeholder="一句话说明这个技能做什么" maxLength={200} data-skill-desc-input
             onChange={event => patch({ description: event.target.value })}/>
+          {/* 实时计数只在编辑态出现：它长在这个可编辑的 <label> 里，草稿「查看」浮层（只摊原文）
+              和清单行都不会渲染它，所以不必再加一个 readOnly 分支。 */}
+          <span className="skill-desc-count" data-skill-desc-count data-skill-desc-thin={descThin ? 'true' : 'false'}>
+            {descCountText}
+          </span>
           <small className="skills-hint">留空时由正文首行回落</small>
         </label>
       </div>
@@ -168,6 +199,15 @@ export function SkillEditor({ mode, detail, seed, existingNames, toggling, notif
 
     <div className="skills-actions">
       <span className={nameError || overLimit ? 'skills-actions-hint is-bad' : 'skills-actions-hint'}>{hint}</span>
+      {/* 保存按钮旁的一句话：空 → 直说没写；太短 → 说清「存得下但没用」。两者互斥，
+          共用 .skill-desc-warn / data-skill-desc-warn 一个槽位，免得同一个位置出现两句警告。
+          为什么空描述不禁用保存：`PUT /api/skills` 缺省 description 时会回落到正文首行
+          （见 docs/API.md 的说明），这里只提醒「按模型工具那条硬校验该填」，不挡人存盘。 */}
+      {descEmpty
+        ? <span className="skill-desc-warn" data-skill-desc-warn data-skill-desc-warn-kind="empty">描述不能为空</span>
+        : descThin
+          ? <span className="skill-desc-warn" data-skill-desc-warn data-skill-desc-warn-kind="thin">描述偏短，保存后模型仍难判断</span>
+          : null}
       <button type="button" className="skills-button" disabled={!dirty || saving} onClick={() => setDraft(baseline)}>
         <RotateCcw size={14} aria-hidden="true"/> 重置
       </button>
