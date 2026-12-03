@@ -576,6 +576,13 @@ pub fn routes() -> Vec<Route> {
         ("GET", "/api/skills/drafts", "skills", "候选技能列表", false),
         ("POST", "/api/skills/drafts", "skills", "写候选技能", false),
         (
+            "POST",
+            "/api/skills/drafts/purge",
+            "skills",
+            "批量清理沉睡候选（人的动作）",
+            false,
+        ),
+        (
             "GET",
             "/api/skills/drafts/{name}",
             "skills",
@@ -1470,8 +1477,53 @@ pub fn document() -> Value {
         if let Some(rest) = path.strip_prefix("/api/skills/drafts") {
             match (method, rest) {
                 ("GET", "") => {
+                    query_parameters.push(json!({
+                        "name": "bucket",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "type": "string",
+                            "enum": ["fresh", "stale", "sleeping"]
+                        },
+                        "description": "按沉睡分档过滤（大小写不敏感）：fresh = updatedAt 不到 7 天，\
+                            stale = 7–29 天，sleeping = 30 天及以上；缺省返回全部。\
+                            其它值 400（bucket 只能是 fresh / stale / sleeping）"
+                    }));
                     op["responses"]["200"] = json!({
-                        "description": "候选列表：{ count, items: [DraftSummary…] }；items 按 proposedAt 降序、同名升序"
+                        "description": "候选列表：{ count, items: [DraftSummary…] }；count 是过滤后的条数；\
+                            items 按 proposedAt 降序、同名升序"
+                    });
+                }
+                ("POST", "/purge") => {
+                    op["requestBody"] = json!({
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["olderThanDays"],
+                                    "properties": {
+                                        "olderThanDays": {
+                                            "type": "integer",
+                                            "minimum": 1,
+                                            "maximum": 3650,
+                                            "description": "按 updatedAt 的沉睡天数阈值（闭区间：>= 这个天数就命中）。\
+                                                缺失、非整数或越界一律 400"
+                                        },
+                                        "dryRun": {
+                                            "type": "boolean",
+                                            "default": false,
+                                            "description": "只算不删：matched/names 照常给，deleted 恒为 0"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    op["responses"]["200"] = json!({
+                        "description": "PurgeReport：{ matched, deleted, names }；names 按 updatedAt 升序（最久没动的在前），\
+                            最多 200 个；单个文件删失败不中断，deleted 只算真删掉的。\
+                            `/skills/drafts/purge` 是静态段，注册在 `/skills/drafts/{name}` 之前"
                     });
                 }
                 ("POST", "") => {
@@ -1509,7 +1561,7 @@ pub fn document() -> Value {
                         }
                     });
                     op["responses"]["200"] = json!({
-                        "description": "DraftSummary（name/description/proposedBy/proposedAt/sourceSession/bytes/updatedAt/warnings）；同名候选覆盖，同名真技能 409"
+                        "description": "DraftSummary（name/description/proposedBy/proposedAt/sourceSession/bytes/updatedAt/ageDays/bucket/warnings）；同名候选覆盖，同名真技能 409"
                     });
                     op["responses"]["409"] = json!({
                         "description": "同名技能已经存在：要改它用 PUT /api/skills/{name}（skill_write）"

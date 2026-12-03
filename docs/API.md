@@ -4265,8 +4265,9 @@ curl -sS http://127.0.0.1:7787/api/skills | jq '.items[] | {name, enabled, bytes
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/api/skills/drafts` | `{count, items: DraftSummary[]}`，按 `proposedAt` 降序、同名升序 |
+| GET | `/api/skills/drafts?bucket=` | `{count, items: DraftSummary[]}`，按 `proposedAt` 降序、同名升序；`bucket` 是过滤后的条数 |
 | POST | `/api/skills/drafts` | `{name, description?, body, sourceSession?, proposedBy?}` → `DraftSummary`；同名候选覆盖，同名真技能 409 |
+| POST | `/api/skills/drafts/purge` | `{olderThanDays, dryRun?}` → `PurgeReport`；批量清沉睡候选（只给人用） |
 | GET | `/api/skills/drafts/{name}` | `{ ...DraftSummary, body }`；名字非法 400、不存在 404 |
 | POST | `/api/skills/drafts/{name}/promote` | `{overwrite?: bool}` → `{skill: Skill, promoted: true}`；同名技能已存在且未带 `overwrite` 时 409 |
 | DELETE | `/api/skills/drafts/{name}` | `{deleted: true, name}`（丢弃候选） |
@@ -4279,29 +4280,55 @@ interface DraftSummary {
   proposedAt: string;      // UTC RFC3339（毫秒）
   sourceSession: string | null;
   bytes: number;
-  updatedAt: string;       // 文件 mtime
+  updatedAt: string;       // frontmatter 的 updated-at；缺失时回退文件 mtime
+  ageDays: number;         // 距今天数（由 updatedAt 算，向下取整，最小 0）
+  bucket: "fresh" | "stale" | "sleeping";  // ageDays < 7 / 7–29 / >= 30
   warnings: string[];
+}
+
+interface PurgeReport {
+  matched: number;   // 命中条数（dryRun 下也是这个数）
+  deleted: number;   // 真删掉的条数；dryRun 恒为 0，删失败的不计入
+  names: string[];   // 命中名单，按 updatedAt 升序（最久没动的在前），最多 200 个
 }
 ```
 
 候选文件的 frontmatter 是扁平 `key: value`：`name`、`description`、`proposed-by`、
-`proposed-at`、可选 `source-session`。采纳时 `promote_draft` 把 description 用候选的、
+`proposed-at`、`updated-at`、可选 `source-session`。`proposed-at` 记「谁什么时候提的」，
+`updated-at` 记「最后一次动过」——写入候选时会刷新，分档与清理都按它算。采纳时 `promote_draft` 把 description 用候选的、
 正文原样落成 `SKILL.md`，并把 `proposed-by` / `proposed-at` / `source-session` 写进
 技能 frontmatter 作溯源，然后删掉候选文件。
 
-**路由顺序**：drafts 的三组路由注册在 `/api/skills/{name}` 之前，否则 `{name}` 会把
-`drafts` 当成技能名。新增静态子路径时插在同一位置。
+**分档与清理**：
+
+- `GET /api/skills/drafts?bucket=fresh|stale|sleeping` 按「多久没动」过滤（大小写不敏感），
+  `count` 是过滤后的条数；缺省返回全部。其它值 → `400`（`bucket 只能是 fresh / stale / sleeping`）。
+- `POST /api/skills/drafts/purge` 一次清掉沉睡候选。`olderThanDays` 必填且必须是 `1–3650`
+  的整数（缺省、非数字、非整数、越界都 `400`，不会悄悄用默认值）；**闭区间**：`ageDays >= olderThanDays`
+  命中，所以 `30` 就是「30 天前及更久没动过」。按 `updatedAt` 算，不看 `proposedAt`。
+- `dryRun: true` 只算不删：`matched` / `names` 照常给，`deleted` 恒为 0。
+- 单个文件删失败不中断整批：`deleted` 只算真删掉的，剩下的留在盘上等下一次。
+
+**路由顺序**：drafts 的静态子路径（`drafts` 本身与 `drafts/purge`）注册在 `/api/skills/{name}`
+与 `/api/skills/drafts/{name}` 之前，否则 `{name}` 会把 `drafts` / `purge` 当成名字吃掉。
+新增静态子路径时插在同一位置。
 
 ```bash
 # 模型（或任何客户端）提候选
 curl -sS -X POST http://127.0.0.1:7787/api/skills/drafts \
   -H 'content-type: application/json' \
   -d '{"name":"release-notes","description":"按提交历史整理发版说明","body":"## 何时用\n准备发版时。","proposedBy":"session:s_demo"}'
-# 人看候选并采纳
-curl -sS http://127.0.0.1:7787/api/skills/drafts | jq '.items[] | {name, proposedBy}'
+# 人看候选并采纳（也可以只看沉睡的）
+curl -sS 'http://127.0.0.1:7787/api/skills/drafts?bucket=sleeping' | jq '.items[] | {name, ageDays}'
+# 先空跑看一眼要删什么，再真删
+curl -sS -X POST http://127.0.0.1:7787/api/skills/drafts/purge \
+  -H 'content-type: application/json' -d '{"olderThanDays":30,"dryRun":true}'
+curl -sS -X POST http://127.0.0.1:7787/api/skills/drafts/purge \
+  -H 'content-type: application/json' -d '{"olderThanDays":30}'
 curl -sS -X POST http://127.0.0.1:7787/api/skills/drafts/release-notes/promote \
   -H 'content-type: application/json' -d '{"overwrite":false}'
 ```
 
 错误口径：名字非法 → 400；候选超过 200 个或正文超 256 KiB → 400；候选不存在 → 404；
-同名真技能存在（写候选或采纳且不带 `overwrite`）→ 409，`code` 为 `conflict`。
+同名真技能存在（写候选或采纳且不带 `overwrite`）→ 409，`code` 为 `conflict`；
+`bucket` 不认识或 `olderThanDays` 不在 `1–3650` → 400。

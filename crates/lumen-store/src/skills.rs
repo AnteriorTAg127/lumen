@@ -440,6 +440,69 @@ const DRAFTS_DIR: &str = "skill-drafts";
 const DRAFT_EXT: &str = "md";
 /// 候选技能数量上限：候选是草稿，堆太多说明该清一清了。
 pub const MAX_DRAFTS: usize = 200;
+/// 候选沉到「陈旧」的阈值（天）：7 天没动过，就该有人看一眼。
+pub const STALE_AFTER_DAYS: i64 = 7;
+/// 候选沉到「沉睡」的阈值（天）：30 天没动过，基本是没人要的草稿。
+pub const SLEEPING_AFTER_DAYS: i64 = 30;
+
+/// 候选的沉睡分档：按 `updated-at` 距今天数划分。
+///
+/// 只看「多久没动」，不看提议时间：刚改过的草稿是活的，哪怕它是 40 天前提的；
+/// 反过来，提完就没再碰过的草稿 30 天后就该由人清理。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DraftBucket {
+    /// `age_days < 7`。
+    #[default]
+    Fresh,
+    /// `7 <= age_days < 30`。
+    Stale,
+    /// `age_days >= 30`。
+    Sleeping,
+}
+
+impl DraftBucket {
+    /// 按距今天数分档；边界是闭区间下界（第 7 天算陈旧、第 30 天算沉睡）。
+    pub fn of(age_days: i64) -> Self {
+        if age_days >= SLEEPING_AFTER_DAYS {
+            Self::Sleeping
+        } else if age_days >= STALE_AFTER_DAYS {
+            Self::Stale
+        } else {
+            Self::Fresh
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Stale => "stale",
+            Self::Sleeping => "sleeping",
+        }
+    }
+
+    /// 解析查询参数里的分档名；大小写不敏感，其余值一律 `None`。
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "fresh" => Some(Self::Fresh),
+            "stale" => Some(Self::Stale),
+            "sleeping" => Some(Self::Sleeping),
+            _ => None,
+        }
+    }
+}
+
+/// 一次批量清理的结果。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgeReport {
+    /// 命中条件的候选数（`names.len()`，`dry_run` 时也是这个数）。
+    pub matched: usize,
+    /// 真正删掉的个数；`dry_run` 恒为 0，单个删失败不计入。
+    pub deleted: usize,
+    /// 命中的候选名，按 `updated-at` 升序（最久没动的在前），最多 200 个。
+    pub names: Vec<String>,
+}
 
 /// 候选的来历：谁提的、从哪个会话提的。采纳权在人，这里只做记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -468,6 +531,10 @@ pub struct DraftSummary {
     pub source_session: Option<String>,
     pub bytes: u64,
     pub updated_at: String,
+    /// `updated_at` 距今天数（向下取整；解析不了或未来时间按 0）。
+    pub age_days: i64,
+    /// 按 `age_days` 算出来的沉睡分档。
+    pub bucket: DraftBucket,
     pub warnings: Vec<String>,
 }
 
@@ -568,6 +635,18 @@ impl SkillStore {
         Ok(items)
     }
 
+    /// 按沉睡分档列候选；`None` 等于全部（与 [`Self::list_drafts`] 同一批数据）。
+    pub fn list_drafts_in(&self, bucket: Option<DraftBucket>) -> Result<Vec<DraftSummary>> {
+        let items = self.list_drafts()?;
+        Ok(match bucket {
+            None => items,
+            Some(bucket) => items
+                .into_iter()
+                .filter(|item| item.bucket == bucket)
+                .collect(),
+        })
+    }
+
     /// 写候选：同名候选直接覆盖（草稿改是常态），同名真技能存在则 `conflict`。
     pub fn save_draft(
         &self,
@@ -628,6 +707,51 @@ impl SkillStore {
         Ok(())
     }
 
+    /// 批量清理沉睡候选：`age_days >= older_than_days` 命中（**闭区间**，
+    /// 所以 `30` 就是「30 天前及更久没动」）。
+    ///
+    /// - `older_than_days` 夹到 `1..=3650`，避免一次清空或负数越界；
+    /// - 命中项按 `updated_at` 升序（最久没动的在前），最多 [`MAX_DRAFTS`] 个；
+    /// - `dry_run` 只算不删；
+    /// - 单个文件删失败不中断：`deleted` 只算真删掉的，失败的留给下一次并 warn。
+    pub fn purge_drafts(&self, older_than_days: i64, dry_run: bool) -> Result<PurgeReport> {
+        let days = older_than_days.clamp(1, 3650);
+        let mut matched: Vec<DraftSummary> = self
+            .list_drafts()?
+            .into_iter()
+            .filter(|item| item.age_days >= days)
+            .collect();
+        matched.sort_by(|a, b| {
+            updated_millis(a)
+                .cmp(&updated_millis(b))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        matched.truncate(MAX_DRAFTS);
+        let names: Vec<String> = matched.into_iter().map(|item| item.name).collect();
+        if dry_run {
+            return Ok(PurgeReport {
+                matched: names.len(),
+                deleted: 0,
+                names,
+            });
+        }
+        let mut deleted = 0usize;
+        for name in &names {
+            match self.delete_draft(name) {
+                Ok(()) => deleted += 1,
+                // 删不掉（被占用、权限、竞态被删…）就留给下一次，不让整批失败。
+                Err(err) => {
+                    tracing::warn!(draft = %name, %err, "候选技能清理失败，已跳过")
+                }
+            }
+        }
+        Ok(PurgeReport {
+            matched: names.len(),
+            deleted,
+            names,
+        })
+    }
+
     /// 采纳候选：渲染成技能正文 → `save` 进技能库 → 删掉候选文件。
     ///
     /// `overwrite == false` 且同名技能已存在 → `conflict`；`true` 则覆盖真实技能。
@@ -671,6 +795,8 @@ fn render_draft(
     text.push_str(&format!("description: {}\n", quote_value(&description)));
     text.push_str(&format!("proposed-by: {}\n", quote_value(&proposed_by)));
     text.push_str(&format!("proposed-at: {proposed_at}\n"));
+    // 写入即「动过」：分档与清理都按这一行算，覆盖同名候选时自然刷新。
+    text.push_str(&format!("updated-at: {proposed_at}\n"));
     if let Some(session) = origin
         .source_session
         .as_deref()
@@ -769,7 +895,19 @@ fn assemble_draft(name: &str, meta: &std::fs::Metadata, content: &str) -> Draft 
         .get("source-session")
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty());
-    let updated_at = iso_from_mtime(meta);
+    let updated_at = match frontmatter.get("updated-at").map(|text| text.trim()) {
+        // `updated-at` 是分档/清理的权威值：写入路径会刷新它，测试与手工整理也能直接改。
+        Some(text) if !text.is_empty() && time::parse_iso(text).is_some() => text.to_string(),
+        Some(text) if !text.is_empty() => {
+            warnings.push(format!(
+                "updated-at「{text}」不是 RFC3339 时间，改用文件修改时间"
+            ));
+            iso_from_mtime(meta)
+        }
+        // 老候选没有这一行（或手写文件没写）：退回文件 mtime。
+        _ => iso_from_mtime(meta),
+    };
+    let age_days = age_in_days(&updated_at);
     Draft {
         summary: DraftSummary {
             name: name.to_string(),
@@ -779,8 +917,25 @@ fn assemble_draft(name: &str, meta: &std::fs::Metadata, content: &str) -> Draft 
             source_session,
             bytes: content.len() as u64,
             updated_at,
+            age_days,
+            bucket: DraftBucket::of(age_days),
             warnings,
         },
         body,
     }
+}
+
+/// `updated_at` 到现在的天数（向下取整）；解析不了或未来时间一律按 0 算。
+fn age_in_days(updated_at: &str) -> i64 {
+    time::parse_iso(updated_at)
+        .map(|stamp| (time::now_ms() - stamp.timestamp_millis()) / 86_400_000)
+        .unwrap_or(0)
+        .max(0)
+}
+
+/// 排序用的毫秒时间戳；解析不了排最前（当作最久没动）。
+fn updated_millis(summary: &DraftSummary) -> i64 {
+    time::parse_iso(&summary.updated_at)
+        .map(|stamp| stamp.timestamp_millis())
+        .unwrap_or(i64::MIN)
 }

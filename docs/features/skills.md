@@ -64,7 +64,7 @@
 
 - **名字与大小**：名字规则与技能完全一致（复用 `SkillStore::is_valid_name`，`^[a-z0-9][a-z0-9_-]{0,63}$`）；单文件上限同样是 256 KiB；候选最多 **200** 个，满了写新候选返回 `400`，文案提示先采纳或丢弃。
 - **写入**：`save_draft` 用和 `save` 同风格的 `tmp` + `rename` 原子写，写前 `ensure` 建目录。同名候选存在时直接覆盖（草稿改是常态）；**同名真技能已存在时返回 `409`**，文案指向 `skill_write` / `/skills` 页——候选只用于技能库里还没有的名字。
-- **列表**：`list_drafts` 按 `proposed-at` 降序、同名升序；读坏的文件跳过并 warn，一个坏文件不会让整批列表失败。
+- **列表**：`list_drafts` 按 `proposed-at` 降序、同名升序；读坏的文件跳过并 warn，一个坏文件不会让整批列表失败。每条带 `ageDays` / `bucket`（见下节「沉睡与清理」），也可以 `list_drafts_in(Some(bucket))` 只取一档。
 
 frontmatter 是扁平 `key: value`（与技能同风格，值统一加引号）：
 
@@ -74,25 +74,44 @@ frontmatter 是扁平 `key: value`（与技能同风格，值统一加引号）�
 | `description` | 否 | 一行说明；缺省取正文第一条非空行 |
 | `proposed-by` | 是 | 谁提的：`session:s_xxx` / `agent` / `api`；`skill_draft` 记 `session:<当前会话 id>` |
 | `proposed-at` | 是 | UTC RFC3339（毫秒）；排序用它，非法值回退文件 mtime 并给 warning |
+| `updated-at` | 是 | UTC RFC3339（毫秒）；**最后一次动过**，`save_draft` 每次写入都刷新它；分档与清理按它算，缺失或非法时回退文件 mtime |
 | `source-session` | 否 | 这条经验来自哪个会话 |
 
 - **采纳**：`promote_draft` 读候选 → 渲染成 `SKILL.md`（description 用候选的、正文原样，另把 `proposed-by` / `proposed-at` / `source-session` 写进 frontmatter 作溯源）→ `SkillStore::save()` 原子落盘 → 删候选文件。同名技能已存在时默认 `409`，要覆盖必须显式 `overwrite: true`。
 - **与 `skill_write` 的分工**：已经进库的技能用 `skill_write` 改（整体覆盖，改完当轮生效）；还没进库的新做法用 `skill_draft` 提。两者不是同一件事，所以同名时 `skill_draft` 会拒绝。
 - **为什么采纳权在人**：模型侧**故意没有** `skill_promote` / `skill_discard` 工具——与页面动作「确认权只属于宿主」同一条原则。模型能提不能收，才能保证每一条进库的「规范」都经过一次人类确认。
 
+### 沉睡与清理
+
+200 个候选的上限是一道很便宜的保护，但光有上限只会把「堆满」变成「堆满之后写不进去」：草稿一旦不会自己退场，满 200 之后就再也提不了新的，而人也不愿意一条条读着删。所以候选有年龄，年龄由**分档**表达、由**人**执行清理。
+
+分档只看 `updated-at`（距今天数 `ageDays`，向下取整，未来时间按 0 算）：
+
+| 分档 | `ageDays` | 含义 |
+| --- | --- | --- |
+| `fresh` | `< 7` | 刚提或刚改过，还在讨论中 |
+| `stale` | `7–29` | 一周没人碰，该有人看一眼了 |
+| `sleeping` | `>= 30` | 一个月没动，基本是没人要的草稿 |
+
+- **为什么按 `updated-at` 而不是 `proposed-at`**：`proposed-at` 是「谁什么时候提的」，写一次就固定；`updated-at` 是「最后一次动过」，同名候选覆盖时会刷新。刚改过的草稿是活的，哪怕它是 40 天前提的——按 `proposed-at` 算会把它判成沉睡，而真正该清的是「提完就没人再碰」的那些。反过来，排序/展示仍然用 `proposed-at`：那是历史，不该被写入覆盖。
+- **为什么是 7 / 30**：7 天是「一个人这一周还会回来看」的自然粒度，超过一周还没动，说明它没进任何人的工作循环，值得提示但不该自动删；30 天跨过一个月，跨过一次迭代的草稿基本可以认定没有下文。两个数字都远小于 200 个候选自然堆满所需的时间，所以清理提示会先到、上限后到。
+- **为什么清理必须由人触发**：store 只提供 `purge_drafts(older_than_days, dry_run)`，模型侧**没有** purge 工具——与「采纳权在人」同一条原则。删除是不可逆的（候选正文没有备份），而模型无法判断一条草稿是「过期」还是「下个季度才做」；把阈值交给模型等于让它替人做「什么值得留」的判断。`dryRun: true` 先给 `matched` / `names`（按 `updatedAt` 升序、最久没动的在前，最多 200 个），人看过再真删。
+- **闭区间与部分失败**：命中条件是 `ageDays >= olderThanDays`，所以「30 天」包含正好 30 天的那条；`olderThanDays` 夹在 `1..=3650`，HTTP 层对缺省/越界直接 400 而不是替人补默认值。删单个文件失败（权限、被占用、竞态）只 warn 并跳过，`deleted` 只算真删掉的数，那一批剩下的留到下一次。
+
 ### HTTP 路由
 
-五条路由都挂在 `/api/skills/drafts` 下（不另开 `/skill-drafts` 前缀，前端只学 skills 一个命名空间）：
+六条路由都挂在 `/api/skills/drafts` 下（不另开 `/skill-drafts` 前缀，前端只学 skills 一个命名空间）：
 
 | 方法与路径 | 作用 |
 | --- | --- |
-| `GET /api/skills/drafts` | `{count, items:[DraftSummary…]}`，按 `proposedAt` 降序 |
+| `GET /api/skills/drafts?bucket=` | `{count, items:[DraftSummary…]}`，按 `proposedAt` 降序；`bucket=fresh\|stale\|sleeping` 只取一档 |
 | `POST /api/skills/drafts` | body `{name, description?, body, sourceSession?, proposedBy?}` → `DraftSummary` |
+| `POST /api/skills/drafts/purge` | body `{olderThanDays, dryRun?}` → `{matched, deleted, names}`；清理沉睡候选 |
 | `GET /api/skills/drafts/{name}` | `{ ...summary, body }`；名字非法 400、不存在 404 |
 | `POST /api/skills/drafts/{name}/promote` | body `{overwrite?}` → `{skill, promoted: true}` |
 | `DELETE /api/skills/drafts/{name}` | `{deleted: true, name}` |
 
-**路由顺序**：这三组 drafts 路由必须注册在 `/api/skills/{name}` **之前**，否则 `{name}` 会把 `drafts` 当成技能名吃掉（axum 的 matchit 虽然优先静态段，但显式排序让这条约束在代码里可见）。以后再加静态子路径，插在同一位置。
+**路由顺序**：drafts 的静态子路径（`drafts` 本身、`drafts/purge`）必须注册在 `/api/skills/{name}` 与 `/api/skills/drafts/{name}` **之前**，否则 `{name}` 会把 `drafts` / `purge` 当成名字吃掉（axum 的 matchit 虽然优先静态段，但显式排序让这条约束在代码里可见）。以后再加静态子路径，插在同一位置。
 
 ## 缓存友好
 

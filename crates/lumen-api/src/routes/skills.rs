@@ -15,11 +15,11 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use lumen_store::{Draft, DraftOrigin, Skill, SkillStore, SkillSummary};
+use lumen_store::{Draft, DraftBucket, DraftOrigin, Skill, SkillStore, SkillSummary};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::error::{ApiResult, IntoApi};
+use crate::error::{ApiError, ApiResult, IntoApi};
 use crate::state::AppState;
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -28,6 +28,8 @@ pub fn router() -> Router<Arc<AppState>> {
     // 代码里一眼可见；以后再加静态子路径也照这个位置往上插。
     Router::new()
         .route("/skills/drafts", get(list_drafts).post(create_draft))
+        // `/skills/drafts/purge` 同样是静态段：必须排在 `/skills/drafts/{name}` 之前。
+        .route("/skills/drafts/purge", post(purge_drafts))
         .route(
             "/skills/drafts/{name}",
             get(read_draft).delete(delete_draft),
@@ -100,6 +102,15 @@ pub struct PromoteInput {
     /// 同名技能已存在时是否覆盖；默认 `false`（409 + 让人自己决定）。
     #[serde(default)]
     pub overwrite: Option<bool>,
+}
+
+/// `GET /api/skills/drafts` 的查询参数：按沉睡分档过滤。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftListQuery {
+    /// `fresh` / `stale` / `sleeping`（大小写不敏感）；缺省等于全部。
+    #[serde(default)]
+    pub bucket: Option<String>,
 }
 
 /// 把一条摘要摊平成 JSON：前端表格直接用。
@@ -221,13 +232,49 @@ async fn delete_skill(
     Ok(Json(json!({ "deleted": name })))
 }
 
-async fn list_drafts(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
-    // 不顺手建目录：候选目录存在与否本身就是「有没有人提过」的信号。
-    let items = store(&state).list_drafts().api()?;
+async fn list_drafts(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DraftListQuery>,
+) -> ApiResult<Json<Value>> {
+    let bucket = match query
+        .bucket
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        Some(text) => Some(
+            DraftBucket::parse(text)
+                .ok_or_else(|| ApiError::bad_request("bucket 只能是 fresh / stale / sleeping"))?,
+        ),
+        None => None,
+    };
+    let items = store(&state).list_drafts_in(bucket).api()?;
     Ok(Json(json!({
         "count": items.len(),
         "items": items,
     })))
+}
+
+/// `POST /api/skills/drafts/purge`：人触发的批量清理。
+///
+/// 不做「传了就用默认值」：`olderThanDays` 缺失或不是 `1–3650` 的整数一律 400，
+/// 免得多打一个字就把一批候选按意料之外的天数清掉。
+async fn purge_drafts(
+    State(state): State<Arc<AppState>>,
+    Json(input): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let older_than_days = input
+        .get("olderThanDays")
+        .and_then(Value::as_f64)
+        .filter(|days| days.fract() == 0.0 && *days >= 1.0 && *days <= 3650.0)
+        .map(|days| days as i64)
+        .ok_or_else(|| ApiError::bad_request("olderThanDays 需要 1–3650 的整数"))?;
+    let dry_run = input
+        .get("dryRun")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let report = store(&state).purge_drafts(older_than_days, dry_run).api()?;
+    Ok(Json(json!(report)))
 }
 
 async fn create_draft(

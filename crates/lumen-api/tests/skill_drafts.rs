@@ -317,3 +317,205 @@ async fn invalid_name_is_bad_request_and_missing_is_not_found() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+// ---------------------------------------------------------------------------
+// 沉睡分档与批量清理：`bucket` 过滤、`purge` 的 dryRun/真删与入参校验。
+// 改 `updated-at` 用直接写文件（frontmatter 是扁平文本），不引额外依赖。
+// ---------------------------------------------------------------------------
+
+fn draft_path(dir: &TempDir, name: &str) -> PathBuf {
+    dir.0.join("skill-drafts").join(format!("{name}.md"))
+}
+
+/// 把候选 frontmatter 里的 `updated-at:` 改成 `days` 天前。
+fn backdate(dir: &TempDir, name: &str, days: i64) {
+    let path = draft_path(dir, name);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let stamp = chrono::Utc::now() - chrono::TimeDelta::try_days(days).unwrap();
+    let line = format!(
+        "updated-at: {}",
+        stamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    );
+    let mut replaced = false;
+    let mut out = String::new();
+    for current in text.lines() {
+        if current.starts_with("updated-at:") {
+            out.push_str(&line);
+            replaced = true;
+        } else {
+            out.push_str(current);
+        }
+        out.push('\n');
+    }
+    assert!(replaced, "候选 {name} 缺少 updated-at 行");
+    std::fs::write(&path, out).unwrap();
+}
+
+async fn create_draft(app: &Router, name: &str) {
+    let (status, body) = send(
+        app,
+        "POST",
+        "/api/skills/drafts",
+        Some(json!({
+            "name": name,
+            "description": format!("{name} 的说明"),
+            "body": "正文\n",
+            "proposedBy": "session:s_test",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn bucket_query_filters_drafts() {
+    let (dir, app) = fixture().await;
+    for name in ["keep-fresh", "half-stale", "deep-sleeping"] {
+        create_draft(&app, name).await;
+    }
+    backdate(&dir, "half-stale", 12);
+    backdate(&dir, "deep-sleeping", 45);
+
+    let (status, all) = send(&app, "GET", "/api/skills/drafts", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(all["count"], 3, "不带 bucket 就是全部");
+    // 两条响应里的条目都带 ageDays/bucket，大小写是 camelCase。
+    assert!(all["items"][0]["bucket"].as_str().is_some());
+    assert!(all["items"][0]["ageDays"].is_number());
+
+    let (status, fresh) = send(&app, "GET", "/api/skills/drafts?bucket=fresh", None).await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    assert_eq!(fresh["count"], 1);
+    assert_eq!(fresh["items"][0]["name"], "keep-fresh");
+    assert_eq!(fresh["items"][0]["bucket"], "fresh");
+    assert_eq!(fresh["items"][0]["ageDays"], 0);
+
+    let (status, stale) = send(&app, "GET", "/api/skills/drafts?bucket=stale", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stale["count"], 1);
+    assert_eq!(stale["items"][0]["name"], "half-stale");
+
+    // 大小写不敏感。
+    let (status, sleeping) = send(&app, "GET", "/api/skills/drafts?bucket=SLEEPING", None).await;
+    assert_eq!(status, StatusCode::OK, "{sleeping}");
+    assert_eq!(sleeping["count"], 1);
+    assert_eq!(sleeping["items"][0]["name"], "deep-sleeping");
+
+    // 详情也带同样两个字段。
+    let (status, one) = send(&app, "GET", "/api/skills/drafts/deep-sleeping", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one["bucket"], "sleeping");
+    assert_eq!(one["ageDays"], 45);
+}
+
+#[tokio::test]
+async fn bucket_query_rejects_unknown_value() {
+    let (_dir, app) = fixture().await;
+    let (status, body) = send(&app, "GET", "/api/skills/drafts?bucket=zombie", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let message = body.to_string();
+    assert!(message.contains("fresh / stale / sleeping"), "{message}");
+
+    // 空值当作没传，不清空列表也不算错。
+    let (status, body) = send(&app, "GET", "/api/skills/drafts?bucket=", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 0);
+}
+
+#[tokio::test]
+async fn purge_dry_run_reports_then_real_purge_deletes() {
+    let (dir, app) = fixture().await;
+    for name in ["old-a", "old-b", "young"] {
+        create_draft(&app, name).await;
+    }
+    backdate(&dir, "old-a", 40);
+    backdate(&dir, "old-b", 90);
+
+    let (status, report) = send(
+        &app,
+        "POST",
+        "/api/skills/drafts/purge",
+        Some(json!({ "olderThanDays": 30, "dryRun": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["matched"], 2);
+    assert_eq!(report["deleted"], 0, "dryRun 不删");
+    assert_eq!(report["names"], json!(["old-b", "old-a"]));
+    let (_, listed) = send(&app, "GET", "/api/skills/drafts", None).await;
+    assert_eq!(listed["count"], 3, "dryRun 后候选仍在");
+
+    // 闭区间：阈值正好 30 只命中 30 天及更老的；这里两条都超了。
+    let (status, report) = send(
+        &app,
+        "POST",
+        "/api/skills/drafts/purge",
+        Some(json!({ "olderThanDays": 30 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["matched"], 2);
+    assert_eq!(report["deleted"], 2);
+    let (_, listed) = send(&app, "GET", "/api/skills/drafts", None).await;
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["items"][0]["name"], "young");
+    assert!(!draft_path(&dir, "old-a").exists());
+    assert!(!draft_path(&dir, "old-b").exists());
+    assert!(draft_path(&dir, "young").exists());
+
+    // 再来一次是空操作，不是错误。
+    let (status, report) = send(
+        &app,
+        "POST",
+        "/api/skills/drafts/purge",
+        Some(json!({ "olderThanDays": 30 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (report["matched"].clone(), report["deleted"].clone()),
+        (json!(0), json!(0))
+    );
+}
+
+#[tokio::test]
+async fn purge_rejects_missing_or_out_of_range_days() {
+    let (_dir, app) = fixture().await;
+    let cases = [
+        json!({}),                        // 缺 olderThanDays：不许悄悄用默认值
+        json!({ "dryRun": true }),        // 同上
+        json!({ "olderThanDays": 0 }),    // 下界
+        json!({ "olderThanDays": -3 }),   // 负数
+        json!({ "olderThanDays": 3651 }), // 上界
+        json!({ "olderThanDays": 30.5 }), // 非整数
+        json!({ "olderThanDays": "30" }), // 非数字
+        json!({ "olderThanDays": null }), // 明确给 null 也不行
+    ];
+    for body in cases {
+        let (status, response) =
+            send(&app, "POST", "/api/skills/drafts/purge", Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} 应 400：{response}");
+        let message = response.to_string();
+        assert!(
+            message.contains("olderThanDays 需要 1–3650 的整数"),
+            "{message}"
+        );
+    }
+
+    // 边界值本身是合法入参。
+    for days in [1, 3650] {
+        let (status, response) = send(
+            &app,
+            "POST",
+            "/api/skills/drafts/purge",
+            Some(json!({ "olderThanDays": days, "dryRun": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{days} 应合法：{response}");
+        assert_eq!(response["matched"], 0);
+    }
+
+    // 非对象 body 也是 400（缺字段），不是 500。
+    let (status, _) = send(&app, "POST", "/api/skills/drafts/purge", Some(json!([30]))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
