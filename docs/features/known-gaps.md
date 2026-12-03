@@ -74,4 +74,5 @@
 | `doctor --watch` 只打变化 | 首轮整表；之后 `↑/↓/±`、新增 `+`、消失 `-`、无变化一行；`fail` 抬退出码但继续 | 头一两轮必有 `± 数据库`/`± 磁盘`：每轮开库触发 checkpoint，字节数真变了 |
 | `doctor --remote` 读的是「那个进程」的状态 | 锁的 pid、`plugins` 内存清单、自动升级快照都属于远端宿主 | 跨进程的写/修被 `--fix` 与 `--remote` 互斥挡住；诊断可远程读，修必须在本机 |
 | 没有推送通道 | **已补（0.64.0）**：`--webhook <URL>`（`--webhook-all` 连「没变化」也推），载荷 `{kind:"lumen.doctor",at,source,summary,changes,report}`，失败只 `eprintln!` 不改退出码；0.66.0 起还有 `--webhook-repeat N` 与 `--webhook-min-interval S` 去抖 | 没做的：桌面通知（收件人是人还是宿主进程还没定）、推送失败重试队列 |
+| 技能描述写得好不好没法评分 | **已有启发式体检（0.83.0）**：`SkillSummary.thinDescription` 与 doctor 的 `skills.thin-description` 把「`trim` 后 < 12 字符」的描述按字数排出来（封顶 `warn`、`fixable:false`、技能库为空时不出该项） | **仍无质量评分**：一句描述「能不能让人或模型挑对」是语义判断，字数规则做不到——「把东西弄好，别弄坏」也够 12 字。要补就得接模型打分（离线批量 + 人工标注对齐口径），成本远大于一个体检项；短期只保证「明显不够判断的」会被看见 |
 | 技能检索只有字面匹配 | **已补（0.79.0）**：倒排索引 + 指纹增量刷新，短查询 AND（「构建脚本」不命中「构建流程」）、长句 OR（提示词按话题挑 12 个）；`/skills/search` 与 `/skills/index` 暴露 `scanned/refreshed/partial` | 仍不做：分词、同义词、拼音、模糊匹配——中文这几件都要词表，不是加一个 `LIKE` 的事；`droppedDocs` 恒为 0（见 `skill_index.rs` 注释） |

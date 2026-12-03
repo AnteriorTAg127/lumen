@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.82.0-s59`，`cargo test --workspace` 962 passed、smoke 563 项、e2e 664 项（54 页），
+版本基线：`v0.83.0-t60`，`cargo test --workspace` 971 passed、smoke 568 项、e2e 672 项（54 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -958,4 +958,28 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 1. 首见是「第一次进上下文」，不是文件创建时间：从没被挑中的技能永远没有首见，会一直算 newcomer（要真按创建时间，得在 `skill_list` 落盘时也记一次，代价是「存在」被当成「被看见」）；
 2. `stale` 只说明「存在够久且没读」，不说明「为什么没读」——摘要写得差、名字不像有用、还是话题太窄，仍要人看对话；
 3. 窗口固定 7 天，没有按技能活跃度自适应；
+4. Windows 真机仍未跑。
+
+## 五十六、0.83.0 的复核：把「为什么没人读」变成一条能看见的提示
+
+0.82.0 的复盘条能算出「被挑中却没读过」，但它只说明结果。真实线上第一次跑出来就是证据：`/api/skills` 里唯一的技能 `release-notes`，描述是「按提交历史整理发版说明」——11 个字。模型在清单里只看到这一句，要判断「这轮该不该为它花一次 `skill_read`」，几乎只能猜。
+
+**做法**
+
+1. 判据只写一份：`crates/lumen-store/src/skills.rs` 的 `THIN_DESCRIPTION_CHARS = 12` 与 `thin_description()`，`SkillSummary`/`DraftSummary` 都带 `thinDescription`。判定放在后端，前端只把它翻成一句人话——两套口径必然漂移（阈值调一处、trim 忘了另一处），最后就是「列表说没事、体检说有事」；
+2. 医生第 13 项 `skills.thin-description`：按需出现（空技能库不出）、**最高只到 warn**、`fixable:false`、detail 列前 5 个「名字（K 字）」、remedy 指向 `lumen skill show`；
+3. `skill_write` 只拒**空**描述，短描述照写。拦短描述等于把启发式当校验：改一行正文也得先编出够长的说明，已有技能会被逼成不可写；
+4. `/skills` 行内加一行橙字「描述太短，模型难判断何时该用」，与 `data-skill-usage` 那行分开，互不遮挡。
+
+**为什么不分级**：`sessions.skill-missing` 的 1–4 warn / ≥5 fail 成立，是因为引用断了会逐级变成「会话没法用」；描述短不阻断任何使用，5 个和 50 个是同一类问题，升 fail 只会让人删技能灭火。`many_thin_descriptions_stay_warn_and_never_fail`（8 个）把这条钉住。
+
+**数字**：`cargo test --workspace` **971 passed**（962 → +9：doctor 5、store 2、tools 1、openapi 1）、release smoke **568/568**（+5，另修了 EXIT trap 泄漏）、release e2e **672/672 @ 54 组**（+8：提示条数与 API 一致、窄屏不溢出）、clippy（含 `--all-targets`）/fmt/tsc/build 全绿；release 48,283,192 B；7787 = 0.83.0（`/api/doctor` 的 checks 从 12 项变 13 项，第 13 项对线上那个真实技能报了 `thin`）。
+
+**顺带修掉的脚本 bug**：`scripts/smoke.sh` 里 `:1506` 设的 `trap 'cleanup; kill "$HTTP_PID" "$BAD_PID"' EXIT` 会被后面 `:2723` 的 `trap 'cleanup; kill_doctor_hook' EXIT` **覆盖**，于是每跑一次就漏两个 `python3 -m http.server`（7813/7814）。之前已经漏出过两个 PPID=1 的孤儿，让后来 6 项远程仓库断言读到旧内容。现在统一成 `kill_all`，跑完 3 秒端口必须为空。
+
+**这版没解决的**
+
+1. 12 字是启发式，不是质量评分：一句话可以又短又准（「抓崩溃栈」5 个字其实够用），也能又长又废话；
+2. 只检查「短」，不检查「说的是不是产出」——`description` 该答「什么时候该用它、产出什么」，现在无法自动判断；
+3. CLI `lumen skill list --json` 在子代理切片里没跟上（`skill_cli.rs` 不在它的范围），我已补上 `thinDescription`，但导出 JSON 仍是手写串，字段一多就容易漏——该换成 `serde_json`；
 4. Windows 真机仍未跑。

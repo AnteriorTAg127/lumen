@@ -3463,13 +3463,13 @@ interface AttemptRecord extends Timestamped {
 
 ## 体检（Doctor）
 
-`GET /api/doctor` 需要令牌，只读。它不是「实例整体怎么样」的另一个版本（那是 `GET /api/diagnostics`：体积大、逐项脱敏的诊断包），而是回答**「现在为什么不对劲」**：固定十二项检查，每项一句结论 + 一条可复制的 hint。CLI 的 `lumen doctor [--json]` 打的是**同一个函数产出的同一份报告**（`crates/lumen-api/src/routes/doctor.rs::report`），所以页面上看到什么、命令行就打印什么。
+`GET /api/doctor` 需要令牌，只读。它不是「实例整体怎么样」的另一个版本（那是 `GET /api/diagnostics`：体积大、逐项脱敏的诊断包），而是回答**「现在为什么不对劲」**：固定十二项检查，每项一句结论 + 一条可复制的 hint；技能库里一旦有技能，再多一项按需检查 `skills.thin-description`（第 13 项，见下）。CLI 的 `lumen doctor [--json]` 打的是**同一个函数产出的同一份报告**（`crates/lumen-api/src/routes/doctor.rs::report`），所以页面上看到什么、命令行就打印什么。
 
 CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同，只在顶层多一个 `fixes` 数组，列出**只做三件安全动作**的结果（建 `<dataDir>/exports/`、清超龄 `.tmp`、修剪 90 天前的按天台账，见下文）。**端点不提供修复**，`GET /api/doctor` 永远只读。
 
-每个 `checks[]` 还带一个布尔 `fixable`：`false` = **只报告、`--fix` 不碰它**，`--fix` 只多打一行 `跳过（需人工确认）：<id>`，一个字节都不改。目前 `fixable: false` 的就是两项会话引用体检（`sessions.preset-missing` / `sessions.skill-missing`，见下）。
+每个 `checks[]` 还带一个布尔 `fixable`：`false` = **只报告、`--fix` 不碰它**，`--fix` 只多打一行 `跳过（需人工确认）：<id>`，一个字节都不改。目前 `fixable: false` 的是三项：两项会话引用体检（`sessions.preset-missing` / `sessions.skill-missing`）与技能描述体检（`skills.thin-description`）——后者的「修」是改一句人写的话，没有可以自动做的安全动作。
 
-另有一个**可缺省**的字符串 `remedy`：`fixable` 回答「`--fix` 做不做」，`remedy` 回答「人按哪里就能好」。它比 `hint` 严得多——`hint` 每项都有（解释问题在哪），`remedy` 只在真存在一个「知道按哪儿、按一下就能收敛」的动作时才写，所以现在**只有那两项会话引用体检在非 `ok` 时**带它，其余十项一律不出现这个键（不是 `null`，与 `fixes` 同一个风格：缺键 = 没有）。
+另有一个**可缺省**的字符串 `remedy`：`fixable` 回答「`--fix` 做不做」，`remedy` 回答「人按哪里就能好」。它比 `hint` 严得多——`hint` 每项都有（解释问题在哪），`remedy` 只在真存在一个「知道按哪儿、按一下就能收敛」的动作时才写，所以现在**只有那两项会话引用体检与 `skills.thin-description` 在非 `ok` 时**带它，其余各项一律不出现这个键（不是 `null`，与 `fixes` 同一个风格：缺键 = 没有）。
 
 ```json
 {"checks":[{"id":"data-dir","level":"ok","title":"数据目录可写","detail":"写入并删除探针文件成功","hint":"数据目录可写，不用做什么。","facts":{"dir":"…","exists":true,"removed":true},"fixable":true}],"summary":{"ok":11,"warn":1,"fail":0},"generatedAt":"2026-12-01T04:01:27Z","version":"0.73.0"}
@@ -3503,6 +3503,7 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 | `upgrade` | `plugins.autoUpgrade`：开着 + `trustRequired` + 没有任何信任公钥 = 这个策略装不了任何东西；`detail` 末尾追加一条定期检查事实：`每 N 小时自动检查（上次 …）` 或 `未开启自动检查`（只读快照，体检**不触发**检查） | `enabled`,`channel`,`trustRequired`,`trustedKeys`,`checkEveryHours`,`lastCheckedAt`,`nextCheckAt` |
 | `sessions.preset-missing` | 会话 `meta.presetId` 在 `agent_presets` 里查不到（预设被删 / 导入丢了）；1~4 个会话 → warn，≥5 → fail。**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `sessions`,`missingSessions`,`groups`,`presets[]{id,name,sessions}` |
 | `sessions.skill-missing` | 会话 `meta.skills` 里有磁盘上不存在的技能（`<dataDir>/skills/<name>/SKILL.md` 不在，或名字本身不合法）；阈值同上。**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `sessions`,`missingSessions`,`groups`,`skills[]{id,name,sessions}` |
+| `skills.thin-description` | **按需项**：`<dataDir>/skills/` 下每个 `SKILL.md` 的 `description`（缺省回落正文首行）`trim` 后按字符数 < 12；技能库为空时**不出现这一项**。最多 `warn`（描述短不阻止使用），**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `skills`,`thin`,`threshold`,`items[]{name,chars}` |
 
 ### 两条会话引用体检怎么计数
 
@@ -3513,6 +3514,26 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 - **预设名从会话侧取**：预设那一行已经不存在了，名字只能来自会话的 `meta.presetName`；老会话没写这个名字，就退回显示 `meta.presetId`。
 - `meta` 不是对象、`meta.skills` 不是数组、数组里不是字符串——一律当「没写」，不猜也不报错；技能白名单里同一个名字写两遍只算一次。
 - 全一致时两项都是 `ok`（`detail` 写「N 个会话的 … 都能查到」），不会因为「没有会话」就报 warn。
+
+### 技能描述体检（`skills.thin-description`）
+
+技能清单里只有名字和一句 `description`，模型就是靠这句话判断「什么时候该用它」。描述太短（`trim` 后不足 12 个字符）的技能会被挑中却读不到——它没有足够的信息让人（或模型）判断该不该用。这一项把这类技能**按字数排出来**，仅此而已。
+
+- **口径**：`trim` 后按**字符数**（`chars().count()`，一个汉字算 1），阈值 `THIN_DESCRIPTION_CHARS = 12`（`crates/lumen-store/src/skills.rs`）。不按词：中文没有空格，按词切会把「起草文档」当一个词，而它 4 字显然不够。不按显示宽度：全角半角混排时用户没法自己数。「描述为空」也走同一条回落规则（`description` 缺省时取正文首行），空串必然算 thin。
+- **`SkillSummary.thinDescription`**：`GET /api/skills` 的每项、`GET /api/skills/{name}` 的 `summary` 都带这个布尔，由 store 在解析 frontmatter 时顺带算好（`list()` 不会为一个布尔多读一遍正文）。CLI 的 `lumen skill list --json` 仍由 `crates/lumen-server/src/skill_cli.rs` 手写 JSON 串，**暂时没有这个键**（0.83.0 没动那个 crate）。
+- **等级只到 `warn`**：描述短**不阻断使用**，技能照样注入、照样能读；它只是让模型难判断。所以它既不像 `sessions.skill-missing` 那样 1~4 warn / ≥5 fail 分级（那是「引用断了」，断得越多越接近坏掉；这里 5 个和 50 个短描述是同一类问题，升级成 fail 只会逼人删技能），也不会在 `summary` 里出现 `fail`。
+- **`fixable: false`**：能修的只有那句话本身，体检不代劳。`remedy` 指向 `lumen skill show <name>` 与 `docs/features/skills.md` 的「描述怎么写」。
+- **技能库为空时不出这一项**：「没有技能」不是缺陷，给一条「0 个技能的描述太短」只会教人忽略体检。技能目录**读失败**时按既有风格记一条 `fail`（`读不出技能目录：<系统原话>`）。
+- `detail` 按「字符数升序、同分名字升序」列前 5 个 `名字（K 字）`，多了以 `（还有 N 个）` 收尾；`facts.items` 与 `detail` 同一批。
+
+```json
+{"id":"skills.thin-description","level":"warn","title":"技能描述够不够模型挑",
+ "detail":"3 个技能的描述太短（< 12 字），模型难判断何时该用：standup（2 字）、draft-doc（4 字）、ocr（7 字）",
+ "hint":"描述写清「什么时候该用它」，至少 12 个字：先说什么场景触发，再说什么产出。",
+ "remedy":"逐个 `lumen skill show <name>` 看一眼，改 description 后在 `/skills` 整篇写回；写法见 `docs/features/skills.md` 的「描述怎么写（12 字门槛的由来）」。这只是警告，不阻断使用。",
+ "facts":{"skills":4,"thin":3,"threshold":12,"items":[{"name":"standup","chars":2},{"name":"draft-doc","chars":4},{"name":"ocr","chars":7}]},
+ "fixable":false}
+```
 
 ### 为什么不动会话
 
@@ -3530,7 +3551,7 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 
 另一条（`sessions.preset-missing`）是：`预设已被删除：在聊天页「套用预设」重新选一个（会覆盖这条会话的旧引用），或直接清掉该会话的 meta.presetId。` 人读渲染里 `→` 打的是 `hint`、`⇒` 打的是 `remedy`，两条都在 `[warn]`/`[fail]` 下面缩进。
 
-为什么另外十项不给：`backup` / `providers` / `upgrade` 这些的「下一步」都要人先做取舍（备份能不能停服务、apiKey 填什么、要不要信任公钥），写一条 remedy 只会变成第二句 `hint`。判据是「有没有一个按钮能让这一项收敛」，没有就不写——宁缺勿滥。
+为什么另外十项不给（含第 13 项 `skills.thin-description` 之外的按需项）：`backup` / `providers` / `upgrade` 这些的「下一步」都要人先做取舍（备份能不能停服务、apiKey 填什么、要不要信任公钥），写一条 remedy 只会变成第二句 `hint`。判据是「有没有一个按钮能让这一项收敛」，没有就不写——宁缺勿滥。
 
 ### 它刻意不做的事
 
@@ -3728,14 +3749,14 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
  "fixes":[{"id":"backup-dir","level":"done","title":"创建备份目录","detail":"已创建 /home/me/.lumen/exports","facts":{"path":"/home/me/.lumen/exports","created":true,"exists":true,"dryRun":false}},
           {"id":"tmp-cleanup","level":"skipped","title":"清理临时残留","detail":"没有超过 1 小时的 .tmp（扫到 1 个，1 个还在写）","facts":{"dir":"/home/me/.lumen/plugin-config","removed":0,"wouldRemove":0,"kept":1,"dryRun":false}},
           {"id":"prune-stats","level":"done","title":"修剪按天台账","detail":"已从 plugin_stats_daily 删除 2 行（day < 2026-09-03，保留最近 90 天）","facts":{"keepDays":90,"cutoff":"2026-09-03","removed":2,"wouldRemove":0,"dryRun":false}}],
- "fixesNote":"修复在十二项检查之后执行，且做完不重跑检查：上面十二项仍是修复前那一刻的状态，下一轮体检才知道修好没有。"}
+ "fixesNote":"修复在十二项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（技能描述那条是按需出现的第 13 项，不计入那十二项），下一轮体检才知道修好没有。"}
 ```
 
 人读模式在「合计」后面追加一段：
 
 ```
 修复（--fix）：3 项
-  注：修复在十二项检查之后执行，且做完不重跑检查：上面十二项仍是修复前那一刻的状态，下一轮体检才知道修好没有。
+  注：修复在十二项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（技能描述那条是按需出现的第 13 项，不计入那十二项），下一轮体检才知道修好没有。
 [done]    创建备份目录 — 已创建 /home/me/.lumen/exports
 [skipped] 清理临时残留 — 没有超过 1 小时的 .tmp（扫到 1 个，1 个还在写）
 [done]    修剪按天台账 — 已从 plugin_stats_daily 删除 2 行（day < 2026-09-03，保留最近 90 天）
@@ -4220,7 +4241,7 @@ export interface NetworkProbe {
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/api/skills?query=&enabledOnly=` | `{items: SkillSummary[], root}`；顺带 `ensure` 出根目录 |
+| GET | `/api/skills?query=&enabledOnly=` | `{items: SkillSummary[], root}`；顺带 `ensure` 出根目录。每项带 `thinDescription`（描述 `trim` 后 < 12 字符，服务端算好，见「技能描述体检」） |
 | GET | `/api/skills/{name}` | `{summary, frontmatter, body}` |
 | PUT | `/api/skills/{name}` | 新建或覆盖：`{description?, body, enabled?, allowedTools?}` |
 | PATCH | `/api/skills/{name}` | 只改启用位：`{enabled: bool}`，正文与其它 frontmatter 键原样保留 |
@@ -4437,8 +4458,8 @@ curl -sS 'http://127.0.0.1:7787/api/skills/usage?days=7' | jq '{days, since, tot
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/api/skills/drafts?bucket=` | `{count, items: DraftSummary[]}`，按 `proposedAt` 降序、同名升序；`bucket` 是过滤后的条数 |
-| POST | `/api/skills/drafts` | `{name, description?, body, sourceSession?, proposedBy?}` → `DraftSummary`；同名候选覆盖，同名真技能 409 |
+| GET | `/api/skills/drafts?bucket=` | `{count, items: DraftSummary[]}`，按 `proposedAt` 降序、同名升序；`bucket` 是过滤后的条数。每项带 `thinDescription`（草稿允许空描述，此时必为 `true`） |
+| POST | `/api/skills/drafts` | `{name, description?, body, sourceSession?, proposedBy?}` → `DraftSummary`；`description` 可以空（半成品也值得先落下来，列表里标 `thinDescription`），同名候选覆盖、同名真技能 409 |
 | POST | `/api/skills/drafts/purge` | `{olderThanDays, dryRun?}` → `PurgeReport`；批量清沉睡候选（只给人用） |
 | GET | `/api/skills/drafts/{name}` | `{ ...DraftSummary, body }`；名字非法 400、不存在 404 |
 | POST | `/api/skills/drafts/{name}/promote` | `{overwrite?: bool}` → `{skill: Skill, promoted: true}`；同名技能已存在且未带 `overwrite` 时 409 |
