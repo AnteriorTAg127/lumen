@@ -1,0 +1,360 @@
+//! `lumen skill`：只读地看一眼磁盘上的技能库与候选技能。
+//!
+//! 为什么要有它：技能是**给人 review 的文本**，而 review 常常发生在终端里（改完提交前
+//! 先 `git diff`，或者一台机器上根本没有浏览器）。HTTP 有 `/api/skills`，但让它把
+//! 服务跑起来、再带上 token 才算能看到一份清单，是不必要的门槛。
+//!
+//! 三条边界，与 `plugin_cli` 一致：
+//!
+//! 1. **只读**：`list` / `show` / `search` 一个字节都不写。建、改、删、采纳都留在 HTTP 与
+//!    `/skills` 页——写入路径需要 review 与二次确认，不该在脚本里一行带过。
+//! 2. **不建目录**：`SkillStore::ensure()` 只在写路径调用；这里根目录不存在就报「还没有
+//!    技能库」，而不是顺手 `mkdir` 一个空库。
+//! 3. **退出码只有三种**：`0` 正常（含「没有技能」）、`1` 运行期失败（目录读不了、
+//!    JSON 序列化失败）、`2` 参数错误（`--json` 与人读表格没有冲突，这一条主要是
+//!    `search` 的空查询）。
+//!
+//! `--json` 打的是与 HTTP 同一份字段名（camelCase），方便 `jq` 直接接。
+
+use std::path::{Path, PathBuf};
+
+use clap::{Args, Subcommand};
+use lumen_core::config::AppConfig;
+use lumen_store::SkillStore;
+
+/// 输出格式开关：每个子命令都能带 `--json`，写在子命令之后（`lumen skill list --json`）。
+#[derive(Debug, Default, Args)]
+pub struct Output {
+    /// 输出原始 JSON（字段名与 `GET /api/skills` 一致）
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillAction {
+    /// 列出技能库里的技能
+    List {
+        /// 只看名字或说明里含这个词的技能（大小写不敏感）
+        #[arg(long, value_name = "TEXT")]
+        query: Option<String>,
+        /// 只列启用中的技能
+        #[arg(long)]
+        enabled_only: bool,
+        #[command(flatten)]
+        out: Output,
+    },
+    /// 打印一个技能的全文（含 frontmatter）
+    Show {
+        /// 技能名（目录名）
+        name: String,
+        #[command(flatten)]
+        out: Output,
+    },
+    /// 在名字、说明与正文里做子串搜索，命中行一并打出来
+    Search {
+        /// 要搜的词（大小写不敏感）
+        query: String,
+        /// 最多返回几个技能（1–30，默认 10）
+        #[arg(long, default_value_t = 10, value_name = "N")]
+        limit: usize,
+        #[command(flatten)]
+        out: Output,
+    },
+}
+
+/// 跑完返回退出码：0 正常、1 运行期失败、2 参数错误。
+pub fn run(action: SkillAction, data_dir: Option<PathBuf>) -> i32 {
+    // 与其它子命令同一条解析规则（`--data-dir` → `LUMEN_DATA_DIR` → 平台默认目录）。
+    let data_dir = match AppConfig::resolve(data_dir, None) {
+        Ok(config) => config.data_dir,
+        Err(err) => return fail(&format!("解析数据目录失败：{err}")),
+    };
+    match action {
+        SkillAction::List {
+            query,
+            enabled_only,
+            out,
+        } => list(&data_dir, out.json, query.as_deref(), enabled_only),
+        SkillAction::Show { name, out } => show(&data_dir, out.json, &name),
+        SkillAction::Search { query, limit, out } => search(&data_dir, out.json, &query, limit),
+    }
+}
+
+fn store(data_dir: &Path) -> SkillStore {
+    SkillStore::new(data_dir.join("skills"))
+}
+
+fn list(data_dir: &Path, json: bool, query: Option<&str>, enabled_only: bool) -> i32 {
+    let store = store(data_dir);
+    if !store.root().is_dir() {
+        // 没有库不是错误：新装、或用 `--data-dir` 指错了地方，都要能一眼看出来。
+        if json {
+            println!(
+                "{{\"count\":0,\"items\":[],\"root\":{}}}",
+                json_str(&store.root().display().to_string())
+            );
+        } else {
+            println!(
+                "还没有技能库：{}（用 /skills 页或 skill_write 建第一个）",
+                store.root().display()
+            );
+        }
+        return 0;
+    }
+    let all = match store.list() {
+        Ok(items) => items,
+        Err(err) => return fail(&format!("读技能库失败：{err}")),
+    };
+    let needle = query.map(|text| text.to_lowercase());
+    let items: Vec<_> = all
+        .into_iter()
+        .filter(|item| !enabled_only || item.enabled)
+        .filter(|item| match &needle {
+            None => true,
+            Some(needle) => {
+                item.name.to_lowercase().contains(needle)
+                    || item.description.to_lowercase().contains(needle)
+            }
+        })
+        .collect();
+    if json {
+        let body: Vec<String> = items.iter().map(summary_json).collect();
+        println!(
+            "{{\"count\":{},\"items\":[{}],\"root\":{}}}",
+            items.len(),
+            body.join(","),
+            json_str(&store.root().display().to_string())
+        );
+        return 0;
+    }
+    if items.is_empty() {
+        println!("没有匹配的技能（库里有 {} 个）", count_all(&store));
+        return 0;
+    }
+    for item in &items {
+        let flag = if item.enabled { " " } else { "停" };
+        println!(
+            "{flag} {:<28} {}  {}",
+            item.name,
+            human_bytes(item.bytes),
+            item.description
+        );
+        for warning in &item.warnings {
+            println!("    ! {warning}");
+        }
+    }
+    println!("\n{} 个技能（{}）", items.len(), store.root().display());
+    0
+}
+
+fn show(data_dir: &Path, json: bool, name: &str) -> i32 {
+    let store = store(data_dir);
+    if !SkillStore::is_valid_name(name) {
+        eprintln!("技能名不合法：{name}（只允许小写字母、数字、连字符、下划线，1–64 字符）");
+        return 2;
+    }
+    let skill = match store.read(name) {
+        Ok(skill) => skill,
+        Err(err) if err.code() == "not_found" => {
+            eprintln!(
+                "没有这个技能：{name}（在 {} 下找不到 {name}/SKILL.md）",
+                store.root().display()
+            );
+            return 1;
+        }
+        Err(err) => return fail(&format!("读技能失败：{err}")),
+    };
+    if json {
+        let values: Vec<String> = skill
+            .frontmatter
+            .iter()
+            .map(|(key, value)| format!("{}:{}", json_str(key), json_str(value)))
+            .collect();
+        println!(
+            "{{\"summary\":{},\"frontmatter\":{{{}}},\"body\":{}}}",
+            summary_json(&skill.summary),
+            values.join(","),
+            json_str(&skill.body)
+        );
+        return 0;
+    }
+    println!(
+        "# {}  ·  {}",
+        skill.summary.name,
+        human_bytes(skill.summary.bytes)
+    );
+    println!("# {}", skill.summary.path.display());
+    if !skill.frontmatter.is_empty() {
+        println!("---");
+        for (key, value) in &skill.frontmatter {
+            println!("{key}: {value}");
+        }
+        println!("---");
+    }
+    print!("{}", skill.body);
+    if !skill.body.ends_with('\n') {
+        println!();
+    }
+    for warning in &skill.summary.warnings {
+        eprintln!("warning: {warning}");
+    }
+    0
+}
+
+fn search(data_dir: &Path, json: bool, query: &str, limit: usize) -> i32 {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        eprintln!("要搜什么？给一个非空的词");
+        return 2;
+    }
+    let store = store(data_dir);
+    let limit = limit.clamp(1, 30);
+    let all = match store.list() {
+        Ok(items) => items,
+        Err(err) => return fail(&format!("读技能库失败：{err}")),
+    };
+    let scanned = all.len();
+    let mut hits = Vec::new();
+    for item in all {
+        let raw = match store.read_raw(&item.name) {
+            Ok(text) => text,
+            // 读不了就当没命中：搜索是尽力而为，不该因为一个坏文件整条命令失败。
+            Err(_) => continue,
+        };
+        let lower = raw.to_lowercase();
+        if !lower.contains(&needle) {
+            continue;
+        }
+        let lines: Vec<String> = raw
+            .lines()
+            .filter(|line| line.to_lowercase().contains(&needle))
+            .take(3)
+            .map(|line| clip(line.trim(), 160))
+            .collect();
+        hits.push((item, lines));
+        if hits.len() >= limit {
+            break;
+        }
+    }
+    if json {
+        let body: Vec<String> = hits
+            .iter()
+            .map(|(item, lines)| {
+                let lines: Vec<String> = lines.iter().map(|line| json_str(line)).collect();
+                format!(
+                    "{{\"summary\":{},\"lines\":[{}]}}",
+                    summary_json(item),
+                    lines.join(",")
+                )
+            })
+            .collect();
+        println!(
+            "{{\"query\":{},\"scanned\":{},\"count\":{},\"items\":[{}]}}",
+            json_str(query),
+            scanned,
+            hits.len(),
+            body.join(",")
+        );
+        return 0;
+    }
+    if hits.is_empty() {
+        println!("没有命中（扫了 {scanned} 个技能的正文）");
+        return 0;
+    }
+    for (item, lines) in &hits {
+        println!("{} — {}", item.name, item.description);
+        for line in lines {
+            println!("    {line}");
+        }
+    }
+    println!("\n{} 个技能命中（扫了 {scanned} 个正文）", hits.len());
+    0
+}
+
+fn count_all(store: &SkillStore) -> usize {
+    store.list().map(|items| items.len()).unwrap_or(0)
+}
+
+fn summary_json(item: &lumen_store::SkillSummary) -> String {
+    let warnings: Vec<String> = item.warnings.iter().map(|text| json_str(text)).collect();
+    format!(
+        "{{\"name\":{},\"description\":{},\"enabled\":{},\"path\":{},\"bytes\":{},\"updatedAt\":{},\"warnings\":[{}]}}",
+        json_str(&item.name),
+        json_str(&item.description),
+        item.enabled,
+        json_str(&item.path.display().to_string()),
+        item.bytes,
+        json_str(&item.updated_at),
+        warnings.join(",")
+    )
+}
+
+/// 人读输出里的字节数：技能都很小，超过 1 KiB 才换算。
+fn human_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    }
+}
+
+/// 按字符（不是字节）截断：中文技能文档按字节切会切出半个字。
+fn clip(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// 极简 JSON 字符串转义：本仓不引 `serde_json` 到这个只读命令里也够用。
+fn json_str(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn fail(message: &str) -> i32 {
+    eprintln!("{message}");
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_counts_characters_not_bytes() {
+        let text = "技能的名字必须是小写字母";
+        let clipped = clip(text, 5);
+        assert_eq!(clipped.chars().count(), 5);
+        assert!(clipped.ends_with('…'));
+        assert_eq!(clip("短", 10), "短");
+    }
+
+    #[test]
+    fn json_strings_escape_quotes_and_newlines() {
+        assert_eq!(json_str("a\"b"), "\"a\\\"b\"");
+        assert_eq!(json_str("a\nb"), "\"a\\nb\"");
+        assert_eq!(json_str("中文"), "\"中文\"");
+    }
+
+    #[test]
+    fn human_bytes_switches_at_one_kib() {
+        assert_eq!(human_bytes(1023), "1023 B");
+        assert_eq!(human_bytes(2048), "2.0 KiB");
+    }
+}

@@ -28,6 +28,7 @@ mod doctor_cli;
 mod instance;
 mod pair_cli;
 mod plugin_cli;
+mod skill_cli;
 
 use instance::{AcquireError, InstanceLock};
 
@@ -105,6 +106,11 @@ enum Command {
     Audit(audit_cli::AuditCli),
     /// 体检：十二项检查一次问清「现在为什么不对劲」（默认只读，不启服务；`--fix` 多做三件安全动作，并落一份缺失技能清单）
     Doctor(doctor_cli::DoctorCli),
+    /// 技能库：只读地列出、查看、搜索磁盘上的技能（写与采纳留在 /skills 页）
+    Skill {
+        #[command(subcommand)]
+        action: skill_cli::SkillAction,
+    },
 }
 
 fn main() -> ExitCode {
@@ -128,6 +134,10 @@ fn main() -> ExitCode {
         Some(Command::Audit(args)) => {
             let data_dir = cli.data_dir.clone();
             return ExitCode::from(audit_cli::run(args, data_dir) as u8);
+        }
+        Some(Command::Skill { action }) => {
+            let data_dir = cli.data_dir.clone();
+            return ExitCode::from(skill_cli::run(action, data_dir) as u8);
         }
         Some(Command::Doctor(mut args)) => {
             let data_dir = cli.data_dir.clone();
