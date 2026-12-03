@@ -624,14 +624,28 @@ impl Tool for SkillDraft {
 
         let store = store(ctx);
         let summary = store.save_draft(&name, &description, &body, &origin)?;
+        // 描述短不拦（半成品先落地），但要把代价说清楚：采纳后它进的是**清单**，
+        // 模型在清单里只看得到这一行字，看不到正文。12 字这个判据与 `/api/skills`
+        // 的 `thinDescription`、`/skills` 行内提示、复盘条标记共用同一个常量。
+        let chars = summary.description.chars().count();
+        let hint = if summary.thin_description {
+            format!(
+                "\n注意：描述只有 {chars} 字（少于 {}）：采纳前最好补一句「什么时候该用、产出什么」，\
+                 否则模型很难判断何时该读它。",
+                lumen_store::THIN_DESCRIPTION_CHARS
+            )
+        } else {
+            String::new()
+        };
         Ok(ToolOutput::ok(format!(
             "已存为候选技能 `{}`，需要在 /skills 页（或 `POST /api/skills/drafts/{}/promote`）\
-             由人采纳后才会进入清单。",
+             由人采纳后才会进入清单。{hint}",
             summary.name, summary.name
         ))
         .with_display(json!({
             "name": summary.name,
             "description": summary.description,
+            "description_chars": chars,
             "thin_description": summary.thin_description,
             "proposed_by": summary.proposed_by,
             "proposed_at": summary.proposed_at,
@@ -1197,6 +1211,50 @@ mod tests {
             .await
             .expect("覆盖候选");
         assert!(listed.display.is_some());
+    }
+
+    /// 描述短不拦（半成品先落地），但工具必须把代价说清楚，并且报出字数。
+    #[tokio::test]
+    async fn draft_tool_explains_short_description() {
+        let dir = TempDir::new("draft-thin");
+        let ctx = context(dir.path());
+        let short = SkillDraft
+            .call(
+                &ctx,
+                json!({ "name": "thin-one", "description": "起草", "body": "正文" }),
+            )
+            .await
+            .expect("写成功");
+        assert!(!short.is_error);
+        assert!(short.content.contains("描述只有 2 字"), "{}", short.content);
+        assert!(short.content.contains("少于 12"), "{}", short.content);
+        assert!(short.content.contains("什么时候该用"), "{}", short.content);
+        assert_eq!(
+            short
+                .display
+                .as_ref()
+                .and_then(|d| d["description_chars"].as_i64()),
+            Some(2)
+        );
+
+        let fat = SkillDraft
+            .call(
+                &ctx,
+                json!({
+                    "name": "fat-one",
+                    "description": "把崩溃转成可读的栈，先看帧再定位",
+                    "body": "正文",
+                }),
+            )
+            .await
+            .expect("写成功");
+        assert!(!fat.content.contains("注意：描述只有"), "{}", fat.content);
+        assert_eq!(
+            fat.display
+                .as_ref()
+                .and_then(|d| d["description_chars"].as_i64()),
+            Some(16)
+        );
     }
 
     #[tokio::test]
