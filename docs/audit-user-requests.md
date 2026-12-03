@@ -983,3 +983,22 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 2. 只检查「短」，不检查「说的是不是产出」——`description` 该答「什么时候该用它、产出什么」，现在无法自动判断；
 3. CLI `lumen skill list --json` 在子代理切片里没跟上（`skill_cli.rs` 不在它的范围），我已补上 `thinDescription`，但导出 JSON 仍是手写串，字段一多就容易漏——该换成 `serde_json`；
 4. Windows 真机仍未跑。
+
+## 五十七、0.84.0 的复核：把「描述短」接进复盘
+
+0.83.0 能判定「描述太短」，0.82.0 能算「被挑中却没读过」；这版把两者接起来，让复盘里那几条缺口直接标出**原因**。
+
+**判据只写一份**：`gaps[].thinDescription` 与 `/api/skills` 的 `thinDescription` 用的是同一个 `THIN_DESCRIPTION_CHARS = 12`。台帐层没有「再判一次短不短」的余地，否则两边迟早飘。
+
+**排序是 `gap desc → thin desc → 名字 asc`**：描述短只是**多一个已知原因**，不是新档位——它不能盖过缺口大小，只在同 gap 时把「改一句话就能解决」的提前。两侧都有测试钉：`z-thin` 压过 `a-fat`（同为 gap 3），而 `b-thin-small`（gap 1）仍排最后。
+
+**组标题数字用渲染条数**：`totals.thinGaps` 是截断前的全量，chip 每组只渲染 3 颗。标题与它下面那排 chips 是同一块内容，写全量会出现「说 3 条」却只有一颗带标记的错位。全量留在台账层。
+
+**顺带把 CLI 的 JSON 换成 serde**：`lumen skill` 的四个命令原来各有手写串，0.83 的 `thinDescription` 就因此漏过一次。现在统一成 `serde(rename_all = "camelCase")` 结构，`emit()` 序列化失败走退出码 1。
+
+**这版没解决的**
+
+1. 12 字仍是启发式：能又短又准，也能又长又废话；
+2. 只查「短」，不查「说的是不是产出」；
+3. 组内只展示前 3 颗 chip，薄但不在这 3 颗里的缺口看不到——全量数字在 `totals.thinGaps`，页面没有专门的「只看描述短的 gap」筛选；
+4. Windows 真机仍未跑。
