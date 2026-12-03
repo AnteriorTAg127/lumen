@@ -2238,7 +2238,8 @@ check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: appl
 check "$(curl -fsS "${AUTH[@]}" -X DELETE "$BASE/providers/$JEV_ID" | json 'd["ok"]')" "True" "清理 Jev 提供商"
 
 # ---- 生成类工具与技能库 ----------------------------------------------------
-check "$(curl -fsS "${AUTH[@]}" "$BASE/tools" | json 'all(any(t["name"] == n for t in d) for n in ("image_generate","music_generate","video_generate","audio_generate","skill_list","skill_read","skill_write","skill_delete"))')" "True" "生成与技能工具已注册"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/tools" | json 'all(any(t["name"] == n for t in d) for n in ("image_generate","music_generate","video_generate","audio_generate","skill_list","skill_search","skill_read","skill_write","skill_delete","skill_draft","skill_drafts"))')" "True" "生成与技能工具已注册（含候选技能三件套）"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/tools" | json 'all(any(t["name"] == n and t["dangerous"] is False for t in d) for n in ("skill_search","skill_draft","skill_drafts"))')" "True" "候选技能工具不走审批（采纳权在人，不在 tools）"
 check "$(curl -fsS "${AUTH[@]}" "$BASE/tools" | json '[t for t in d if t["name"] == "skill_delete"][0]["dangerous"]')" "False" "删除技能不再走审批（有 confirm 兜底）"
 SKILL_ROOT=$(curl -fsS "${AUTH[@]}" "$BASE/skills" | json 'd["root"]')
 check "$(printf '%s' "$SKILL_ROOT" | grep -q '/skills$' && echo True || echo False)" "True" "技能根目录"
@@ -2249,6 +2250,29 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/skills?enabledOnly=true" | json 'all(item
 check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X PUT "$BASE/skills/Bad-Name" -H 'content-type: application/json' -d '{"body":"x"}')" "400" "非法技能名被拒"
 check "$(curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/smoke-skill" | json 'd["deleted"] == "smoke-skill"')" "True" "删除技能"
 check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/skills/smoke-skill")" "404" "删掉的技能读不到"
+
+# 候选技能（draft）：模型只能提，采纳/丢弃只由人（页面或 HTTP）。四项覆盖
+# 「建 → 采纳 → 同名 409 → 非法名 400」。
+DRAFT_CREATED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/skills/drafts" -H 'content-type: application/json' \
+  -d '{"name":"smoke-draft","description":"候选：冒烟用","body":"## 步骤\n1. 先提后采纳。","proposedBy":"session:smoke"}')
+DRAFT_LISTED=$(curl -fsS "${AUTH[@]}" "$BASE/skills/drafts")
+check "$(printf '%s' "$DRAFT_CREATED" | json 'd["name"] == "smoke-draft" and d["proposedBy"] == "session:smoke"' >/dev/null && printf '%s' "$DRAFT_LISTED" | json 'd["count"] == 1 and d["items"][0]["name"] == "smoke-draft" and d["items"][0]["description"] == "候选：冒烟用"' >/dev/null && echo True || echo False)" "True" "写候选技能并出现在候选列表"
+
+DRAFT_PROMOTED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/skills/drafts/smoke-draft/promote" -H 'content-type: application/json' -d '{}')
+DRAFT_LEFT=$(curl -fsS "${AUTH[@]}" "$BASE/skills/drafts")
+SKILL_AFTER=$(curl -fsS "${AUTH[@]}" "$BASE/skills?query=smoke-draft")
+check "$(printf '%s' "$DRAFT_PROMOTED" | json 'd["promoted"] is True and d["skill"]["summary"]["name"] == "smoke-draft" and d["skill"]["frontmatter"]["proposed-by"] == "session:smoke"' >/dev/null && printf '%s' "$SKILL_AFTER" | json 'len(d["items"]) == 1 and d["items"][0]["enabled"] is True' >/dev/null && printf '%s' "$DRAFT_LEFT" | json 'd["count"] == 0' >/dev/null && echo True || echo False)" "True" "采纳后技能进清单、候选消失"
+
+curl -fsS "${AUTH[@]}" -X POST "$BASE/skills/drafts" -H 'content-type: application/json' \
+  -d '{"name":"smoke-taken","description":"会被同名技能挡住","body":"候选正文"}' >/dev/null
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/smoke-taken" -H 'content-type: application/json' \
+  -d '{"description":"先占位的真技能","body":"真正文"}' >/dev/null
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/skills/drafts/smoke-taken/promote" -H 'content-type: application/json' -d '{}')" "409" "同名技能已存在时采纳默认 409"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/drafts/smoke-taken" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/smoke-taken" >/dev/null
+
+check "$(curl -sS -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X POST "$BASE/skills/drafts" -H 'content-type: application/json' -d '{"name":"Bad-Name","body":"x"}')" "400" "非法候选名被拒"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/smoke-draft" >/dev/null
 
 # ---- 出网与代理 ------------------------------------------------------------
 check "$(curl -fsS "${AUTH[@]}" "$BASE/network" | json 'isinstance(d["usesProxy"], bool) and d["connectTimeoutSecs"] >= 3 and d["defaultProbeUrl"].startswith("http")')" "True" "出网状态可读"
@@ -2703,6 +2727,30 @@ rm -rf "$NOISE_A" "$NOISE_C"
 kill_doctor_hook
 rm -f "$HOOK_FILE" "$HOOK_POSTS" "$HOOK_LOG"
 
+
+# ---- `lumen skill`：只读地看一眼磁盘技能库 ------------------------------------
+# 这条命令的设计前提是「不启服务也能用」，所以它读的就是 $DATA_DIR，而不是上面那个
+# 跑在 $PORT 上的宿主。先经 HTTP 建一个自己的夹具（前面那些技能到这里都删掉了），
+# 五项覆盖：JSON 形状、人读输出、搜索命中、两种参数错退出码，最后删掉夹具。
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/smoke-cli-skill" -H 'content-type: application/json' \
+  -d '{"description":"冒烟用技能：CLI 夹具","body":"## 步骤\n1. 读一遍。","allowedTools":"fs_read"}' >/dev/null
+SKILL_JSON=$("$BIN" skill --data-dir "$DATA_DIR" list --json)
+check "$(printf '%s' "$SKILL_JSON" | json 'd["count"] >= 1 and any(i["name"] == "smoke-cli-skill" and i["enabled"] for i in d["items"])')" \
+  "True" "CLI skill list --json：形状与 GET /api/skills 一致"
+check "$("$BIN" skill --data-dir "$DATA_DIR" list | grep -c 'smoke-cli-skill')" \
+  "1" "CLI skill list：人读表格列出技能名"
+check "$("$BIN" skill --data-dir "$DATA_DIR" search 冒烟 | grep -c 'smoke-cli-skill')" \
+  "1" "CLI skill search：说明里搜到并打出技能名"
+
+set +e
+"$BIN" skill --data-dir "$DATA_DIR" show 'Bad-Name' >/dev/null 2>&1
+SKILL_BAD_NAME=$?
+"$BIN" skill --data-dir "$DATA_DIR" show 'no-such-skill' >/dev/null 2>&1
+SKILL_MISSING=$?
+set -e
+check "$SKILL_BAD_NAME/$SKILL_MISSING" "2/1" \
+  "CLI skill show：非法名退出码 2、不存在退出码 1（脚本能靠退出码分支）"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/smoke-cli-skill" >/dev/null
 
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
 [[ "$FAIL" -eq 0 ]]

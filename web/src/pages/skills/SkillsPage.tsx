@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Modal } from '../../components/Modal';
 import { api } from '../../lib/api';
 import type { SkillDetail, SkillSummary } from '../../lib/types';
+import { SkillDrafts } from './SkillDrafts';
 import { SkillEditor } from './SkillEditor';
 import {
   EMPTY_DRAFT, SKILL_TEMPLATES, seedFrom, sizeText, skillError, updatedText, type SkillDraft, type SkillTemplate,
@@ -21,6 +22,9 @@ export function SkillsPage(): JSX.Element {
   const [enabledOnly, setEnabledOnly] = useState(false);
   const [loading, setLoading] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
+  // 编辑器按 key 重挂载才会重读 detail；候选采纳会换掉同一技能的正文，
+  // 只 setDetail 不动 key 的话，编辑器里留着的还是采纳前的旧基线（保存就写回去了）。
+  const [detailEpoch, setDetailEpoch] = useState(0);
   const [selected, setSelected] = useState<string>();
   const [detail, setDetail] = useState<SkillDetail>();
   const [detailLoading, setDetailLoading] = useState(false);
@@ -142,6 +146,22 @@ export function SkillsPage(): JSX.Element {
     setReloadKey(key => key + 1);
   }
 
+  /**
+   * 候选被采纳：技能清单要立刻看见它（不然人点完「采纳」还得刷新一下才信）。
+   * toast 由候选面板负责，这里只做清单/计数的合并，再触发一次全量重读对齐总数。
+   */
+  function promoted(next: SkillDetail): void {
+    const name = next.summary.name;
+    setCreating(false);
+    setSeed(undefined);
+    setSelected(name);
+    setDetail(next);
+    setDetailEpoch(value => value + 1);
+    setItems(current => [...current.filter(item => item.name !== name), next.summary]);
+    setKnownNames(current => current.includes(name) ? current : [...current, name]);
+    setReloadKey(key => key + 1);
+  }
+
   const filtered = query.trim().length > 0 || enabledOnly;
   const beforeSaved = creating ? `new:${seed?.name ?? 'blank'}` : selected;
 
@@ -158,6 +178,8 @@ export function SkillsPage(): JSX.Element {
           <span><b>{totals.enabled}</b> 启用</span>
         </div>
       </header>
+
+      <SkillDrafts reloadKey={reloadKey} notify={notify} onPromoted={promoted}/>
 
       <div className="skills-layout">
         <aside className="skills-list" aria-label="技能清单">
@@ -197,7 +219,7 @@ export function SkillsPage(): JSX.Element {
           {creating && <SkillEditor key={beforeSaved} mode="new" seed={seed ?? EMPTY_DRAFT} existingNames={knownNames} toggling={false}
             notify={notify} onSaved={saved} onToggle={() => undefined} onDelete={() => undefined}/>}
 
-          {!creating && detail && <SkillEditor key={beforeSaved} mode="existing" detail={detail} existingNames={knownNames} toggling={toggling}
+          {!creating && detail && <SkillEditor key={`${beforeSaved}:${detailEpoch}`} mode="existing" detail={detail} existingNames={knownNames} toggling={toggling}
             notify={notify} onSaved={saved} onToggle={enabled => void toggle(enabled)} onDelete={() => setPendingDelete(detail.summary.name)}/>}
 
           {!creating && !detail && detailLoading && <div className="skills-loading" aria-live="polite">

@@ -12,7 +12,8 @@ import type { PluginBundle, PluginImportReport,
   Provider, ProviderKind,
   AgentPreset, PresetApplied, PresetDownload, PresetImportOptions, PresetPreview, PresetImport, PresetImported, PresetInput, PresetList, PresetSaved, PresetUndo,
   ProviderInput, ProviderTestResult, Session, SessionInput, SessionStats,
-  SkillDeleted, SkillDetail, SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
+  SkillDeleted, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary,
+  SkillListResult, SkillSaveInput, SkillSaveResult, SkillToggleResult,
   StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
 } from './types';
@@ -760,6 +761,33 @@ export const api = {
   saveSkill: (name: string, input: SkillSaveInput) => json<SkillSaveResult>('PUT', `/skills/${segment(name)}`, input),
   toggleSkill: (name: string, enabled: boolean) => patch<SkillToggleResult>(`/skills/${segment(name)}`, { enabled }),
   deleteSkill: (name: string) => del<SkillDeleted>(`/skills/${segment(name)}`),
+  // 候选技能：模型用 `skill_draft` 沉淀的草稿，采纳后才变成技能。这五个方法都是「人 review 用」的，
+  // 模型没有采纳工具，所以这里也只在技能页调用。
+  skillDrafts: () => via(
+    () => get<SkillDraftListResult>('/skills/drafts'),
+    () => mock.skillDrafts(),
+  ),
+  skillDraft: (name: string) => via(
+    () => get<SkillDraftDetail>(`/skills/drafts/${segment(name)}`),
+    () => mock.skillDraft(name),
+  ),
+  saveSkillDraft: (input: SkillDraftInput) => via(
+    // 后端创建后回的是 `DraftSummary`（不带 body）；要看全文得再 GET 一次。
+    () => post<SkillDraftSummary>('/skills/drafts', input),
+    () => mock.saveSkillDraft(input),
+  ),
+  /**
+   * 采纳一条候选。技能已存在且没给 `overwrite` 时后端回 **409**——调用方要先把
+   * 「用草稿覆盖它吗？」问清楚，再带 `overwrite: true` 重发。
+   */
+  promoteSkillDraft: (name: string, overwrite = false) => via(
+    () => post<SkillDraftPromoteResult>(`/skills/drafts/${segment(name)}/promote`, overwrite ? { overwrite: true } : {}),
+    () => mock.promoteSkillDraft(name, overwrite),
+  ),
+  deleteSkillDraft: (name: string) => via(
+    () => del<SkillDraftDeleted>(`/skills/drafts/${segment(name)}`),
+    () => mock.deleteSkillDraft(name),
+  ),
 };
 
 /**

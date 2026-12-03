@@ -1,7 +1,8 @@
+import { ApiError } from './api';
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, SkillListResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -185,6 +186,86 @@ let skillRows: MockSkillRow[] = [
     content: '起草文档：先列三级结构，再逐节写正文；润色时保留原意，只改措辞与顺序。',
   },
 ];
+/**
+ * 演示模式的候选技能（draft）：真后端把它们存在 `<data_dir>/skills/_drafts/<name>.md`，
+ * 这里用一张内存 Map 同构地回放。种子 1–2 条，`proposedAt` 必须是过去的时间——
+ * 界面会把它渲染成「来自会话 · MM-DD HH:mm」，用未来时间当种子会露馅。
+ *
+ * `body` 只在「查看 / 采纳」时用，列表响应里不带它（和真后端的 `DraftSummary` 一致）。
+ */
+type MockSkillDraftRow = SkillDraftSummary & { body: string };
+const DRAFT_LIMIT = 200;
+const DRAFT_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const hoursAgo = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+const draftBytes = (body: string) => new TextEncoder().encode(body).length;
+const seedDraft = (row: Omit<MockSkillDraftRow, 'bytes' | 'updatedAt' | 'warnings'>): MockSkillDraftRow => ({
+  ...row, bytes: draftBytes(row.body), updatedAt: row.proposedAt, warnings: [],
+});
+const skillDraftRows: Map<string, MockSkillDraftRow> = new Map([
+  ['release-checklist', seedDraft({
+    name: 'release-checklist',
+    description: '发版前按顺序过一遍：版本号、变更日志、回归、回滚点。',
+    proposedBy: 'session:s_demo',
+    proposedAt: hoursAgo(15),
+    sourceSession: 's_demo',
+    body: `# 发版检查清单
+
+## 顺序
+1. 版本号与 tag 对得上（\`package.json\` / \`Cargo.toml\` / 关于页）。
+2. 变更日志按「新增 / 修复 / 破坏性变更」归类，破坏性变更给迁移动作。
+3. 跑一遍冒烟：健康检查、登录、主流程、错误路径。
+4. 记下回滚点（镜像 tag + 数据迁移方向），写进发布单。
+
+## 约束
+- 每一步都要有可核对的证据（链接、命令输出、截图）。
+- 没有证据的步骤不算过。`,
+  })],
+  ['incident-triage', seedDraft({
+    name: 'incident-triage',
+    description: '线上故障先定影响面再定位：止血、通报、复盘三段。',
+    proposedBy: 'session:s_demo',
+    proposedAt: hoursAgo(3),
+    sourceSession: 's_demo',
+    body: `# 线上故障分诊
+
+## 止血
+- 先确认影响面：哪些用户、哪些接口、是否还在扩大。
+- 有开关就先关，别一边查一边流血。
+
+## 通报
+- 每 15 分钟同步一次：已确认事实、正在做什么、下一次同步时间。
+
+## 复盘
+- 时间线按分钟记；根因写「机制」而不是「谁」。`,
+  })],
+]);
+/** 候选摘要（列表不带正文）。 */
+const draftSummary = (row: MockSkillDraftRow): SkillDraftSummary => {
+  const { body: _body, ...rest } = row;
+  return clone(rest);
+};
+const findDraft = (name: string): MockSkillDraftRow => {
+  const row = skillDraftRows.get(name);
+  if (!row) throw new ApiError(404, `找不到候选技能：${name}`);
+  return row;
+};
+/** 把候选真落成技能：写进演示技能库（等价真后端的 `SKILL.md` 落盘）。 */
+const draftToSkill = (row: MockSkillDraftRow) => {
+  const summary: SkillSummary = {
+    name: row.name, description: row.description, enabled: true, bytes: row.bytes,
+    updatedAt: date(), path: `/mock/skills/${row.name}/SKILL.md`, warnings: [...row.warnings],
+  };
+  const content = row.body;
+  const existing = skillRows.find(item => item.name === row.name);
+  if (existing) Object.assign(existing, { description: summary.description, enabled: true, bytes: summary.bytes, updatedAt: summary.updatedAt, warnings: summary.warnings, content });
+  else skillRows = [...skillRows, { ...summary, content }];
+  const skill: SkillDetail = {
+    summary: clone(summary),
+    frontmatter: { name: row.name, description: row.description },
+    body: row.body,
+  };
+  return skill;
+};
 /** 预设名 trim 后 1–40 字符；后端是准的，这里只是先把明显不合规的挡住。 */
 const presetName = (value: string) => value.trim().slice(0, 40);
 function savePreset(input: PresetInput, id = makeId('preset_'), isUpdate = false): PresetSaved {
@@ -1215,6 +1296,56 @@ export const mock = {
       // 列表响应不带正文（真后端只给 bytes），正文只在导出 / 导入时用。
       .map(({ content: _content, ...rest }) => rest);
     return clone({ items, root: '/mock/skills' });
+  },
+  // ------------------------------------------------------------ 候选技能（draft）
+  skillDrafts: (): SkillDraftListResult => {
+    // 与真后端一致：新的在前（proposedAt 降序），列表不带正文。
+    const items = [...skillDraftRows.values()]
+      .sort((a, b) => b.proposedAt.localeCompare(a.proposedAt))
+      .map(draftSummary);
+    return clone({ count: items.length, items });
+  },
+  skillDraft: (name: string): SkillDraftDetail => clone(findDraft(name)),
+  saveSkillDraft: (input: SkillDraftInput): SkillDraftSummary => {
+    const name = input.name.trim();
+    if (!DRAFT_NAME_RE.test(name)) throw new ApiError(400, `候选技能名不合法：${name || '（空）'}（要 ^[a-z0-9][a-z0-9_-]{0,63}$）`);
+    const body = input.body ?? '';
+    if (!body.trim()) throw new ApiError(400, '草稿正文不能为空');
+    if (!skillDraftRows.has(name) && skillDraftRows.size >= DRAFT_LIMIT) {
+      throw new ApiError(409, `候选技能最多 ${DRAFT_LIMIT} 条，先采纳或丢弃一些`);
+    }
+    const now = new Date().toISOString();
+    const previous = skillDraftRows.get(name);
+    const row: MockSkillDraftRow = {
+      name,
+      description: input.description?.trim() ?? '',
+      // 重提议同一名字时不改「谁提的 / 何时提的」，只换正文——和真后端保留 proposedAt 一致。
+      proposedBy: previous?.proposedBy ?? input.proposedBy?.trim() ?? 'session:s_demo',
+      proposedAt: previous?.proposedAt ?? now,
+      sourceSession: previous?.sourceSession ?? input.sourceSession?.trim() ?? null,
+      bytes: draftBytes(body),
+      updatedAt: now,
+      warnings: previous?.warnings ?? [],
+      body,
+    };
+    skillDraftRows.set(name, row);
+    // 与真后端一致：创建/重提回摘要，正文要单独 GET（列表响应也不带正文）。
+    return clone(draftSummary(row));
+  },
+  promoteSkillDraft: (name: string, overwrite = false): SkillDraftPromoteResult => {
+    const draft = findDraft(name);
+    if (skillRows.some(item => item.name === name) && !overwrite) {
+      // 演示模式的文案与真后端 409 的语义逐字对齐：界面靠这句话决定要不要弹「覆盖」确认。
+      throw new ApiError(409, `技能已存在：${name}（要用 overwrite 覆盖）`);
+    }
+    const skill = draftToSkill(draft);
+    skillDraftRows.delete(name);
+    return clone({ skill, promoted: true as const });
+  },
+  deleteSkillDraft: (name: string): SkillDraftDeleted => {
+    findDraft(name);
+    skillDraftRows.delete(name);
+    return clone({ deleted: true as const, name });
   },
   /** 会话预设：列表带条数，形状对齐 `GET /api/presets` 的 `{ items, count }`。 */
   presets: (): PresetList => clone({ items: presetRows, count: presetRows.length }),

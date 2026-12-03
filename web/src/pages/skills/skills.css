@@ -243,6 +243,78 @@
 .skills-loading { display: grid; gap: 8px; }
 .skills-loading p { margin: 0; color: var(--muted); font-size: 12px; }
 
+/* ---------------------------------------------------------------- 候选技能（draft） */
+/* 草稿不在技能目录里：这块面板是它们进入清单的唯一闸门，视觉上做成页头下方的一整条。 */
+.skill-drafts {
+  display: grid; gap: 10px; min-width: 0; margin-bottom: 16px; padding: 12px 14px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow);
+}
+.skill-drafts-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.skill-drafts-title { display: flex; align-items: flex-start; gap: 9px; min-width: 0; }
+.skill-drafts-icon {
+  flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 9px;
+  color: var(--accent); background: var(--hero-tint); border: 1px solid var(--line);
+}
+.skill-drafts-title h2 { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 14px; font-weight: 660; color: var(--text); }
+.skill-drafts-title p { margin: 3px 0 0; color: var(--muted); font-size: 11.5px; }
+.skill-drafts-badge {
+  min-width: 20px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--field); color: var(--body); font: 640 11px var(--mono); text-align: center;
+}
+.skill-drafts-badge[data-draft-count='0'] { color: var(--dim); }
+.skill-drafts-empty { margin: 0; padding: 2px 0 2px 37px; color: var(--muted); font-size: 12px; }
+.skill-drafts-empty code {
+  padding: 1px 4px; border: 1px solid var(--soft-line); border-radius: 5px;
+  background: var(--field); color: var(--body); font: 11.5px var(--mono);
+}
+.skill-drafts-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.skill-drafts-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px;
+  padding: 9px 10px; border: 1px solid var(--line); border-radius: 11px; background: var(--field);
+}
+.skill-drafts-main { display: grid; gap: 2px; min-width: 0; }
+.skill-drafts-row-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.skill-drafts-row-head b { color: var(--text); font-size: 12.5px; font-weight: 640; overflow-wrap: anywhere; }
+.skill-drafts-warn { display: inline-flex; align-items: center; gap: 3px; color: var(--danger); font-size: 10.5px; white-space: nowrap; }
+.skill-drafts-desc {
+  margin: 0; color: var(--body); font-size: 11.5px; line-height: 1.55;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.skill-drafts-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; color: var(--dim); font-size: 10.5px; }
+.skill-drafts-meta span { min-width: 0; }
+.skill-drafts-session { font-family: var(--mono); opacity: .8; overflow-wrap: anywhere; }
+.skill-drafts-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+.skill-drafts-actions .skills-button { min-height: 29px; padding: 0 9px; font-size: 12px; }
+.skill-drafts-error {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--danger) 34%, var(--line)); border-radius: 10px;
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface)); color: var(--danger); font-size: 12px;
+}
+.skill-drafts-error span { min-width: 0; overflow-wrap: anywhere; }
+.skill-drafts-error .skills-button { margin-left: auto; }
+.skill-drafts-loading { display: flex; align-items: center; gap: 8px; }
+.skill-drafts-loading p { margin: 0; color: var(--muted); font-size: 12px; }
+.skill-drafts-hint { margin: 0; color: var(--muted); font-size: 12px; }
+.skill-drafts-hint code { font-family: var(--mono); color: var(--text); }
+
+/* 查看浮层：只读原文，刻意不渲染 Markdown（草稿要让人看到模型到底写了什么）。 */
+.skill-drafts-view { width: min(100%, 720px); }
+.skill-drafts-view-body {
+  max-height: min(58vh, 520px); overflow: auto; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--field);
+}
+.skill-drafts-source { margin: 0; color: var(--body); font: 11.5px/1.65 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* 窄屏：按钮换行铺开，别把名字和说明挤成一列字。 */
+@media (max-width: 720px) {
+  .skill-drafts { padding: 11px 12px; }
+  .skill-drafts-row { grid-template-columns: minmax(0, 1fr); align-items: stretch; }
+  .skill-drafts-desc { white-space: normal; }
+  .skill-drafts-actions { justify-content: flex-start; }
+  .skill-drafts-actions .skills-button { flex: 0 0 auto; }
+  .skill-drafts-empty { padding-left: 0; }
+}
+
 /* ---------------------------------------------------------------- 弹窗与提示 */
 .modal.skills-dialog { width: min(100%, 520px); padding: 16px 18px; }
 .skills-dialog-text { margin: 0 0 12px; color: var(--body); font-size: 13px; line-height: 1.7; }

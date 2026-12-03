@@ -22,11 +22,12 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // ---------- 参数 ----------
 function parseArgs(argv) {
-  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '', marketRepo: '', marketUrl: '', trustedKey: '', foreignKey: '', cmdSession: '', pagePlugin: 'pagedemo', warnPlugin: 'warndemo', traceSession: '' };
+  const args = { base: 'http://127.0.0.1:7811', out: '/tmp/lumen-e2e', chrome: '', marketRepo: '', marketUrl: '', trustedKey: '', foreignKey: '', cmdSession: '', pagePlugin: 'pagedemo', warnPlugin: 'warndemo', traceSession: '', only: '' };
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index];
     const value = argv[index + 1];
-    if (key === '--base' && value) { args.base = value.replace(/\/$/, ''); index += 1; }
+    if (key === '--only' && value) { args.only = value; index += 1; }
+    else if (key === '--base' && value) { args.base = value.replace(/\/$/, ''); index += 1; }
     else if (key === '--out' && value) { args.out = value; index += 1; }
     else if (key === '--chrome' && value) { args.chrome = value; index += 1; }
     else if (key === '--market-repo' && value) { args.marketRepo = value; index += 1; }
@@ -38,7 +39,7 @@ function parseArgs(argv) {
     else if (key === '--warn-plugin' && value) { args.warnPlugin = value; index += 1; }
     else if (key === '--trace-session' && value) { args.traceSession = value; index += 1; }
     else if (key === '--help' || key === '-h') {
-      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR] [--market-url URL] [--trusted-key HEX] [--foreign-key HEX] [--cmd-session ID] [--page-plugin ID] [--warn-plugin ID] [--trace-session ID]');
+      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR] [--market-url URL] [--trusted-key HEX] [--foreign-key HEX] [--cmd-session ID] [--page-plugin ID] [--warn-plugin ID] [--trace-session ID] [--only PAGE_KEY]');
       process.exit(0);
     }
   }
@@ -571,6 +572,59 @@ const chatPathFor = id => (id ? `/?session=${encodeURIComponent(id)}` : '/');
 /** 会话头「技能白名单」浮层的锚点选择器（ChatPage.tsx 里的 role=dialog + aria-label）。 */
 const DIALOG_SELECTOR = 'div[role=dialog][aria-label="会话技能白名单"]';
 
+// 候选技能页组的播种：两条草稿（一条用来采纳、一条用来丢弃）。
+// 顺序不能反：`POST /api/skills/drafts` 在同名真技能已存在时本身就回 409，
+// 所以草稿先进库，再造同名技能逼出「要用草稿覆盖它吗？」的二次确认。
+async function seedDrafts({ base }) {
+      const stamp = Date.now().toString(36);
+      const keep = `e2e-draft-${stamp}-a`;
+      const drop = `e2e-draft-${stamp}-b`;
+      const seed = { ok: true, base, keep, drop, detail: '' };
+      for (const [name, marker] of [[keep, 'E2E-DRAFT-MARKER-A'], [drop, 'E2E-DRAFT-MARKER-B']]) {
+        try {
+          const response = await fetch(`${base}/api/skills/drafts`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              name,
+              description: `e2e 播种的候选技能 ${name}`,
+              body: `# ${marker}\n\ne2e 播种的候选正文：只用来验证「查看」浮层的原文展示与采纳后的落盘。\n`,
+              proposedBy: 'session:s_e2e',
+              sourceSession: 's_e2e',
+            }),
+          });
+          if (!response.ok) { seed.ok = false; seed.detail = `POST /api/skills/drafts → HTTP ${response.status}`; }
+        } catch (error) {
+          seed.ok = false;
+          seed.detail = `POST /api/skills/drafts 失败：${String(error)}`;
+        }
+      }
+      try {
+        // 候选存好之后再造一个同名真技能（反过来不行：同名技能存在时 POST 候选本身就 409）。
+        // 这样直接点「采纳」会撞 409，逼出「技能已存在，要用草稿覆盖它吗？」。
+        const response = await fetch(`${base}/api/skills/${encodeURIComponent(keep)}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ description: 'e2e 播种：占位技能（等候选覆盖）', body: 'E2E-SKILL-ORIGINAL-BODY', enabled: true }),
+        });
+        if (!response.ok) { seed.ok = false; seed.detail = `PUT /api/skills/{name} → HTTP ${response.status}`; }
+      } catch (error) {
+        seed.ok = false;
+        seed.detail = `PUT /api/skills/{name} 失败：${String(error)}`;
+      }
+      return seed;
+}
+
+// 收尾：采纳出来的技能和两条候选都删干净（断言中途失败也照删）。
+async function cleanDrafts(base, keep, drop) {
+  try {
+    if (base && keep) await fetch(`${base}/api/skills/${encodeURIComponent(keep)}`, { method: 'DELETE' });
+    for (const name of [keep, drop]) {
+      if (base && name) await fetch(`${base}/api/skills/drafts/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    }
+  } catch { /* 清理失败不该把断言结果弄红 */ }
+}
+
 const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version: '' },
   keys = { trusted: '', foreign: '', base: '', cmdSession: '', marketUrl: '', pagePlugin: 'pagedemo', warnPlugin: 'warndemo', traceSession: '' }) => [
   {
@@ -845,6 +899,154 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         save ? \`disabled=\${save.disabled}\` : '没有找到保存按钮');
       return { checks };
     })()`,
+  },
+  {
+    // 候选技能：模型提、人裁决。播种两件事——一条同名技能（逼出 409 覆盖确认）和两条候选
+    // （一条采纳、一条丢弃），跑完在 after 里把技能和残留候选都清掉。
+    key: 'skills-drafts',
+    path: '/skills',
+    // 这条组会故意点一次「采纳」撞 409（验证「要用草稿覆盖它吗？」），
+    // 浏览器把这记成 network error，属于断言的一部分。
+    allowErrors: ['status of 409'],
+    title: '技能页 · 候选技能',
+    before: seedDrafts,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : String(detail) });
+      const panel = document.querySelector('[data-skill-drafts]');
+      const text = (panel ? panel.innerText : '').replace(/\\s+/g, ' ');
+      const rows = [...document.querySelectorAll('[data-draft-name]')];
+      const seeded = rows.filter(row => (row.getAttribute('data-draft-name') || '').startsWith('e2e-draft-'));
+      const badge = document.querySelector('[data-draft-count]');
+      const badgeCount = badge ? Number(badge.getAttribute('data-draft-count')) : NaN;
+      const labels = ['查看', '采纳', '丢弃'];
+      add('候选技能面板可见', !!panel);
+      add('标题与说明齐全', text.includes('候选技能') && text.includes('模型沉淀的草稿，采纳后才进入技能清单'), text.slice(0, 70));
+      add('播种的候选行可见', seeded.length >= 2, seeded.length + ' 行');
+      add('每行都有查看/采纳/丢弃', seeded.length > 0 && seeded.every(row => labels.every(label => [...row.querySelectorAll('button')].some(button => (button.textContent || '').includes(label)))));
+      add('数量徽标 ≥ 2', Number.isFinite(badgeCount) && badgeCount >= 2, badge ? 'data-draft-count=' + badgeCount : '没有徽标');
+      add('查看浮层默认关闭', !document.querySelector('[data-draft-view]'));
+      return { checks };
+    })()`,
+    after: async ({ cdp, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail === undefined ? '' : String(detail) });
+      const keep = (seed && seed.keep) || '';
+      const drop = (seed && seed.drop) || '';
+      const base = (seed && seed.base) || '';
+      add('候选技能播种成功', !!(seed && seed.ok), (seed && seed.detail) || `${keep} / ${drop}`);
+      if (!seed || !seed.ok || !keep || !drop) return checks;
+
+      const waitFor = async (expression, timeout = 8000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if ((await evaluate(cdp, expression)) === true) return true;
+          await sleep(150);
+        }
+        return false;
+      };
+      const selector = (value) => {
+        const quoted = JSON.stringify(value);
+        return `const button = document.querySelector(${quoted});
+          if (!button) return { missing: '找不到 ' + ${quoted} + '（可能已经被点掉或列表还没刷完）' };
+          button.scrollIntoView({ block: 'center' });
+          const rect = button.getBoundingClientRect();
+          const x = Math.round(rect.x + rect.width / 2);
+          const y = Math.round(rect.y + rect.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          const inside = !!hit && (hit === button || button.contains(hit));
+          return { x, y, inside, hit: hit ? (hit.tagName + ' ' + (hit.className || '')) : '' };`;
+      };
+      const clickAt = async (target, label) => {
+        const spot = await clickWithScript(cdp, selector(target));
+        add(label, spot.ok, spot.ok ? '' : spot.detail);
+        return spot.ok;
+      };
+      const badgeCount = async () => evaluate(cdp, `(() => { const node = document.querySelector('[data-draft-count]'); return node ? Number(node.getAttribute('data-draft-count')) : -1; })()`);
+      const toastText = async () => evaluate(cdp, `(() => { const node = document.querySelector('.skills-toast'); return node ? node.innerText.replace(/\\\\s+/g, ' ') : ''; })()`);
+
+      // 1) 查看：开浮层 → 读到 Markdown 原文 → 关掉。
+      await clickAt(`[data-draft-open="${keep}"]`, '点「查看」');
+      const shown = await waitFor(`(() => { const node = document.querySelector('[data-draft-view] .skill-drafts-source'); return !!node && node.textContent.includes('E2E-DRAFT-MARKER-A'); })()`);
+      add('浮层展示草稿原文', shown, shown ? '' : '浮层里没有 E2E-DRAFT-MARKER-A');
+      await clickAt('[data-draft-view-close]', '点「关闭」');
+      add('关闭后浮层消失', await waitFor(`(() => !document.querySelector('[data-draft-view]'))()`));
+
+      // 2) 采纳：同名技能已存在 → 409 → 覆盖确认 → 候选消失 + 落成真技能。
+      await clickAt(`[data-draft-promote="${keep}"]`, '点「采纳」');
+      const asked = await waitFor(`(() => !!document.querySelector('[data-draft-overwrite]'))()`);
+      add('同名技能存在时弹覆盖确认', asked);
+      const askedText = asked ? await evaluate(cdp, `(() => { const node = document.querySelector('[data-draft-overwrite]'); const modal = node ? node.closest('.modal') : null; return modal ? modal.innerText.replace(/\\\\s+/g, ' ') : ''; })()`) : '';
+      add('覆盖确认文案', typeof askedText === 'string' && askedText.includes('技能已存在，要用草稿覆盖它吗？'), askedText);
+      if (asked) await clickAt('[data-draft-overwrite]', '点「覆盖采纳」');
+      add('采纳后候选行消失', await waitFor(`(() => !document.querySelector('[data-draft-name="${keep}"]'))()`));
+      const toast = await toastText();
+      add('采纳 toast 出现', typeof toast === 'string' && toast.includes('已采纳为技能 ' + keep), toast);
+      try {
+        const list = await (await fetch(`${base}/api/skills`)).json();
+        const hit = (list.items || []).some(item => item.name === keep);
+        add('GET /api/skills 出现该技能', hit, hit ? keep : '技能清单里没有 ' + keep);
+        const detail = await (await fetch(`${base}/api/skills/${encodeURIComponent(keep)}`)).json();
+        const overwritten = typeof detail.body === 'string' && detail.body.includes('E2E-DRAFT-MARKER-A');
+        add('技能正文被草稿覆盖', overwritten, overwritten ? '' : '正文里没有 E2E-DRAFT-MARKER-A');
+      } catch (error) {
+        add('GET /api/skills 出现该技能', false, String(error));
+      }
+      // 采纳换的是同一个技能的正文：编辑器必须跟着刷新。否则人看见的还是旧基线，
+      // 下一次保存就把草稿内容覆盖回去——这条断言就是防这个回归的。
+      const pane = await evaluate(cdp, `(() => { const node = document.querySelector('.skills-main textarea'); return node ? node.value : ''; })()`);
+      add('编辑器正文已刷新为草稿内容', typeof pane === 'string' && pane.includes('E2E-DRAFT-MARKER-A'), String(pane).slice(0, 60));
+
+      // 3) 丢弃：二次确认 → 候选少一条。
+      const before = await badgeCount();
+      await clickAt(`[data-draft-discard="${drop}"]`, '点「丢弃」');
+      const confirmShown = await waitFor(`(() => !!document.querySelector('[data-draft-discard-confirm]'))()`);
+      add('丢弃弹出二次确认', confirmShown);
+      if (confirmShown) await clickAt('[data-draft-discard-confirm]', '点「确认丢弃」');
+      add('丢弃后候选行消失', await waitFor(`(() => !document.querySelector('[data-draft-name="${drop}"]'))()`));
+      const after = await badgeCount();
+      add('数量徽标减一', Number.isFinite(before) && Number.isFinite(after) && after === before - 1, before + ' → ' + after);
+      try {
+        const drafts = await (await fetch(`${base}/api/skills/drafts`)).json();
+        const names = (drafts.items || []).map(item => item.name);
+        add('丢弃后不在候选列表里', !names.includes(drop), names.length + ' 条候选');
+      } catch (error) {
+        add('丢弃后不在候选列表里', false, String(error));
+      }
+
+      await cleanDrafts(base, keep, drop);
+      return checks;
+    },
+  },
+  {
+    // 窄屏（390×844）：候选面板的按钮不能把卡片顶出屏幕。只查版式，动作流程交给上面那组。
+    key: 'skills-drafts-narrow',
+    path: '/skills',
+    title: '技能页 · 候选技能（窄屏）',
+    viewport: { width: 390, height: 844 },
+    before: seedDrafts,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const panel = document.querySelector('[data-skill-drafts]');
+      const rows = [...document.querySelectorAll('[data-draft-name]')].filter(row => (row.getAttribute('data-draft-name') || '').startsWith('e2e-draft-'));
+      const box = panel ? panel.getBoundingClientRect() : null;
+      const buttons = rows.flatMap(row => [...row.querySelectorAll('button')]);
+      const escaped = buttons.filter(button => {
+        const rect = button.getBoundingClientRect();
+        return !box || rect.right > box.right + 1 || rect.left < box.left - 1;
+      });
+      add('窄屏下面板可见', !!panel && rows.length >= 2, rows.length + ' 行');
+      add('每行三个按钮都在', buttons.length >= rows.length * 3, buttons.length + ' 个按钮');
+      add('按钮没有溢出面板', buttons.length > 0 && escaped.length === 0, escaped.map(button => (button.textContent || '').trim()).join(' / '));
+      add('页面没有横向滚动', document.documentElement.scrollWidth <= window.innerWidth + 1, document.documentElement.scrollWidth + ' / ' + window.innerWidth);
+      return { checks };
+    })()`,
+    after: async ({ seed }) => {
+      const keep = seed?.keep ?? '';
+      await cleanDrafts(seed?.base ?? '', keep, seed?.drop ?? '');
+      return [{ name: '收尾清理', pass: true, detail: keep ? `已清理 ${keep}` : '没有播种结果' }];
+    },
   },
   {
     key: 'models',
@@ -6580,10 +6782,19 @@ async function main() {
     say(`轨迹页会话：${traceSession || '（没挑到，按默认会话打开）'}`);
     for (const page of pageChecks(providerName, args.marketRepo, upgradeFixture,
       { trusted: args.trustedKey, foreign: args.foreignKey, base: args.base, cmdSession: args.cmdSession,
-        marketUrl: args.marketUrl, pagePlugin: args.pagePlugin, warnPlugin: args.warnPlugin, traceSession })) {
+        marketUrl: args.marketUrl, pagePlugin: args.pagePlugin, warnPlugin: args.warnPlugin, traceSession })
+      // `--only KEY[,KEY]` 只跑点名的页组：改前端时没必要把整趟 40 多个页组跑一遍。
+      .filter(page => !args.only || args.only.split(',').map(key => key.trim()).includes(page.key))) {
       const errors = [];
       const seen = new Set();
-      const record = line => { if (!seen.has(line)) { seen.add(line); errors.push(line); } };
+      // 页面组可以用 `allowErrors: ['正则', …]` 声明「这条错误是断言的一部分」：
+      // 当前案：skills-drafts 故意点一次「采纳」触发 409，浏览器会把这次响应记成
+      // `log[network]: … 409 (Conflict)`，不白名单它就等于把有意的探测判成事故。
+      const allowed = (page.allowErrors ?? []).map(pattern => new RegExp(pattern));
+      const record = line => {
+        if (allowed.some(pattern => pattern.test(line))) return;
+        if (!seen.has(line)) { seen.add(line); errors.push(line); }
+      };
       // 页面组可以先播种（当前案：审计页收件箱要一条真的待确认页面动作）。
       // 播种放在导航前：收件箱首次加载就能看见它，不用等 15 秒轮询。
       let seed;

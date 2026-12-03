@@ -1606,3 +1606,41 @@ export interface SkillSaveInput { description?: string; body: string; enabled?: 
 export interface SkillSaveResult { skill: SkillDetail; notice: string }
 export interface SkillToggleResult { skill: SkillDetail; notice: string }
 export interface SkillDeleted { deleted: string }
+
+// ---------------------------------------------------------------- 候选技能（Skill drafts）
+/**
+ * 候选技能：模型在任务里用 `skill_draft` 沉淀的经验草稿。
+ *
+ * 与 [`SkillSummary`] 的区别：草稿不在技能目录里、不进提示词，只在 `/skills` 页等人 review；
+ * 采纳（promote）之后才会真的写成 `SKILL.md`。采纳权只在人这边——模型没有采纳工具。
+ */
+export interface SkillDraftSummary {
+  name: string;
+  description: string;
+  /** 谁提议的：`session:<id>`（模型在某个会话里沉淀）或其它来源标签。 */
+  proposedBy: string;
+  /** 提议时间的 UTC RFC3339；界面按本地时区展示。 */
+  proposedAt: string;
+  /** 提出这条草稿的会话 id；磁盘上没有来源时为 null。 */
+  sourceSession: string | null;
+  bytes: number;
+  updatedAt: string;
+  /** 与技能同口径的软问题（名字不规范、正文可疑等）。 */
+  warnings: string[];
+}
+/** `GET /api/skills/drafts` 的返回；候选上限 200。 */
+export interface SkillDraftListResult { count: number; items: SkillDraftSummary[] }
+/** 单条候选全文：摘要 + 未渲染的 Markdown 原文。 */
+export interface SkillDraftDetail extends SkillDraftSummary { body: string }
+/** 新增候选用；`proposedBy` 缺省由后端按来源补。 */
+export interface SkillDraftInput {
+  name: string;
+  description?: string;
+  body: string;
+  sourceSession?: string;
+  proposedBy?: string;
+}
+/** 采纳结果：`skill` 与 `GET /api/skills/{name}` 同形状，`promoted` 恒为 true。 */
+export interface SkillDraftPromoteResult { skill: SkillDetail; promoted: true }
+/** 丢弃结果。 */
+export interface SkillDraftDeleted { deleted: true; name: string }
