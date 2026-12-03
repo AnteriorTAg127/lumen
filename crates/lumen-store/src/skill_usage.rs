@@ -80,6 +80,28 @@
 //! 想确认服务端理解了自己的入参，看响应回显的 `thinOnly` 即可（由 API 层补，见
 //! `crates/lumen-api/src/routes/skills.rs`）。
 //!
+//! # 名单分页：[`Store::skill_usage_page`]（0.86.0）
+//!
+//! 50 条仍是有界的天花板：薄缺口真到 60、120 个时，`thinOnly=1` 也只给得出前 50 条，
+//! 「一共 120 个」只体现在 `totals.thinGaps` 里——数字在，名单不在。所以读窗口多一对
+//! 分页参数：`limit`（页长）与 `offset`（起点），切的是**同一份排好序的名单**。
+//!
+//! - `limit` 缺省跟着视图走：全量 20、薄 50，正好等于 0.85.0 之前 `gaps[]` 的长度上限
+//!   （[`gap_limit`]）。所以不带分页参数的调用一个字节都不变——缺省不是新语义，是把旧
+//!   上限换了个名字。显式值只接受 1–200（[`SKILL_USAGE_PAGE_LIMIT_MAX`]），由 API 层
+//!   校验并 400；库层不 clamp：静默截断会让 `has_more` 和客户端的翻页进度对不上。
+//! - `offset` 缺省 0；`offset > matched` **不是错误**，回空数组 + `has_more = false`。
+//!   翻页是幂等读：两次请求之间数据变少（窗口滑动、库被清）太正常，把「翻到末尾之后」
+//!   判成 400 只会让客户端在最后一页弹一个没人看得懂的错误。
+//! - `matched` 是**该视图**下名单的总条数（`thin_only` 时 = `totals.thin_gaps`），
+//!   `has_more = offset + gaps.len() < matched`。客户端据此算总页数，不用拿 `totals`
+//!   再推一遍——`totals` 回答「一共有几个缺口」，`matched` 回答「这次翻的是几张单子」。
+//!
+//! `totals` 依旧全量：分页只决定「这次看第几条到第几条」，`items` 与 `totals` 一次都不少。
+//! 两个旧入口都走同一个窗口实现（[`Store::skill_usage_window`]）：`skill_usage_filtered`
+//! 拿摘要（`gaps` 截到缺省页长、`offset = 0`），`skill_usage_page` 拿那一页，
+//! 所以「未分页的旧数组」与「翻页的第一页」不可能给出两套排序。
+//!
 //! # 首见：新来的 vs 一直被跳过
 //!
 //! 「挑中 3 次、读 0 次」有两种完全不同的解释：这个技能是这几天才进库的（12 个槽位还
@@ -126,6 +148,30 @@ pub const SKILL_USAGE_GAPS_MAX: usize = 20;
 /// 「薄缺口有 30 个」的新库永远看不全——那正是这个开关要解决的问题。50 条仍然有界，
 /// 页面按组分页渲染。
 pub const SKILL_USAGE_THIN_GAPS_MAX: usize = 50;
+
+/// 显式 `limit` 的硬上限：只接受 1–200（0.86.0）。
+///
+/// 200 不是「一屏放得下多少」，而是「再大就别走这个接口」：两个视图的缺省页长（20 / 50）
+/// 都远小于它，但「薄缺口有 120 个」的库必须能翻完，所以上限要比缺省宽；又不能宽到把
+/// 接口变回「一次导出整张表」——那正是 20 条上限当初要挡的东西。
+///
+/// 越界由 API 层 400，**不在库层 clamp**：静默截到 200 会让客户端按下发的 `limit` 算
+/// 页数、却拿到比它少的条数，`has_more` 与实际进度就对不上了。
+pub const SKILL_USAGE_PAGE_LIMIT_MAX: usize = 200;
+
+/// 当前视图的缺省页长——也正是未分页调用里 `gaps[]` 的长度上限。
+///
+/// 缺省值跟着视图走不是巧合：0.85.0 之前 `gaps[]` 就是「最多 20 条 / 薄视图最多 50 条」，
+/// 0.86.0 把同一把尺子换名叫 `limit`。于是不带分页参数的调用一个字节都不变，
+/// `limit` 显式给值时也不用猜「另一个视图的缺省是多少」。
+pub const fn gap_limit(thin_only: bool) -> usize {
+    if thin_only {
+        SKILL_USAGE_THIN_GAPS_MAX
+    } else {
+        SKILL_USAGE_GAPS_MAX
+    }
+}
+
 /// `gaps[].kind`：首见落在窗口内（或根本没有登记）——「还没轮到它」。
 pub const SKILL_USAGE_KIND_NEWCOMER: &str = "newcomer";
 /// `gaps[].kind`：首见在窗口之前——「一直在清单里、一直被跳过」。
@@ -154,7 +200,7 @@ impl SkillUsageKind {
 }
 
 /// 窗口里的一条技能台账（已按 `skill` 跨天聚合）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillUsageRow {
     pub skill: String,
@@ -178,7 +224,7 @@ pub struct SkillUsageRow {
 }
 
 /// 复盘名单里的一条：被挑中过、却一次都没读过的技能。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillUsageGap {
     pub skill: String,
@@ -201,7 +247,7 @@ pub struct SkillUsageGap {
 }
 
 /// 窗口合计：三列之和 + 不同技能数 + 复盘技能数 + 其中新来的个数 + 其中描述薄的个数。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillUsageTotals {
     pub picked: i64,
@@ -231,6 +277,28 @@ pub struct SkillUsageSummary {
     /// 再按 `skill` 升序，最多 [`SKILL_USAGE_GAPS_MAX`] 条（空窗口时是空数组，不是 `null`）。
     pub gaps: Vec<SkillUsageGap>,
     pub totals: SkillUsageTotals,
+}
+
+/// 复盘名单的一页（0.86.0）。
+///
+/// 只描述**名单**这一块：`items` 与 `totals` 仍在 [`SkillUsageSummary`] 里，且永远是
+/// 全量——分页只决定「这次看第几条到第几条」，不动账。所以 `matched` 不是
+/// `totals.gaps` 的别名：`thin_only = true` 时名单被筛过，只有 `matched` 跟着筛。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUsagePage {
+    /// 排序后的第 `offset..offset + limit` 条；`offset` 越界时是空数组（不是错误）。
+    pub gaps: Vec<SkillUsageGap>,
+    /// 该视图下名单的总条数（`thin_only = true` 时等于 `totals.thin_gaps`）。
+    ///
+    /// 分页不改变它：客户端拿它算总页数，而不是拿 `totals` 再推一遍。
+    pub matched: i64,
+    /// `offset + gaps.len() < matched`：还有下一页。
+    pub has_more: bool,
+    /// 本次生效的页长（API 层保证 1–200；缺省见 [`gap_limit`]）。
+    pub limit: usize,
+    /// 本次生效的起点（回显入参，越界时也原样回显）。
+    pub offset: usize,
 }
 
 const UPSERT: &str = r#"
@@ -349,16 +417,20 @@ fn unread_of(picked: i64, read: i64) -> i64 {
 ///
 /// 排序：`gap` 降序 → 描述薄的在前 → `skill` 升序（名字稳定，两天的报表能对着看）。
 /// 「薄在前」在同 `gap` 时才生效：它比不薄的多一个**已知原因**，先看它更省事。
-/// 三个计数都在筛选与截断**之前**算：`totals` 回答「一共有几个」，数组回答「先看哪几个」。
+/// 三个计数都在筛选**之前**算：`totals` 回答「一共有几个」，数组回答「先看哪几个」。
 ///
-/// `thin_only = true` 只过滤**返回的数组**：先把全量数数完，再 `retain` 薄条目，最后
-/// 截断。反过来（先筛再数）会让 `totals.thinGaps` 之类跟着视图走——那是把分母做成
-/// 了入参的函数，页面上的「一共 N 个」会莫名其妙地缩水。
+/// `thin_only = true` 只过滤**返回的数组**：先把全量数数完，再 `retain` 薄条目。
+/// 反过来（先筛再数）会让 `totals.thinGaps` 之类跟着视图走——那是把分母做成了入参的
+/// 函数，页面上的「一共 N 个」会莫名其妙地缩水。
+///
+/// **不截断**：返回的是完整排序名单，长度即该视图下的 `matched`；截断（未分页调用的
+/// 20/50 条上限）与切片（`offset..offset + limit`）都由 [`Store::skill_usage_window`]
+/// 在这同一份 vec 上做——分页和旧数组必须切同一份，否则「第一页」和「前 20 条」会各排各的。
 ///
 /// `thin` 是「技能名 → 描述是否过短」，由调用方一次性查好（见
 /// [`thin_description_map`]）；缺项按「未知 = 不薄」处理，不让台账里孤立的名字
 /// 伪造出一个已知原因。
-fn gaps_from(
+fn gaps_all(
     items: &[SkillUsageRow],
     since: &str,
     thin: &HashMap<String, bool>,
@@ -392,14 +464,6 @@ fn gaps_from(
             .then_with(|| b.thin_description.cmp(&a.thin_description))
             .then_with(|| a.skill.cmp(&b.skill))
     });
-    // 截断发生在筛选之后：上限管的是「这次能看几条」，不是「一共几个」。
-    // 薄视图上限更宽（50），因为筛选后的名单本身窄，卡 20 条会让薄缺口多的库看不全。
-    let limit = if thin_only {
-        SKILL_USAGE_THIN_GAPS_MAX
-    } else {
-        SKILL_USAGE_GAPS_MAX
-    };
-    gaps.truncate(limit);
     (gaps, total, newcomers, thin_gaps)
 }
 
@@ -510,23 +574,64 @@ impl Store {
         self.skill_usage_filtered(days, false).await
     }
 
-    /// 读窗口台账，`thin_only = true` 时 `gaps` 只留描述薄的条目（最多仍是 20 条）。
+    /// 未分页的旧口径：`gaps` 截到当前视图的缺省页长（20 / 50），`offset = 0`。
     ///
     /// **筛选只作用于 `gaps[]`**：`totals` 与 `items` 永远全量。理由见模块文档
     /// 「只看薄缺口」一节——`totals` 是分母/健康度，跟着视图跳变会让人以为数据丢了。
-    /// 截断发生在筛选之后，所以「薄缺口有 25 个」时列表给你前 20 条，`totals.thinGaps`
-    /// 仍然告诉你 25。
+    /// 截断发生在筛选之后，所以「薄缺口有 75 个」时这个数组给你前 50 条，
+    /// `totals.thinGaps` 仍然告诉你 75。
+    ///
+    /// 它只是 [`Store::skill_usage_window`] 的摘要那一半：CLI 和人读表格不该被迫知道
+    /// 分页参数的存在，签名因此一个字节都没变。
     pub async fn skill_usage_filtered(
         &self,
         days: i64,
         thin_only: bool,
     ) -> Result<SkillUsageSummary> {
+        let (summary, _page) = self
+            .skill_usage_window(days, thin_only, gap_limit(thin_only), 0)
+            .await?;
+        Ok(summary)
+    }
+
+    /// 复盘名单的一页（0.86.0）：`gaps` 是排序后的第 `offset..offset + limit` 条。
+    ///
+    /// 唯一的「翻页」入口。`limit` 由调用方保证在 `1..=SKILL_USAGE_PAGE_LIMIT_MAX`
+    /// 内（API 层校验并 400，库层不 clamp）；`offset` 越界**不是错误**：回空数组、
+    /// `has_more = false`，`matched` 照旧告诉你一共有几条，客户端据此退到最后一页。
+    pub async fn skill_usage_page(
+        &self,
+        days: i64,
+        thin_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<SkillUsagePage> {
+        let (_summary, page) = self
+            .skill_usage_window(days, thin_only, limit, offset)
+            .await?;
+        Ok(page)
+    }
+
+    /// 窗口读的唯一实现：一次扫描同时给出摘要（旧口径）与那一页名单。
+    ///
+    /// 两个入口共用它，是为了让「未分页的 `gaps[]`」和「第一页」切**同一份**排好序的
+    /// vec——各自算一次的小实现很容易在排序的次键上分叉。`totals` 与 `items` 与分页
+    /// 完全无关：先把全量数完，再切名单。
+    pub async fn skill_usage_window(
+        &self,
+        days: i64,
+        thin_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(SkillUsageSummary, SkillUsagePage)> {
         let days = days.clamp(SKILL_USAGE_DAYS_MIN, SKILL_USAGE_DAYS_MAX);
         let since = utc_day_before(days - 1);
         let since_for_query = since.clone();
         // 技能库与库文件同属一个数据目录（`<data_dir>/lumen.db` + `<data_dir>/skills`）；
         // 没有父目录的怪路径按「读不到技能库」处理，所有技能判为不薄。
         let skills_root = self.path().parent().map(|dir| dir.join("skills"));
+        // 旧数组的长度上限，同时也是 `limit` 的缺省值（见 [`gap_limit`]）。
+        let cap = gap_limit(thin_only);
         self.call(move |conn| {
             let mut stmt = conn.prepare(LIST).map_err(db_err)?;
             let mut items = stmt
@@ -543,8 +648,8 @@ impl Store {
                 Some(root) => thin_description_map(root),
                 None => HashMap::new(),
             };
-            let (gaps, gap_count, newcomers, thin_gaps) =
-                gaps_from(&items, &since, &thin, thin_only);
+            let (all_gaps, gap_count, newcomers, thin_gaps) =
+                gaps_all(&items, &since, &thin, thin_only);
             let totals = SkillUsageTotals {
                 picked: items.iter().map(|item| item.picked).sum(),
                 searched: items.iter().map(|item| item.searched).sum(),
@@ -554,13 +659,29 @@ impl Store {
                 newcomers,
                 thin_gaps,
             };
-            Ok(SkillUsageSummary {
+            // 名单只有一份：旧数组取前 `cap` 条，这一页取 `offset..offset + limit`。
+            // `matched` 数的是**筛选后**的全长（`thin_only` 时 = `totals.thin_gaps`）。
+            let matched = all_gaps.len() as i64;
+            let start = offset.min(all_gaps.len());
+            let end = start.saturating_add(limit).min(all_gaps.len());
+            let summary_gaps: Vec<SkillUsageGap> = all_gaps.iter().take(cap).cloned().collect();
+            let page_gaps: Vec<SkillUsageGap> = all_gaps[start..end].to_vec();
+            let has_more = end < all_gaps.len();
+            let summary = SkillUsageSummary {
                 days,
                 since,
                 items,
-                gaps,
+                gaps: summary_gaps,
                 totals,
-            })
+            };
+            let page = SkillUsagePage {
+                gaps: page_gaps,
+                matched,
+                has_more,
+                limit,
+                offset,
+            };
+            Ok((summary, page))
         })
         .await
     }
@@ -569,6 +690,22 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 0.85.0 及之前的 `gaps[]` 口径：同一份排序，截到当前视图的上限（20 / 50）。
+    ///
+    /// 截断已经从纯函数里搬进了 [`Store::skill_usage_window`]（它要跟分页切同一份
+    /// 名单），这里留一个薄包装，好让 0.81–0.85 的用例继续断言「数组上限」，而不用
+    /// 逐条改写成 `gaps_all(..).0.truncate(..)`。
+    fn gaps_from(
+        items: &[SkillUsageRow],
+        since: &str,
+        thin: &HashMap<String, bool>,
+        thin_only: bool,
+    ) -> (Vec<SkillUsageGap>, i64, i64, i64) {
+        let (mut gaps, total, newcomers, thin_gaps) = gaps_all(items, since, thin, thin_only);
+        gaps.truncate(gap_limit(thin_only));
+        (gaps, total, newcomers, thin_gaps)
+    }
 
     fn row(skill: &str, picked: i64, read: i64) -> SkillUsageRow {
         SkillUsageRow {
@@ -782,5 +919,209 @@ mod tests {
         assert!(gaps.is_empty(), "没有薄缺口时不该回退成全量名单");
         assert_eq!(total, 2, "totals.gaps 仍说有两个缺口");
         assert_eq!(thin_gaps, 0);
+    }
+
+    // ---- 0.86.0：名单分页（真库，因为窗口按 `day >= since` 过滤，只能用今天的行）----
+
+    /// 一次测试用的临时数据目录：`<tmp>/lumen.db` + `<tmp>/skills/<name>/SKILL.md`。
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "lumen-store-usage-page-{}",
+                lumen_core::ids::new_id()
+            ));
+            std::fs::create_dir_all(&path).expect("建临时目录");
+            Self(path)
+        }
+
+        fn store(&self) -> Store {
+            Store::open(self.0.join("lumen.db")).expect("开库")
+        }
+
+        /// 写一个技能文件：描述长度决定它算不算「薄」（`trim` 后 < 12 字符）。
+        fn skill(&self, name: &str, description: &str) {
+            let dir = self.0.join("skills").join(name);
+            std::fs::create_dir_all(&dir).expect("建技能目录");
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {description}\n---\n\n正文\n"),
+            )
+            .expect("写 SKILL.md");
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 每个名字各被挑中一次：`gap = 1`，于是名单顺序只剩「薄在前、再按名字」。
+    async fn pick_once(store: &Store, names: &[String]) {
+        let entries: Vec<(&str, SkillUsageKind)> = names
+            .iter()
+            .map(|name| (name.as_str(), SkillUsageKind::Picked))
+            .collect();
+        store.bump_skill_usage(&entries).await.expect("写台账");
+    }
+
+    /// 25 条名单、limit=10：三次翻页拿到 10/10/5，`has_more` 是 true/true/false，
+    /// `matched` 全程 25（分页不改总数）。
+    #[tokio::test]
+    async fn page_walks_the_whole_list() {
+        let dir = TempDir::new();
+        let store = dir.store();
+        let names: Vec<String> = (0..25).map(|index| format!("gap-{index:02}")).collect();
+        pick_once(&store, &names).await;
+
+        let mut walked: Vec<String> = Vec::new();
+        let mut shapes: Vec<(usize, bool)> = Vec::new();
+        for offset in [0, 10, 20] {
+            let page = store
+                .skill_usage_page(7, false, 10, offset)
+                .await
+                .expect("翻页");
+            assert_eq!(page.matched, 25, "offset={offset} 时 matched 该是视图全量");
+            assert_eq!((page.limit, page.offset), (10, offset), "回显入参");
+            shapes.push((page.gaps.len(), page.has_more));
+            walked.extend(page.gaps.into_iter().map(|gap| gap.skill));
+        }
+        assert_eq!(
+            shapes,
+            vec![(10, true), (10, true), (5, false)],
+            "10 + 10 + 5，最后一页收尾"
+        );
+        assert_eq!(walked, names, "三页拼起来正好是整份名单，不重不漏");
+    }
+
+    /// `offset` 超过 `matched`：空数组、`has_more = false`、`matched` 照旧 25——
+    /// 翻页是幂等读，翻过头不是错误。
+    #[tokio::test]
+    async fn page_offset_past_the_end_is_empty() {
+        let dir = TempDir::new();
+        let store = dir.store();
+        let names: Vec<String> = (0..25).map(|index| format!("gap-{index:02}")).collect();
+        pick_once(&store, &names).await;
+
+        let page = store
+            .skill_usage_page(7, false, 10, 30)
+            .await
+            .expect("越界不该是错误");
+        assert!(page.gaps.is_empty(), "越界回空数组");
+        assert!(!page.has_more, "没东西可翻了");
+        assert_eq!(page.matched, 25, "总数照旧，客户端能据此退回最后一页");
+        assert_eq!(page.offset, 30, "越界也原样回显");
+    }
+
+    /// 薄视图的 `matched` 跟的是 `thin_gaps`（3），不是全量（5）：3 薄 + 2 不薄，
+    /// limit=2 翻两页拿到 2 + 1。
+    #[tokio::test]
+    async fn thin_page_uses_thin_matched() {
+        let dir = TempDir::new();
+        let store = dir.store();
+        for name in ["thin-a", "thin-b", "thin-c"] {
+            dir.skill(name, "起草");
+        }
+        for name in ["fat-a", "fat-b"] {
+            dir.skill(name, "把会议记录整理成带负责人的待办清单");
+        }
+        let names: Vec<String> = ["thin-a", "thin-b", "thin-c", "fat-a", "fat-b"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        pick_once(&store, &names).await;
+
+        let first = store
+            .skill_usage_page(7, true, 2, 0)
+            .await
+            .expect("薄视图第一页");
+        assert_eq!(first.matched, 3, "薄视图的 matched 是 thin_gaps，不是 5");
+        assert_eq!(
+            first
+                .gaps
+                .iter()
+                .map(|gap| gap.skill.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thin-a", "thin-b"],
+            "同 gap 时薄的在前、再按名字"
+        );
+        assert!(first.has_more);
+
+        let second = store
+            .skill_usage_page(7, true, 2, 2)
+            .await
+            .expect("薄视图第二页");
+        assert_eq!(second.matched, 3);
+        assert_eq!(
+            second
+                .gaps
+                .iter()
+                .map(|gap| gap.skill.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thin-c"]
+        );
+        assert!(!second.has_more, "3 条薄缺口，第二页就到底");
+
+        let unpaged = store
+            .skill_usage_filtered(7, true)
+            .await
+            .expect("未分页薄视图");
+        assert_eq!(unpaged.totals.thin_gaps, 3, "totals 里的分母照旧全量");
+        assert_eq!(
+            unpaged.gaps.len(),
+            3,
+            "未分页时数组就是整份（没到 50 条上限）"
+        );
+
+        let full = store
+            .skill_usage_page(7, false, 10, 0)
+            .await
+            .expect("全量视图");
+        assert_eq!(full.matched, 5, "换回全量视图，matched 是 5");
+    }
+
+    /// 分页只切名单：同一次窗口里 `totals` 整对象相等，`items` 逐条相等，
+    /// 未分页的 `gaps` 仍截到 20 条。
+    #[tokio::test]
+    async fn page_does_not_change_totals() {
+        let dir = TempDir::new();
+        let store = dir.store();
+        let names: Vec<String> = (0..25).map(|index| format!("gap-{index:02}")).collect();
+        pick_once(&store, &names).await;
+        // 让两条各读一次：`read` 进账、`unread` 归零，另有 23 条留在名单里。
+        store
+            .bump_skill_usage(&[
+                ("gap-00", SkillUsageKind::Read),
+                ("gap-01", SkillUsageKind::Read),
+            ])
+            .await
+            .expect("写 read");
+
+        let whole = store.skill_usage_filtered(7, false).await.expect("不分页");
+        let (summary, page) = store
+            .skill_usage_window(7, false, 4, 8)
+            .await
+            .expect("分页");
+
+        assert_eq!(
+            summary.totals, whole.totals,
+            "totals 整对象相等（分页不碰账）"
+        );
+        assert_eq!(summary.items, whole.items, "items 也不受影响");
+        assert_eq!(summary.gaps, whole.gaps, "旧口径仍是前 20 条，不看 limit");
+        assert_eq!(whole.gaps.len(), 20, "未分页仍截到 SKILL_USAGE_GAPS_MAX");
+        assert_eq!(
+            page.matched, whole.totals.gaps,
+            "全量视图里 matched == totals.gaps"
+        );
+        assert_eq!(page.limit, 4);
+        assert_eq!(
+            page.gaps,
+            whole.gaps[8..12].to_vec(),
+            "这一页就是同一份排序的第 8–11 条"
+        );
+        assert!(page.has_more, "23 条里翻到第 12 条，后面还有");
     }
 }

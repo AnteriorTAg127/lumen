@@ -952,3 +952,130 @@ async fn thin_only_response_echoes_flag() {
     assert_eq!(only["days"], all["days"], "{only}");
     assert_eq!(only["since"], all["since"], "{only}");
 }
+
+// ---- 0.86.0：名单翻页（limit / offset） ----
+
+#[tokio::test]
+async fn limit_and_offset_parsing() {
+    let (_dir, app, store) = fixture().await;
+    insert_usage(&store, "probe", 3, 0).await;
+
+    // 缺省：limit 跟着视图走（全量 20、薄 50），offset 从 0 起。
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["limit"], json!(20), "不传 limit 时用全量视图的上限");
+    assert_eq!(body["offset"], json!(0), "不传 offset 从第一条起");
+    assert_eq!(body["matched"], json!(1));
+
+    let (status, body) = get(&app, "/api/skills/usage?thinOnly=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["limit"], json!(50), "薄视图的缺省上限更宽");
+    assert_eq!(body["offset"], json!(0));
+
+    // 边界：1 与 200 都收，且原样回显。
+    let (status, body) = get(&app, "/api/skills/usage?limit=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["limit"], json!(1));
+    assert_eq!(body["offset"], json!(0));
+    let (status, body) = get(&app, "/api/skills/usage?limit=200&offset=0").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["limit"], json!(200));
+    assert_eq!(body["offset"], json!(0));
+
+    // 400：非数字、负数、小数、空串一律拒，文案各自只有一条。
+    for (uri, message) in [
+        ("/api/skills/usage?limit=0", "limit 必须是 1–200 的整数"),
+        ("/api/skills/usage?limit=201", "limit 必须是 1–200 的整数"),
+        ("/api/skills/usage?limit=abc", "limit 必须是 1–200 的整数"),
+        ("/api/skills/usage?limit=-1", "limit 必须是 1–200 的整数"),
+        ("/api/skills/usage?limit=1.5", "limit 必须是 1–200 的整数"),
+        ("/api/skills/usage?limit=", "limit 必须是 1–200 的整数"),
+        ("/api/skills/usage?offset=-1", "offset 必须是 ≥0 的整数"),
+        ("/api/skills/usage?offset=abc", "offset 必须是 ≥0 的整数"),
+        ("/api/skills/usage?offset=1.5", "offset 必须是 ≥0 的整数"),
+        ("/api/skills/usage?offset=", "offset 必须是 ≥0 的整数"),
+    ] {
+        let (status, body) = get(&app, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} 该被拒");
+        assert_eq!(body["error"], json!(message), "{uri} 的文案");
+        assert_eq!(body["code"], json!("bad_request"), "{uri} 的错误码");
+        assert!(body["detail"].is_null(), "{uri} 不该带 detail");
+    }
+
+    // 越界的 offset 不是错误：回空名单而不是 400。
+    let (status, body) = get(&app, "/api/skills/usage?offset=99").await;
+    assert_eq!(status, StatusCode::OK, "offset 越界按空页处理");
+    assert_eq!(body["gaps"], json!([]));
+    assert_eq!(body["hasMore"], json!(false));
+    assert_eq!(body["matched"], json!(1));
+}
+
+#[tokio::test]
+async fn page_response_echoes_paging() {
+    let (_dir, app, store) = fixture().await;
+    // gap 依次 5..1，排序是 gap 降序，所以名单顺序就是 page-a..page-e。
+    for (index, skill) in ["page-a", "page-b", "page-c", "page-d", "page-e"]
+        .iter()
+        .enumerate()
+    {
+        insert_usage(&store, skill, 5 - index as i64, 0).await;
+    }
+
+    let (status, whole) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(whole["matched"], json!(5));
+    assert_eq!(whole["limit"], json!(20), "不传分页也回显缺省页长");
+    assert_eq!(whole["offset"], json!(0));
+
+    let (status, first) = get(&app, "/api/skills/usage?limit=2&offset=0").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["limit"], json!(2));
+    assert_eq!(first["offset"], json!(0));
+    assert_eq!(first["matched"], json!(5));
+    assert_eq!(first["hasMore"], json!(true));
+    assert_eq!(first["gaps"].as_array().unwrap().len(), 2);
+    assert_eq!(first["gaps"][0]["skill"], json!("page-a"));
+    // totals / items / days 不随分页动。
+    assert_eq!(
+        first["totals"], whole["totals"],
+        "分页只切 gaps[]，totals 是全量"
+    );
+    assert_eq!(first["items"], whole["items"]);
+    assert_eq!(first["days"], whole["days"]);
+    assert_eq!(first["thinOnly"], json!(false), "thinOnly 回显保留");
+
+    let (status, second) = get(&app, "/api/skills/usage?limit=2&offset=2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["offset"], json!(2));
+    assert_eq!(second["gaps"][0]["skill"], json!("page-c"));
+    assert_eq!(second["hasMore"], json!(true), "后面还有第五条");
+
+    let (status, tail) = get(&app, "/api/skills/usage?limit=2&offset=4").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tail["gaps"].as_array().unwrap().len(), 1);
+    assert_eq!(tail["hasMore"], json!(false), "最后一页 hasMore 收尾");
+
+    // 三页拼起来 == 未分页的名单：同一份排序，不重不漏。
+    let mut paged: Vec<String> = Vec::new();
+    for offset in [0, 2, 4] {
+        let (_status, body) =
+            get(&app, &format!("/api/skills/usage?limit=2&offset={offset}")).await;
+        for gap in body["gaps"].as_array().unwrap() {
+            paged.push(gap["skill"].as_str().unwrap().to_string());
+        }
+    }
+    let whole_names: Vec<String> = whole["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|gap| gap["skill"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(paged, whole_names, "翻页拼起来就是整份名单");
+
+    // 越界 offset：200 + 空数组，不是错误。
+    let (status, past) = get(&app, "/api/skills/usage?offset=30").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(past["gaps"], json!([]));
+    assert_eq!(past["hasMore"], json!(false));
+    assert_eq!(past["matched"], json!(5));
+}

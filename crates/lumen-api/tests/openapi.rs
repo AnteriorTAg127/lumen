@@ -508,7 +508,9 @@ fn openapi_documents_skill_search() {
 /// 0.81.0 的技能使用台账：派生列 `unread`、复盘名单 `gaps` 与 `totals.gaps`；
 /// 0.82.0 再补 `firstSeenAt`（可空）、`gaps[].kind`（newcomer/stale）、`totals.newcomers`；
 /// 0.84.0 补 `gaps[].thinDescription`（布尔）与 `totals.thinGaps`（全量计数）；
-/// 0.85.0 补查询参数 `thinOnly`（只筛名单）与响应里的 `thinOnly` 回显（布尔，required）。
+/// 0.85.0 补查询参数 `thinOnly`（只筛名单）与响应里的 `thinOnly` 回显（布尔，required）；
+/// 0.86.0 补 `limit` / `offset` 两个翻页参数，以及每个成功响应都带的 `matched` /
+/// `hasMore` / `limit` / `offset`（四个都 required——分页状态不能靠猜）。
 ///
 /// 这一片只加字段、不加路由，所以 ops/paths 计数不变（由 `openapi_lists_every_route` 守）。
 #[test]
@@ -547,12 +549,72 @@ fn openapi_documents_skill_usage() {
         thin["description"]
     );
 
+    // 0.86.0：翻页。`limit` 缺省跟着视图走（20 / 50），显式值 1–200；`offset` 缺省 0、
+    // 下界 0、不设上限（越界回空数组而不是 400）。两段 description 必须写出 400 文案，
+    // 否则客户端只能靠试。
+    let limit = usage["parameters"]
+        .as_array()
+        .expect("usage 应声明参数")
+        .iter()
+        .find(|param| param["name"] == "limit")
+        .expect("usage 缺 limit 参数");
+    assert_eq!(limit["in"], "query");
+    assert_eq!(limit["required"], false);
+    assert_eq!(limit["schema"]["type"], "integer");
+    assert_eq!(limit["schema"]["minimum"], 1);
+    assert_eq!(limit["schema"]["maximum"], 200);
+    // 缺省值只能是 20（全量视图那档）；薄视图 50 写在 description 里——schema 的 default
+    // 不能是「看情况」，所以这里钉 20，并强制描述把 50 说清楚。
+    assert_eq!(limit["schema"]["default"], 20);
+    assert!(
+        limit["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("limit 必须是 1–200 的整数") && text.contains("50")),
+        "要写清缺省随视图变（20/50）与 400 文案：{}",
+        limit["description"]
+    );
+
+    let offset = usage["parameters"]
+        .as_array()
+        .expect("usage 应声明参数")
+        .iter()
+        .find(|param| param["name"] == "offset")
+        .expect("usage 缺 offset 参数");
+    assert_eq!(offset["in"], "query");
+    assert_eq!(offset["required"], false);
+    assert_eq!(offset["schema"]["type"], "integer");
+    assert_eq!(offset["schema"]["minimum"], 0);
+    assert_eq!(offset["schema"]["default"], 0);
+    assert!(
+        offset["schema"].get("maximum").is_none(),
+        "offset 不设上限：超过 matched 是正常翻页结果，不是非法参数"
+    );
+    assert!(
+        offset["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("offset 必须是 ≥0 的整数")),
+        "要写清 400 文案：{}",
+        offset["description"]
+    );
+
     let ok = &usage["responses"]["200"]["content"]["application/json"]["schema"];
     // thinOnly 每个响应都带（回显服务端理解到的值），所以必须 required、且是布尔。
+    // 分页状态每个成功响应都带（不回显就没法知道服务端到底按多大页切、翻到第几条）。
     assert_eq!(
         ok["required"],
-        serde_json::json!(["days", "thinOnly", "since", "items", "gaps", "totals"])
+        serde_json::json!([
+            "days", "thinOnly", "since", "items", "gaps", "totals", "matched", "hasMore", "limit",
+            "offset"
+        ])
     );
+    assert_eq!(ok["properties"]["matched"]["type"], "integer");
+    assert_eq!(ok["properties"]["matched"]["minimum"], 0);
+    assert_eq!(ok["properties"]["hasMore"]["type"], "boolean");
+    assert_eq!(ok["properties"]["limit"]["type"], "integer");
+    assert_eq!(ok["properties"]["limit"]["minimum"], 1);
+    assert_eq!(ok["properties"]["limit"]["maximum"], 200);
+    assert_eq!(ok["properties"]["offset"]["type"], "integer");
+    assert_eq!(ok["properties"]["offset"]["minimum"], 0);
     assert_eq!(ok["properties"]["thinOnly"]["type"], "boolean");
     let row = &ok["properties"]["items"]["items"];
     assert_eq!(
@@ -577,8 +639,9 @@ fn openapi_documents_skill_usage() {
 
     let gaps = &ok["properties"]["gaps"];
     assert_eq!(gaps["type"], "array");
-    // 上限写进文档：客户端可以按 20 条预留位置，但计数要看 totals.gaps。
-    assert_eq!(gaps["maxItems"], 20);
+    // 上限写进文档：现在由 `limit` 决定（≤ 200），所以 maxItems 是 200 而不是 20；
+    // 计数看 `matched`（该视图总数），不是 `totals.gaps`（thinOnly 时被筛过）。
+    assert_eq!(gaps["maxItems"], 200);
     assert_eq!(
         gaps["items"]["required"],
         serde_json::json!(["skill", "picked", "read", "gap", "kind", "thinDescription"])
@@ -617,7 +680,13 @@ fn openapi_documents_skill_usage() {
     // thinGaps 同样全量（不受 20 条截断），所以也声明 minimum 0 的整数。
     assert_eq!(totals["properties"]["thinGaps"]["type"], "integer");
     assert_eq!(totals["properties"]["thinGaps"]["minimum"], 0);
-    assert!(usage["responses"]["400"].is_object());
+    let bad = &usage["responses"]["400"]["description"];
+    assert!(
+        bad.as_str()
+            .is_some_and(|text| text.contains("limit 必须是 1–200 的整数")
+                && text.contains("offset 必须是 ≥0 的整数")),
+        "400 说明要含两条新文案：{bad}"
+    );
 }
 
 /// 0.83.0：技能描述体检的字段与 schema。

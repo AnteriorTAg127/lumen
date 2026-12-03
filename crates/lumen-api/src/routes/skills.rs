@@ -16,8 +16,8 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lumen_store::{
-    shared_index, Draft, DraftBucket, DraftOrigin, Skill, SkillStore, SkillSummary,
-    SKILL_USAGE_DAYS_MAX, SKILL_USAGE_DAYS_MIN,
+    gap_limit, shared_index, Draft, DraftBucket, DraftOrigin, Skill, SkillStore, SkillSummary,
+    SKILL_USAGE_DAYS_MAX, SKILL_USAGE_DAYS_MIN, SKILL_USAGE_PAGE_LIMIT_MAX,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -80,9 +80,10 @@ pub struct SkillSearchQuery {
 
 /// `GET /api/skills/usage` 的查询参数。
 ///
-/// `days` 与 `thinOnly` 都故意收成字符串而不是 `i64` / `bool`：交给 axum 的 Query
-/// 反序列化时，`?days=abc` 会被框架拒成一段英文的提取失败，`?thinOnly=yes` 也一样，
-/// 文案与本接口的 400 对不上。这里自己 parse，非法值走**同一句**中文。
+/// `days`、`thinOnly`、`limit`、`offset` 都故意收成字符串而不是 `i64` / `bool` /
+/// `usize`：交给 axum 的 Query 反序列化时，`?days=abc` 会被框架拒成一段英文的提取
+/// 失败，`?thinOnly=yes` 也一样，文案与本接口的 400 对不上。这里自己 parse，
+/// 非法值走**同一句**中文。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillUsageQuery {
@@ -90,6 +91,14 @@ pub struct SkillUsageQuery {
     pub days: Option<String>,
     #[serde(default)]
     pub thin_only: Option<String>,
+    /// 页长。缺省跟着视图走（`thinOnly` 为真 50、否则 20，见 [`gap_limit`]），
+    /// 显式值必须是 1–200 的整数。
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// 起点。缺省 0；显式值必须是 ≥0 的整数。**空串是 400，不是 0**：
+    /// 分页参数静默当 0 会让人以为翻页成功，其实一直在第一页。
+    #[serde(default)]
+    pub offset: Option<String>,
 }
 
 /// `thinOnly` 的四个合法字面量（大小写不敏感）：`1`/`true` 为真，`0`/`false` 为假。
@@ -106,6 +115,45 @@ fn parse_thin_only(text: &str) -> ApiResult<bool> {
         _ => Err(ApiError::bad_request(
             "thinOnly 只能是 1 / 0 / true / false（空值视为不筛选）",
         )),
+    }
+}
+
+/// `limit` 的解析：缺省跟着视图走，显式值只接受 1–200（0.86.0）。
+///
+/// 缺省值随 `thinOnly` 变不是顺手抄的：0.85.0 之前 `gaps[]` 本身就是「全量最多 20 条 /
+/// 薄视图最多 50 条」，`limit` 只是把那个上限换了个名字（[`gap_limit`]）。所以不带分页
+/// 参数的请求一个字节都不变；显式给了值就永远按调用方的页长切，不再看视图缺省。
+///
+/// 空串、非数字、小数、`0`、`201` 一律 400：分页参数必须响亮地错，静默 clamp 到 200
+/// 会让客户端按下发的 `limit` 算页数、却拿到更少的条数，`hasMore` 与页码当场对不上。
+fn parse_limit(text: Option<&str>, thin_only: bool) -> ApiResult<usize> {
+    match text {
+        None => Ok(gap_limit(thin_only)),
+        Some(text) => text
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| (1..=SKILL_USAGE_PAGE_LIMIT_MAX).contains(limit))
+            .ok_or_else(|| ApiError::bad_request("limit 必须是 1–200 的整数")),
+    }
+}
+
+/// `offset` 的解析：缺省 0，显式值只接受 ≥0 的整数（**空串也算非法**）。
+///
+/// 空串在这里不当缺省——它是分页参数，静默当 0 会让「翻到第 2 页」的请求悄悄变成第 1
+/// 页，用户以为翻页成功、却一直在看同一屏。`thinOnly=` 能当缺省是因为它是开关（空 =
+/// 没勾选，语义完整）；`offset=` 没有任何自然的「没填」含义。
+///
+/// 不设上限：`offset` 超过 `matched` 是正常的翻页结果（窗口滑动、库被清），回空数组 +
+/// `hasMore = false` + 回显 `matched` 比 400 友好——数据变少不是调用方的错。
+fn parse_offset(text: Option<&str>) -> ApiResult<usize> {
+    match text {
+        None => Ok(0),
+        Some(text) => text
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .ok_or_else(|| ApiError::bad_request("offset 必须是 ≥0 的整数")),
     }
 }
 
@@ -291,10 +339,13 @@ async fn skill_index_stats(State(state): State<Arc<AppState>>) -> ApiResult<Json
 /// 成功），不是用户写。`days` 缺省 7；非整数或越界一律 400，不静默 clamp
 /// （store 侧的 clamp 只是兜底，接口层要把用户的笔误说出来）。
 ///
-/// `thinOnly=1` 只把 `gaps[]` 换成「薄缺口」名单（最多仍是 20 条），`totals` 与
-/// `items` 全量不变——理由见 `lumen_store::skill_usage` 模块文档：分母不能跟着
-/// 视图走，否则「一共 N 个缺口」会随着开关跳变，看起来像数据丢了。响应**每次都回显**
-/// `thinOnly`：客户端据此确认服务端真的按自己的意思筛了，而不是静默忽略了这个参数。
+/// `thinOnly=1` 只把 `gaps[]` 换成「薄缺口」名单，`totals` 与 `items` 全量不变——
+/// 理由见 `lumen_store::skill_usage` 模块文档：分母不能跟着视图走，否则「一共 N 个缺口」
+/// 会随着开关跳变，看起来像数据丢了。
+///
+/// `limit` / `offset`（0.86.0）只切 `gaps[]`：50 条仍是天花板，薄缺口真到 120 个时
+/// 客户端得能翻完。两者都回显，`matched`（该视图总数）与 `hasMore` 让客户端算得清
+/// 总页数、也知道什么时候到底——不用自己拿 `totals` 反推。
 async fn skill_usage(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SkillUsageQuery>,
@@ -312,15 +363,26 @@ async fn skill_usage(
         None => false,
         Some(text) => parse_thin_only(text)?,
     };
-    let summary = state
+    // `limit` 的缺省要看 `thinOnly`，所以必须在它解析之后再定页长。
+    let limit = parse_limit(query.limit.as_deref(), thin_only)?;
+    let offset = parse_offset(query.offset.as_deref())?;
+    // 摘要与这一页来自同一次窗口扫描：分两次读的话，`totals` 和 `gaps[]` 会被中间
+    // 别人的写入拆散（「一共 23 个」配一份 25 条的名单）。
+    let (summary, page) = state
         .store
-        .skill_usage_filtered(days, thin_only)
+        .skill_usage_window(days, thin_only, limit, offset)
         .await
         .api()?;
     // 回显入参而不是信任调用方记住自己传了什么：同一份台账，筛与不筛的 `totals`
     // 一模一样，只看 `gaps[]` 很难分辨「没有薄缺口」和「参数被忽略了」。
     let mut body = json!(summary);
+    // 摘要里的 `gaps` 是旧口径（截到 20/50），分页请求要的是这一页。
+    body["gaps"] = json!(page.gaps);
     body["thinOnly"] = json!(thin_only);
+    body["matched"] = json!(page.matched);
+    body["hasMore"] = json!(page.has_more);
+    body["limit"] = json!(page.limit);
+    body["offset"] = json!(page.offset);
     Ok(Json(body))
 }
 

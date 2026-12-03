@@ -2392,8 +2392,30 @@ pub fn document() -> Value {
                 "schema": { "type": "boolean", "default": false },
                 "description": "只回描述薄的缺口。接受 1/true（大小写不敏感）为真，\
                     0/false 或缺省为假；其它值 → 400，消息固定为「thinOnly 只能是 1 / 0 / true / false（空值视为不筛选）」。\
-                    只筛 gaps[]（仍是 20 条上限），totals 与 items 全量不变——\
+                    只筛 gaps[]（上限随之放到 50 条），totals 与 items 全量不变——\
                     totals 是分母，不跟着视图走。响应里的 thinOnly 回显服务端理解到的值"
+            }));
+            // 0.86.0：名单翻页。两个参数只切 `gaps[]`，`totals`/`items` 一次都不少。
+            query_parameters.push(json!({
+                "name": "limit",
+                "in": "query",
+                "required": false,
+                "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
+                "description": "页长：gaps[] 一次回几条。缺省跟着视图走——thinOnly 为真 50、\
+                    否则 20（正好是 0.85.0 之前数组的长度上限，所以不带分页参数的响应不变）；\
+                    显式值必须是 1–200 的整数，0 / 201 / abc / 小数 / 空串 → 400，\
+                    消息固定为「limit 必须是 1–200 的整数」。越界不 clamp：静默截断会让\
+                    客户端按下发的 limit 算页数、却拿到更少的条数。响应里的 limit 回显生效值"
+            }));
+            query_parameters.push(json!({
+                "name": "offset",
+                "in": "query",
+                "required": false,
+                "schema": { "type": "integer", "minimum": 0, "default": 0 },
+                "description": "起点：跳过名单里的前多少条。缺省 0；显式值必须是 ≥0 的整数，\
+                    -1 / abc / 小数 / 空串 → 400，消息固定为「offset 必须是 ≥0 的整数」\
+                    （空串不当 0：分页参数静默当 0 会让人以为翻页成功）。offset 超过 matched\
+                    不报错：回空数组 + hasMore=false，matched 照旧回显该视图的总条数"
             }));
             op["responses"]["200"] = json!({
                 "description": "按天累加的使用台账。items 已按 skill 跨天聚合，\
@@ -2405,12 +2427,14 @@ pub fn document() -> Value {
                     （newcomer/stale）与 thinDescription（描述是否短于 12 字符——这个缺口的\
                     已知原因）；thinOnly=1 时 gaps 只含 thinDescription 为真的条目，\
                     totals.gaps、totals.newcomers 与 totals.thinGaps 仍是全量计数\
-                    （既不受 20 条截断影响，也不受 thinOnly 筛选影响）",
+                    （既不受分页影响，也不受 thinOnly 筛选影响）。0.86.0：gaps 可翻页——\
+                    limit/offset 切的是同一份排好序的名单，matched 是该视图下的总条数、\
+                    hasMore 表示后面还有，两者与 limit/offset 一起在每个成功响应里回显",
                 "content": {
                     "application/json": {
                         "schema": {
                             "type": "object",
-                            "required": ["days", "thinOnly", "since", "items", "gaps", "totals"],
+                            "required": ["days", "thinOnly", "since", "items", "gaps", "totals", "matched", "hasMore", "limit", "offset"],
                             "properties": {
                                 "days": { "type": "integer", "description": "实际生效的窗口天数（1–365）" },
                                 "thinOnly": {
@@ -2465,10 +2489,12 @@ pub fn document() -> Value {
                                 },
                                 "gaps": {
                                     "type": "array",
-                                    "description": "复盘名单：gap>0 的技能，按 gap 降序、同 gap 时\
-                                        描述薄的在前、再按 skill 升序；最多 20 条\
-                                        （SKILL_USAGE_GAPS_MAX），空台账时是空数组",
-                                    "maxItems": 20,
+                                    "description": "复盘名单的一页：gap>0 的技能，按 gap 降序、\
+                                        同 gap 时描述薄的在前、再按 skill 升序；这一页是排序后\
+                                        第 offset..offset+limit 条（越界时是空数组），最多 limit 条、\
+                                        limit ≤ 200。想一次拿全就要翻页：总数看 matched\
+                                        （不是 totals.gaps——thinOnly 时那份被筛过）",
+                                    "maxItems": 200,
                                     "items": {
                                         "type": "object",
                                         "required": ["skill", "picked", "read", "gap", "kind", "thinDescription"],
@@ -2515,22 +2541,44 @@ pub fn document() -> Value {
                                         },
                                         "gaps": {
                                             "type": "integer",
-                                            "description": "gap>0 的技能总数（不受 gaps 数组 20 条上限影响）"
+                                            "description": "gap>0 的技能总数（不受 gaps 数组的页长/分页影响）"
                                         },
                                         "newcomers": {
                                             "type": "integer",
                                             "minimum": 0,
                                             "description": "gaps 里 kind == \"newcomer\" 的个数（同样是全量，\
-                                                不受 gaps 数组 20 条上限影响；恒 ≤ gaps）"
+                                                不受 gaps 数组的页长/分页影响；恒 ≤ gaps）"
                                         },
                                         "thinGaps": {
                                             "type": "integer",
                                             "minimum": 0,
                                             "description": "gap>0 的技能里描述薄的条数（同样是全量，\
-                                                不受 gaps 数组 20 条上限影响；恒 ≤ gaps）。\
+                                                不受 gaps 数组的页长/分页影响；恒 ≤ gaps）。\
                                                 这是「被挑中却没读过」里唯一能靠改说明解决的那部分"
                                         }
                                     }
+                                },
+                                "matched": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "description": "该视图下 gaps 的总条数（thinOnly 为真时等于 totals.thinGaps）。\
+                                        分页不改变它：客户端据此算总页数，而不是拿 totals 再推一遍"
+                                },
+                                "hasMore": {
+                                    "type": "boolean",
+                                    "description": "offset + gaps.length < matched：还有下一页。\
+                                        最后一页恒为 false；数据在两次请求之间变少时也可能提前变 false"
+                                },
+                                "limit": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 200,
+                                    "description": "本次生效的页长（回显）。缺省视 thinOnly 为 20 或 50"
+                                },
+                                "offset": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "description": "本次生效的起点（回显，越界时也原样回显）"
                                 }
                             }
                         }
@@ -2538,10 +2586,12 @@ pub fn document() -> Value {
                 }
             });
             op["responses"]["400"] = json!({
-                "description": "参数不认识：days 不是 1–365 的整数（含 0 / 999 / abc / 小数 /\
+                "description": "参数不认识，四条消息各自固定：days 不是 1–365 的整数（含 0 / 999 / abc / 小数 /\
                     空串）→「days 必须是 1–365 的整数」，不做 clamp；thinOnly 不是\
                     1/true/0/false；空串按缺省（不筛选）；其它值（yes / 2 / on）→「thinOnly 只能是 1 / 0 / true / false（空值视为不筛选）」，\
-                    不做「非 0 即真」的宽松解析"
+                    不做「非 0 即真」的宽松解析；limit 不是 1–200 的整数（含 0 / 201 / abc /\
+                    小数 / 空串）→「limit 必须是 1–200 的整数」；offset 不是 ≥0 的整数（含 -1 /\
+                    abc / 小数 / 空串）→「offset 必须是 ≥0 的整数」"
             });
         }
         // 路径占位符按 `{name}` 自动补成 path 参数，省得每条手写一遍；再拼上查询参数。
