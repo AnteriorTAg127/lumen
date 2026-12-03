@@ -2,7 +2,7 @@ import { ApiError } from './api';
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -367,6 +367,58 @@ function mockSkillIndexStats(): SkillIndexStats {
     droppedTokens: 0,
     refreshed: 0,
   };
+}
+
+/** 演示台账的「从没被用上」规则：名字升序后每隔一条当没被用过，保证两种状态都能看到。 */
+const MOCK_USAGE_UNUSED_EVERY = 2;
+
+/**
+ * `GET /api/skills/usage` 的离线替身：从当前演示技能列表推导，不写死假数字。
+ *
+ * 与后端同构的三点：没被用过的技能**不出现在 items 里**；`totals` 是 items 的求和
+ * （`skills` 即用过的那几条）；排序按三个计数之和降序、再按名字升序。
+ * 计数由技能名的散列推导，所以同一个技能每次回放的数字稳定，只是随 `days` 略增。
+ */
+function mockSkillUsage(days = 7): SkillUsageSummary {
+  if (!Number.isInteger(days) || days < 1 || days > 365) {
+    throw new ApiError(400, 'days 必须是 1–365 的整数', 'bad_request');
+  }
+  const now = Date.now();
+  const sinceMs = now - (days - 1) * 86_400_000;
+  const since = new Date(sinceMs).toISOString().slice(0, 10);
+  const rows: SkillUsageRow[] = [];
+  [...skillRows]
+    .sort((left, right) => left.name.localeCompare(right.name))
+    .forEach((row, index) => {
+      if (index % MOCK_USAGE_UNUSED_EVERY === 1) return;
+      let seed = 7;
+      for (const ch of row.name) seed = (seed * 31 + (ch.codePointAt(0) ?? 0)) % 1_000_003;
+      const picked = 1 + (seed % 3) + Math.floor(days / 7);
+      const searched = picked + 2 + (seed % 4) + Math.floor(days / 7);
+      // read 恒 ≤ picked：读过的一定先被挑中过。
+      const read = 1 + (seed % picked);
+      const ageHours = 1 + (seed % Math.max(1, Math.floor(days * 20)));
+      rows.push({
+        skill: row.name,
+        picked,
+        searched,
+        read,
+        lastAt: new Date(Math.max(sinceMs, now - ageHours * 3_600_000)).toISOString(),
+      });
+    });
+  const items = rows.sort((left, right) =>
+    (right.picked + right.searched + right.read) - (left.picked + left.searched + left.read)
+    || left.skill.localeCompare(right.skill));
+  const totals = items.reduce(
+    (acc, item) => ({
+      picked: acc.picked + item.picked,
+      searched: acc.searched + item.searched,
+      read: acc.read + item.read,
+      skills: acc.skills + 1,
+    }),
+    { picked: 0, searched: 0, read: 0, skills: 0 },
+  );
+  return clone({ days, since, items, totals });
 }
 /**
  * 演示模式的候选技能（draft）：真后端把它们存在 `<data_dir>/skills/_drafts/<name>.md`，
@@ -1518,6 +1570,8 @@ export const mock = {
   /** 检索与索引体检：与 `GET /api/skills/search` / `/index` 同构，规则见上面的 tokenize 实现。 */
   searchSkills: (q: string, limit?: number): SkillSearchResult => mockSkillSearch(q, limit),
   skillIndex: (): SkillIndexStats => mockSkillIndexStats(),
+  /** 使用台账：`GET /api/skills/usage` 的离线替身，没被用过的技能不出现在 items 里。 */
+  skillUsage: (days?: number): SkillUsageSummary => mockSkillUsage(days),
   // ------------------------------------------------------------ 候选技能（draft）
   skillDrafts: (bucket?: DraftBucket): SkillDraftListResult => {
     // 与真后端一致：新的在前（proposedAt 降序），列表不带正文；`bucket` 只看那一档。

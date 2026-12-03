@@ -568,6 +568,48 @@ async function cleanSearchSkillPair(seed) {
   }
 }
 
+/**
+ * 技能使用台账组的播种：两条名字带固定前缀的技能，从没被提示词挑中 / 检索到 / 读过。
+ * 台账是程序写的、没有用户写入口，所以「没用过」只能用刚建出来的技能来验：
+ * 它们不该出现在 `/api/skills/usage` 的 items 里，左栏也应当直说「没被用上」。
+ */
+const USAGE_SKILL_NAMES = ['e2e-usage-alpha', 'e2e-usage-beta'];
+
+async function seedUsageSkills(base) {
+  const put = async name => {
+    const response = await fetch(`${base}/api/skills/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        description: 'e2e 播种：技能使用台账用',
+        body: '## 台账\n这条技能只用来验证「没被用上」的标注，没被挑中、没被检索、没被读过。',
+        enabled: true,
+      }),
+    });
+    return { name, status: response.status, ok: response.ok };
+  };
+  try {
+    const rows = [];
+    for (const name of USAGE_SKILL_NAMES) rows.push(await put(name));
+    return {
+      base,
+      names: [...USAGE_SKILL_NAMES],
+      ok: rows.every(row => row.ok),
+      detail: rows.map(row => `${row.name}=${row.status}`).join(' · '),
+    };
+  } catch (error) {
+    return { base, names: [...USAGE_SKILL_NAMES], ok: false, detail: `PUT 失败：${error.message}` };
+  }
+}
+
+/** 台账组收尾：两条播种技能都删掉（404 不算错，别的组可能已经收过）。 */
+async function cleanUsageSkills(seed) {
+  if (!seed || !seed.base) return;
+  for (const name of seed.names ?? []) {
+    await fetch(`${seed.base}/api/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }).catch(() => null);
+  }
+}
+
 async function clickWithScript(cdp, script) {
   const spot = await evaluate(cdp, `(() => { ${script} })()`);
   if (!spot) return { ok: false, detail: '坐标脚本没有返回结果' };
@@ -2334,6 +2376,106 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       } finally {
         await cleanSearchSkillPair(seed);
       }
+    },
+  },
+  {
+    // 技能使用台账（桌面）：左栏每条技能下面都要有一行小字说明这 7 天有没有被用上。
+    // 播种的两条从来没被挑中 / 检索 / 读过，所以断言点是「直说没被用上」而不是「三个计数都是 0」；
+    // 接口本身在 after 里单独 GET 一次，验 200 + totals 四键（列表里看不到合计）。
+    key: 'skills-usage',
+    path: '/skills',
+    title: '技能使用台账 · 桌面（没被用上也要标出来）',
+    timeout: 25000,
+    before: async ({ base }) => seedUsageSkills(base),
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const names = ${JSON.stringify(USAGE_SKILL_NAMES)};
+      const rows = [...document.querySelectorAll('.skills-item:not(.is-ghost)')];
+      const find = name => rows.find(node => clean(node.querySelector('.skills-item-head b')) === name);
+      const lines = names.map(name => {
+        const row = find(name);
+        const usage = row ? row.querySelector('.skills-item-usage') : null;
+        return { name, row: !!row, text: clean(usage), state: usage ? usage.getAttribute('data-skill-usage') : null };
+      });
+      add('左栏出现两条播种技能', lines.every(line => line.row),
+        lines.map(line => line.name + '=' + (line.row ? '有' : '无')).join(' · '));
+      add('两行都标出「7 天：没被用上」', lines.every(line => line.text === '7 天：没被用上'),
+        lines.map(line => line.name + '：' + (line.text || '（还没有台账小字）')).join(' | '));
+      add('台账小字的 data-skill-usage 是 unused', lines.every(line => line.state === 'unused'),
+        lines.map(line => line.name + '=' + (line.state ?? '无')).join(' · '));
+      return { checks };
+    })()`,
+    after: async ({ seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail == null ? '' : String(detail) });
+      if (!seed || !seed.ok) add('播种两条台账技能', false, seed ? seed.detail : '没有播种结果');
+      else {
+        try {
+          const response = await fetch(`${seed.base}/api/skills/usage?days=7`);
+          const body = await response.json().catch(() => null);
+          add('GET /api/skills/usage?days=7 返回 200', response.status === 200, `HTTP ${response.status}`);
+          const totals = body && body.totals ? body.totals : {};
+          const keys = ['picked', 'searched', 'read', 'skills'];
+          add('totals 四键齐全且都是数字', keys.every(key => typeof totals[key] === 'number'),
+            keys.map(key => `${key}=${typeof totals[key] === 'number' ? totals[key] : '缺'}`).join(' · '));
+          add('items 是数组', !!body && Array.isArray(body.items), body ? typeof body.items : '没有响应体');
+          // 刚建出来、从没被用过的技能不该出现在台账里（totals 也不该把它们算进去）。
+          const used = (body && Array.isArray(body.items) ? body.items : []).map(item => item && item.skill);
+          add('没被用过的技能不出现在台账里', seed.names.every(name => !used.includes(name)),
+            used.length ? used.join(' | ') : '（items 为空）');
+        } catch (error) {
+          add('GET /api/skills/usage?days=7 可访问', false, String(error && error.message ? error.message : error));
+        }
+      }
+      await cleanUsageSkills(seed);
+      return checks;
+    },
+  },
+  {
+    // 技能使用台账的窄屏组（390×844）：台账那行小字不能把清单或整页推出横向滚动。
+    // 列表在窄屏是横向滚动的，只量第一张可见卡里的那一行；被滚出屏幕的第二张卡不算溢出。
+    key: 'skills-usage-narrow',
+    path: '/skills',
+    title: '技能使用台账 · 窄屏（390×844 不溢出）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 25000,
+    before: async ({ base }) => seedUsageSkills(base),
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const names = ${JSON.stringify(USAGE_SKILL_NAMES)};
+      const rows = [...document.querySelectorAll('.skills-item:not(.is-ghost)')];
+      const find = name => rows.find(node => clean(node.querySelector('.skills-item-head b')) === name);
+      add('视口确实被压到 390 宽', window.innerWidth <= 420, 'innerWidth=' + window.innerWidth);
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        document.documentElement.scrollWidth <= window.innerWidth + 2,
+        'scrollWidth=' + document.documentElement.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      const lines = names.map(name => {
+        const row = find(name);
+        const usage = row ? row.querySelector('.skills-item-usage') : null;
+        return { name, row: !!row, usage: !!usage, text: clean(usage) };
+      });
+      add('两条播种技能都有台账小字', lines.every(line => line.usage),
+        lines.map(line => line.name + '=' + (line.usage ? '有' : '无')).join(' · '));
+      add('窄屏下也标「7 天：没被用上」', lines.every(line => line.text === '7 天：没被用上'),
+        lines.map(line => line.name + '：' + (line.text || '无')).join(' | '));
+      const first = document.querySelector('.skills-item-usage');
+      if (first) {
+        const rect = first.getBoundingClientRect();
+        add('台账小字右边界不越出视口', rect.right <= window.innerWidth + 2,
+          'right=' + Math.round(rect.right) + ' · innerWidth=' + window.innerWidth);
+      } else add('台账小字右边界不越出视口', false, '没有 .skills-item-usage');
+      return { checks };
+    })()`,
+    after: async ({ seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail == null ? '' : String(detail) });
+      await cleanUsageSkills(seed);
+      add('收尾删除两条播种技能', true, (seed && seed.names ? seed.names : []).join(' · ') || '没有播种结果');
+      return checks;
     },
   },
   {

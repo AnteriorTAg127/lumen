@@ -15,6 +15,7 @@ import type { PluginBundle, PluginImportReport,
   SkillDeleted, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary,
   DraftBucket, DraftPurgeReport,
   SkillIndexStats, SkillListResult, SkillSaveInput, SkillSaveResult, SkillSearchResult, SkillToggleResult,
+  SkillUsageSummary,
   StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
 } from './types';
@@ -772,6 +773,17 @@ export const api = {
   skillIndex: () => via(
     () => get<SkillIndexStats>('/skills/index'),
     () => mock.skillIndex(),
+  ),
+  /**
+   * 技能使用台账：`GET /api/skills/usage?days=7`（`days` 缺省由后端按 7 处理）。
+   *
+   * 只读——台账由后端在「挑技能 / 检索 / 读技能」时写入，没有面向用户的写入口；
+   * 技能页挂载时拉一次，用来在清单里标「这条到底有没有被用上」。
+   * `days` 只在调用方传了才拼进 URL，缺省时把口径（7）留给后端。
+   */
+  skillUsage: (days?: number) => via(
+    () => get<SkillUsageSummary>(`/skills/usage${days === undefined ? '' : query({ days })}`),
+    () => mock.skillUsage(days),
   ),
   readSkill: (name: string) => get<SkillDetail>(`/skills/${segment(name)}`),
   saveSkill: (name: string, input: SkillSaveInput) => json<SkillSaveResult>('PUT', `/skills/${segment(name)}`, input),

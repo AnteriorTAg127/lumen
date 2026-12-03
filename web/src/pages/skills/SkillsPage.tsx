@@ -3,7 +3,7 @@ import { Check, CircleAlert, Filter, Plus, Search, Wand2, X } from 'lucide-react
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Modal } from '../../components/Modal';
 import { api } from '../../lib/api';
-import type { SkillDetail, SkillSummary } from '../../lib/types';
+import type { SkillDetail, SkillSummary, SkillUsageRow, SkillUsageSummary } from '../../lib/types';
 import { SkillDrafts } from './SkillDrafts';
 import { SkillEditor } from './SkillEditor';
 import { SkillSearch } from './SkillSearch';
@@ -13,6 +13,21 @@ import {
 import './skills.css';
 
 interface Notice { message: string; error?: boolean }
+
+/** 台账窗口：后端缺省也是 7，文案里的「7 天」跟着请求的 days 走，不另写死。 */
+const USAGE_DAYS = 7;
+
+/**
+ * 清单里那行小字：有用过就报三个计数，完全没用过就直说。
+ *
+ * 没被用过的技能在后端 items 里不出现，所以「查不到」= 没被用上，
+ * 不显示「挑中 0 · 检索 0 · 读 0」那种看着像有数据的写法。
+ */
+function usageText(usage: SkillUsageSummary, row: SkillUsageRow | undefined): string {
+  return row
+    ? `${usage.days} 天：挑中 ${row.picked} · 检索 ${row.searched} · 读 ${row.read}`
+    : `${usage.days} 天：没被用上`;
+}
 
 export function SkillsPage(): JSX.Element {
   const [items, setItems] = useState<SkillSummary[]>([]);
@@ -35,6 +50,7 @@ export function SkillsPage(): JSX.Element {
   const [pendingDelete, setPendingDelete] = useState<string>();
   const [deleting, setDeleting] = useState(false);
   const [toast, setToast] = useState<Notice>();
+  const [usage, setUsage] = useState<SkillUsageSummary>();
   const toastTimer = useRef<number>();
 
   const notify = useCallback((message: string, error?: boolean) => {
@@ -68,6 +84,16 @@ export function SkillsPage(): JSX.Element {
     }, query.trim() ? 220 : 0);
     return () => { live = false; window.clearTimeout(timer); };
   }, [query, enabledOnly, reloadKey, notify]);
+
+  // 使用台账：只在页面挂载时拉一次（它只是个标注，不跟着搜索/刷新反复请求）。
+  // 失败静默：拿不到就当没有这行——不 toast、不挡列表，旧后端返回 404 也不该让页面变残。
+  useEffect(() => {
+    let live = true;
+    api.skillUsage(USAGE_DAYS)
+      .then(result => { if (live) setUsage(result); })
+      .catch(() => { /* 台账是锦上添花，失败就继续不显示 */ });
+    return () => { live = false; };
+  }, []);
 
   // 当前选中被筛掉或删掉时，落到列表第一项。
   useEffect(() => {
@@ -172,6 +198,8 @@ export function SkillsPage(): JSX.Element {
 
   const filtered = query.trim().length > 0 || enabledOnly;
   const beforeSaved = creating ? `new:${seed?.name ?? 'blank'}` : selected;
+  // 台账 items 只含用过的技能：查不到就是「没被用上」，不是数据缺失。
+  const usageRows = new Map((usage?.items ?? []).map(row => [row.skill, row]));
 
   return <div className="section-page skills-page">
     <div className="page-inner skills-shell">
@@ -220,6 +248,10 @@ export function SkillsPage(): JSX.Element {
                 <b>{item.name}</b>
               </span>
               <span className="skills-item-desc">{item.description || '（没有描述）'}</span>
+              {/* 台账还没回来时整行不渲染：不占位，列表高度就不会先撑开再跳。 */}
+              {usage && <span className="skills-item-usage" data-skill-usage={usageRows.has(item.name) ? 'used' : 'unused'}>
+                {usageText(usage, usageRows.get(item.name))}
+              </span>}
               <span className="skills-item-foot"><span>{sizeText(item.bytes)}</span><span>{updatedText(item.updatedAt)}</span></span>
             </button>)}
             {!loading && items.length === 0 && <p className="skills-list-empty">{filtered ? '没有匹配的技能。' : '还没有技能，右边挑个模板起手。'}</p>}

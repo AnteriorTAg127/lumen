@@ -1645,6 +1645,41 @@ export interface SkillIndexStats {
   refreshed: number;
 }
 
+// ---------------------------------------------------------------- 技能使用台账（Skill usage）
+/**
+ * 台账里的一行：某个技能在窗口内被挑中 / 检索到 / 真正读过的次数。
+ *
+ * 三个计数分得开是有意义的：`searched` 只说明它出现在检索结果里（可能是噪声），
+ * `picked` 说明提示词真的挑中了它，`read` 说明模型还把它读了——只有后两者算「用上」。
+ */
+export interface SkillUsageRow {
+  /** 技能名（与 `SkillSummary.name` 同一个口径）。 */
+  skill: string;
+  /** 被提示词挑中的次数。 */
+  picked: number;
+  /** 出现在检索结果里的次数。 */
+  searched: number;
+  /** 被 `skill_read` 真正读过的次数。 */
+  read: number;
+  /** 窗口内最后一次被用到的时刻（UTC RFC3339）。 */
+  lastAt: IsoUtc;
+}
+/** 台账合计：`skills` 是窗口内出现过的技能篇数（`items.length`）。 */
+export interface SkillUsageTotals { picked: number; searched: number; read: number; skills: number }
+/**
+ * `GET /api/skills/usage?days=7` 的返回。
+ *
+ * 只读：台账由程序在挑技能 / 检索 / 读技能时写入，没有面向用户的写入口。
+ * `items` 按 `picked + searched + read` 降序、再按 `skill` 升序；没被用过的技能不出现在里面。
+ */
+export interface SkillUsageSummary {
+  days: number;
+  /** 窗口起点（按 UTC 日期截断），只用于展示。 */
+  since: string;
+  items: SkillUsageRow[];
+  totals: SkillUsageTotals;
+}
+
 // ---------------------------------------------------------------- 候选技能（Skill drafts）
 /**
  * 候选技能：模型在任务里用 `skill_draft` 沉淀的经验草稿。
