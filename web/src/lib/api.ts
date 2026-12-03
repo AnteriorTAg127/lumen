@@ -15,7 +15,7 @@ import type { PluginBundle, PluginImportReport,
   SkillDeleted, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary,
   DraftBucket, DraftPurgeReport,
   SkillIndexStats, SkillListResult, SkillSaveInput, SkillSaveResult, SkillSearchResult, SkillToggleResult,
-  SkillUsageSummary,
+  SkillUsageOptions, SkillUsageSummary,
   StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
 } from './types';
@@ -780,11 +780,20 @@ export const api = {
    * 只读——台账由后端在「挑技能 / 检索 / 读技能」时写入，没有面向用户的写入口；
    * 技能页挂载时拉一次，用来在清单里标「这条到底有没有被用上」。
    * `days` 只在调用方传了才拼进 URL，缺省时把口径（7）留给后端。
+   *
+   * 0.85.0 起多了一个视图开关：`thinOnly` 为真时后端只把 `gaps` 换成「薄缺口」名单
+   * （`totals` / `items` 不筛，全量分母照旧）。两种调用写法都收——
+   * 老的 `skillUsage(7)` 仍按 days 处理，新的 `skillUsage({ days: 7, thinOnly: true })`
+   * 拼成 `?days=7&thinOnly=1`。`thinOnly` 只拼真值：关掉时 URL 里干脆不出现这个参数，
+   * 免得同一份全量数据因为 `thinOnly=0` 而变成一个「新 URL」，白白丢掉缓存。
    */
-  skillUsage: (days?: number) => via(
-    () => get<SkillUsageSummary>(`/skills/usage${days === undefined ? '' : query({ days })}`),
-    () => mock.skillUsage(days),
-  ),
+  skillUsage: (options?: number | SkillUsageOptions) => {
+    const { days, thinOnly } = typeof options === 'number' ? { days: options, thinOnly: false } : options ?? {};
+    return via(
+      () => get<SkillUsageSummary>(`/skills/usage${query({ days, thinOnly: thinOnly ? 1 : undefined })}`),
+      () => mock.skillUsage(days, { thinOnly }),
+    );
+  },
   readSkill: (name: string) => get<SkillDetail>(`/skills/${segment(name)}`),
   saveSkill: (name: string, input: SkillSaveInput) => json<SkillSaveResult>('PUT', `/skills/${segment(name)}`, input),
   toggleSkill: (name: string, enabled: boolean) => patch<SkillToggleResult>(`/skills/${segment(name)}`, { enabled }),

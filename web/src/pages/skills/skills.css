@@ -116,7 +116,8 @@
 /* ---------------------------------------------------------------- 复盘条 */
 /* 「被挑中却没读过」：页头下方一整条，底色比卡片更沉一点，名字做成 chip 可点。
    分两组（新来的 N 个 / 一直被跳过的 M 个）：组标题独占一行，chip 在组内换行，组间 6px。
-   数字只有一份来源（页面那次 skillUsage(7)），这里不做任何自己的统计。 */
+   数字只有一份来源（页面那次 skillUsage(7)；筛选态另拉一份 `thinOnly=1` 的薄名单，
+   但 totals 仍是全量那份）——这里不做任何自己的统计，也不许把分母写在筛选步里。 */
 .skill-review {
   display: flex; flex-direction: column; align-items: stretch; gap: 6px; min-width: 0;
   margin: 0 0 16px; padding: 9px 12px;
@@ -125,6 +126,36 @@
   font-size: 12px; line-height: 1.65;
 }
 .skill-review-lead { min-width: 0; color: var(--text); font-weight: 560; overflow-wrap: anywhere; }
+/* 头部一行：标题 +「只看描述短」开关。窄了就 `flex-wrap` 让按钮整颗掉到第二行——
+   宁可多占一行，也不把标题（这一条的主语）挤成省略号。 */
+.skill-review-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.skill-review-head .skill-review-lead { flex: 1 1 220px; }
+/* 「只看描述短」：小胶囊按钮，和左栏「只看启用」同一个交互语言（`aria-pressed` 表达状态）。
+   关：虚线灰边 + 次要色（看得出是「加一层筛选」而不是已生效）；
+   开：实线 accent 边 + `--hero-tint` 底（整条名单被筛过，一眼能看出来）。
+   `nowrap` 是硬要求：390 宽下「只看描述短 · 5 条」不许自己折成两行把胶囊撑成方块。 */
+.skill-review-filter {
+  flex: 0 0 auto; display: inline-flex; align-items: center; min-height: 22px; padding: 0 9px;
+  border: 1px dashed var(--soft-line); border-radius: 999px; background: transparent;
+  color: var(--dim); font: 10.5px var(--mono); white-space: nowrap; cursor: pointer;
+}
+.skill-review-filter:hover {
+  color: var(--text); border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+}
+.skill-review-filter[aria-pressed='true'] {
+  border-style: solid; border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: var(--hero-tint); color: var(--text);
+}
+/* 筛选态每组末尾的「还有 N 条」：不可点，所以不收 chip 的边框和底色（它不是一个名字），
+   只用虚线把它和真 chip 分开，字号比 chip 小半点。 */
+.skill-review-more {
+  display: inline-flex; align-items: center; min-height: 22px; padding: 0 2px 0 6px;
+  border-left: 1px dashed var(--soft-line); color: var(--dim);
+  font: 10.5px var(--mono); white-space: nowrap;
+}
+/* 「没有描述太短的缺口」：筛选态的空结论，不是错误——用次要色、不戴警示色，
+   和下面 `skills-list-empty` 那种「真没有数据」的一个语感。 */
+.skill-review-empty-thin { min-width: 0; color: var(--dim); font: 11px var(--mono); overflow-wrap: anywhere; }
 /* 一组 = 标题一行 + chip 行；列向排列，标题不会被 chip 挤到同一行去。
    标题本身是 flex（只为把右侧那句「N 条描述短」摆在同一行）：窄了就整句换到下一行，
    `flex-wrap` 保证标题文字不会被提示挤成省略号。 */
@@ -173,6 +204,12 @@
      不会把 chip 撑出卡片（chip 自己仍 `max-width:100%`）。 */
   .skill-review-chip { flex-wrap: wrap; font: 10.5px var(--mono); min-height: 21px; padding: 0 7px; }
   .skill-review-thin-mark { margin-left: 4px; }
+  /* 390 宽：按钮整体小一档，但仍是单行胶囊（`nowrap` 不许破）；
+     「还有 N 条」跟着 chip 一起缩，虚线隔断在换行后仍然贴着最后一颗 chip。 */
+  .skill-review-head { gap: 3px 6px; }
+  .skill-review-filter { min-height: 21px; padding: 0 8px; font: 10px var(--mono); }
+  .skill-review-more { min-height: 21px; padding: 0 1px 0 5px; font: 10px var(--mono); }
+  .skill-review-empty-thin { font: 10.5px var(--mono); }
 }
 
 /* ---------------------------------------------------------------- 右栏编辑器 */

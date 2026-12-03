@@ -18,6 +18,15 @@ interface Notice { message: string; error?: boolean }
 const USAGE_DAYS = 7;
 /** 每股最多摊几个名字：两组各 3 个，合计 6 —— 再多就把这一条变成报表，点进左栏看。 */
 const REVIEW_GROUP_MAX = 3;
+/**
+ * 「只看描述短」时每组最多摊 8 个名字。
+ *
+ * 为什么不是 3：薄缺口本来就是块状的——同一个（写坏了的）描述风格一次污染好几条，
+ * 而组内只摊 3 颗时，第 4 颗之后的薄缺口永远轮不到人看，正好把这次要修的「被截断」留在原地。
+ * 为什么不是全部：筛选态下两组最多 16 颗，1440 宽下大约占两到三行 chip；再多就把复盘条
+ * 撑成一屏报表，反而挤掉下面的技能清单——剩下的用「还有 N 条」交给左栏点开。
+ */
+const REVIEW_THIN_MAX = 8;
 
 /**
  * 复盘条里的一颗名字：`name(gap)`，点了走和左栏同一个 `select`。
@@ -78,6 +87,11 @@ export function SkillsPage(): JSX.Element {
   const [deleting, setDeleting] = useState(false);
   const [toast, setToast] = useState<Notice>();
   const [usage, setUsage] = useState<SkillUsageSummary>();
+  // 薄视图（复盘条上「只看描述短」开启时渲染的那份）：懒加载一次就缓存，
+  // 来回切开关不重复请求，也不会在响应回来之前把整块闪成空的。
+  const [thinOnly, setThinOnly] = useState(false);
+  const [usageThin, setUsageThin] = useState<SkillUsageSummary>();
+  const thinRequest = useRef<Promise<void>>();
   const toastTimer = useRef<number>();
 
   const notify = useCallback((message: string, error?: boolean) => {
@@ -121,6 +135,31 @@ export function SkillsPage(): JSX.Element {
       .catch(() => { /* 台账是锦上添花，失败就继续不显示 */ });
     return () => { live = false; };
   }, []);
+
+  /**
+   * 复盘条的「只看描述短」开关。
+   *
+   * 为什么要多拉一次而不是前端筛 `usage.gaps`：复盘名单被 20 条截断，
+   * 薄缺口恰恰容易落在截断之外（gap 小的那些）。前端筛只能看到「已经在手里的几颗」，
+   * 于是这个开关就退化成一个没用的高亮；只有把 `thinOnly=1` 交给服务端，
+   * 才是「先筛薄条、再截断」，第 4 颗之后那些薄缺口才第一次出现在页面上。
+   *
+   * 关闭时切回已有的全量 `usage`：全量那份一直在内存里（初始那次请求拿的），
+   * 没有理由为了「回到不看筛选」再拉一趟。
+   */
+  async function toggleThinOnly(): Promise<void> {
+    if (thinOnly) { setThinOnly(false); return; }
+    setThinOnly(true);
+    if (usageThin || thinRequest.current) return;
+    thinRequest.current = api.skillUsage({ days: USAGE_DAYS, thinOnly: true })
+      .then(result => { setUsageThin(result); })
+      .catch(reason => {
+        // 拉不到薄视图就把开关拨回去：宁可回到全量，也不留一个「亮着但没有数据」的按钮。
+        setThinOnly(false);
+        notify(skillError(reason), true);
+      })
+      .finally(() => { thinRequest.current = undefined; });
+  }
 
   // 当前选中被筛掉或删掉时，落到列表第一项。
   useEffect(() => {
@@ -230,14 +269,30 @@ export function SkillsPage(): JSX.Element {
   // 复盘分两组：新来的（窗口内首次被看见，还没轮到读）与一直被跳过的（窗口之前就在、一直跳过）。
   // 组内沿用 gaps 原序（gap 降序）只取前三个；某组空就不渲染那一组，两组都空整块不渲染。
   // `kind` 缺失（旧后端）时按 stale 兜底：newcomer 分组宁可不显示，也不把老技能谎报成新来的。
-  const gapList = usage?.gaps ?? [];
+  // 薄视图：服务端 `thinOnly=1` 的响应优先。它还在路上时先退化成「全量名单里看得见的薄条」，
+  // 这样切换的瞬间块里已经有薄 chips，不会闪成空块（缓存回来后换成服务端那份，
+  // 被 20 条截断挡住的那几颗只有服务端筛得出来——兜底不等于能力）。
+  const thinFallback = usage
+    ? { ...usage, gaps: usage.gaps.filter(gap => gap.thinDescription === true), thinOnly: true }
+    : undefined;
+  const view = thinOnly ? usageThin ?? thinFallback : usage;
+  const gapList = view?.gaps ?? [];
+  // 筛选态每组摊 8 颗（多出来的用「还有 N 条」收尾），全量态仍是 3 颗：关闭筛选后一字不差。
+  const groupMax = thinOnly ? REVIEW_THIN_MAX : REVIEW_GROUP_MAX;
   const newcomerGaps = gapList.filter(gap => gap.kind === 'newcomer');
   const staleGaps = gapList.filter(gap => gap.kind !== 'newcomer');
   // 真正渲染出来的那几颗（每组前三个）：组标题右侧的「N 条描述短」数的是**这一批**，
   // 不是全量（`totals.thinGaps`）——标题里的条数必须和底下看得见的 chips 对得上，
   // 否则会出现「写着 3 条描述短、组里一颗标记都没有」的错位。
-  const shownNewcomers = newcomerGaps.slice(0, REVIEW_GROUP_MAX);
-  const shownStale = staleGaps.slice(0, REVIEW_GROUP_MAX);
+  const shownNewcomers = newcomerGaps.slice(0, groupMax);
+  const shownStale = staleGaps.slice(0, groupMax);
+  // 「还有 N 条」：N = 该组在**薄视图**里的条数 − 已经摊出来的颗数（只有筛选态才出现）。
+  // 分母不直接取 `totals`：契约里 totals 是全量分母、不随筛选变，拿它减已渲染数会把
+  // 「被筛掉的非薄条」也算成「还有 N 条」，点开一看却是空的。它回答的是
+  // 「这 8 颗后面还藏着几条同类」，所以只数当前视图里的那几条；而 totals 照旧当分母
+  // 显示在标题里（`newcomerTotal` / `staleTotal`），两者各答各的问题。
+  const moreNewcomers = thinOnly ? newcomerGaps.length - shownNewcomers.length : 0;
+  const moreStale = thinOnly ? staleGaps.length - shownStale.length : 0;
   const thinShown = (list: SkillUsageGap[]): number => list.filter(gap => gap.thinDescription === true).length;
   const thinNewcomers = thinShown(shownNewcomers);
   const thinStale = thinShown(shownStale);
@@ -265,31 +320,53 @@ export function SkillsPage(): JSX.Element {
 
       <SkillDrafts reloadKey={reloadKey} notify={notify} onPromoted={promoted}/>
 
-      {/* 复盘：被挑中却没读过 = 漏斗里唯一「有损」的那段。数据就是上面那一次 skillUsage(7)，
-          没有第二个请求；点名字走和左栏同一套 select（技能已被删掉时 select 会落回列表第一项）。
+      {/* 复盘：被挑中却没读过 = 漏斗里唯一「有损」的那段。数据是上面那一次 skillUsage(7)；
+          点名字走和左栏同一套 select（技能已被删掉时 select 会落回列表第一项）。
           分两组摆：同一个「没读」数字，处置完全不同——「新来的」只要再等一轮（自动进入装配后
-          通常当轮就被读），「一直被跳过的」才是要人判断的（技能描述写得不够、或者该停用）。 */}
-      {usage && usage.gaps.length > 0 && <div className="skill-review" data-skill-review data-skill-gaps={usage.totals.gaps}>
-        <span className="skill-review-lead">最近 {usage.days} 天：{usage.totals.gaps} 个技能被挑中却没读过</span>
+          通常当轮就被读），「一直被跳过的」才是要人判断的（技能描述写得不够、或者该停用）。
+
+          「只看描述短」开启时块还在，只是名单换成薄视图（第二次请求，`thinOnly=1`）：
+          20 条截断会把薄缺口挡在外面，所以在服务端筛；筛选态下每组摊 8 颗、多出来的收成
+          「还有 N 条」。`thinOnly` 为真时块不跟着 `gaps.length` 消失——「没有薄缺口」本身
+          是个结论，得让用户看见，而不是让整块凭空不见。 */}
+      {usage && (usage.gaps.length > 0 || thinOnly) && <div className="skill-review" data-skill-review data-skill-gaps={usage.totals.gaps}>
+        <div className="skill-review-head">
+          {/* 分母永远取全量那份（`usage`，也就是 `view.totals`——契约不允许 totals 随筛选变），
+              所以开关来回拨的时候这行数字不该跳。 */}
+          <span className="skill-review-lead">最近 {usage.days} 天：{usage.totals.gaps} 个技能被挑中却没读过</span>
+          {/* 只筛「先看哪几颗」：按钮上的条数是**当前视图**里的条数，不是 `totals.thinGaps`
+              全量——标题数字必须和背后那份名单对得上，否则「写着 5 条」点开只有 2 颗。 */}
+          <button type="button" className="skill-review-filter" data-skill-review-thin="1"
+            aria-pressed={thinOnly}
+            title={thinOnly ? '回到全部缺口（每组 3 颗）' : '只列描述太短的缺口（每组最多 8 颗）'}
+            onClick={() => { void toggleThinOnly(); }}>
+            只看描述短{thinOnly ? ` · ${gapList.length} 条` : ''}
+          </button>
+        </div>
+        {/* 筛选开启但一条薄缺口都没有：整块留着，组内给一行结论（否则会看成「筛选把数据弄丢了」）。 */}
+        {thinOnly && gapList.length === 0 && <span className="skill-review-empty-thin">没有描述太短的缺口</span>}
         {newcomerGaps.length > 0 && <div className="skill-review-group" data-skill-gap-group="newcomer">
           <span className="skill-review-group-title">
             新来的 {newcomerTotal} 个（还没轮到）
             {/* 提示贴在标题右侧、只在该组这一批里真有薄条时才出现：数的是下面看得见的
                 `thinNewcomers`（渲染条数），不是全量 `totals.thinGaps` —— 标题数字必须和
                 chips 对得上，否则「写着 3 条描述短、组里一颗标记都没有」就成了假线索。 */}
-            {thinNewcomers > 0 && <span className="skill-review-thin-hint">{thinNewcomers} 条描述短</span>}
+            {/* 筛选开启时整排都是薄的，这句提示没有信息量，撤掉；关闭时恢复原样。 */}
+            {!thinOnly && thinNewcomers > 0 && <span className="skill-review-thin-hint">{thinNewcomers} 条描述短</span>}
           </span>
           <span className="skill-review-gaps">
             {shownNewcomers.map(gap => reviewChip(gap, select))}
+            {moreNewcomers > 0 && <span className="skill-review-more">还有 {moreNewcomers} 条</span>}
           </span>
         </div>}
         {staleGaps.length > 0 && <div className="skill-review-group" data-skill-gap-group="stale">
           <span className="skill-review-group-title">
             一直被跳过的 {staleTotal} 个
-            {thinStale > 0 && <span className="skill-review-thin-hint">{thinStale} 条描述短</span>}
+            {!thinOnly && thinStale > 0 && <span className="skill-review-thin-hint">{thinStale} 条描述短</span>}
           </span>
           <span className="skill-review-gaps">
             {shownStale.map(gap => reviewChip(gap, select))}
+            {moreStale > 0 && <span className="skill-review-more">还有 {moreStale} 条</span>}
           </span>
         </div>}
       </div>}

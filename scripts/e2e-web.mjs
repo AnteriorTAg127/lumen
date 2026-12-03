@@ -2537,9 +2537,91 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           : ''));
       return { checks };
     })()`,
-    after: async ({ seed }) => {
+    after: async ({ cdp, seed }) => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail == null ? '' : String(detail) });
+      const waitFor = async (script, tries = 40, gap = 150) => {
+        for (let attempt = 0; attempt < tries; attempt += 1) {
+          const value = await evaluate(cdp, script);
+          if (value) return value;
+          await sleep(gap);
+        }
+        return null;
+      };
+      // 0.85.0「只看描述短」在窄屏也得能被真人点中、且不许把 390 宽的页面顶出横向滚动。
+      // 开关在复盘条头部，复盘条可能在折叠线以下，所以先 scrollIntoView 再量坐标（clickWithScript 自己会滚）。
+      const state = () => evaluate(cdp, `(() => {
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const review = document.querySelector('[data-skill-review]');
+        const button = review && review.querySelector('[data-skill-review-thin]');
+        if (!button) return null;
+        const rect = button.getBoundingClientRect();
+        const chips = [...review.querySelectorAll('[data-skill-gap]')];
+        return {
+          pressed: button.getAttribute('aria-pressed'),
+          label: clean(button),
+          left: Math.round(rect.left), right: Math.round(rect.right),
+          innerWidth: window.innerWidth,
+          scrollWidth: document.documentElement.scrollWidth,
+          chips: chips.length,
+          allThin: chips.length > 0
+            && chips.every(node => node.getAttribute('data-skill-gap-thin') === '1'),
+          emptyThin: !!review.querySelector('.skill-review-empty-thin'),
+          more: review.querySelectorAll('.skill-review-more').length,
+        };
+      })()`);
+      const clickFilter = () => clickWithScript(cdp, `
+        const button = document.querySelector('[data-skill-review] [data-skill-review-thin]');
+        if (!button) return { missing: '复盘条上没有「只看描述短」按钮' };
+        button.scrollIntoView({ block: 'center' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const start = await state();
+      if (!start) {
+        add('窄屏：没有复盘条，「只看描述短」无处可点（跳过交互）', true, '没有 [data-skill-review]');
+      } else {
+        const click = await clickFilter();
+        add('窄屏：能用真实鼠标点中「只看描述短」', click.ok,
+          click.ok ? '坐标 ' + click.spot.x + ',' + click.spot.y : String(click.detail));
+        const on = click.ok ? await waitFor(`(() => {
+          const button = document.querySelector("[data-skill-review] [data-skill-review-thin]");
+          return !!button && button.getAttribute('aria-pressed') === 'true';
+        })()`) : null;
+        const thinUrls = await waitFor(`(() => {
+          const urls = performance.getEntriesByType('resource').map(entry => entry.name)
+            .filter(name => name.includes('/api/skills/usage') && name.includes('thinOnly=1'));
+          return urls.length ? urls : null;
+        })()`);
+        const filtered = await state();
+        add('窄屏：点一下 → aria-pressed=true，请求带 thinOnly=1，且 390 宽仍无横向溢出',
+          !!on && Array.isArray(thinUrls) && thinUrls.length === 1
+          && !!filtered && filtered.scrollWidth <= filtered.innerWidth + 2,
+          'aria-pressed=' + (filtered ? filtered.pressed : '?')
+          + ' · thinOnly=1 请求 ' + (Array.isArray(thinUrls) ? thinUrls.length : 0) + ' 条'
+          + ' · scrollWidth=' + (filtered ? filtered.scrollWidth : '?')
+          + ' · innerWidth=' + (filtered ? filtered.innerWidth : '?'));
+        add('窄屏筛选态：胶囊按钮整颗在视口内，chip 全是薄的（或给出空态结论）',
+          !!filtered && filtered.left >= -2 && filtered.right <= filtered.innerWidth + 2
+          && (filtered.emptyThin ? filtered.chips === 0 : filtered.allThin && filtered.chips > 0),
+          filtered ? '按钮 [' + filtered.left + '→' + filtered.right + '] · 视口 ' + filtered.innerWidth
+            + ' · chips=' + filtered.chips + ' · 全薄=' + filtered.allThin
+            + ' · 空态=' + filtered.emptyThin : '没有按钮');
+        const off = await clickFilter();
+        const restored = off.ok ? await waitFor(`(() => {
+          const button = document.querySelector("[data-skill-review] [data-skill-review-thin]");
+          return !!button && button.getAttribute('aria-pressed') === 'false' ? true : null;
+        })()`) : null;
+        const back = await state();
+        add('窄屏：再点一次关掉筛选，回到 ≤3/组、没有「还有 N 条」，且仍不溢出',
+          !!restored && !!back && back.chips <= 3 && back.more === 0 && !back.emptyThin
+          && back.scrollWidth <= back.innerWidth + 2,
+          back ? 'aria-pressed=' + back.pressed + ' · chips=' + back.chips + ' · 「还有 N 条」'
+            + back.more + ' · scrollWidth=' + back.scrollWidth : '没有按钮');
+      }
       await cleanUsageSkills(seed);
       add('收尾删除两条播种技能', true, (seed && seed.names ? seed.names : []).join(' · ') || '没有播种结果');
       return checks;
@@ -2619,6 +2701,19 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const lead = clean(review.querySelector('.skill-review-lead'));
       add('首行是「最近 N 天：M 个技能被挑中却没读过」（M = totals.gaps）',
         new RegExp('^最近 ' + body.days + ' 天：' + total + ' 个技能被挑中却没读过$').test(lead), JSON.stringify(lead));
+      // 0.85.0 的视图开关：默认关着；只有筛选态才有的两块（「还有 N 条」/空态结论）此刻都不许出现。
+      const filterButton = review.querySelector('[data-skill-review-thin]');
+      add('复盘条头部有「只看描述短」开关，默认 aria-pressed=false、标签不带条数',
+        !!filterButton && filterButton.getAttribute('aria-pressed') === 'false'
+        && clean(filterButton) === '只看描述短',
+        filterButton
+          ? 'aria-pressed=' + filterButton.getAttribute('aria-pressed')
+            + ' · 标签=' + JSON.stringify(clean(filterButton))
+          : '没有 [data-skill-review-thin]');
+      add('筛选态才有的元素默认都不在（.skill-review-more / .skill-review-empty-thin 都不渲染）',
+        !review.querySelector('.skill-review-more') && !review.querySelector('.skill-review-empty-thin'),
+        'more=' + review.querySelectorAll('.skill-review-more').length
+        + ' · empty-thin=' + review.querySelectorAll('.skill-review-empty-thin').length);
 
       const groupOf = kind => review.querySelector('[data-skill-gap-group="' + kind + '"]');
       const chipsOf = kind => {
@@ -2764,6 +2859,247 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         + ' · 视口=' + window.innerWidth + 'x' + window.innerHeight);
       return { checks };
     })()`,
+    // 0.85.0「只看描述短」的切换是**交互**，而上面那段 expression 会被 pollChecks 反复求值
+    // （第一次全 pass 才停），把点击塞进去会重复点、来回翻转，所以开关断言全放在这里。
+    //
+    // 「请求 URL」的取法：`performance.getEntriesByType('resource')`，不用 Network.requestWillBeSent。
+    // 理由：CDP 监听只能在 after 里挂，而「点一下才发请求」发生在挂监听之前——监听器只听见未来；
+    // resource timing 已经在页面里留了完整 URL（含 query），一次 evaluate 就能拿到这个页面发过的
+    // 全部 /api/skills/usage 请求，而且不需要我自己再 fetch 一遍（自己 fetch 会凭空造出一条
+    // thinOnly=1 记录，把「点击触发」这个因果搅浑）。
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail == null ? '' : String(detail) });
+      const waitFor = async (script, tries = 40, gap = 150) => {
+        for (let attempt = 0; attempt < tries; attempt += 1) {
+          const value = await evaluate(cdp, script);
+          if (value) return value;
+          await sleep(gap);
+        }
+        return null;
+      };
+      // 复盘条的一份快照。组标题只取「本体」：右侧那句「N 条描述短」筛选态会被撤掉，
+      // 拿整段文本比会把「提示消失」误判成「totals 变了」——这里要证的是全量数字不动。
+      const SNAPSHOT = `(() => {
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const review = document.querySelector('[data-skill-review]');
+        if (!review) return null;
+        const baseTitle = kind => {
+          const group = review.querySelector('[data-skill-gap-group="' + kind + '"]');
+          if (!group) return null;
+          const title = group.querySelector('.skill-review-group-title');
+          if (!title) return null;
+          const clone = title.cloneNode(true);
+          clone.querySelectorAll('.skill-review-thin-hint').forEach(node => node.remove());
+          return clean(clone);
+        };
+        const button = review.querySelector('[data-skill-review-thin]');
+        const chips = [...review.querySelectorAll('[data-skill-gap]')];
+        return {
+          pressed: button ? button.getAttribute('aria-pressed') : 'missing',
+          label: clean(button),
+          lead: clean(review.querySelector('.skill-review-lead')),
+          newcomerTitle: baseTitle('newcomer'),
+          staleTitle: baseTitle('stale'),
+          chips: chips.map(node => node.getAttribute('data-skill-gap')),
+          allThin: chips.length > 0
+            && chips.every(node => node.getAttribute('data-skill-gap-thin') === '1'),
+          hints: review.querySelectorAll('.skill-review-thin-hint').length,
+          more: review.querySelectorAll('.skill-review-more').length,
+          emptyThin: clean(review.querySelector('.skill-review-empty-thin')),
+        };
+      })()`;
+      const GROUPS = `(() => {
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const of = kind => {
+          const group = document.querySelector('[data-skill-gap-group="' + kind + '"]');
+          if (!group) return null;
+          return {
+            chips: [...group.querySelectorAll('[data-skill-gap]')].map(node => node.getAttribute('data-skill-gap')),
+            more: clean(group.querySelector('.skill-review-more')),
+          };
+        };
+        return { newcomer: of('newcomer'), stale: of('stale') };
+      })()`;
+      const usageRequests = () => evaluate(cdp, `(() => performance.getEntriesByType('resource')
+        .map(entry => entry.name)
+        .filter(name => name.includes('/api/skills/usage')))()`);
+      const clickFilter = async () => clickWithScript(cdp, `
+        const button = document.querySelector('[data-skill-review] [data-skill-review-thin]');
+        if (!button) return { missing: '复盘条上没有「只看描述短」按钮' };
+        button.scrollIntoView({ block: 'center' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+
+      const before = await evaluate(cdp, SNAPSHOT);
+      if (!before) {
+        // 空实例（totals.gaps === 0）复盘条整块不渲染——开关在块里，也就无处可点。
+        // 上面的 expression 已经断言过「整块不该出现」，这里如实记一笔跳过，不假通过交互。
+        add('空实例：复盘条不存在，「只看描述短」无处可点（跳过交互）', true, '没有 [data-skill-review]');
+        return checks;
+      }
+      add('点之前开关是关的（aria-pressed=false，标签只有「只看描述短」）',
+        before.pressed === 'false' && before.label === '只看描述短',
+        'aria-pressed=' + before.pressed + ' · 标签=' + JSON.stringify(before.label));
+      if (before.pressed !== 'false') return checks;
+
+      const click = await clickFilter();
+      add('能用真实鼠标点中「只看描述短」（命中点没被别的元素挡住）',
+        click.ok, click.ok ? '坐标 ' + click.spot.x + ',' + click.spot.y : String(click.detail));
+      if (!click.ok) return checks;
+      const pressedOn = await waitFor(`(() => {
+        const button = document.querySelector("[data-skill-review] [data-skill-review-thin]");
+        return !!button && button.getAttribute('aria-pressed') === 'true';
+      })()`);
+      add('点一下 → aria-pressed 变成 true（筛选态生效）', !!pressedOn, pressedOn ? 'aria-pressed=true' : '等了 6s 仍是 false');
+
+      // 点击对应的那次请求：从 resource timing 里找 thinOnly=1 的那条（页面自己发的，不是我补的）。
+      const thinUrls = await waitFor(`(() => {
+        const urls = performance.getEntriesByType('resource').map(entry => entry.name)
+          .filter(name => name.includes('/api/skills/usage') && name.includes('thinOnly=1'));
+        return urls.length ? urls : null;
+      })()`);
+      const thinUrl = Array.isArray(thinUrls) && thinUrls.length ? thinUrls[thinUrls.length - 1] : '';
+      let parsed = null;
+      try { parsed = thinUrl ? new URL(thinUrl) : null; } catch { parsed = null; }
+      add('点击发出的请求就是 /api/skills/usage?days=7&thinOnly=1（服务端筛，不是前端本地过滤）',
+        !!parsed && parsed.pathname === '/api/skills/usage'
+        && parsed.searchParams.get('days') === '7' && parsed.searchParams.get('thinOnly') === '1',
+        thinUrl || '（resource timing 里没有 thinOnly=1 的请求）');
+      add('一次点击只发一趟薄视图请求（不是每帧轮询 / 不是双击发两趟）',
+        Array.isArray(thinUrls) && thinUrls.length === 1,
+        'thinOnly=1 的请求 ' + (Array.isArray(thinUrls) ? thinUrls.length : 0) + ' 条');
+
+      // 拿服务端薄视图当期望值（这条 fetch 发生在上面 URL 断言之后，不会污染「点击触发」的因果）。
+      const thinBody = await evaluate(cdp, `(async () => {
+        try {
+          const response = await fetch('/api/skills/usage?days=7&thinOnly=1');
+          return response.ok ? await response.json() : { error: response.status };
+        } catch (error) { return { error: String(error) }; }
+      })()`);
+      const thinGaps = thinBody && Array.isArray(thinBody.gaps) ? thinBody.gaps : [];
+      add('薄视图接口回显 thinOnly=true，且 gaps 里每条都是 thinDescription=true（服务端真筛了）',
+        !!thinBody && thinBody.thinOnly === true
+        && thinGaps.every(item => item.thinDescription === true),
+        thinBody && thinBody.error ? '请求失败：' + thinBody.error
+          : 'thinOnly=' + String(thinBody && thinBody.thinOnly) + ' · gaps='
+            + thinGaps.map(item => item.skill + (item.thinDescription === true ? ',薄' : ',非薄')).join(' · ') || '（gaps 为空）');
+      // 契约：totals 是分母，不许跟着筛选跳。接口层逐字段对一次，DOM 层（标题文字）再对一次。
+      const thinFull = await evaluate(cdp, `(async () => {
+        try {
+          const response = await fetch('/api/skills/usage?days=7');
+          return response.ok ? await response.json() : { error: response.status };
+        } catch (error) { return { error: String(error) }; }
+      })()`);
+      const totalsKeys = ['picked', 'searched', 'read', 'skills', 'gaps', 'newcomers', 'thinGaps'];
+      const totalsText = body => body && body.totals
+        ? totalsKeys.map(key => key + '=' + body.totals[key]).join(' · ') : '（没有 totals）';
+      add('薄视图的 totals 与全量逐字段相等（thinOnly 只换名单，不动分母）',
+        !!thinFull && !!thinFull.totals && !!thinBody && !!thinBody.totals
+        && totalsKeys.every(key => thinFull.totals[key] === thinBody.totals[key]),
+        '全量 ' + totalsText(thinFull) + ' · 薄视图 ' + totalsText(thinBody));
+
+      // 筛选态该渲染的名单：服务端薄视图里该组前 8 条（页面同一个 slice），第 9 颗起收成「还有 N 条」。
+      const expectGroup = kind => {
+        const list = thinGaps.filter(item => (kind === 'newcomer'
+          ? item.kind === 'newcomer' : item.kind !== 'newcomer'));
+        return { names: list.slice(0, 8).map(item => item.skill), hidden: Math.max(list.length - 8, 0) };
+      };
+      const wantNew = expectGroup('newcomer');
+      const wantStale = expectGroup('stale');
+      const wantNames = [...wantNew.names, ...wantStale.names].join('|');
+      // 等 DOM 真的换成服务端那份（不是切换瞬间那个「全量里能看见的薄条」兜底）。
+      const settled = await waitFor(`(() => {
+        const review = document.querySelector('[data-skill-review]');
+        if (!review) return null;
+        const names = [...review.querySelectorAll('[data-skill-gap]')]
+          .map(node => node.getAttribute('data-skill-gap')).join('|');
+        return names === ${JSON.stringify('PLACEHOLDER')} ? names : null;
+      })()`.replace('"PLACEHOLDER"', JSON.stringify(wantNames)));
+      const after = await evaluate(cdp, SNAPSHOT);
+      const groupsOn = await evaluate(cdp, GROUPS);
+      add('筛选态 chip 名单 = 服务端薄视图里该组前 8 条（顺序也一致）', !!settled,
+        (after ? after.chips.join(' · ') : '?') + ' · 期望 ' + (wantNames || '（空）'));
+      if (thinGaps.length === 0) {
+        // 一条薄缺口都没有：块仍要在（「没有薄缺口」是结论），组内给一行空态文案。
+        add('薄视图为空时整块仍渲染，并给出「没有描述太短的缺口」（不像是筛选把数据弄丢了）',
+          !!after && after.emptyThin === '没有描述太短的缺口' && after.chips.length === 0,
+          after ? '空态文案=' + JSON.stringify(after.emptyThin) + ' · chips=' + after.chips.length
+            : '复盘条不见了');
+        add('薄视图为空时不渲染任何组（空组不留壳）', !groupsOn.newcomer && !groupsOn.stale,
+          '新来的组=' + (groupsOn.newcomer ? '有' : '无') + ' · 一直被跳过的组='
+          + (groupsOn.stale ? '有' : '无'));
+      } else {
+        add('筛选态所有 chip 都带 data-skill-gap-thin="1"（整排都是薄的，没有漏网的普通 chip）',
+          !!after && after.allThin,
+          after ? 'chips=' + after.chips.length + ' · 带标记的=' + (after.allThin ? '全部' : '不是全部') : '复盘条不见了');
+        add('筛选态没有「没有描述太短的缺口」空态文案（有薄条时不该出现结论行）',
+          !!after && after.emptyThin === '', after ? JSON.stringify(after.emptyThin) : '复盘条不见了');
+      }
+      const groupOk = (group, want) => {
+        if (!want.names.length) return group === null;            // 该组没有薄 gap：整组不渲染
+        return !!group && group.chips.join('|') === want.names.join('|')
+          && group.more === (want.hidden ? '还有 ' + want.hidden + ' 条' : '');
+      };
+      add('每组最多 8 颗：第 9 颗起收成「还有 N 条」（N = 该组薄视图条数 − 已渲染颗数）',
+        (thinGaps.length === 0 ? !groupsOn.newcomer && !groupsOn.stale : groupOk(groupsOn.newcomer, wantNew))
+        && (thinGaps.length === 0 || groupOk(groupsOn.stale, wantStale)),
+        '新来的=' + (groupsOn.newcomer
+          ? groupsOn.newcomer.chips.length + ' 颗 · ' + JSON.stringify(groupsOn.newcomer.more) : '无组')
+        + ' · 一直被跳过的=' + (groupsOn.stale
+          ? groupsOn.stale.chips.length + ' 颗 · ' + JSON.stringify(groupsOn.stale.more) : '无组')
+        + ' · 期望 新来的 ' + wantNew.names.length + ' 颗/' + JSON.stringify(wantNew.hidden)
+        + ' · 一直被跳过的 ' + wantStale.names.length + ' 颗/' + JSON.stringify(wantStale.hidden));
+      // 筛选态整排都是薄的，「N 条描述短」这句提示没有信息量，必须撤掉；组标题里的全量数字不许变。
+      add('筛选态组标题右侧的「N 条描述短」全部撤掉（整排都是薄的，提示没信息量）',
+        !!after && after.hints === 0, after ? '提示节点 ' + after.hints + ' 个' : '复盘条不见了');
+      add('开关打开后首行（totals.gaps）与组标题的全量数字一字不变（totals 不随筛选跳变）',
+        !!after && after.lead === before.lead
+        && (after.newcomerTitle === null ? wantNew.names.length === 0 : after.newcomerTitle === before.newcomerTitle)
+        && (after.staleTitle === null ? wantStale.names.length === 0 : after.staleTitle === before.staleTitle),
+        '首行 ' + JSON.stringify(before.lead) + ' → ' + JSON.stringify(after && after.lead)
+        + ' · 新来的 ' + JSON.stringify(before.newcomerTitle) + ' → ' + JSON.stringify(after && after.newcomerTitle)
+        + ' · 一直被跳过的 ' + JSON.stringify(before.staleTitle) + ' → ' + JSON.stringify(after && after.staleTitle));
+      add('筛选态按钮标签带当前视图条数（只看描述短 · N 条）',
+        !!after && after.label === '只看描述短 · ' + thinGaps.length + ' 条',
+        after ? JSON.stringify(after.label) + ' · 期望 ' + JSON.stringify('只看描述短 · ' + thinGaps.length + ' 条') : '复盘条不见了');
+
+      // 再点一次：回到全量视图，且不许为了「回去」再拉一趟全量（那份一直在内存里）。
+      const requestsBeforeOff = ((await usageRequests()) || []).length;
+      const clickOff = await clickFilter();
+      add('再点一次能关掉筛选（真实鼠标）', clickOff.ok,
+        clickOff.ok ? '坐标 ' + clickOff.spot.x + ',' + clickOff.spot.y : String(clickOff.detail));
+      const pressedOff = await waitFor(`(() => {
+        const button = document.querySelector("[data-skill-review] [data-skill-review-thin]");
+        return !!button && button.getAttribute('aria-pressed') === 'false';
+      })()`);
+      add('再点一次 → aria-pressed 回到 false（恢复全量视图）', !!pressedOff,
+        pressedOff ? 'aria-pressed=false' : '等了 6s 仍是 true');
+      const restored = await evaluate(cdp, SNAPSHOT);
+      const groupsOff = await evaluate(cdp, GROUPS);
+      const requestsAfterOff = ((await usageRequests()) || []).length;
+      add('关掉筛选后 chip 名单与点开之前一模一样（顺序也一致）',
+        !!restored && restored.chips.join('|') === before.chips.join('|'),
+        (restored ? restored.chips.join(' · ') : '?') + ' · 点开之前 ' + before.chips.join(' · '));
+      add('关掉后每组回到 ≤3 颗、没有「还有 N 条」、没有空态结论（原行为一字不差）',
+        !!restored && !restored.emptyThin && restored.more === 0
+        && (!groupsOff.newcomer || (groupsOff.newcomer.chips.length <= 3 && !groupsOff.newcomer.more))
+        && (!groupsOff.stale || (groupsOff.stale.chips.length <= 3 && !groupsOff.stale.more)),
+        '新来的=' + (groupsOff.newcomer ? groupsOff.newcomer.chips.length + ' 颗' : '无组')
+        + ' · 一直被跳过的=' + (groupsOff.stale ? groupsOff.stale.chips.length + ' 颗' : '无组')
+        + ' · 「还有 N 条」节点 ' + (restored ? restored.more : '?') + ' 个');
+      add('关掉时复用已有的全量数据：没有再发一趟 /api/skills/usage',
+        requestsAfterOff === requestsBeforeOff,
+        '关之前 ' + requestsBeforeOff + ' 条 · 关之后 ' + requestsAfterOff + ' 条');
+      add('关掉后「N 条描述短」提示与点开之前一致（回到原行为）',
+        !!restored && restored.hints === before.hints,
+        (restored ? restored.hints : '?') + ' 个 · 点开之前 ' + before.hints + ' 个');
+      return checks;
+    },
   },
   {
     // 模型页窄屏（390×844）：既量布局（无横向溢出 / 卡片可见 / 模态 chip 行不越界），也量真实交互。

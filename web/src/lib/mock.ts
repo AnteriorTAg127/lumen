@@ -425,8 +425,13 @@ const MOCK_USAGE_GAPS_MAX = 20;
  * 演示里至少有一条 newcomer（名字带 `draft`/`new` 的那条），所以复盘条两组都非空。
  * `thinDescription` 不在这里重算判据：直接从技能种子上手写的布尔搬过来（同一把尺子在后端），
  * 所以 `doc-draft`（「起草文档」，四个字）既是 newcomer gap，也带「描述短」标记。
+ *
+ * `thinOnly`（0.85.0）与后端同一口径：**只换名单，不动分母**——`gaps` 只留
+ * `thinDescription === true` 的那几条（截断上限仍是 20），`items` 与 `totals` 原样返回
+ * （`totals.gaps` / `newcomers` / `thinGaps` 都是全量，筛选态下继续当分母用），
+ * 并在响应里回显 `thinOnly`，让前端能确认自己拿到的是筛过的视图。
  */
-function mockSkillUsage(days = 7): SkillUsageSummary {
+function mockSkillUsage(days = 7, { thinOnly = false }: { thinOnly?: boolean } = {}): SkillUsageSummary {
   if (!Number.isInteger(days) || days < 1 || days > 365) {
     throw new ApiError(400, 'days 必须是 1–365 的整数', 'bad_request');
   }
@@ -482,7 +487,9 @@ function mockSkillUsage(days = 7): SkillUsageSummary {
     .sort((left, right) => right.gap - left.gap
       || Number(right.thinDescription) - Number(left.thinDescription)
       || left.skill.localeCompare(right.skill));
-  const gaps = allGaps.slice(0, MOCK_USAGE_GAPS_MAX);
+  // 先筛再截断：薄条可能排在 20 条之外（gap 小的那些），先截断会把它们直接丢掉——
+  // 这正是这次要修的那个「被截断在组内几颗之外」的缺口。
+  const gaps = (thinOnly ? allGaps.filter(gap => gap.thinDescription) : allGaps).slice(0, MOCK_USAGE_GAPS_MAX);
   const sum = items.reduce(
     (acc, item) => ({
       picked: acc.picked + item.picked,
@@ -499,7 +506,7 @@ function mockSkillUsage(days = 7): SkillUsageSummary {
     // 与 `totals.gaps` 同口径：截断前的全量（数组里的薄条数只回答「先看哪几颗」）。
     thinGaps: allGaps.filter(gap => gap.thinDescription).length,
   };
-  return clone({ days, since, items, gaps, totals });
+  return clone({ days, thinOnly, since, items, gaps, totals });
 }
 /**
  * 演示模式的候选技能（draft）：真后端把它们存在 `<data_dir>/skills/_drafts/<name>.md`，
@@ -1662,7 +1669,12 @@ export const mock = {
   searchSkills: (q: string, limit?: number): SkillSearchResult => mockSkillSearch(q, limit),
   skillIndex: (): SkillIndexStats => mockSkillIndexStats(),
   /** 使用台账：`GET /api/skills/usage` 的离线替身，没被用过的技能不出现在 items 里。 */
-  skillUsage: (days?: number): SkillUsageSummary => mockSkillUsage(days),
+  /**
+   * 使用台账。`thinOnly` 只筛 `gaps`（薄缺口名单），`items` / `totals` 不筛，
+   * 与真后端 `?thinOnly=1` 一模一样，所以演示模式下这个开关的行为可以直接拿去验收。
+   */
+  skillUsage: (days?: number, options?: { thinOnly?: boolean }): SkillUsageSummary =>
+    mockSkillUsage(days, options),
   // ------------------------------------------------------------ 候选技能（draft）
   skillDrafts: (bucket?: DraftBucket): SkillDraftListResult => {
     // 与真后端一致：新的在前（proposedAt 降序），列表不带正文；`bucket` 只看那一档。

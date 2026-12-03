@@ -1738,6 +1738,18 @@ export interface SkillUsageTotals {
   thinGaps: number;
 }
 /**
+ * 台账查询选项：`days` 与 `thinOnly` 都可省。
+ *
+ * `thinOnly` 为真时服务端只把 `gaps` 换成「薄缺口」名单（描述太短的那几颗），
+ * `items` 与 `totals` 一律不筛——全量分母要在筛选态下继续可读，所以它是视图开关，不是过滤器。
+ */
+export interface SkillUsageOptions {
+  /** 统计窗口（1–365 天，缺省 7）。 */
+  days?: number;
+  /** 名单只留 `thinDescription === true` 的 gap；缺省 `false`。 */
+  thinOnly?: boolean;
+}
+/**
  * `GET /api/skills/usage?days=7` 的返回。
  *
  * 只读：台账由程序在挑技能 / 检索 / 读技能时写入，没有面向用户的写入口。
@@ -1749,9 +1761,15 @@ export interface SkillUsageSummary {
   /** 窗口起点（按 UTC 日期截断），只用于展示。 */
   since: string;
   items: SkillUsageRow[];
-  /** 复盘名单：`gap` 降序、同分名字升序，最多 20 条。 */
+  /** 复盘名单：`gap` 降序、同分名字升序，最多 20 条；`thinOnly` 时只剩薄条。 */
   gaps: SkillUsageGap[];
   totals: SkillUsageTotals;
+  /**
+   * 服务端回显的筛选意图：客户端据此确认「服务端真的按我说的筛了」，
+   * 而不是把不认识的查询参数静默忽略掉（那样页面会把全量名单当成薄名单展示）。
+   * 旧后端没有这个字段，读的时候按 `false` 处理。
+   */
+  thinOnly?: boolean;
 }
 
 // ---------------------------------------------------------------- 候选技能（Skill drafts）
