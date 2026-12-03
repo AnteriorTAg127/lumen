@@ -89,6 +89,7 @@ pub use skill_index::{shared_index, tokenize, IndexStats, SearchOutcome, SkillIn
 pub use skill_usage::{
     SkillUsageGap, SkillUsageKind, SkillUsageRow, SkillUsageSummary, SkillUsageTotals,
     SKILL_USAGE_DAYS_MAX, SKILL_USAGE_DAYS_MIN, SKILL_USAGE_KIND_NEWCOMER, SKILL_USAGE_KIND_STALE,
+    SKILL_USAGE_THIN_GAPS_MAX,
 };
 pub use skills::{
     thin_description, Draft, DraftBucket, DraftOrigin, DraftSummary, PurgeReport, Skill,

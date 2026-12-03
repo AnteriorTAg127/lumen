@@ -2385,6 +2385,16 @@ pub fn document() -> Value {
                 "description": "窗口天数（UTC 天）。缺省 7；非整数或越界 → 400，\
                     消息固定为「days 必须是 1–365 的整数」，不静默 clamp"
             }));
+            query_parameters.push(json!({
+                "name": "thinOnly",
+                "in": "query",
+                "required": false,
+                "schema": { "type": "boolean", "default": false },
+                "description": "只回描述薄的缺口。接受 1/true（大小写不敏感）为真，\
+                    0/false 或缺省为假；其它值 → 400，消息固定为「thinOnly 只能是 1 / 0 / true / false（空值视为不筛选）」。\
+                    只筛 gaps[]（仍是 20 条上限），totals 与 items 全量不变——\
+                    totals 是分母，不跟着视图走。响应里的 thinOnly 回显服务端理解到的值"
+            }));
             op["responses"]["200"] = json!({
                 "description": "按天累加的使用台账。items 已按 skill 跨天聚合，\
                     按 picked+searched+read 降序、同分按 skill 升序；totals.skills 是\
@@ -2393,15 +2403,21 @@ pub fn document() -> Value {
                     没有登记为 null）；gaps 是「被挑中却没读过」的复盘名单（gap>0，按 gap 降序、\
                     同 gap 时描述薄的在前、再按 skill 升序，最多 20 条），每条带 kind\
                     （newcomer/stale）与 thinDescription（描述是否短于 12 字符——这个缺口的\
-                    已知原因）；totals.gaps、totals.newcomers 与 totals.thinGaps 都是全量计数\
-                    （不受 20 条截断影响）",
+                    已知原因）；thinOnly=1 时 gaps 只含 thinDescription 为真的条目，\
+                    totals.gaps、totals.newcomers 与 totals.thinGaps 仍是全量计数\
+                    （既不受 20 条截断影响，也不受 thinOnly 筛选影响）",
                 "content": {
                     "application/json": {
                         "schema": {
                             "type": "object",
-                            "required": ["days", "since", "items", "gaps", "totals"],
+                            "required": ["days", "thinOnly", "since", "items", "gaps", "totals"],
                             "properties": {
                                 "days": { "type": "integer", "description": "实际生效的窗口天数（1–365）" },
+                                "thinOnly": {
+                                    "type": "boolean",
+                                    "description": "本次响应是否只筛了薄缺口（回显入参，每个响应都带）。\
+                                        true 时 gaps 只含 thinDescription 为真的条目；items 与 totals 不受影响"
+                                },
                                 "since": {
                                     "type": "string",
                                     "description": "窗口起点 UTC 日期 YYYY-MM-DD（含当天）"
@@ -2522,8 +2538,10 @@ pub fn document() -> Value {
                 }
             });
             op["responses"]["400"] = json!({
-                "description": "days 不是 1–365 的整数（含 0 / 999 / abc / 小数 / 空串），\
-                    消息固定为「days 必须是 1–365 的整数」；不做 clamp"
+                "description": "参数不认识：days 不是 1–365 的整数（含 0 / 999 / abc / 小数 /\
+                    空串）→「days 必须是 1–365 的整数」，不做 clamp；thinOnly 不是\
+                    1/true/0/false；空串按缺省（不筛选）；其它值（yes / 2 / on）→「thinOnly 只能是 1 / 0 / true / false（空值视为不筛选）」，\
+                    不做「非 0 即真」的宽松解析"
             });
         }
         // 路径占位符按 `{name}` 自动补成 path 参数，省得每条手写一遍；再拼上查询参数。

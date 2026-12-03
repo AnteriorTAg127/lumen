@@ -2378,6 +2378,21 @@ check "$(printf '%s' "$USAGE_THIN" | json 'next(g["thinDescription"] for g in d[
 check "$(printf '%s' "$USAGE_THIN" | json 'd["totals"]["thinGaps"] == 1 and d["totals"]["gaps"] >= d["totals"]["thinGaps"]')" \
   "True" "totals.thinGaps 数全部 gap 里的薄描述（这里 1，且不超过 gaps）"
 
+# 0.85.0：薄但缺口小的技能排在 20 条之外，页面上就是「不存在」。`thinOnly=1` 只换名单
+# （只留薄缺口，上限放到 50 条），`totals` 是分母、不跟着视图走 —— 断言各钉一头。
+USAGE_ONLY_THIN=$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage?days=7&thinOnly=1")
+check "$(printf '%s' "$USAGE_ONLY_THIN" | json '[g["skill"] for g in d["gaps"]] == ["gap-thin"] and d["thinOnly"] is True')" \
+  "True" "thinOnly=1 只回薄缺口（gap-smoke/gap-stale 被滤掉）并回显 thinOnly"
+check "$(printf '%s' "$USAGE_ONLY_THIN" | json 'd["totals"]["gaps"] == 3 and d["totals"]["thinGaps"] == 1')" \
+  "True" "thinOnly=1 时 totals.gaps 仍是 3、totals.thinGaps 仍是 1（分母不跟着筛）"
+USAGE_ONLY_TOTALS=$(printf '%s' "$USAGE_ONLY_THIN" | json 'json.dumps(d["totals"], sort_keys=True)')
+check "$USAGE_ONLY_TOTALS" "$(printf '%s' "$USAGE_THIN" | json 'json.dumps(d["totals"], sort_keys=True)')" \
+  "thinOnly=1 与不筛的 totals 逐字相同（整对象相等，新增字段也不会漏比）"
+USAGE_ONLY_BAD=$(curl -sS -o "$DATA_DIR/skills-usage-thin-bad.json" -w '%{http_code}' "${AUTH[@]}" "$BASE/skills/usage?thinOnly=yes")
+check "$USAGE_ONLY_BAD" "400" "thinOnly 非 1/0 返回 400"
+grep -q 'thinOnly 只能是 1 / 0 / true / false' "$DATA_DIR/skills-usage-thin-bad.json" && ok "400 文案含四个合法字面量" \
+  || bad "400 文案不对：$(cat "$DATA_DIR/skills-usage-thin-bad.json")"
+
 
 # 候选技能（draft）：模型只能提，采纳/丢弃只由人（页面或 HTTP）。四项覆盖
 # 「建 → 采纳 → 同名 409 → 非法名 400」。

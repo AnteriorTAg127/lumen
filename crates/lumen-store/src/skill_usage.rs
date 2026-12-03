@@ -59,6 +59,27 @@
 //! 所以窗口口径只有一份（SQL 的 `WHERE day >= since` + `GROUP BY skill`），复盘不会
 //! 和主表给出互相矛盾的数字。
 //!
+//! # 只看薄缺口：[`Store::skill_usage_filtered`]（0.85.0）
+//!
+//! `gaps` 最多 [`SKILL_USAGE_GAPS_MAX`] 条，而排序先看 `gap` 大小、再看薄不薄——于是
+//! 「薄、但缺口小」的技能会整批排在 20 条之外。页面每组只画 3 颗 chip，被截掉的缺口
+//! 在页面上就是不存在：用户看到的是「薄缺口只有 3 个」，而实际上有 12 个。所以读窗口
+//! 多一个开关：`thin_only = true` 时 `gaps` **只保留** `thin_description == true` 的
+//! 条目，仍按同一顺序取前 [`SKILL_USAGE_GAPS_MAX`] 条。
+//!
+//! **`totals` 不受筛选影响**——这是刻意的，不是遗漏：
+//!
+//! - `totals.gaps` / `newcomers` / `thin_gaps` 在**筛选与截断之前**按全量算。它们是
+//!   「一共有几个」这种健康度/分母，不是「这次列表里有几条」。一旦跟着筛选跳变，页面
+//!   上「一共 37 个缺口」会在点一下开关之后变成「一共 4 个」，用户的第一个解释是数据
+//!   丢了（或者被删了），而不是「这是筛选后的数字」——分母绝不能跟着视图走。
+//! - `items` 也不筛：它是台账本体，筛了就和 `totals.picked/searched/read`、和 CLI 的
+//!   表格对不上；「哪些技能这次被挑中过」和「先看哪几个薄缺口」是两个问题。
+//!
+//! 换句话说：开关只换**名单**（`gaps[]`），不换**账**（`items` + `totals`）。调用方
+//! 想确认服务端理解了自己的入参，看响应回显的 `thinOnly` 即可（由 API 层补，见
+//! `crates/lumen-api/src/routes/skills.rs`）。
+//!
 //! # 首见：新来的 vs 一直被跳过
 //!
 //! 「挑中 3 次、读 0 次」有两种完全不同的解释：这个技能是这几天才进库的（12 个槽位还
@@ -98,6 +119,13 @@ pub const SKILL_USAGE_DAYS_MAX: i64 = 365;
 ///
 /// **只管数组长度**：`totals.gaps` 永远是全部 `gap > 0` 的技能数，截断不影响它。
 pub const SKILL_USAGE_GAPS_MAX: usize = 20;
+
+/// 「只看薄缺口」时的上限：比全量视图宽一倍多。
+///
+/// 20 条管的是「混着各种缺口时先看几个」；筛选之后名单本身就窄，再卡 20 条会让
+/// 「薄缺口有 30 个」的新库永远看不全——那正是这个开关要解决的问题。50 条仍然有界，
+/// 页面按组分页渲染。
+pub const SKILL_USAGE_THIN_GAPS_MAX: usize = 50;
 /// `gaps[].kind`：首见落在窗口内（或根本没有登记）——「还没轮到它」。
 pub const SKILL_USAGE_KIND_NEWCOMER: &str = "newcomer";
 /// `gaps[].kind`：首见在窗口之前——「一直在清单里、一直被跳过」。
@@ -321,7 +349,11 @@ fn unread_of(picked: i64, read: i64) -> i64 {
 ///
 /// 排序：`gap` 降序 → 描述薄的在前 → `skill` 升序（名字稳定，两天的报表能对着看）。
 /// 「薄在前」在同 `gap` 时才生效：它比不薄的多一个**已知原因**，先看它更省事。
-/// 三个计数都在截断**之前**算：`totals` 回答「一共有几个」，数组回答「先看哪几个」。
+/// 三个计数都在筛选与截断**之前**算：`totals` 回答「一共有几个」，数组回答「先看哪几个」。
+///
+/// `thin_only = true` 只过滤**返回的数组**：先把全量数数完，再 `retain` 薄条目，最后
+/// 截断。反过来（先筛再数）会让 `totals.thinGaps` 之类跟着视图走——那是把分母做成
+/// 了入参的函数，页面上的「一共 N 个」会莫名其妙地缩水。
 ///
 /// `thin` 是「技能名 → 描述是否过短」，由调用方一次性查好（见
 /// [`thin_description_map`]）；缺项按「未知 = 不薄」处理，不让台账里孤立的名字
@@ -330,6 +362,7 @@ fn gaps_from(
     items: &[SkillUsageRow],
     since: &str,
     thin: &HashMap<String, bool>,
+    thin_only: bool,
 ) -> (Vec<SkillUsageGap>, i64, i64, i64) {
     let mut gaps: Vec<SkillUsageGap> = items
         .iter()
@@ -343,20 +376,30 @@ fn gaps_from(
             thin_description: thin.get(&item.skill).copied().unwrap_or(false),
         })
         .collect();
-    gaps.sort_by(|a, b| {
-        b.gap
-            .cmp(&a.gap)
-            .then_with(|| b.thin_description.cmp(&a.thin_description))
-            .then_with(|| a.skill.cmp(&b.skill))
-    });
-    // 先记住全量，再截断：`totals` 回答「有几个」，数组回答「先看哪几个」。
+    // 先记住全量，再筛选：`totals` 回答「有几个」，开关只决定数组给谁看。
     let total = gaps.len() as i64;
     let newcomers = gaps
         .iter()
         .filter(|gap| gap.kind == SKILL_USAGE_KIND_NEWCOMER)
         .count() as i64;
     let thin_gaps = gaps.iter().filter(|gap| gap.thin_description).count() as i64;
-    gaps.truncate(SKILL_USAGE_GAPS_MAX);
+    if thin_only {
+        gaps.retain(|gap| gap.thin_description);
+    }
+    gaps.sort_by(|a, b| {
+        b.gap
+            .cmp(&a.gap)
+            .then_with(|| b.thin_description.cmp(&a.thin_description))
+            .then_with(|| a.skill.cmp(&b.skill))
+    });
+    // 截断发生在筛选之后：上限管的是「这次能看几条」，不是「一共几个」。
+    // 薄视图上限更宽（50），因为筛选后的名单本身窄，卡 20 条会让薄缺口多的库看不全。
+    let limit = if thin_only {
+        SKILL_USAGE_THIN_GAPS_MAX
+    } else {
+        SKILL_USAGE_GAPS_MAX
+    };
+    gaps.truncate(limit);
     (gaps, total, newcomers, thin_gaps)
 }
 
@@ -460,7 +503,24 @@ impl Store {
     /// 首见时间在同一把锁里再回查一次 `skill_registry`（一次 `IN (...)`，不是 N+1）。
     /// 描述体检同样在算 `gaps` 之前一次性取（[`thin_description_map`]，一次 `list()`），
     /// 失败按「不薄」处理——复盘不是体检，不能因为它 500。
+    ///
+    /// 就是 [`Store::skill_usage_filtered`]`(days, false)`：保留这个签名，因为 CLI
+    /// 只要全量名单，不该被迫知道筛选开关的存在。
     pub async fn skill_usage(&self, days: i64) -> Result<SkillUsageSummary> {
+        self.skill_usage_filtered(days, false).await
+    }
+
+    /// 读窗口台账，`thin_only = true` 时 `gaps` 只留描述薄的条目（最多仍是 20 条）。
+    ///
+    /// **筛选只作用于 `gaps[]`**：`totals` 与 `items` 永远全量。理由见模块文档
+    /// 「只看薄缺口」一节——`totals` 是分母/健康度，跟着视图跳变会让人以为数据丢了。
+    /// 截断发生在筛选之后，所以「薄缺口有 25 个」时列表给你前 20 条，`totals.thinGaps`
+    /// 仍然告诉你 25。
+    pub async fn skill_usage_filtered(
+        &self,
+        days: i64,
+        thin_only: bool,
+    ) -> Result<SkillUsageSummary> {
         let days = days.clamp(SKILL_USAGE_DAYS_MIN, SKILL_USAGE_DAYS_MAX);
         let since = utc_day_before(days - 1);
         let since_for_query = since.clone();
@@ -483,7 +543,8 @@ impl Store {
                 Some(root) => thin_description_map(root),
                 None => HashMap::new(),
             };
-            let (gaps, gap_count, newcomers, thin_gaps) = gaps_from(&items, &since, &thin);
+            let (gaps, gap_count, newcomers, thin_gaps) =
+                gaps_from(&items, &since, &thin, thin_only);
             let totals = SkillUsageTotals {
                 picked: items.iter().map(|item| item.picked).sum(),
                 searched: items.iter().map(|item| item.searched).sum(),
@@ -564,7 +625,8 @@ mod tests {
         // 让最后一条的缺口最大，验证排序不看插入顺序。
         items[20] = row("gap-20", 9, 0);
 
-        let (gaps, total, newcomers, _thin_gaps) = gaps_from(&items, "2026-01-01", &HashMap::new());
+        let (gaps, total, newcomers, _thin_gaps) =
+            gaps_from(&items, "2026-01-01", &HashMap::new(), false);
         // totals 数的是全部 gap>0 的技能，不受 20 条上限影响。
         assert_eq!(total, 21, "gap>0 的技能共 21 个");
         // 这批全都没有登记，所以 newcomers 也应该是全量 21，而不是截断后的 20。
@@ -596,7 +658,8 @@ mod tests {
         items[0].first_seen_at = Some("2026-01-01T00:00:00.000Z".to_string());
         items[1].first_seen_at = Some("2026-03-02T00:00:00.000Z".to_string());
 
-        let (gaps, total, newcomers, _thin_gaps) = gaps_from(&items, "2026-03-01", &HashMap::new());
+        let (gaps, total, newcomers, _thin_gaps) =
+            gaps_from(&items, "2026-03-01", &HashMap::new(), false);
         assert_eq!(total, 2);
         assert_eq!(newcomers, 1, "只有 fresh 落在窗口内");
         assert_eq!(gaps[0].skill, "old", "gap 大的排前面");
@@ -620,7 +683,7 @@ mod tests {
             ("b-thin-small".to_string(), true),
         ]);
 
-        let (gaps, total, _newcomers, thin_gaps) = gaps_from(&items, "2026-01-01", &thin);
+        let (gaps, total, _newcomers, thin_gaps) = gaps_from(&items, "2026-01-01", &thin, false);
         assert_eq!(total, 4);
         assert_eq!(thin_gaps, 2, "thinGaps 数的是全部 gap 里的薄描述条数");
         let order: Vec<&str> = gaps.iter().map(|gap| gap.skill.as_str()).collect();
@@ -638,8 +701,86 @@ mod tests {
     fn gaps_from_treats_missing_thin_entry_as_not_thin() {
         let items = vec![row("orphan", 2, 0)];
         let (gaps, _total, _newcomers, thin_gaps) =
-            gaps_from(&items, "2026-01-01", &HashMap::new());
+            gaps_from(&items, "2026-01-01", &HashMap::new(), false);
         assert!(!gaps[0].thin_description);
+        assert_eq!(thin_gaps, 0);
+    }
+
+    // ---- 0.85.0：只看薄缺口 ----
+    //
+    // 三个用例共用一件事：**开关只换数组，不换计数**。它们直接喂 `gaps_from`，
+    // 因为「筛选发生在计数之后」是纯函数里的顺序问题，不需要建库就能钉住。
+
+    /// 2 薄 + 1 不薄：筛选后名单只剩 2 条，而 `totals` 仍是全量的 3 / 2。
+    #[test]
+    fn thin_only_keeps_only_thin_gaps_but_full_totals() {
+        let items = vec![
+            // 不薄的缺口最大：不筛时排第一，筛掉它才是这次开关的意义。
+            row("fat-big", 5, 0),
+            row("thin-a", 2, 0),
+            row("thin-b", 1, 0),
+        ];
+        let thin = HashMap::from([("thin-a".to_string(), true), ("thin-b".to_string(), true)]);
+
+        let (all, all_total, _all_newcomers, all_thin) =
+            gaps_from(&items, "2026-01-01", &thin, false);
+        assert_eq!(all.len(), 3, "不筛时三条都在");
+        assert_eq!(all_total, 3);
+        assert_eq!(all_thin, 2);
+
+        let (only_thin, total, _newcomers, thin_gaps) =
+            gaps_from(&items, "2026-01-01", &thin, true);
+        assert_eq!(only_thin.len(), 2, "筛选后只留两条薄缺口（fat-big 被滤掉）");
+        let names: Vec<&str> = only_thin.iter().map(|gap| gap.skill.as_str()).collect();
+        assert_eq!(names, vec!["thin-a", "thin-b"], "顺序仍是 gap 降序");
+        assert!(
+            only_thin.iter().all(|gap| gap.thin_description),
+            "名单里不该混进不薄的条目"
+        );
+        // 关键：分母不跟着视图走。
+        assert_eq!(total, 3, "totals.gaps 仍是全量的 3");
+        assert_eq!(thin_gaps, 2, "totals.thinGaps 仍是全量的 2");
+    }
+
+    /// 60 个薄缺口：薄视图截到 50 条，`totals.thinGaps` 仍是 60。
+    ///
+    /// 这就是「薄但排在第 21 名之后」那批缺口的下场：全量视图一次只给 20 条，
+    /// `thinOnly=1` 把上限放到 50，仍有余量时不会静默丢尾巴。
+    #[test]
+    fn thin_only_uses_the_wider_cap() {
+        // 薄视图的上限比全量视图宽：筛选后的名单本身窄，卡 20 条会让薄缺口多的
+        // 新库永远看不全——那正是这个开关要解决的问题。
+        let items: Vec<SkillUsageRow> = (0..60)
+            .map(|index| row(&format!("thin-{index:02}"), 1, 0))
+            .collect();
+        let thin: HashMap<String, bool> = items
+            .iter()
+            .map(|item| (item.skill.clone(), true))
+            .collect();
+
+        let (gaps, total, _newcomers, thin_gaps) = gaps_from(&items, "2026-01-01", &thin, true);
+        assert_eq!(gaps.len(), SKILL_USAGE_THIN_GAPS_MAX, "薄视图截到 50 条");
+        // 常量关系写成编译期断言：两个上限改反了，编到测试就该炸。
+        const _: () = assert!(SKILL_USAGE_THIN_GAPS_MAX > SKILL_USAGE_GAPS_MAX);
+        assert_eq!(gaps[0].skill, "thin-00");
+        assert_eq!(gaps[49].skill, "thin-49", "留的是排序后的前 50 条");
+        assert_eq!(total, 60, "totals.gaps 是全量 60");
+        assert_eq!(thin_gaps, 60, "totals.thinGaps 是全量 60，不受截断影响");
+
+        // 不筛时仍是 20 条：两个上限各管各的。
+        let (all, _, _, _) = gaps_from(&items, "2026-01-01", &thin, false);
+        assert_eq!(all.len(), SKILL_USAGE_GAPS_MAX, "全量视图仍是 20 条");
+    }
+
+    /// 一个薄缺口都没有时：名单是空数组（不是 null、也不是全量回退）。
+    #[test]
+    fn thin_only_without_thin_gaps_is_empty() {
+        let items = vec![row("fat-a", 3, 0), row("fat-b", 1, 0)];
+
+        let (gaps, total, _newcomers, thin_gaps) =
+            gaps_from(&items, "2026-01-01", &HashMap::new(), true);
+        assert!(gaps.is_empty(), "没有薄缺口时不该回退成全量名单");
+        assert_eq!(total, 2, "totals.gaps 仍说有两个缺口");
         assert_eq!(thin_gaps, 0);
     }
 }

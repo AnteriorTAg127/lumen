@@ -80,14 +80,33 @@ pub struct SkillSearchQuery {
 
 /// `GET /api/skills/usage` 的查询参数。
 ///
-/// `days` 故意收成字符串而不是 `i64`：交给 axum 的 Query 反序列化时，`?days=abc`
-/// 会被框架拒成一段英文的提取失败，文案与本接口的 400 对不上。这里自己 parse，
-/// 非整数与越界走**同一句**中文。
+/// `days` 与 `thinOnly` 都故意收成字符串而不是 `i64` / `bool`：交给 axum 的 Query
+/// 反序列化时，`?days=abc` 会被框架拒成一段英文的提取失败，`?thinOnly=yes` 也一样，
+/// 文案与本接口的 400 对不上。这里自己 parse，非法值走**同一句**中文。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillUsageQuery {
     #[serde(default)]
     pub days: Option<String>,
+    #[serde(default)]
+    pub thin_only: Option<String>,
+}
+
+/// `thinOnly` 的四个合法字面量（大小写不敏感）：`1`/`true` 为真，`0`/`false` 为假。
+///
+/// 不接受「非 0 即真」那种宽松解析：布尔开关最典型的 bug 就是页面传了 `yes`、
+/// 服务端当成 `true`，于是「筛选了」和「没筛选」的响应长得一模一样，谁也没发现。
+/// 缺省由调用方补成 `false`（不带参数 = 看全量名单，和 0.84.0 的行为一致）。
+fn parse_thin_only(text: &str) -> ApiResult<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(true),
+        // 空值当「没勾选」而不是 400：页面把未勾选的开关拼成 `?thinOnly=` 是常见写法，
+        // 为这个回 400 只会让调用方以为接口坏了。
+        "" | "0" | "false" => Ok(false),
+        _ => Err(ApiError::bad_request(
+            "thinOnly 只能是 1 / 0 / true / false（空值视为不筛选）",
+        )),
+    }
 }
 
 /// `days` 缺省值：一周正好覆盖「昨天有没有用」到「上个工作日的习惯」。
@@ -266,11 +285,16 @@ async fn skill_index_stats(State(state): State<Arc<AppState>>) -> ApiResult<Json
     Ok(Json(json!(guard.stats())))
 }
 
-/// `GET /api/skills/usage?days=7`：按天累加的技能使用台账。
+/// `GET /api/skills/usage?days=7&thinOnly=1`：按天累加的技能使用台账。
 ///
 /// **只读**：没有写入口是刻意的——台账由程序写（提示词挑中 / 检索命中 / `skill_read`
 /// 成功），不是用户写。`days` 缺省 7；非整数或越界一律 400，不静默 clamp
 /// （store 侧的 clamp 只是兜底，接口层要把用户的笔误说出来）。
+///
+/// `thinOnly=1` 只把 `gaps[]` 换成「薄缺口」名单（最多仍是 20 条），`totals` 与
+/// `items` 全量不变——理由见 `lumen_store::skill_usage` 模块文档：分母不能跟着
+/// 视图走，否则「一共 N 个缺口」会随着开关跳变，看起来像数据丢了。响应**每次都回显**
+/// `thinOnly`：客户端据此确认服务端真的按自己的意思筛了，而不是静默忽略了这个参数。
 async fn skill_usage(
     State(state): State<Arc<AppState>>,
     Query(query): Query<SkillUsageQuery>,
@@ -284,8 +308,20 @@ async fn skill_usage(
             .filter(|days| (SKILL_USAGE_DAYS_MIN..=SKILL_USAGE_DAYS_MAX).contains(days))
             .ok_or_else(|| ApiError::bad_request("days 必须是 1–365 的整数"))?,
     };
-    let summary = state.store.skill_usage(days).await.api()?;
-    Ok(Json(json!(summary)))
+    let thin_only = match query.thin_only.as_deref() {
+        None => false,
+        Some(text) => parse_thin_only(text)?,
+    };
+    let summary = state
+        .store
+        .skill_usage_filtered(days, thin_only)
+        .await
+        .api()?;
+    // 回显入参而不是信任调用方记住自己传了什么：同一份台账，筛与不筛的 `totals`
+    // 一模一样，只看 `gaps[]` 很难分辨「没有薄缺口」和「参数被忽略了」。
+    let mut body = json!(summary);
+    body["thinOnly"] = json!(thin_only);
+    Ok(Json(body))
 }
 
 async fn read_skill(

@@ -816,3 +816,139 @@ async fn missing_skill_dir_still_200_and_not_thin() {
     );
     assert_eq!(body["totals"]["thinGaps"], json!(0), "{body}");
 }
+
+// ---- 0.85.0：只回薄缺口（thinOnly） ----
+//
+// 动机：`gaps` 最多 20 条，排序先看 `gap` 大小——「薄、但缺口小」的技能整批排在外面，
+// 而页面每组只画 3 颗 chip，于是「薄缺口有 12 个」在页面上看起来像 3 个。开关只换名单：
+// `totals` 是分母/健康度，不跟着视图跳变（否则「一共 N 个」会随点击缩水，像是数据丢了）。
+
+/// ① 查询参数解析：`1`/`true`/`True` → true；`0`/`false`/缺省 → false；
+/// 其它（`yes`/`2`/空串）→ 400，且文案只有一句。
+///
+/// 不做「非 0 即真」：`?thinOnly=yes` 被静默当成 true 时，页面以为筛过了，服务端其实
+/// 没筛（或者反过来），两边永远对不上——布尔开关最典型的坑。
+#[tokio::test]
+async fn thin_only_query_parsing() {
+    let (_dir, app, _store) = fixture().await;
+
+    for value in ["1", "true", "True", "TRUE"] {
+        let (status, body) = get(&app, &format!("/api/skills/usage?thinOnly={value}")).await;
+        assert_eq!(status, StatusCode::OK, "thinOnly={value} → {body}");
+        assert_eq!(
+            body["thinOnly"],
+            json!(true),
+            "thinOnly={value} 应为真：{body}"
+        );
+    }
+
+    for value in ["0", "false", "False", "FALSE"] {
+        let (status, body) = get(&app, &format!("/api/skills/usage?thinOnly={value}")).await;
+        assert_eq!(status, StatusCode::OK, "thinOnly={value} → {body}");
+        assert_eq!(
+            body["thinOnly"],
+            json!(false),
+            "thinOnly={value} 应为假：{body}"
+        );
+    }
+
+    // 不带参数 = 0.84.0 的行为（全量名单），回显也必须是 false 而不是缺字段。
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["thinOnly"], json!(false), "缺省应为假：{body}");
+
+    // 与 days 并存互不干扰：两个参数各解析各的。
+    let (status, body) = get(&app, "/api/skills/usage?days=1&thinOnly=true").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["days"], json!(1), "{body}");
+    assert_eq!(body["thinOnly"], json!(true), "{body}");
+
+    // 空值当「没勾选」：页面把未勾选的开关拼成 `?thinOnly=` 很常见，回 400 会被当成接口坏了。
+    let (status, body) = get(&app, "/api/skills/usage?thinOnly=").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["thinOnly"], json!(false), "{body}");
+
+    for value in ["yes", "2", "on"] {
+        let uri = format!("/api/skills/usage?thinOnly={value}");
+        let (status, body) = get(&app, &uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} → {body}");
+        assert_eq!(
+            body["error"],
+            json!("thinOnly 只能是 1 / 0 / true / false（空值视为不筛选）"),
+            "{uri} → {body}"
+        );
+        assert_eq!(body["code"], json!("bad_request"), "{uri} → {body}");
+        assert!(body["detail"].is_null(), "{uri} → {body}");
+    }
+}
+
+/// ② 回显 + 筛选口径：`thinOnly=1` 只换 `gaps[]`，`items` 与 `totals` 一字不差。
+///
+/// 「totals 不随筛选变」在这里用整对象相等钉住：只断言某几个键容易被将来的新字段
+/// 漏掉，而整对象相等会把「顺手改了一个计数」立刻暴露出来。
+#[tokio::test]
+async fn thin_only_response_echoes_flag() {
+    let (dir, app, store) = fixture().await;
+    write_skill(&dir, "thin-alpha", "起草");
+    write_skill(&dir, "thin-beta", "会议");
+    write_skill(&dir, "fat-gamma", "把会议记录整理成带负责人的待办清单");
+    // 缺口：thin-beta 3、thin-alpha 2、fat-gamma 1。三条都会被 20 条上限装下，
+    // 所以筛选效果只能来自开关本身，不是截断的副产物。
+    store
+        .bump_skill_usage(&[
+            ("thin-beta", SkillUsageKind::Picked),
+            ("thin-beta", SkillUsageKind::Picked),
+            ("thin-beta", SkillUsageKind::Picked),
+            ("thin-alpha", SkillUsageKind::Picked),
+            ("thin-alpha", SkillUsageKind::Picked),
+            ("fat-gamma", SkillUsageKind::Picked),
+        ])
+        .await
+        .unwrap();
+
+    let (status, all) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(all["thinOnly"], json!(false), "{all}");
+    let names: Vec<&str> = all["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|gap| gap["skill"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["thin-beta", "thin-alpha", "fat-gamma"],
+        "全量名单按 gap 降序：{all}"
+    );
+
+    let (status, only) = get(&app, "/api/skills/usage?thinOnly=1").await;
+    assert_eq!(status, StatusCode::OK, "{only}");
+    assert_eq!(only["thinOnly"], json!(true), "{only}");
+    let names: Vec<&str> = only["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|gap| gap["skill"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["thin-beta", "thin-alpha"],
+        "只留薄缺口，顺序不变：{only}"
+    );
+    assert!(
+        only["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|gap| gap["thinDescription"] == json!(true)),
+        "名单里不该混进不薄的条目：{only}"
+    );
+
+    // 账不跟着视图走：items 与 totals 两次响应完全一致。
+    assert_eq!(only["items"], all["items"], "items 是台账本体，不筛");
+    assert_eq!(only["totals"], all["totals"], "totals 是分母，不筛");
+    assert_eq!(only["totals"]["gaps"], json!(3), "全量缺口数：{only}");
+    assert_eq!(only["totals"]["thinGaps"], json!(2), "全量薄缺口数：{only}");
+    assert_eq!(only["days"], all["days"], "{only}");
+    assert_eq!(only["since"], all["since"], "{only}");
+}

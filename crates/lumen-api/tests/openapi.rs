@@ -507,7 +507,8 @@ fn openapi_documents_skill_search() {
 
 /// 0.81.0 的技能使用台账：派生列 `unread`、复盘名单 `gaps` 与 `totals.gaps`；
 /// 0.82.0 再补 `firstSeenAt`（可空）、`gaps[].kind`（newcomer/stale）、`totals.newcomers`；
-/// 0.84.0 补 `gaps[].thinDescription`（布尔）与 `totals.thinGaps`（全量计数）。
+/// 0.84.0 补 `gaps[].thinDescription`（布尔）与 `totals.thinGaps`（全量计数）；
+/// 0.85.0 补查询参数 `thinOnly`（只筛名单）与响应里的 `thinOnly` 回显（布尔，required）。
 ///
 /// 这一片只加字段、不加路由，所以 ops/paths 计数不变（由 `openapi_lists_every_route` 守）。
 #[test]
@@ -526,11 +527,33 @@ fn openapi_documents_skill_usage() {
     assert_eq!(days["schema"]["minimum"], 1);
     assert_eq!(days["schema"]["maximum"], 365);
 
+    // 0.85.0：只看薄缺口的开关。声明成 boolean + default false——客户端按 `true`/`false`
+    // 发即可，`1`/`0` 只是服务端额外接受的写法（写在 description 里）。
+    let thin = usage["parameters"]
+        .as_array()
+        .expect("usage 应声明参数")
+        .iter()
+        .find(|param| param["name"] == "thinOnly")
+        .expect("usage 缺 thinOnly 参数");
+    assert_eq!(thin["in"], "query");
+    assert_eq!(thin["required"], false);
+    assert_eq!(thin["schema"]["type"], "boolean");
+    assert_eq!(thin["schema"]["default"], false);
+    assert!(
+        thin["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("thinOnly 只能是 1 / 0 / true / false")),
+        "要写清非法值的 400 文案：{}",
+        thin["description"]
+    );
+
     let ok = &usage["responses"]["200"]["content"]["application/json"]["schema"];
+    // thinOnly 每个响应都带（回显服务端理解到的值），所以必须 required、且是布尔。
     assert_eq!(
         ok["required"],
-        serde_json::json!(["days", "since", "items", "gaps", "totals"])
+        serde_json::json!(["days", "thinOnly", "since", "items", "gaps", "totals"])
     );
+    assert_eq!(ok["properties"]["thinOnly"]["type"], "boolean");
     let row = &ok["properties"]["items"]["items"];
     assert_eq!(
         row["required"],

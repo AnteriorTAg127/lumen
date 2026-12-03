@@ -4248,7 +4248,7 @@ export interface NetworkProbe {
 | DELETE | `/api/skills/{name}` | 递归删目录 |
 | GET | `/api/skills/search?q=&limit=` | 按内容检索（倒排索引，见下「技能检索索引」）；`q` 必填 |
 | GET | `/api/skills/index` | 索引规模体检：`docs` / `tokens` / `postings` / 丢弃数 / 本次重读篇数 |
-| GET | `/api/skills/usage?days=7` | 使用台账：按 UTC 天累加的 `picked` / `searched` / `read`（见下「技能使用台账」）；`days` 缺省 7，非 1–365 整数 → 400 |
+| GET | `/api/skills/usage?days=7&thinOnly=1` | 使用台账：按 UTC 天累加的 `picked` / `searched` / `read`（见下「技能使用台账」）；`days` 缺省 7，非 1–365 整数 → 400；`thinOnly` 只看描述短的缺口（缺省 0，最多 50 条），非 1/0/true/false → 400（空值视作 0） |
 
 ```ts
 interface SkillSummary {
@@ -4360,7 +4360,7 @@ curl -sS http://127.0.0.1:7787/api/skills/index | jq '{docs, tokens, postings, r
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/api/skills/usage?days=` | `{days, since, items[], gaps[], totals}`；`days` 缺省 7 |
+| GET | `/api/skills/usage?days=&thinOnly=` | `{days, thinOnly, since, items[], gaps[], totals}`；`days` 缺省 7；`thinOnly` 缺省 0（只筛 `gaps[]` 并把上限放到 50 条，`totals` 与 `items` 全量不变） |
 
 ```ts
 interface SkillUsageRow {
@@ -4382,9 +4382,10 @@ interface SkillUsageGap {
 }
 interface SkillUsageSummary {
   days: number;   // 实际生效的窗口天数（1–365）
+  thinOnly: boolean;  // 本次响应是否只筛了薄缺口；回显入参，每个响应都带
   since: string;  // 窗口起点 UTC 日期 YYYY-MM-DD（含当天）
   items: SkillUsageRow[];  // 已跨天聚合；按 picked+searched+read 降序，同分按 skill 升序
-  gaps: SkillUsageGap[];   // 复盘名单：gap>0，按 gap 降序、同 gap 时描述薄的在前、再按 skill 升序，最多 20 条
+  gaps: SkillUsageGap[];   // 复盘名单：gap>0，按 gap 降序、同 gap 时描述薄的在前、再按 skill 升序，最多 20 条（thinOnly=1 时 50 条）
   totals: {
     picked: number;
     searched: number;
@@ -4420,6 +4421,24 @@ interface SkillUsageSummary {
 - **`totals.thinGaps` 是全量口径**：和 `totals.gaps` / `totals.newcomers` 一样在**截断之前**算，
   不受 `gaps` 数组 20 条上限影响。想回答「有多少个冷落是改说明就能解决的」就看它；
   `gaps[]` 里那 20 条只够告诉你先改哪几篇。
+
+**只看薄缺口：`thinOnly`（0.85.0）**。上面两件事叠起来会留一个洞：排序先看 `gap` 大小，
+「薄、但缺口小」的技能整批排在 20 条截断之外；页面每组只画 3 颗 chip，于是「有 12 个薄缺口」
+在页面上看起来像 3 个。`?thinOnly=1` 把 `gaps[]` 换成**只含 `thinDescription` 为真**的名单：
+
+- **只换名单，不换账**：`gaps[]` 仍是同一顺序，但上限放到 **50 条**（`SKILL_USAGE_THIN_GAPS_MAX`）——
+  筛选后的名单本身就窄，再卡 20 条会让「薄缺口有 30 个」的新库永远看不全，那正是这个开关要解决的问题；
+  `totals` **不受筛选影响**——`totals.gaps` / `newcomers` / `thinGaps` 都是**全量**计数，
+  和筛选、截断都无关。分母不能跟着视图走：否则点一下开关，「一共 37 个缺口」变成「一共 4 个」，
+  用户的第一反应是数据丢了，而不是「这是筛选后的数」。
+- **`items` 也不筛**：它是台账本体，筛了就和 `totals.picked/searched/read`、和 `lumen skill usage`
+  的表格对不上；「哪些技能被挑中过」和「先看哪几篇说明」是两个问题。
+- **`thinOnly` 每次回显**：响应里恒带 `"thinOnly": true|false`。筛与不筛的 `totals` 一模一样，
+  只看 `gaps[]` 很难分辨「没有薄缺口」和「参数被服务端忽略了」——回显让客户端能确认。
+- **取值严格**：`1` / `true`（大小写不敏感）为真，`0` / `false` / **空串** / 缺省为假，
+  其它（`yes`、`2`）一律 `400`，文案是「thinOnly 只能是 1 / 0 / true / false（空值视为不筛选）」。
+  空串按缺省处理是因为页面把未勾选的开关拼成 `?thinOnly=` 很常见，回 400 会被当成接口坏了。不做「非 0 即真」：布尔开关最典型的 bug
+  就是页面传 `yes`、服务端当 `true`，于是「筛了」和「没筛」的响应长得一样，谁也没发现。
 
 **newcomer 的判定口径**。同一个缺口数字，处置完全不同：新技能只是还没轮到，老技能一直被绕开才是问题。
 所以 `gaps[]` 每条带 `kind`，`totals.newcomers` 数其中 `newcomer` 的个数（全量，不受 20 条截断影响）：
@@ -4468,6 +4487,8 @@ interface SkillUsageSummary {
 
 ```bash
 curl -sS 'http://127.0.0.1:7787/api/skills/usage?days=7' | jq '{days, since, totals, gaps, top: .items[:3]}'
+# 只看「改说明就能解决」的那批缺口：gaps 变短，totals 一个字都不变
+curl -sS 'http://127.0.0.1:7787/api/skills/usage?days=7&thinOnly=1' | jq '{thinOnly, gaps, totals}'
 ```
 
 ### 候选技能（draft）
