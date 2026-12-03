@@ -2276,9 +2276,10 @@ pub fn document() -> Value {
                 "description": "按天累加的使用台账。items 已按 skill 跨天聚合，\
                     按 picked+searched+read 降序、同分按 skill 升序；totals.skills 是\
                     窗口里出现过的不同技能数（不是行数）。since = 今天-(days-1)，UTC 日期。\
-                    每行另带派生列 unread = max(picked-read, 0)；gaps 是「被挑中却没读过」\
-                    的复盘名单（gap>0，按 gap 降序、同分按 skill 升序，最多 20 条），\
-                    totals.gaps 是全量计数（不受 20 条截断影响）",
+                    每行另带派生列 unread = max(picked-read, 0) 与 firstSeenAt（首见登记，\
+                    没有登记为 null）；gaps 是「被挑中却没读过」的复盘名单（gap>0，按 gap 降序、\
+                    同分按 skill 升序，最多 20 条），每条带 kind（newcomer/stale），\
+                    totals.gaps 与 totals.newcomers 都是全量计数（不受 20 条截断影响）",
                 "content": {
                     "application/json": {
                         "schema": {
@@ -2294,7 +2295,7 @@ pub fn document() -> Value {
                                     "type": "array",
                                     "items": {
                                         "type": "object",
-                                        "required": ["skill", "picked", "searched", "read", "unread", "lastAt"],
+                                        "required": ["skill", "picked", "searched", "read", "unread", "lastAt", "firstSeenAt"],
                                         "properties": {
                                             "skill": {
                                                 "type": "string",
@@ -2321,6 +2322,12 @@ pub fn document() -> Value {
                                             "lastAt": {
                                                 "type": "string",
                                                 "description": "窗口内最后一次写入的 UTC RFC3339 毫秒时间戳"
+                                            },
+                                            "firstSeenAt": {
+                                                "type": ["string", "null"],
+                                                "description": "这个技能第一次被提示词装配看见的 UTC RFC3339 毫秒时间戳\
+                                                    （skill_registry，迁移 v17）。只写一次、永不更新；null = 没有登记，\
+                                                    即还没进过候选清单（老库升级上来的技能也在这里）"
                                             }
                                         }
                                     }
@@ -2332,7 +2339,7 @@ pub fn document() -> Value {
                                     "maxItems": 20,
                                     "items": {
                                         "type": "object",
-                                        "required": ["skill", "picked", "read", "gap"],
+                                        "required": ["skill", "picked", "read", "gap", "kind"],
                                         "properties": {
                                             "skill": {
                                                 "type": "string",
@@ -2344,13 +2351,20 @@ pub fn document() -> Value {
                                                 "type": "integer",
                                                 "minimum": 1,
                                                 "description": "picked - read（恒 > 0，与对应行的 unread 一致）"
+                                            },
+                                            "kind": {
+                                                "type": "string",
+                                                "enum": ["newcomer", "stale"],
+                                                "description": "newcomer = first_seen_at 的日期前缀 ≥ since（窗口内才出现），\
+                                                    或根本没有登记——「还没轮到它」；stale = 首见在窗口之前——\
+                                                    「一直在清单里、一直被跳过」"
                                             }
                                         }
                                     }
                                 },
                                 "totals": {
                                     "type": "object",
-                                    "required": ["picked", "searched", "read", "skills", "gaps"],
+                                    "required": ["picked", "searched", "read", "skills", "gaps", "newcomers"],
                                     "properties": {
                                         "picked": { "type": "integer" },
                                         "searched": { "type": "integer" },
@@ -2362,6 +2376,12 @@ pub fn document() -> Value {
                                         "gaps": {
                                             "type": "integer",
                                             "description": "gap>0 的技能总数（不受 gaps 数组 20 条上限影响）"
+                                        },
+                                        "newcomers": {
+                                            "type": "integer",
+                                            "minimum": 0,
+                                            "description": "gaps 里 kind == \"newcomer\" 的个数（同样是全量，\
+                                                不受 gaps 数组 20 条上限影响；恒 ≤ gaps）"
                                         }
                                     }
                                 }

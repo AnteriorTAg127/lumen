@@ -2300,31 +2300,44 @@ USAGE_BAD=$(curl -sS -o "$DATA_DIR/skills-usage-bad.json" -w '%{http_code}' "${A
 check "$USAGE_BAD" "400" "days 非整数返回 400"
 grep -q 'days 必须是 1–365 的整数' "$DATA_DIR/skills-usage-bad.json" && ok "400 文案含「days 必须是 1–365 的整数」" \
   || bad "400 文案不对：$(cat "$DATA_DIR/skills-usage-bad.json")"
-# 每条恰好六键：前端按固定列渲染，多一列少一列都算契约破坏（空台账时恒真）。
-check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage" | json 'isinstance(d["items"], list) and all(set(item) == {"skill","picked","searched","read","unread","lastAt"} for item in d["items"])')" \
-  "True" "items 是数组且每条 6 键（含派生 unread）"
-# 复盘（0.81.0）：空台账的 gaps 必须是空数组（不是 null），totals.gaps 为 0。
-check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage" | json 'd["gaps"] == [] and d["totals"]["gaps"] == 0')" \
-  "True" "空台账 gaps 是空数组且 totals.gaps 为 0"
-# 写侧没有 HTTP 入口，只能直接对库插一条「挑中 3 次、读 0 次」的行。
+# 每条恰好七键：前端按固定列渲染，多一列少一列都算契约破坏（空台账时恒真）。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage" | json 'isinstance(d["items"], list) and all(set(item) == {"skill","picked","searched","read","unread","lastAt","firstSeenAt"} for item in d["items"])')" \
+  "True" "items 是数组且每条 7 键（含派生 unread 与首见 firstSeenAt）"
+# 复盘（0.81.0）：空台账的 gaps 必须是空数组（不是 null），totals.gaps/newcomers 为 0。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage" | json 'd["gaps"] == [] and d["totals"]["gaps"] == 0 and d["totals"]["newcomers"] == 0')" \
+  "True" "空台账 gaps 是空数组且 totals.gaps/newcomers 为 0"
+# 写侧没有 HTTP 入口，只能直接对库插行。造一对缺口：
+# - gap-smoke：今天才进首见表 → newcomer（「还没轮到」）
+# - gap-stale：2020 年就登记过 → stale（「一直被跳过」）
 python3 - "$DATA_DIR/lumen.db" <<'PYGAP'
 import datetime, sqlite3, sys
 day = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 db = sqlite3.connect(sys.argv[1])
-db.execute(
+db.executemany(
     "INSERT INTO skill_usage_daily (day, skill, picked, searched, read, last_at)"
-    " VALUES (?, 'gap-smoke', 3, 0, 0, '2026-01-01T00:00:00.000Z')",
-    (day,),
+    " VALUES (?, ?, ?, 0, 0, '2026-01-01T00:00:00.000Z')",
+    [(day, "gap-smoke", 3), (day, "gap-stale", 1)],
+)
+db.executemany(
+    "INSERT INTO skill_registry (skill, first_seen_at, last_seen_at) VALUES (?, ?, ?)",
+    [("gap-smoke", now, now), ("gap-stale", "2020-01-01T00:00:00.000Z", "2020-01-01T00:00:00.000Z")],
 )
 db.commit()
 PYGAP
 USAGE_GAP=$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage")
-check "$(printf '%s' "$USAGE_GAP" | json 'd["gaps"] == [{"skill":"gap-smoke","picked":3,"read":0,"gap":3}] and d["totals"]["gaps"] == 1 and d["totals"]["skills"] == 1')" \
-  "True" "直插 picked>0/read=0 后 gaps 出现该技能、totals.gaps 记 1"
+check "$(printf '%s' "$USAGE_GAP" | json 'd["gaps"] == [{"skill":"gap-smoke","picked":3,"read":0,"gap":3,"kind":"newcomer"},{"skill":"gap-stale","picked":1,"read":0,"gap":1,"kind":"stale"}] and d["totals"]["gaps"] == 2 and d["totals"]["newcomers"] == 1 and d["totals"]["skills"] == 2')" \
+  "True" "直插两条缺口后 gaps 按 gap 降序带 kind、totals.gaps=2/newcomers=1"
+check "$(printf '%s' "$USAGE_GAP" | json 'len(d["gaps"]) == 2 and all(g["kind"] in ("newcomer","stale") for g in d["gaps"])')" \
+  "True" "gaps[].kind 存在且取值在 newcomer/stale 内"
+check "$(printf '%s' "$USAGE_GAP" | json 'isinstance(d["totals"]["newcomers"], int)')" \
+  "True" "totals.newcomers 是整数"
 check "$(printf '%s' "$USAGE_GAP" | json 'any(i["skill"] == "gap-smoke" and i["unread"] == i["picked"] - i["read"] == 3 for i in d["items"])')" \
   "True" "items 里 unread 等于 picked-read（3-0）"
-check "$("$BIN" skill usage --data-dir "$DATA_DIR" 2>/dev/null | grep -c '被挑中却没读过 1 个：gap-smoke(3)')" \
-  "1" "lumen skill usage 人读版打出复盘行"
+check "$("$BIN" skill usage --data-dir "$DATA_DIR" 2>/dev/null | grep -c '新来的 1 个（窗口内才出现，还没轮到）：gap-smoke(3)')" \
+  "1" "lumen skill usage 人读版打出「新来的」段"
+check "$("$BIN" skill usage --data-dir "$DATA_DIR" 2>/dev/null | grep -c '一直被跳过的 1 个：gap-stale(1)')" \
+  "1" "lumen skill usage 人读版把老技能放进「一直被跳过」段"
 
 
 # 候选技能（draft）：模型只能提，采纳/丢弃只由人（页面或 HTTP）。四项覆盖

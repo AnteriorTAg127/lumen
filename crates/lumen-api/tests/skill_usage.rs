@@ -7,6 +7,14 @@
 //! 0.81.0 起每行多一个派生列 `unread = max(picked - read, 0)`，摘要多一份 `gaps`
 //! （被挑中却没读过的复盘名单，最多 20 条）与 `totals.gaps`（全量计数，不受截断影响）。
 //!
+//! 0.82.0 起每行再多 `firstSeenAt`（首见登记，没有登记为 `null`），`gaps` 每条带
+//! `kind`（`newcomer` / `stale`），`totals` 多一个 `newcomers`：
+//! - `kind == "newcomer"`：首见日期前缀 `>= since`（窗口内才出现），**或没有登记**；
+//! - `kind == "stale"`：首见在窗口之前——一直在清单里、一直被跳过。
+//!
+//! 「首见」由提示词装配写（`Store::touch_skill_seen`），这里用它当夹具；要造「窗口前就
+//! 登记过」的行只能直改 `skill_registry`（没有公开接口能写历史时间）。
+//!
 //! 写入侧没有 HTTP 入口（台账由程序写、不是用户写），所以这里直接用
 //! [`Store::bump_skill_usage`] 当夹具；「历史那天」的行没有公开写接口，只能对
 //! 测试库直接插一条——这正是要验证的窗口边界（`days = 1` 只看今天）。
@@ -109,6 +117,47 @@ async fn insert_usage(store: &Store, skill: &'static str, picked: i64, read: i64
         .unwrap();
 }
 
+/// 直接写一条「首见在某个历史时刻」的登记：`first_seen_at` 没有公开写入口（程序只写
+/// 现在还活着的技能），要造窗口外的老技能只能直改表。
+async fn insert_first_seen(store: &Store, skill: &'static str, first_seen_at: String) {
+    store
+        .call_mut(move |conn| {
+            conn.execute(
+                "INSERT INTO skill_registry(skill, first_seen_at, last_seen_at)
+                 VALUES (?1, ?2, ?2)",
+                (&skill, &first_seen_at),
+            )
+            .map_err(|err| lumen_core::Error::internal(format!("插首见失败: {err}")))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// 首见表的全部行（按 skill 升序）：`(skill, first_seen_at, last_seen_at)`。
+async fn registry_rows(store: &Store) -> Vec<(String, String, String)> {
+    store
+        .call(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT skill, first_seen_at, last_seen_at FROM skill_registry ORDER BY skill",
+                )
+                .map_err(|err| lumen_core::Error::internal(format!("读首见表失败: {err}")))?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(|err| lumen_core::Error::internal(format!("读首见表失败: {err}")))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(
+                    row.map_err(|err| lumen_core::Error::internal(format!("读首见行失败: {err}")))?,
+                );
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap()
+}
+
 /// ① 只 picked 不 read → 进 gaps，且 `unread == picked`。
 #[tokio::test]
 async fn picked_without_read_shows_up_in_gaps() {
@@ -126,10 +175,13 @@ async fn picked_without_read_shows_up_in_gaps() {
     assert_eq!(body["items"][0]["unread"], json!(2), "{body}");
     assert_eq!(
         body["gaps"],
-        json!([{ "skill": "never-read", "picked": 2, "read": 0, "gap": 2 }]),
+        json!([{ "skill": "never-read", "picked": 2, "read": 0, "gap": 2, "kind": "newcomer" }]),
         "{body}"
     );
     assert_eq!(body["totals"]["gaps"], json!(1), "{body}");
+    // 没登记过首见 → newcomer（「还没轮到它」），不是 stale。
+    assert_eq!(body["totals"]["newcomers"], json!(1), "{body}");
+    assert_eq!(body["items"][0]["firstSeenAt"], Value::Null, "{body}");
     // 复盘名单里的技能一定也在 items 里：两份数据同源，不各算各的。
     assert_eq!(body["gaps"][0]["gap"], body["items"][0]["unread"], "{body}");
 }
@@ -254,7 +306,7 @@ async fn gaps_list_caps_at_twenty_but_totals_does_not() {
     );
 }
 
-/// 空台账：`items`/`gaps` 空、`totals` 五键全 0、`since` 是今天减 6（缺省窗口 7 天）。
+/// 空台账：`items`/`gaps` 空、`totals` 六个计数全 0、`since` 是今天减 6（缺省窗口 7 天）。
 #[tokio::test]
 async fn empty_ledger_has_expected_shape() {
     let (_dir, app, _store) = fixture().await;
@@ -269,7 +321,7 @@ async fn empty_ledger_has_expected_shape() {
     assert_eq!(body["gaps"], json!([]), "{body}");
     assert_eq!(
         body["totals"],
-        json!({ "picked": 0, "searched": 0, "read": 0, "skills": 0, "gaps": 0 }),
+        json!({ "picked": 0, "searched": 0, "read": 0, "skills": 0, "gaps": 0, "newcomers": 0 }),
         "{body}"
     );
 }
@@ -300,12 +352,22 @@ async fn bump_counts_each_kind() {
     assert_eq!(items[0]["read"], json!(2), "{body}");
     // picked == read：读了，不算缺口。
     assert_eq!(items[0]["unread"], json!(0), "{body}");
-    // 六键齐全，一个不多一个不少：前端按固定列渲染。
+    // 七键齐全，一个不多一个不少：前端按固定列渲染。
     let keys: Vec<&String> = items[0].as_object().unwrap().keys().collect();
-    assert_eq!(keys.len(), 6, "{body}");
-    for key in ["skill", "picked", "searched", "read", "unread", "lastAt"] {
+    assert_eq!(keys.len(), 7, "{body}");
+    for key in [
+        "skill",
+        "picked",
+        "searched",
+        "read",
+        "unread",
+        "lastAt",
+        "firstSeenAt",
+    ] {
         assert!(items[0].get(key).is_some(), "缺 {key}：{body}");
     }
+    // 只 bump 台账、没 touch 首见 → firstSeenAt 是 null（不是空串、不是缺字段）。
+    assert_eq!(items[0]["firstSeenAt"], Value::Null, "{body}");
     let last_at = items[0]["lastAt"].as_str().unwrap();
     assert!(
         chrono::DateTime::parse_from_rfc3339(last_at).is_ok(),
@@ -314,7 +376,7 @@ async fn bump_counts_each_kind() {
     assert!(last_at.ends_with('Z'), "lastAt 应是 UTC：{last_at}");
     assert_eq!(
         body["totals"],
-        json!({ "picked": 2, "searched": 2, "read": 2, "skills": 1, "gaps": 0 }),
+        json!({ "picked": 2, "searched": 2, "read": 2, "skills": 1, "gaps": 0, "newcomers": 0 }),
         "{body}"
     );
     assert_eq!(body["gaps"], json!([]), "{body}");
@@ -380,7 +442,7 @@ async fn days_one_only_sees_today() {
     assert_eq!(names, vec!["today-skill"], "{one}");
     assert_eq!(
         one["totals"],
-        json!({ "picked": 0, "searched": 0, "read": 1, "skills": 1, "gaps": 0 }),
+        json!({ "picked": 0, "searched": 0, "read": 1, "skills": 1, "gaps": 0, "newcomers": 0 }),
         "{one}"
     );
 
@@ -397,7 +459,7 @@ async fn days_one_only_sees_today() {
     assert_eq!(names, vec!["old-skill", "today-skill"], "{week}");
     assert_eq!(
         week["totals"],
-        json!({ "picked": 9, "searched": 9, "read": 10, "skills": 2, "gaps": 0 }),
+        json!({ "picked": 9, "searched": 9, "read": 10, "skills": 2, "gaps": 0, "newcomers": 0 }),
         "{week}"
     );
 }
@@ -457,4 +519,154 @@ async fn invalid_skill_names_are_skipped() {
         .collect();
     assert_eq!(names, vec!["good-name"], "{body}");
     assert_eq!(body["totals"]["picked"], json!(1), "{body}");
+}
+
+/// 首见登记只写一次：第二次 `touch_skill_seen` 不动 `first_seen_at`，只刷新 `last_seen_at`。
+#[tokio::test]
+async fn touch_skill_seen_never_moves_first_seen() {
+    let (_dir, _app, store) = fixture().await;
+    // 先手工造一条「很久以前就登记过」的行：first == last == 2026-01-01。
+    store
+        .call_mut(|conn| {
+            conn.execute(
+                "INSERT INTO skill_registry(skill, first_seen_at, last_seen_at)
+                 VALUES ('old-skill', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                [],
+            )
+            .map_err(|err| lumen_core::Error::internal(format!("插首见失败: {err}")))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    store.touch_skill_seen(&["old-skill"]).await.unwrap();
+    let after_one = registry_rows(&store).await;
+    assert_eq!(after_one.len(), 1, "{after_one:?}");
+    assert_eq!(after_one[0].0, "old-skill");
+    assert_eq!(
+        after_one[0].1, "2026-01-01T00:00:00.000Z",
+        "first_seen_at 不该被刷新"
+    );
+    assert!(
+        after_one[0].2.as_str() > "2026-01-01T00:00:00.000Z",
+        "last_seen_at 应被刷新到当前时间：{after_one:?}"
+    );
+
+    store.touch_skill_seen(&["old-skill"]).await.unwrap();
+    let after_two = registry_rows(&store).await;
+    assert_eq!(
+        after_two[0].1, "2026-01-01T00:00:00.000Z",
+        "第二次 touch 仍不能动 first_seen_at"
+    );
+    assert!(
+        after_two[0].2 >= after_one[0].2,
+        "last_seen_at 只前进不后退：{after_one:?} → {after_two:?}"
+    );
+}
+
+/// ② 没登记首见的技能 → `kind == "newcomer"`、`firstSeenAt` 是 null。
+#[tokio::test]
+async fn unregistered_gap_is_newcomer_with_null_first_seen() {
+    let (_dir, app, store) = fixture().await;
+    store
+        .bump_skill_usage(&[("never-seen", SkillUsageKind::Picked)])
+        .await
+        .unwrap();
+
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"][0]["firstSeenAt"], Value::Null, "{body}");
+    assert_eq!(body["gaps"][0]["kind"], json!("newcomer"), "{body}");
+    assert_eq!(body["totals"]["newcomers"], json!(1), "{body}");
+    assert_eq!(body["totals"]["gaps"], json!(1), "{body}");
+}
+
+/// ③ 窗口内登记 + 被挑中没读 → newcomer（「新来的，还没轮到」）。
+#[tokio::test]
+async fn first_seen_inside_window_is_newcomer() {
+    let (_dir, app, store) = fixture().await;
+    // 今天才进候选清单（第一次进提示词），同时有一条 picked 没 read。
+    store.touch_skill_seen(&["fresh-skill"]).await.unwrap();
+    store
+        .bump_skill_usage(&[("fresh-skill", SkillUsageKind::Picked)])
+        .await
+        .unwrap();
+
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first_seen = body["items"][0]["firstSeenAt"].as_str().unwrap();
+    assert_eq!(
+        &first_seen[..10],
+        utc_day_before(0),
+        "首见应落在今天：{first_seen}"
+    );
+    assert_eq!(body["gaps"][0]["kind"], json!("newcomer"), "{body}");
+    assert_eq!(body["totals"]["newcomers"], json!(1), "{body}");
+}
+
+/// ④ 窗口之前就登记过 + 被挑中没读 → stale（「一直在清单里、一直被跳过」）。
+#[tokio::test]
+async fn first_seen_before_window_is_stale() {
+    let (_dir, app, store) = fixture().await;
+    // 30 天前就登记过，7 天窗口装不下 → 老技能。
+    let long_ago = format!("{}T00:00:00.000Z", utc_day_before(30));
+    insert_first_seen(&store, "stale-skill", long_ago).await;
+    store
+        .bump_skill_usage(&[("stale-skill", SkillUsageKind::Picked)])
+        .await
+        .unwrap();
+
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["items"][0]["firstSeenAt"],
+        json!(format!("{}T00:00:00.000Z", utc_day_before(30))),
+        "{body}"
+    );
+    assert_eq!(body["gaps"][0]["kind"], json!("stale"), "{body}");
+    assert_eq!(body["totals"]["newcomers"], json!(0), "{body}");
+    assert_eq!(body["totals"]["gaps"], json!(1), "{body}");
+}
+
+/// ⑤ `totals.newcomers` 是全量：21 个 newcomer 只截断数组（20 条），计数仍是 21。
+#[tokio::test]
+async fn totals_newcomers_counts_before_truncation() {
+    let (_dir, app, store) = fixture().await;
+    let names: Vec<String> = (0..21).map(|index| format!("new-{index:02}")).collect();
+    let bumped: Vec<(&str, SkillUsageKind)> = names
+        .iter()
+        .map(|name| (name.as_str(), SkillUsageKind::Picked))
+        .collect();
+    store.bump_skill_usage(&bumped).await.unwrap();
+
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["gaps"].as_array().unwrap().len(), 20, "{body}");
+    assert_eq!(body["totals"]["gaps"], json!(21), "{body}");
+    assert_eq!(
+        body["totals"]["newcomers"],
+        json!(21),
+        "全部没登记 → 21 个 newcomer，不受 20 条上限影响：{body}"
+    );
+}
+
+/// ⑥ 非法技能名 touch 不报错、也不落行（与 `bump_skill_usage` 同口径）。
+#[tokio::test]
+async fn touch_skill_seen_skips_invalid_names() {
+    let (_dir, _app, store) = fixture().await;
+    let long_name = "a".repeat(65);
+    store
+        .touch_skill_seen(&["bad name", "", "Upper", long_name.as_str()])
+        .await
+        .unwrap();
+    assert!(registry_rows(&store).await.is_empty(), "非法名不该落行");
+
+    // 混入一个合法名：只有它被登记，且不因为同批里有脏名而整体失败。
+    store
+        .touch_skill_seen(&["good-name", "bad name"])
+        .await
+        .unwrap();
+    let rows = registry_rows(&store).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, "good-name");
 }

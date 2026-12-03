@@ -505,7 +505,8 @@ fn openapi_documents_skill_search() {
     assert_eq!(stats["properties"]["docs"]["type"], "integer");
 }
 
-/// 0.81.0 的技能使用台账：派生列 `unread`、复盘名单 `gaps` 与 `totals.gaps`。
+/// 0.81.0 的技能使用台账：派生列 `unread`、复盘名单 `gaps` 与 `totals.gaps`；
+/// 0.82.0 再补 `firstSeenAt`（可空）、`gaps[].kind`（newcomer/stale）、`totals.newcomers`。
 ///
 /// 这一片只加字段、不加路由，所以 ops/paths 计数不变（由 `openapi_lists_every_route` 守）。
 #[test]
@@ -532,10 +533,23 @@ fn openapi_documents_skill_usage() {
     let row = &ok["properties"]["items"]["items"];
     assert_eq!(
         row["required"],
-        serde_json::json!(["skill", "picked", "searched", "read", "unread", "lastAt"])
+        serde_json::json!([
+            "skill",
+            "picked",
+            "searched",
+            "read",
+            "unread",
+            "lastAt",
+            "firstSeenAt"
+        ])
     );
     assert_eq!(row["properties"]["unread"]["type"], "integer");
     assert_eq!(row["properties"]["unread"]["minimum"], 0);
+    // 首见是「字符串或 null」：老库升级上来的技能没有登记，必须允许 null。
+    assert_eq!(
+        row["properties"]["firstSeenAt"]["type"],
+        serde_json::json!(["string", "null"])
+    );
 
     let gaps = &ok["properties"]["gaps"];
     assert_eq!(gaps["type"], "array");
@@ -543,15 +557,24 @@ fn openapi_documents_skill_usage() {
     assert_eq!(gaps["maxItems"], 20);
     assert_eq!(
         gaps["items"]["required"],
-        serde_json::json!(["skill", "picked", "read", "gap"])
+        serde_json::json!(["skill", "picked", "read", "gap", "kind"])
     );
     assert_eq!(gaps["items"]["properties"]["gap"]["minimum"], 1);
+    // 新旧判定是闭集：客户端可以按枚举分支，不用猜未知值。
+    assert_eq!(gaps["items"]["properties"]["kind"]["type"], "string");
+    assert_eq!(
+        gaps["items"]["properties"]["kind"]["enum"],
+        serde_json::json!(["newcomer", "stale"])
+    );
 
     let totals = &ok["properties"]["totals"];
     assert_eq!(
         totals["required"],
-        serde_json::json!(["picked", "searched", "read", "skills", "gaps"])
+        serde_json::json!(["picked", "searched", "read", "skills", "gaps", "newcomers"])
     );
     assert_eq!(totals["properties"]["gaps"]["type"], "integer");
+    // 全量计数：可以大于 gaps 数组条数（数组最多 20 条）。
+    assert_eq!(totals["properties"]["newcomers"]["type"], "integer");
+    assert_eq!(totals["properties"]["newcomers"]["minimum"], 0);
     assert!(usage["responses"]["400"].is_object());
 }
