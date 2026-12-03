@@ -33,6 +33,9 @@ use lumen_store::{DraftBucket, SkillStore, SkillSummary};
 struct SkillView {
     name: String,
     description: String,
+    /// 描述字数（`trim` 后按字符数）：HTTP 同名 `descriptionChars`，服务端算好，
+    /// CLI 只透传——`chars().count()` 在这里再写一遍就是第二套口径。
+    description_chars: usize,
     enabled: bool,
     thin_description: bool,
     path: String,
@@ -46,6 +49,7 @@ impl SkillView {
         Self {
             name: item.name.clone(),
             description: item.description.clone(),
+            description_chars: item.description_chars,
             enabled: item.enabled,
             thin_description: item.thin_description,
             path: item.path.display().to_string(),
@@ -103,6 +107,8 @@ struct SearchView {
 struct DraftView {
     name: String,
     description: String,
+    /// 同 `SkillView::description_chars`：与 `thin_description` 同源的字符数。
+    description_chars: usize,
     thin_description: bool,
     proposed_by: String,
     proposed_at: String,
@@ -119,6 +125,7 @@ impl DraftView {
         Self {
             name: item.name.clone(),
             description: item.description.clone(),
+            description_chars: item.description_chars,
             thin_description: item.thin_description,
             proposed_by: item.proposed_by.clone(),
             proposed_at: item.proposed_at.clone(),
@@ -773,27 +780,55 @@ fn show(data_dir: &Path, json: bool, name: &str) -> i32 {
             body: skill.body.clone(),
         });
     }
-    println!(
-        "# {}  ·  {}",
-        skill.summary.name,
-        human_bytes(skill.summary.bytes)
-    );
-    println!("# {}", skill.summary.path.display());
-    if !skill.frontmatter.is_empty() {
-        println!("---");
-        for (key, value) in &skill.frontmatter {
-            println!("{key}: {value}");
-        }
-        println!("---");
-    }
-    print!("{}", skill.body);
-    if !skill.body.ends_with('\n') {
-        println!();
-    }
+    print!("{}", render_show(&skill));
     for warning in &skill.summary.warnings {
         eprintln!("warning: {warning}");
     }
     0
+}
+
+/// 人读的 `skill show`：头部两行 + 描述字数 + frontmatter + 正文。
+///
+/// 整块攒成一个 `String` 再打，是为了能像 `render_table` 一样在单测里逐字断言——
+/// 字数那行是 0.88.0 新增的，它的两个分支（薄 / 不薄）都得钉住。
+fn render_show(skill: &lumen_store::Skill) -> String {
+    let mut out = format!(
+        "# {}  ·  {}\n# {}\n",
+        skill.summary.name,
+        human_bytes(skill.summary.bytes),
+        skill.summary.path.display()
+    );
+    out.push_str(&description_line(&skill.summary));
+    out.push('\n');
+    if !skill.frontmatter.is_empty() {
+        out.push_str("---\n");
+        for (key, value) in &skill.frontmatter {
+            out.push_str(&format!("{key}: {value}\n"));
+        }
+        out.push_str("---\n");
+    }
+    out.push_str(&skill.body);
+    if !skill.body.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// 描述那一行：`描述 11 字（不到 12 字，模型难判断何时该用）` / `描述 32 字`。
+///
+/// 数字**直接用** `SkillSummary::description_chars`，不在这里 `chars().count()`：
+/// 这是「编辑器/CLI/接口不再各自数一遍」的那个约定在 CLI 侧的具体体现。薄不薄也用
+/// store 算好的布尔，阈值文案里的 12 从常量取，改阈值时这句话跟着变。
+fn description_line(item: &SkillSummary) -> String {
+    if item.thin_description {
+        format!(
+            "描述 {} 字（不到 {} 字，模型难判断何时该用）",
+            item.description_chars,
+            lumen_store::THIN_DESCRIPTION_CHARS
+        )
+    } else {
+        format!("描述 {} 字", item.description_chars)
+    }
 }
 
 fn search(data_dir: &Path, json: bool, query: &str, limit: usize) -> i32 {
@@ -906,6 +941,7 @@ mod tests {
         let item = lumen_store::DraftSummary {
             name: "demo".to_string(),
             description: "起草与润色文档，先给结构再给正文。".to_string(),
+            description_chars: 17,
             thin_description: false,
             proposed_by: "session:s1".to_string(),
             proposed_at: "2026-12-03T00:00:00.000Z".to_string(),
@@ -1120,5 +1156,48 @@ mod tests {
         assert!(text.contains("\"thinDescription\":true"), "{text}");
         assert!(text.contains("\"thinDescription\":false"), "{text}");
         assert!(!text.contains("thin_description"), "{text}");
+        // 0.88.0：字数与布尔成对出现，字段名同样是 camelCase。
+        assert!(text.contains("\"descriptionChars\":4"), "{text}");
+        assert!(text.contains("\"descriptionChars\":27"), "{text}");
+    }
+
+    /// 人读的 `skill show` 多一行描述字数：薄的一支带注解，不薄的一支只有数字。
+    ///
+    /// 断言的是渲染出来的**整块输出**（`render_show`），不是 helper 的返回值——
+    /// 这一行必须真的出现在 `skill show` 打给人看的那份文本里。
+    #[test]
+    fn show_prints_description_length() {
+        let dir = TempDir::new("show");
+        let store = dir.store();
+        // 11 字（薄）与 32 字（不薄）：阈值两侧各一条。
+        seed(&store, "short-smoke", "一二三四五六七八九十一");
+        seed(
+            &store,
+            "release-notes",
+            "把一次发布整理成给人看的变更摘要，写清影响面、验证步骤与回滚方式",
+        );
+
+        let thin = render_show(&store.read("short-smoke").expect("read"));
+        assert!(
+            thin.contains("描述 11 字（不到 12 字，模型难判断何时该用）"),
+            "{thin}"
+        );
+
+        let full = render_show(&store.read("release-notes").expect("read"));
+        assert!(full.contains("描述 32 字\n"), "{full}");
+        assert!(
+            !full.contains("模型难判断"),
+            "够长的那支不带注解，只有数字：{full}"
+        );
+
+        // `--json` 也带同一个字数（与 HTTP 同名字段），不在 CLI 里另数一遍。
+        let text = serde_json::to_string(&SkillDetailView {
+            summary: SkillView::of(&store.read("short-smoke").expect("read").summary),
+            frontmatter: Default::default(),
+            body: String::new(),
+        })
+        .expect("serialize");
+        assert!(text.contains("\"descriptionChars\":11"), "{text}");
+        assert!(text.contains("\"thinDescription\":true"), "{text}");
     }
 }

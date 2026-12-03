@@ -2991,6 +2991,18 @@ SHORT=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/tools/skill_write/call" \
   -H 'content-type: application/json' -d '{"arguments":{"name":"short-smoke","description":"一二三四五六七八九十一","body":"正文"}}')
 check "$(echo "$SHORT" | json 'd["display"]["thin_description"] is True')" "True" \
   "skill_write 11 字描述放行，display 里标 thin_description"
+# 0.88.0：字数是服务端算好的一等字段（与 thinDescription 同源），列表里跟着描述走。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills" | json 'next(i["descriptionChars"] for i in d["items"] if i["name"] == "thin-smoke")')" \
+  "2" "GET /api/skills 每项带 descriptionChars（空描述回落正文首行 → 2 字）"
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/chars-smoke" \
+  -H 'content-type: application/json' -d '{"description":"数一数字数","body":"正文"}' >/dev/null
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills" | json 'next(str(i["descriptionChars"]) + "/" + str(i["thinDescription"]) for i in d["items"] if i["name"] == "chars-smoke")')" \
+  "5/True" "写 5 字描述后 descriptionChars == 5，thinDescription 仍为 true"
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/chars-smoke" \
+  -H 'content-type: application/json' -d '{"description":"把一次发布整理成给人看的变更摘要，写清影响面与回滚方式","body":"正文"}' >/dev/null
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills" | json 'next(str(i["descriptionChars"]) + "/" + str(i["thinDescription"]) for i in d["items"] if i["name"] == "chars-smoke")')" \
+  "27/False" "改成 27 字后 descriptionChars == 27，且不再是 thin"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/chars-smoke" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/short-smoke" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/thin-smoke" >/dev/null
 
