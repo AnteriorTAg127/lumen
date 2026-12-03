@@ -58,9 +58,9 @@
 
 | 层 | 现状 |
 | --- | --- |
-| Rust 单元/集成 | `cargo test --workspace` **915 passed**（0.78.0） |
-| API 冒烟 | `scripts/smoke.sh` **541 项**，跑真实二进制（debug 或 release） |
-| 浏览器 e2e | `scripts/e2e-web.sh` **605 项 / 49 页**，headless Chromium 走 CDP |
+| Rust 单元/集成 | `cargo test --workspace` **936 passed**（0.79.0） |
+| API 冒烟 | `scripts/smoke.sh` **551 项**，跑真实二进制（debug 或 release） |
+| 浏览器 e2e | `scripts/e2e-web.sh` **636 项 / 51 页**，headless Chromium 走 CDP |
 | 未覆盖 | Windows 的**运行期**（独占锁、WAL、路径拼接）仍没有真机跑测——`scripts/verify-windows.ps1` 已写好六节 16 项，缺的只是一台机器；窄屏覆盖 `/plugins`、`/skills`（含候选分档）、`/models`、`/collab`、`/settings`、`/traces`、`/audit`、`/knowledge`（390×844），其余页面只按桌面宽度断言 |
 
 ## 七、插件日志与体检（0.59–0.60 新增能力的边界）
@@ -73,4 +73,5 @@
 | 聚合页与单插件卡各有一个搜索框 | **已补（0.61.0）**：单插件卡也接上了，两处同一套 250 ms 防抖 + 回车立即 + 清空；聚合页走 `api.aggregateLogs`，不再手拼 URL | 两处共用 `normalize_log_search`，截断 200 字符；URL 键故意分开（`?q=` 与 `?logSearch=`），因为插件详情页会把整个 query 带给别的 tab |
 | `doctor --watch` 只打变化 | 首轮整表；之后 `↑/↓/±`、新增 `+`、消失 `-`、无变化一行；`fail` 抬退出码但继续 | 头一两轮必有 `± 数据库`/`± 磁盘`：每轮开库触发 checkpoint，字节数真变了 |
 | `doctor --remote` 读的是「那个进程」的状态 | 锁的 pid、`plugins` 内存清单、自动升级快照都属于远端宿主 | 跨进程的写/修被 `--fix` 与 `--remote` 互斥挡住；诊断可远程读，修必须在本机 |
-| 没有推送通道 | `--watch` 只在终端打印，没有 webhook/桌面通知 | 要做得先定「谁是收件人」（单机 CLI 还是宿主进程），别先写一个只有自己用的 hook |
+| 没有推送通道 | **已补（0.64.0）**：`--webhook <URL>`（`--webhook-all` 连「没变化」也推），载荷 `{kind:"lumen.doctor",at,source,summary,changes,report}`，失败只 `eprintln!` 不改退出码；0.66.0 起还有 `--webhook-repeat N` 与 `--webhook-min-interval S` 去抖 | 没做的：桌面通知（收件人是人还是宿主进程还没定）、推送失败重试队列 |
+| 技能检索只有字面匹配 | **已补（0.79.0）**：倒排索引 + 指纹增量刷新，短查询 AND（「构建脚本」不命中「构建流程」）、长句 OR（提示词按话题挑 12 个）；`/skills/search` 与 `/skills/index` 暴露 `scanned/refreshed/partial` | 仍不做：分词、同义词、拼音、模糊匹配——中文这几件都要词表，不是加一个 `LIKE` 的事；`droppedDocs` 恒为 0（见 `skill_index.rs` 注释） |

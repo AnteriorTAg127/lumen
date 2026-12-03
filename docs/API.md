@@ -4225,6 +4225,8 @@ export interface NetworkProbe {
 | PUT | `/api/skills/{name}` | 新建或覆盖：`{description?, body, enabled?, allowedTools?}` |
 | PATCH | `/api/skills/{name}` | 只改启用位：`{enabled: bool}`，正文与其它 frontmatter 键原样保留 |
 | DELETE | `/api/skills/{name}` | 递归删目录 |
+| GET | `/api/skills/search?q=&limit=` | 按内容检索（倒排索引，见下「技能检索索引」）；`q` 必填 |
+| GET | `/api/skills/index` | 索引规模体检：`docs` / `tokens` / `postings` / 丢弃数 / 本次重读篇数 |
 
 ```ts
 interface SkillSummary {
@@ -4256,6 +4258,78 @@ curl -sS http://127.0.0.1:7787/api/skills | jq '.items[] | {name, enabled, bytes
 
 错误口径与其它接口一致：名字非法或正文超限 → 400（文案带实际大小与规则），
 技能不存在 → 404（`没有技能「x」`），坏了但能读的条目在列表里带 `warnings`。
+
+### 技能检索索引
+
+`skill_search` 工具与 HTTP 共用同一份进程内倒排索引（按技能库根目录缓存）：中文按
+「单字 + 相邻双字」切词、查询侧 AND、名字/说明命中加权。两条只读路由把它暴露给
+`/skills` 页与外部脚本：
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/skills/search?q=&limit=` | 按内容检索；`q` 必填，`limit` 缺省 10、夹到 1–50 |
+| GET | `/api/skills/index` | 索引规模：篇数 / 词表 / 倒排项 / 上限丢弃数 / 本次重读篇数 |
+
+```ts
+interface SkillSearchResponse {
+  query: string;     // 原样 trim 后的查询串
+  total: number;     // 命中的技能总数（不受 limit 影响）
+  scanned: number;   // 索引比对过的篇数（不是命中数）
+  refreshed: number; // 本次因 (name, bytes, updatedAt) 指纹变化而重读的篇数；0 = 全命中缓存
+  partial: boolean;  // total > hits.length
+  hits: Array<{
+    name: string;
+    description: string;
+    enabled: boolean;
+    score: number;   // 命中 token 分 + 稀有词/字段加权；只用于排序
+    lines: string[]; // 正文命中行（最多 3 条、每条截到 160 字符）；只在名字/说明命中的技能为空数组
+  }>;
+}
+
+interface SkillIndexStats {
+  docs: number;          // 已索引的技能篇数（单库上限 2000）
+  tokens: number;        // 词表大小（上限 10 万）
+  postings: number;      // 倒排项总数（上限 200 万）
+  droppedDocs: number;   // 因篇数上限而未收录的技能数（当前实现恒为 0，不单独计数）
+  droppedTokens: number; // 因词表/倒排项上限而未收录的 token 数
+  refreshed: number;     // 本次 refresh 重读的篇数（0 = 目录没变）
+}
+```
+
+`droppedDocs` 现在恒为 0：超过 2000 篇的技能直接不进索引，不额外记数；要判「有没有被截」看
+`docs == 2000`。`droppedTokens` 是会真实增长的——词表或倒排项撞上限时，新词/新 posting
+进不来，数量记在这里。
+
+参数与错误：
+
+- `q` 必填。缺失或 trim 后为空 → `400`（`code: bad_request`，文案「q 不能为空」）。
+  **没有「空 q 返回全部」**：不做检索就该用 `GET /api/skills`。
+- `limit` 缺省 `10`，`clamp(1, 50)`：`0 → 1`、`999 → 50`；不是整数 → `400`。
+- 排序：`score` 降序，同分按 name 升序。每个命中 token 计 1 分，稀有词（≤3 篇）计 2 分，
+  命中落在名字/说明里再 +3。中文查询「构建流程」不会命中「构建脚本」——AND 语义下
+  `建脚` 这个词不存在，整条查询 0 命中。
+- `GET /api/skills/index` 每次请求都先按指纹 `refresh` 再取 `stats`，所以数字是**当前**的：
+  进程刚起、或先改了磁盘上的 `SKILL.md` 再查，都能看到真实规模，不是上次搜索留下的快照。
+
+**为什么不套技能白名单**：会话 `meta.skills` 与预设的 `skills` 白名单是「这一轮给模型看什么」
+的提示词策略，不是检索边界。HTTP 没有会话上下文（页面搜索框、外部脚本都可能不带 session），
+所以这里**搜的是整个库**；命中里带 `enabled`，页面自己决定是否置灰。工具侧 `skill_search`
+才按当前会话的白名单过滤，所以同一条查询在两边的 `total` 可以不同——两边 `scanned`
+（索引比对过的篇数）则一致。
+
+**路由顺序**：`/api/skills/search` 与 `/api/skills/index` 必须注册在 `/api/skills/{name}` **之前**，
+否则 `search` / `index` 会被当成技能名吃掉（`GET /api/skills/search` 变成 `没有技能「search」` 的 404）。
+它们和 `/api/skills/drafts` 一样是静态段，新增同类子路径时插在同一位置。
+
+**刷新代价**：索引按 `(name, bytes, updatedAt)` 指纹判断，目录没变就纯查表——不做 fs watcher，
+不改文件就永远不重读正文。所以 `refreshed` 可以直接当成「这次请求读了几篇 `SKILL.md`」：
+0 表示全命中缓存，大于 0 表示刚有技能被新增/改动/删除（删除本身不计入重读篇数）。
+
+```bash
+curl -sS 'http://127.0.0.1:7787/api/skills/search?q=%E6%9E%84%E5%BB%BA%E6%B5%81%E7%A8%8B&limit=5' \
+  | jq '{query, total, scanned, refreshed, partial, hits: [.hits[] | {name, score, lines}]}'
+curl -sS http://127.0.0.1:7787/api/skills/index | jq '{docs, tokens, postings, refreshed}'
+```
 
 ### 候选技能（draft）
 

@@ -113,6 +113,41 @@ frontmatter 是扁平 `key: value`（与技能同风格，值统一加引号）�
 
 **路由顺序**：drafts 的静态子路径（`drafts` 本身、`drafts/purge`）必须注册在 `/api/skills/{name}` 与 `/api/skills/drafts/{name}` **之前**，否则 `{name}` 会把 `drafts` / `purge` 当成名字吃掉（axum 的 matchit 虽然优先静态段，但显式排序让这条约束在代码里可见）。以后再加静态子路径，插在同一位置。
 
+## 检索索引
+
+`skill_search`（工具）与 `GET /api/skills/search`（HTTP）共用同一份进程内倒排索引：按技能库根目录缓存一个 `SkillIndex`，中文按「单字 + 相邻双字」切词，查询侧 AND，正文只存命中行、不存全文。
+
+### 指纹刷新，而不是 fs watcher
+
+每次检索前先 `refresh`：扫一遍根目录拿 `(name, bytes, updated_at)`，与上次的指纹比对，**只有变了的技能才重读 `SKILL.md`**。技能库依旧「用任何编辑器改文件、放进目录就生效」——不用重启，也没有监听进程：
+
+- fs watcher 要处理事件合并、编辑器「写临时文件再 rename」、网络盘/容器挂载不投递事件、监听句柄泄漏。为几百篇的目录维护一条只在部分平台上可靠的事件管线，代价远大于收益；
+- 指纹刷新是**惰性**的：没人搜就一次盘都不读；有人搜也只读「变了的那几篇」。最坏情况（全变了）才退化成 O(n) 读盘，与没有索引时一样；
+- `bytes + mtime` 足以覆盖正常改动：内容变了，字节数或 mtime 至少变一个。两者都不变而内容变了，只可能是有人故意把 mtime 改回去——技能库不是对抗环境。
+
+`refreshed` 就是这次 `refresh` 真正重读的篇数：`0` = 全命中缓存（目录没变），大于 `0` = 库刚被改过。**删除不算重读**（被删的篇不再进索引，但不会去读它），所以删完技能后 `refreshed` 可能是 0，而 `docs` 已经变小。`GET /api/skills/index` 每次先 `refresh` 再报数，看到的是当前规模，不是上次搜索的快照。
+
+### 切词：中文单字 + 相邻双字，查询侧 AND
+
+- **索引侧**：拉丁文按整词（`deploy-check` → `deploy`、`check`）；CJK 按**每个字**和**相邻两字**都进词表（「构建流程」→ `构`、`建`、`流`、`程`、`构建`、`建流`、`流程`）。
+- **查询侧**：有双字/整词时丢掉单字，剩下的 token 必须**全部**命中（AND）。所以「构建流程」搜得到「先跑构建流程再发版」，搜不到「构建脚本」——`建脚` 这个词在库里根本不存在；也不会因为共享「构建」前缀就把无关技能带出来。
+- **打分**：每个命中 token 计 1 分，稀有词（≤ 3 篇）计 2 分，命中落在名字/说明里再 +3；同分按 name 升序。`lines` 取正文里包含**整个查询串**的行（最多 3 条、每条截到 160 字符），只在名字/说明命中的技能 `lines` 为空。
+- **为什么不用 jieba**：技能库没有那份词典，「构建」与「构建流程」的边界只能靠语料自己长出来。单字 + 双字是最小可用集：零依赖、零词典、专有名词也能用；召回略保守，靠 AND 压噪声。
+
+### 三个上限
+
+| 上限 | 值 | 超了怎么办 |
+| --- | --- | --- |
+| 技能篇数 | 2000 | 多出来的直接跳过；`droppedDocs` 目前恒为 0（不单独计数） |
+| 词表 | 10 万 | 新词不进表，计入 `droppedTokens`；已有词照常命中 |
+| 倒排项 | 200 万 | 同上：超出的 posting 不再追加 |
+
+上限是为了让「一次搜索」的内存与耗时有天花板：2000 篇 × 每篇数百 token 在几 MB 到几十 MB，进程内常驻可以接受。真撞上时先删技能、或把大段无关正文挪出 `SKILL.md`——索引只该装「做法」，不该装日志。
+
+### 两边看到的数字不一样
+
+工具侧 `skill_search` 先按**当前会话/预设的白名单**过滤命中，`total` 只数白名单内的，`partial` 据此判断「索引里还有更多，只是没取出来」；HTTP 没有会话上下文，**不套白名单**，搜的是整个库。两边的 `scanned`（索引比对过的篇数）一致，`total` 可以不同——这是有意的：白名单回答「这一轮给模型看什么」，不是「库里有什么」。
+
 ## 缓存友好
 
 技能清单**不进 system prompt**，而是每轮注入 `<runtime_state>`：
@@ -151,7 +186,7 @@ frontmatter 是扁平 `key: value`（与技能同风格，值统一加引号）�
 - 目前没有技能间的依赖/引用语法；需要组合时在正文里写「先读 `<name>`」。
 - 没有版本号与更新时间排序：`list` 只按 name 升序，`updated_at` 来自文件 mtime，仅作展示。
 - frontmatter 不支持嵌套结构（如 `allowed-tools:` 下的列表），多值统一写逗号分隔的字符串。
-- `skill_search` 是 **O(n) 读盘**：它逐个读活技能正文再匹配子串（有意不引正则/分词依赖），技能很多时比 `skill_list` 慢；要缩小范围优先用 `skill_list` 的 `query` 过滤 name/description。
+- `skill_search` 走倒排索引，但**不是模糊匹配**：中文只切单字与相邻双字、查询侧 AND，所以「关键字」这类同字不同词的近义词不命中；只想按名字/说明找技能时用 `skill_list` 的 `query`（子串过滤，大小写不敏感）。
 - 候选目录没有纳入「技能清单」的任何统计：`GET /api/skills` 的 `root` 只指向 `skills/`，候选要看 `/api/skills/drafts` 或 `skill_drafts`。
 ## 工具面
 
@@ -161,7 +196,7 @@ frontmatter 是扁平 `key: value`（与技能同风格，值统一加引号）�
 | --- | --- | --- | --- |
 | `skill_list` | `query`（可选，按 name/description 子串过滤，大小写不敏感）、`enabled_only`（可选，默认 false） | 是 | 否 |
 | `skill_read` | `name`（必填） | 是 | 否 |
-| `skill_search` | `query`（必填；在 name、description 与正文里做大小写不敏感子串匹配）、`limit`（可选，默认 10，上限 30） | 是 | 否 |
+| `skill_search` | `query`（必填；走倒排索引：中文单字+双字、AND 语义、名字/说明命中加权）、`limit`（可选，默认 10，上限 30） | 是 | 否 |
 | `skill_write` | `name`、`description`、`body`（必填）、`enabled`（可选，默认 true）、`allowed_tools`（可选，逗号分隔） | 否 | 否 |
 | `skill_delete` | `name`（必填）、`confirm`（必须显式 `true`） | 否 | 否 |
 | `skill_draft` | `name`、`description`、`body`（必填）、`sourceSession`（可选） | 否 | 否（只写候选目录，不碰技能库） |
@@ -173,7 +208,7 @@ frontmatter 是扁平 `key: value`（与技能同风格，值统一加引号）�
 - **`skill_read`**：先给摘要行（字节数、mtime、启用状态、warning），再列 frontmatter 键值，最后是正文；正文按 `truncate_chars(body, 8000)` 截断，截断时末尾标「（正文已截断，共 N 字符）」。名字不存在时 `not_found`，文案指向 `skill_list`。
 - **`skill_write`**：自己拼 frontmatter（`name` / `description` / `enabled` / 可选 `allowed-tools`）+ 空行 + 正文，交给 `SkillStore::save()` 原子落盘；`description` 会被压成一行，`allowed_tools` 的逗号（含中文逗号）统一成 `a, b`。名字非法、超过 256 KiB 等错误由 store 原样抛出，不再包装。
 - **`skill_delete`**：缺 `confirm: true` 时只回一句可读错误，不删任何东西；`confirm` 是为了让「删技能」在模型侧也是一次显式动作。
-- **`skill_search`**：每个命中技能输出 `name — description`（停用的追加 `（已停用）`），下面最多 3 条命中行（去掉行首空白、每行按字符截到 160），末行 `共 N 个命中（扫描 M 个技能）`，超 `limit` 时补「仅显示前 K 个」。`total` 是命中总数、`scanned` 是实际读过的技能数（白名单过滤之后）。工具描述里已写明它逐个读正文文件，是 O(n) 读盘。
+- **`skill_search`**：每个命中技能输出 `name — description`（停用的追加 `（已停用）`），下面最多 3 条命中行（去掉行首空白、每行按字符截到 160），末行 `共 N 个命中（扫描 M 个技能）`，超 `limit` 时补「仅显示前 K 个」。`total` 是**白名单内**的命中总数（索引命中先按白名单过滤，`partial` 据此判断）、`scanned` 是索引比对过的篇数（不是命中数，也不受白名单影响），`refreshed` 是本次因指纹变化重读的篇数（`0` = 目录没变）。结构化 `display` 里 `total` / `scanned` / `refreshed` / `partial` / `hits` 都有。
 - **`skill_draft`**：成功回「已存为候选技能 `X`，需要在 /skills 页（或 `POST /api/skills/drafts/{name}/promote`）由人采纳后才会进入清单。」；同名真技能存在时返回 `conflict`（`409`），文案指向 `skill_write`；白名单外的名字和其它读写工具一样 `400`。
 - **`skill_drafts`**：每行 `name — description（proposed-by，proposed-at）`，最多 50 行、按提议时间降序；没有候选时回「还没有候选技能（`<drafts root>`）」，不是错误。
 

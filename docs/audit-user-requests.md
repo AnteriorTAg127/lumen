@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.78.0-o55`，`cargo test --workspace` 915 passed、smoke 541 项、e2e 605 项（49 页），
+版本基线：`v0.79.0-p56`，`cargo test --workspace` 936 passed、smoke 551 项、e2e 636 项（51 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -859,3 +859,27 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 1. `skill_search` 的中文仍是字面匹配（没有同义词、没有拼音、没有分词）——真正的检索要等一个倒排索引，而技能库现在还在几百条量级。
 2. 批量清理只按「天数」，不按「提议者/来源会话」；想按谁提的清，得再加一个维度（存储侧只是多一个 where）。
 3. Windows 真机校验**脚本有了、机器还没有**——这一步只能由人插一台 Windows 跑 `.\scripts\verify-windows.ps1 -Exe .\lumen.exe`。
+
+## 五十一、0.79.0 的复核（技能检索索引：从「每轮读一遍盘」到倒排表）
+
+这一轮补的是 0.77.0 自己写下的第一条没解决项：`skill_search` 是子串扫描 + 每次 O(总字节) 读盘。技能库几百到几千篇时，每轮提示词组装都要把所有正文读一遍——这和 m05260 说的「内存/磁盘别弄炸」是同一类问题。
+
+**做了什么**
+
+- 新增 `crates/lumen-store/src/skill_index.rs`：切词（拉丁/数字整词 + CJK 单字与相邻双字）、倒排表、打分（字段命中 ×3、稀有词 ×2、长行折扣）、命中行截取（最多 3 行 × 160 字）。
+- 刷新靠**文件指纹**（`scan_skills` 自己扫目录取 `len + mtime`），只对新增/变化的篇 `store.read`——不走 `SkillStore::list()`，因为后者为了 description 会把每篇正文都读一遍，那「增量」就白做了。
+- 三种调用面共用同一份索引（`shared_index(root)`，按技能库根目录做键）：
+  - 工具 `skill_search`：短查询 AND 语义（「构建脚本」不命中「构建流程」），白名单在比对之后才过滤（`scanned` 是比对篇数，`total` 是白名单内命中）。
+  - 提示词：`render_skills(config, allowed, query)` 改成 `pick(...)`——按本轮最后一条用户消息相关度挑 12 个，缺的按名字补齐，多出来的给一行「还有 N 个，用 `skill_search` 搜」。**这是这轮最有感的一处**：技能多了以后，模型看到的是「和这轮有关的」，不再是字母序前 12 个。
+  - HTTP：`GET /api/skills/search?q=&limit=`（空 q 400、limit 夹 1–50）与 `GET /api/skills/index`（`docs/tokens/postings/droppedDocs/droppedTokens/refreshed`）。
+  - CLI：`lumen skill search` 走同一个索引，人读版会打「索引重读 N 篇」。
+- 前端：`/skills` 页头加检索面板（250 ms 防抖、回车立即、命中高亮、`[data-skill-index-stats]` 底栏），顺带修掉一个真 bug：切换技能时编辑器会先拿「新名字 + 上一条正文」挂载，右侧永远停在上一条。
+
+**数字**：`cargo test --workspace` **936 passed**（915 → +21）、release smoke **551/551**（+10：空 q 400、命中与字段、`/index` 六字段、改文件 `refreshed 0→1→0`、真机脚本补两项）、release e2e **636/636 @ 51 页**（+31：桌面检索组 17 + 窄屏 14）、openapi **241 ops / 196 paths**、clippy `-D warnings`（含 `--all-targets`）/fmt/tsc/build 全绿；release 47,881,784 B；7787 = 0.79.0。
+
+**这版没解决的**
+
+1. `droppedDocs` 恒为 0（超 2000 篇直接跳过、不计数）。字段照留，文档里照实写「判截断看 `docs == 2000`」，没把它写成一个会骗人的指标。
+2. `/api/skills/index` 每次都先 refresh 再取数，所以连续调用时 `refreshed` 会归 0——「数字必须是当前的」的必然结果，不是 bug。
+3. 中文仍没有分词、同义词、拼音：这一版只把「每轮读全部正文」换成了「整词/双字查表」。
+4. Windows 真机仍未跑（脚本已含检索与索引两项，机器还没有）。
