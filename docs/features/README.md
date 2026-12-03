@@ -198,7 +198,6 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M67 | 0.59.0 | `v0.59.0-v36` | 插件日志跨插件聚合页 `/logs`（四张级别计数卡、按插件 tally 吃时间窗与阈值而 levels 不吃、`(at,id)` 全序游标、未知插件不 404）、`lumen doctor --remote <url>`（读远端进程状态，与 `--fix` 互斥，四种失败文案） |
 | M68 | 0.60.0 | `v0.60.0-w37` | 插件日志按内容搜索（`%`/`_` 按字面、200 字符截断、`levels` 不吃搜索而 tally 吃）、`lumen doctor --watch` 只打变化（默认 30 秒、`--watch-count` 便于测试、与 `--json`/`--fix` 互斥） |
 | M69 | 0.61.0 | `v0.61.0-x38` | 单插件日志卡接上内容搜索（与聚合页同一套防抖/回车/清空，URL 键分开为 `?logSearch=`）；聚合页不再手拼 URL；`lumen doctor --watch` 加 `--only-changes` / `--fail-only`（只影响打印，不动退出码，首轮永远整表） |
-| M84 | 0.76.0 | `v0.76.0-m53` | 页面动作令牌落库（迁移 v15，重启后仍可确认）、release 栈帧折成 `lumen+0x…` 偏移 |
 | M70 | 0.62.0 | `v0.62.0-y39` | 插件日志**导出**（`GET /api/plugins/logs/export?format=csv\|json`：BOM + CRLF + RFC4180、上限 5000 行、截断只给 `x-lumen-truncated: 1`、不接 `beforeId`）、`/logs` 聚合页页头导出按钮；把单插件卡与聚合页的筛选控件抽成共用组件 `LogFilters.tsx`（类名与 `aria-label` 一个字没改，插件卡仍用 `aria-pressed`、聚合页仍用 `data-active`） |
 | M71 | 0.63.0 | `v0.63.0-z40` | 日志导出 CLI 对等（`lumen plugin logs-export [--format] [--out] [--limit] [--level] [--since] [--until] [--plugin] [--search]`：`--out -` 不补换行、截断提示只走 stderr、库不存在时不建库，退出码 0 成功 / 2 用法 / 1 运行）；单插件日志卡也加「导出 CSV/JSON」 |
 | M72 | 0.64.0 | `v0.64.0-a41` | `lumen doctor --webhook <URL>`（变化推 JSON，失败只 stderr 不改退出码、URL 打印脱敏）与 `--webhook-all`；导出可带「口径指纹」：HTTP 多 `x-lumen-meta-sha256`（口径 JSON 的哈希，不是 CSV 正文），CLI `--meta [path]` 写 `<导出>.meta.json` 并回读磁盘算 sha256 |
@@ -212,6 +211,10 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M80 | 0.72.0 | `v0.72.0-i49` | 插件日志补**会话**维（`session=` 透传到已存在的 `?2` 条件、会话不存在不 404、导出与 CLI `--session` 同步）；预设**可撤销**（`meta.presetUndo` 存 7 个字段 + `POST /api/sessions/{id}/preset/undo`，只回退一步、与 `after` 冲突 409 点名字段、孤儿人格不回收） |
 | M81 | 0.73.0 | `v0.73.0-j50` | doctor 补 `sessions.preset-missing` / `sessions.skill-missing` 两项引用完整性（1–4 warn、≥5 fail，`--fix` 只提示不自动改会话）；预设**使用计数**（迁移 v14 `use_count`/`last_used_at`，只有真正落库的套用才 +1；列表仍按名字排，「用过优先」只留在新建会话下拉） |
 | M82 | 0.74.0 | `v0.74.0-k51` | 预设导出可**连同技能打包**（`?withSkills=1` → `lumen-preset/2`，正文取 `SKILL.md` 原文，缺失名进 `skillsOmitted`；导入先落技能再建预设，`skillConflict` 三值、改名后白名单写回落地名、预设失败不回滚技能、白名单外条目计 `ignored`）；导出浮层可勾选；演示模式与后端同构 |
+| M83 | 0.76.0 | `v0.76.0-m53` | 页面动作令牌**落库**（迁移 v15 `page_action_tokens`，120 秒 TTL 跨重启仍可确认，裁决走 CAS；不存在 400 / 已裁决或过期 410）+ release 崩溃栈偏移（`/proc/self/maps` 折 `lumen+0x…`、附 `addr2line` 一行；抓栈改 `{:#}`，因为默认 `Display` 在 strip 后每帧只吐 `<unknown>`） |
+| M84 | 0.77.0 | `v0.77.0-n54` | **候选技能（draft）**：模型用 `skill_draft` 提、人才能采纳（页面或 `POST /api/skills/drafts/{name}/promote`），没有 promote 工具；宏观上把「自我管理」切成「模型能提、人能验收」两半；`skill_search` 与 `lumen skill` CLI 一并进 |
+| M85 | 0.78.0 | `v0.78.0-o55` | 候选按**多久没动**分档（`fresh`/`stale` 7 天/`sleeping` 30 天，按 `updatedAt` 而不是提议时间）+ 批量清理（先 dryRun 再确认，只由人触发）；`lumen skill drafts`；`scripts/verify-windows.ps1` 真机校验 16 项 |
+| M86 | 0.79.0 | `v0.79.0-p56` | 技能检索换成**倒排索引**（`crates/lumen-store/src/skill_index.rs`：CJK 单字+双字切词、`len+mtime` 指纹增量刷新、字段命中 ×3、稀有词 ×2）；工具短查询 AND、提示词按本轮话题挑 12 个；`GET /api/skills/search` 与 `/api/skills/index`；`/skills` 页检索面板 |
 
 ## 文档索引
 
@@ -232,6 +235,7 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | [plugin-trust-rotation.md](plugin-trust-rotation.md) | 当前/退役密钥三档与轮换步骤 |
 | [plugin-logs.md](plugin-logs.md) | 插件日志、崩溃栈、筛选与导出 |
 | [agent-presets.md](agent-presets.md) | 会话预设：把模型 / 人设 / 工具白名单存成一套，套到任意会话 |
+| [skills.md](skills.md) | 技能库格式（`SKILL.md`/frontmatter/名字规则）、会话与预设的技能白名单、候选技能（draft）与它的分档/清理、检索索引与三个上限 |
 | [plugin-management.md](plugin-management.md) | `/plugins` 页、运行时台账、备份与报告 |
 | [approval-ledger.md](approval-ledger.md) | 审批账本 v9、`/api/audit`、`/audit` 页、`lumen audit`、待确认收件箱 |
 | `lumen doctor`（无独立页，见 [API.md](../API.md) 的「体检（Doctor）」） | 十二项检查、`--fix` 三件安全动作 + 缺失技能清单、`--remote`、`--watch` 去抖、`--webhook` 推送 |
