@@ -1710,6 +1710,15 @@ export interface SkillUsageGap {
    * 两组在页面上分开列——同一个数字，处置完全不同（一个只要等，一个得看）。
    */
   kind: 'newcomer' | 'stale';
+  /**
+   * 这个技能的说明是不是短于 12 字（与 [`SkillSummary.thinDescription`] **同一把尺子**，
+   * 由后端 `SkillStore::list()` 一次算好，前端不再自己数一遍字数）。
+   *
+   * 它是同一个缺口数字的**已知原因**：说明只有四个字，模型没足够信息判断该不该用它，
+   * 漏读就不奇怪——所以复盘条给这类 chip 加一个「描述短」标记，而不是只报个数字。
+   * 技能库里查不到这个技能（只有台账、没有目录）时为 `false`：不知道 ≠ 描述有问题。
+   */
+  thinDescription: boolean;
 }
 /**
  * 台账合计：`skills` 是窗口内出现过的技能篇数（`items.length`），
@@ -1720,6 +1729,13 @@ export interface SkillUsageTotals {
   picked: number; searched: number; read: number; skills: number; gaps: number;
   /** gap 里「窗口内首次被看见」的个数；`gaps - newcomers` 就是「一直被跳过」的个数。 */
   newcomers: number;
+  /**
+   * gap 里描述太短的条数：**全量**（和 `gaps` 一样在 20 条截断之前算）。
+   *
+   * 它是「有多少缺口本来靠改一句话就能少一半」的分母；数组里的 `thinDescription`
+   * 只回答「先看哪几颗 chip」，两者口径不同，别拿数组里的薄条数当这个数用。
+   */
+  thinGaps: number;
 }
 /**
  * `GET /api/skills/usage?days=7` 的返回。

@@ -175,7 +175,9 @@ let presetRows: AgentPreset[] = [
  *
  * `thinDescription` 是**手写的演示值**，不改判据：真判据（`description` trim 后 < 12 字符）
  * 只在后端算，这里直接给布尔，免得 mock 里出现第二套「几个字算短」的口径。
- * `quick-note` 就是那条「已存在但描述太短」的演示条目，其余是 false。
+ * 手写的布尔必须和同一行的 `description` 自洽（演示里看得见那行字），所以两条薄技能
+ * （`doc-draft` 的「起草文档」、`quick-note` 的「随手记」）说明都只有四个字：
+ * 这也正是复盘条上「描述短」标记要解释的那类条目。
  */
 type MockSkillRow = SkillSummary & { content: string };
 let skillRows: MockSkillRow[] = [
@@ -186,9 +188,12 @@ let skillRows: MockSkillRow[] = [
     content: '按严重程度挑代码问题：先给结论，再按 P0/P1/P2 列出问题，每条都给出可执行的修改建议。',
   },
   {
-    name: 'doc-draft', description: '起草与润色文档，先给结构再给正文。', enabled: true, bytes: 512,
+    // 演示「被挑中却没读过 + 描述太短」：四个字的说明，模型看不出该不该用它 —— 于是它
+    // 进了复盘名单（`kind` 还是 newcomer，见下面的 `MOCK_USAGE_NEWCOMER_HINTS`）。
+    // 说明必须和 `thinDescription: true` 自洽（演示里这行字是给人看得见的）。
+    name: 'doc-draft', description: '起草文档', enabled: true, bytes: 512,
     updatedAt: date(), path: '/mock/skills/doc-draft/SKILL.md', warnings: [],
-    thinDescription: false,
+    thinDescription: true,
     content: '起草文档：先列三级结构，再逐节写正文；润色时保留原意，只改措辞与顺序。',
   },
   {
@@ -385,10 +390,11 @@ function mockSkillIndexStats(): SkillIndexStats {
 /**
  * 演示台账的「从没被用上」规则：名字升序后每三条跳过一条。
  *
- * 演示里只有两条种子技能（`code-review` / `doc-draft`），所以两条都会进台账——
- * 跳过规则留到演示里有人采纳草稿、技能变成三条时才生效。
- * 若仍按「每隔一条」跳，`doc-draft` 就永远进不了 items，复盘条只剩一条 gap，
- * 「新来的 / 一直被跳过」这两组分不出来。
+ * 演示里有三条种子技能（`code-review` / `doc-draft` / `quick-note`），升序第三条
+ * （`quick-note`）因此不进台账——它就是「存在但没被用上」的演示条目；其余两条进 items，
+ * 一条 newcomer（`doc-draft`）、一条 stale（`code-review`），复盘条两组都分得出来。
+ * 注意：跳过的条目也不进复盘名单，所以「描述短」（`quick-note`）与
+ * 「描述短 + 被冷落」（`doc-draft`）在演示里是两回事，`totals.thinGaps` 只数后者。
  */
 const MOCK_USAGE_UNUSED_EVERY = 3;
 /** 演示台账的「冷落」规则：用过的技能里每三条挑一条记成「一次都没读过」，保证复盘条不是空态。 */
@@ -410,12 +416,15 @@ const MOCK_USAGE_GAPS_MAX = 20;
  *
  * 与后端同构的几点：没被用过的技能**不出现在 items 里**；`totals` 是 items 的求和
  * （`skills` 即用过的那几条）；`unread = max(picked - read, 0)` 是派生列；
- * `gaps` 由同一批 items 现算（过滤 `unread > 0` → 按 `gap` 降序、同分名字升序 → 截 20），
- * `totals.gaps` / `totals.newcomers` 数的是截断前的全量，和 `crates/lumen-store/src/skill_usage.rs` 的
- * `gaps_from` 逐条对齐。计数由技能名的散列推导，所以同一个技能每次回放的数字稳定，只是随 `days` 略增。
+ * `gaps` 由同一批 items 现算（过滤 `unread > 0` → 按 `gap` 降序、同分薄的在前、再按名字升序 → 截 20），
+ * `totals.gaps` / `totals.newcomers` / `totals.thinGaps` 数的是截断前的全量，和
+ * `crates/lumen-store/src/skill_usage.rs` 的 `gaps_from` 逐条对齐。计数由技能名的散列推导，
+ * 所以同一个技能每次回放的数字稳定，只是随 `days` 略增。
  *
  * `kind` 与后端同一判据：`firstSeenAt` 落在窗口内 → `newcomer`（还没轮到），否则 `stale`（一直被跳过）。
  * 演示里至少有一条 newcomer（名字带 `draft`/`new` 的那条），所以复盘条两组都非空。
+ * `thinDescription` 不在这里重算判据：直接从技能种子上手写的布尔搬过来（同一把尺子在后端），
+ * 所以 `doc-draft`（「起草文档」，四个字）既是 newcomer gap，也带「描述短」标记。
  */
 function mockSkillUsage(days = 7): SkillUsageSummary {
   if (!Number.isInteger(days) || days < 1 || days > 365) {
@@ -459,13 +468,20 @@ function mockSkillUsage(days = 7): SkillUsageSummary {
     || left.skill.localeCompare(right.skill));
   // 复盘：和主表同一批行，先记住全量再截断——`totals.gaps` 回答「有几个」，数组回答「先看哪几个」。
   // `kind` 与后端同一个判据：首次被看见落在窗口内（含从没登记过、`firstSeenAt` 为空）→ newcomer。
+  // `thinDescription` 也不在这里算判据：照抄技能种子上那个手写的布尔（判据在后端），
+  // 台账里有、技能库里没有的名字按 `false`（「不知道」不等于「描述有问题」）。
+  const thinNames = new Set(skillRows.filter(row => row.thinDescription === true).map(row => row.name));
   const allGaps = items
     .filter(item => item.unread > 0)
     .map(item => ({
       skill: item.skill, picked: item.picked, read: item.read, gap: item.unread,
       kind: (item.firstSeenAt && Date.parse(item.firstSeenAt) >= sinceMs ? 'newcomer' : 'stale') as 'newcomer' | 'stale',
+      thinDescription: thinNames.has(item.skill),
     }))
-    .sort((left, right) => right.gap - left.gap || left.skill.localeCompare(right.skill));
+    // 排序与后端 `gaps_from` 一致：`gap` 降序 → 同分描述薄的在前 → 名字升序。
+    .sort((left, right) => right.gap - left.gap
+      || Number(right.thinDescription) - Number(left.thinDescription)
+      || left.skill.localeCompare(right.skill));
   const gaps = allGaps.slice(0, MOCK_USAGE_GAPS_MAX);
   const sum = items.reduce(
     (acc, item) => ({
@@ -480,6 +496,8 @@ function mockSkillUsage(days = 7): SkillUsageSummary {
     ...sum,
     gaps: allGaps.length,
     newcomers: allGaps.filter(gap => gap.kind === 'newcomer').length,
+    // 与 `totals.gaps` 同口径：截断前的全量（数组里的薄条数只回答「先看哪几颗」）。
+    thinGaps: allGaps.filter(gap => gap.thinDescription).length,
   };
   return clone({ days, since, items, gaps, totals });
 }

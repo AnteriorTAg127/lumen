@@ -24,11 +24,23 @@ const REVIEW_GROUP_MAX = 3;
  *
  * 为什么 `gap` 只放在 chip 上、不放进标题：标题里已经有整组的全量个数
  * （`totals.newcomers` / `totals.gaps - totals.newcomers`），名字只是「先看哪几个」。
+ *
+ * 描述太短（后端 `thinDescription`）的那几条：文案不改（`name(gap)` 仍是 chip 的身份，
+ * e2e 与「左栏同一技能」的对照都靠它），只在后面挂一个小后缀。后缀是「已知原因」，
+ * 不是第二条统计：个数就藏在组标题右侧那句提示里，chip 上不再重复数字。
  */
 function reviewChip(gap: SkillUsageGap, onPick: (name: string) => void): JSX.Element {
+  const thin = gap.thinDescription === true;
   return <button key={gap.skill} type="button" className="skill-review-chip"
-    data-skill-gap={gap.skill} title={`挑中 ${gap.picked} · 读 ${gap.read}`} onClick={() => onPick(gap.skill)}>
+    data-skill-gap={gap.skill}
+    // 只有薄的才有这个属性：e2e 用它数「渲染出来的薄 chip」，没有属性的就是普通的。
+    data-skill-gap-thin={thin ? '1' : undefined}
+    title={thin
+      ? `挑中 ${gap.picked} · 读 ${gap.read} · 描述太短，改一句话可能就有人读了`
+      : `挑中 ${gap.picked} · 读 ${gap.read}`}
+    onClick={() => onPick(gap.skill)}>
     {gap.skill}({gap.gap})
+    {thin && <span className="skill-review-thin-mark">描述短</span>}
   </button>;
 }
 
@@ -221,6 +233,14 @@ export function SkillsPage(): JSX.Element {
   const gapList = usage?.gaps ?? [];
   const newcomerGaps = gapList.filter(gap => gap.kind === 'newcomer');
   const staleGaps = gapList.filter(gap => gap.kind !== 'newcomer');
+  // 真正渲染出来的那几颗（每组前三个）：组标题右侧的「N 条描述短」数的是**这一批**，
+  // 不是全量（`totals.thinGaps`）——标题里的条数必须和底下看得见的 chips 对得上，
+  // 否则会出现「写着 3 条描述短、组里一颗标记都没有」的错位。
+  const shownNewcomers = newcomerGaps.slice(0, REVIEW_GROUP_MAX);
+  const shownStale = staleGaps.slice(0, REVIEW_GROUP_MAX);
+  const thinShown = (list: SkillUsageGap[]): number => list.filter(gap => gap.thinDescription === true).length;
+  const thinNewcomers = thinShown(shownNewcomers);
+  const thinStale = thinShown(shownStale);
   // 标题里的个数取 totals（不受 gaps 20 条上限影响）：`newcomers` 是 newcomer 全量，
   // stale 的全量 = gaps - newcomers。旧后端这两个字段缺失时按 0 / 全部 stale 处理。
   const newcomerTotal = usage?.totals.newcomers ?? 0;
@@ -252,15 +272,24 @@ export function SkillsPage(): JSX.Element {
       {usage && usage.gaps.length > 0 && <div className="skill-review" data-skill-review data-skill-gaps={usage.totals.gaps}>
         <span className="skill-review-lead">最近 {usage.days} 天：{usage.totals.gaps} 个技能被挑中却没读过</span>
         {newcomerGaps.length > 0 && <div className="skill-review-group" data-skill-gap-group="newcomer">
-          <span className="skill-review-group-title">新来的 {newcomerTotal} 个（还没轮到）</span>
+          <span className="skill-review-group-title">
+            新来的 {newcomerTotal} 个（还没轮到）
+            {/* 提示贴在标题右侧、只在该组这一批里真有薄条时才出现：数的是下面看得见的
+                `thinNewcomers`（渲染条数），不是全量 `totals.thinGaps` —— 标题数字必须和
+                chips 对得上，否则「写着 3 条描述短、组里一颗标记都没有」就成了假线索。 */}
+            {thinNewcomers > 0 && <span className="skill-review-thin-hint">{thinNewcomers} 条描述短</span>}
+          </span>
           <span className="skill-review-gaps">
-            {newcomerGaps.slice(0, REVIEW_GROUP_MAX).map(gap => reviewChip(gap, select))}
+            {shownNewcomers.map(gap => reviewChip(gap, select))}
           </span>
         </div>}
         {staleGaps.length > 0 && <div className="skill-review-group" data-skill-gap-group="stale">
-          <span className="skill-review-group-title">一直被跳过的 {staleTotal} 个</span>
+          <span className="skill-review-group-title">
+            一直被跳过的 {staleTotal} 个
+            {thinStale > 0 && <span className="skill-review-thin-hint">{thinStale} 条描述短</span>}
+          </span>
           <span className="skill-review-gaps">
-            {staleGaps.slice(0, REVIEW_GROUP_MAX).map(gap => reviewChip(gap, select))}
+            {shownStale.map(gap => reviewChip(gap, select))}
           </span>
         </div>}
       </div>}

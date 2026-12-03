@@ -2514,6 +2514,27 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         add('台账小字右边界不越出视口', rect.right <= window.innerWidth + 2,
           'right=' + Math.round(rect.right) + ' · innerWidth=' + window.innerWidth);
       } else add('台账小字右边界不越出视口', false, '没有 .skills-item-usage');
+      // 「描述短」标记是 nowrap 的（四个字不许被拆散），所以窄屏下只能靠 chip 换行让位。
+      // 这里量两件事：薄 chip 自己不出视口；标记不出自己那颗 chip 的右边界（没撑破圆角）。
+      // 播种技能 e2e-demo 的说明只有 E2E 演示技能 8 个字 → 真实例里一定有薄 chip，所以要求 >0。
+      const thinChips = [...document.querySelectorAll('[data-skill-gap-thin="1"]')];
+      const marks = [...document.querySelectorAll('.skill-review-thin-mark')];
+      const chipRects = thinChips.map(node => node.getBoundingClientRect());
+      const spill = marks.filter(node => {
+        const mark = node.getBoundingClientRect();
+        const chip = node.closest('[data-skill-gap-thin="1"]');
+        return !chip || mark.right > chip.getBoundingClientRect().right + 1;
+      });
+      add('「描述短」标记不导致横向溢出（薄 chip 不越视口、标记不撑出 chip）',
+        thinChips.length > 0 && marks.length === thinChips.length
+        && chipRects.every(rect => rect.left >= -2 && rect.right <= window.innerWidth + 2)
+        && spill.length === 0
+        && document.documentElement.scrollWidth <= window.innerWidth + 2,
+        '薄 chip ' + thinChips.length + ' 个 · 标记 ' + marks.length + ' 个 · 越界 '
+        + spill.length + ' 个 · scrollWidth=' + document.documentElement.scrollWidth
+        + ' · innerWidth=' + window.innerWidth + (chipRects.length
+          ? ' · ' + chipRects.map(rect => '[' + Math.round(rect.left) + '→' + Math.round(rect.right) + ']').join(' ')
+          : ''));
       return { checks };
     })()`,
     after: async ({ seed }) => {
@@ -2555,18 +2576,32 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const total = body.totals && typeof body.totals.gaps === 'number' ? body.totals.gaps : null;
       // 分组靠 totals.newcomers：旧后端（0.81.0）没有这个字段时这里是 null，下面会如实报缺，不静默跳过。
       const newcomers = body.totals && typeof body.totals.newcomers === 'number' ? body.totals.newcomers : null;
-      add('gaps 是数组、totals.gaps / totals.newcomers 都是数字',
-        !!gaps && typeof total === 'number' && typeof newcomers === 'number',
+      // 「描述短」是 0.84.0 的字段：gaps[].thinDescription + totals.thinGaps（全量、截断前）。
+      // 旧后端没有它们时这里是 null / undefined，下面的断言会如实报红，不静默跳过。
+      const thinTotal = body.totals && typeof body.totals.thinGaps === 'number' ? body.totals.thinGaps : null;
+      add('gaps 是数组、totals.gaps / totals.newcomers / totals.thinGaps 都是数字',
+        !!gaps && typeof total === 'number' && typeof newcomers === 'number' && typeof thinTotal === 'number',
         'gaps=' + (gaps ? gaps.length + ' 条' : typeof body.gaps)
-        + ' · totals.gaps=' + String(total) + ' · totals.newcomers=' + String(newcomers));
+        + ' · totals.gaps=' + String(total) + ' · totals.newcomers=' + String(newcomers)
+        + ' · totals.thinGaps=' + String(thinTotal));
+      add('gaps[].thinDescription 每条都是布尔（旧后端为 undefined）',
+        !!gaps && gaps.every(item => typeof item.thinDescription === 'boolean'),
+        gaps ? gaps.map(item => item.skill + '=' + String(item.thinDescription)).join(' · ') || '（gaps 为空）'
+          : String(body.gaps));
       if (!gaps || typeof total !== 'number' || typeof newcomers !== 'number') return { checks };
       add('gaps 只含 gap>0 的行、条数 = min(totals.gaps, 20)、按 gap 降序同分名字升序',
         gaps.length === Math.min(total, 20)
         && gaps.every(item => item.gap === item.picked - item.read && item.gap > 0)
+        // 0.84.0 起同分时「描述短」的排在前面（后端 gaps_from），再按名字升序——这里同步这条口径，
+        // 不然一旦出现同分，旧断言会把正确排序判成失败。
         && gaps.every((item, index) => index === 0
           || gaps[index - 1].gap > item.gap
-          || (gaps[index - 1].gap === item.gap && gaps[index - 1].skill < item.skill)),
-        'gaps=' + gaps.map(item => item.skill + '(' + item.gap + ')').join(' · '));
+          || (gaps[index - 1].gap === item.gap && Number(gaps[index - 1].thinDescription === true)
+            > Number(item.thinDescription === true))
+          || (gaps[index - 1].gap === item.gap
+            && Number(gaps[index - 1].thinDescription === true) === Number(item.thinDescription === true)
+            && gaps[index - 1].skill < item.skill)),
+        'gaps=' + gaps.map(item => item.skill + '(' + item.gap + (item.thinDescription === true ? ',薄' : '') + ')').join(' · '));
       // 分组判据只有两个值：多出第三个值说明后端口径漂了，页面会把它当 stale 兜底。
       add('gaps[].kind 只出现 newcomer / stale 两个值',
         gaps.every(item => item.kind === 'newcomer' || item.kind === 'stale'),
@@ -2599,21 +2634,37 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const seenNew = gaps.filter(item => item.kind === 'newcomer');
       const seenStale = gaps.filter(item => item.kind !== 'newcomer');
       const staleTotal = total - newcomers;
-      const wantNew = seenNew.slice(0, 3).map(item => item.skill + '(' + item.gap + ')');
-      const wantStale = seenStale.slice(0, 3).map(item => item.skill + '(' + item.gap + ')');
+      // chip 文案 = name(gap)，描述短的再挂一个「描述短」后缀（同一个 chip，不是第二颗）。
+      // 后缀前面不加空格（JSX 换行被吃掉），clean() 也只压空白，所以期望值就是紧跟着拼接。
+      const chipText = item => item.skill + '(' + item.gap + ')' + (item.thinDescription === true ? '描述短' : '');
+      const wantNew = seenNew.slice(0, 3).map(chipText);
+      const wantStale = seenStale.slice(0, 3).map(chipText);
+      // 「渲染出来的薄条数」= 每组前 3 条里的薄条数之和（页面就是这么 slice 的）。
+      // 这是**看得见**的口径，和 totals.thinGaps（截断前全量）是两回事——组标题的提示用这个数。
+      const thinShown = list => list.slice(0, 3).filter(item => item.thinDescription === true).length;
+      const wantThinNew = seenNew.length ? thinShown(seenNew) : 0;
+      const wantThinStale = seenStale.length ? thinShown(seenStale) : 0;
+      const wantThinChips = wantThinNew + wantThinStale;
+      // 组标题右侧那句提示的期望文案（标题本体 + 空格 + 「N 条描述短」；用 trim 兜空白差异）。
+      const titleExpect = (base, thinCount) => ({ base, hint: thinCount ? thinCount + ' 条描述短' : '' });
+      const titleMatches = (text, base, thinCount) => text === base
+        ? thinCount === 0
+        : (text.startsWith(base) && text.slice(base.length).trim() === thinCount + ' 条描述短');
 
       // 新来的：标题里的个数是全量（totals.newcomers），chips 只取前三个。
       // 期望 chip 数 = min(newcomers, 3)，再被名单长度兜一次（20 条截断可能把 newcomer 挡在半路）。
       if (newcomers > 0) {
         const chips = chipsOf('newcomer');
         const want = Math.min(newcomers, 3, seenNew.length);
+        const wantTitle = '新来的 ' + newcomers + ' 个（还没轮到）';
         add('totals.newcomers>0：「新来的 N 个（还没轮到）」组在、chip 数 = min(newcomers,3)、形如 name(gap)',
           !!groupOf('newcomer')
-          && titleOf('newcomer') === '新来的 ' + newcomers + ' 个（还没轮到）'
+          && titleMatches(titleOf('newcomer'), wantTitle, wantThinNew)
           && chips.length === want
           && textOf(chips) === wantNew.join(' · '),
           '组=' + (groupOf('newcomer') ? '有' : '无') + ' · 标题=' + JSON.stringify(titleOf('newcomer'))
-          + ' · chips=' + (textOf(chips) || '无') + ' · 期望 ' + want + ' 个（newcomers='
+          + '（期望 ' + JSON.stringify(titleExpect(wantTitle, wantThinNew))
+          + '）· chips=' + (textOf(chips) || '无') + ' · 期望 ' + want + ' 个（newcomers='
           + newcomers + ' / 名单里 ' + seenNew.length + ' 条）');
       } else {
         add('totals.newcomers==0：「新来的」组不渲染（空组不留壳）', !groupOf('newcomer'),
@@ -2625,13 +2676,15 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       if (staleTotal > 0 && seenStale.length > 0) {
         const chips = chipsOf('stale');
         const want = Math.min(staleTotal, 3, seenStale.length);
+        const wantTitle = '一直被跳过的 ' + staleTotal + ' 个';
         add('stale 全量>0：「一直被跳过的 M 个」组在、chip 数 = min(M,3)、形如 name(gap)',
           !!groupOf('stale')
-          && titleOf('stale') === '一直被跳过的 ' + staleTotal + ' 个'
+          && titleMatches(titleOf('stale'), wantTitle, wantThinStale)
           && chips.length === want
           && textOf(chips) === wantStale.join(' · '),
           '组=' + (groupOf('stale') ? '有' : '无') + ' · 标题=' + JSON.stringify(titleOf('stale'))
-          + ' · chips=' + (textOf(chips) || '无') + ' · 期望 ' + want + ' 个（M='
+          + '（期望 ' + JSON.stringify(titleExpect(wantTitle, wantThinStale))
+          + '）· chips=' + (textOf(chips) || '无') + ' · 期望 ' + want + ' 个（M='
           + staleTotal + ' / 名单里 ' + seenStale.length + ' 条）');
       } else {
         add('stale 全量为 0（或被 20 条截断挡光）：「一直被跳过的」组不渲染', !groupOf('stale'),
@@ -2639,7 +2692,53 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
             : '没有该组（M=' + staleTotal + ' / 名单里 ' + seenStale.length + ' 条）');
       }
 
+      // 「描述短」标记：数的是 DOM，期望值是「每组前 3 条里的薄条数之和」——
+      // 不是 totals.thinGaps（全量）：被 20 条截断、或每组只渲染 3 条，都能让两者不等。
+      // e2e-demo（说明只有 E2E 演示技能 8 个字）在真实例里天然是薄 gap，所以这里不为 0。
+      // 先取全部 chip 再分「薄的 / 普通的」：下面三条断言共用同一批节点（顺序取文档序）。
       const allChips = [...review.querySelectorAll('[data-skill-gap]')];
+      const thinChips = [...review.querySelectorAll('[data-skill-gap-thin="1"]')];
+      const wantThinNames = [...seenNew.slice(0, 3), ...seenStale.slice(0, 3)]
+        .filter(item => item.thinDescription === true).map(item => item.skill).sort();
+      add('带 data-skill-gap-thin="1" 的 chip 数 = 每组前 3 条里的薄条数之和（min(该组薄数,3) 口径）',
+        thinChips.length === wantThinChips
+        && thinChips.map(chip => chip.getAttribute('data-skill-gap')).sort().join('|') === wantThinNames.join('|'),
+        '标记 chip=' + thinChips.length + ' 个' + (thinChips.length ? '（' + textOf(thinChips) + '）' : '')
+        + ' · 期望 ' + wantThinChips + ' 个（新来的 ' + wantThinNew + ' / 一直被跳过的 ' + wantThinStale
+        + ' · totals.thinGaps=' + String(thinTotal) + ' 是全量，不参与这条）');
+      add('带标记的 chip 文本里都含「描述短」（属性与文案成对，不是只有属性）',
+        thinChips.length === wantThinChips && thinChips.every(chip => clean(chip).includes('描述短')),
+        thinChips.length ? thinChips.map(chip => clean(chip)).join(' · ') : '没有带标记的 chip');
+      // 只有薄的才有这个属性：普通 chip 上不许出现（属性是解释的入口，不是装饰）。
+      const plainChips = [...review.querySelectorAll('[data-skill-gap]:not([data-skill-gap-thin])')];
+      add('普通 chip 没有 data-skill-gap-thin 属性（只有薄的才带）',
+        plainChips.every(chip => !chip.hasAttribute('data-skill-gap-thin'))
+        && plainChips.length + thinChips.length === allChips.length,
+        '普通 ' + plainChips.length + ' 个 · 薄 ' + thinChips.length + ' 个 · 合计 ' + allChips.length);
+      // 组标题右侧的提示：只在有薄条的那一组出现，数字 = 该组渲染出来的薄条数。
+      const hintOf = kind => {
+        const group = groupOf(kind);
+        const hint = group ? group.querySelector('.skill-review-thin-hint') : null;
+        return { node: !!hint, text: clean(hint) };
+      };
+      const newHint = hintOf('newcomer');
+      const staleHint = hintOf('stale');
+      if (thinTotal > 0) {
+        add('totals.thinGaps>0：至少一个组标题右侧带「N 条描述短」（且每组数字 = 该组渲染条数）',
+          (!!groupOf('newcomer') && newHint.node === (wantThinNew > 0)) 
+          && (!groupOf('newcomer') || newHint.text === (wantThinNew ? wantThinNew + ' 条描述短' : ''))
+          && (!groupOf('stale') || staleHint.node === (wantThinStale > 0))
+          && (!groupOf('stale') || staleHint.text === (wantThinStale ? wantThinStale + ' 条描述短' : ''))
+          && (newHint.node || staleHint.node),
+          '新来的提示=' + JSON.stringify(newHint.text) + '（期望 ' + wantThinNew + '） · 一直被跳过的提示='
+          + JSON.stringify(staleHint.text) + '（期望 ' + wantThinStale + '） · totals.thinGaps=' + String(thinTotal));
+      } else {
+        add('totals.thinGaps==0：整页没有 .skill-review-thin-hint（也没有薄 chip）',
+          !review.querySelector('.skill-review-thin-hint') && thinChips.length === 0,
+          '提示 ' + review.querySelectorAll('.skill-review-thin-hint').length + ' 个 · 薄 chip '
+          + thinChips.length + ' 个');
+      }
+
       add('两组 chip 合计 ≤ 6（每组最多 3 个）', allChips.length <= 6,
         'chips=' + allChips.length + ' · ' + (textOf(allChips) || '无'));
       // 位置：复盘条在页头之下、技能列表之上（同一批节点按文档序取第一个）。
