@@ -3,8 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -1952,34 +1951,13 @@ struct PageActionConfirmBody {
     approve: Option<bool>,
 }
 
-/// 待确认动作的存活时间与内存上限。令牌只存在内存里：进程重启后未确认的动作自然作废。
+/// 待确认动作的存活时间与容量上限。
+///
+/// 令牌本身存在 `page_action_tokens` 表里（`crates/lumen-store/src/page_actions.rs`），
+/// 进程重启后 120 秒窗口内仍然可以确认；这里的常量只负责「算出 expires_at」与「判容量」。
 const PAGE_APPROVAL_TTL_SECS: u64 = 120;
-const PAGE_APPROVAL_TTL: Duration = Duration::from_secs(PAGE_APPROVAL_TTL_SECS);
 const PAGE_APPROVAL_TTL_MS: u64 = PAGE_APPROVAL_TTL_SECS * 1_000;
 const PAGE_APPROVAL_MAX: usize = 50;
-
-/// 已发出去、等宿主界面确认的一次页面动作。
-struct PendingPageAction {
-    plugin: String,
-    page: String,
-    tool: String,
-    args: Value,
-    session: Option<String>,
-    created: Instant,
-    /// 集成测试用的过期标记；生产路径永远为 `false`。
-    expired: bool,
-}
-
-fn pending_page_actions() -> &'static Mutex<HashMap<String, PendingPageAction>> {
-    static PENDING: OnceLock<Mutex<HashMap<String, PendingPageAction>>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn lock_pending() -> std::sync::MutexGuard<'static, HashMap<String, PendingPageAction>> {
-    pending_page_actions()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 /// 页面动作一次性令牌的 id 前缀（`ids::prefixed("pa")` → `pa_<uuid>`）。
 pub(crate) const PAGE_ACTION_PREFIX: &str = "pa_";
@@ -1989,94 +1967,70 @@ pub(crate) fn is_page_action_id(approval_id: &str) -> bool {
     approval_id.starts_with(PAGE_ACTION_PREFIX)
 }
 
-/// 已经被**统一 resolve 端点**吃掉的令牌（值是一次性用的时刻）。
-///
-/// 只为了区分两种「令牌不在了」：没发过（旧 confirm 回 400，本仓既有测试钉着）与
-/// 「统一端点已经裁决过了」（旧 confirm 回 410，与契约一致）。
-const RESOLVED_MARK_TTL: Duration = Duration::from_secs(300);
-const RESOLVED_MARK_MAX: usize = 256;
-
-fn resolved_marks() -> &'static Mutex<HashMap<String, Instant>> {
-    static MARKS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-    MARKS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// 记一笔「这个令牌已被统一端点用掉」，顺手清掉过老的标记。
-pub(crate) fn mark_resolved(approval_id: &str) {
-    let now = Instant::now();
-    let mut marks = resolved_marks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    marks.retain(|_, at| now.saturating_duration_since(*at) < RESOLVED_MARK_TTL);
-    if marks.len() >= RESOLVED_MARK_MAX {
-        marks.clear();
-    }
-    marks.insert(approval_id.to_string(), now);
-}
-
-/// 取走（并消费）一条标记：同一次「已裁决」只报一次 410。
-pub(crate) fn take_resolved_mark(approval_id: &str) -> bool {
-    let now = Instant::now();
-    let mut marks = resolved_marks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    marks.retain(|_, at| now.saturating_duration_since(*at) < RESOLVED_MARK_TTL);
-    marks.remove(approval_id).is_some()
-}
-
 /// 待确认页面动作的只读快照，给宿主账本（`GET /api/plugins/page-actions/pending`）
 /// 与统一收件箱（`GET /api/approvals/inbox`）共用。
 ///
-/// 每项都算好 `remainingMs`（过期项为 0）以及 `createdAt` / `expiresAt`（按 `created`
-/// 反推的墙钟时间）；按 `created` 升序，最老的在最前面。**不删除过期项**：GET 不改状态，
-/// 清理只发生在发令牌（容量满时）与 confirm / cancel 两条路径上。
-pub(crate) fn page_actions_snapshot() -> Vec<Value> {
-    let now = Instant::now();
-    let wall = Utc::now();
-    let mut rows: Vec<(Instant, Value)> = {
-        let pending = lock_pending();
-        pending
-            .iter()
-            .map(|(id, item)| {
-                let age_ms = now.saturating_duration_since(item.created).as_millis() as u64;
-                let remaining_ms = PAGE_APPROVAL_TTL_MS.saturating_sub(age_ms);
-                let created_at = wall - chrono::Duration::milliseconds(age_ms as i64);
-                let expires_at =
-                    created_at + chrono::Duration::milliseconds(PAGE_APPROVAL_TTL_MS as i64);
-                (
-                    item.created,
-                    json!({
-                        "id": id,
-                        "plugin": item.plugin,
-                        "page": item.page,
-                        "tool": item.tool,
-                        "sessionId": item.session,
-                        "args": item.args,
-                        "ageMs": age_ms,
-                        // 常量 0：过期项留在列表里，但不会再显示负数倒计时。
-                        "remainingMs": if item.expired { 0 } else { remaining_ms },
-                        "createdAt": created_at.to_rfc3339_opts(SecondsFormat::Millis, true),
-                        "expiresAt": expires_at.to_rfc3339_opts(SecondsFormat::Millis, true),
-                    }),
-                )
-            })
-            .collect()
+/// 数据来自 `page_action_tokens` 表里**还能裁决**的行（未裁决、未过期）：GET 不改状态，
+/// 清理只发生在发令牌（容量满时）与 confirm / cancel 两条路径上。顺序沿用 SQL 的
+/// `created_at ASC, id ASC`——最老的在最前面，界面据此先催最该处理的那条。
+///
+/// 读库失败只记一条 warn 并返回空表：账本是只读视图，不该因为一次查询失败就把
+/// `GET /api/approvals/inbox` 整页变成 500。
+pub(crate) async fn page_actions_snapshot(state: &AppState) -> Vec<Value> {
+    let tokens = match state.store.list_page_action_tokens().await {
+        Ok(tokens) => tokens,
+        Err(err) => {
+            tracing::warn!(%err, "读取页面动作令牌失败，账本按空表返回");
+            return Vec::new();
+        }
     };
-    rows.sort_by_key(|(created, _)| *created);
-    rows.into_iter().map(|(_, row)| row).collect()
+    let now = Utc::now();
+    let stamp = |raw: &str, parsed: Option<DateTime<Utc>>| {
+        parsed
+            .map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true))
+            .unwrap_or_else(|| raw.to_string())
+    };
+    tokens
+        .into_iter()
+        .map(|token| {
+            let created = time::parse_iso(&token.created_at);
+            let expires = time::parse_iso(&token.expires_at);
+            // 时间戳解析失败时按「刚发出、剩余 0」处理：宁可显示一条点不动的，
+            // 也不要在账本里造出一个负数倒计时。
+            let age_ms = created
+                .map(|at| (now - at).num_milliseconds().max(0) as u64)
+                .unwrap_or(0);
+            let remaining_ms = expires
+                .map(|at| (at - now).num_milliseconds().max(0) as u64)
+                .unwrap_or(0);
+            json!({
+                "id": token.id,
+                "plugin": token.plugin_id,
+                "page": token.page,
+                "tool": token.tool,
+                "sessionId": token.session_id,
+                "args": token.args,
+                "ageMs": age_ms,
+                // 常量 0：SQL 已经把过期行筛掉了，这里的 0 只可能是「刚好到点」。
+                "remainingMs": remaining_ms,
+                "createdAt": stamp(&token.created_at, created),
+                "expiresAt": stamp(&token.expires_at, expires),
+            })
+        })
+        .collect()
 }
 
-/// 只给集成测试用：把指定令牌标成已过期，确认接口应回 410。只动这一条，避免影响并行测试。
+/// 只给集成测试与冒烟用：把指定令牌的 `expires_at` 改到过去，确认接口应回 410。
+/// 只动这一行，避免影响并行测试（真过期靠时间自己走 120 秒）。
 #[doc(hidden)]
-pub fn expire_page_approval_for_test(approval_id: &str) -> bool {
-    let mut pending = lock_pending();
-    match pending.get_mut(approval_id) {
-        Some(item) => {
-            item.expired = true;
-            true
-        }
-        None => false,
-    }
+pub async fn expire_page_approval_for_test(store: &lumen_store::Store, approval_id: &str) -> bool {
+    store
+        .expire_page_action_token_for_test(approval_id)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(%err, approval_id = %approval_id, "测试辅助改写令牌过期时间失败");
+            false
+        })
 }
 
 /// 写一条页面动作审计。`meta.source` 恒为 `page`；确认过的动作额外带 `approvalId`。
@@ -2162,35 +2116,25 @@ async fn call_page_action(
 
     if spec.needs_confirmation() {
         let approval_id = lumen_core::ids::prefixed("pa");
-        {
-            let mut pending = lock_pending();
-            // 只有到容量上限才清过期项：提前清掉会让「过期确认」变成 400，区分不出 410。
-            if pending.len() >= PAGE_APPROVAL_MAX {
-                pending
-                    .retain(|_, item| !item.expired && item.created.elapsed() <= PAGE_APPROVAL_TTL);
-                if pending.len() >= PAGE_APPROVAL_MAX {
-                    if let Some(oldest) = pending
-                        .iter()
-                        .min_by_key(|(_, item)| item.created)
-                        .map(|(id, _)| id.clone())
-                    {
-                        pending.remove(&oldest);
-                    }
-                }
-            }
-            pending.insert(
-                approval_id.clone(),
-                PendingPageAction {
-                    plugin: id.clone(),
-                    page: name.clone(),
-                    tool: tool.clone(),
-                    args: args.clone(),
-                    session: session.clone(),
-                    created: Instant::now(),
-                    expired: false,
-                },
-            );
-        }
+        // 令牌落库：写进去之后 120 秒内**跨进程重启**仍然能确认。容量满了先清过期/已裁决，
+        // 还满就挤掉最老的一条（与旧的内存实现一致，不因为满而拒绝发令牌）。
+        let issued = Utc::now();
+        let token = lumen_store::NewPageActionToken {
+            id: approval_id.clone(),
+            plugin_id: id.clone(),
+            page: name.clone(),
+            tool: tool.clone(),
+            args: args.clone(),
+            session_id: session.clone(),
+            created_at: issued.to_rfc3339_opts(SecondsFormat::Millis, true),
+            expires_at: (issued + chrono::Duration::milliseconds(PAGE_APPROVAL_TTL_MS as i64))
+                .to_rfc3339_opts(SecondsFormat::Millis, true),
+        };
+        state
+            .store
+            .insert_page_action_token(token, PAGE_APPROVAL_MAX)
+            .await
+            .api()?;
         return Ok((
             StatusCode::ACCEPTED,
             Json(json!({
@@ -2240,9 +2184,12 @@ pub(crate) enum PageDecision<'a> {
 /// 统一裁决页面动作时的失败原因；各调用方自己映射成 404 / 410 / 400 / 500。
 #[derive(Debug)]
 pub(crate) enum PageResolveError {
-    /// 令牌不存在：没发过、已经用过、已经撤回，或者过期后被清掉了。
+    /// 库里没有这一行：这个令牌从来没发过（→ 旧 confirm 400）。
     NotFound,
-    /// 令牌存在但已过期（→ 410 Gone）。
+    /// 令牌存在但**已经裁决过**（`resolved_at` 非空）。这是数据库里的事实，
+    /// 进程重启后依然成立——旧 confirm 因此回 410 而不是 400（→ 410 Gone）。
+    Resolved,
+    /// 令牌存在、没被裁决，但已过期（→ 410 Gone）。
     Expired,
     /// 旧 `/confirm` 路径：令牌与路径里的插件/页面/工具不匹配（→ 400）。
     Mismatch,
@@ -2256,65 +2203,83 @@ pub(crate) enum PageResolved {
     Denied,
 }
 
-/// 谁在裁决：决定「令牌用掉之后旧 confirm 端点怎么回」。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PageOrigin {
-    /// 旧 confirm 端点：令牌用掉后再来是 400（本仓既有测试钉着）。
-    Confirm,
-    /// 旧 cancel 端点：同上。
-    Cancel,
-    /// 统一 `POST /api/approvals/resolve`：令牌用掉后再来是 410，「这条已经裁决过」。
-    Unified,
+/// 一条令牌的裁决口径：写进 `resolution` 列，事后能看出是谁用掉的。
+fn resolution_label(decision: PageDecision<'_>) -> &'static str {
+    match decision {
+        PageDecision::Allow => "allow",
+        PageDecision::Deny { .. } => "deny",
+    }
 }
 
 /// 页面动作的**唯一**裁决实现：旧 confirm 端点、旧 cancel 端点、统一
 /// `POST /api/approvals/resolve` 都走这里，保证三处语义一致。
 ///
-/// 令牌一次性：先摘掉再校验，无论执行成功、失败、过期还是归属不匹配都不会留下第二次机会。
-/// `expect` 只给旧的 `/confirm` 路径用——它要求令牌与路径里的插件/页面/工具三者一致。
+/// 令牌一次性靠数据库的 CAS：`UPDATE ... WHERE resolved_at IS NULL` 只有一个赢家，
+/// 并发两次裁决不会各执行一次工具。校验顺序与旧的内存实现一致——**先认领再执行**：
+/// 过期、归属不匹配、执行失败都不会留下第二次机会。
+///
+/// `expect` 只给旧的 `/confirm` 路径用：它要求令牌与路径里的插件/页面/工具三者一致，
+/// 错配也把令牌用掉（回 400，再来就是 410「已裁决」）。
 pub(crate) async fn resolve_page_action(
     state: &Arc<AppState>,
     approval_id: &str,
     decision: PageDecision<'_>,
     expect: Option<(&str, &str, &str)>,
-    origin: PageOrigin,
 ) -> Result<PageResolved, PageResolveError> {
-    let pending = {
-        let mut guard = lock_pending();
-        let Some(item) = guard.remove(approval_id) else {
-            return Err(PageResolveError::NotFound);
-        };
-        if item.expired || item.created.elapsed() > PAGE_APPROVAL_TTL {
-            return Err(PageResolveError::Expired);
+    let token = match state.store.get_page_action_token(approval_id).await {
+        Ok(Some(token)) => token,
+        Ok(None) => return Err(PageResolveError::NotFound),
+        Err(err) => {
+            return Err(PageResolveError::Api(ApiError::from(err)));
         }
-        if let Some((id, name, tool)) = expect {
-            if item.plugin != id || item.page != name || item.tool != tool {
-                return Err(PageResolveError::Mismatch);
-            }
-        }
-        item
     };
+    // 已裁决优先于过期：「这条已经处理过」比「它顺便还过期了」更准确地回答客户端，
+    // 也让重启后重新裁决同一条令牌稳定拿到 410（而不是看时钟）。
+    if token.resolved_at.is_some() {
+        return Err(PageResolveError::Resolved);
+    }
+    if token.is_expired() {
+        return Err(PageResolveError::Expired);
+    }
+    if let Some((id, name, tool)) = expect {
+        if token.plugin_id != id || token.page != name || token.tool != tool {
+            // 错配也消耗令牌：和以前一样「不留下第二次机会」，只是现在写成库里的事实。
+            if let Err(err) = state
+                .store
+                .resolve_page_action_token(approval_id, "mismatch")
+                .await
+            {
+                tracing::warn!(%err, approval_id = %approval_id, "标记页面动作令牌错配失败");
+            }
+            return Err(PageResolveError::Mismatch);
+        }
+    }
 
-    // 统一端点裁决过的令牌留一笔标记：旧 confirm 端点此时回 410「已裁决」，
-    // 而不是 400「根本没这个令牌」。旧的 confirm / cancel 路径不留标记（保持 400 语义）。
-    if origin == PageOrigin::Unified {
-        mark_resolved(approval_id);
+    match state
+        .store
+        .resolve_page_action_token(approval_id, resolution_label(decision))
+        .await
+    {
+        Ok(true) => {}
+        // CAS 输了：另一条请求已经先裁决掉这条令牌。
+        Ok(false) => return Err(PageResolveError::Resolved),
+        Err(err) => return Err(PageResolveError::Api(ApiError::from(err))),
     }
 
     if let PageDecision::Deny { cancel_note } = decision {
         match cancel_note {
             Some(note) => {
-                record_page_action_cancel_audit(state, approval_id, &pending, Some(note)).await
+                record_page_action_cancel_audit(state, approval_id, &token, Some(note)).await
             }
             None => {
                 record_page_action_audit(
                     state,
-                    &pending.plugin,
-                    &pending.page,
-                    &pending.tool,
+                    &token.plugin_id,
+                    &token.page,
+                    &token.tool,
                     "deny",
                     Some(approval_id),
-                    pending.session.as_deref(),
+                    token.session_id.as_deref(),
                 )
                 .await
             }
@@ -2324,17 +2289,17 @@ pub(crate) async fn resolve_page_action(
 
     let plugins = Arc::clone(&state.plugins);
     let (task_id, task_page, task_tool) = (
-        pending.plugin.clone(),
-        pending.page.clone(),
-        pending.tool.clone(),
+        token.plugin_id.clone(),
+        token.page.clone(),
+        token.tool.clone(),
     );
-    let task_session = pending.session.clone();
+    let task_session = token.session_id.clone();
     let output = tokio::task::spawn_blocking(move || {
         plugins.call_page_action_confirmed(
             &task_id,
             &task_page,
             &task_tool,
-            pending.args,
+            token.args,
             task_session.as_deref(),
         )
     })
@@ -2345,16 +2310,15 @@ pub(crate) async fn resolve_page_action(
     .api()
     .map_err(PageResolveError::Api)?;
 
-    let payload = page_action_payload(&pending.plugin, &pending.page, &pending.tool, output);
-    let session = pending.session.as_deref();
+    let payload = page_action_payload(&token.plugin_id, &token.page, &token.tool, output);
     record_page_action_audit(
         state,
-        &pending.plugin,
-        &pending.page,
-        &pending.tool,
+        &token.plugin_id,
+        &token.page,
+        &token.tool,
         "allow",
         Some(approval_id),
-        session,
+        token.session_id.as_deref(),
     )
     .await;
     Ok(PageResolved::Allowed(payload))
@@ -2384,21 +2348,14 @@ async fn confirm_page_action(
     } else {
         PageDecision::Deny { cancel_note: None }
     };
-    match resolve_page_action(
-        &state,
-        &approval_id,
-        decision,
-        Some((&id, &name, &tool)),
-        PageOrigin::Confirm,
-    )
-    .await
-    {
+    match resolve_page_action(&state, &approval_id, decision, Some((&id, &name, &tool))).await {
         Ok(PageResolved::Allowed(payload)) => Ok(Json(payload).into_response()),
         Ok(PageResolved::Denied) => {
             Ok(Json(json!({ "ok": false, "cancelled": true })).into_response())
         }
-        // 已经被统一 resolve 端点用掉的令牌：回 410，让旧客户端知道「这条已经裁决过」。
-        Err(PageResolveError::NotFound) if take_resolved_mark(&approval_id) => Ok((
+        // 库里已经有 resolved_at：这条令牌裁决过（不论是谁裁决的），回 410 而不是 400。
+        // 这个判断是数据库里的事实，进程重启后依然成立。
+        Err(PageResolveError::Resolved) => Ok((
             StatusCode::GONE,
             Json(json!({
                 "error": "这条待确认已经裁决过，令牌已作废",
@@ -2430,12 +2387,14 @@ struct PageActionCancelBody {
 
 /// `GET /api/plugins/page-actions/pending`：宿主侧的待确认账本。
 ///
-/// 纯只读：**不清过期项**。清理只发生在发令牌（容量满了才清）与 confirm / cancel 两条路径上，
-/// 这样界面能看见「这条已经过期、等它自己消失」，也不会因为刷新一下列表就改变谁的 410。
-async fn list_pending_page_actions() -> Json<Value> {
+/// 纯只读：**不清库、不改令牌状态**。清理只发生在发令牌（容量满了才清）与
+/// confirm / cancel 两条路径上，所以刷新一下列表不会改变谁的 410。数据来自
+/// `page_action_tokens` 表：进程重启后仍然看得见没确认的令牌。
+async fn list_pending_page_actions(State(state): State<Arc<AppState>>) -> Json<Value> {
     // 按 created 升序：最老的在最前面，界面据此先催最该处理的那条。
     // 快照已经算好 remainingMs；这里只挑出账本对外的字段，快照里的 args 不外露。
-    let items: Vec<Value> = page_actions_snapshot()
+    let items: Vec<Value> = page_actions_snapshot(&state)
+        .await
         .into_iter()
         .map(|row| {
             json!({
@@ -2458,8 +2417,8 @@ async fn list_pending_page_actions() -> Json<Value> {
 
 /// `POST /api/plugins/page-actions/{id}/cancel`：宿主撤回一条待确认动作。
 ///
-/// 令牌一次性：先摘掉再校验，撤回之后 confirm 一定回 400。撤回写一条 `deny` 审计，
-/// 所以「发过令牌但没执行」在账本上留痕，而不是悄悄消失。
+/// 令牌一次性：撤回就是把 `resolved_at` 写成事实，之后再 confirm 回 410「已裁决」。
+/// 撤回写一条 `deny` 审计，所以「发过令牌但没执行」在账本上留痕，而不是悄悄消失。
 async fn cancel_page_action(
     State(state): State<Arc<AppState>>,
     Path(approval_id): Path<String>,
@@ -2475,7 +2434,7 @@ async fn cancel_page_action(
     let decision = PageDecision::Deny {
         cancel_note: note.as_deref(),
     };
-    match resolve_page_action(&state, &approval_id, decision, None, PageOrigin::Cancel).await {
+    match resolve_page_action(&state, &approval_id, decision, None).await {
         Ok(PageResolved::Denied) => Ok(Json(json!({
             "ok": true,
             "id": approval_id,
@@ -2484,7 +2443,10 @@ async fn cancel_page_action(
         .into_response()),
         // 撤回端点不上执行路径，这里理论上到不了；到了就按内部错误如实说。
         Ok(PageResolved::Allowed(payload)) => Ok(Json(payload).into_response()),
-        Err(PageResolveError::NotFound) => Err(ApiError::not_found("确认号不存在或已处理")),
+        // 「没发过」与「已经裁决过」在撤回端点上是同一件事：没有可撤的令牌了。
+        Err(PageResolveError::NotFound) | Err(PageResolveError::Resolved) => {
+            Err(ApiError::not_found("确认号不存在或已处理"))
+        }
         Err(PageResolveError::Expired) => Ok((
             StatusCode::GONE,
             Json(json!({
@@ -2507,7 +2469,7 @@ async fn cancel_page_action(
 async fn record_page_action_cancel_audit(
     state: &AppState,
     approval_id: &str,
-    action: &PendingPageAction,
+    action: &lumen_store::PageActionToken,
     note: Option<&str>,
 ) {
     let mut text = format!("插件页面动作：{}（已取消）", action.page);
@@ -2518,22 +2480,22 @@ async fn record_page_action_cancel_audit(
     let meta = json!({
         "source": "page",
         "approvalId": approval_id,
-        "plugin": action.plugin,
+        "plugin": action.plugin_id,
         "page": action.page,
     });
     let mut event = lumen_store::NewAuditEvent::new(
         "tool",
-        format!("{}:{}", action.plugin, action.tool),
+        format!("{}:{}", action.plugin_id, action.tool),
         "deny",
     )
     .note(text)
     .meta(meta.to_string());
-    if let Some(session) = action.session.as_deref() {
+    if let Some(session) = action.session_id.as_deref() {
         event = event.session(session);
     }
     if let Err(err) = state.store.record_audit(event).await {
         tracing::warn!(
-            %err, approval_id = %approval_id, plugin = %action.plugin,
+            %err, approval_id = %approval_id, plugin = %action.plugin_id,
             "写撤回审计失败（令牌已经作废，动作不会再执行）"
         );
     }

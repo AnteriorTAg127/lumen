@@ -537,7 +537,7 @@ async fn expired_page_action_is_410_gone() {
     clear_page_actions(&fixture.app).await;
     let id = issue(&fixture.app, "resolvepageexp").await;
     assert!(
-        lumen_api::routes::plugins::expire_page_approval_for_test(&id),
+        lumen_api::routes::plugins::expire_page_approval_for_test(&fixture.store, &id).await,
         "测试辅助必须能找到刚发的令牌"
     );
 

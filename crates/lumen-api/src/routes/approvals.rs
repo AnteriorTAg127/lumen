@@ -40,8 +40,7 @@ use serde_json::json;
 
 use crate::error::{ApiError, ApiResult};
 use crate::routes::plugins::{
-    is_page_action_id, resolve_page_action, PageDecision, PageOrigin, PageResolveError,
-    PageResolved,
+    is_page_action_id, resolve_page_action, PageDecision, PageResolveError, PageResolved,
 };
 use crate::state::AppState;
 use crate::util;
@@ -413,16 +412,18 @@ async fn resolve_one(
             Decision::Allow => PageDecision::Allow,
             Decision::Deny => PageDecision::Deny { cancel_note: note },
         };
-        return match resolve_page_action(state, id, page_decision, None, PageOrigin::Unified).await
-        {
+        return match resolve_page_action(state, id, page_decision, None).await {
             Ok(PageResolved::Allowed(_)) | Ok(PageResolved::Denied) => Ok(Resolved {
                 id: id.to_string(),
                 source: "page",
                 decision: decision.slug(),
             }),
-            Err(PageResolveError::NotFound) => Err(UnifiedError::Unknown(format!(
-                "待确认 {id} 不存在或已处理（一次性令牌可能已经用掉了）"
-            ))),
+            // 「没发过」与「已经裁决过」在统一端点上是同一件事：这条待确认不在了。
+            Err(PageResolveError::NotFound) | Err(PageResolveError::Resolved) => {
+                Err(UnifiedError::Unknown(format!(
+                    "待确认 {id} 不存在或已处理（一次性令牌可能已经用掉了）"
+                )))
+            }
             Err(PageResolveError::Expired) => Err(UnifiedError::Gone),
             Err(PageResolveError::Mismatch) => Err(UnifiedError::Api(ApiError::bad_request(
                 "待确认与插件页面动作不匹配",

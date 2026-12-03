@@ -13,6 +13,7 @@ mod migrate_v11;
 mod migrate_v12;
 mod migrate_v13;
 mod migrate_v14;
+mod migrate_v15;
 mod migrate_v2;
 mod migrate_v3;
 mod migrate_v4;
@@ -33,6 +34,7 @@ pub mod knowledge;
 mod memory;
 mod messages;
 pub mod orchestration;
+mod page_actions;
 mod personas;
 mod plugin_grants;
 pub mod plugin_logs;
@@ -64,6 +66,7 @@ pub use budgets::{
 pub use db::Store;
 pub use lumen_core::models::cost::*;
 pub use memory::MemoryFilter;
+pub use page_actions::{NewPageActionToken, PageActionToken};
 pub use plugin_logs::{
     normalize_log_since, PluginLogEntry, PluginLogOrphan, PluginLogSession,
     PluginLogSessionSummary, PluginLogSessions, PLUGIN_LOG_MESSAGE_MAX, PLUGIN_LOG_ORPHAN_TITLE,

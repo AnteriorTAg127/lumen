@@ -3,7 +3,7 @@
 //! - `GET /plugins/{id}/pages` 的每项带 `actions` 与 `confirm`；
 //! - 只读动作直接执行 → 200 + `{content, ok, isError}`，写一条 `allow` 审计；
 //! - 非只读动作 → 202 + `approvalId`，**不执行**；确认后才执行，取消写 `deny` 审计；
-//! - 令牌一次性，过期 410、归属不匹配 400、重放 400；
+//! - 令牌一次性，过期 410、归属不匹配 400、重放 410（裁决记录落库，重启后仍是 410）；
 //! - 审计 `kind=tool`、`subject=<plugin>:<tool>`、`meta.source=page`。审计直接查临时库。
 
 use std::{
@@ -295,7 +295,8 @@ async fn mutating_action_requires_approval_then_executes() {
     assert_eq!(meta["page"], "main");
     assert_eq!(meta["approvalId"], id);
 
-    // 令牌一次性：同一个 approvalId 再来一次是 400，且不会第二次执行。
+    // 令牌一次性：同一个 approvalId 再来一次是 410「已裁决」（库里的 resolved_at 是事实），
+    // 且不会第二次执行。
     let (status, body) = send(
         &app,
         "POST",
@@ -303,13 +304,14 @@ async fn mutating_action_requires_approval_then_executes() {
         json!({ "approvalId": id, "approve": true }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(status, StatusCode::GONE, "{body}");
+    assert_eq!(body["code"], "gone", "{body}");
     assert!(
         body["error"]
             .as_str()
             .unwrap_or_default()
-            .contains("确认令牌不存在或已被使用"),
-        "{body}"
+            .contains("已经裁决过"),
+        "410 的文案要说清楚「已裁决」：{body}"
     );
     assert_eq!(store.count_plugin_logs("demo", None).await.unwrap(), 1);
 }
@@ -366,7 +368,7 @@ async fn cancelled_mutating_action_writes_deny_audit() {
         json!({ "approvalId": id, "approve": true }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::GONE, "取消也是「已裁决」，回 410");
 }
 
 // ---------------------------------------------------------------------------
@@ -388,7 +390,7 @@ async fn expired_or_mismatched_approval_is_rejected() {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let id = approval_id(&body);
     assert!(
-        lumen_api::routes::plugins::expire_page_approval_for_test(&id),
+        lumen_api::routes::plugins::expire_page_approval_for_test(&store, &id).await,
         "测试令牌必须存在"
     );
     let (status, body) = send(
@@ -440,6 +442,10 @@ async fn expired_or_mismatched_approval_is_rejected() {
         json!({ "approvalId": id, "approve": true }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "令牌一次性，错配也消耗");
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "令牌一次性，错配也消耗（消耗 = 库里有 resolved_at，再见是 410）"
+    );
     assert_eq!(store.count_plugin_logs("demo", None).await.unwrap(), 0);
 }

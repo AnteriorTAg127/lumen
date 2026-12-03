@@ -1,7 +1,7 @@
 //! 待确认页面动作的宿主侧账本：
 //!
-//! - `GET /api/plugins/page-actions/pending` 列出所有挂着的令牌（最老的在前、`remainingMs >= 0`），
-//!   且**不清过期项**；
+//! - `GET /api/plugins/page-actions/pending` 列出所有还能裁决的令牌（最老的在前、`remainingMs >= 0`），
+//!   过期与已裁决的不在列表里（SQL 就筛掉了），GET 也不改任何状态；
 //! - `POST /api/plugins/page-actions/{id}/cancel` 撤回一条：`{ok,id,cancelled}` + 一条 `deny` 审计；
 //! - 不存在 → 404「确认号不存在或已处理」，已过期 → 410「确认号已过期」。
 //!
@@ -221,7 +221,7 @@ async fn pending_list_shows_issued_token() {
     assert_eq!(rows_of(&again, "pend").len(), 2, "{again}");
     assert!(has_id(&again, &older) && has_id(&again, &newer), "{again}");
 
-    // 进程内的表仍然挂着：确认一次就消耗掉，账本里立刻少一条。
+    // 令牌在库里：确认一次就写 resolved_at，账本里立刻少一条。
     let (status, body) = send(
         &app,
         "POST",
@@ -282,7 +282,7 @@ async fn cancel_removes_token_and_writes_deny_audit() {
         json!({ "source": "page", "approvalId": id, "plugin": "canc", "page": "main" })
     );
 
-    // 撤回消耗令牌：再来一次 confirm 是 400，工具也没执行。
+    // 撤回消耗令牌：再来一次 confirm 是 410「已裁决」，工具也没执行。
     let (status, body) = send(
         &app,
         "POST",
@@ -290,7 +290,8 @@ async fn cancel_removes_token_and_writes_deny_audit() {
         json!({ "approvalId": id, "approve": true }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(status, StatusCode::GONE, "{body}");
+    assert_eq!(body["code"], "gone", "{body}");
     assert_eq!(store.count_plugin_logs("canc", None).await.unwrap(), 0);
 
     // 再撤一次：已经处理过 → 404，不会重复写审计。
@@ -335,7 +336,7 @@ async fn cancel_unknown_is_404_and_expired_is_410() {
     // 过期：410 且文案点明「过期」，和 404 的「不存在」区分开。
     let id = issue(&app, "expd", None).await;
     assert!(
-        lumen_api::routes::plugins::expire_page_approval_for_test(&id),
+        lumen_api::routes::plugins::expire_page_approval_for_test(&store, &id).await,
         "测试令牌必须存在"
     );
     let (status, body) = send(

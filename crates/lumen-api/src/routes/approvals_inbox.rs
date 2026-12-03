@@ -127,7 +127,11 @@ pub(crate) async fn envelope(
         rows.push((created_at, tool_item(pending, session_title, with_request)));
     }
 
-    for row in page_actions_snapshot().into_iter().filter(|_| want_page) {
+    for row in page_actions_snapshot(state)
+        .await
+        .into_iter()
+        .filter(|_| want_page)
+    {
         // 快照保留过期项给账本看；收件箱只列还能裁决的，`remainingMs == 0` 就是过期。
         if row["remainingMs"].as_u64() == Some(0) {
             continue;

@@ -398,7 +398,10 @@ async fn migration_v14_gives_old_rows_zero_and_null() {
             .unwrap()
     };
     assert_eq!(version, lumen_store::schema::SCHEMA_VERSION);
-    assert_eq!(version, 14, "迁移目标是 v14");
+    assert_eq!(
+        version, 15,
+        "迁移目标是当前 head（v15 加了 page_action_tokens）"
+    );
 
     let preset = store.get_preset("pres_0123456789abcdef").await.unwrap();
     assert_eq!(preset.name, "老方案");
