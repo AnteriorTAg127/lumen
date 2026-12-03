@@ -1395,6 +1395,20 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `DELETE /api/plugins/{id}` | 卸载插件 | — | `Deleted` | 404 `not_found`；500 宿主错误 |
 | `POST /api/plugins/reload` | 重载插件 | — | `PluginInfo[]` | 见宿主错误 |
 
+`PluginInfo.lastCrash` 是崩溃记录（只在内存里，重载即清）：
+
+```jsonc
+{ "at": "2026-12-03T07:20:00Z", "kind": "panic", "op": "my_tool",
+  "detail": "… at crates/lumen-plugins/src/host.rs:123",
+  "argsPreview": "{\"q\":\"…\"}", "stack": ["lumen+0xa2f2a0", "lumen+0xa2ff10", "0x7f3c9a1b2c30"] }
+```
+
+`kind` 是 `trap`（wasm 指令级失败，这次调用坏、实例还能用）或 `panic`（宿主线程 panic，
+实例会被标成不可用）。`stack` 只有 panic 有，最多 8 帧；release 是 `strip = true` 的，
+所以帧里的地址是相对可执行文件的偏移（`lumen+0x…`）而不是函数名——用同一版本、带符号的
+二进制跑 `addr2line -f -C -e <lumen> 0xa2f2a0` 才能换回源码位置；版本一变偏移就变。
+算不出来的地址（例如 libc 的帧）原样保留成 `0x55d0…`，不会因为折不动而丢帧。
+
 插件声明面（`[[config]]` / `[[pages]]`）与分发：
 
 | 方法和路径 | 用途 | 请求 / 查询 | 成功 |
@@ -1408,7 +1422,7 @@ data: {"type":"turnFinished","sessionId":"s_6d66df52710245b18fb1dbdcb5153c0c","m
 | `GET /api/plugins/{id}/pages` | 插件自带的页面清单 | — | `{id, pages:[{name,title,entry,actions,confirm}]}`；`actions` 是页面可调用的工具名，`confirm` 是需要宿主二次确认的子集 |
 | `GET /api/plugins/{id}/pages/{name}` | 取页面 HTML | — | `text/html`，带 `Content-Security-Policy: sandbox allow-scripts; …`；越界 → 404 |
 | `POST /api/plugins/{id}/pages/{name}/actions/{tool}` | 执行页面声明的动作 | `{args?, sessionId?}`；`args` 必须是对象，缺省 `{}` | 只读工具：`{plugin,page,tool,ok,content,display?,isError}`；非只读工具：**202** `{needsApproval:true,approvalId,plugin,page,tool,args,spec:{name,description},expiresInSec:120}`，**不执行**；未声明动作 → 400 |
-| `POST /api/plugins/{id}/pages/{name}/actions/{tool}/confirm` | 宿主界面的二次确认（令牌一次性、TTL 120 秒、最多 50 条） | `{approvalId, approve}` | `approve:true` → 200 `{plugin,page,tool,ok,content,display?,isError}`；`approve:false` → 200 `{ok:false,cancelled:true}`；过期 → 410 `{error:"确认已过期，请重新触发",code:"gone"}`；令牌未知/已用/归属不匹配 → 400 |
+| `POST /api/plugins/{id}/pages/{name}/actions/{tool}/confirm` | 宿主界面的二次确认（令牌一次性、TTL 120 秒、最多 50 条未过期且未裁决的；**令牌落库，重启后 120 秒窗口内仍然有效**） | `{approvalId, approve}` | `approve:true` → 200 `{plugin,page,tool,ok,content,display?,isError}`；`approve:false` → 200 `{ok:false,cancelled:true}`；过期 → 410 `{error:"确认已过期，请重新触发",code:"gone"}`；已裁决（allow/deny/错配消耗都记在库里的 `resolved_at`）→ 410 `{error:"这条待确认已经裁决过，令牌已作废",code:"gone"}`；从未发过（含被容量挤掉）→ 400 `确认令牌不存在或已被使用`；归属不匹配 → 400 `确认令牌与插件/页面/工具不匹配`（错配同样消耗令牌） |
 | `GET /api/plugins/{id}/hooks` | 插件声明的钩子（只读清单，和是否已加载无关） | — | `{id, hooks:[{name,label,title,kind,description,reads,writes}]}`；`title` 是钩子点的中文名，`kind` 是**按钩子点推导**的实际能力（`gate` 才拦得住），`label` 与 `title` 同值（历史字段）；没声明时是 `[]` |
 | `POST /api/plugins/{id}/hooks/{point}/try` | 试跑一次钩子：真的执行 wasm，但**不执行工具、不写审计** | `{payload?, fromAuditId?, fromSessionId?, toolName?}`；三种取样互斥、`payload` 优先，同时给两种 → 400「只能选一种取样方式」；`toolName` 只配 `fromSessionId`；都不给按钩子点构造默认载荷（`tool.*` 带 `tool/arguments/sessionId`，`turn.*` 带 `userText`） | `{plugin, point, allowed, deniedBy, reason, latencyMs, raw, source, payloadPreview, payloadNote}`；`source` 是 `payload\|audit\|session\|default`，`payloadNote` 说明样本出处（如「会话 3f1c9a2e · 工具 time_now · 消息 m00002」）；`raw` 与 `payloadPreview` 都截断 2000 字符，预览还要脱敏（`sk-…` → `sk-••••`，`key=` / `token=` 的值 → `••••`，敏感字段名整值 → `••••`）；未知 `point` 或插件未声明该钩子 → 400；调用失败按「失败即放行」给 `allowed:true` + `error` |
 | `GET /api/plugins/hook-calls?sessionId=&limit=` | 会话里最近几次真实工具调用（给试跑取样选，只读消息表） | `sessionId` 必填；`limit` 1–20，缺省 5 | `{sessionId, calls:[{tool, callId, messageSeq, at, preview}]}`；按工具名去重、保留最新一次，`preview` 与试跑同一套脱敏、截 300 字符；`sessionId` 为空 → 400，会话没有消息 → 400「该会话还没有消息…」 |
@@ -1875,10 +1889,14 @@ CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <nam
 
 `[[pages]].confirm` 里的非只读动作首发只发令牌（202），需要宿主界面确认；下面两条让宿主能看见并撤回：
 
+令牌与「已裁决」都落在 SQLite 的 `page_action_tokens` 表里（schema v15，UTC RFC3339 时间串）：
+**令牌落库，进程重启后仍在 120 秒窗口内有效**，「这个号发过没有 / 裁没裁决」重启后也照样分得清
+（400 vs 410 不靠内存标记）。存储层只存 `created_at` / `expires_at` / `resolved_at`，TTL 仍在 API 层算。
+
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/plugins/page-actions/pending` | `{ ttlMs, max, items[] }`，按发起时间升序，`remainingMs` 归零表示已过期但尚未清理 |
-| POST | `/api/plugins/page-actions/{id}/cancel` | 撤回：作废令牌并写一条 `deny` 审计（`meta.source = "page"`）；不存在 404，过期 410 |
+| GET | `/api/plugins/page-actions/pending` | `{ ttlMs, max, items[] }`，按发起时间升序；**只列还能裁决的**（已过期、已裁决的行不出现），`remainingMs` 因此不会是 0 |
+| POST | `/api/plugins/page-actions/{id}/cancel` | 撤回：作废令牌（`resolved_at` + `resolution="deny"`）并写一条 `deny` 审计（`meta.source = "page"`）；不存在/已裁决 404 `{error:"确认号不存在或已处理",code:"not_found"}`，过期 410 `{error:"确认号已过期",code:"gone"}` |
 
 ### Tools
 
@@ -4139,7 +4157,7 @@ POST /api/approvals/resolve
 
 **过期语义**：过期项不再出现在收件箱里，但后端留 5 分钟「墓碑」（最多 512 条），好让裁决回 410 而不是 404——「过期」和「没这条」对用户是两件事。页面动作的 `scope=always` 是**强校验**：单条与批量入口都回 400，并在取令牌之前就拒掉，所以一次误请求不会吃掉用户的待确认动作；理由不是「实现麻烦」，而是页面动作没有回合上下文，`always` 落不到任何可复用的授权上。
 
-**待确认的三个状态码别混**：`400` 是旧的页面动作 confirm 自己的「令牌没用/用过了」，`410` 是统一入口的「过期/已裁决」，`404` 是「没有这个号」。前端统一口径：`400`/`410` 都当「这条失效了」处理——**唯一的例外**是统一入口那条「页面动作的令牌是一次性的，不能 scope=always」的 400：它只否定了这次请求的 `scope`，令牌还在，用户改点「允许执行」（`once`）照样能成，所以别把行从列表里删掉，按 `error` 文案区分即可。
+**待确认的三个状态码别混**：`400` 是旧的页面动作 confirm 的「这个号压根没发过」（含被容量挤掉的旧令牌），`410` 是它自己的「发过但已经不能用了」（过期，或已裁决——allow / deny / 错配消耗都写在库里的 `resolved_at` 上，所以**重启后依然是 410**），`404` 是统一入口与 cancel 的「没有这个号 / 已经处理过」（统一入口对已裁决沿用 404 口径）。前端统一口径：`400`/`410` 都当「这条失效了」处理——**唯一的例外**是统一入口那条「页面动作的令牌是一次性的，不能 scope=always」的 400：它只否定了这次请求的 `scope`，令牌还在，用户改点「允许执行」（`once`）照样能成，所以别把行从列表里删掉，按 `error` 文案区分即可。
 
 ## 出网与代理（Network）
 

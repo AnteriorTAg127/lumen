@@ -1,13 +1,13 @@
 # 已知缺口与「故意没做」的边界
 
 > 这份清单是给「要不要现在就补」用的，不是待办列表的装饰。每条都写清**现在是什么样、为什么这样、要补的话动哪里**。
-> 最近更新：0.75.0（`v0.75.0-l52`）。历史逐条对账见 [审计表](../audit-user-requests.md)。
+> 最近更新：0.76.0（`v0.76.0-m53`）。历史逐条对账见 [审计表](../audit-user-requests.md)。
 
 ## 一、插件与钩子
 
 | 缺口 | 现状 | 为什么没做 / 要补就动这里 |
 | --- | --- | --- |
-| CLI `plugin hooks list` 看不到 description / reads / writes | **已补（0.75.0）**：直接读已解析的清单，每个钩子打三行——`名字 + 中文标签`、`类型 · 读 … · 写 …`（空列表不打，避免被当成缺失）、`description`；`kind` 缺省显示「按钩子点默认」，与插件页看到的是同一份声明 | 仍不做：`--json`（要输出就得定死一份对外 JSON 契约，而清单本身已经能 `plugin show` 出来） |
+| CLI `plugin hooks list` 看不到 description / reads / writes | **已补（0.76.0）**：直接读已解析的清单，每个钩子打三行——`名字 + 中文标签`、`类型 · 读 … · 写 …`（空列表不打，避免被当成缺失）、`description`；`kind` 缺省显示「按钩子点默认」，与插件页看到的是同一份声明 | 仍不做：`--json`（要输出就得定死一份对外 JSON 契约，而清单本身已经能 `plugin show` 出来） |
 | doctor 没有独立特性页 | **有意不建**：`docs/API.md` 的「体检（Doctor）」一节已经是唯一权威（十二项检查表、`facts` 字段、退出码、`--watch` 去抖、`--webhook` 载荷、`--fix` 四件产物全在那儿）。再写一页只会变成第二份要同步的稿子——这正是 0.65.0 那批「文档回声」事故的成因 | 已把指针加进 `docs/features/README.md` 的索引表，让人搜得到 |
 | 钩子「试跑」原本只能跑死载荷 | 0.36.0 起支持 `--payload` / `--from-audit` / `--from-session` 三种取样（见 `docs/features/plugin-hook-contract.md`） | **已补（0.36.0）**；仍不执行真实工具、也不写审计，这是刻意的——试跑只回答「这段代码拿到这份载荷会怎么判」 |
 | `reads` 白名单没有 `assistantPreview` | `turn.after` 的实现能读到回复预览，但声明不出来，只能写 `session.id` | 白名单一旦扩就会成为对外契约，得连带 lint 与文档一起改；短期按「只声明能证明的」保守处理 |
@@ -28,6 +28,7 @@
 | 审批超时与「停止回合」都落成 `deny` | 只靠 `note` 区分；0.53.0 补了 TTL 与 410（过期）但终止原因仍未分型 | `ApprovalHub` 要区分 `timeout` / `aborted`，牵动 `turn.rs` 与审批弹窗文案 |
 | 镜像写库失败只 `warn` | 两张表可能漂移（`plugin_grant_events` 仍是授权权威） | 想彻底解决就把授权真值也搬到 `approval_events`，但那要迁移历史与改 `StoreGrants` |
 | mock 模式下不写审计 | mock 提供商跑回合不产生 `approval_events` | 演示环境本来就不会有真实审批；要的话得给 mock 补一个「模拟拒绝」路径 |
+| 页面动作令牌与工具审批分两张表 | **已收口（0.76.0）**：页面令牌落库（迁移 v15 `page_action_tokens`），120 秒内跨重启仍可确认，「已裁决 / 已过期」成为库里的事实；两个入口共用同一个 resolve 校验 | 仍**不**合成一张表：页面令牌带 `plugin/page/tool/args` 四元组与 120 秒 TTL，工具审批带 `callId`、600 秒 TTL 与 5 分钟墓碑，硬塞会让收件箱查询长出一串 `CASE`。机理不同但用户看到的行为已经一致 |
 
 ## 三、构建与磁盘
 
@@ -36,6 +37,7 @@
 | `target` 体积 | 有 `scripts/target-budget.sh`（默认只报告，`--enforce` 才回收） | 仍是人工触发；没有 CI 体积断言，也没有 pre-commit 钩子。预算 32 G，日常峰值 50 G+（多路并行编译），收尾必清 `incremental` 与 `build/*/lumen-*/out/*` 里 >20 M 的测试二进制 |
 | 测试二进制堆积 | cargo 1.100 把集成测试可执行文件放进 `target/debug/build/<pkg>/<unit-hash>/out/`，整份复制（单个 459 MB） | 回收第一刀就砍这里；成因写在 `engineering.md §5` |
 | `target/release` | 守卫脚本永不删 | 发布产物要能直接跑，重建要几十秒且可能需要联网 |
+| release 崩溃栈只有裸地址 | **已补（0.76.0）**：抓栈改用 `{:#}`（默认 `Display` 在 strip 后每帧只吐 `<unknown>`，连地址都没有），按 `/proc/self/maps` 的 exe 映射基址折成 `lumen+0x…`，`doctor` 在有崩溃时多打一行 `addr2line -f -C -e <lumen> 0x…` | 仍不做：①跨二进制符号化（换版本偏移就变，这是 release 的固有性质）②非 Linux 的基址解析（`dladdr`/Mach-O 要各写一套，`None` 时原样保留裸地址） |
 
 ## 四、生成能力与协议
 
@@ -56,8 +58,8 @@
 
 | 层 | 现状 |
 | --- | --- |
-| Rust 单元/集成 | `cargo test --workspace` **862 passed**（0.75.0） |
-| API 冒烟 | `scripts/smoke.sh` **522 项**，跑真实二进制（debug 或 release） |
+| Rust 单元/集成 | `cargo test --workspace` **878 passed**（0.76.0） |
+| API 冒烟 | `scripts/smoke.sh` **526 项**，跑真实二进制（debug 或 release） |
 | 浏览器 e2e | `scripts/e2e-web.sh` **523 项 / 46 页**，headless Chromium 走 CDP |
 | 未覆盖 | Windows 只有交叉编译 + `clippy --all-targets` 验证，没有真机跑测；窄屏覆盖 `/plugins`、`/skills`、`/models`、`/collab`、`/settings`、`/traces`、`/audit`、`/knowledge`（390×844），其余页面只按桌面宽度断言 |
 

@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.75.0-l52`，`cargo test --workspace` 862 passed、smoke 522 项、e2e 523 项（46 页），
+版本基线：`v0.76.0-m53`，`cargo test --workspace` 878 passed、smoke 526 项、e2e 523 项（46 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -775,6 +775,20 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 | CLI `plugin hooks list` 只打名字与标签 | 直接读已解析清单，每个钩子三行：名字 + 中文标签、`类型 · 读 … · 写 …`（空列表不打）、`description`；`kind` 缺省显示「按钩子点默认」。同一份声明在插件页与终端看到的一样 | `crates/lumen-server/src/plugin_cli.rs::run_hooks_list`；用带两个钩子的临时清单实测输出 |
 | 文档本身落后 | `docs/features/README.md` 的「`SCHEMA_VERSION` 当前为 11」改成 14（补 v12/v13/v14 的来源）；第二轮状态表里 H/D/F 还写着「后端完成 / 待写」改成已发布 tag；里程碑表补 **M70–M82**（0.62.0–0.74.0，每行一句「这版解决什么」）；`known-gaps.md` 头部版本与三档测试数字刷新；CLI `--help` 里「十项检查」改「十二项」 | 以上四处都是**能被用户直接读到的错误陈述**，不是风格问题 |
 
-**数字**：`cargo test --workspace` **862 passed**、release smoke **522/522**、release e2e **523/523 @ 46 页**、clippy `-D warnings`/fmt/tsc/build 全绿；release 47,341,112 B；7787 已重启为 0.75.0。
+**数字**（0.75.0 当时）：`cargo test --workspace` **862 passed**、release smoke **522/522**、release e2e **523/523 @ 46 页**、clippy `-D warnings`/fmt/tsc/build 全绿；release 47,341,112 B；7787 已重启为 0.75.0。
 
 **为什么三件一起做**：它们都是「小、独立、可验证」的收口项，且各自有一条文档在说谎；分开发三个 tag 只会让 CI 跑三遍、版本号跳三格，收益不变。真正的加值项（页面动作与工具审批**存储**合一、Windows 真机跑测）都需要动数据模型或换机器，留到专门的一轮。
+
+## 四十八、0.76.0 的复核（两条硬缺口各啃一半）
+
+上节说「真正剩的加值项」三条，这轮动第一与第三条。
+
+| 缺口 | 这轮做到哪 | 证据 |
+| --- | --- | --- |
+| 页面动作与工具审批**存储**未合一 | 页面动作令牌**落库**（迁移 v15 `page_action_tokens`）：`pa_` 令牌 120 秒内**跨重启仍可确认**，「已裁决 / 已过期」成为库里的事实而不是内存标记。之前进程一重启，用户手上那个待确认动作就静默消失；再点确认只能得到 400，看起来像「这个功能坏了」 | `crates/lumen-store/src/migrate_v15.rs`、`crates/lumen-store/src/page_actions.rs`（`insert_page_action_token` 事务内先清 `expires_at <= now OR resolved_at IS NOT NULL`、`get_page_action_token` 不过滤、`resolve_page_action_token` 用 `WHERE resolved_at IS NULL` 做 CAS）、`crates/lumen-api/src/routes/plugins.rs:1979 page_actions_snapshot(state)`；新测试 `page_action_persistence.rs` 5 个（含**同 data-dir 关库重开**后仍能确认）、`page_actions_store.rs` 5 个；smoke 4 项（重启后 pending 仍在 / 重启后 confirm 200 / 再重启同令牌 410 / 改库造过期 → 410） |
+| 崩溃栈符号化 | release 是 `strip = true`，抓到的是裸地址、ASLR 每次不同 → `addr2line` 无从下手。现在按 `/proc/self/maps` 里当前可执行文件的映射基址折成 `lumen+0x…`，并给一行 `addr2line -f -C -e <lumen> 0x…`。**顺带发现一个更硬的事实**：`Backtrace` 默认 `Display` 在 strip 后每帧只吐 `<unknown>`（连地址都没有），所以抓栈改成了 `{:#}` | `crates/lumen-plugins/src/host.rs:1556 exe_image`、`:1619 rewrite_addresses`、`:1661 symbol_hint`、`:1715 frame_text`（有符号名就只留名字）、`:1736 is_std_noise`（std 符号带 hash，`starts_with("std::panicking")` 早已失效）；`crates/lumen-server/src/doctor_cli.rs:1700` 只在真有崩溃时多打一行；release 实测输出 8 帧全是 `lumen+0x…` |
+| Windows 真机跑测 | **没动**：需要一台 Windows 机器或自托管 runner，不是代码问题 | — |
+
+**数字**：`cargo test --workspace` **878 passed**（+16）、release smoke **526/526**（+4）、release e2e **523/523 @ 46 页**（未加组，服务端行为对页面透明）、clippy `-D warnings`/fmt/tsc/build 全绿；release 47,478,200 B；7787 = 0.76.0。
+
+**没做、也不打算现在做**：把页面令牌并进 `approval_events` 那张表。两者形状差得远（页面令牌带 `plugin/page/tool/args` 四元组和 120 秒 TTL，工具审批带 `callId`、600 秒 TTL 与 5 分钟墓碑），硬塞一张表会让收件箱查询长出一串 `CASE`；现在的两条表 + 同一个 resolve 入口更清楚。**「存储机理不同」不再等于「用户能看到两种行为」**——这正是上节把它列为缺口的原始含义，所以这条算收口。

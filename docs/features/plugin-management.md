@@ -964,6 +964,44 @@ plugin.toml [[config]]  →  GET/PUT /api/plugins/{id}/config  →  设置页表
 `插件 \`x\` 已停用：在 \`tool\` 里 panic：… （重载插件后恢复）`，重载（scan/reload）会造新的
 `LoadedPlugin`，标记自然清掉。
 
+### 栈里是偏移，不是函数名
+
+release 构建是 `[profile.release] strip = true` 的：符号表被剥掉，`Backtrace` 打不出
+`函数名 at file:line`，只剩 `0x55d0c3a1f2a0` 这种绝对地址——ASLR 让同一个 bug 每次启动
+地址都不一样，`addr2line` 拿它无从下手。
+
+所以宿主把每一帧里的地址折成**相对可执行文件装载基址的偏移**（Linux 读
+`/proc/self/maps` 找映射到 `current_exe()` 的那几段、取最低的 `start`；其它平台读不到就
+原样保留），strip 过的 release 里崩溃记录看到的是：
+
+```
+lumen+0xa2f2a0
+lumen+0xa2ff10
+0x7f3c9a1b2c30
+```
+
+debug 构建里帧本来就能解出符号名，那就只留符号名、不再重复给地址；上面第三行是 libc
+里的帧——不在 `lumen` 里，折不成偏移，原样留着。
+
+拿偏移去问同一份二进制：
+
+```bash
+addr2line -f -C -e <lumen 可执行文件> 0xa2f2a0
+# -> lumen_plugins::runtime::LoadedPlugin::invoke_with_session
+```
+
+两条必须记住：
+
+- **要带符号的那份二进制**：strip 过的 `lumen` 自己没符号，用同一次构建产出的
+  debug 文件 / 未 strip 的副本（CI 里 `split-debuginfo` 落下的那份）。
+- **只有同一版本能对上**：偏移是「相对装载基址」的，代码一改（甚至只改一行、链接顺序
+  变了）偏移就跟着变。换版本之后旧栈只能留作线索，不能硬套。
+
+`lumen doctor` 的「插件」项在真有崩溃时会多打一行 `↳ 符号化：addr2line …`，
+panic 的日志里也紧跟一行同样的提示（`crates/lumen-plugins/src/host.rs` 的
+`symbol_hint()`）。算不出来（帧属于 libc、地址解析失败）就原样保留裸地址——宁可给人一个
+原始地址，也不要把整帧丢掉。
+
 失败类型同时进运行时台账的 `lastError`（见「运行时台账」一节），所以插件页能直接看到
 「最近一次是 trap 还是超时」。
 

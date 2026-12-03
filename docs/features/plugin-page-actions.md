@@ -72,8 +72,9 @@ parent → iframe（取消）: {type:'lumen:action-result', requestId, ok:false,
 
 ## 三、两步确认
 
-非只读动作**第一次调用只发令牌，不执行**。令牌只存在 API 进程内存里（`Mutex<HashMap<…>>`），
-进程重启即失效。
+非只读动作**第一次调用只发令牌，不执行**。令牌与「已裁决」记录都落在 SQLite 的
+`page_action_tokens` 表里（schema v15），所以 120 秒窗口内**进程重启不影响确认**：重启后没确认的
+令牌照样能确认，已经裁决过的照样回 410。进程内存里不再有令牌表。
 
 ```
 iframe ──lumen:action──▶ PluginPage.tsx
@@ -93,10 +94,13 @@ iframe ──lumen:action──▶ PluginPage.tsx
 
 - **授权在宿主界面，不在插件页面里**。iframe 是插件自己的代码，它发来的任何「已确认」都不算数；
   确认层由 `PluginPage.tsx` 直接渲染，页面拿不到令牌也点不到按钮。
-- 令牌 **TTL 120 秒**，最多 50 条；到容量上限时先清过期项，再淘汰最旧的一条。
-- 令牌**一次性**：先摘掉再校验，允许、取消、过期、归属不匹配都不会留下第二次机会。
+- 令牌 **TTL 120 秒**，最多 50 条**未过期且未裁决**的；满了先清过期/已裁决的行，仍满就淘汰最旧的一条。
+- 令牌**一次性**：裁决就是库里 `resolved_at` 上的一次 CAS（`WHERE resolved_at IS NULL`），
+  允许、取消、过期、归属不匹配都不会留下第二次机会；并发两次裁决只有一个赢家。
 - **归属校验**：确认请求的插件 / 页面 / 工具必须与令牌一致，否则 400。
-- 过期返回 **410**，文案「确认已过期，请重新触发」；重放或未知令牌返回 400「确认令牌不存在或已被使用」。
+- 过期返回 **410**，文案「确认已过期，请重新触发」；已经裁决过（allow / deny / 错配消耗都算，
+  事实写在库里的 `resolved_at`）→ **410**「这条待确认已经裁决过，令牌已作废」，重启后依然是 410；
+  从未发过（含被容量挤掉的旧令牌）→ 400「确认令牌不存在或已被使用」。
 - 只读工具完全不走这条路：第一次调用直接执行并返回，与 0.44.0 相同。
 
 ## 四、HTTP 接口
@@ -117,7 +121,9 @@ POST /api/plugins/{id}/pages/{name}/actions/{tool}/confirm
      允许  200:  {plugin, page, tool, ok, content, display?, isError}
      取消  200:  {ok:false, cancelled:true}
      过期  410:  {error:"确认已过期，请重新触发", code:"gone"}
-     错配  400:  {error:"确认令牌与插件/页面/工具不匹配", …}
+     已裁决 410: {error:"这条待确认已经裁决过，令牌已作废", code:"gone"}
+     错配  400:  {error:"确认令牌与插件/页面/工具不匹配", …}（错配也消耗令牌，再来一次就是 410）
+     没发过 400: {error:"确认令牌不存在或已被使用", …}
 ```
 
 - `content` 是 `ToolOutput.content` 文本（插件工具返回值的 pretty JSON），`display` 是结构化返回值，
@@ -158,7 +164,8 @@ POST /api/plugins/{id}/pages/{name}/actions/{tool}/confirm
 | 工具执行失败 | 200，`ok:false`、`isError:true`，`content` 是失败文本 |
 
 3. **确认层**：非只读动作必须再拿到一个未过期、归属匹配、尚未使用的令牌，才会调到
-   `PluginHost::call_page_action_confirmed`。宿主层不做确认，只复核清单边界；令牌的生命周期归 API 层。
+   `PluginHost::call_page_action_confirmed`。宿主层不做确认，只复核清单边界；令牌的生命周期归 API 层
+   （令牌与裁决落在 `page_action_tokens`，所以「没用过」是库里的状态，重启后照样成立）。
 
 执行本身走现有的 `HostInner::call_tool_in`：同一套 wasm 线程、同一套超时、同一套 kv/log 权限检查。
 页面动作**没有**新增任何宿主能力。
@@ -201,6 +208,8 @@ curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:7843/api/audit?kind=too
 | 位置 | 钉住什么 |
 | --- | --- |
 | `crates/lumen-plugins/tests/page_actions.rs` | 未声明的动作被拒（含不存在的页面）；非只读动作不写 confirm 是清单错误；写了 confirm 后 `call_page_action` 仍拒绝直接执行（文案含「需要确认」）；只读动作返回 `content` + `display` |
-| `crates/lumen-api/tests/plugin_page_actions.rs` | `GET /pages` 带 `actions`/`confirm`；只读动作 200；非只读首发 202 且副作用没发生；确认后执行且审计 `allow`；取消写 `deny`；过期 410、错配 400、重放 400 |
+| `crates/lumen-api/tests/plugin_page_actions.rs` | `GET /pages` 带 `actions`/`confirm`；只读动作 200；非只读首发 202 且副作用没发生；确认后执行且审计 `allow`；取消写 `deny`；过期 410、错配 400、重放 410 |
+| `crates/lumen-api/tests/page_action_persistence.rs` | 令牌落库：同进程确认；**重启**（同一 data-dir 重开 Store 重建 AppState）后仍能确认、`pending` 仍列得出来；`expires_at` 改到过去 → 410 且文案点明过期；没发过的 `pa_…` → 400；同一令牌裁决两次 → 第二次 410（重启后也一样） |
+| `crates/lumen-store/tests/page_actions_store.rs` | 存储层：插入/读回（`args` 走 JSON 列、`session` 空为 `NULL`）；`resolve` 是 CAS（第二次 `false`）；账本只列未过期未裁决且 `created_at ASC`；容量先清过期再淘汰最旧；过期复用 `expire_page_action_token_for_test` |
 | `crates/lumen-api/tests/page_action_scope.rs` | 统一入口给 `pa_` 令牌带 `scope=always` → 400 且**令牌仍可用一次**（allow / deny / 旧端点 `always_allow` 三种写法都试）；收件箱页面条目 `source:"page"` 且 `resolve.allow.body` 不带 `scope`；批量 `always` 整批 400 后令牌照旧 |
-| `scripts/smoke.sh` | 真进程跑同一套：202 未执行、确认后执行、取消、重放（端口由 `PORT` 指定）；单条 `always` 被拒后同一令牌 `once` 仍能执行；批量 `always` 照旧 400 |
+| `scripts/smoke.sh` | 真进程跑同一套：202 未执行、确认后执行、取消、重放 410（端口由 `PORT` 指定）；单条 `always` 被拒后同一令牌 `once` 仍能执行；批量 `always` 照旧 400；**同一 `DATA_DIR` 重启**后 `pending` 仍看得到未确认令牌、能确认，已裁决的仍是 410；改库里的 `expires_at` 造过期 → 410 |

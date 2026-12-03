@@ -41,7 +41,7 @@ Web 版已经把「对话 + 工具 + 上下文 + 记忆 + 会话 + wasm 插件�
 
 | M10 模型与能力（Q） | ✅ 已完成（`v0.10.0-q`） | 模型模态（`ModelSpec.modality` 8 种 + 关键词猜测）、`/models` 模型管理页（按模态筛选/搜索/拉取/设为默认）、`AppSettings.capabilities` 六槽位能力绑定与设置页「能力模型」、`ProviderKind::jev` 决策适配器（`POST {base}/decisions`）、`decision_ask` 工具（noul/choice/score/text 四题型）；smoke 168 项 |
 
-`SCHEMA_VERSION` 当前为 14（v1 基线 + B/C/E/F + v6 `memory_entries.content_key` + v7 放宽 `sync_conflicts` + v8 `plugin_grants` + v9 `approval_events` + v10 `plugin_logs` + v11 `plugin_stats_daily` + v12 `agent_presets` + v13 `agent_presets.skills` + v14 预设使用计数 `use_count`/`last_used_at`）；新里程碑继续按顺序占号，不重排已发布条目。
+`SCHEMA_VERSION` 当前为 15（v1 基线 + B/C/E/F + v6 `memory_entries.content_key` + v7 放宽 `sync_conflicts` + v8 `plugin_grants` + v9 `approval_events` + v10 `plugin_logs` + v11 `plugin_stats_daily` + v12 `agent_presets` + v13 `agent_presets.skills` + v14 预设使用计数 `use_count`/`last_used_at` + v15 `page_action_tokens`）；新里程碑继续按顺序占号，不重排已发布条目。
 
 ## 里程碑
 
@@ -198,6 +198,7 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M67 | 0.59.0 | `v0.59.0-v36` | 插件日志跨插件聚合页 `/logs`（四张级别计数卡、按插件 tally 吃时间窗与阈值而 levels 不吃、`(at,id)` 全序游标、未知插件不 404）、`lumen doctor --remote <url>`（读远端进程状态，与 `--fix` 互斥，四种失败文案） |
 | M68 | 0.60.0 | `v0.60.0-w37` | 插件日志按内容搜索（`%`/`_` 按字面、200 字符截断、`levels` 不吃搜索而 tally 吃）、`lumen doctor --watch` 只打变化（默认 30 秒、`--watch-count` 便于测试、与 `--json`/`--fix` 互斥） |
 | M69 | 0.61.0 | `v0.61.0-x38` | 单插件日志卡接上内容搜索（与聚合页同一套防抖/回车/清空，URL 键分开为 `?logSearch=`）；聚合页不再手拼 URL；`lumen doctor --watch` 加 `--only-changes` / `--fail-only`（只影响打印，不动退出码，首轮永远整表） |
+| M84 | 0.76.0 | `v0.76.0-m53` | 页面动作令牌落库（迁移 v15，重启后仍可确认）、release 栈帧折成 `lumen+0x…` 偏移 |
 | M70 | 0.62.0 | `v0.62.0-y39` | 插件日志**导出**（`GET /api/plugins/logs/export?format=csv\|json`：BOM + CRLF + RFC4180、上限 5000 行、截断只给 `x-lumen-truncated: 1`、不接 `beforeId`）、`/logs` 聚合页页头导出按钮；把单插件卡与聚合页的筛选控件抽成共用组件 `LogFilters.tsx`（类名与 `aria-label` 一个字没改，插件卡仍用 `aria-pressed`、聚合页仍用 `data-active`） |
 | M71 | 0.63.0 | `v0.63.0-z40` | 日志导出 CLI 对等（`lumen plugin logs-export [--format] [--out] [--limit] [--level] [--since] [--until] [--plugin] [--search]`：`--out -` 不补换行、截断提示只走 stderr、库不存在时不建库，退出码 0 成功 / 2 用法 / 1 运行）；单插件日志卡也加「导出 CSV/JSON」 |
 | M72 | 0.64.0 | `v0.64.0-a41` | `lumen doctor --webhook <URL>`（变化推 JSON，失败只 stderr 不改退出码、URL 打印脱敏）与 `--webhook-all`；导出可带「口径指纹」：HTTP 多 `x-lumen-meta-sha256`（口径 JSON 的哈希，不是 CSV 正文），CLI `--meta [path]` 写 `<导出>.meta.json` 并回读磁盘算 sha256 |
