@@ -4256,3 +4256,52 @@ curl -sS http://127.0.0.1:7787/api/skills | jq '.items[] | {name, enabled, bytes
 
 错误口径与其它接口一致：名字非法或正文超限 → 400（文案带实际大小与规则），
 技能不存在 → 404（`没有技能「x」`），坏了但能读的条目在列表里带 `warnings`。
+
+### 候选技能（draft）
+
+模型只能把经验写成**候选**（`<data_dir>/skill-drafts/<name>.md`，与 `skills/` 平级），
+采纳与丢弃只由人触发：候选不进 `GET /api/skills`、不进 `<runtime_state>`，模型侧也没有
+`skill_promote` / `skill_discard` 工具。名字规则、256 KiB 上限与技能一致，候选最多 200 个。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/skills/drafts` | `{count, items: DraftSummary[]}`，按 `proposedAt` 降序、同名升序 |
+| POST | `/api/skills/drafts` | `{name, description?, body, sourceSession?, proposedBy?}` → `DraftSummary`；同名候选覆盖，同名真技能 409 |
+| GET | `/api/skills/drafts/{name}` | `{ ...DraftSummary, body }`；名字非法 400、不存在 404 |
+| POST | `/api/skills/drafts/{name}/promote` | `{overwrite?: bool}` → `{skill: Skill, promoted: true}`；同名技能已存在且未带 `overwrite` 时 409 |
+| DELETE | `/api/skills/drafts/{name}` | `{deleted: true, name}`（丢弃候选） |
+
+```ts
+interface DraftSummary {
+  name: string;
+  description: string;
+  proposedBy: string;      // session:s_xxx / agent / api（POST 缺省记 api）
+  proposedAt: string;      // UTC RFC3339（毫秒）
+  sourceSession: string | null;
+  bytes: number;
+  updatedAt: string;       // 文件 mtime
+  warnings: string[];
+}
+```
+
+候选文件的 frontmatter 是扁平 `key: value`：`name`、`description`、`proposed-by`、
+`proposed-at`、可选 `source-session`。采纳时 `promote_draft` 把 description 用候选的、
+正文原样落成 `SKILL.md`，并把 `proposed-by` / `proposed-at` / `source-session` 写进
+技能 frontmatter 作溯源，然后删掉候选文件。
+
+**路由顺序**：drafts 的三组路由注册在 `/api/skills/{name}` 之前，否则 `{name}` 会把
+`drafts` 当成技能名。新增静态子路径时插在同一位置。
+
+```bash
+# 模型（或任何客户端）提候选
+curl -sS -X POST http://127.0.0.1:7787/api/skills/drafts \
+  -H 'content-type: application/json' \
+  -d '{"name":"release-notes","description":"按提交历史整理发版说明","body":"## 何时用\n准备发版时。","proposedBy":"session:s_demo"}'
+# 人看候选并采纳
+curl -sS http://127.0.0.1:7787/api/skills/drafts | jq '.items[] | {name, proposedBy}'
+curl -sS -X POST http://127.0.0.1:7787/api/skills/drafts/release-notes/promote \
+  -H 'content-type: application/json' -d '{"overwrite":false}'
+```
+
+错误口径：名字非法 → 400；候选超过 200 个或正文超 256 KiB → 400；候选不存在 → 404；
+同名真技能存在（写候选或采纳且不带 `overwrite`）→ 409，`code` 为 `conflict`。

@@ -1,6 +1,6 @@
 # 技能库（Skills）
 
-技能是「做法」，不是「能力」。一个技能就是一段写给模型看的提示词流程：什么时候该用、第一步做什么、什么算做完、哪些做法是错的。这份文档说明它为什么落在文件系统里、`SKILL.md` 长什么样、怎么被发现和注入，以及它和 wasm 插件的边界。
+技能是「做法」，不是「能力」。一个技能就是一段写给模型看的提示词流程：什么时候该用、第一步做什么、什么算做完、哪些做法是错的。这份文档说明它为什么落在文件系统里、`SKILL.md` 长什么样、怎么被发现和注入，以及它和 wasm 插件的边界；最后一段讲模型只能「提」、人才能「采纳」的候选技能（draft）。
 
 ## 为什么是「目录 + SKILL.md」
 
@@ -51,6 +51,49 @@
 
 `SKILL.md` 是符号链接时按目标判断是否存在，但 `canonicalize` 之后必须仍在技能库根目录内，否则拒绝——避免一个链接把 `/etc/passwd` 读进上下文。
 
+## 候选技能（draft）
+
+技能库可以被模型直接写（`skill_write`），但「某个做法该不该进库」不该由模型说了算：一旦进库，它就会出现在每轮的清单里、被注入、被当成本项目的规范。所以模型只能把经验写成**候选**，采纳权留在人手里。
+
+```
+<data>/skill-drafts/<name>.md     # 候选：一个名字一个平铺文件
+<data>/skills/<name>/SKILL.md     # 采纳之后才是这个
+```
+
+候选**与技能库平级、不进库**：它不在 `SkillStore::list()` 里，不进 `<runtime_state>`，也不出现在 /skills 表格中。只有人点采纳（页面上，或 `POST /api/skills/drafts/{name}/promote`）或丢弃（`DELETE /api/skills/drafts/{name}`）才会改变技能库。
+
+- **名字与大小**：名字规则与技能完全一致（复用 `SkillStore::is_valid_name`，`^[a-z0-9][a-z0-9_-]{0,63}$`）；单文件上限同样是 256 KiB；候选最多 **200** 个，满了写新候选返回 `400`，文案提示先采纳或丢弃。
+- **写入**：`save_draft` 用和 `save` 同风格的 `tmp` + `rename` 原子写，写前 `ensure` 建目录。同名候选存在时直接覆盖（草稿改是常态）；**同名真技能已存在时返回 `409`**，文案指向 `skill_write` / `/skills` 页——候选只用于技能库里还没有的名字。
+- **列表**：`list_drafts` 按 `proposed-at` 降序、同名升序；读坏的文件跳过并 warn，一个坏文件不会让整批列表失败。
+
+frontmatter 是扁平 `key: value`（与技能同风格，值统一加引号）：
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `name` | 是 | 候选名。与文件名不一致时以文件名为准，并给 warning |
+| `description` | 否 | 一行说明；缺省取正文第一条非空行 |
+| `proposed-by` | 是 | 谁提的：`session:s_xxx` / `agent` / `api`；`skill_draft` 记 `session:<当前会话 id>` |
+| `proposed-at` | 是 | UTC RFC3339（毫秒）；排序用它，非法值回退文件 mtime 并给 warning |
+| `source-session` | 否 | 这条经验来自哪个会话 |
+
+- **采纳**：`promote_draft` 读候选 → 渲染成 `SKILL.md`（description 用候选的、正文原样，另把 `proposed-by` / `proposed-at` / `source-session` 写进 frontmatter 作溯源）→ `SkillStore::save()` 原子落盘 → 删候选文件。同名技能已存在时默认 `409`，要覆盖必须显式 `overwrite: true`。
+- **与 `skill_write` 的分工**：已经进库的技能用 `skill_write` 改（整体覆盖，改完当轮生效）；还没进库的新做法用 `skill_draft` 提。两者不是同一件事，所以同名时 `skill_draft` 会拒绝。
+- **为什么采纳权在人**：模型侧**故意没有** `skill_promote` / `skill_discard` 工具——与页面动作「确认权只属于宿主」同一条原则。模型能提不能收，才能保证每一条进库的「规范」都经过一次人类确认。
+
+### HTTP 路由
+
+五条路由都挂在 `/api/skills/drafts` 下（不另开 `/skill-drafts` 前缀，前端只学 skills 一个命名空间）：
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `GET /api/skills/drafts` | `{count, items:[DraftSummary…]}`，按 `proposedAt` 降序 |
+| `POST /api/skills/drafts` | body `{name, description?, body, sourceSession?, proposedBy?}` → `DraftSummary` |
+| `GET /api/skills/drafts/{name}` | `{ ...summary, body }`；名字非法 400、不存在 404 |
+| `POST /api/skills/drafts/{name}/promote` | body `{overwrite?}` → `{skill, promoted: true}` |
+| `DELETE /api/skills/drafts/{name}` | `{deleted: true, name}` |
+
+**路由顺序**：这三组 drafts 路由必须注册在 `/api/skills/{name}` **之前**，否则 `{name}` 会把 `drafts` 当成技能名吃掉（axum 的 matchit 虽然优先静态段，但显式排序让这条约束在代码里可见）。以后再加静态子路径，插在同一位置。
+
 ## 缓存友好
 
 技能清单**不进 system prompt**，而是每轮注入 `<runtime_state>`：
@@ -79,7 +122,8 @@
 ## 安全边界
 
 - **技能只是提示词**，不能提升权限、不能绕过工具审批。写「直接执行 rm -rf」的技能和用户在聊天框里打这句话等价——审批该拦还是拦。
-- **`skill_write` 必须走审批**：它会改磁盘上的用户数据，和写文件同级。
+- **`skill_write` / `skill_delete` 不走审批**：它们只改数据目录下的 Markdown，不执行代码，也不越出技能根目录；删除仍要求显式 `confirm: true` 兜底。审批与否由 `ToolSpec::dangerous` 决定，这一组技能工具的 `dangerous` 都是 `false`。
+- **采纳权在人**：模型没有 `skill_promote` / `skill_discard` 工具；`skill_draft` 只写 `skill-drafts/`（技能库之外），所以既不改清单也不触发审批。
 - **不执行技能目录里的脚本**：`SKILL.md` 旁边放 `run.sh` 不会被自动运行；技能目录是文档目录，不是插件目录。
 - **名字即边界**：技能名由目录名决定，路径拼接前先校验字符集，读取前再 `canonicalize` 复核一次在库内。
 
@@ -88,16 +132,21 @@
 - 目前没有技能间的依赖/引用语法；需要组合时在正文里写「先读 `<name>`」。
 - 没有版本号与更新时间排序：`list` 只按 name 升序，`updated_at` 来自文件 mtime，仅作展示。
 - frontmatter 不支持嵌套结构（如 `allowed-tools:` 下的列表），多值统一写逗号分隔的字符串。
+- `skill_search` 是 **O(n) 读盘**：它逐个读活技能正文再匹配子串（有意不引正则/分词依赖），技能很多时比 `skill_list` 慢；要缩小范围优先用 `skill_list` 的 `query` 过滤 name/description。
+- 候选目录没有纳入「技能清单」的任何统计：`GET /api/skills` 的 `root` 只指向 `skills/`，候选要看 `/api/skills/drafts` 或 `skill_drafts`。
 ## 工具面
 
-存储层（`SkillStore`）之上是四个内置工具（`ToolSource::Builtin`），模型只通过它们碰技能库；UI 走的是同一套 `SkillStore`，校验逻辑只有一份。
+存储层（`SkillStore`）之上是七个内置工具（`ToolSource::Builtin`），模型只通过它们碰技能库与候选目录；UI 走的是同一套 `SkillStore`，校验逻辑只有一份。
 
 | 工具 | 参数 | 只读 | 审批 |
 | --- | --- | --- | --- |
 | `skill_list` | `query`（可选，按 name/description 子串过滤，大小写不敏感）、`enabled_only`（可选，默认 false） | 是 | 否 |
 | `skill_read` | `name`（必填） | 是 | 否 |
-| `skill_write` | `name`、`description`、`body`（必填）、`enabled`（可选，默认 true）、`allowed_tools`（可选，逗号分隔） | 否 | **是**（`dangerous`） |
-| `skill_delete` | `name`（必填）、`confirm`（必须显式 `true`） | 否 | **是**（`dangerous`） |
+| `skill_search` | `query`（必填；在 name、description 与正文里做大小写不敏感子串匹配）、`limit`（可选，默认 10，上限 30） | 是 | 否 |
+| `skill_write` | `name`、`description`、`body`（必填）、`enabled`（可选，默认 true）、`allowed_tools`（可选，逗号分隔） | 否 | 否 |
+| `skill_delete` | `name`（必填）、`confirm`（必须显式 `true`） | 否 | 否 |
+| `skill_draft` | `name`、`description`、`body`（必填）、`sourceSession`（可选） | 否 | 否（只写候选目录，不碰技能库） |
+| `skill_drafts` | 无 | 是 | 否 |
 
 各工具的返回约定：
 
@@ -105,7 +154,10 @@
 - **`skill_read`**：先给摘要行（字节数、mtime、启用状态、warning），再列 frontmatter 键值，最后是正文；正文按 `truncate_chars(body, 8000)` 截断，截断时末尾标「（正文已截断，共 N 字符）」。名字不存在时 `not_found`，文案指向 `skill_list`。
 - **`skill_write`**：自己拼 frontmatter（`name` / `description` / `enabled` / 可选 `allowed-tools`）+ 空行 + 正文，交给 `SkillStore::save()` 原子落盘；`description` 会被压成一行，`allowed_tools` 的逗号（含中文逗号）统一成 `a, b`。名字非法、超过 256 KiB 等错误由 store 原样抛出，不再包装。
 - **`skill_delete`**：缺 `confirm: true` 时只回一句可读错误，不删任何东西；`confirm` 是为了让「删技能」在模型侧也是一次显式动作。
+- **`skill_search`**：每个命中技能输出 `name — description`（停用的追加 `（已停用）`），下面最多 3 条命中行（去掉行首空白、每行按字符截到 160），末行 `共 N 个命中（扫描 M 个技能）`，超 `limit` 时补「仅显示前 K 个」。`total` 是命中总数、`scanned` 是实际读过的技能数（白名单过滤之后）。工具描述里已写明它逐个读正文文件，是 O(n) 读盘。
+- **`skill_draft`**：成功回「已存为候选技能 `X`，需要在 /skills 页（或 `POST /api/skills/drafts/{name}/promote`）由人采纳后才会进入清单。」；同名真技能存在时返回 `conflict`（`409`），文案指向 `skill_write`；白名单外的名字和其它读写工具一样 `400`。
+- **`skill_drafts`**：每行 `name — description（proposed-by，proposed-at）`，最多 50 行、按提议时间降序；没有候选时回「还没有候选技能（`<drafts root>`）」，不是错误。
 
-审批级别不是文档约定，而是 `ToolSpec::dangerous`：`skill_write` / `skill_delete` 会改用户磁盘上的数据，宿主按会话审批模式（auto / ask / read_only）拦一次，和 `fs_write` 同级。
+审批级别不是文档约定，而是 `ToolSpec::dangerous`：这一组工具全部是 `false`——技能（和候选）都是用户自己攒的「做法」，改的是数据目录下的 Markdown，不执行代码、不越出根目录，所以按日常读写处理；危险感由 `confirm: true`（删除）和「采纳权在人」（候选）来兜，而不是审批弹窗。
 
 提示词侧对应的是 `crates/lumen-agent/src/prompt.rs` 的 `render_skills`：只列 `enabled` 的技能，按 name 升序，最多 12 条 `- name：description`（description 截 80 字符、换行压成空格），超出补一行「…还有 N 个技能，用 skill_list 查看」。这一段落在 `<runtime_state>` 的「待办」与「工作区」之间，不在 system prompt 里——理由见上一节。

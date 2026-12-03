@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.76.0-m53`，`cargo test --workspace` 878 passed、smoke 526 项、e2e 523 项（46 页），
+版本基线：`v0.77.0-n54`，`cargo test --workspace` 902 passed、smoke 535 项、e2e 556 项（48 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
@@ -792,3 +792,44 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 **数字**：`cargo test --workspace` **878 passed**（+16）、release smoke **526/526**（+4）、release e2e **523/523 @ 46 页**（未加组，服务端行为对页面透明）、clippy `-D warnings`/fmt/tsc/build 全绿；release 47,478,200 B；7787 = 0.76.0。
 
 **没做、也不打算现在做**：把页面令牌并进 `approval_events` 那张表。两者形状差得远（页面令牌带 `plugin/page/tool/args` 四元组和 120 秒 TTL，工具审批带 `callId`、600 秒 TTL 与 5 分钟墓碑），硬塞一张表会让收件箱查询长出一串 `CASE`；现在的两条表 + 同一个 resolve 入口更清楚。**「存储机理不同」不再等于「用户能看到两种行为」**——这正是上节把它列为缺口的原始含义，所以这条算收口。
+
+## 四十九、0.77.0 的复核（技能自己「提」，人才能「采纳」）
+
+这一轮动的是 m04015 里那句「后续还需要加入 Skills（以及 Skills 自我管理相关工具）」——
+**注意「自我管理」四个字不是「让模型随便写库」**，而是让模型能把一条做过的事沉淀成可复用的做法，
+并且**由人来决定它进不进技能库**。所以这一版的关键不是新工具，是**权力的边界**。
+
+| 模型能做什么 | 模型不能做什么 | 为什么这样切 |
+| --- | --- | --- |
+| `skill_drafts` 看候选（只读）、`skill_draft` 写候选（落 `<data>/skill-drafts/<name>.md`）、`skill_search` 在正文里找现成技能 | 没有 `skill_promote`、没有 `skill_discard`，也没有任何工具能改「候选 → 技能库」这一步 | 技能是**提示词**：一段被注入进 system/`<runtime_state>` 的文本就是一次对模型的授权。让模型自己写进去，等于让它自己给自己加权限。采纳留在 `/skills` 页（或 `POST /api/skills/drafts/{name}/promote`），人看原文、点确认，和「页面动作的确认权只在宿主」是同一条原则 |
+
+**这轮的实现取舍**
+
+1. **候选不进库、不进 `SkillStore::list()`、不进 `<runtime_state>`、不占 `/api/skills` 的 root 统计**——
+   它与技能库**平级**（`skill-drafts/`），一个名字一个平铺文件。理由：候选是「待 review 的原料」，
+   一旦混进清单，模型就会把它当成已有能力去引用，而它还没被人看过。
+2. **同名真技能已存在 → 409**，文案指向 `skill_write` / `/skills` 页：候选只用于「库里还没有的名字」。
+   同名候选可以覆盖（草稿改是常态）。
+3. **上限 200**，只在**新建**时判；覆盖已有候选不受限——否则改到第 201 版时用户会突然存不进去。
+4. **采纳 = 渲染 + `save` + 删候选**（`promote_draft`），description 用候选的、正文原样、补 `enabled: true`
+   与 `proposed-by`/`proposed-at`（可选 `source-session`）溯源：技能里要留下「这是谁、什么时候提的」。
+5. **`skill_search` 保持 O(n) 读盘**，不引索引、不引分词。理由写在工具 description 里：
+   名字/说明/正文的大小写不敏感子串，够用且没有依赖；技能库到几千个再谈索引。
+6. **前端不做 Markdown 渲染**（`<pre>` 原样）：review 的对象就是**原文**，渲染反而让「它到底会注入什么」变糊。
+   顺带修掉一个真 bug——采纳换的是同一技能的正文，编辑器 key 只跟名字走会留旧基线，
+   人再点一次保存就把草稿盖回去；现在 key 带 `epoch` 重挂载。
+
+**证据**
+
+| 项 | 数字 / 位置 |
+| --- | --- |
+| 存储层 | `crates/lumen-store/src/skills.rs:442 MAX_DRAFTS`、`:534 list_drafts`（`proposed_at` 降序 + 同名升序，坏文件跳过）、`:572 save_draft`（tmp+rename 原子写）、`:634 promote_draft`（含 `overwrite`）；`crates/lumen-store/tests/skills_drafts.rs` 13 个 |
+| HTTP | `crates/lumen-api/src/routes/skills.rs:25-38`（`/skills/drafts` 注册在 `/skills/{name}` **之前**，否则 `{name}` 会把 `drafts` 当技能名吃掉）、`:224/:233/:255/:268/:282` 五条；`crates/lumen-api/tests/skill_drafts.rs` 5 个；openapi **238 ops / 193 paths** |
+| 工具 | `crates/lumen-tools/src/skill_tools.rs:433 skill_search`（`limit` 默认 10、`.clamp(1,30)`、每技能最多 3 条命中行、每行按**字符**截 160）、`:565 skill_draft`、`:627 skill_drafts`；三者 `dangerous=false` 且**无** promote/discard |
+| CLI | 新建 `crates/lumen-server/src/skill_cli.rs`（`lumen skill list\|show\|search`，只读、`--json`、退出码 0/1/2、不 mkdir）；`crates/lumen-server/src/main.rs:31/112/140` 接线；README CLI 表 +1 行 |
+| 前端 | `web/src/pages/skills/SkillDrafts.tsx`（面板 `[data-skill-drafts]`、行 `[data-draft-name]`、查看浮层 `<pre>`、409 → 覆盖确认）、`web/src/pages/skills/SkillsPage.tsx` 的 `setDetailEpoch` 修复；`web/src/lib/{types,api,mock}.ts` |
+| 测试 | `cargo test --workspace` **902 passed**（878 → +24）、release smoke **535/535**（+9：5 项候选技能 + 4 项 `lumen skill` CLI）、release e2e **556/556 @ 48 页**（+33：桌面 27 + 窄屏 6） |
+| 打包 | release 47,655,096 B；7787 已重启为 0.77.0（`{"name":"lumen","ok":true,"version":"0.77.0"}`） |
+
+**这一轮没有解决的**：候选没有任何「淘汰」机制（垃圾候选会一直躺在 200 个上限里，直到人手动丢弃）；
+`skill_search` 的中文命中只看字面，没做同义/拼音；Windows 真机跑测仍缺一台机器。
