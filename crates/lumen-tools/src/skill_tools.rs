@@ -19,7 +19,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use lumen_core::models::{ToolSource, ToolSpec};
 use lumen_core::{Error, Result};
-use lumen_store::{DraftOrigin, DraftSummary, Skill, SkillStore};
+use lumen_store::{DraftOrigin, DraftSummary, Skill, SkillStore, SkillUsageKind};
 use serde_json::{json, Value};
 
 use crate::{
@@ -244,6 +244,15 @@ impl Tool for SkillRead {
             }
             Err(err) => return Err(err),
         };
+        // 台账：正文真的进了上下文才算「读」。顺序是「先读成功再记」，读失败不该计数。
+        // 台账是旁路观测：写失败只 warn，不影响这次工具调用。
+        if let Err(err) = ctx
+            .store
+            .bump_skill_usage(&[(&name, SkillUsageKind::Read)])
+            .await
+        {
+            tracing::warn!(error = %err, skill = %name, "技能使用台账写入失败（read）");
+        }
         Ok(ToolOutput::ok(render_skill(&skill)).with_display(render_display(&skill)))
     }
 }
@@ -469,6 +478,21 @@ impl Tool for SkillSearch {
         };
         let returned = outcome.hits.len();
         let truncated = outcome.total > returned;
+        // 台账：只有**真的会进上下文**的命中才算「检索到」。索引里被 limit 截掉的不记，
+        // 否则 `searched` 会变成「库里有几个技能提到这个词」，与「模型看到过」无关。
+        let seen: Vec<(&str, SkillUsageKind)> = outcome
+            .hits
+            .iter()
+            .take(limit)
+            .filter(|hit| match &allowed {
+                None => true,
+                Some(names) => names.iter().any(|name| name == &hit.name),
+            })
+            .map(|hit| (hit.name.as_str(), SkillUsageKind::Searched))
+            .collect();
+        if let Err(err) = ctx.store.bump_skill_usage(&seen).await {
+            tracing::warn!(error = %err, "技能使用台账写入失败（search）");
+        }
 
         let mut hits: Vec<Value> = Vec::new();
         let mut total = 0usize;
@@ -709,6 +733,66 @@ mod tests {
         let config = AppConfig::resolve(Some(dir.to_path_buf()), None).expect("配置");
         let store = Store::open(config.db_path()).expect("内存外的临时库");
         ToolContext::new(store, config, "s_skill_tools")
+    }
+
+    /// 台账：`skill_read` 记 Read、`skill_search` 记 Searched，且都不影响工具结果。
+    ///
+    /// `picked` 由提示词侧（`lumen-agent`）记，这里只钉工具能记的两个信号。
+    #[tokio::test]
+    async fn read_and_search_record_usage_signals() {
+        let dir = TempDir::new("usage");
+        let ctx = context(dir.path());
+        SkillWrite
+            .call(
+                &ctx,
+                json!({
+                    "name": "deploy-flow",
+                    "description": "部署流程",
+                    "body": "## 步骤\n1. 先跑构建流程。\n",
+                }),
+            )
+            .await
+            .expect("写成功");
+
+        // 读之前台账是空的（写入技能不该计数）。
+        let before = ctx.store.skill_usage(1).await.expect("读台账");
+        assert!(before.items.is_empty(), "{:?}", before.items);
+
+        SkillRead
+            .call(&ctx, json!({ "name": "deploy-flow" }))
+            .await
+            .expect("读成功");
+        let hit = SkillSearch
+            .call(&ctx, json!({ "query": "构建流程" }))
+            .await
+            .expect("搜成功");
+        assert!(!hit.is_error);
+
+        // 同一行三个人共用 last_at，这里只钉三列计数。
+        let after = ctx.store.skill_usage(1).await.expect("读台账");
+        let row = after
+            .items
+            .iter()
+            .find(|row| row.skill == "deploy-flow")
+            .expect("台账里应该出现 deploy-flow");
+        assert_eq!(row.read, 1, "skill_read 记一次");
+        assert_eq!(row.searched, 1, "检索命中记一次");
+        assert_eq!(row.picked, 0, "工具侧不记 picked");
+        assert_eq!(after.totals.skills, 1);
+
+        // 白名单外的技能不会被检索到，也就不会记 Searched。
+        let off = SkillSearch
+            .call(&ctx, json!({ "query": "构建流程" }))
+            .await
+            .expect("再搜一次");
+        assert!(!off.is_error);
+        let again = ctx.store.skill_usage(1).await.expect("读台账");
+        let row = again
+            .items
+            .iter()
+            .find(|row| row.skill == "deploy-flow")
+            .expect("仍在台账里");
+        assert_eq!(row.searched, 2, "再搜一次再记一次");
     }
 
     #[tokio::test]

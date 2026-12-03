@@ -27,7 +27,9 @@ use lumen_core::models::{
 };
 use lumen_core::time;
 use lumen_core::{Error, Result};
-use lumen_store::{release_version, render_with_system, MemoryFilter, SkillStore, Store};
+use lumen_store::{
+    release_version, render_with_system, MemoryFilter, SkillStore, SkillUsageKind, Store,
+};
 use lumen_tools::ToolRegistry;
 use serde_json::{json, Map};
 
@@ -425,7 +427,7 @@ async fn render_dynamic(
     let allowed = session_skills(session);
     // 技能清单按「与本轮用户消息的相关度」挑前 N 个：库大了以后，纯按名字取前
     // 12 个等于随机——用户提到的东西可能排在字母表末尾。索引与工具/页面共用。
-    out.push_str(&render_skills(config, allowed.as_deref(), &last_user));
+    out.push_str(&render_skills(store, config, allowed.as_deref(), &last_user).await);
     out.push_str("\n### 工作区\n");
     out.push_str(&format!("- 根目录：{}\n", workspace.display()));
     out.push_str("- 文件工具只能在该目录内读写，路径请写作相对路径。\n");
@@ -451,7 +453,12 @@ fn session_skills(session: &Session) -> Option<Vec<String>> {
 /// `allowed` 来自会话自身（`meta.skills`），不随时钟变化；为空表示不限制。
 /// 排序必须确定：命中按 `(score desc, name asc)`，补齐按 `name asc`——否则同一轮
 /// 两次渲染会给出不同字节（对缓存与复现都不友好）。没有技能时返回空串，不留空标题。
-fn render_skills(config: &AppConfig, allowed: Option<&[String]>, query: &str) -> String {
+async fn render_skills(
+    db: &Store,
+    config: &AppConfig,
+    allowed: Option<&[String]>,
+    query: &str,
+) -> String {
     let store = SkillStore::new(config.data_dir.join("skills"));
     let index = lumen_store::shared_index(store.root());
     let picked = {
@@ -465,6 +472,16 @@ fn render_skills(config: &AppConfig, allowed: Option<&[String]>, query: &str) ->
     let (rows, total) = picked;
     if rows.is_empty() {
         return String::new();
+    }
+    // 台账：这一轮模型**有机会**看到这些技能（被写进 `<runtime_state>`）。
+    // 记在这里而不是记在「模型读了」上：两者回答不同问题，`read` 由 skill_read 记。
+    let bumped: Vec<(&str, SkillUsageKind)> = rows
+        .iter()
+        .map(|row| (row.name.as_str(), SkillUsageKind::Picked))
+        .collect();
+    if let Err(err) = db.bump_skill_usage(&bumped).await {
+        // 旁路观测失败不能影响提示词：少了这一条计数比少了一段技能清单轻得多。
+        tracing::warn!(error = %err, "技能使用台账写入失败（picked）");
     }
 
     let mut out = String::from("\n### 可用技能\n");
@@ -689,6 +706,22 @@ mod tests {
             state.contains("没列出的可以用 `skill_search` 搜"),
             "内容被截断时要给出口：{state}"
         );
+
+        // 台账：写进 `<runtime_state>` 的技能记一次 `picked`；没被挑中的不记。
+        let usage = store.skill_usage(1).await.expect("读台账");
+        let picked: Vec<&str> = usage.items.iter().map(|row| row.skill.as_str()).collect();
+        assert!(picked.contains(&"zeta-deploy"), "被挑中的要记：{picked:?}");
+        assert!(
+            !picked.contains(&"aaa-13"),
+            "排在 12 个槽位之外的技能不该记 picked：{picked:?}"
+        );
+        let zeta = usage
+            .items
+            .iter()
+            .find(|row| row.skill == "zeta-deploy")
+            .expect("zeta-deploy 行");
+        assert_eq!(zeta.picked, 1);
+        assert_eq!(zeta.read, 0, "提示词不记 read");
         assert!(
             state.contains("…还有 3 个技能"),
             "15 个技能只列 12 个，剩 3 个：{state}"

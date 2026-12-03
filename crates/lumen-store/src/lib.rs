@@ -14,6 +14,7 @@ mod migrate_v12;
 mod migrate_v13;
 mod migrate_v14;
 mod migrate_v15;
+mod migrate_v16;
 mod migrate_v2;
 mod migrate_v3;
 mod migrate_v4;
@@ -47,6 +48,7 @@ mod routing;
 mod sessions;
 mod settings;
 mod skill_index;
+mod skill_usage;
 mod skills;
 pub mod teams;
 mod todos;
@@ -83,6 +85,10 @@ pub use presets::{
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use sessions::{auto_title, SessionFilter, SessionRefs};
 pub use skill_index::{shared_index, tokenize, IndexStats, SearchOutcome, SkillIndex, SkillMatch};
+pub use skill_usage::{
+    SkillUsageKind, SkillUsageRow, SkillUsageSummary, SkillUsageTotals, SKILL_USAGE_DAYS_MAX,
+    SKILL_USAGE_DAYS_MIN,
+};
 pub use skills::{
     Draft, DraftBucket, DraftOrigin, DraftSummary, PurgeReport, Skill, SkillStore, SkillSummary,
     MAX_DRAFTS, SLEEPING_AFTER_DAYS, STALE_AFTER_DAYS,

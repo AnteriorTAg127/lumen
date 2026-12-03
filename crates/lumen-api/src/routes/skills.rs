@@ -15,7 +15,10 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use lumen_store::{shared_index, Draft, DraftBucket, DraftOrigin, Skill, SkillStore, SkillSummary};
+use lumen_store::{
+    shared_index, Draft, DraftBucket, DraftOrigin, Skill, SkillStore, SkillSummary,
+    SKILL_USAGE_DAYS_MAX, SKILL_USAGE_DAYS_MIN,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -41,6 +44,8 @@ pub fn router() -> Router<Arc<AppState>> {
         // 这里仍显式写在上方，和 drafts 的理由一样——顺序即契约。
         .route("/skills/search", get(search_skills))
         .route("/skills/index", get(skill_index_stats))
+        // 使用台账同样是静态段：`usage` 不是技能名，必须排在 `/skills/{name}` 之前。
+        .route("/skills/usage", get(skill_usage))
         .route(
             "/skills/{name}",
             get(read_skill)
@@ -72,6 +77,21 @@ pub struct SkillSearchQuery {
     #[serde(default)]
     pub limit: Option<usize>,
 }
+
+/// `GET /api/skills/usage` 的查询参数。
+///
+/// `days` 故意收成字符串而不是 `i64`：交给 axum 的 Query 反序列化时，`?days=abc`
+/// 会被框架拒成一段英文的提取失败，文案与本接口的 400 对不上。这里自己 parse，
+/// 非整数与越界走**同一句**中文。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUsageQuery {
+    #[serde(default)]
+    pub days: Option<String>,
+}
+
+/// `days` 缺省值：一周正好覆盖「昨天有没有用」到「上个工作日的习惯」。
+const SKILL_USAGE_DEFAULT_DAYS: i64 = 7;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -243,6 +263,28 @@ async fn skill_index_stats(State(state): State<Arc<AppState>>) -> ApiResult<Json
     let mut guard = index.lock().unwrap_or_else(|poison| poison.into_inner());
     guard.refresh(&store).api()?;
     Ok(Json(json!(guard.stats())))
+}
+
+/// `GET /api/skills/usage?days=7`：按天累加的技能使用台账。
+///
+/// **只读**：没有写入口是刻意的——台账由程序写（提示词挑中 / 检索命中 / `skill_read`
+/// 成功），不是用户写。`days` 缺省 7；非整数或越界一律 400，不静默 clamp
+/// （store 侧的 clamp 只是兜底，接口层要把用户的笔误说出来）。
+async fn skill_usage(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SkillUsageQuery>,
+) -> ApiResult<Json<Value>> {
+    let days = match query.days.as_deref() {
+        None => SKILL_USAGE_DEFAULT_DAYS,
+        Some(text) => text
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|days| (SKILL_USAGE_DAYS_MIN..=SKILL_USAGE_DAYS_MAX).contains(days))
+            .ok_or_else(|| ApiError::bad_request("days 必须是 1–365 的整数"))?,
+    };
+    let summary = state.store.skill_usage(days).await.api()?;
+    Ok(Json(json!(summary)))
 }
 
 async fn read_skill(

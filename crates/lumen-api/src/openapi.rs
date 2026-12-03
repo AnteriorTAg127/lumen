@@ -588,6 +588,14 @@ pub fn routes() -> Vec<Route> {
             "检索索引规模与刷新状态",
             false,
         ),
+        // 使用台账也是静态段：`usage` 必须排在 `/api/skills/{name}` 之前。
+        (
+            "GET",
+            "/api/skills/usage",
+            "skills",
+            "技能使用台账（按 UTC 天累加，只读）",
+            false,
+        ),
         // 候选技能：`/api/skills/drafts` 先于 `/api/skills/{name}` 注册，避免被当成技能名。
         ("GET", "/api/skills/drafts", "skills", "候选技能列表", false),
         ("POST", "/api/skills/drafts", "skills", "写候选技能", false),
@@ -2250,6 +2258,85 @@ pub fn document() -> Value {
                         }
                     }
                 }
+            });
+        }
+        // 技能使用台账：只读窗口。`days` 缺省 7，非整数/越界一律 400（同一句文案），
+        // 不做 clamp；`since` 与 `day` 全部按 UTC 天算。没有写入口是刻意的：
+        // 台账由程序写（提示词挑中 / 检索命中 / `skill_read` 成功），不是用户写。
+        if method == "GET" && path == "/api/skills/usage" {
+            query_parameters.push(json!({
+                "name": "days",
+                "in": "query",
+                "required": false,
+                "schema": { "type": "integer", "minimum": 1, "maximum": 365, "default": 7 },
+                "description": "窗口天数（UTC 天）。缺省 7；非整数或越界 → 400，\
+                    消息固定为「days 必须是 1–365 的整数」，不静默 clamp"
+            }));
+            op["responses"]["200"] = json!({
+                "description": "按天累加的使用台账。items 已按 skill 跨天聚合，\
+                    按 picked+searched+read 降序、同分按 skill 升序；totals.skills 是\
+                    窗口里出现过的不同技能数（不是行数）。since = 今天-(days-1)，UTC 日期",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["days", "since", "items", "totals"],
+                            "properties": {
+                                "days": { "type": "integer", "description": "实际生效的窗口天数（1–365）" },
+                                "since": {
+                                    "type": "string",
+                                    "description": "窗口起点 UTC 日期 YYYY-MM-DD（含当天）"
+                                },
+                                "items": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["skill", "picked", "searched", "read", "lastAt"],
+                                        "properties": {
+                                            "skill": {
+                                                "type": "string",
+                                                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                                            },
+                                            "picked": {
+                                                "type": "integer",
+                                                "description": "被提示词挑中（进 <runtime_state> 技能清单）的次数"
+                                            },
+                                            "searched": {
+                                                "type": "integer",
+                                                "description": "出现在 skill_search 检索结果里的次数"
+                                            },
+                                            "read": {
+                                                "type": "integer",
+                                                "description": "skill_read 成功读到正文的次数"
+                                            },
+                                            "lastAt": {
+                                                "type": "string",
+                                                "description": "窗口内最后一次写入的 UTC RFC3339 毫秒时间戳"
+                                            }
+                                        }
+                                    }
+                                },
+                                "totals": {
+                                    "type": "object",
+                                    "required": ["picked", "searched", "read", "skills"],
+                                    "properties": {
+                                        "picked": { "type": "integer" },
+                                        "searched": { "type": "integer" },
+                                        "read": { "type": "integer" },
+                                        "skills": {
+                                            "type": "integer",
+                                            "description": "窗口里出现过的不同技能数（items.length）"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            op["responses"]["400"] = json!({
+                "description": "days 不是 1–365 的整数（含 0 / 999 / abc / 小数 / 空串），\
+                    消息固定为「days 必须是 1–365 的整数」；不做 clamp"
             });
         }
         // 路径占位符按 `{name}` 自动补成 path 参数，省得每条手写一遍；再拼上查询参数。
