@@ -32,9 +32,9 @@ const MAX_LIST_LINES: usize = 50;
 /// `skill_search` 默认返回条数与硬上限。
 const DEFAULT_SEARCH_LIMIT: usize = 10;
 const MAX_SEARCH_LIMIT: usize = 30;
-/// 每个命中技能最多给几条命中行，以及每行的字符上限。
-const MAX_HIT_LINES: usize = 3;
-const HIT_LINE_CHARS: usize = 160;
+// 命中行的条数与截断长度由索引层决定（`lumen_store::skill_index` 的
+// `MAX_HIT_LINES` / `HIT_LINE_CHARS`）：工具层不再自己裁，两处各裁一次只会
+// 让「工具看到的」和「页面看到的」不一样。
 /// `skill_drafts` 一次最多列多少条候选。
 const MAX_DRAFT_LINES: usize = 50;
 /// 单次读取返回的正文上限（字符）。
@@ -455,66 +455,58 @@ impl Tool for SkillSearch {
     }
 
     async fn call(&self, ctx: &ToolContext, args: Value) -> Result<ToolOutput> {
-        let query = require_str(&args, &["query"])?.trim().to_lowercase();
+        let raw_query = require_str(&args, &["query"])?;
+        let query = raw_query.trim().to_string();
         let limit = arg_i64(&args, &["limit"], DEFAULT_SEARCH_LIMIT as i64)
             .clamp(1, MAX_SEARCH_LIMIT as i64) as usize;
         let store = store(ctx);
         let allowed = allowlist(ctx).await;
-        let all = store.list()?;
+        // 走进程内索引：目录没变时只比指纹、不重读正文；变了只重读变的那几篇。
+        let index = lumen_store::shared_index(store.root());
+        let outcome = {
+            let mut guard = index.lock().unwrap_or_else(|poison| poison.into_inner());
+            guard.search(&store, &query, MAX_SEARCH_LIMIT)?
+        };
+        let returned = outcome.hits.len();
+        let truncated = outcome.total > returned;
 
         let mut hits: Vec<Value> = Vec::new();
-        let mut scanned = 0usize;
         let mut total = 0usize;
-        for entry in &all {
+        for hit in outcome.hits {
             if let Some(names) = &allowed {
-                if !names.iter().any(|name| name == &entry.name) {
+                if !names.iter().any(|name| name == &hit.name) {
                     continue;
                 }
-            }
-            let skill = match store.read(&entry.name) {
-                Ok(skill) => skill,
-                // 扫描中途读到坏文件：跳过，不让一次搜索整体失败。
-                Err(err) => {
-                    tracing::warn!(skill = %entry.name, %err, "搜索技能时读取失败，已跳过");
-                    continue;
-                }
-            };
-            scanned += 1;
-            let name_hit = skill.summary.name.to_lowercase().contains(&query);
-            let description_hit = skill.summary.description.to_lowercase().contains(&query);
-            let body_lower = skill.body.to_lowercase();
-            let body_hit = body_lower.contains(&query);
-            if !(name_hit || description_hit || body_hit) {
-                continue;
             }
             total += 1;
             if hits.len() >= limit {
-                // 已经够了：继续数 total，但不再构造命中行。
                 continue;
             }
-            let mut lines: Vec<String> = Vec::new();
-            for line in skill.body.lines() {
-                if lines.len() >= MAX_HIT_LINES {
-                    break;
-                }
-                if line.to_lowercase().contains(&query) {
-                    lines.push(hit_line(line));
-                }
-            }
             hits.push(json!({
-                "name": skill.summary.name,
-                "description": skill.summary.description,
-                "enabled": skill.summary.enabled,
-                "lines": lines,
+                "name": hit.name,
+                "description": hit.description,
+                "enabled": hit.enabled,
+                "score": hit.score,
+                "lines": hit.lines,
             }));
         }
+        // 白名单可能滤掉一部分命中；`total` 只数白名单内的，`partial` 如实说明
+        // 「索引里还有更多，只是没取出来」——不把库内总数灌进 total，那会让
+        // 「本会话能用的技能有几个」变成一个假数。
+        let scanned = outcome.scanned;
 
         if total == 0 {
             return Ok(ToolOutput::ok(format!(
-                "没有匹配「{}」的技能（扫描 {scanned} 个技能）",
-                args.get("query").and_then(Value::as_str).unwrap_or("")
+                "没有匹配「{query}」的技能（扫描 {scanned} 个技能，索引重读 {} 篇）",
+                outcome.refreshed
             ))
-            .with_display(json!({ "total": 0, "scanned": scanned, "hits": [] })));
+            .with_display(json!({
+                "total": 0,
+                "scanned": scanned,
+                "refreshed": outcome.refreshed,
+                "partial": false,
+                "hits": [],
+            })));
         }
 
         let mut text = String::new();
@@ -534,7 +526,7 @@ impl Tool for SkillSearch {
         }
         text.push_str(&format!(
             "共 {total} 个命中（扫描 {scanned} 个技能{}）",
-            if total > hits.len() {
+            if truncated {
                 format!("，仅显示前 {} 个", hits.len())
             } else {
                 String::new()
@@ -543,19 +535,11 @@ impl Tool for SkillSearch {
         Ok(ToolOutput::ok(text).with_display(json!({
             "total": total,
             "scanned": scanned,
+            "refreshed": outcome.refreshed,
+            "partial": truncated,
             "hits": hits,
         })))
     }
-}
-
-/// 命中行：去掉行首空白，按字符截到 [`HIT_LINE_CHARS`]。
-fn hit_line(line: &str) -> String {
-    let trimmed = line.trim_start();
-    let mut text: String = trimmed.chars().take(HIT_LINE_CHARS).collect();
-    if trimmed.chars().count() > HIT_LINE_CHARS {
-        text.push('…');
-    }
-    text
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,7 +992,8 @@ mod tests {
         let line = lines[0].as_str().unwrap();
         // 行首空白被去掉，按字符截到 160 再加一个省略号。
         assert!(line.starts_with("前缀"), "{line}");
-        assert_eq!(line.chars().count(), HIT_LINE_CHARS + 1, "{line}");
+        // 161 = 索引层的 160 字截断 + 省略号；工具层没有二次截断。
+        assert_eq!(line.chars().count(), 161, "{line}");
 
         // limit 夹取：0 → 1 条；超过上限按 30 算（这里只有 3 个命中，仍是 3）。
         for name in ["gamma", "delta", "epsilon"] {
@@ -1153,7 +1138,10 @@ mod tests {
             .await
             .expect("搜索成功");
         let display = hit.display.clone().expect("结构化结果");
-        assert_eq!(display["scanned"], 1, "{display}");
+        // `scanned` 是索引真正比对过的篇数（白名单是比对之后才过滤），如实是 2；
+        // `total` 才只数白名单内的命中。
+        assert_eq!(display["scanned"], 2, "{display}");
+        assert_eq!(display["total"], 1, "{display}");
         assert_eq!(display["hits"][0]["name"], "alpha-one", "{display}");
 
         // 列候选同样过滤。

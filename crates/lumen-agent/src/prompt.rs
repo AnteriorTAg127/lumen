@@ -329,11 +329,14 @@ async fn render_dynamic(
         }
     }
 
+    // 最近一条可见用户消息：记忆检索与技能筛选都用它。
+    let last_user = last_user_text(store, &session.id).await;
+
     if settings.memory_enabled {
         // 固定槽位：条数与排序都必须稳定，避免字节随搜索分数抖动。
         let mut pool: Vec<MemoryEntry> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let query = last_user_text(store, &session.id).await;
+        let query = last_user.clone();
         if !query.is_empty() {
             if let Ok(hits) = store
                 .search_memory(&query, Some(&session.id), true, (MEMORY_SLOTS as i64) * 2)
@@ -420,7 +423,9 @@ async fn render_dynamic(
 
     let workspace = workspace_for(config, session);
     let allowed = session_skills(session);
-    out.push_str(&render_skills(config, allowed.as_deref()));
+    // 技能清单按「与本轮用户消息的相关度」挑前 N 个：库大了以后，纯按名字取前
+    // 12 个等于随机——用户提到的东西可能排在字母表末尾。索引与工具/页面共用。
+    out.push_str(&render_skills(config, allowed.as_deref(), &last_user));
     out.push_str("\n### 工作区\n");
     out.push_str(&format!("- 根目录：{}\n", workspace.display()));
     out.push_str("- 文件工具只能在该目录内读写，路径请写作相对路径。\n");
@@ -440,40 +445,44 @@ fn session_skills(session: &Session) -> Option<Vec<String>> {
     (!names.is_empty()).then_some(names)
 }
 
-/// 技能清单：只列启用的技能，按 name 升序，给「name + 一行说明」。
+/// 技能清单：先按「与本轮用户消息的相关度」挑，余下的按 name 升序补齐；
+/// 总数超过 [`SKILL_SLOTS`] 时截断并提示还有多少个（用 `skill_list` / `skill_search` 查）。
 ///
 /// `allowed` 来自会话自身（`meta.skills`），不随时钟变化；为空表示不限制。
-/// 顺序与条数都固定（升序 + 12 槽位），避免每轮清单字节抖动把动态段的缓存收益吃掉。
-/// 没有技能时返回空串——不留一个空标题。
-fn render_skills(config: &AppConfig, allowed: Option<&[String]>) -> String {
+/// 排序必须确定：命中按 `(score desc, name asc)`，补齐按 `name asc`——否则同一轮
+/// 两次渲染会给出不同字节（对缓存与复现都不友好）。没有技能时返回空串，不留空标题。
+fn render_skills(config: &AppConfig, allowed: Option<&[String]>, query: &str) -> String {
     let store = SkillStore::new(config.data_dir.join("skills"));
-    let Ok(skills) = store.list() else {
-        // 技能库读不出来不该让整轮对话失败：跳过这一小节即可。
-        return String::new();
+    let index = lumen_store::shared_index(store.root());
+    let picked = {
+        let mut guard = index.lock().unwrap_or_else(|poison| poison.into_inner());
+        match guard.pick(&store, query, SKILL_SLOTS, allowed) {
+            Ok(picked) => picked,
+            // 技能库读不出来不该让整轮对话失败：跳过这一小节即可。
+            Err(_) => return String::new(),
+        }
     };
-    let mut enabled: Vec<_> = skills
-        .into_iter()
-        .filter(|skill| skill.enabled)
-        .filter(|skill| allowed.is_none_or(|names| names.iter().any(|name| name == &skill.name)))
-        .collect();
-    if enabled.is_empty() {
+    let (rows, total) = picked;
+    if rows.is_empty() {
         return String::new();
     }
-    enabled.sort_by(|left, right| left.name.cmp(&right.name));
 
     let mut out = String::from("\n### 可用技能\n");
     out.push_str("- 需要按某套步骤做事时，先 `skill_read` 取全文再照做；不要凭名字猜内容。\n");
-    for skill in enabled.iter().take(SKILL_SLOTS) {
+    if rows.len() < total {
+        out.push_str("- 下面是按本轮话题挑出来的；没列出的可以用 `skill_search` 搜。\n");
+    }
+    for row in rows.iter().take(SKILL_SLOTS) {
         out.push_str(&format!(
             "- {}：{}\n",
-            skill.name,
-            clip(&one_line(&skill.description), SKILL_DESCRIPTION_CHARS)
+            row.name,
+            clip(&one_line(&row.description), SKILL_DESCRIPTION_CHARS)
         ));
     }
-    if enabled.len() > SKILL_SLOTS {
+    if total > SKILL_SLOTS {
         out.push_str(&format!(
-            "- …还有 {} 个技能，用 skill_list 查看\n",
-            enabled.len() - SKILL_SLOTS
+            "- …还有 {} 个技能，用 skill_list / skill_search 查看\n",
+            total - SKILL_SLOTS
         ));
     }
     out
@@ -628,6 +637,62 @@ mod tests {
             .await
             .expect("提示词");
         assert!(!system.contains("### 可用技能"), "技能清单不进 system");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn skills_section_ranks_by_topic_when_library_is_big() {
+        let dir = std::env::temp_dir().join(format!("lumen-agent-skills-{}", ids::new_id()));
+        let config = AppConfig::resolve(Some(dir.clone()), None).expect("配置");
+        let store = Store::open(config.db_path()).expect("库");
+        let skills = SkillStore::new(config.data_dir.join("skills"));
+        // 15 个技能：字母序最靠前的都不相关，相关的那个名字在最后。
+        for index in 0..14 {
+            let name = format!("aaa-{index:02}");
+            skills
+                .save(
+                    &name,
+                    &format!("---\nname: {name}\ndescription: 普通技能 {index}\n---\n正文"),
+                )
+                .expect("写技能");
+        }
+        skills
+            .save(
+                "zeta-deploy",
+                "---\nname: zeta-deploy\ndescription: 部署流程与回滚清单\n---\n正文",
+            )
+            .expect("写相关技能");
+
+        let mut session = store
+            .create_session(Session::new("技能排序会话"))
+            .await
+            .expect("会话");
+        let seq = store.next_message_seq(&session.id).await.expect("seq");
+        let mut message =
+            lumen_core::models::Message::new(&session.id, seq, lumen_core::models::Role::User);
+        message.parts = vec![lumen_core::models::ContentPart::text(
+            "按部署流程把服务发上去",
+        )];
+        store.insert_message(message).await.expect("写消息");
+        session.last_message_at = Some(lumen_core::time::now_iso());
+        store
+            .update_session(session.clone())
+            .await
+            .expect("更新会话");
+
+        let state = build_turn_state(&store, &config, &session, &AppSettings::default()).await;
+        let zeta_at = state.find("- zeta-deploy：").expect("相关技能必须在清单里");
+        let first_at = state.find("- aaa-00：").expect("还要按字母补齐");
+        assert!(zeta_at < first_at, "相关度优先于字母序：{state}");
+        assert!(
+            state.contains("没列出的可以用 `skill_search` 搜"),
+            "内容被截断时要给出口：{state}"
+        );
+        assert!(
+            state.contains("…还有 3 个技能"),
+            "15 个技能只列 12 个，剩 3 个：{state}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
