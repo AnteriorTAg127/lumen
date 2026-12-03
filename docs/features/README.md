@@ -215,6 +215,7 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M84 | 0.77.0 | `v0.77.0-n54` | **候选技能（draft）**：模型用 `skill_draft` 提、人才能采纳（页面或 `POST /api/skills/drafts/{name}/promote`），没有 promote 工具；宏观上把「自我管理」切成「模型能提、人能验收」两半；`skill_search` 与 `lumen skill` CLI 一并进 |
 | M85 | 0.78.0 | `v0.78.0-o55` | 候选按**多久没动**分档（`fresh`/`stale` 7 天/`sleeping` 30 天，按 `updatedAt` 而不是提议时间）+ 批量清理（先 dryRun 再确认，只由人触发）；`lumen skill drafts`；`scripts/verify-windows.ps1` 真机校验 16 项 |
 | M90 | 0.83.0 | `v0.83.0-t60` | **技能描述体检**：`THIN_DESCRIPTION_CHARS = 12` + `thin_description()` 单一判据（trim 后按字符、空串必 thin）；`SkillSummary`/`DraftSummary` 下发 `thinDescription`；医生第 13 项 `skills.thin-description`（按需出现、最高 warn、`fixable:false`、带 remedy）；`skill_write` 只拒**空**描述；`/skills` 行内提示「描述太短，模型难判断何时该用」 |
+| M91 | 0.84.0 | `v0.84.0-u61` | **复盘条标出「描述太短」**：`gaps[].thinDescription` + `totals.thinGaps`（全量、截断前），排序 `gap → thin → 名字`（thin 只是「多一个已知原因」，不盖过 gap 大小），前端 chip 带「描述短」标记与组内提示；顺带把 `lumen skill` 四个命令的 JSON 从手写串换成 `serde_json`（`SkillView`/`UsageView` 等，键名与 HTTP 一致） |
 | M89 | 0.82.0 | `v0.82.0-s59` | **技能复盘分清新旧**：迁移 v17 `skill_registry(skill, first_seen_at, last_seen_at)`（upsert 只更新 `last_seen_at`，首见永不改写）+ `Store::touch_skill_seen`，唯一写入点是提示词装配（与 `Picked` 同批）；`skill_usage` 行加 `firstSeenAt`、`gaps[].kind`（`newcomer`/`stale`，窗口边界只比日期前缀）、`totals.newcomers`（全量、不受 20 条截断）；`/skills` 复盘条分两组、每组最多 3 个 chip |
 | M88 | 0.81.0 | `v0.81.0-r58` | **技能复盘**：`SkillUsageRow.unread = max(picked − read, 0)` + `gaps[]`（只含 `unread > 0`，`gap` 降序同分名字升序，最多 20 条）+ `totals.gaps`（全量，不受截断）；`gaps` 从已聚合的 `items` 现算，不新增 SQL/列；`/skills` 页复盘条「最近 7 天：N 个技能被挑中却没读过」+ 名字 chip（点击选中该技能） |
 | M87 | 0.80.0 | `v0.80.0-q57` | **技能使用台账**：迁移 v16 `skill_usage_daily`（UTC 天 × 技能，`picked`/`searched`/`read` 三列 + `last_at`，`ON CONFLICT DO UPDATE` 累加）；三个写入点都在程序里（提示词挑中、检索命中、`skill_read` 成功），**没有 HTTP 写入口**；`GET /api/skills/usage?days=7`、`lumen skill usage`、`/skills` 页每行「7 天：挑中 X · 检索 Y · 读 Z / 没被用上」 |
@@ -242,4 +243,4 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | [skills.md](skills.md) | 技能库格式（`SKILL.md`/frontmatter/名字规则）、会话与预设的技能白名单、候选技能（draft）与它的分档/清理、检索索引与三个上限 |
 | [plugin-management.md](plugin-management.md) | `/plugins` 页、运行时台账、备份与报告 |
 | [approval-ledger.md](approval-ledger.md) | 审批账本 v9、`/api/audit`、`/audit` 页、`lumen audit`、待确认收件箱 |
-| `lumen doctor`（无独立页，见 [API.md](../API.md) 的「体检（Doctor）」） | 十二项检查、`--fix` 三件安全动作 + 缺失技能清单、`--remote`、`--watch` 去抖、`--webhook` 推送 |
+| `lumen doctor`（无独立页，见 [API.md](../API.md) 的「体检（Doctor）」） | 十三项检查（描述过短那项按需出现）、`--fix` 三件安全动作 + 缺失技能清单、`--remote`、`--watch` 去抖、`--webhook` 推送 |

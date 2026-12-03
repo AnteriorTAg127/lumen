@@ -3,7 +3,7 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.83.0-t60`，`cargo test --workspace` 971 passed、smoke 568 项、e2e 672 项（54 页），
+版本基线：`v0.84.0-u61`，`cargo test --workspace` 977 passed、smoke 570 项、e2e 678 项（54 页），
 Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
 
 ## 一、初始目标（m00001）
