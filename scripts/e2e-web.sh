@@ -809,6 +809,10 @@ CHROME_ARGS=(--base "$BASE_URL" --out "$OUT" --market-repo "$MARKET_REPO" --mark
   --trusted-key "$MARKET_PUB" --foreign-key "$FOREIGN_PUB" --cmd-session "$CMD_SID"
   --page-plugin pagedemo --warn-plugin warndemo)
 [[ -n "${CHROME_BIN:-}" ]] && CHROME_ARGS+=(--chrome "$CHROME_BIN")
+# 透传额外参数给 node 侧（例如 `--only skills-drafts` 只跑一组、`--verbose` 打细节）。
+# 以前这里固定拼参数、不接 "$@"，于是「只跑一组」只能绕开本脚本直接调 node——
+# 那也意味着绕开了本脚本的播种与收尾断言。透传即可。
+[[ "$#" -gt 0 ]] && CHROME_ARGS+=("$@")
 set +e
 node "$ROOT/scripts/e2e-web.mjs" "${CHROME_ARGS[@]}" &
 NODE_PID=$!
