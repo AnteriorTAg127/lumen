@@ -220,6 +220,9 @@ fn summary_json(summary: &SkillSummary) -> Value {
     json!({
         "name": summary.name,
         "description": summary.description,
+        // 0.88.0：字数是服务端算好的（`lumen_store::description_chars`），与
+        // `thinDescription` 同一次 trim 的结果——这里只是透传，不再数一遍。
+        "descriptionChars": summary.description_chars,
         "thinDescription": summary.thin_description,
         "enabled": summary.enabled,
         "bytes": summary.bytes,

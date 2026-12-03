@@ -1424,18 +1424,28 @@ fn preset_schema() -> Value {
 /// `SkillSummary`：`GET /api/skills` 的每项、`GET /api/skills/{name}` 的 `summary`，
 /// 以及 `skill list --json` 的同一份形状。
 ///
-/// `thinDescription` 是 0.83.0 新增的派生布尔：**由服务端算好、永远下发**（不是客户端的
-/// 判断），口径是「description trim 后按字符数 < 12」。所以它是 `required`。
+/// `descriptionChars`（0.88.0）与 `thinDescription`（0.83.0）是一对派生字段：**都由服务端
+/// 算好、永远下发**（不是客户端的判断），且**同源**——同一次 `trim` 得出的字符数，布尔就是
+/// 它 `< 12`。所以两个都进 `required`：客户端（编辑器字数提示、CLI 的 `~`、体检）拿它们互相
+/// 印证，响应里不会出现「12 字却算 thin」这种自相矛盾。
 fn skill_summary_schema() -> Value {
     json!({
         "type": "object",
         "required": [
-            "name", "description", "thinDescription", "enabled",
+            "name", "description", "descriptionChars", "thinDescription", "enabled",
             "bytes", "updatedAt", "path", "warnings"
         ],
         "properties": {
             "name": { "type": "string", "description": "技能名，也是目录名" },
             "description": { "type": "string", "description": "一行说明；缺这段就由正文首行回落" },
+            "descriptionChars": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "description 去首尾空白后的字符数（`trim().chars().count()`，\
+                    一个汉字算 1，不按字节也不按显示宽度）。由 \
+                    `lumen_store::description_chars` 算出，与 `thinDescription` 同一个 \
+                    trim 结果；编辑器只显示这个数，不再自己数"
+            },
             "thinDescription": {
                 "type": "boolean",
                 "description": "description 去空白后按字符数 < 12（中文字按 1 个字符算，不按显示宽度）。\
@@ -1457,19 +1467,25 @@ fn skill_summary_schema() -> Value {
 
 /// `DraftSummary`：候选技能的列表项与详情头（详情只多一个 `body`）。
 ///
-/// 与 [`skill_summary_schema`] 一样把 `thinDescription` 声明成 `required`：草稿允许空描述
-/// （半成品也值得先落下来），所以这个字段在草稿里几乎总是 `true`，它说的是「采纳前记得补
-/// 一句什么时候该用它」，不是「这份草稿坏了」。
+/// 与 [`skill_summary_schema`] 一样把 `descriptionChars` / `thinDescription` 声明成
+/// `required`：草稿允许空描述（半成品也值得先落下来），所以空描述的草稿是 `0 字` +
+/// `thinDescription: true`，它说的是「采纳前记得补一句什么时候该用它」，不是「这份草稿坏了」。
 fn draft_summary_schema() -> Value {
     json!({
         "type": "object",
         "required": [
-            "name", "description", "thinDescription", "proposedBy", "proposedAt",
+            "name", "description", "descriptionChars", "thinDescription", "proposedBy", "proposedAt",
             "sourceSession", "bytes", "updatedAt", "ageDays", "bucket", "warnings"
         ],
         "properties": {
             "name": { "type": "string", "description": "候选名（文件名），与技能名同规则" },
             "description": { "type": "string", "description": "一行说明；**允许为空串**" },
+            "descriptionChars": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "与 SkillSummary.descriptionChars 同一口径（`trim()` 后按字符数）；\
+                    空描述的草稿是 0，于是 `thinDescription` 必为 true"
+            },
             "thinDescription": {
                 "type": "boolean",
                 "description": "与 SkillSummary.thinDescription 同一口径（trim 后 < 12 字符）；\
@@ -1569,12 +1585,13 @@ pub fn document() -> Value {
         ) {
             op["responses"]["409"] = json!({"description": "状态冲突"});
         }
-        // 技能列表：每项是 SkillSummary（含 0.83.0 的 `thinDescription`）。
+        // 技能列表：每项是 SkillSummary（含 0.88.0 的 `descriptionChars` 与 `thinDescription`）。
         // 列表本身不做分页（技能是本地磁盘上几十个文件，`?query=` 在服务端过滤）。
         if method == "GET" && path == "/api/skills" {
             op["responses"]["200"] = json!({
                 "description": "技能列表：{ items: [SkillSummary…], root }；items 按 name 升序，\
-                    `thinDescription` 由服务端算好（trim 后按字符数 < 12）。\
+                    `descriptionChars`（trim 后字符数）与 `thinDescription`（该数 < 12）都由服务端\
+                    算好、同源。\
                     ?enabledOnly=true 只留启用的，?query= 按名字或描述做小写子串过滤",
                 "content": {
                     "application/json": {
@@ -1613,7 +1630,8 @@ pub fn document() -> Value {
                     }));
                     op["responses"]["200"] = json!({
                         "description": "候选列表：{ count, items: [DraftSummary…] }；count 是过滤后的条数；\
-                            items 按 proposedAt 降序、同名升序。每项带 thinDescription（空描述的草稿必然是 true）",
+                            items 按 proposedAt 降序、同名升序。每项带 descriptionChars 与 thinDescription\
+                            （空描述的草稿是 0 字，必然 thin）",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -1698,7 +1716,7 @@ pub fn document() -> Value {
                         }
                     });
                     op["responses"]["200"] = json!({
-                        "description": "DraftSummary（name/description/thinDescription/proposedBy/proposedAt/sourceSession/bytes/updatedAt/ageDays/bucket/warnings）；同名候选覆盖，同名真技能 409"
+                        "description": "DraftSummary（name/description/descriptionChars/thinDescription/proposedBy/proposedAt/sourceSession/bytes/updatedAt/ageDays/bucket/warnings）；同名候选覆盖，同名真技能 409"
                     });
                     op["responses"]["409"] = json!({
                         "description": "同名技能已经存在：要改它用 PUT /api/skills/{name}（skill_write）"

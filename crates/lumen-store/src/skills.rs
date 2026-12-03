@@ -30,16 +30,41 @@ const MAX_NAME_CHARS: usize = 64;
 /// 不是校验——写入不拦（见 `skill_write`：只拦空描述），只在体检里报到脸上。
 pub const THIN_DESCRIPTION_CHARS: usize = 12;
 
-/// description 是否短到「模型难判断什么时候该用这个技能」。
+/// description 的字数口径：先 `trim`，再按**字符**数（一个汉字算 1）。
+///
+/// 这是 0.88.0 起 `SkillSummary.descriptionChars` / `DraftSummary.descriptionChars`
+/// 下发的那个数。放在 store 里的理由和 [`thin_description`] 一样：编辑器、CLI、
+/// 接口、体检如果各自 `chars().count()`，边界（trim 与否、按字节还是按列）迟早分叉，
+/// 最后就是「列表说 11 字、体检说 13 字」。**服务端数一次，别处只显示**。
 ///
 /// **按字符数，不按词数，也不按显示宽度**：
 /// - 中文没有空格，按词切会把「起草文档」当成一个词，「一个词」看起来很够，其实只有 4 个字；
 /// - 按显示宽度（东亚字符算 2 列）会把门槛变成「6 个汉字」，用户没法自己数，
 ///   而 `chars().count()` 是人能一眼看懂的口径，中英混排也一致（`PDF 转图片` = 7 个字符）。
 ///
-/// 先 `trim` 再数：前后空白不该把一条空描述凑成「够长」。空串/全空白必然 thin。
+/// 先 `trim` 再数：前后空白不该把一条空描述凑成「够长」。空串/全空白是 0 字。
+pub fn description_chars(description: &str) -> usize {
+    description_metrics(description).0
+}
+
+/// 描述的两个派生量：字数，以及「是否不到门槛」。**一次 trim 出两个**。
+///
+/// 这两个对外出口必须同源：`SkillSummary` 同时下发 `descriptionChars` 与
+/// `thinDescription`，客户端（编辑器字数提示、`~` 标记、体检）拿它们互相印证。
+/// 若各算各的——一个 trim 前、一个 trim 后，或一个按字节一个按字符——就会
+/// 出现「`descriptionChars: 12` 但 `thinDescription: true`」这种自相矛盾的响应，
+/// 而且没有任何一处会报错。所以判据只在这里写一次，两个公开函数都从它取。
+fn description_metrics(description: &str) -> (usize, bool) {
+    let chars = description.trim().chars().count();
+    (chars, chars < THIN_DESCRIPTION_CHARS)
+}
+
+/// description 是否短到「模型难判断什么时候该用这个技能」。
+///
+/// 口径见 [`description_chars`]：`trim` 后按字符数 `< THIN_DESCRIPTION_CHARS`。
+/// 与字数字段同源（同一个 [`description_metrics`]），不是另算一遍。
 pub fn thin_description(description: &str) -> bool {
-    description.trim().chars().count() < THIN_DESCRIPTION_CHARS
+    description_metrics(description).1
 }
 
 /// 技能目录列表里的一条摘要：够渲染 `<runtime_state>` 里的「名称 + 一行描述」。
@@ -47,10 +72,15 @@ pub fn thin_description(description: &str) -> bool {
 pub struct SkillSummary {
     pub name: String,
     pub description: String,
+    /// `description` 的字符数（`trim` 后），与 [`thin_description`] 同一个 trim 结果。
+    ///
+    /// 下发给 HTTP（`descriptionChars`）与 CLI，让编辑器/脚本不必自己数一遍。
+    pub description_chars: usize,
     /// 描述短于 [`THIN_DESCRIPTION_CHARS`]：模型难判断什么时候该用。
     ///
     /// 由 [`assemble`] 在解析 frontmatter 时顺带算好——`list()` 已经读过正文，
-    /// 不需要为了这一个布尔再回读一遍文件。
+    /// 不需要为了这一个布尔再回读一遍文件。与 `description_chars` 由同一次
+    /// `trim` 得出（见 [`description_metrics`]），不会互相矛盾。
     pub thin_description: bool,
     pub enabled: bool,
     /// `SKILL.md` 的路径（不是技能目录）。
@@ -326,11 +356,12 @@ fn assemble(name: &str, path: &Path, meta: &std::fs::Metadata, content: String) 
             }
         },
     };
-    let thin = thin_description(&description);
+    let (description_chars, thin) = description_metrics(&description);
     Skill {
         summary: SkillSummary {
             name: name.to_string(),
             description,
+            description_chars,
             thin_description: thin,
             enabled,
             path: path.to_path_buf(),
@@ -551,6 +582,8 @@ impl DraftOrigin {
 pub struct DraftSummary {
     pub name: String,
     pub description: String,
+    /// 同 [`SkillSummary::description_chars`]：`trim` 后按字符数，与 `thin_description` 同源。
+    pub description_chars: usize,
     /// 同 [`SkillSummary::thin_description`]：草稿允许空描述，所以这里几乎总是 true，
     /// 作用是让「看到草稿的人」知道它还没到能用的程度。
     pub thin_description: bool,
@@ -898,7 +931,7 @@ fn assemble_draft(name: &str, meta: &std::fs::Metadata, content: &str) -> Draft 
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| first_line_description(&body));
-    let thin = thin_description(&description);
+    let (description_chars, thin) = description_metrics(&description);
     let proposed_by = frontmatter
         .get("proposed-by")
         .map(|text| text.trim().to_string())
@@ -941,6 +974,7 @@ fn assemble_draft(name: &str, meta: &std::fs::Metadata, content: &str) -> Draft 
         summary: DraftSummary {
             name: name.to_string(),
             description,
+            description_chars,
             thin_description: thin,
             proposed_by,
             proposed_at,
@@ -968,4 +1002,72 @@ fn updated_millis(summary: &DraftSummary) -> i64 {
     time::parse_iso(&summary.updated_at)
         .map(|stamp| stamp.timestamp_millis())
         .unwrap_or(i64::MIN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 0.88.0：`descriptionChars` 与 `thinDescription` 是同一把尺子。
+    ///
+    /// 覆盖门槛两侧与空串：中文 4 字、恰好 11 字、恰好 12 字、全空白（0 字），
+    /// 外加一条首尾带空白的（trim 前后字数一样）。每条都同时断言三件事：
+    /// 字数是几、布尔是几、**布尔 == (字数 < 12)**——谁要是把 `trim` 或
+    /// `chars()` 挪到只在一处生效，这里立刻红。
+    #[test]
+    fn description_chars_matches_thin_flag() {
+        for (description, chars) in [
+            ("起草文档", 4usize),
+            ("一二三四五六七八九十一", 11),
+            ("一二三四五六七八九十一二", 12),
+            ("", 0),
+            ("   \t\n  ", 0),
+            ("  起草文档  \n", 4),
+        ] {
+            assert_eq!(
+                description_chars(description),
+                chars,
+                "字数不对：{description:?}"
+            );
+            assert_eq!(
+                thin_description(description),
+                chars < THIN_DESCRIPTION_CHARS,
+                "布尔必须由同一个字数推出：{description:?}"
+            );
+        }
+        // 边界写死：12 是 0.83.0 起的对外口径（`<` 不是 `<=`）。
+        assert_eq!(THIN_DESCRIPTION_CHARS, 12);
+        assert!(!thin_description("一二三四五六七八九十一二"));
+        assert_eq!(description_chars("一二三四五六七八九十一二"), 12);
+    }
+
+    /// 摘要里的两个字段来自**同一次** trim：恰好 12 字 → 字数 12 且**不** thin。
+    #[test]
+    fn summary_carries_description_chars() {
+        let path = std::env::temp_dir().join(format!(
+            "lumen-skill-chars-{}-{}.md",
+            std::process::id(),
+            time::now_ms()
+        ));
+        std::fs::write(
+            &path,
+            "---\nname: demo\ndescription: 一二三四五六七八九十一二\n---\n\n正文\n",
+        )
+        .unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        let skill = assemble("demo", &path, &meta, content);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(skill.summary.description_chars, 12);
+        assert!(
+            !skill.summary.thin_description,
+            "恰好 12 字不算 thin，别把 `<` 写成 `<=`"
+        );
+        assert_eq!(
+            skill.summary.description_chars < THIN_DESCRIPTION_CHARS,
+            skill.summary.thin_description,
+            "摘要里的字数与布尔必须同源"
+        );
+    }
 }

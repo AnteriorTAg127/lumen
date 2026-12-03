@@ -519,3 +519,98 @@ async fn purge_rejects_missing_or_out_of_range_days() {
     let (status, _) = send(&app, "POST", "/api/skills/drafts/purge", Some(json!([30]))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// 0.88.0：字数是一等字段，三个入口（列表 / 详情 / 候选）都带，且与 `thinDescription` 同源。
+///
+/// 只钉 HTTP 形状与同源关系（`descriptionChars < 12 == thinDescription`）；口径本身由
+/// store 的 `description_chars_matches_thin_flag` 负责，这里不重复数一遍。
+#[tokio::test]
+async fn list_carries_description_chars() {
+    let (_dir, app) = fixture().await;
+
+    // 两条真技能：4 字（薄）、27 字（不薄），阈值两侧。
+    for (name, description) in [
+        ("short-smoke", "起草文档"),
+        (
+            "release-notes",
+            "把一次发布整理成给人看的变更摘要，写清影响面与回滚方式",
+        ),
+    ] {
+        let (status, created) = send(
+            &app,
+            "PUT",
+            &format!("/api/skills/{name}"),
+            Some(json!({ "description": description, "body": "## 步骤\n1. 读一遍。\n" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {created}");
+        // PUT 的响应里 `summary` 也是 SkillSummary，字数字段立刻可见。
+        assert_eq!(
+            created["skill"]["summary"]["descriptionChars"],
+            json!(description.chars().count()),
+            "{name}: {created}"
+        );
+    }
+
+    // 列表：每项都带，且布尔与字数一致。
+    let (status, body) = send(&app, "GET", "/api/skills", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().expect("items 是数组").clone();
+    assert_eq!(items.len(), 2, "{body}");
+    let mut seen = Vec::new();
+    for item in &items {
+        let chars = item["descriptionChars"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("缺 descriptionChars：{item}"));
+        let thin = item["thinDescription"].as_bool().expect("thinDescription");
+        assert_eq!(
+            chars < 12,
+            thin,
+            "字数与布尔必须同源：{} → {chars} 字 / thin={thin}",
+            item["name"]
+        );
+        seen.push((item["name"].as_str().unwrap().to_string(), chars, thin));
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        vec![
+            ("release-notes".to_string(), 27, false),
+            ("short-smoke".to_string(), 4, true),
+        ],
+        "{body}"
+    );
+
+    // 详情：`{...summary, body}`，同一个字段名。
+    let (status, detail) = send(&app, "GET", "/api/skills/short-smoke", None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["summary"]["descriptionChars"], json!(4), "{detail}");
+    assert_eq!(
+        detail["summary"]["thinDescription"],
+        json!(true),
+        "{detail}"
+    );
+
+    // 候选：DraftSummary 同样带（camelCase 手写 json，别指望自动出现）。
+    let (status, created) = send(
+        &app,
+        "POST",
+        "/api/skills/drafts",
+        Some(json!({
+            "name": "meeting-notes",
+            "description": "整理会议记录",
+            "body": "## 步骤\n1. 记结论。\n",
+            "proposedBy": "session:s_test",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["descriptionChars"], json!(6), "{created}");
+    assert_eq!(created["thinDescription"], json!(true), "{created}");
+
+    let (_, drafts) = send(&app, "GET", "/api/skills/drafts", None).await;
+    let first = &drafts["items"][0];
+    assert_eq!(first["name"], "meeting-notes", "{drafts}");
+    assert_eq!(first["descriptionChars"], json!(6), "{drafts}");
+    assert_eq!(first["thinDescription"], json!(true), "{drafts}");
+}

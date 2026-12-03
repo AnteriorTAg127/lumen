@@ -93,9 +93,9 @@ pub use skill_usage::{
     SKILL_USAGE_THIN_GAPS_MAX,
 };
 pub use skills::{
-    thin_description, Draft, DraftBucket, DraftOrigin, DraftSummary, PurgeReport, Skill,
-    SkillStore, SkillSummary, MAX_DRAFTS, SLEEPING_AFTER_DAYS, STALE_AFTER_DAYS,
-    THIN_DESCRIPTION_CHARS,
+    description_chars, thin_description, Draft, DraftBucket, DraftOrigin, DraftSummary,
+    PurgeReport, Skill, SkillStore, SkillSummary, MAX_DRAFTS, SLEEPING_AFTER_DAYS,
+    STALE_AFTER_DAYS, THIN_DESCRIPTION_CHARS,
 };
 pub use traces::TraceFilter;
 
