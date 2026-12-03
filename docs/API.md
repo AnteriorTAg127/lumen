@@ -4339,7 +4339,7 @@ curl -sS http://127.0.0.1:7787/api/skills/index | jq '{docs, tokens, postings, r
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/api/skills/usage?days=` | `{days, since, items[], totals}`；`days` 缺省 7 |
+| GET | `/api/skills/usage?days=` | `{days, since, items[], gaps[], totals}`；`days` 缺省 7 |
 
 ```ts
 interface SkillUsageRow {
@@ -4347,20 +4347,35 @@ interface SkillUsageRow {
   picked: number;   // 被提示词挑中（进了 <runtime_state> 的技能清单）
   searched: number; // 出现在 skill_search 的检索结果里
   read: number;     // skill_read 成功读到正文
+  unread: number;   // 派生列：max(picked - read, 0)，被挑中却没读过多少次
   lastAt: string;   // 该技能在本窗口内最后一次计数的 UTC RFC3339（毫秒）
+}
+interface SkillUsageGap {
+  skill: string;
+  picked: number;
+  read: number;
+  gap: number;      // picked - read，恒 > 0（等于对应行的 unread）
 }
 interface SkillUsageSummary {
   days: number;   // 实际生效的窗口天数（1–365）
   since: string;  // 窗口起点 UTC 日期 YYYY-MM-DD（含当天）
   items: SkillUsageRow[];  // 已跨天聚合；按 picked+searched+read 降序，同分按 skill 升序
+  gaps: SkillUsageGap[];   // 复盘名单：gap>0，按 gap 降序、同分按 skill 升序，最多 20 条
   totals: {
     picked: number;
     searched: number;
     read: number;
     skills: number;  // 窗口里出现过的不同技能数（= items.length），不是行数
+    gaps: number;    // gap>0 的技能总数，不受 gaps 数组 20 条上限影响
   };
 }
 ```
+
+**复盘：被挑中却没读过**。`unread` / `gaps` / `totals.gaps` 都不入库、也不是新列：它们由已经聚合好的
+`items` 在读窗口时现算（`max(picked - read, 0)`），所以窗口口径只有一份，不会出现「主表说读了 3 次、
+复盘说没读」这种自相矛盾。`read` 大于 `picked`（只可能来自被直改的库）按 `0` 算，不出现负数。
+`gaps` 数组**最多 20 条**（`SKILL_USAGE_GAPS_MAX`），而 `totals.gaps` 数的是**全部** `gap > 0` 的技能：
+「有几个技能被冷落」和「先看哪 20 个」是两个问题。空台账时 `gaps` 是 `[]` 而不是 `null`。
 
 三个计数的**精确触发点**（都由程序写，见下「为什么没有写入口」）：
 
@@ -4388,7 +4403,7 @@ interface SkillUsageSummary {
 `skill_usage_daily` 即可（`day`/`skill` 为主键，见上）。
 
 ```bash
-curl -sS 'http://127.0.0.1:7787/api/skills/usage?days=7' | jq '{days, since, totals, top: .items[:3]}'
+curl -sS 'http://127.0.0.1:7787/api/skills/usage?days=7' | jq '{days, since, totals, gaps, top: .items[:3]}'
 ```
 
 ### 候选技能（draft）

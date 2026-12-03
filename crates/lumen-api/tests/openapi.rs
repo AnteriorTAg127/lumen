@@ -504,3 +504,54 @@ fn openapi_documents_skill_search() {
     );
     assert_eq!(stats["properties"]["docs"]["type"], "integer");
 }
+
+/// 0.81.0 的技能使用台账：派生列 `unread`、复盘名单 `gaps` 与 `totals.gaps`。
+///
+/// 这一片只加字段、不加路由，所以 ops/paths 计数不变（由 `openapi_lists_every_route` 守）。
+#[test]
+fn openapi_documents_skill_usage() {
+    let document = lumen_api::openapi::document();
+    let usage = &document["paths"]["/api/skills/usage"]["get"];
+
+    let days = usage["parameters"]
+        .as_array()
+        .expect("usage 应声明参数")
+        .iter()
+        .find(|param| param["name"] == "days")
+        .expect("usage 缺 days 参数");
+    assert_eq!(days["in"], "query");
+    assert_eq!(days["schema"]["default"], 7);
+    assert_eq!(days["schema"]["minimum"], 1);
+    assert_eq!(days["schema"]["maximum"], 365);
+
+    let ok = &usage["responses"]["200"]["content"]["application/json"]["schema"];
+    assert_eq!(
+        ok["required"],
+        serde_json::json!(["days", "since", "items", "gaps", "totals"])
+    );
+    let row = &ok["properties"]["items"]["items"];
+    assert_eq!(
+        row["required"],
+        serde_json::json!(["skill", "picked", "searched", "read", "unread", "lastAt"])
+    );
+    assert_eq!(row["properties"]["unread"]["type"], "integer");
+    assert_eq!(row["properties"]["unread"]["minimum"], 0);
+
+    let gaps = &ok["properties"]["gaps"];
+    assert_eq!(gaps["type"], "array");
+    // 上限写进文档：客户端可以按 20 条预留位置，但计数要看 totals.gaps。
+    assert_eq!(gaps["maxItems"], 20);
+    assert_eq!(
+        gaps["items"]["required"],
+        serde_json::json!(["skill", "picked", "read", "gap"])
+    );
+    assert_eq!(gaps["items"]["properties"]["gap"]["minimum"], 1);
+
+    let totals = &ok["properties"]["totals"];
+    assert_eq!(
+        totals["required"],
+        serde_json::json!(["picked", "searched", "read", "skills", "gaps"])
+    );
+    assert_eq!(totals["properties"]["gaps"]["type"], "integer");
+    assert!(usage["responses"]["400"].is_object());
+}

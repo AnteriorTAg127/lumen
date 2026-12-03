@@ -31,6 +31,18 @@
 //! 按 `skill` 聚合后按「三列之和」降序、同分按 `skill` 升序。`totals.skills` 是
 //! 窗口里出现过的**不同技能数**，不是行数（一个技能在窗口里最多 365 行）。
 //!
+//! # 复盘：被挑中却没读过
+//!
+//! `picked - read` 是漏斗里唯一「有损」的那一段：技能被写进了这一轮的候选清单，
+//! 模型却没去取正文。每一行带一个派生列 `unread`（负数按 0 算），摘要里再多一份
+//! `gaps`：只留 `gap > 0` 的技能，按 `gap` 降序、同分按 `skill` 升序，最多
+//! [`SKILL_USAGE_GAPS_MAX`] 条。`totals.gaps` 数的是**全部**满足 `gap > 0` 的技能数，
+//! 不受 20 条截断影响——「有几个技能被冷落了」和「先看哪 20 个」是两个问题。
+//!
+//! `gaps` 不另写 SQL、也不加列：它完全由已经聚合好的 `items` 在同一处纯函数里算出来，
+//! 所以窗口口径只有一份（SQL 的 `WHERE day >= since` + `GROUP BY skill`），复盘不会
+//! 和主表给出互相矛盾的数字。
+//!
 //! 时间一律走 [`chrono`]，日期字符串交给库算，不手拼——跨月、闰年都归它管。
 
 use chrono::{Duration, Utc};
@@ -45,6 +57,10 @@ use crate::SkillStore;
 pub const SKILL_USAGE_DAYS_MIN: i64 = 1;
 /// 读窗口的上限：一天一行，365 天足够画趋势。
 pub const SKILL_USAGE_DAYS_MAX: i64 = 365;
+/// 复盘名单的长度上限：20 条够填满一屏，再多就成了一份没人读的报表。
+///
+/// **只管数组长度**：`totals.gaps` 永远是全部 `gap > 0` 的技能数，截断不影响它。
+pub const SKILL_USAGE_GAPS_MAX: usize = 20;
 
 /// 一次 bump 记哪种信号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,11 +92,30 @@ pub struct SkillUsageRow {
     pub picked: i64,
     pub searched: i64,
     pub read: i64,
+    /// 派生列：`picked - read`，负数按 0 算。
+    ///
+    /// 语义是「被挑中、但正文一次都没被取过」的次数。它不进库：任何一天的行数都可能
+    /// 被单独改写（测试、修库），只有在这个读窗口里现算，才能保证 `picked/read` 与
+    /// 它永远自洽。
+    pub unread: i64,
     /// 窗口内这一行最后一次被更新的时刻（UTC RFC3339 毫秒）。
     pub last_at: String,
 }
 
-/// 窗口合计：三列之和 + 不同技能数。
+/// 复盘名单里的一条：被挑中过、却一次都没读过的技能。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUsageGap {
+    pub skill: String,
+    /// 窗口里被挑中的次数（原样带出，方便人读「挑中 3 读 0」）。
+    pub picked: i64,
+    /// 窗口里真正读过正文的次数。
+    pub read: i64,
+    /// `picked - read`，恒 `> 0`（等于 [`SkillUsageRow::unread`]）。
+    pub gap: i64,
+}
+
+/// 窗口合计：三列之和 + 不同技能数 + 复盘技能数。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillUsageTotals {
@@ -89,6 +124,8 @@ pub struct SkillUsageTotals {
     pub read: i64,
     /// 窗口里出现过的不同技能数（不是行数）。
     pub skills: i64,
+    /// `unread > 0` 的技能总数（**不受** [`SKILL_USAGE_GAPS_MAX`] 截断影响）。
+    pub gaps: i64,
 }
 
 /// 一次窗口读的完整结果。
@@ -101,6 +138,9 @@ pub struct SkillUsageSummary {
     pub since: String,
     /// 按 `picked + searched + read` 降序、再按 `skill` 升序。
     pub items: Vec<SkillUsageRow>,
+    /// 复盘名单：`unread > 0` 的技能，按 `gap` 降序、同分按 `skill` 升序，
+    /// 最多 [`SKILL_USAGE_GAPS_MAX`] 条（空窗口时是空数组，不是 `null`）。
+    pub gaps: Vec<SkillUsageGap>,
     pub totals: SkillUsageTotals,
 }
 
@@ -139,13 +179,48 @@ fn utc_day_before(days: i64) -> String {
 }
 
 fn row_to_usage(row: &Row<'_>) -> rusqlite::Result<SkillUsageRow> {
+    let picked: i64 = row.get("picked")?;
+    let read: i64 = row.get("read")?;
     Ok(SkillUsageRow {
         skill: row.get("skill")?,
-        picked: row.get("picked")?,
+        picked,
         searched: row.get("searched")?,
-        read: row.get("read")?,
+        read,
+        unread: unread_of(picked, read),
         last_at: row.get("last_at")?,
     })
+}
+
+/// 「被挑中却没读过」的次数：`picked - read`，负数按 0。
+///
+/// 负数只可能来自被直改过的库（读一条不存在于台账里的记录之类）。与其让它去抵掉别的
+/// 技能的缺口、或者把总数算成负的，不如就地压成 0——这一列是给复盘看的信号，不是账本。
+fn unread_of(picked: i64, read: i64) -> i64 {
+    (picked - read).max(0)
+}
+
+/// 从已聚合的 `items` 算复盘名单与总数：`(gaps, totals.gaps)`。
+///
+/// 纯函数、不碰库：窗口口径（`day >= since` / `GROUP BY skill`）只由 [`LIST`] 定义一次，
+/// 复盘跟着同一批行走，不会出现「主表说 read 了 3 次、复盘说没读」这种自相矛盾。
+///
+/// 排序：`gap` 降序、同分按 `skill` 升序（名字稳定，两天的报表能对着看）。
+fn gaps_from(items: &[SkillUsageRow]) -> (Vec<SkillUsageGap>, i64) {
+    let mut gaps: Vec<SkillUsageGap> = items
+        .iter()
+        .filter(|item| item.unread > 0)
+        .map(|item| SkillUsageGap {
+            skill: item.skill.clone(),
+            picked: item.picked,
+            read: item.read,
+            gap: item.unread,
+        })
+        .collect();
+    gaps.sort_by(|a, b| b.gap.cmp(&a.gap).then_with(|| a.skill.cmp(&b.skill)));
+    // 先记住全量，再截断：`totals.gaps` 回答「有几个」，数组回答「先看哪几个」。
+    let total = gaps.len() as i64;
+    gaps.truncate(SKILL_USAGE_GAPS_MAX);
+    (gaps, total)
 }
 
 impl Store {
@@ -197,19 +272,80 @@ impl Store {
                 .map_err(db_err)?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(db_err)?;
+            let (gaps, gap_count) = gaps_from(&items);
             let totals = SkillUsageTotals {
                 picked: items.iter().map(|item| item.picked).sum(),
                 searched: items.iter().map(|item| item.searched).sum(),
                 read: items.iter().map(|item| item.read).sum(),
                 skills: items.len() as i64,
+                gaps: gap_count,
             };
             Ok(SkillUsageSummary {
                 days,
                 since,
                 items,
+                gaps,
                 totals,
             })
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(skill: &str, picked: i64, read: i64) -> SkillUsageRow {
+        SkillUsageRow {
+            skill: skill.to_string(),
+            picked,
+            searched: 0,
+            read,
+            unread: unread_of(picked, read),
+            last_at: "2026-01-01T00:00:00.000Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn unread_of_is_never_negative() {
+        assert_eq!(unread_of(3, 0), 3);
+        assert_eq!(unread_of(2, 2), 0);
+        // 脏库：读的次数比挑中还多，压成 0 而不是负数。
+        assert_eq!(unread_of(1, 4), 0);
+    }
+
+    #[test]
+    fn gaps_from_sorts_and_counts_before_truncating() {
+        // 21 条有缺口 + 1 条已读满 + 1 条脏行（read > picked）。
+        let mut items: Vec<SkillUsageRow> = (0..21)
+            .map(|index| row(&format!("gap-{index:02}"), 1, 0))
+            .collect();
+        items.push(row("read-all", 2, 2));
+        items.push(row("over-read", 1, 4));
+        // 让最后一条的缺口最大，验证排序不看插入顺序。
+        items[20] = row("gap-20", 9, 0);
+
+        let (gaps, total) = gaps_from(&items);
+        // totals 数的是全部 gap>0 的技能，不受 20 条上限影响。
+        assert_eq!(total, 21, "gap>0 的技能共 21 个");
+        assert_eq!(gaps.len(), SKILL_USAGE_GAPS_MAX, "数组截到 20 条");
+        assert_eq!(gaps[0].skill, "gap-20", "gap 最大的排最前");
+        assert_eq!(gaps[0].gap, 9);
+        assert!(
+            gaps.iter().all(|gap| gap.gap > 0),
+            "名单里不该有 gap<=0 的技能"
+        );
+        assert!(
+            !gaps
+                .iter()
+                .any(|gap| gap.skill == "read-all" || gap.skill == "over-read"),
+            "读满的和脏行都不进名单"
+        );
+        // 同分（都是 1）按名字升序：gap-00, gap-01, ...
+        let tied: Vec<&str> = gaps[1..].iter().map(|gap| gap.skill.as_str()).collect();
+        let mut sorted = tied.clone();
+        sorted.sort_unstable();
+        assert_eq!(tied, sorted);
     }
 }

@@ -2275,12 +2275,15 @@ pub fn document() -> Value {
             op["responses"]["200"] = json!({
                 "description": "按天累加的使用台账。items 已按 skill 跨天聚合，\
                     按 picked+searched+read 降序、同分按 skill 升序；totals.skills 是\
-                    窗口里出现过的不同技能数（不是行数）。since = 今天-(days-1)，UTC 日期",
+                    窗口里出现过的不同技能数（不是行数）。since = 今天-(days-1)，UTC 日期。\
+                    每行另带派生列 unread = max(picked-read, 0)；gaps 是「被挑中却没读过」\
+                    的复盘名单（gap>0，按 gap 降序、同分按 skill 升序，最多 20 条），\
+                    totals.gaps 是全量计数（不受 20 条截断影响）",
                 "content": {
                     "application/json": {
                         "schema": {
                             "type": "object",
-                            "required": ["days", "since", "items", "totals"],
+                            "required": ["days", "since", "items", "gaps", "totals"],
                             "properties": {
                                 "days": { "type": "integer", "description": "实际生效的窗口天数（1–365）" },
                                 "since": {
@@ -2291,7 +2294,7 @@ pub fn document() -> Value {
                                     "type": "array",
                                     "items": {
                                         "type": "object",
-                                        "required": ["skill", "picked", "searched", "read", "lastAt"],
+                                        "required": ["skill", "picked", "searched", "read", "unread", "lastAt"],
                                         "properties": {
                                             "skill": {
                                                 "type": "string",
@@ -2309,6 +2312,12 @@ pub fn document() -> Value {
                                                 "type": "integer",
                                                 "description": "skill_read 成功读到正文的次数"
                                             },
+                                            "unread": {
+                                                "type": "integer",
+                                                "minimum": 0,
+                                                "description": "派生列：max(picked - read, 0)，即被挑中却没读过多少次；\
+                                                    不入库、每次读窗口现算（read 大于 picked 时取 0）"
+                                            },
                                             "lastAt": {
                                                 "type": "string",
                                                 "description": "窗口内最后一次写入的 UTC RFC3339 毫秒时间戳"
@@ -2316,9 +2325,32 @@ pub fn document() -> Value {
                                         }
                                     }
                                 },
+                                "gaps": {
+                                    "type": "array",
+                                    "description": "复盘名单：gap>0 的技能，按 gap 降序、同分按 skill 升序；\
+                                        最多 20 条（SKILL_USAGE_GAPS_MAX），空台账时是空数组",
+                                    "maxItems": 20,
+                                    "items": {
+                                        "type": "object",
+                                        "required": ["skill", "picked", "read", "gap"],
+                                        "properties": {
+                                            "skill": {
+                                                "type": "string",
+                                                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                                            },
+                                            "picked": { "type": "integer", "description": "窗口内被挑中的次数" },
+                                            "read": { "type": "integer", "description": "窗口内读过正文的次数" },
+                                            "gap": {
+                                                "type": "integer",
+                                                "minimum": 1,
+                                                "description": "picked - read（恒 > 0，与对应行的 unread 一致）"
+                                            }
+                                        }
+                                    }
+                                },
                                 "totals": {
                                     "type": "object",
-                                    "required": ["picked", "searched", "read", "skills"],
+                                    "required": ["picked", "searched", "read", "skills", "gaps"],
                                     "properties": {
                                         "picked": { "type": "integer" },
                                         "searched": { "type": "integer" },
@@ -2326,6 +2358,10 @@ pub fn document() -> Value {
                                         "skills": {
                                             "type": "integer",
                                             "description": "窗口里出现过的不同技能数（items.length）"
+                                        },
+                                        "gaps": {
+                                            "type": "integer",
+                                            "description": "gap>0 的技能总数（不受 gaps 数组 20 条上限影响）"
                                         }
                                     }
                                 }

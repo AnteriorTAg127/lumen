@@ -117,7 +117,7 @@ fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
     if !db_path.is_file() {
         if json {
             println!(
-                "{{\"days\":{days},\"since\":\"\",\"items\":[],\"totals\":{{\"picked\":0,\"searched\":0,\"read\":0,\"skills\":0}}}}"
+                "{{\"days\":{days},\"since\":\"\",\"items\":[],\"gaps\":[],\"totals\":{{\"picked\":0,\"searched\":0,\"read\":0,\"skills\":0,\"gaps\":0}}}}"
             );
         } else {
             println!(
@@ -148,24 +148,41 @@ fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
             .iter()
             .map(|row| {
                 format!(
-                    "{{\"skill\":{},\"picked\":{},\"searched\":{},\"read\":{},\"lastAt\":{}}}",
+                    "{{\"skill\":{},\"picked\":{},\"searched\":{},\"read\":{},\"unread\":{},\"lastAt\":{}}}",
                     json_str(&row.skill),
                     row.picked,
                     row.searched,
                     row.read,
+                    row.unread,
                     json_str(&row.last_at)
                 )
             })
             .collect();
+        // 复盘名单与 HTTP 同形：{skill, picked, read, gap}，最多 20 条。
+        let gaps: Vec<String> = summary
+            .gaps
+            .iter()
+            .map(|gap| {
+                format!(
+                    "{{\"skill\":{},\"picked\":{},\"read\":{},\"gap\":{}}}",
+                    json_str(&gap.skill),
+                    gap.picked,
+                    gap.read,
+                    gap.gap
+                )
+            })
+            .collect();
         println!(
-            "{{\"days\":{},\"since\":{},\"items\":[{}],\"totals\":{{\"picked\":{},\"searched\":{},\"read\":{},\"skills\":{}}}}}",
+            "{{\"days\":{},\"since\":{},\"items\":[{}],\"gaps\":[{}],\"totals\":{{\"picked\":{},\"searched\":{},\"read\":{},\"skills\":{},\"gaps\":{}}}}}",
             summary.days,
             json_str(&summary.since),
             items.join(","),
+            gaps.join(","),
             summary.totals.picked,
             summary.totals.searched,
             summary.totals.read,
-            summary.totals.skills
+            summary.totals.skills,
+            summary.totals.gaps
         );
         return 0;
     }
@@ -177,13 +194,13 @@ fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
         return 0;
     }
     println!(
-        "{:<28} {:>4} {:>6} {:>4}  最近",
-        "技能", "挑中", "检索", "读"
+        "{:<28} {:>4} {:>6} {:>4} {:>4}  最近",
+        "技能", "挑中", "检索", "读", "未读"
     );
     for row in &summary.items {
         println!(
-            "{:<28} {:>4} {:>6} {:>4}  {}",
-            row.skill, row.picked, row.searched, row.read, row.last_at
+            "{:<28} {:>4} {:>6} {:>4} {:>4}  {}",
+            row.skill, row.picked, row.searched, row.read, row.unread, row.last_at
         );
     }
     println!(
@@ -195,7 +212,30 @@ fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
         summary.days,
         summary.since
     );
+    // 复盘行：这一窗里「被挑中却没读过」的技能，最多列 3 个（全量要 --json）。
+    println!("{}", gap_line(&summary));
     0
+}
+
+/// 一行复盘摘要：让人读完表格立刻知道「有哪些技能被挑中过、但一次都没被翻开」。
+///
+/// 只列前 3 个是为了让这行保持一行；`totals.gaps` 才是全量计数（它可以大于 3，
+/// 也可以大于数组里的条数——数组最多 20 条）。
+fn gap_line(summary: &lumen_store::SkillUsageSummary) -> String {
+    if summary.totals.gaps == 0 {
+        return "没有被挑中却没读过的技能".to_string();
+    }
+    let shown: Vec<String> = summary
+        .gaps
+        .iter()
+        .take(3)
+        .map(|gap| format!("{}({})", gap.skill, gap.gap))
+        .collect();
+    format!(
+        "被挑中却没读过 {} 个：{}（最多列 3 个，全量看 --json）",
+        summary.totals.gaps,
+        shown.join("、")
+    )
 }
 
 fn list(data_dir: &Path, json: bool, query: Option<&str>, enabled_only: bool) -> i32 {

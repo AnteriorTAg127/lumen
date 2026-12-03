@@ -4,6 +4,9 @@
 //! `since` 是 `今天 - (days - 1)` 的 UTC 日期、items 按「三列之和」降序且同分按
 //! 技能名升序、`totals.skills` 是窗口里的**不同技能数**。
 //!
+//! 0.81.0 起每行多一个派生列 `unread = max(picked - read, 0)`，摘要多一份 `gaps`
+//! （被挑中却没读过的复盘名单，最多 20 条）与 `totals.gaps`（全量计数，不受截断影响）。
+//!
 //! 写入侧没有 HTTP 入口（台账由程序写、不是用户写），所以这里直接用
 //! [`Store::bump_skill_usage`] 当夹具；「历史那天」的行没有公开写接口，只能对
 //! 测试库直接插一条——这正是要验证的窗口边界（`days = 1` 只看今天）。
@@ -87,7 +90,171 @@ fn utc_day_before(days: i64) -> String {
     date.format("%Y-%m-%d").to_string()
 }
 
-/// 空台账：`items` 空、`totals` 四键全 0、`since` 是今天减 6（缺省窗口 7 天）。
+/// 直接往今天的台账里塞一行（`searched` 恒 0）：复盘只关心 `picked/read` 的关系，
+/// 而「read 大于 picked」这种脏行没有任何公开写入口能造出来，只能直改库。
+async fn insert_usage(store: &Store, skill: &'static str, picked: i64, read: i64) {
+    let day = utc_day_before(0);
+    let skill = skill.to_string();
+    store
+        .call_mut(move |conn| {
+            conn.execute(
+                "INSERT INTO skill_usage_daily(day, skill, picked, searched, read, last_at)
+                 VALUES (?1, ?2, ?3, 0, ?4, '2026-01-01T00:00:00.000Z')",
+                (&day, &skill, picked, read),
+            )
+            .map_err(|err| lumen_core::Error::internal(format!("插台账失败: {err}")))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// ① 只 picked 不 read → 进 gaps，且 `unread == picked`。
+#[tokio::test]
+async fn picked_without_read_shows_up_in_gaps() {
+    let (_dir, app, store) = fixture().await;
+    store
+        .bump_skill_usage(&[
+            ("never-read", SkillUsageKind::Picked),
+            ("never-read", SkillUsageKind::Picked),
+        ])
+        .await
+        .unwrap();
+
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"][0]["unread"], json!(2), "{body}");
+    assert_eq!(
+        body["gaps"],
+        json!([{ "skill": "never-read", "picked": 2, "read": 0, "gap": 2 }]),
+        "{body}"
+    );
+    assert_eq!(body["totals"]["gaps"], json!(1), "{body}");
+    // 复盘名单里的技能一定也在 items 里：两份数据同源，不各算各的。
+    assert_eq!(body["gaps"][0]["gap"], body["items"][0]["unread"], "{body}");
+}
+
+/// ② 挑 2 读 2 → 不在 gaps，但 `unread` 仍是 0（字段恒在，前端不用判 null）。
+#[tokio::test]
+async fn read_as_many_as_picked_is_not_a_gap() {
+    let (_dir, app, store) = fixture().await;
+    store
+        .bump_skill_usage(&[
+            ("read-twice", SkillUsageKind::Picked),
+            ("read-twice", SkillUsageKind::Picked),
+            ("read-twice", SkillUsageKind::Read),
+            ("read-twice", SkillUsageKind::Read),
+        ])
+        .await
+        .unwrap();
+
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"][0]["unread"], json!(0), "{body}");
+    assert_eq!(body["gaps"], json!([]), "{body}");
+    assert_eq!(body["totals"]["gaps"], json!(0), "{body}");
+}
+
+/// ③ `read > picked`（只可能来自被直改的库）→ `unread` 取 0，且不进 gaps。
+///
+/// 不做负数：负的「未读次数」既没法渲染，也会把 `totals.gaps` 和别的技能的缺口混着算。
+#[tokio::test]
+async fn read_above_picked_clamps_unread_to_zero() {
+    let (_dir, app, store) = fixture().await;
+    insert_usage(&store, "over-read", 1, 4).await;
+
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["items"][0]["picked"], json!(1), "{body}");
+    assert_eq!(body["items"][0]["read"], json!(4), "{body}");
+    assert_eq!(body["items"][0]["unread"], json!(0), "{body}");
+    assert_eq!(body["gaps"], json!([]), "{body}");
+    assert_eq!(body["totals"]["gaps"], json!(0), "{body}");
+}
+
+/// ④ 排序：`gap` 降序、同分按 `skill` 升序（不按 picked 或读入顺序）。
+#[tokio::test]
+async fn gaps_sort_by_gap_desc_then_skill_asc() {
+    let (_dir, app, store) = fixture().await;
+    // 插入顺序刻意打乱：结果必须由 (gap desc, skill asc) 决定。
+    insert_usage(&store, "gap-b", 3, 0).await;
+    insert_usage(&store, "gap-zeta", 5, 0).await;
+    insert_usage(&store, "gap-a", 3, 0).await;
+    // 有余量的行（读了一部分，缺口更小）排在后面。
+    insert_usage(&store, "gap-mid", 4, 3).await;
+
+    let (status, body) = get(&app, "/api/skills/usage").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let gaps = body["gaps"].as_array().unwrap();
+    let order: Vec<&str> = gaps
+        .iter()
+        .map(|gap| gap["skill"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        vec!["gap-zeta", "gap-a", "gap-b", "gap-mid"],
+        "{body}"
+    );
+    let values: Vec<i64> = gaps
+        .iter()
+        .map(|gap| gap["gap"].as_i64().unwrap())
+        .collect();
+    assert_eq!(values, vec![5, 3, 3, 1], "{body}");
+    // 每条都自洽：gap = picked - read。
+    for gap in gaps {
+        assert_eq!(
+            gap["gap"].as_i64().unwrap(),
+            gap["picked"].as_i64().unwrap() - gap["read"].as_i64().unwrap(),
+            "{body}"
+        );
+    }
+    assert_eq!(body["totals"]["gaps"], json!(4), "{body}");
+}
+
+/// ⑤ 21 个有缺口的技能：数组截到 20 条，`totals.gaps` 仍是 21。
+///
+/// 「有几个技能被冷落」和「先看哪 20 个」是两个问题——上限只该影响后者。
+#[tokio::test]
+async fn gaps_list_caps_at_twenty_but_totals_does_not() {
+    let (_dir, app, store) = fixture().await;
+    for index in 0..21 {
+        // 名字补零，保证插入顺序 = 名字顺序 = 期望的截断顺序。
+        let skill = format!("gap-{index:02}");
+        let day = utc_day_before(0);
+        store
+            .call_mut(move |conn| {
+                conn.execute(
+                    "INSERT INTO skill_usage_daily(day, skill, picked, searched, read, last_at)
+                     VALUES (?1, ?2, 1, 0, 0, '2026-01-01T00:00:00.000Z')",
+                    (&day, &skill),
+                )
+                .map_err(|err| lumen_core::Error::internal(format!("插台账失败: {err}")))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    let (status, body) = get(&app, "/api/skills/usage?days=1").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let gaps = body["gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 20, "数组截到 20 条：{body}");
+    assert_eq!(
+        body["totals"]["gaps"],
+        json!(21),
+        "全量计数不受上限影响：{body}"
+    );
+    assert_eq!(body["totals"]["skills"], json!(21), "{body}");
+    // 截断发生在排序之后：留下的是 gap-00…gap-19，gap-20 只体现在 totals 里。
+    assert_eq!(gaps[0]["skill"], json!("gap-00"), "{body}");
+    assert_eq!(gaps[19]["skill"], json!("gap-19"), "{body}");
+    assert!(
+        !gaps.iter().any(|gap| gap["skill"] == "gap-20"),
+        "按名字升序，第 21 个被截掉：{body}"
+    );
+}
+
+/// 空台账：`items`/`gaps` 空、`totals` 五键全 0、`since` 是今天减 6（缺省窗口 7 天）。
 #[tokio::test]
 async fn empty_ledger_has_expected_shape() {
     let (_dir, app, _store) = fixture().await;
@@ -98,9 +265,11 @@ async fn empty_ledger_has_expected_shape() {
     // 缺省窗口是 7 天：起点 = 今天 - 6（含当天），UTC 日期。
     assert_eq!(body["since"], json!(utc_day_before(6)), "{body}");
     assert_eq!(body["items"], json!([]), "{body}");
+    // 空台账的复盘名单是空数组，不是 null——前端不必分叉。
+    assert_eq!(body["gaps"], json!([]), "{body}");
     assert_eq!(
         body["totals"],
-        json!({ "picked": 0, "searched": 0, "read": 0, "skills": 0 }),
+        json!({ "picked": 0, "searched": 0, "read": 0, "skills": 0, "gaps": 0 }),
         "{body}"
     );
 }
@@ -129,10 +298,12 @@ async fn bump_counts_each_kind() {
     assert_eq!(items[0]["picked"], json!(2), "{body}");
     assert_eq!(items[0]["searched"], json!(2), "{body}");
     assert_eq!(items[0]["read"], json!(2), "{body}");
-    // 五键齐全，一个不多一个不少：前端按固定列渲染。
+    // picked == read：读了，不算缺口。
+    assert_eq!(items[0]["unread"], json!(0), "{body}");
+    // 六键齐全，一个不多一个不少：前端按固定列渲染。
     let keys: Vec<&String> = items[0].as_object().unwrap().keys().collect();
-    assert_eq!(keys.len(), 5, "{body}");
-    for key in ["skill", "picked", "searched", "read", "lastAt"] {
+    assert_eq!(keys.len(), 6, "{body}");
+    for key in ["skill", "picked", "searched", "read", "unread", "lastAt"] {
         assert!(items[0].get(key).is_some(), "缺 {key}：{body}");
     }
     let last_at = items[0]["lastAt"].as_str().unwrap();
@@ -143,9 +314,10 @@ async fn bump_counts_each_kind() {
     assert!(last_at.ends_with('Z'), "lastAt 应是 UTC：{last_at}");
     assert_eq!(
         body["totals"],
-        json!({ "picked": 2, "searched": 2, "read": 2, "skills": 1 }),
+        json!({ "picked": 2, "searched": 2, "read": 2, "skills": 1, "gaps": 0 }),
         "{body}"
     );
+    assert_eq!(body["gaps"], json!([]), "{body}");
 }
 
 /// 同一天两次 bump 是**累加**不是覆盖（`REPLACE INTO` 会在这里丢数）。
@@ -208,7 +380,7 @@ async fn days_one_only_sees_today() {
     assert_eq!(names, vec!["today-skill"], "{one}");
     assert_eq!(
         one["totals"],
-        json!({ "picked": 0, "searched": 0, "read": 1, "skills": 1 }),
+        json!({ "picked": 0, "searched": 0, "read": 1, "skills": 1, "gaps": 0 }),
         "{one}"
     );
 
@@ -225,7 +397,7 @@ async fn days_one_only_sees_today() {
     assert_eq!(names, vec!["old-skill", "today-skill"], "{week}");
     assert_eq!(
         week["totals"],
-        json!({ "picked": 9, "searched": 9, "read": 10, "skills": 2 }),
+        json!({ "picked": 9, "searched": 9, "read": 10, "skills": 2, "gaps": 0 }),
         "{week}"
     );
 }
