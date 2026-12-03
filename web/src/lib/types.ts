@@ -1680,6 +1680,17 @@ export interface SkillUsageRow {
   /** 被 `skill_read` 真正读过的次数。 */
   read: number;
   /**
+   * 窗口内被**白名单挡掉**的次数：这一轮它本来要进 `<runtime_state>` 技能清单，
+   * 却被会话 / 预设的技能白名单过滤掉，根本没机会进提示词（0.89.0）。
+   *
+   * 和 `picked` 是同一段漏斗的**入口之前**：`blocked` 说明「有人想要它、被配置挡了」，
+   * `picked` 说明「真的进了清单」。所以它**不算进 `unread`/`gap`**——`gap` 的语义始终是
+   * 「挑中了没读」，把没进清单的次数混进去，`gap` 就不再是那条可解释的漏斗。
+   *
+   * 可选：0.89.0 之前的后端没有这个字段，前端按 `0` 处理（显示成 `—`）。
+   */
+  blocked?: number;
+  /**
    * 派生列：`max(picked - read, 0)`，即「被挑中、但正文一次都没取过」的次数。
    *
    * 不进库：每一次读窗口都由后端现算（`crates/lumen-store/src/skill_usage.rs` 的 `unread_of`），
@@ -1736,6 +1747,15 @@ export interface SkillUsageGap {
  */
 export interface SkillUsageTotals {
   picked: number; searched: number; read: number; skills: number; gaps: number;
+  /**
+   * 窗口内被技能白名单挡掉的次数合计（0.89.0）：各行 `blocked` 之和。
+   *
+   * **不进 `gaps`**：`gaps` 只数「挑中了没读」的技能，被挡掉的技能连清单都没进，
+   * 两者混一起，「一共有几个技能被冷落」就没法解释了。
+   *
+   * 可选：旧后端没有这个字段，前端按 `0` 处理（于是「挡掉」那一列的解释也不显示）。
+   */
+  blocked?: number;
   /** gap 里「窗口内首次被看见」的个数；`gaps - newcomers` 就是「一直被跳过」的个数。 */
   newcomers: number;
   /**

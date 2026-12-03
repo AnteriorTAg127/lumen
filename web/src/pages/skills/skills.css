@@ -253,6 +253,86 @@
   .skill-review-empty-thin { font: 10.5px var(--mono); }
 }
 
+/* ---------------------------------------------------------------- 使用台账表 */
+/* 复盘条下面那张表（0.89.0 起多一列「挡掉」）：和左栏那行小字是同一份 items，
+   只是这里摊成列——「挑中 / 检索 / 读 / 挡掉」四段漏斗口并排才看得清差在哪。
+   卡片语言与复盘条同族：一个边框 + 卡片底，不叠第二层阴影。 */
+.skills-usage {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  margin: 0 0 16px; padding: 9px 12px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: var(--surface); color: var(--body); font-size: 12px;
+}
+.skills-usage-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; }
+.skills-usage-title { min-width: 0; color: var(--text); font-weight: 560; overflow-wrap: anywhere; }
+/* 「按挑中 + 检索 + 读 降序」：解释这份顺序，不是第二个标题——比标题弱一档。 */
+.skills-usage-note { color: var(--dim); font: 10.5px var(--mono); white-space: nowrap; }
+/* 行数可能很多（窗口里用过的技能全列）：限高 + 自己滚，别把整页推长。
+   `overflow: auto` 也兜住横向：表格再宽也只在这块里滚，不会把整页顶出横向滚动。 */
+.skills-usage-table-wrap {
+  min-width: 0; max-height: 232px; overflow: auto;
+  border: 1px solid var(--soft-line); border-radius: 8px; background: var(--field);
+}
+.skills-usage-table {
+  width: 100%; border-collapse: collapse;
+  color: var(--body); font: 11.5px/1.6 var(--mono);
+}
+/* 数字列一律右对齐 + 等宽数字：位数不同的计数上下对得齐，扫列时不用一个个读。
+   技能名列单独左对齐（见下一条），所以这里先给全量，再用 `:first-child` 掀回来。 */
+.skills-usage-table th,
+.skills-usage-table td {
+  padding: 3px 9px; text-align: right; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.skills-usage-table th:first-child,
+.skills-usage-table td:first-child { text-align: left; }
+/* 表头贴着滚动容器上沿：往下翻 73 行时还知道每列是什么（`--field` 是实底色，行会从下面穿过去）。 */
+.skills-usage-table thead th {
+  position: sticky; top: 0; z-index: 1;
+  border-bottom: 1px solid var(--soft-line); background: var(--field);
+  color: var(--dim); font-weight: 620;
+}
+.skills-usage-table tbody tr + tr td {
+  border-top: 1px solid color-mix(in srgb, var(--soft-line) 55%, transparent);
+}
+.skills-usage-table tbody tr:hover td { background: var(--surface-hover); }
+/* 技能名会被长名字撑宽（`e2e-thin-01` 这种还好，真实技能名可以很长）：
+   外层 td 不给宽度，靠里面这层 `max-width` + 省略号收住，保证四个数字列永远是窄列。 */
+.skills-usage-skill span {
+  display: block; max-width: 22ch;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 「挡掉」列：窄列（`3.6em` 够放三位数 + `—`），右对齐数字。
+   `em` 而不是 `px`：字号在窄屏降一档时列宽跟着收，不用写第二遍。 */
+.skills-usage-table th[data-skill-usage-blocked],
+.skills-usage-table td[data-skill-usage-row-blocked] { width: 3.6em; }
+/* 0（和旧后端的 `undefined`）显示 `—`：`--dim` 让它退到背景里，一整列 `—` 不会抢注意力。 */
+.skills-usage-blocked { color: var(--dim); }
+/* 真被挡过的那几行才上正文色：一眼能数出「哪几行有数字」。 */
+.skills-usage-blocked.is-hit { color: var(--text); font-weight: 620; }
+/* 列解释：只在 `totals.blocked > 0` 时渲染（0 时它解释的是一个不存在的列）。
+   允许折行——这句话 40 多个字，390 宽下一行放不下，宁可占两行也不横向溢出。 */
+.skills-usage-blocked-hint {
+  min-width: 0; color: var(--dim); font-size: 11px; line-height: 1.55;
+  white-space: normal; overflow-wrap: anywhere;
+}
+
+/* 窄屏（含 390×844）：字号降一档、内边距收窄，「挡掉」列跟着缩；
+   单元格**允许换行**（`white-space: normal` + `anywhere`）——
+   宁可行高变高，也不许把表格/整页推出横向滚动。表格本身在外层容器里滚，兜底还有一层。 */
+@media (max-width: 720px) {
+  .skills-usage { padding: 8px 10px; }
+  .skills-usage-note { font-size: 10px; }
+  .skills-usage-table-wrap { max-height: 200px; }
+  .skills-usage-table { font-size: 10.5px; }
+  .skills-usage-table th,
+  .skills-usage-table td { padding: 3px 6px; white-space: normal; overflow-wrap: anywhere; }
+  .skills-usage-skill span { max-width: none; white-space: normal; overflow-wrap: anywhere; }
+  .skills-usage-table th[data-skill-usage-blocked],
+  .skills-usage-table td[data-skill-usage-row-blocked] { width: 3.2em; }
+  .skills-usage-blocked-hint { font-size: 10px; }
+}
+
 /* ---------------------------------------------------------------- 右栏编辑器 */
 .skills-main { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .skills-editor {

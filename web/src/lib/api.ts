@@ -804,10 +804,22 @@ export const api = {
       () => mock.skillUsage(days, { thinOnly, limit, offset }),
     );
   },
-  readSkill: (name: string) => get<SkillDetail>(`/skills/${segment(name)}`),
-  saveSkill: (name: string, input: SkillSaveInput) => json<SkillSaveResult>('PUT', `/skills/${segment(name)}`, input),
-  toggleSkill: (name: string, enabled: boolean) => patch<SkillToggleResult>(`/skills/${segment(name)}`, { enabled }),
-  deleteSkill: (name: string) => del<SkillDeleted>(`/skills/${segment(name)}`),
+  readSkill: (name: string) => via(
+    () => get<SkillDetail>(`/skills/${segment(name)}`),
+    () => mock.readSkill(name),
+  ),
+  saveSkill: (name: string, input: SkillSaveInput) => via(
+    () => json<SkillSaveResult>('PUT', `/skills/${segment(name)}`, input),
+    () => mock.saveSkill(name, input),
+  ),
+  toggleSkill: (name: string, enabled: boolean) => via(
+    () => patch<SkillToggleResult>(`/skills/${segment(name)}`, { enabled }),
+    () => mock.toggleSkill(name, enabled),
+  ),
+  deleteSkill: (name: string) => via(
+    () => del<SkillDeleted>(`/skills/${segment(name)}`),
+    () => mock.deleteSkill(name),
+  ),
   // 候选技能：模型用 `skill_draft` 沉淀的草稿，采纳后才变成技能。这五个方法都是「人 review 用」的，
   // 模型没有采纳工具，所以这里也只在技能页调用。
   /**

@@ -82,11 +82,16 @@ function mergeUsagePage(current: SkillUsageSummary, next: SkillUsageSummary): Sk
  *
  * 没被用过的技能在后端 items 里不出现，所以「查不到」= 没被用上，
  * 不显示「挑中 0 · 检索 0 · 读 0」那种看着像有数据的写法。
+ *
+ * 「挡掉」只在这一行真的被挡过（`blocked > 0`）时才追加：它是**少数行**才有的事，
+ * 每行都挂一句「挡掉 0」会把这条本来就窄的小字推成两截（窄屏只能省略号截掉后半段，
+ * 等于白写）。旧后端没有 `blocked` 字段 → 按 0 处理，整段不出现，与「从没挡过」同形。
  */
 function usageText(usage: SkillUsageSummary, row: SkillUsageRow | undefined): string {
-  return row
-    ? `${usage.days} 天：挑中 ${row.picked} · 检索 ${row.searched} · 读 ${row.read}`
-    : `${usage.days} 天：没被用上`;
+  if (!row) return `${usage.days} 天：没被用上`;
+  const blocked = row.blocked ?? 0;
+  return `${usage.days} 天：挑中 ${row.picked} · 检索 ${row.searched} · 读 ${row.read}`
+    + (blocked > 0 ? ` · 挡掉 ${blocked}` : '');
 }
 
 export function SkillsPage(): JSX.Element {
@@ -352,6 +357,14 @@ export function SkillsPage(): JSX.Element {
   const beforeSaved = creating ? `new:${seed?.name ?? 'blank'}` : selected;
   // 台账 items 只含用过的技能：查不到就是「没被用上」，不是数据缺失。
   const usageRows = new Map((usage?.items ?? []).map(row => [row.skill, row]));
+  /**
+   * 「挡掉」的合计（0.89.0）：只用来决定那句解释要不要出现。
+   *
+   * 旧后端没有 `totals.blocked`（`undefined`）→ 按 0 处理：整列显示 `—`、解释不出现，
+   * 页面看起来和「这个窗口确实一次都没挡过」一模一样——这是刻意的，
+   * 因为「没这个字段」时前端**不知道**有没有挡过，唯一诚实的显示就是不宣称任何数字。
+   */
+  const blockedTotal = usage?.totals.blocked ?? 0;
   // 复盘分两组：新来的（窗口内首次被看见，还没轮到读）与一直被跳过的（窗口之前就在、一直跳过）。
   // 组内沿用 gaps 原序（gap 降序）只取前三个；某组空就不渲染那一组，两组都空整块不渲染。
   // `kind` 缺失（旧后端）时按 stale 兜底：newcomer 分组宁可不显示，也不把老技能谎报成新来的。
@@ -473,6 +486,53 @@ export function SkillsPage(): JSX.Element {
           {usagePageError && <span className="skill-review-more-error">没取到下一页：{usagePageError}</span>}
         </div>}
       </div>}
+
+      {/* 使用台账表（0.89.0 起多一列「挡掉」）：同一个窗口的 items 摊成表，左栏那行小字是
+          「这条技能有没有被用上」的一行摘要，这张表回答的是「这几天的账到底怎么记的」——
+          五列并排才看得出「挑中 / 检索 / 读 / 挡掉」是四段不同的漏斗口。
+          只在 items 非空时渲染：空台账给一张只剩表头的表，看着像加载失败。
+          「挡掉」0 显示 `—` 而不是 `0`：一整列 0 会把这列变成背景噪声（每一行都在说「没有」），
+          而 `—` 是「此处无值」，扫一眼就知道该看哪几行。旧后端没有 `blocked` 时同样落到 `—`。 */}
+      {usage && usage.items.length > 0 && <section className="skills-usage" data-skill-usage-ledger
+        data-skill-usage-blocked-total={blockedTotal}>
+        <div className="skills-usage-head">
+          <span className="skills-usage-title">最近 {usage.days} 天用过的 {usage.items.length} 个技能</span>
+          <span className="skills-usage-note">按挑中 + 检索 + 读 降序</span>
+        </div>
+        <div className="skills-usage-table-wrap" tabIndex={0} aria-label="技能使用台账">
+          <table className="skills-usage-table">
+            <thead><tr>
+              <th scope="col">技能</th>
+              <th scope="col">挑中</th>
+              <th scope="col">检索</th>
+              <th scope="col">读</th>
+              {/* 这一列的表头带属性：e2e 靠它确认「新列真的在表头里」，而不是只在某个角落写了「挡掉」。 */}
+              <th scope="col" data-skill-usage-blocked={blockedTotal}
+                title="被会话或预设的技能白名单挡下、没进提示词的次数">挡掉</th>
+            </tr></thead>
+            <tbody>{usage.items.map(row => {
+              const blocked = row.blocked ?? 0;
+              return <tr key={row.skill} data-skill-usage-row={row.skill}>
+                <td className="skills-usage-skill"><span title={row.skill}>{row.skill}</span></td>
+                <td>{row.picked}</td>
+                <td>{row.searched}</td>
+                <td>{row.read}</td>
+                {/* 数字进属性、`—` 进文本：断言既要能读人看见的那个字，也要能和接口对账。 */}
+                <td className={`skills-usage-blocked${blocked > 0 ? ' is-hit' : ''}`}
+                  data-skill-usage-row-blocked={blocked}
+                  title={blocked > 0 ? `被白名单挡掉 ${blocked} 次` : `这 ${usage.days} 天没被白名单挡过`}>
+                  {blocked > 0 ? blocked : '—'}
+                </td>
+              </tr>;
+            })}</tbody>
+          </table>
+        </div>
+        {/* 解释只在真有挡掉时出现：`totals.blocked` 为 0（或旧后端没有这个字段）时，
+            这句话解释的是一个不存在的列，白占一行字。 */}
+        {blockedTotal > 0 && <span className="skills-usage-blocked-hint" data-skill-usage-blocked-hint>
+          挡掉 = 被会话或预设的技能白名单过滤，没进提示词；白名单为空时不会挡
+        </span>}
+      </section>}
 
       <div className="skills-layout">
         <aside className="skills-list" aria-label="技能清单">

@@ -2938,11 +2938,43 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         lines.map(line => line.name + '：' + (line.text || '（还没有台账小字）')).join(' | '));
       add('台账小字的 data-skill-usage 是 unused', lines.every(line => line.state === 'unused'),
         lines.map(line => line.name + '=' + (line.state ?? '无')).join(' · '));
+      // 0.89.0 多出来的「挡掉」列：表头得真的在表头行里（不是靠某处写了两个字），
+      // 每个数据行也得有自己的格子。这一组跑的是**全新实例**：台账里一条 blocked 都没有
+      // （0.89.0 之前的后端更是连这个字段都不给），两种情况下这一列都必须是「—」而不是「0」，
+      // 解释句也不该出现——顺带把「undefined 不崩」钉在真实 DOM 上。
+      const ledger = document.querySelector('[data-skill-usage-ledger]');
+      add('台账表格出现', !!ledger, ledger ? '有 [data-skill-usage-ledger]' : '没有台账表格');
+      const head = document.querySelector('th[data-skill-usage-blocked]');
+      add('表头有「挡掉」这一列', !!head && clean(head) === '挡掉',
+        head ? '文本=' + clean(head) : '没有 th[data-skill-usage-blocked]');
+      const bodyRows = ledger ? [...ledger.querySelectorAll('tbody tr')] : [];
+      const cells = bodyRows.map(row => row.querySelector('td[data-skill-usage-row-blocked]'));
+      add('每一行都有「挡掉」格子', bodyRows.length > 0 && cells.every(Boolean),
+        bodyRows.length + ' 行 · 缺格子 ' + cells.filter(node => !node).length + ' 个');
+      const texts = cells.map(node => clean(node));
+      // 老后端：items 里没有 blocked 字段 → 前端按 0 处理。「—」是「这里没有数」，
+      // 写成「0」就等于替后端宣称「一次都没挡过」，而前端此刻根本不知道。
+      add('没有挡掉记录时（blocked 为 0 或字段缺失）「挡掉」显示「—」而不是 0',
+        texts.length > 0 && texts.every(text => text === '—'),
+        texts.length ? texts.slice(0, 6).join(' ') + (texts.length > 6 ? ' …' : '') : '没有数据行');
+      add('没有挡掉记录时 totals.blocked 默认 0（解释句不渲染）',
+        !document.querySelector('[data-skill-usage-blocked-hint]')
+        && ledger && ledger.getAttribute('data-skill-usage-blocked-total') === '0',
+        ledger ? 'data-skill-usage-blocked-total=' + ledger.getAttribute('data-skill-usage-blocked-total')
+          + ' · hint=' + (document.querySelector('[data-skill-usage-blocked-hint]') ? '在' : '无') : '没有台账表格');
       return { checks };
     })()`,
-    after: async ({ seed }) => {
+    after: async ({ cdp, seed }) => {
       const checks = [];
       const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail == null ? '' : String(detail) });
+      const waitFor = async (script, tries = 40, gap = 150) => {
+        for (let attempt = 0; attempt < tries; attempt += 1) {
+          const value = await evaluate(cdp, script);
+          if (value) return value;
+          await sleep(gap);
+        }
+        return null;
+      };
       if (!seed || !seed.ok) add('播种两条台账技能', false, seed ? seed.detail : '没有播种结果');
       else {
         try {
@@ -2953,7 +2985,17 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           const keys = ['picked', 'searched', 'read', 'skills'];
           add('totals 四键齐全且都是数字', keys.every(key => typeof totals[key] === 'number'),
             keys.map(key => `${key}=${typeof totals[key] === 'number' ? totals[key] : '缺'}`).join(' · '));
+          // 0.89.0 的 `blocked` 在两个位置各出现一次。这里只断言「数字或缺失」：
+          // 缺失就是 0.89.0 之前的后端，前端按 0 处理并显示「—」（页面那条断言已经在表达式里钉过），
+          // 所以缺失不该被算成失败——但也必须把「这次是哪一种」写进 detail，免得以后看不出断言在测谁。
+          add('totals.blocked 是数字或缺失（缺失=旧后端，页面落「—」）',
+            totals.blocked === undefined || typeof totals.blocked === 'number',
+            totals.blocked === undefined ? '缺失 → 整列「—」' : 'blocked=' + totals.blocked);
           add('items 是数组', !!body && Array.isArray(body.items), body ? typeof body.items : '没有响应体');
+          const blockedBad = (body && Array.isArray(body.items) ? body.items : [])
+            .filter(item => item && item.blocked !== undefined && typeof item.blocked !== 'number');
+          add('items[].blocked 是数字或缺失（不会把 undefined 当数字用）', blockedBad.length === 0,
+            blockedBad.length ? blockedBad.slice(0, 4).map(item => item.skill).join(' | ') : '全部合规');
           // 刚建出来、从没被用过的技能不该出现在台账里（totals 也不该把它们算进去）。
           const used = (body && Array.isArray(body.items) ? body.items : []).map(item => item && item.skill);
           add('没被用过的技能不出现在台账里', seed.names.every(name => !used.includes(name)),
@@ -2962,6 +3004,69 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           add('GET /api/skills/usage?days=7 可访问', false, String(error && error.message ? error.message : error));
         }
       }
+      // 0.89.0「挡掉」的正数分支只能在演示模式下验：真后端的 crates 还没加这个字段，
+      // 真实例里永远没有 > 0 的行（上面的表达式已经把「老后端 → 全是 —」钉住了）。
+      // `?demo=1` 走 mock（doc-draft 挡 3、code-review 挡 1），这里验数字、`—`、解释句
+      // 和「行内小字摘要」四件事，然后切回真实例，别让这一组的截图变成演示数据。
+      const demo = await (async () => {
+        await cdp.send('Page.navigate', { url: `${seed.base}/skills?demo=1` }).catch(() => {});
+        const snapshot = await waitFor(`(() => {
+          const ledger = document.querySelector('[data-skill-usage-ledger]');
+          if (!ledger) return null;
+          const rows = [...ledger.querySelectorAll('tbody tr')];
+          if (!rows.length) return null;
+          const cells = rows.map(row => {
+            const cell = row.querySelector('td[data-skill-usage-row-blocked]');
+            return {
+              skill: row.getAttribute('data-skill-usage-row'),
+              raw: cell ? cell.getAttribute('data-skill-usage-row-blocked') : null,
+              text: ((cell && cell.textContent) || '').trim(),
+            };
+          });
+          if (!cells.some(cell => Number(cell.raw) > 0)) return null;
+          const hint = document.querySelector('[data-skill-usage-blocked-hint]');
+          const head = document.querySelector('th[data-skill-usage-blocked]');
+          const usage = [...document.querySelectorAll('.skills-item')].map(item => ({
+            name: ((item.querySelector('.skills-item-head b') || {}).textContent || '').trim(),
+            text: (((item.querySelector('[data-skill-usage]') || {}).textContent) || '').replace(/\\s+/g, ' ').trim(),
+          }));
+          return {
+            cells, usage,
+            head: ((head && head.textContent) || '').trim(),
+            hint: hint ? ((hint.textContent) || '').replace(/\\s+/g, ' ').trim() : null,
+            total: ledger.getAttribute('data-skill-usage-blocked-total'),
+            tableRight: Math.round(ledger.getBoundingClientRect().right),
+            innerWidth: window.innerWidth,
+          };
+        })()`);
+        return snapshot;
+      })();
+      if (!demo) add('演示模式下能打开台账（含 > 0 的「挡掉」行）', false, '等不到 [data-skill-usage-ledger] 里出现 >0 的行');
+      else {
+        const hits = demo.cells.filter(cell => Number(cell.raw) > 0);
+        const zeros = demo.cells.filter(cell => Number(cell.raw) === 0);
+        const sum = demo.cells.reduce((total, cell) => total + Number(cell.raw || 0), 0);
+        add('演示数据里至少一行「挡掉」> 0', hits.length > 0,
+          hits.map(cell => cell.skill + '=' + cell.raw).join(' · ') || '全是 0');
+        add('> 0 的格子显示数字而不是「—」', hits.length > 0 && hits.every(cell => /^\d+$/.test(cell.text)),
+          hits.map(cell => cell.skill + '→' + JSON.stringify(cell.text)).join(' · '));
+        add('0 的行仍显示「—」', zeros.length > 0 && zeros.every(cell => cell.text === '—'),
+          zeros.length + ' 行 0 · ' + zeros.slice(0, 4).map(cell => cell.text).join(' '));
+        add('演示模式下表头仍是「挡掉」', demo.head === '挡掉', '文本=' + JSON.stringify(demo.head));
+        add('台账卡合计 = 各行「挡掉」之和', demo.total === String(sum),
+          'data-skill-usage-blocked-total=' + demo.total + ' · 求和=' + sum);
+        add('解释句出现且文案含「白名单」', typeof demo.hint === 'string' && demo.hint.includes('白名单'),
+          demo.hint == null ? '没有 [data-skill-usage-blocked-hint]' : demo.hint);
+        add('> 0 的行内小字摘要含「挡掉 W」，0 的行不含',
+          hits.every(cell => demo.usage.some(item => item.text.includes('挡掉 ' + cell.raw)))
+          && demo.usage.filter(item => item.text.includes('挡掉') && !hits.some(cell => item.name === cell.skill)).length === 0,
+          demo.usage.filter(item => item.text.includes('挡掉')).map(item => item.name + '：' + item.text).join(' | ') || '没有一行带「挡掉」');
+        add('演示数据下表格仍不越出视口', demo.tableRight <= demo.innerWidth + 2,
+          'right=' + demo.tableRight + ' · innerWidth=' + demo.innerWidth);
+      }
+      // 切回真实例：这一组的截图与「收尾删除」都发生在真实后端上。
+      await cdp.send('Page.navigate', { url: `${seed.base}/skills` }).catch(() => {});
+      await waitForDom(cdp, 8000);
       await cleanUsageSkills(seed);
       return checks;
     },
@@ -3022,6 +3127,29 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         + ' · innerWidth=' + window.innerWidth + (chipRects.length
           ? ' · ' + chipRects.map(rect => '[' + Math.round(rect.left) + '→' + Math.round(rect.right) + ']').join(' ')
           : ''));
+      // 0.89.0 的「挡掉」列在 390 宽下：表头在、每行格子都在、老后端时是「—」，
+      // 并且表格只在自己那块容器里换行——wrap 自己不出横向滚动，整页那条 scrollWidth 上面已经量过。
+      const usageHead = document.querySelector('th[data-skill-usage-blocked]');
+      add('窄屏：表头仍有「挡掉」这一列', !!usageHead && clean(usageHead) === '挡掉',
+        usageHead ? '文本=' + clean(usageHead) : '没有 th[data-skill-usage-blocked]');
+      const blockedCells = [...document.querySelectorAll('td[data-skill-usage-row-blocked]')];
+      add('窄屏：每行仍有「挡掉」格子且 0 显示「—」',
+        blockedCells.length > 0 && blockedCells.every(cell => clean(cell) === '—'),
+        blockedCells.length ? blockedCells.slice(0, 6).map(cell => clean(cell)).join(' ') : '没有格子');
+      const usageWrap = document.querySelector('.skills-usage-table-wrap');
+      const usageTable = document.querySelector('.skills-usage-table');
+      if (usageWrap && usageTable) {
+        const wrapRect = usageWrap.getBoundingClientRect();
+        add('窄屏：台账表格在视口内、且靠换行而不是横向滚动',
+          wrapRect.left >= -2 && wrapRect.right <= window.innerWidth + 2
+          && usageWrap.scrollWidth <= usageWrap.clientWidth + 2,
+          'wrap [' + Math.round(wrapRect.left) + '→' + Math.round(wrapRect.right) + ']'
+          + ' · clientWidth=' + usageWrap.clientWidth + ' · scrollWidth=' + usageWrap.scrollWidth
+          + ' · 视口 ' + window.innerWidth);
+      } else {
+        add('窄屏：台账表格在视口内、且靠换行而不是横向滚动', false,
+          '没有 .skills-usage-table-wrap / .skills-usage-table');
+      }
       return { checks };
     })()`,
     after: async ({ cdp, seed }) => {

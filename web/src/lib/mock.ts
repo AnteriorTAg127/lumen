@@ -2,7 +2,7 @@ import { ApiError } from './api';
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -186,6 +186,14 @@ const thinSuppressed = (): boolean => {
   return new URLSearchParams(window.location.search).get('thin') === 'none';
 };
 /** 演示里的「这颗技能描述算不算短」：种子上手写的布尔 + 上面那个演示开关，仍不是字符数判据。 */
+/** 演示技能的详情形状：正文就是种子里的 `content`，frontmatter 只回 `name` / `description`。 */
+const skillDetailOf = (row: MockSkillRow): SkillDetail => ({
+  summary: clone({ ...row, content: undefined, thinDescription: thinOf(row) } as unknown as SkillSummary),
+  frontmatter: { name: row.name, description: row.description },
+  body: row.content,
+});
+/** 描述缺省时的回落：与后端一致取正文第一行（去掉 markdown 标题符号）。 */
+const firstLine = (body: string): string => (body.split('\n').find(line => line.trim().length > 0) ?? '').replace(/^#+\s*/, '');
 const thinOf = (row: { thinDescription?: boolean }): boolean =>
   row.thinDescription === true && !thinSuppressed();
 /**
@@ -465,6 +473,19 @@ const MOCK_USAGE_GAPS_MAX = 20;
  * 所以演示里的 60 条薄缺口能分两页看完（50 + 10）。
  */
 const MOCK_USAGE_THIN_PAGE = 50;
+/**
+ * 演示台账里「被白名单挡掉」的次数（0.89.0）：按名字钉几个 > 0 的行，其余为 0。
+ *
+ * 为什么必须有几个 > 0：这一列在 0 时显示 `—`（不写 `0`），所以**没有正数就看不出这一列存在**；
+ * 演示要能同时看到「有数字」「是 `—`」两种形态，hint 也才有东西可解释。
+ * 为什么按名字而不是按散列：`blocked` 是配置（会话/预设白名单）的后果，不是用量散列的一部分；
+ * 散列推导会得出「每个技能都被挡过一点」的假象，反而解释不了「为什么只有这几条有数字」。
+ * 名字必须是**会进 items 的**技能（`skillRows` 里真有的名字）：台账只列「用过的」名字，
+ * 凭空造一个不会出现在 items 里；被「每三条跳一条」跳过的名字（如 `quick-note`）同理不会出现，
+ * 钉在它上面的数字既看不见也不进 `totals.blocked`——`totals.blocked` 一律由 items 求和得出。
+ */
+const MOCK_USAGE_BLOCKED: Record<string, number> = { 'doc-draft': 3, 'code-review': 1 };
+
 
 /**
  * `GET /api/skills/usage` 的离线替身：从当前演示技能列表推导，不写死假数字。
@@ -491,6 +512,9 @@ const MOCK_USAGE_THIN_PAGE = 50;
  * `matched` 才是「这一屏视图一共几条」，`hasMore` 由 `offset + gaps.length < matched` 算。
  * 越界值不静默夹取：`limit` 不在 1–200、`offset` 不是 ≥0 的整数都按 400 抛，
  * 与真后端同文案——演示模式下也能提前撞出前端拼接的错误。
+ *
+ * `blocked`（0.89.0）只在 `MOCK_USAGE_BLOCKED` 钉过的两行上 > 0，`totals.blocked` 由 items 求和：
+ * 演示里既有「有数字」的行，也有显示 `—` 的行，页面那两种形态都看得见。
  */
 function mockSkillUsage(
   days = 7,
@@ -536,6 +560,9 @@ function mockSkillUsage(
         picked,
         searched,
         read,
+        // 0.89.0：被白名单挡掉的次数单独一列，既不进 `unread` 也不进 `gap`——
+        // 它发生在「进清单」之前，混进「挑中了没读」会让那个漏斗再也解释不清。
+        blocked: MOCK_USAGE_BLOCKED[row.name] ?? 0,
         unread: Math.max(picked - read, 0),
         lastAt: new Date(Math.max(sinceMs, now - ageHours * 3_600_000)).toISOString(),
         firstSeenAt: newcomer ? newcomerAt : staleAt,
@@ -572,9 +599,12 @@ function mockSkillUsage(
       picked: acc.picked + item.picked,
       searched: acc.searched + item.searched,
       read: acc.read + item.read,
+      // 挡掉不进 `gap`（`allGaps` 仍只由 `unread > 0` 算），但要在 totals 里给出全量：
+      // 页面用它决定「挡掉」那一列的解释要不要显示，0 时整句不出现。
+      blocked: acc.blocked + (item.blocked ?? 0),
       skills: acc.skills + 1,
     }),
-    { picked: 0, searched: 0, read: 0, skills: 0 },
+    { picked: 0, searched: 0, read: 0, blocked: 0, skills: 0 },
   );
   const totals = {
     ...sum,
@@ -1741,6 +1771,48 @@ export const mock = {
     return { ok: true, defaultPersonaId: id };
   },
   /** 技能清单：`GET /api/skills` 的离线替身，形状对齐 `{ items, root }`；筛选口径与后端一致。 */
+  /**
+   * 技能详情：`GET /api/skills/{name}` 的离线替身。
+   *
+   * 为什么必须有：`?demo=1` 是「离线演示」，页面里每个读都要能被 mock 接住。技能页
+   * 选中一条就会 `readSkill`，而演示里的种子技能在真后端根本不存在 —— 漏了这一条，
+   * 控制台会留一个 `GET /api/skills/code-review 404`，把「无 console 错误」那类门禁
+   * 搞红，而且看的人会以为页面坏了。
+   */
+  readSkill: (name: string): SkillDetail => {
+    const row = skillRows.find(item => item.name === name);
+    if (!row) throw new ApiError(404, `技能库里没有 ${name}`);
+    return clone(skillDetailOf(row));
+  },
+  /** `PUT /api/skills/{name}`：描述缺省时后端按正文首行回落，这里照做，免得两处口径不同。 */
+  saveSkill: (name: string, input: SkillSaveInput): SkillSaveResult => {
+    const body = input.body;
+    const description = (input.description ?? firstLine(body)).trim();
+    const existing = skillRows.find(item => item.name === name);
+    const bytes = new TextEncoder().encode(body).length;
+    const row: MockSkillRow = existing
+      ? Object.assign(existing, { description, bytes, updatedAt: date(), thinDescription: description.length === 0 || description.trim().length < 12, content: body })
+      : { name, description, enabled: input.enabled ?? true, bytes, updatedAt: date(),
+          path: `/mock/skills/${name}/SKILL.md`, warnings: [],
+          thinDescription: description.length === 0 || description.trim().length < 12, content: body };
+    if (!existing) skillRows = [...skillRows, row];
+    return clone({ skill: skillDetailOf(row), notice: `${existing ? '已保存' : '已创建'}技能「${name}」` });
+  },
+  /** `PATCH /api/skills/{name}`：只切启用位。 */
+  toggleSkill: (name: string, enabled: boolean): SkillToggleResult => {
+    const row = skillRows.find(item => item.name === name);
+    if (!row) throw new ApiError(404, `技能库里没有 ${name}`);
+    row.enabled = enabled;
+    row.updatedAt = date();
+    return clone({ skill: skillDetailOf(row), notice: enabled ? `已启用「${name}」` : `已停用「${name}」` });
+  },
+  /** `DELETE /api/skills/{name}`。 */
+  deleteSkill: (name: string): SkillDeleted => {
+    const before = skillRows.length;
+    skillRows = skillRows.filter(item => item.name !== name);
+    if (skillRows.length === before) throw new ApiError(404, `技能库里没有 ${name}`);
+    return clone({ deleted: name });
+  },
   skills: (input: { query?: string; enabledOnly?: boolean } = {}): SkillListResult => {
     const needle = input.query?.trim().toLowerCase() ?? '';
     const items = skillRows.filter(item => (!input.enabledOnly || item.enabled)
