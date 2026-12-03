@@ -2962,6 +2962,38 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         && ledger && ledger.getAttribute('data-skill-usage-blocked-total') === '0',
         ledger ? 'data-skill-usage-blocked-total=' + ledger.getAttribute('data-skill-usage-blocked-total')
           + ' · hint=' + (document.querySelector('[data-skill-usage-blocked-hint]') ? '在' : '无') : '没有台账表格');
+      // 0.90.0：台账时间窗可切 1 / 7 / 30 天。静态部分是「三颗都在、默认档是 7、当前档的两个标记
+      // 同时成立」——aria-pressed 给读屏，data-active 给断言和样式；两者不一致就是真的坏了。
+      const chips = [...document.querySelectorAll('[data-skill-usage-days]')];
+      const chipOf = key => chips.find(node => node.getAttribute('data-skill-usage-days') === String(key)) || null;
+      const chipView = key => {
+        const node = chipOf(key);
+        return node ? {
+          text: clean(node),
+          pressed: node.getAttribute('aria-pressed'),
+          active: node.getAttribute('data-active'),
+          disabled: node.disabled === true,
+        } : null;
+      };
+      const three = [1, 7, 30].map(chipView);
+      add('台账标题行有三档时间窗（1 / 7 / 30 天）',
+        three.every(view => view)
+        && three[0].text === '1 天' && three[1].text === '7 天' && three[2].text === '30 天',
+        chips.length ? chips.map(node => node.getAttribute('data-skill-usage-days') + '=' + clean(node)).join(' · ')
+          : '一颗都没有');
+      add('三档装在标题行里（不是在卡片外面）',
+        chips.length === 3 && chips.every(node => ledger && ledger.querySelector('.skills-usage-head').contains(node)),
+        chips.length ? 'chip 数=' + chips.length : '没有 chip');
+      const defaultChip = chipView(7);
+      add('默认档是 7 天（aria-pressed="true" 且 data-active="true"）',
+        !!defaultChip && defaultChip.pressed === 'true' && defaultChip.active === 'true',
+        defaultChip ? 'pressed=' + defaultChip.pressed + ' · active=' + defaultChip.active : '没有 7 天那颗');
+      add('另外两档默认不选中',
+        [1, 30].every(key => { const view = chipView(key); return view && view.pressed === 'false' && view.active === 'false'; }),
+        [1, 30].map(key => { const view = chipView(key); return key + '天 pressed=' + (view ? view.pressed : '缺'); }).join(' · '));
+      // 进入页面时 URL 上没有 usageDays，默认档回落 7：档位只认 URL 一处，不该在自己身上写死并留在地址栏。
+      add('默认档不往 URL 里写 usageDays',
+        !new URLSearchParams(location.search).has('usageDays'), 'search=' + (location.search || '（空）'));
       return { checks };
     })()`,
     after: async ({ cdp, seed }) => {
@@ -3004,6 +3036,199 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           add('GET /api/skills/usage?days=7 可访问', false, String(error && error.message ? error.message : error));
         }
       }
+      // ---- 0.90.0：台账时间窗（1 / 7 / 30 天）----
+      // 判「切过去了」要三条独立证据，缺一条都不算：
+      //   ① 网络层：又发了一次台账请求，days 是新档、offset 归零；
+      //   ② DOM：当前档那颗 aria-pressed="true"、别的变 false，左栏小字摘要换成「N 天：」，
+      //      台账标题与复盘条的「最近 N 天」一起换（这些以前都写死 7）；
+      //   ③ 地址栏：?usageDays=N。
+      // 只看 ① 会漏掉「请求发了 UI 没跟上」，只看 ② 会漏掉「UI 换了却还在用旧数据」。
+      // 网络断言不靠前后差集：某档的首页请求（days=N + 不带 thinOnly）在整份资源计时里只可能有一条，
+      // 直接轮询等它出现就够——差集反而会被「上一个动作的请求晚半步才落进缓冲区」咬到，
+      // 那是测试自己的竞态，不是页面的问题。
+      const usageUrls = async () => (await evaluate(cdp, `performance.getEntriesByType('resource')
+        .map(entry => entry.name)
+        .filter(name => name.includes('/api/skills/usage'))`)) || [];
+      const waitUsageUrl = async (match, tries = 50, gap = 150) => {
+        for (let attempt = 0; attempt < tries; attempt += 1) {
+          const found = (await usageUrls()).filter(match);
+          if (found.length) return found;
+          await sleep(gap);
+        }
+        return null;
+      };
+      const isDays = (url, days) => new RegExp('[?&]days=' + days + '(&|$)').test(url);
+      const isOffsetZero = url => /[?&]offset=0(&|$)/.test(url);
+      const isThin = url => /[?&]thinOnly=1(&|$)/.test(url);
+      const pageUrl = (url, days) => isDays(url, days) && isOffsetZero(url) && !isThin(url);
+      const ledgerState = async () => evaluate(cdp, `(() => {
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const view = key => {
+          const node = document.querySelector('button[data-skill-usage-days="' + key + '"]');
+          if (!node) return null;
+          return { text: clean(node), pressed: node.getAttribute('aria-pressed'),
+            active: node.getAttribute('data-active'), disabled: node.disabled === true };
+        };
+        const review = document.querySelector('[data-skill-review]');
+        return {
+          days: ['1', '7', '30'].map(view),
+          url: location.search,
+          title: clean(document.querySelector('.skills-usage-title')),
+          reviewLead: review ? clean(review.querySelector('.skill-review-lead')) : null,
+          summary: [...document.querySelectorAll('.skills-item [data-skill-usage]')].map(clean),
+          error: (() => { const node = document.querySelector('[data-skill-usage-error]'); return node ? clean(node) : null; })(),
+          gaps: document.querySelectorAll('[data-skill-review] [data-skill-gap]').length,
+          more: !!document.querySelector('[data-skill-review-more]'),
+        };
+      })()`);
+      /** 点某颗档位 chip（真鼠标事件：chip 在卡片标题行右侧，可能不在视口里）。 */
+      const clickDays = async days => clickWithScript(cdp, `
+        const button = document.querySelector('button[data-skill-usage-days="${days}"]');
+        if (!button) return { missing: '找不到 ' + ${JSON.stringify(String(days))} + ' 天那颗 chip' };
+        button.scrollIntoView({ block: 'center' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.left + rect.width / 2);
+        const y = Math.round(rect.top + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      /** 等到「这颗 chip 选中 + 摘要全换成 N 天：+ 按钮不再 disabled + 复盘条同档」，返回那一刻的快照。 */
+      const waitDays = async (days, tries = 60, gap = 150) => {
+        for (let attempt = 0; attempt < tries; attempt += 1) {
+          const snap = await ledgerState();
+          const chip = snap && snap.days[['1', '7', '30'].indexOf(String(days))];
+          if (chip && chip.pressed === 'true' && chip.active === 'true' && !chip.disabled
+            && snap.summary.length > 0 && snap.summary.every(text => text.startsWith(days + ' 天：'))
+            && (!snap.reviewLead || snap.reviewLead.includes(days + ' 天'))) return snap;
+          await sleep(gap);
+        }
+        return null;
+      };
+      const defaultSnap = await ledgerState();
+      add('默认档是 7 天（aria-pressed="true" 且 data-active="true"，另外两档 false）',
+        !!defaultSnap && !!defaultSnap.days[1]
+        && defaultSnap.days[1].pressed === 'true' && defaultSnap.days[1].active === 'true'
+        && !!defaultSnap.days[0] && defaultSnap.days[0].pressed === 'false' && defaultSnap.days[0].active === 'false'
+        && !!defaultSnap.days[2] && defaultSnap.days[2].pressed === 'false' && defaultSnap.days[2].active === 'false',
+        defaultSnap ? defaultSnap.days.map(chip => (chip ? chip.text + ' pressed=' + chip.pressed + '/active=' + chip.active : '缺')).join(' · ') : '没读到 chip');
+      // ---- 切到 30 天 ----
+      const clickThirty = await clickDays(30);
+      const snapThirty = await waitDays(30);
+      const thirtyHit = await waitUsageUrl(url => pageUrl(url, 30));
+      add('点 30 天：又发了一次台账请求，且 days=30、offset 归零',
+        !!thirtyHit, thirtyHit ? thirtyHit.join(' | ') : `等不到 days=30&offset=0 的请求（点击${clickThirty.ok ? '成功' : '失败：' + clickThirty.detail}）`);
+      add('点 30 天：这一下只重拉首页数据（没顺手拉薄筛）',
+        !!thirtyHit && !(await usageUrls()).some(url => isThin(url) && isDays(url, 30)),
+        (await usageUrls()).join(' | ') || '（没抓到 URL）');
+      add('点 30 天：30 天那颗 aria-pressed="true"、7 天那颗变 false',
+        !!snapThirty && snapThirty.days[2].pressed === 'true' && snapThirty.days[2].active === 'true'
+        && snapThirty.days[1].pressed === 'false',
+        snapThirty ? snapThirty.days.map(chip => chip.text + '→' + chip.pressed + '/' + chip.active).join(' · ') : '30 天那颗始终没选中');
+      add('点 30 天：左栏小字摘要变成「30 天：…」（不是写死的 7 天）',
+        !!snapThirty && snapThirty.summary.every(text => text.startsWith('30 天：')),
+        snapThirty ? snapThirty.summary.join(' | ') || '（没有摘要）' : '没等到 30 天态');
+      add('点 30 天：台账标题跟着换成「最近 30 天用过的…」',
+        !!snapThirty && /^最近 30 天用过的/.test(snapThirty.title) && !snapThirty.title.includes('7 天'),
+        snapThirty ? snapThirty.title : '没读到标题');
+      add('点 30 天：复盘条（若有）也不再写死 7 天',
+        !!snapThirty && (snapThirty.reviewLead == null || (snapThirty.reviewLead.includes('30 天') && !snapThirty.reviewLead.includes('7 天'))),
+        snapThirty ? String(snapThirty.reviewLead) : '没读到复盘条');
+      add('点 30 天：URL 记住档位（?usageDays=30）',
+        !!snapThirty && /[?&]usageDays=30(&|$)/.test(snapThirty.url),
+        snapThirty ? 'search=' + (snapThirty.url || '（空）') : '没等到 30 天态');
+      add('切档期间没有冒出错误行（旧数据留着，没有退回空表）',
+        !!snapThirty && !snapThirty.error, snapThirty ? String(snapThirty.error) : '没等到 30 天态');
+      // ---- 刷新：档位只认 URL 一处，刷新后必须还是 30 天，且首屏请求就带 days=30 ----
+      // 整页重载会清空资源计时，所以刷新后的缓冲区里只有新文档发出的请求，直接断言即可。
+      await cdp.send('Page.reload', { ignoreCache: false }).catch(() => {});
+      await waitForDom(cdp, 10000);
+      const snapReload = await waitDays(30, 80);
+      const reloadUrls = await usageUrls();
+      add('刷新后仍是 30 天：chip 选中且摘要仍是「30 天：…」',
+        !!snapReload && snapReload.days[2].pressed === 'true'
+        && snapReload.summary.every(text => text.startsWith('30 天：')),
+        snapReload ? snapReload.days.map(chip => chip.text + '→' + chip.pressed).join(' · ') + ' ‖ ' + snapReload.summary.join(' | ') : '刷新后回到默认档了');
+      add('刷新后 URL 里仍是 usageDays=30',
+        !!snapReload && /[?&]usageDays=30(&|$)/.test(snapReload.url),
+        snapReload ? 'search=' + (snapReload.url || '（空）') : '没等到 30 天态');
+      add('刷新后首屏请求就是 days=30（不是先拉 7 再改）',
+        reloadUrls.some(url => pageUrl(url, 30)) && !reloadUrls.some(url => pageUrl(url, 7)),
+        reloadUrls.length ? reloadUrls.join(' | ') : '刷新后没有台账请求');
+      // ---- 薄筛（复盘条）在 30 天档下：窗口得带进第二个请求，不是写死 7 ----
+      const thinFilter = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-skill-review-thin]');
+        if (!button) return { missing: '这一组没有复盘条的薄筛（薄缺口为 0，复盘条不渲染）' };
+        button.scrollIntoView({ block: 'center', inline: 'center' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.left + rect.width / 2);
+        const y = Math.round(rect.top + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      // 翻页的前提：复盘条出现第二页按钮（薄缺口 > 50）。翻一页再切档，
+      // 才能验「切档把已翻页的名单清空、复盘列表回到第一页」——不然这条断言只是换个说法说 offset=0。
+      let pagedFrom = 0;
+      let pagedTo = 0;
+      if (thinFilter.ok) {
+        const thinHit = await waitUsageUrl(url => isThin(url) && isDays(url, 30));
+        add('30 天档下打开薄筛：第二个请求也带 days=30（窗口不是写死的 7）',
+          !!thinHit && thinHit.every(isOffsetZero),
+          thinHit ? thinHit.join(' | ') : '等不到 days=30 且 thinOnly=1 的请求');
+        const thinSnap = await waitFor(`(() => {
+          const button = document.querySelector('[data-skill-review-thin]');
+          if (!button || button.getAttribute('aria-pressed') !== 'true') return null;
+          return { gaps: document.querySelectorAll('[data-skill-review] [data-skill-gap]').length,
+            more: !!document.querySelector('[data-skill-review-more]') };
+        })()`, 60, 150);
+        if (thinSnap && thinSnap.more) {
+          const paged = await clickWithScript(cdp, `
+            const button = document.querySelector('[data-skill-review-more]');
+            if (!button) return { missing: '翻页按钮不见了' };
+            button.scrollIntoView({ block: 'center', inline: 'center' });
+            const rect = button.getBoundingClientRect();
+            const x = Math.round(rect.left + rect.width / 2);
+            const y = Math.round(rect.top + rect.height / 2);
+            const hit = document.elementFromPoint(x, y);
+            return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+              hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+          const pagedSnap = await waitFor(`(() => {
+            const rows = document.querySelectorAll('[data-skill-review] [data-skill-gap]').length;
+            return rows > ${thinSnap.gaps} ? { rows } : null;
+          })()`, 60, 150);
+          pagedFrom = thinSnap.gaps;
+          pagedTo = pagedSnap ? pagedSnap.rows : 0;
+          add('薄筛选到第二页（「切档回第一页」的前提）', paged.ok && !!pagedSnap,
+            `第一页 ${thinSnap.gaps} 颗 → 翻页后 ${pagedTo || '没变'} 颗（点击${paged.ok ? '成功' : '失败：' + paged.detail}）`);
+        }
+      } else {
+        add('30 天档下打开薄筛：第二个请求也带 days=30（窗口不是写死的 7）', true,
+          '这一组实例的薄缺口为 0 → 复盘条不渲染、没有薄筛可点（窗口传播由 0.85 那一组自己验）');
+      }
+      // ---- 切回 1 天 ----
+      const clickOne = await clickDays(1);
+      const snapOne = await waitDays(1);
+      const oneHit = await waitUsageUrl(url => pageUrl(url, 1));
+      add('切回 1 天：请求带 days=1 且 offset 归零（不是拿 30 天的 offset 去续）',
+        !!oneHit, oneHit ? oneHit.join(' | ') : `等不到 days=1&offset=0 的请求（点击${clickOne.ok ? '成功' : '失败：' + clickOne.detail}）`);
+      add('切回 1 天：左栏摘要变回「1 天：…」、URL 变 usageDays=1',
+        !!snapOne && snapOne.summary.every(text => text.startsWith('1 天：')) && /[?&]usageDays=1(&|$)/.test(snapOne.url),
+        snapOne ? snapOne.summary.join(' | ') + ' ‖ search=' + (snapOne.url || '（空）') : '没等到 1 天态');
+      add('切回 1 天：台账标题变回「最近 1 天用过的…」',
+        !!snapOne && /^最近 1 天用过的/.test(snapOne.title) && !snapOne.title.includes('7 天'),
+        snapOne ? snapOne.title : '没读到标题');
+      add('切回 1 天：复盘条（若有）也跟着换成 1 天',
+        !!snapOne && (snapOne.reviewLead == null || (snapOne.reviewLead.includes('1 天') && !snapOne.reviewLead.includes('30 天'))),
+        snapOne ? String(snapOne.reviewLead) : '没等到 1 天态');
+      if (pagedTo > pagedFrom) {
+        add('切回 1 天：已翻页的名单被清空、复盘列表回到第一页',
+          !!snapOne && snapOne.gaps <= 50,
+          snapOne ? '切档后 ' + snapOne.gaps + ' 颗（翻页时是 ' + pagedTo + ' 颗，第二页那 ' + (pagedTo - pagedFrom) + ' 颗没续在后面）' : '没等到 1 天态');
+      } else {
+        add('切回 1 天：已翻页的名单被清空、复盘列表回到第一页', !!snapOne && snapOne.gaps <= 50 && !snapOne.more,
+          snapOne ? '这一组薄缺口不足一页（本来就在第一页：' + snapOne.gaps + ' 颗、'
+            + (snapOne.more ? '还有下一页' : '没有下一页') + '），offset 归零由上面那条请求断言钉住' : '没等到 1 天态');
+      }
+
       // 0.89.0「挡掉」的正数分支只能在演示模式下验：真后端的 crates 还没加这个字段，
       // 真实例里永远没有 > 0 的行（上面的表达式已经把「老后端 → 全是 —」钉住了）。
       // `?demo=1` 走 mock（doc-draft 挡 3、code-review 挡 1），这里验数字、`—`、解释句
@@ -3150,6 +3375,51 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         add('窄屏：台账表格在视口内、且靠换行而不是横向滚动', false,
           '没有 .skills-usage-table-wrap / .skills-usage-table');
       }
+      // 0.90.0：三档时间窗（1 / 7 / 30 天）在 390 宽下也要能全看见、全点到。
+      // 标题行是 flex-wrap: wrap 的，窄屏里三颗会掉到标题下面另起一行；这里量的是
+      // 「每颗都在视口里 + 组自己不横向溢出 + 组确实允许换行 + 窄屏样式真的生效（高度降了一档）」。
+      const dayChips = [...document.querySelectorAll('[data-skill-usage-days]')];
+      const dayGroup = document.querySelector('.skills-usage-days');
+      const dayRects = dayChips.map(node => {
+        const rect = node.getBoundingClientRect();
+        return { key: node.getAttribute('data-skill-usage-days'), text: clean(node),
+          pressed: node.getAttribute('aria-pressed'), active: node.getAttribute('data-active'),
+          left: Math.round(rect.left), right: Math.round(rect.right),
+          top: Math.round(rect.top), height: Math.round(rect.height) };
+      });
+      add('窄屏：三档时间窗都在（1 / 7 / 30 天）',
+        dayRects.length === 3 && dayRects.map(rect => rect.text).join('/') === '1 天/7 天/30 天',
+        dayRects.length ? dayRects.map(rect => rect.key + '=' + rect.text).join(' · ') : '一颗都没有');
+      add('窄屏：三档都在视口内（左右都不越界）',
+        dayRects.length === 3 && dayRects.every(rect => rect.left >= -2 && rect.right <= window.innerWidth + 2),
+        dayRects.map(rect => rect.key + '天[' + rect.left + '→' + rect.right + ']').join(' ') + ' · 视口 ' + window.innerWidth);
+      add('窄屏：三颗互不重叠、也没被压扁',
+        dayRects.length === 3
+        && dayRects.every(rect => rect.height >= 20)
+        && dayRects.slice().sort((a, b) => a.top - b.top || a.left - b.left)
+          .every((rect, index, list) => index === 0 || rect.top > list[index - 1].top
+            || rect.left >= list[index - 1].right - 1),
+        dayRects.map(rect => rect.key + '天 h=' + rect.height).join(' · '));
+      if (dayGroup) {
+        const groupRect = dayGroup.getBoundingClientRect();
+        const style = getComputedStyle(dayGroup);
+        add('窄屏：三档那一组自己也不横向溢出（允许换行）',
+          groupRect.left >= -2 && groupRect.right <= window.innerWidth + 2
+          && dayGroup.scrollWidth <= dayGroup.clientWidth + 2
+          && style.flexWrap === 'wrap',
+          '组 [' + Math.round(groupRect.left) + '→' + Math.round(groupRect.right) + ']'
+          + ' · clientWidth=' + dayGroup.clientWidth + ' · scrollWidth=' + dayGroup.scrollWidth
+          + ' · flex-wrap=' + style.flexWrap);
+      } else {
+        add('窄屏：三档那一组自己也不横向溢出（允许换行）', false, '没有 .skills-usage-days');
+      }
+      add('窄屏：默认档仍是 7 天',
+        dayRects.length === 3 && dayRects[1].pressed === 'true' && dayRects[1].active === 'true'
+        && dayRects[0].pressed === 'false' && dayRects[2].pressed === 'false',
+        dayRects.map(rect => rect.key + '=' + rect.pressed).join(' · '));
+      add('窄屏：三颗时间窗没有把整页顶出横向滚动',
+        document.documentElement.scrollWidth <= window.innerWidth + 2,
+        'scrollWidth=' + document.documentElement.scrollWidth + ' · innerWidth=' + window.innerWidth);
       return { checks };
     })()`,
     after: async ({ cdp, seed }) => {

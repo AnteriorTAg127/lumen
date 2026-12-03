@@ -14,8 +14,48 @@ import './skills.css';
 
 interface Notice { message: string; error?: boolean }
 
-/** 台账窗口：后端缺省也是 7，文案里的「7 天」跟着请求的 days 走，不另写死。 */
+/**
+ * 台账窗口的三档：后端收 1–365，界面只给这三颗——再细就不是「看一眼」而是报表了。
+ *
+ * 文案里的「N 天」一律跟着**回包的 `days`**（`usage.days`）走，不另有第二份字符串：
+ * 一旦某处写死「7 天」，切到 30 天时那行字就会和表格标题互相打脸。
+ */
+const USAGE_DAY_STEPS = [1, 7, 30] as const;
+/** 缺省档（后端缺省也是 7）：URL 没写 `usageDays`、或写了个非法值时落在这里。 */
 const USAGE_DAYS = 7;
+
+/**
+ * 台账窗口记在 URL 上：`?usageDays=30`。
+ *
+ * 为什么用 URL 而不是 localStorage：
+ * - 这一档是**这一次查看**的口径，不是永久偏好。刷新要跟手（同一个地址刷出来还是 30 天），
+ *   但「我今天想看 30 天」不该变成「我这台机器以后都按 30 天算」——后者会在某天有人发现
+ *   台账数字对不上时找不到原因（口径被一个星期前的自己改过，而界面上没有任何痕迹）。
+ * - URL 是可以被看见、被贴出去的：同一个链接在别人浏览器里是同一份数字，也才**断言得了**
+ *   （e2e 只能验能观察的东西）。localStorage 里的偏好对截图和联调都是隐形的。
+ * - 分享/收藏/重放演练都只是一条地址；localStorage 还要求同源同浏览器，跨设备直接失效。
+ *
+ * 非法值（`2`、`abc`、空串）一律回落 7：不认得的档位没有对应的按钮可点亮，
+ * 装作接受了它只会让「当前是哪一档」在 URL 和 chip 之间说不一致。
+ */
+function readUsageDays(): number {
+  const raw = new URLSearchParams(window.location.search).get('usageDays');
+  const parsed = raw === null ? Number.NaN : Number(raw);
+  return (USAGE_DAY_STEPS as readonly number[]).includes(parsed) ? parsed : USAGE_DAYS;
+}
+
+/**
+ * 写回 URL：`replaceState` 而不是 `pushState`——切档只是换口径，不是换页面，
+ * 后退键不该在几档之间来回跳（那会让「后退」看起来像坏掉了）。
+ *
+ * 只改 `usageDays`、别的查询参数原样带走：`?demo=1` 这类模式开关必须活过切档，
+ * 否则点一下 30 天就从演示数据掉回真实例，屏幕上那张表凭空换了内容。
+ */
+function writeUsageDays(days: number): void {
+  const url = new URL(window.location.href);
+  url.searchParams.set('usageDays', String(days));
+  window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+}
 /** 每股最多摊几个名字：两组各 3 个，合计 6 —— 再多就把这一条变成报表，点进左栏看。 */
 const REVIEW_GROUP_MAX = 3;
 /**
@@ -86,6 +126,10 @@ function mergeUsagePage(current: SkillUsageSummary, next: SkillUsageSummary): Sk
  * 「挡掉」只在这一行真的被挡过（`blocked > 0`）时才追加：它是**少数行**才有的事，
  * 每行都挂一句「挡掉 0」会把这条本来就窄的小字推成两截（窄屏只能省略号截掉后半段，
  * 等于白写）。旧后端没有 `blocked` 字段 → 按 0 处理，整段不出现，与「从没挡过」同形。
+ *
+ * 前缀的「N 天」取**这一份数据的 `days`**（服务端回显的窗口），不是选中的档位：
+ * 切档那一两秒里表格还是上一档的账，把它标成「30 天」就是拿 7 天的数字冒充 30 天的结论；
+ * 回包一到 `usage.days` 就变了，这行字跟着变，没有任何一处写死。
  */
 function usageText(usage: SkillUsageSummary, row: SkillUsageRow | undefined): string {
   if (!row) return `${usage.days} 天：没被用上`;
@@ -116,6 +160,11 @@ export function SkillsPage(): JSX.Element {
   const [deleting, setDeleting] = useState(false);
   const [toast, setToast] = useState<Notice>();
   const [usage, setUsage] = useState<SkillUsageSummary>();
+  // 台账窗口档位（1 / 7 / 30）：初值从 URL 读，切档写回 URL 再重拉（写法见 `readUsageDays`）。
+  const [usageDays, setUsageDays] = useState<number>(readUsageDays);
+  // 切档期间：旧数据留在屏幕上、三颗 chip 一起 disabled；失败时旧数据仍留着，旁边补一行原因。
+  const [usageLoading, setUsageLoading] = useState(false);
+  const [usageError, setUsageError] = useState<string>();
   // 薄视图（复盘条上「只看描述短」开启时渲染的那份）：懒加载一页就缓存，
   // 来回切开关不重复请求，也不会在响应回来之前把整块闪成空的。
   const [thinOnly, setThinOnly] = useState(false);
@@ -126,6 +175,9 @@ export function SkillsPage(): JSX.Element {
   const [usagePageError, setUsagePageError] = useState<string>();
   const thinRequest = useRef<Promise<void>>();
   const thinEpoch = useRef(0);
+  // 台账那次 effect 里要读「薄视图开没开」，但不能把 `thinOnly` 塞进依赖（否则拨一下开关就重拉全量）。
+  // 用 ref 转手：状态仍是唯一真相，effect 读到的是最近一次渲染提交后的值。
+  const thinOnlyRef = useRef(false);
   const toastTimer = useRef<number>();
 
   const notify = useCallback((message: string, error?: boolean) => {
@@ -160,15 +212,48 @@ export function SkillsPage(): JSX.Element {
     return () => { live = false; window.clearTimeout(timer); };
   }, [query, enabledOnly, reloadKey, notify]);
 
-  // 使用台账：只在页面挂载时拉一次（它只是个标注，不跟着搜索/刷新反复请求）。
-  // 失败静默：拿不到就当没有这行——不 toast、不挡列表，旧后端返回 404 也不该让页面变残。
+  // 使用台账：跟着 `usageDays`（1 / 7 / 30）走，切档就重拉一次。
+  // 失败静默到「一行小字」而不是 toast：拿不到就当这几行没有——不挡列表、不弹窗，
+  // 旧后端返回 404 也不该让页面变残。
+  //
+  // 切档期间**不清空** `usage`：屏幕上留着上一档的账，等新回包整份换掉。先抹成空表，
+  // 用户会以为「这 30 天什么都没发生」，而实际只是还在路上；失败时也保留旧数据——
+  // 退回上一档的账比一张空表更接近真相，旁边那行 `.skills-usage-error` 说明「这一档没取到」。
   useEffect(() => {
     let live = true;
-    api.skillUsage(USAGE_DAYS)
-      .then(result => { if (live) setUsage(result); })
-      .catch(() => { /* 台账是锦上添花，失败就继续不显示 */ });
+    setUsageLoading(true);
+    setUsageError(undefined);
+    // 换窗口 = 之前翻页攒出来的薄视图整摞作废：它的 `offset` 是按上一档的名单累积的，
+    // 30 天的第 51 条和 7 天的第 51 条不是同一条——拿旧前缀续新窗口，翻出来的是一锅杂拌。
+    const epoch = thinEpoch.current + 1;
+    thinEpoch.current = epoch;
+    setUsageThin(undefined);
+    setUsagePaging(false);
+    setUsagePageError(undefined);
+    // `offset: 0` 显式发出去：第一页就是「从头取」，请求 URL 里看得见，翻页前后两趟也直接可比。
+    api.skillUsage({ days: usageDays, thinOnly: false, offset: 0 })
+      .then(result => {
+        if (!live) return;
+        setUsage(result);
+        // 薄视图开着就顺手重取它的第 1 页（窗口变了，缓存的薄名单也过期了）。
+        if (!thinOnlyRef.current) return;
+        return api.skillUsage({ days: usageDays, thinOnly: true, limit: REVIEW_PAGE, offset: 0 })
+          .then(thin => { if (live && epoch === thinEpoch.current) setUsageThin(thin); });
+      })
+      .catch(reason => { if (live) setUsageError(skillError(reason)); })
+      .finally(() => { if (live) setUsageLoading(false); });
     return () => { live = false; };
-  }, []);
+  }, [usageDays]);
+
+  // 薄视图开关的 ref 镜像：只在提交后同步，effect 里读到的一定是当前这一档的状态。
+  useEffect(() => { thinOnlyRef.current = thinOnly; }, [thinOnly]);
+
+  /** 切档：先写 URL 再改状态——地址栏与 chip 在同一个事件里一起变，没有「先亮按钮后改地址」的空窗。 */
+  function switchUsageDays(next: number): void {
+    if (next === usageDays) return;
+    writeUsageDays(next);
+    setUsageDays(next);
+  }
 
   /**
    * 复盘条的「只看描述短」开关。
@@ -200,7 +285,7 @@ export function SkillsPage(): JSX.Element {
     setThinOnly(true);
     if (usageThin || thinRequest.current) return;
     const epoch = thinEpoch.current;
-    thinRequest.current = api.skillUsage({ days: USAGE_DAYS, thinOnly: true, limit: REVIEW_PAGE, offset: 0 })
+    thinRequest.current = api.skillUsage({ days: usageDays, thinOnly: true, limit: REVIEW_PAGE, offset: 0 })
       .then(result => { if (epoch === thinEpoch.current) setUsageThin(result); })
       .catch(reason => {
         // 拉不到薄视图就把开关拨回去：宁可回到全量，也不留一个「亮着但没有数据」的按钮。
@@ -230,7 +315,7 @@ export function SkillsPage(): JSX.Element {
     setUsagePageError(undefined);
     try {
       const next = await api.skillUsage({
-        days: USAGE_DAYS, thinOnly: true, limit: REVIEW_PAGE, offset: current.gaps.length,
+        days: usageDays, thinOnly: true, limit: REVIEW_PAGE, offset: current.gaps.length,
       });
       if (epoch !== thinEpoch.current) return;
       setUsageThin(previous => previous ? mergeUsagePage(previous, next) : next);
@@ -498,7 +583,29 @@ export function SkillsPage(): JSX.Element {
         <div className="skills-usage-head">
           <span className="skills-usage-title">最近 {usage.days} 天用过的 {usage.items.length} 个技能</span>
           <span className="skills-usage-note">按挑中 + 检索 + 读 降序</span>
+          {/* 时间窗三档：卡片标题行的右侧。`data-active` 与 `aria-pressed` 都写——
+              前者给 e2e / 样式一个死不掉的钩子，后者是屏幕阅读器读得出的「当前选中」。
+              切档期间整组 disabled：这一秒的点击只会再压一次同样的窗口，
+              而「点了没反应」比「按钮灰着」更像坏了。 */}
+          <div className="skills-usage-days" role="group" aria-label="台账时间窗">
+            {USAGE_DAY_STEPS.map(step => {
+              const active = step === usageDays;
+              return <button key={step} type="button"
+                className={`skills-chip skills-usage-day${active ? ' is-on' : ''}`}
+                data-skill-usage-days={step}
+                data-active={active ? 'true' : 'false'}
+                aria-pressed={active}
+                disabled={usageLoading}
+                title={active ? `台账正按最近 ${step} 天统计` : `改按最近 ${step} 天统计（从头取第 1 页）`}
+                onClick={() => switchUsageDays(step)}>
+                {step} 天
+              </button>;
+            })}
+          </div>
         </div>
+        {/* 切档失败：旧数据不动，就在标题行下面补一行原因——不然 chip 亮着 30 天、
+            表格还是 7 天的账，中间没有任何字解释这件事。 */}
+        {usageError && <span className="skills-usage-error" data-skill-usage-error>{usageError}</span>}
         <div className="skills-usage-table-wrap" tabIndex={0} aria-label="技能使用台账">
           <table className="skills-usage-table">
             <thead><tr>
@@ -533,6 +640,10 @@ export function SkillsPage(): JSX.Element {
           挡掉 = 被会话或预设的技能白名单过滤，没进提示词；白名单为空时不会挡
         </span>}
       </section>}
+
+      {/* 首屏就失败时台账卡根本不存在（没 items 不渲染），上面那行错误就没有落处：
+          单独再说一遍——否则页面看起来和「这一档一次都没用过」一模一样。 */}
+      {!usage && usageError && <span className="skills-usage-error" data-skill-usage-error>{usageError}</span>}
 
       <div className="skills-layout">
         <aside className="skills-list" aria-label="技能清单">

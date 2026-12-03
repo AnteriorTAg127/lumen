@@ -267,6 +267,28 @@
 .skills-usage-title { min-width: 0; color: var(--text); font-weight: 560; overflow-wrap: anywhere; }
 /* 「按挑中 + 检索 + 读 降序」：解释这份顺序，不是第二个标题——比标题弱一档。 */
 .skills-usage-note { color: var(--dim); font: 10.5px var(--mono); white-space: nowrap; }
+/* 时间窗三档（1 / 7 / 30 天）：样式直接复用 `skills-chip` 系列（同一套圆角/边框/悬停），
+   这里只做两件事——把整组推到标题行右侧，以及把三颗收得比清单栏那颗小一档
+   （它是卡片标题的一部分，不该比左边清单的筛选胶囊还大）。
+   `flex-wrap: wrap` 是窄屏的出口：390 宽下三颗可以掉到标题下面，而不是把卡片顶宽。 */
+.skills-usage-days {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+  margin-left: auto; min-width: 0; max-width: 100%;
+}
+.skills-usage-day { min-height: 24px; padding: 0 8px; font-size: 11.5px; white-space: nowrap; }
+/* 切档进行中：整组灰掉（`skills-chip` 自身没有 disabled 态，这里补上），
+   光标也改成默认——灰按钮配可点手势最容易让人以为「点了没反应」。 */
+.skills-usage-day:disabled { opacity: .6; cursor: default; border-color: var(--line); color: var(--muted); }
+.skills-usage-day:disabled.is-on {
+  color: var(--text); border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent) 13%, var(--surface));
+}
+/* 切档失败的那行原因：和「挡掉」的解释句同一族（弱色、可换行），但用告警色把「这不是数据」说清。
+   允许 `anywhere` 换行——错误文案里带请求细节，390 宽下必须能折行而不是横向溢出。 */
+.skills-usage-error {
+  display: block; min-width: 0; color: var(--danger); font-size: 11px; line-height: 1.55;
+  white-space: normal; overflow-wrap: anywhere;
+}
 /* 行数可能很多（窗口里用过的技能全列）：限高 + 自己滚，别把整页推长。
    `overflow: auto` 也兜住横向：表格再宽也只在这块里滚，不会把整页顶出横向滚动。 */
 .skills-usage-table-wrap {
@@ -323,6 +345,12 @@
 @media (max-width: 720px) {
   .skills-usage { padding: 8px 10px; }
   .skills-usage-note { font-size: 10px; }
+  /* 390 宽：三颗自己在标题下面另起一行（`width: 100%` 让它换行，而不是和标题挤在同一行
+     顶出卡片），高度与字号跟着整卡降一档。三颗仍按 `flex-wrap` 排：
+     真到了更窄的宽度，宁可掉成两行也不横向溢出。 */
+  .skills-usage-days { width: 100%; margin-left: 0; gap: 4px; }
+  .skills-usage-day { min-height: 22px; padding: 0 7px; font-size: 11px; }
+  .skills-usage-error { font-size: 10px; }
   .skills-usage-table-wrap { max-height: 200px; }
   .skills-usage-table { font-size: 10.5px; }
   .skills-usage-table th,
