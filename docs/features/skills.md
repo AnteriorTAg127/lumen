@@ -148,6 +148,66 @@ frontmatter 是扁平 `key: value`（与技能同风格，值统一加引号）�
 
 工具侧 `skill_search` 先按**当前会话/预设的白名单**过滤命中，`total` 只数白名单内的，`partial` 据此判断「索引里还有更多，只是没取出来」；HTTP 没有会话上下文，**不套白名单**，搜的是整个库。两边的 `scanned`（索引比对过的篇数）一致，`total` 可以不同——这是有意的：白名单回答「这一轮给模型看什么」，不是「库里有什么」。
 
+## 使用台账
+
+「这个技能有没有被用上」需要数字，不是感觉。`skill_usage_daily` 按 **UTC 天 × 技能名** 记三列计数，一次 `ON CONFLICT DO UPDATE` 累加：
+
+| 列 | 含义 |
+| --- | --- |
+| `day` | UTC 日期 `YYYY-MM-DD`，主键之一 |
+| `skill` | 技能名（与目录名同一套规则），主键之二 |
+| `picked` | 被提示词挑进 `<runtime_state>` 技能清单的次数 |
+| `searched` | 出现在 `skill_search` 命中里的次数（命中即计，不看后续读没读） |
+| `read` | `skill_read` **成功**拿到正文的次数 |
+| `last_at` | 该 (day, skill) 最后一次计数的 UTC RFC3339（毫秒） |
+
+写入只有一条 SQL：
+
+```sql
+INSERT INTO skill_usage_daily(day, skill, picked, searched, read, last_at)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+ON CONFLICT(day, skill) DO UPDATE SET
+  picked = picked + excluded.picked,
+  searched = searched + excluded.searched,
+  read = read + excluded.read,
+  last_at = excluded.last_at
+```
+
+`REPLACE INTO` 在这里是错的：它先删后插，同一天已有的计数会被清零，台账变成「最后一次长什么样」而不是累计。累加语义还有一个副作用要记住：**同一轮里同一个技能被计两次就是 2**（比如检索被调用两次），不做按轮去重——去重需要请求 id，而台账是旁路观测，不值得为它引入会话状态。
+
+### 哪天算哪天：UTC
+
+`day` 由服务端在写的时候取 `Utc::now().date_naive()`，**不含本地时区**。东八区用户在早上八点前后会看到「今天」翻页，这是刻意选的：聚合必须有一个无歧义基准，本地日历要让所有客户端各自解释夏令时、跨区出差、容器 UTC 的差异，代价远大于收益。真要看本地日历，读的时候按 `since` 自己换算——接口本来就把 `since` 原样给出来了。
+
+### 三个信号在哪写
+
+台账只有三个调用点，都在程序里（没有 HTTP 写入口，用户改不了计数）：
+
+| 信号 | 调用点 | 记什么 |
+| --- | --- | --- |
+| `picked` | `crates/lumen-agent/src/prompt.rs` 的 `render_skills`（`pick` 之后） | 这一轮进了 `<runtime_state>` 技能清单的那些名字；排在 12 个槽位之外的不记 |
+| `searched` | `crates/lumen-tools/src/skill_tools.rs` 的 `skill_search`（白名单过滤 + `limit` 截断之后） | 真正返回给模型的那几条；索引里被截掉的不记 |
+| `read` | `crates/lumen-tools/src/skill_tools.rs` 的 `skill_read`（成功读到正文之后） | 只记成功；读失败不计数 |
+
+三处都是「旁路观测」：写台账失败只 `tracing::warn!`，绝不让这一轮对话或这次工具调用失败。这也是「后台计数」该有的态度——它是观察结果，不是业务状态。
+
+### 为什么不做实时计数器
+
+「每个技能当前被用了多少次」听起来更直观，但它是**会漂移的缓存**：内存计数器一重启就归零、多进程/多实例各算各的、也没有时间维度可回溯。按天落库是单调的、可审计的，重启和多实例都只是继续往同一天加数；要「当前」就查窗口，要趋势就拉长 `days`。代价是写路径多一次 upsert——在技能被挑中/检索命中/读完这三处，本来就是每轮至多几次的量级，不构成瓶颈。
+
+为此**不做实时计数器，也不做内存缓存**：`GET /api/skills/usage` 每次都走 SQL（`WHERE day >= since` 单索引范围扫，窗口最多 365 天 × 技能数），读数永远和服务端一致，不需要「缓存失效」这种第二种真相。
+
+### 窗口读法
+
+`Store::skill_usage(days)`：`days` 夹在 `1..=365`，`since = 今天(UTC) − (days − 1)`，SQL 里 `WHERE day >= since` 后按 `(day, skill)` 聚合：
+
+- `picked/searched/read` 用 `SUM` 跨天累加；
+- `last_at` 用 `MAX`，得到窗口内最后一次计数时间；
+- 排序：三列之和降序，同分按 `skill` 升序（名字稳定，图表不抖）；
+- `totals.skills` 是窗口里出现过的**不同技能数**（= `items.length`），不是行数——它是「这几天有多少个技能被碰过」这个最容易读错的数。
+
+HTTP 层（`GET /api/skills/usage?days=7`）只是把它原样透出，并负责把 `days` 的笔误说清楚：缺省 7，非整数或越界一律 400（「days 必须是 1–365 的整数」），不静默 clamp。
+
 ## 缓存友好
 
 技能清单**不进 system prompt**，而是每轮注入 `<runtime_state>`：

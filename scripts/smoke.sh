@@ -2288,6 +2288,22 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/search?q=%E5%86%92%E7%83%9F%E6%A3%
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/search-body" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/search-field" >/dev/null
 
+# ---------- 技能使用台账（0.80.0） ----------
+say "技能使用台账"
+# 只读接口：台账由程序写（提示词挑中 / 检索命中 / skill_read 成功），刻意没有 HTTP
+# 写入口，所以 smoke 只断言「读的形状 + 参数校验」；写侧由 API 测试直接调 store。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage" | json 'd["days"] == 7 and isinstance(d["since"], str) and all(k in d["totals"] for k in ("picked","searched","read","skills"))')" \
+  "True" "GET /skills/usage 缺省 7 天、since 与 totals 四键齐全"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage?days=1" | json 'd["days"] == 1 and len(str(d["since"])) == 10')" \
+  "True" "days=1 只看今天"
+USAGE_BAD=$(curl -sS -o "$DATA_DIR/skills-usage-bad.json" -w '%{http_code}' "${AUTH[@]}" "$BASE/skills/usage?days=abc")
+check "$USAGE_BAD" "400" "days 非整数返回 400"
+grep -q 'days 必须是 1–365 的整数' "$DATA_DIR/skills-usage-bad.json" && ok "400 文案含「days 必须是 1–365 的整数」" \
+  || bad "400 文案不对：$(cat "$DATA_DIR/skills-usage-bad.json")"
+# 每条恰好五键：前端按固定列渲染，多一列少一列都算契约破坏（空台账时恒真）。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/skills/usage" | json 'isinstance(d["items"], list) and all(set(item) == {"skill","picked","searched","read","lastAt"} for item in d["items"])')" \
+  "True" "items 是数组且每条 5 键"
+
 
 # 候选技能（draft）：模型只能提，采纳/丢弃只由人（页面或 HTTP）。四项覆盖
 # 「建 → 采纳 → 同名 409 → 非法名 400」。

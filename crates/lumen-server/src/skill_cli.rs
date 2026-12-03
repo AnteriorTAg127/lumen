@@ -6,7 +6,7 @@
 //!
 //! 三条边界，与 `plugin_cli` 一致：
 //!
-//! 1. **只读**：`list` / `show` / `search` 一个字节都不写。建、改、删、采纳都留在 HTTP 与
+//! 1. **只读**：`list` / `show` / `search` / `drafts` / `usage` 一个字节都不写。建、改、删、采纳都留在 HTTP 与
 //!    `/skills` 页——写入路径需要 review 与二次确认，不该在脚本里一行带过。
 //! 2. **不建目录**：`SkillStore::ensure()` 只在写路径调用；这里根目录不存在就报「还没有
 //!    技能库」，而不是顺手 `mkdir` 一个空库。
@@ -58,6 +58,14 @@ pub enum SkillAction {
         #[command(flatten)]
         out: Output,
     },
+    /// 读技能使用台账（被提示词挑中 / 出现在检索结果 / 被真正读过）
+    Usage {
+        /// 看最近几天（UTC 天，1–365，默认 7）
+        #[arg(long, default_value_t = 7, value_name = "N")]
+        days: i64,
+        #[command(flatten)]
+        out: Output,
+    },
     /// 在名字、说明与正文里做子串搜索，命中行一并打出来
     Search {
         /// 要搜的词（大小写不敏感）
@@ -86,11 +94,108 @@ pub fn run(action: SkillAction, data_dir: Option<PathBuf>) -> i32 {
         SkillAction::Show { name, out } => show(&data_dir, out.json, &name),
         SkillAction::Drafts { bucket, out } => drafts(&data_dir, out.json, bucket.as_deref()),
         SkillAction::Search { query, limit, out } => search(&data_dir, out.json, &query, limit),
+        SkillAction::Usage { days, out } => usage(&data_dir, out.json, days),
     }
 }
 
 fn store(data_dir: &Path) -> SkillStore {
     SkillStore::new(data_dir.join("skills"))
+}
+
+/// 使用台账：唯一会开库的只读命令。
+///
+/// 台账由程序写（提示词挑中 / 检索命中 / `skill_read`），所以这里没有写入口——
+/// 手工补一条计数只会让「这个技能到底有没有被用上」这件事失去意义。
+fn usage(data_dir: &Path, json: bool, days: i64) -> i32 {
+    if !(1..=365).contains(&days) {
+        eprintln!("--days 必须是 1–365 的整数（收到：{days}）");
+        return 2;
+    }
+    // 库不存在时按「还没有台账」处理，不建库：新机器上 `lumen skill usage` 不该
+    // 顺手创建一个空的 lumen.db。
+    let db_path = data_dir.join("lumen.db");
+    if !db_path.is_file() {
+        if json {
+            println!(
+                "{{\"days\":{days},\"since\":\"\",\"items\":[],\"totals\":{{\"picked\":0,\"searched\":0,\"read\":0,\"skills\":0}}}}"
+            );
+        } else {
+            println!(
+                "还没有台账（{} 不存在；服务跑过一轮之后才会有）",
+                db_path.display()
+            );
+        }
+        return 0;
+    }
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => return fail(&format!("创建运行时失败：{err}")),
+    };
+    let store = match lumen_store::Store::open(&db_path) {
+        Ok(store) => store,
+        Err(err) => return fail(&format!("打开数据库失败：{err}")),
+    };
+    let summary = match runtime.block_on(store.skill_usage(days)) {
+        Ok(summary) => summary,
+        Err(err) => return fail(&format!("读台账失败：{err}")),
+    };
+    if json {
+        let items: Vec<String> = summary
+            .items
+            .iter()
+            .map(|row| {
+                format!(
+                    "{{\"skill\":{},\"picked\":{},\"searched\":{},\"read\":{},\"lastAt\":{}}}",
+                    json_str(&row.skill),
+                    row.picked,
+                    row.searched,
+                    row.read,
+                    json_str(&row.last_at)
+                )
+            })
+            .collect();
+        println!(
+            "{{\"days\":{},\"since\":{},\"items\":[{}],\"totals\":{{\"picked\":{},\"searched\":{},\"read\":{},\"skills\":{}}}}}",
+            summary.days,
+            json_str(&summary.since),
+            items.join(","),
+            summary.totals.picked,
+            summary.totals.searched,
+            summary.totals.read,
+            summary.totals.skills
+        );
+        return 0;
+    }
+    if summary.items.is_empty() {
+        println!(
+            "最近 {} 天（{} 起）没有任何技能被用上",
+            summary.days, summary.since
+        );
+        return 0;
+    }
+    println!(
+        "{:<28} {:>4} {:>6} {:>4}  最近",
+        "技能", "挑中", "检索", "读"
+    );
+    for row in &summary.items {
+        println!(
+            "{:<28} {:>4} {:>6} {:>4}  {}",
+            row.skill, row.picked, row.searched, row.read, row.last_at
+        );
+    }
+    println!(
+        "\n{} 个技能 · 挑中 {} / 检索 {} / 读 {}（最近 {} 天，{} 起）",
+        summary.totals.skills,
+        summary.totals.picked,
+        summary.totals.searched,
+        summary.totals.read,
+        summary.days,
+        summary.since
+    );
+    0
 }
 
 fn list(data_dir: &Path, json: bool, query: Option<&str>, enabled_only: bool) -> i32 {

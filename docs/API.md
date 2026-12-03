@@ -4227,6 +4227,7 @@ export interface NetworkProbe {
 | DELETE | `/api/skills/{name}` | 递归删目录 |
 | GET | `/api/skills/search?q=&limit=` | 按内容检索（倒排索引，见下「技能检索索引」）；`q` 必填 |
 | GET | `/api/skills/index` | 索引规模体检：`docs` / `tokens` / `postings` / 丢弃数 / 本次重读篇数 |
+| GET | `/api/skills/usage?days=7` | 使用台账：按 UTC 天累加的 `picked` / `searched` / `read`（见下「技能使用台账」）；`days` 缺省 7，非 1–365 整数 → 400 |
 
 ```ts
 interface SkillSummary {
@@ -4317,7 +4318,7 @@ interface SkillIndexStats {
 才按当前会话的白名单过滤，所以同一条查询在两边的 `total` 可以不同——两边 `scanned`
 （索引比对过的篇数）则一致。
 
-**路由顺序**：`/api/skills/search` 与 `/api/skills/index` 必须注册在 `/api/skills/{name}` **之前**，
+**路由顺序**：`/api/skills/search`、`/api/skills/index` 与 `/api/skills/usage` 必须注册在 `/api/skills/{name}` **之前**，
 否则 `search` / `index` 会被当成技能名吃掉（`GET /api/skills/search` 变成 `没有技能「search」` 的 404）。
 它们和 `/api/skills/drafts` 一样是静态段，新增同类子路径时插在同一位置。
 
@@ -4329,6 +4330,65 @@ interface SkillIndexStats {
 curl -sS 'http://127.0.0.1:7787/api/skills/search?q=%E6%9E%84%E5%BB%BA%E6%B5%81%E7%A8%8B&limit=5' \
   | jq '{query, total, scanned, refreshed, partial, hits: [.hits[] | {name, score, lines}]}'
 curl -sS http://127.0.0.1:7787/api/skills/index | jq '{docs, tokens, postings, refreshed}'
+```
+
+### 技能使用台账
+
+「这个技能到底有没有被用上」不该靠感觉。`skill_usage_daily` 表按 **UTC 天 + 技能名** 记三列
+计数，`GET /api/skills/usage` 是它唯一的读出窗口（只读）。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/skills/usage?days=` | `{days, since, items[], totals}`；`days` 缺省 7 |
+
+```ts
+interface SkillUsageRow {
+  skill: string;    // 技能名，规则与目录名一致：^[a-z0-9][a-z0-9_-]{0,63}$
+  picked: number;   // 被提示词挑中（进了 <runtime_state> 的技能清单）
+  searched: number; // 出现在 skill_search 的检索结果里
+  read: number;     // skill_read 成功读到正文
+  lastAt: string;   // 该技能在本窗口内最后一次计数的 UTC RFC3339（毫秒）
+}
+interface SkillUsageSummary {
+  days: number;   // 实际生效的窗口天数（1–365）
+  since: string;  // 窗口起点 UTC 日期 YYYY-MM-DD（含当天）
+  items: SkillUsageRow[];  // 已跨天聚合；按 picked+searched+read 降序，同分按 skill 升序
+  totals: {
+    picked: number;
+    searched: number;
+    read: number;
+    skills: number;  // 窗口里出现过的不同技能数（= items.length），不是行数
+  };
+}
+```
+
+三个计数的**精确触发点**（都由程序写，见下「为什么没有写入口」）：
+
+- `picked`：本轮提示词组装时这个技能被挑进 `<runtime_state>` 的技能清单（按 name 升序、最多 12 条
+  的那段）。被白名单过滤掉的、因为满了没进的，都不算。
+- `searched`：`skill_search` 返回的命中里出现这个技能。**命中即计**，不看模型后续读没读；
+  同一轮检索多次就计多次。
+- `read`：`skill_read` **成功**读到正文之后才计。名字不存在、读失败、被白名单挡下的都不计。
+
+**同日累加**：主键是 `(day, skill)`，写入用 `ON CONFLICT DO UPDATE ... picked = picked + excluded.picked`
+那种累加式 upsert——同一天同一技能 bump 两次，计数是 2 不是 1。这里**不能**用 `REPLACE INTO`：
+它会先删行再插，等于把当天已有的数清零（这正是这个接口最容易写错的一处）。
+
+**窗口是 UTC 天**：`day` 存 `YYYY-MM-DD`（UTC），过滤条件就是 `WHERE day >= ?1`，`since = 今天 - (days - 1)`。
+所以 `days=1` 只含「今天（UTC）」，`days=7` 含今天与前 6 天。跨时区的用户会看到窗口在本地时间的
+早上八点（东八区）左右翻页——这是刻意的：台账服务端聚合，必须有一个不含时区歧义的基准。
+
+`days` 缺省 `7`；非整数（`abc`、`1.5`）或越界（`0`、`999`）一律 `400`，文案统一是
+「days 必须是 1–365 的整数」，**不静默 clamp**——接口层要把笔误说出来；store 侧的
+`1..=365` 夹取只是兜底，防止绕过 HTTP 的调用方传进离谱窗口。
+
+**为什么没有写入口**：台账是**旁路观测**，写它的是程序自己（提示词组装、检索、`skill_read` 成功
+这三个点），不是用户。开一个 `POST /api/skills/usage` 只会让人为刷数，且每个调用方都要重新
+回答「bump 的语义是什么」。所以只有读接口；需要造数据验证曲线时，直接对 SQLite 写
+`skill_usage_daily` 即可（`day`/`skill` 为主键，见上）。
+
+```bash
+curl -sS 'http://127.0.0.1:7787/api/skills/usage?days=7' | jq '{days, since, totals, top: .items[:3]}'
 ```
 
 ### 候选技能（draft）
