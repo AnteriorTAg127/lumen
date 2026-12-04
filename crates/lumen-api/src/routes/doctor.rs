@@ -1,4 +1,4 @@
-//! 体检：`GET /api/doctor` 与 `lumen doctor [--json]` 共用的十二项固定检查，技能库非空时
+//! 体检：`GET /api/doctor` 与 `lumen doctor [--json]` 共用的十三项固定检查，技能库非空时
 //! 末尾再按需追加两项技能体检（`skills.thin-description`、`skills.idle`）。
 //!
 //! 与诊断包（[`super::diagnostics`]）的分工：诊断包是「一大坨状态」，给人贴工单；
@@ -22,7 +22,7 @@
 //! `--fix` 是第三条路（见 [`apply_fixes`]）：**只做三件安全动作**——建
 //! `<data>/exports/`、清掉超过 1 小时的 `plugin-config/**/*.tmp`、用
 //! `prune_plugin_stats_daily(90)` 修剪按天台账。三个动作互相独立，一个失败只记一条
-//! `failed`，不影响另外两个。做完**不重跑检查**：报告里的十二项（+ 按需的两项技能体检）仍是修复前那一刻的状态
+//! `failed`，不影响另外两个。做完**不重跑检查**：报告里的十三项（+ 按需的两项技能体检）仍是修复前那一刻的状态
 //! （否则看起来像「修好了」，而事实是下一轮体检才知道）。`--dry-run` 只报计划，
 //! 一个字节都不改。`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
 //!
@@ -51,8 +51,9 @@ use crate::error::IntoApi;
 use crate::{plugins_bridge, ApiResult, AppState, VERSION};
 
 /// 检查项 id，顺序即输出顺序。**这是对外契约**，改名 = 破坏兼容。
-pub const CHECK_IDS: [&str; 12] = [
+pub const CHECK_IDS: [&str; 13] = [
     "data-dir",
+    "data.dir-fs",
     "instance-lock",
     "database",
     "plugins",
@@ -109,12 +110,18 @@ pub const FIX_IDS: [&str; 3] = ["backup-dir", "tmp-cleanup", "prune-stats"];
 
 /// **只报告、`--fix` 不动**的检查项（`Check::fixable == false` 的那几项）。
 ///
-/// 两项会话引用体检 + 两项技能体检。为什么不动：前两项一旦"修"，改的就是会话本身
-/// （清 `meta.presetId`、从 `meta.skills` 里删名字、甚至删会话），而会话是用户的
-/// 内容，删改不可逆；`skills.thin-description` 要改的是人写的描述文本、
-/// `skills.idle` 要在「删技能」和「补说明 + 加白名单」之间选一条，体检更没理由替人
-/// 编一句话或删一个技能。四者都只负责把问题摆出来，怎么修由人决定。
-pub const MANUAL_CHECK_IDS: [&str; 4] = [
+/// `data.dir-fs` + 两项会话引用体检 + 两项技能体检。为什么不动：
+///
+/// - `data.dir-fs` 要动的是**挂载本身**（把数据目录搬到本地盘），体检没有权限也没有
+///   资格替人挪数据；它只负责把「`flock` 在这里不一定互斥」说出来。
+/// - 两项会话引用体检一旦"修"，改的就是会话本身（清 `meta.presetId`、从
+///   `meta.skills` 里删名字、甚至删会话），而会话是用户的内容，删改不可逆。
+/// - `skills.thin-description` 要改的是人写的描述文本、`skills.idle` 要在「删技能」和
+///   「补说明 + 加白名单」之间选一条，体检更没理由替人编一句话或删一个技能。
+///
+/// 五者都只负责把问题摆出来，怎么修由人决定。
+pub const MANUAL_CHECK_IDS: [&str; 5] = [
+    "data.dir-fs",
     "sessions.preset-missing",
     "sessions.skill-missing",
     "skills.thin-description",
@@ -148,7 +155,7 @@ const SESSION_REF_WARN_MAX: usize = 4;
 
 /// `--fix` 报告里那句必须写清的话：修完不重跑检查。
 pub const FIXES_NOTE: &str =
-    "修复在十二项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十二项），下一轮体检才知道修好没有。";
+    "修复在十三项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十三项），下一轮体检才知道修好没有。";
 
 /// 检查项的等级。序列化成 `ok` / `warn` / `fail`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -216,7 +223,7 @@ pub struct Summary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
-    /// 十二项检查，顺序同 [`CHECK_IDS`]。
+    /// 十三项检查，顺序同 [`CHECK_IDS`]。
     pub checks: Vec<Check>,
     /// 按等级计数。
     pub summary: Summary,
@@ -286,12 +293,12 @@ async fn doctor(State(state): State<Arc<AppState>>) -> ApiResult<Json<Report>> {
     Ok(Json(report(&state.store, &state.config, &plugins).await))
 }
 
-/// 跑一遍十二项检查。路由与 `lumen doctor` 都走这里，判定只有一份。
+/// 跑一遍十三项检查。路由与 `lumen doctor` 都走这里，判定只有一份。
 pub async fn report(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -> Report {
     finish(run_checks(store, config, plugins).await)
 }
 
-/// `lumen doctor --fix` 的报告：先跑十二项检查（**修复前**那一刻的状态），再执行三类
+/// `lumen doctor --fix` 的报告：先跑十三项检查（**修复前**那一刻的状态），再执行三类
 /// 安全动作，把结果挂到 `fixes` 上。检查**不会**在修复之后重跑——见 [`FIXES_NOTE`]。
 ///
 /// `dry_run` 只报计划，一个字节都不改（三个动作在 dry-run 下都不可能返回 `done`）。
@@ -328,6 +335,7 @@ async fn run_checks(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -
 
     let mut checks = vec![
         data_dir_check(config),
+        data_dir_fs_check(config),
         instance_lock_check(config),
         database_check(store, config).await,
         plugins_check(plugins),
@@ -340,7 +348,7 @@ async fn run_checks(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -
         sessions_preset_check(session_refs.as_deref(), presets.as_deref()),
         sessions_skill_check(config, session_refs.as_deref()),
     ];
-    // 第 13 / 14 项按需出现：技能库为空时它们没有诊断意义，连行都不占。
+    // 第 14 / 15 项按需出现：技能库为空时它们没有诊断意义，连行都不占。
     // 顺序写死成 thin → idle（`checks` 的顺序是对外契约，与 [`MANUAL_CHECK_IDS`] 无关）。
     if let Some(item) = skills_thin_check(&config.data_dir.join(SKILLS_DIR)) {
         checks.push(item);
@@ -354,7 +362,7 @@ async fn run_checks(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -
             .map(|item| item.id)
             .take(CHECK_IDS.len())
             .eq(CHECK_IDS),
-        "检查项顺序与 CHECK_IDS 不一致（第 13 项之前必须逐项对齐）"
+        "检查项顺序与 CHECK_IDS 不一致（第 14 项之前必须逐项对齐）"
     );
     checks
 }
@@ -436,7 +444,106 @@ fn data_dir_check(config: &AppConfig) -> Check {
 }
 
 // ---------------------------------------------------------------------------
-// 2) instance-lock：锁文件 / 心跳 / 本进程是否持锁
+// 2) data.dir-fs：数据目录所在的文件系统（flock 的独占保证在网络盘上会变弱）
+// ---------------------------------------------------------------------------
+
+/// 数据目录在不在网络文件系统上。
+///
+/// 为什么只有 `warn`：Lumen 在 NFS/CIFS 上**仍然能用**（读写、SQLite、插件目录都照常），
+/// 变弱的只有「一个数据目录只有一个宿主」这一条——`flock` 在那类文件系统上的语义取决于
+/// 服务端实现，可能根本不互斥，也可能只在同一个挂载点内互斥。所以这一项报「有坑」而不是
+/// 「现在就坏了」：用户没在受损，但两个宿主同时跑会各记一套台账。
+///
+/// 这一项**恒有答案**，所以放在固定项里（与 `data-dir`、`instance-lock` 相邻）：
+/// Linux 上读 `/proc/self/mountinfo` 解析 fstype；非 Linux 不读，直接记 `unknown`。
+fn data_dir_fs_check(config: &AppConfig) -> Check {
+    #[cfg(target_os = "linux")]
+    {
+        linux_data_dir_fs_check(config)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        other_os_data_dir_fs_check(config)
+    }
+}
+
+/// Linux 那条：读 mountinfo，交给纯函数 [`super::fs_type::fstype_for_path`] 去找挂载点。
+#[cfg(target_os = "linux")]
+fn linux_data_dir_fs_check(config: &AppConfig) -> Check {
+    const ID: &str = "data.dir-fs";
+    const TITLE: &str = "数据目录所在文件系统";
+    const MOUNTINFO: &str = "/proc/self/mountinfo";
+    let dir = &config.data_dir;
+    let dir_fact = tail(&dir.to_string_lossy());
+
+    let mountinfo = match std::fs::read_to_string(MOUNTINFO) {
+        Ok(text) => text,
+        Err(err) => {
+            return check(
+                ID,
+                Level::Ok,
+                TITLE,
+                format!("读不了 {MOUNTINFO}：{err}——这一项只在 Linux 上检查，没有这个文件的容器里只能跳过"),
+                "容器/精简镜像里没有 /proc/self/mountinfo 时这一项恒为 ok；想知道盘的类型，在宿主上跑一次 lumen doctor。",
+                json!({ "dir": dir_fact, "fstype": "unknown", "network": false, "platform": "linux" }),
+            );
+        }
+    };
+
+    match super::fs_type::fstype_for_path(&mountinfo, dir) {
+        None => check(
+            ID,
+            Level::Ok,
+            TITLE,
+            format!(
+                "找不到数据目录所在的挂载点（{MOUNTINFO} 里没有匹配行）：{}",
+                dir.display()
+            ),
+            "确认 --data-dir 落在 Linux 的某个挂载点下；目录还不存在时先建出来，或先解决 data-dir 项。",
+            json!({ "dir": dir_fact, "fstype": "unknown", "network": false, "platform": "linux" }),
+        ),
+        Some(fstype) if super::fs_type::is_network_fs(&fstype) => check(
+            ID,
+            Level::Warn,
+            TITLE,
+            format!(
+                "数据目录在 {fstype} 上：flock 在 NFS/CIFS 上可能不互斥（或只在同一挂载点内有效），两个宿主进程会都以为自己独占着这个数据目录"
+            ),
+            "把数据目录换到本地盘（--data-dir 指到 ext4/xfs/btrfs 上的目录），或接受并发写风险（两个宿主会各记一套台账）。",
+            json!({ "dir": dir_fact, "fstype": fstype, "network": true, "platform": "linux" }),
+        ),
+        Some(fstype) => check(
+            ID,
+            Level::Ok,
+            TITLE,
+            format!("数据目录在本地文件系统上（{fstype}）：flock 按本机语义生效，独占锁可靠"),
+            "不用做什么。",
+            json!({ "dir": dir_fact, "fstype": fstype, "network": false, "platform": "linux" }),
+        ),
+    }
+}
+
+/// 非 Linux：没有 `/proc/self/mountinfo`，不猜也不 panic，如实写 `unknown`。
+#[cfg(not(target_os = "linux"))]
+fn other_os_data_dir_fs_check(config: &AppConfig) -> Check {
+    const ID: &str = "data.dir-fs";
+    const TITLE: &str = "数据目录所在文件系统";
+    let dir = &config.data_dir;
+    check(
+        ID,
+        Level::Ok,
+        TITLE,
+        format!(
+            "这一项只在 Linux 上检查（非 Linux 不读 /proc/self/mountinfo），文件系统类型记为 unknown：{}",
+            dir.display()
+        ),
+        "想知道数据目录在不在网络盘上，得在 Linux 宿主上看；非 Linux 上这一项恒为 ok。",
+        json!({ "dir": tail(&dir.to_string_lossy()), "fstype": "unknown", "network": false, "platform": "other" }),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 3) instance-lock：锁文件 / 心跳 / 本进程是否持锁
 // ---------------------------------------------------------------------------
 
 /// 锁文件里我们关心的那几个字段。
@@ -643,7 +750,7 @@ fn process_is_lumen(pid: u32) -> Option<bool> {
 }
 
 // ---------------------------------------------------------------------------
-// 3) database：版本 / quick_check / WAL
+// 4) database：版本 / quick_check / WAL
 // ---------------------------------------------------------------------------
 
 async fn database_check(store: &Store, config: &AppConfig) -> Check {
@@ -750,7 +857,7 @@ async fn database_check(store: &Store, config: &AppConfig) -> Check {
 }
 
 // ---------------------------------------------------------------------------
-// 4) plugins：装了多少、谁没加载
+// 5) plugins：装了多少、谁没加载
 // ---------------------------------------------------------------------------
 
 fn plugins_check(plugins: &[PluginInfo]) -> Check {
@@ -868,7 +975,7 @@ fn plugins_check(plugins: &[PluginInfo]) -> Check {
 }
 
 // ---------------------------------------------------------------------------
-// 5) plugin-grants：申请了 http 却没授权
+// 6) plugin-grants：申请了 http 却没授权
 // ---------------------------------------------------------------------------
 
 /// 每个声明了 `http` 的插件：是否已授权。第二个值只在读授权表失败时是 `Some`。
@@ -957,7 +1064,7 @@ fn plugin_grants_check(plugins: &[PluginInfo], http: &HttpGrants) -> Check {
 }
 
 // ---------------------------------------------------------------------------
-// 6) providers：有没有能用的对话提供商
+// 7) providers：有没有能用的对话提供商
 // ---------------------------------------------------------------------------
 
 fn providers_check(
@@ -1085,7 +1192,7 @@ fn providers_check(
 }
 
 // ---------------------------------------------------------------------------
-// 7) network：只报配置，不做外网探测
+// 8) network：只报配置，不做外网探测
 // ---------------------------------------------------------------------------
 
 fn network_check(settings: &Result<AppSettings, String>) -> Check {
@@ -1169,7 +1276,7 @@ fn mask_proxy(proxy: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 8) disk
+// 9) disk
 // ---------------------------------------------------------------------------
 
 fn disk_check(config: &AppConfig) -> Check {
@@ -1220,7 +1327,7 @@ fn disk_check(config: &AppConfig) -> Check {
 }
 
 // ---------------------------------------------------------------------------
-// 9) backup：有没有一份能恢复的东西
+// 10) backup：有没有一份能恢复的东西
 // ---------------------------------------------------------------------------
 
 fn backup_check(config: &AppConfig) -> Check {
@@ -1310,7 +1417,7 @@ fn backup_check(config: &AppConfig) -> Check {
 }
 
 // ---------------------------------------------------------------------------
-// 10) upgrade：自动升级策略
+// 11) upgrade：自动升级策略
 // ---------------------------------------------------------------------------
 
 /// 插件自动升级这一项：策略事实 + 定期检查事实。
@@ -1774,7 +1881,7 @@ fn stats_cutoff(keep_days: i64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 11) sessions.preset-missing / 12) sessions.skill-missing：会话侧的外部引用
+// 12) sessions.preset-missing / 13) sessions.skill-missing：会话侧的外部引用
 // ---------------------------------------------------------------------------
 //
 // 会话上挂着两处「指向别处」的引用：`meta.presetId`（套用过的预设）与
@@ -2129,10 +2236,10 @@ fn ref_facts(sessions: usize, missing: usize, items: &[RefGroup], key: &str) -> 
 }
 
 // ---------------------------------------------------------------------------
-// 13) skills.thin-description：描述太短，模型挑不准
+// 14) skills.thin-description：描述太短，模型挑不准
 // ---------------------------------------------------------------------------
 //
-// 它是**按需出现的第 13 项**：技能库为空时连行都不占，所以不在 [`CHECK_IDS`] 里。
+// 它是**按需出现的第 14 项**：技能库为空时连行都不占，所以不在 [`CHECK_IDS`] 里。
 
 /// `skills.thin-description`：有几条技能的 description 短到模型难判断什么时候该用。
 ///
@@ -2227,10 +2334,10 @@ fn description_chars(description: &str) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// 14) skills.idle：最近 7 天一次都没被看见的技能（「冷技能」）
+// 15) skills.idle：最近 7 天一次都没被看见的技能（「冷技能」）
 // ---------------------------------------------------------------------------
 //
-// 和 13) 一样是**按需出现的第 14 项**：技能库为空时连行都不占，所以也不在 [`CHECK_IDS`] 里。
+// 和 14) 一样是**按需出现的第 15 项**：技能库为空时连行都不占，所以也不在 [`CHECK_IDS`] 里。
 
 /// `skills.idle`：技能库里那些「最近 7 天一次都没被看见过」的技能。
 ///

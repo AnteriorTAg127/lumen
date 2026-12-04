@@ -2677,7 +2677,7 @@ check "$(printf '%s' "$DOCTOR_SKIP" | grep -c '跳过（需人工确认）：ses
 rm -rf "$DEAD_DIR"
 
 # 缺失技能清单（0.73.0 的第四件产物）：会话白名单里的名字在磁盘上找不到时，`--fix` 顺手落一份
-# `exports/skills-missing.md`。它不是一项修复：写不进去只 warn，退出码照旧看十二项检查。
+# `exports/skills-missing.md`。它不是一项修复：写不进去只 warn，退出码照旧看十三项检查。
 say "缺失技能清单"
 MISS_DIR=$(mktemp -d /tmp/lumen-doctor-missing-XXXXXX)
 "$BIN" doctor --json --data-dir "$MISS_DIR" >/dev/null 2>&1 || true
@@ -2719,7 +2719,7 @@ set +e
 MISS_STATUS=$?
 set -e
 check "$MISS_STATUS" "0" "doctor --fix --json 退出码 0（清单不属于退出码）"
-check "$(json 'd["checks"][0]["id"] == "data-dir" and len(d["checks"]) == 14' <"$MISS_DIR/fix.json")" "True" "--fix --json 的 stdout 仍是完整报告：十二项固定 + 两条按需出现的技能体检（MISS_DIR 里 pdf 没 description 且一次事件都没有）"
+check "$(json 'd["checks"][0]["id"] == "data-dir" and len(d["checks"]) == 15' <"$MISS_DIR/fix.json")" "True" "--fix --json 的 stdout 仍是完整报告：十三项固定 + 两条按需出现的技能体检（MISS_DIR 里 pdf 没 description 且一次事件都没有）"
 check "$(grep -c '缺失技能清单：已写入' "$MISS_DIR/fix.err")" "1" "--fix --json 把清单提示写到 stderr"
 check "$(grep -c 'exports/skills-missing.md' "$MISS_DIR/fix.err"):$(grep -c '2 个会话 · 3 个技能' "$MISS_DIR/fix.err")" "1:1" "stderr 那句点名文件与统计"
 check "$(test -f "$MISS_MD" && echo True || echo False)" "True" "--fix 建了 exports/skills-missing.md"
@@ -3059,6 +3059,21 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/doctor" | json 'next(str("aa-idle-seen" n
   "True:True" "被搜到过一次的冷技能离开冷名单（searched 一列就够），没事件的那个还在"
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/aa-idle-cold" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/aa-idle-seen" >/dev/null
+
+# ---- 0.94.0：数据目录在网络盘上时 flock 不保证互斥，体检要替人说出来 ----
+# 真机造不出 NFS/CIFS 挂载点（`mktemp -d` 落在哪个盘由宿主机决定），所以这里不钉具体的
+# fstype，只钉三条恒成立的事：① 它是固定项、等级只能是 ok/warn（网络盘上仍然能用，
+# 这一项不报 fail）；② `--json` 里 `facts.fstype` 是个非空字符串（非 Linux 是 unknown）；
+# ③ 挂载点靠「最长前缀」认：同一个盘上的更深目录给出同一个 fstype（不要求目录本身是挂载点）。
+say "数据目录文件系统体检（data.dir-fs）"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/doctor" | json 'next(str(c["level"] in ("ok", "warn")) + ":" + str(c["fixable"]) for c in d["checks"] if c["id"] == "data.dir-fs")')" \
+  "True:False" "GET /api/doctor 有 data.dir-fs：等级 ok/warn（网络盘只提醒，不判坏）、fixable:false"
+check "$("$BIN" doctor --json --data-dir "$DATA_DIR" 2>/dev/null | json 'next(str(isinstance(c["facts"].get("fstype"), str) and c["facts"]["fstype"] != "") + ":" + str(isinstance(c["facts"].get("network"), bool)) for c in d["checks"] if c["id"] == "data.dir-fs")')" \
+  "True:True" "CLI doctor --json 的 data.dir-fs 带 facts.fstype（非空字符串）与 facts.network（布尔）"
+FS_TOP=$("$BIN" doctor --json --data-dir "$DATA_DIR" 2>/dev/null | json 'next(c["facts"]["fstype"] for c in d["checks"] if c["id"] == "data.dir-fs")')
+FS_NESTED=$("$BIN" doctor --json --data-dir "$DATA_DIR/nested-fs-probe" 2>/dev/null | json 'next(c["facts"]["fstype"] for c in d["checks"] if c["id"] == "data.dir-fs")')
+check "$([ -n "$FS_TOP" ] && [ "$FS_TOP" = "$FS_NESTED" ] && echo True || echo False)" \
+  "True" "同一块盘上的更深目录解析出同一个 fstype（$FS_TOP）——挂载点靠最长前缀认，目标目录不必自己是挂载点"
 
 # ---- 0.92.0：冷技能判据下沉到 store，终端也能一次看全 ----
 # 判据（库全量 − 露过面）现在只有一个实现：`lumen_store::idle_skills`。体检 `skills.idle`

@@ -1,4 +1,4 @@
-//! 体检的契约：十二项都在、等级语义不被滥用、`--json` 的形状能贴给脚本。
+//! 体检的契约：十三项都在、等级语义不被滥用、`--json` 的形状能贴给脚本。
 //!
 //! 全部只靠响应正文断言——用户拿到的就是这个 JSON，CLI 的 `--json` 原样打它。
 //!
@@ -114,7 +114,7 @@ async fn default_instance_has_no_fail() {
         .iter()
         .map(|item| item["id"].as_str().expect("id 是字符串"))
         .collect();
-    assert_eq!(ids, CHECK_IDS, "十二项检查，顺序固定");
+    assert_eq!(ids, CHECK_IDS, "十三项检查，顺序固定");
 
     for item in body["checks"].as_array().unwrap() {
         assert_ne!(
@@ -142,6 +142,57 @@ async fn default_instance_has_no_fail() {
         .filter(|name| name.starts_with(".doctor-"))
         .collect();
     assert!(leftovers.is_empty(), "留下了探针文件：{leftovers:?}");
+}
+
+/// 0.94.0：数据目录所在文件系统（`flock` 在 NFS/CIFS 上不一定互斥）。
+///
+/// 这份仓库跑在什么盘上不由测试决定（CI 的 `/tmp` 可能就在网络盘上），所以**不钉具体的
+/// fstype**，只钉四条恒成立的事：① 它在固定项里、位置紧挨 `data-dir` / `instance-lock`；
+/// ② 等级只会是 `ok` 或 `warn`——网络盘上 Lumen 仍然能用，这一项不报 `fail`；
+/// ③ `facts.fstype` 永远是一个非空字符串（非 Linux 是 `unknown`）、`facts.network` 是布尔；
+/// ④ `level` 与 `facts.network` 自洽：只有在网络盘上才 `warn`。
+#[tokio::test]
+async fn data_dir_fs_check_is_fixed_and_never_worse_than_warn() {
+    let (_dir, app, _store) = fixture().await;
+    let body = get(&app, "/api/doctor").await;
+
+    assert!(
+        CHECK_IDS.contains(&"data.dir-fs"),
+        "恒有答案的项必须在固定项里：{CHECK_IDS:?}"
+    );
+    let ids: Vec<&str> = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    let position = ids
+        .iter()
+        .position(|id| *id == "data.dir-fs")
+        .expect("checks 里没有 data.dir-fs");
+    assert_eq!(ids[position - 1], "data-dir", "位置：{ids:?}");
+    assert_eq!(ids[position + 1], "instance-lock", "位置：{ids:?}");
+
+    let item = check(&body, "data.dir-fs");
+    assert_ne!(item["level"], "fail", "网络盘也只报 warn：{item}");
+    let level = item["level"].as_str().unwrap();
+    let fstype = item["facts"]["fstype"]
+        .as_str()
+        .unwrap_or_else(|| panic!("facts.fstype 必须是字符串：{item}"));
+    assert!(!fstype.is_empty(), "facts.fstype 不能是空串：{item}");
+    let network = item["facts"]["network"]
+        .as_bool()
+        .unwrap_or_else(|| panic!("facts.network 必须是布尔：{item}"));
+    assert_eq!(
+        level,
+        if network { "warn" } else { "ok" },
+        "level 与 facts.network 必须自洽：{item}"
+    );
+    assert_eq!(item["fixable"], false, "搬数据目录是人的事：{item}");
+    assert!(
+        item.get("remedy").is_none(),
+        "没有「按一下就能好」的动作，不该带 remedy：{item}"
+    );
 }
 
 #[tokio::test]
@@ -677,7 +728,7 @@ async fn only_broken_reference_checks_show_up_with_a_remedy() {
     assert_eq!(checks.len(), CHECK_IDS.len());
     for item in checks {
         let id = item["id"].as_str().unwrap();
-        // 十二条全绿：连这两项也不该挂 remedy——`ok` 的项没有要补的动作。
+        // 十三条全绿：连这几项也不该挂 remedy——`ok` 的项没有要补的动作。
         assert!(
             item.get("remedy").is_none(),
             "`{id}` 是 {}，不该带 remedy：{}",

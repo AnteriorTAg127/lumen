@@ -217,7 +217,7 @@ struct IdleEntryView {
 
 /// `skill idle --json`：`days` / `since` 与台账同口径，`total` 是**全量**。
 ///
-/// 体检的 `skills.idle` 只列前 5 个（那是给一屏十二项留的位置），这条命令存在的理由
+/// 体检的 `skills.idle` 只列前 5 个（那是给一屏十三项留的位置），这条命令存在的理由
 /// 正是「一次看全」，所以这里不截断——`total` 与 `idle.len()` 恒相等，两个都留是
 /// 为了让调用方能像其它视图一样直接读 `total`。
 #[derive(serde::Serialize)]

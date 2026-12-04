@@ -9,6 +9,7 @@ pub mod devices;
 pub mod diagnostics;
 pub mod doctor;
 pub mod files;
+pub mod fs_type;
 pub mod health;
 pub mod knowledge;
 pub mod mcp;
