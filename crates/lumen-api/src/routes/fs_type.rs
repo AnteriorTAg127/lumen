@@ -73,7 +73,13 @@ pub fn fstype_for_path(mountinfo: &str, path: &Path) -> Option<String> {
             continue;
         }
 
-        let depth = mount_norm.matches('/').count();
+        // 根挂载点深度是 0，否则就是分隔符个数（`/data` = 1、`/mnt/data` = 2）。
+        // 直接数分隔符会把 `/` 也算成 1，与 `/data` 打平后根就抢走了更具体的那条。
+        let depth = if mount_norm == "/" {
+            0
+        } else {
+            mount_norm.matches('/').count()
+        };
         // 只认更深的那个：`/` 与 `/data` 并存时，`/data/x` 必须命 `/data`。
         match &best {
             Some((best_depth, _)) if *best_depth >= depth => {}
