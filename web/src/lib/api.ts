@@ -16,7 +16,7 @@ import type { PluginBundle, PluginImportReport,
   DraftBucket, DraftPurgeReport,
   SkillIndexStats, SkillListResult, SkillSaveInput, SkillSaveResult, SkillSearchResult, SkillToggleResult,
   SkillUsageOptions, SkillUsageSummary,
-  SessionSchedule, NewSessionSchedule, SessionSchedulePatch,
+  SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRunsPage,
   StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
 } from './types';
@@ -889,6 +889,16 @@ export const api = {
   runSessionSchedule: (id: string) => via(
     () => post<{ due: boolean; schedule: SessionSchedule }>(`/session-schedules/${segment(id)}/run`),
     () => mock.runSessionSchedule(id),
+  ),
+  /**
+   * 最近几轮执行记录。`count` 是**总数**，`items` 只有最近 `limit` 条（1–200，默认 20）：
+   * 两者不等时调用方要自己说清「还有多少更早的没显示」——别把一页当成全部历史。
+   *
+   * 任务不存在是 404（`ApiError.status === 404`），不是空列表：空列表的意思是「跑过 0 轮」。
+   */
+  scheduleRuns: (id: string, limit = 20) => via(
+    () => get<ScheduleRunsPage>(`/session-schedules/${segment(id)}/runs${query({ limit })}`),
+    () => mock.scheduleRunsMock(id, limit),
   ),
 };
 

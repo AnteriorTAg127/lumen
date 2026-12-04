@@ -10370,6 +10370,18 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           if (!open) return true;
           await evaluate(cdp, '(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true; })()');
           await sleep(200);
+          // Esc 万一没生效（焦点被别处抢走 / 显式弹窗），退一步点标题栏的关闭按钮。
+          if (await evaluate(cdp, '(() => !!document.querySelector(\'.modal-overlay\'))()')) {
+            const clicked = await evaluate(cdp, `(() => {
+              const overlay = document.querySelector('.modal-overlay');
+              const button = overlay && overlay.querySelector('button[title="关闭弹窗"], .modal header button');
+              if (!button) return false;
+              button.click();
+              return true;
+            })()`);
+            if (!clicked) return false;
+            await sleep(160);
+          }
         }
         return false;
       };
@@ -10806,6 +10818,236 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       })()`, 6000);
       add('重新启用后「一直在失败」回到 1', oneCount === '一直在失败 1', oneCount || '6 秒内没变回');
 
+      // —— 运行历史（0.99.0）：展开才去取 /api/session-schedules/{id}/runs?limit=10；结局三态、
+      // 「看这条」跳转、失败原因两行截断、空历史、收起即卸载，以及 count 与 items 不撒谎的那条尾巴。
+      const runsState = async id => evaluate(cdp, `(() => {
+        const row = document.querySelector('[data-schedule-row="${id}"]');
+        if (!row) return { missing: '行不在' };
+        const toggle = row.querySelector('[data-schedule-runs-toggle]');
+        const panel = row.querySelector('[data-schedule-runs]');
+        const countNode = row.querySelector('[data-schedule-runs-count]');
+        const items = panel ? [...panel.querySelectorAll('[data-schedule-run]')] : [];
+        const link = panel ? panel.querySelector('[data-schedule-run="ok"] a') : null;
+        const failure = panel ? panel.querySelector('[data-schedule-run="failed"] .schedules-run-error') : null;
+        return {
+          toggle: !!toggle,
+          label: toggle ? (toggle.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          state: toggle ? toggle.getAttribute('data-state') : '',
+          expanded: toggle ? toggle.getAttribute('aria-expanded') : '',
+          count: countNode ? Number((countNode.textContent || '').trim()) : null,
+          panel: !!panel,
+          items: items.length,
+          outcomes: items.map(node => node.getAttribute('data-schedule-run')),
+          chips: items.map(node => {
+            const chip = node.querySelector('[data-run-outcome]');
+            return chip ? (chip.textContent || '').trim() : '';
+          }),
+          times: items.map(node => {
+            const time = node.querySelector('.schedules-run-time');
+            return time ? (time.textContent || '').trim() : '';
+          }),
+          more: panel ? [...panel.querySelectorAll('[data-schedule-runs-more]')]
+            .map(node => (node.textContent || '').replace(/\\s+/g, ' ').trim()) : [],
+          empty: panel && panel.querySelector('[data-schedule-runs-empty]')
+            ? (panel.querySelector('[data-schedule-runs-empty]').textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          link: link ? {
+            href: String(link.getAttribute('href') || ''),
+            title: String(link.getAttribute('title') || ''),
+            text: (link.textContent || '').trim(),
+            right: Math.round(link.getBoundingClientRect().right),
+          } : null,
+          error: failure ? {
+            text: (failure.textContent || '').trim(),
+            title: String(failure.getAttribute('title') || ''),
+            clamp: getComputedStyle(failure).webkitLineClamp,
+            height: Math.round(failure.getBoundingClientRect().height),
+            scroll: Math.round(failure.scrollHeight),
+            line: Math.round(parseFloat(getComputedStyle(failure).lineHeight) || 0),
+            right: Math.round(failure.getBoundingClientRect().right),
+          } : null,
+          right: panel ? Math.round(panel.getBoundingClientRect().right) : 0,
+          inner: window.innerWidth,
+        };
+      })()`);
+      /**
+       * 真鼠标点某一行的「运行历史」：带上 elementFromPoint 命中判定，别让覆盖层偷偷吃掉点击。
+       * 被 `.modal-overlay` 挡住时重试：审批弹窗可能在 `dismiss()` 与这次点击之间冒出来
+       *（?demo=1 的演示对话还在后台跑）。被挡住时并没有真的派发点击，所以重试不会把状态点两次。
+       */
+      const clickRuns = async id => {
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          await dismiss();
+          const spot = await clickWithScript(cdp, `
+            const button = document.querySelector('[data-schedule-row="${id}"] [data-schedule-runs-toggle]');
+            if (!button) return { missing: '没有 [data-schedule-runs-toggle]' };
+            button.scrollIntoView({ block: 'center', inline: 'nearest' });
+            const rect = button.getBoundingClientRect();
+            const x = Math.round(rect.x + rect.width / 2);
+            const y = Math.round(rect.y + rect.height / 2);
+            const hit = document.elementFromPoint(x, y);
+            return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+              hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+          if (spot.ok) return spot;
+          if (!/modal-overlay/.test(spot.detail || '')) return spot;
+          await sleep(150);
+        }
+        return { ok: false, detail: '连点 4 次都被模态弹窗挡住' };
+      };
+
+      /**
+       * 点开/收起并**确认状态真的变了**：?demo=1 的演示对话还在后台跑，审批弹窗会不定时冒出来；
+       * 被挡住时 `clickWithScript` 根本不派发点击（不会把状态点两次），所以这里可以安全重试。
+       */
+      const toggleRunsTo = async (id, open) => {
+        let last = { ok: false, detail: '一次都没点上' };
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          last = await clickRuns(id);
+          const landed = await waitFor(`(() => {
+            const row = document.querySelector('[data-schedule-row="${id}"]');
+            if (!row) return null;
+            return Boolean(row.querySelector('[data-schedule-runs]')) === ${open ? 'true' : 'false'};
+          })()`, 1800);
+          if (landed) return { ok: true, attempts: attempt + 1, detail: last.ok ? '命中按钮' : last.detail };
+          if (!/模态弹窗/.test(last.detail || '')) await sleep(120);
+        }
+        return last;
+      };
+
+      const runsBefore = await runsState('sched_demo_digest');
+      add('展开前：有「运行历史」按钮，但 DOM 里没有 [data-schedule-runs]（懒加载），也不显示条数',
+        !!runsBefore && runsBefore.toggle && runsBefore.panel === false && !/[0-9]/.test(runsBefore.label || ''),
+        runsBefore ? 'label=' + JSON.stringify(runsBefore.label) + ' · panel=' + runsBefore.panel : '没有按钮');
+
+      const runsClick = await clickRuns('sched_demo_digest');
+      add('真鼠标点「运行历史」：按钮命中自己', runsClick.ok, runsClick.ok ? '命中按钮' : runsClick.detail);
+      // 坐标是「量的时候」命中的：?demo=1 的行高每秒都在变（下次执行在倒计时），
+      // 布局挪一格点击就打空。所以命中断言之后用 toggleRunsTo 收尾——状态已经对了它一次都不点。
+      const openedRuns = await toggleRunsTo('sched_demo_digest', true);
+      add('点开后运行历史真的展开了（状态确认式点击）', openedRuns.ok,
+        openedRuns.ok ? '展开 · 点击 ' + openedRuns.attempts + ' 次' : openedRuns.detail);
+      const runsOpen = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_digest"]');
+        const panel = row && row.querySelector('[data-schedule-runs]');
+        if (!panel || panel.querySelectorAll('[data-schedule-run]').length === 0) return null;
+        const toggle = row.querySelector('[data-schedule-runs-toggle]');
+        const count = row.querySelector('[data-schedule-runs-count]');
+        return { items: panel.querySelectorAll('[data-schedule-run]').length,
+          count: count ? Number((count.textContent || '').trim()) : null,
+          label: (toggle.textContent || '').replace(/\\s+/g, ' ').trim(),
+          expanded: toggle.getAttribute('aria-expanded'),
+          state: toggle.getAttribute('data-state'),
+          more: !!panel.querySelector('[data-schedule-runs-more]') };
+      })()`, 6000);
+      add('点开后出现 [data-schedule-runs]，li 数 = min(count, 10)（demo 是 6 条）',
+        !!runsOpen && runsOpen.count === 6 && runsOpen.items === Math.min(runsOpen.count, 10) && runsOpen.items === 6,
+        runsOpen ? 'items=' + runsOpen.items + ' · count=' + runsOpen.count : '6 秒内没展开');
+      add('按钮上补出条数「运行历史 6」，aria-expanded=true / data-state=open',
+        !!runsOpen && /运行历史 6$/.test(runsOpen.label) && runsOpen.expanded === 'true' && runsOpen.state === 'open',
+        runsOpen ? runsOpen.label + ' · aria-expanded=' + runsOpen.expanded + ' · state=' + runsOpen.state : '没展开');
+
+      const runsDetail = await runsState('sched_demo_digest');
+      add('三种结局的 chip 文案：成功 4 / 空产出 1 / 失败 1（顺序 ok,ok,empty,ok,failed,ok）',
+        !!runsDetail
+          && runsDetail.chips.filter(text => text === '成功').length === 4
+          && runsDetail.chips.filter(text => text === '空产出').length === 1
+          && runsDetail.chips.filter(text => text === '失败').length === 1
+          && runsDetail.outcomes.join(',') === 'ok,ok,empty,ok,failed,ok',
+        runsDetail ? runsDetail.outcomes.join(',') + ' · ' + runsDetail.chips.join(',') : '读不到列表');
+      add('每行时间都是「MM-DD HH:mm」',
+        !!runsDetail && runsDetail.times.length === 6
+          && runsDetail.times.every(text => /^\d{2}-\d{2} \d{2}:\d{2}$/.test(text)),
+        runsDetail ? runsDetail.times.join(' / ') : '读不到时间');
+      add('带 messageId 的成功行有「看这条」：href 同时带 session= 与 message=，title 写「跳到那条消息」',
+        !!runsDetail && !!runsDetail.link
+          && /session=welcome/.test(runsDetail.link.href) && /message=msg_demo_digest_run/.test(runsDetail.link.href)
+          && runsDetail.link.title === '跳到那条消息' && runsDetail.link.text === '看这条',
+        runsDetail && runsDetail.link
+          ? runsDetail.link.href + ' · ' + runsDetail.link.title + ' · ' + runsDetail.link.text
+          : '没有链接');
+      // 两行截断：`textContent` 永远是全文（line-clamp 只裁显示），所以证明截断要看几何——
+      // 盒子高度被压到两行、`scrollHeight` 比它高，且 `title` 就是那段全文。
+      add('失败行的错误最多两行（-webkit-line-clamp: 2，盒子不超两行）、title 是整段全文',
+        !!runsDetail && !!runsDetail.error && runsDetail.error.text.length > 0
+          && runsDetail.error.clamp === '2'
+          && runsDetail.error.title === runsDetail.error.text
+          && runsDetail.error.height <= runsDetail.error.line * 2 + 3,
+        runsDetail && runsDetail.error
+          ? 'clamp=' + runsDetail.error.clamp + ' · h=' + runsDetail.error.height + ' / scroll=' + runsDetail.error.scroll
+            + ' / line=' + runsDetail.error.line + ' · title ' + runsDetail.error.title.length + ' 字'
+          : '失败行没有错误文本');
+      add('count === items.length 时不补「另有 N 轮」（不无缘无故说还有更早的）',
+        !!runsOpen && runsOpen.more === false && runsDetail.more.length === 0,
+        runsDetail ? 'more=' + JSON.stringify(runsDetail.more) : '读不到');
+
+      const closeClick = await toggleRunsTo('sched_demo_digest', false);
+      const runsClosed = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_digest"]');
+        if (!row || row.querySelector('[data-schedule-runs]')) return null;
+        const toggle = row.querySelector('[data-schedule-runs-toggle]');
+        return { expanded: toggle.getAttribute('aria-expanded'),
+          state: toggle.getAttribute('data-state'),
+          label: (toggle.textContent || '').replace(/\\s+/g, ' ').trim() };
+      })()`, 5000);
+      const closeDiagnostic = runsClosed ? null : await evaluate(cdp, `(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_digest"]');
+        const toggle = row && row.querySelector('[data-schedule-runs-toggle]');
+        return { panel: !!document.querySelector('[data-schedule-row="sched_demo_digest"] [data-schedule-runs]'),
+          expanded: toggle ? toggle.getAttribute('aria-expanded') : '没有按钮',
+          state: toggle ? toggle.getAttribute('data-state') : '',
+          label: toggle ? (toggle.textContent || '').replace(/\\s+/g, ' ').trim() : '' };
+      })()`);
+      add('再点一次收起：运行历史块整个卸载（DOM 里查不到 [data-schedule-runs]），条数仍留在按钮上',
+        !!runsClosed && runsClosed.expanded === 'false' && runsClosed.state === 'closed'
+          && /运行历史 6$/.test(runsClosed.label),
+        runsClosed
+          ? 'label=' + runsClosed.label + ' · aria-expanded=' + runsClosed.expanded
+          : '5 秒内没收起 · click=' + (closeClick.ok ? 'ok' : closeClick.detail) + ' · ' + JSON.stringify(closeDiagnostic));
+
+      // 空历史：周报那条一次都没落过库 → 「还没有跑过」，而不是渲染一个空列表。
+      const weeklyClick = await clickRuns('sched_demo_weekly');
+      add('真鼠标点另一行的「运行历史」也命中自己', weeklyClick.ok, weeklyClick.ok ? '命中按钮' : weeklyClick.detail);
+      const weeklyOpen = await toggleRunsTo('sched_demo_weekly', true);
+      const weeklyRuns = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_weekly"]');
+        const panel = row && row.querySelector('[data-schedule-runs]');
+        if (!panel) return null;
+        const empty = panel.querySelector('[data-schedule-runs-empty]');
+        return { items: panel.querySelectorAll('[data-schedule-run]').length,
+          empty: empty ? (empty.textContent || '').replace(/\\s+/g, ' ').trim() : '' };
+      })()`, 6000);
+      add('没有历史的行展开是「还没有跑过」（data-schedule-runs-empty），不是空列表',
+        !!weeklyRuns && weeklyRuns.items === 0 && weeklyRuns.empty === '还没有跑过',
+        weeklyRuns
+          ? 'items=' + weeklyRuns.items + ' · ' + JSON.stringify(weeklyRuns.empty)
+          : '6 秒内没展开 · ' + (weeklyOpen.ok ? 'ok' : weeklyOpen.detail));
+
+      // 行与行互不影响：周报还开着的时候再展开晨间摘要，两边各是各的。
+      const reopen = await toggleRunsTo('sched_demo_digest', true);
+      const bothOpen = await waitFor(`(() => {
+        const digest = document.querySelector('[data-schedule-row="sched_demo_digest"] [data-schedule-runs]');
+        const weekly = document.querySelector('[data-schedule-row="sched_demo_weekly"] [data-schedule-runs]');
+        if (!digest || !weekly) return null;
+        return { digest: digest.querySelectorAll('[data-schedule-run]').length,
+          weekly: weekly.querySelectorAll('[data-schedule-run]').length,
+          weeklyEmpty: !!weekly.querySelector('[data-schedule-runs-empty]') };
+      })()`, 6000);
+      add('两行同时展开互不影响：晨间摘要 6 条、周报仍是「还没有跑过」',
+        !!bothOpen && bothOpen.digest === 6 && bothOpen.weekly === 0 && bothOpen.weeklyEmpty === true,
+        bothOpen
+          ? 'digest=' + bothOpen.digest + ' · weekly=' + bothOpen.weekly
+          : '6 秒内没都展开 · reopen=' + (reopen.ok ? 'ok/' + reopen.attempts : reopen.detail));
+
+      // 收干净，后面的删空流程按原来的几何走。
+      const closeDigest = await toggleRunsTo('sched_demo_digest', false);
+      const closeWeekly = await toggleRunsTo('sched_demo_weekly', false);
+      const allClosed = await waitFor(`(() => document.querySelectorAll('[data-schedule-runs]').length === 0)()`, 5000);
+      add('两行都收起后 DOM 里不再有 [data-schedule-runs]',
+        !!allClosed,
+        allClosed
+          ? 'DOM 干净'
+          : '仍有 ' + (await evaluate(cdp, '(() => document.querySelectorAll(\'[data-schedule-runs]\').length)()')) + ' 块展开区'
+            + ' · digest=' + (closeDigest.ok ? 'ok' : closeDigest.detail) + ' · weekly=' + (closeWeekly.ok ? 'ok' : closeWeekly.detail));
+
       // 空态：把剩下三条种子也删掉（mock 全在页面内存里，删完即空）。
       for (const id of ['sched_demo_interview', 'sched_demo_digest', 'sched_demo_weekly']) {
         await dismiss();
@@ -10954,6 +11196,18 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           if (!open) return true;
           await evaluate(cdp, '(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true; })()');
           await sleep(200);
+          // Esc 万一没生效（焦点被别处抢走 / 显式弹窗），退一步点标题栏的关闭按钮。
+          if (await evaluate(cdp, '(() => !!document.querySelector(\'.modal-overlay\'))()')) {
+            const clicked = await evaluate(cdp, `(() => {
+              const overlay = document.querySelector('.modal-overlay');
+              const button = overlay && overlay.querySelector('button[title="关闭弹窗"], .modal header button');
+              if (!button) return false;
+              button.click();
+              return true;
+            })()`);
+            if (!clicked) return false;
+            await sleep(160);
+          }
         }
         return false;
       };
@@ -11046,6 +11300,54 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           : '7 秒内没展开');
       add('窄屏展开态里带 lastMessageId 的行有跳转入口',
         !!narrowOpen && narrowOpen.link === true, narrowOpen ? 'link=' + narrowOpen.link : '没有展开态');
+
+      // 运行历史（0.99.0）：390 宽下展开也得排得下——时间与 chip 允许换行，但不许把页面顶宽。
+      // 晨间摘要那行有 6 轮演示记录（4 成功 / 1 空产出 / 1 失败），是唯一有内容的行。
+      await dismiss();
+      const runsClick = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="sched_demo_digest"] [data-schedule-runs-toggle]');
+        if (!button) return { missing: '卡片里没有 [data-schedule-runs-toggle]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('窄屏下「运行历史」按钮真的点得到', runsClick.ok, runsClick.ok ? '命中按钮' : runsClick.detail);
+      const narrowRuns = await waitFor(`(() => {
+        const card = document.querySelector('[data-schedule-row="sched_demo_digest"]');
+        const panel = card && card.querySelector('[data-schedule-runs]');
+        if (!panel || panel.querySelectorAll('[data-schedule-run]').length === 0) return null;
+        const runs = [...panel.querySelectorAll('[data-schedule-run]')];
+        const chip = node => node.querySelector('[data-run-outcome]');
+        const time = node => node.querySelector('.schedules-run-time');
+        return {
+          items: runs.length,
+          times: runs.map(node => (time(node) ? (time(node).textContent || '').trim() : '')),
+          outcomes: runs.map(node => node.getAttribute('data-schedule-run')),
+          chips: runs.map(node => (chip(node) ? (chip(node).textContent || '').replace(/\\s+/g, ' ').trim() : '')),
+          spilled: runs.filter(node => Math.round(node.getBoundingClientRect().right) > window.innerWidth + 2).length,
+          right: Math.round(panel.getBoundingClientRect().right),
+          scroll: document.documentElement.scrollWidth,
+          inner: window.innerWidth,
+        };
+      })()`, 7000);
+      add('窄屏展开后有 6 条运行记录，时间是「MM-DD HH:mm」、三种结局 chip 都在',
+        !!narrowRuns && narrowRuns.items === 6
+          && narrowRuns.times.every(text => /^\d{2}-\d{2} \d{2}:\d{2}$/.test(text))
+          && narrowRuns.chips.filter(text => text === '成功').length === 4
+          && narrowRuns.chips.filter(text => text === '空产出').length === 1
+          && narrowRuns.chips.filter(text => text === '失败').length === 1,
+        narrowRuns
+          ? 'items=' + narrowRuns.items + ' · ' + narrowRuns.times.join(' / ') + ' · ' + narrowRuns.chips.join(',')
+          : '7 秒内没展开');
+      add('窄屏展开后整页与运行历史块都不横向溢出（scrollWidth / right <= innerWidth + 2）',
+        !!narrowRuns && narrowRuns.scroll <= narrowRuns.inner + 2
+          && narrowRuns.right <= narrowRuns.inner + 2 && narrowRuns.spilled === 0,
+        narrowRuns
+          ? 'scroll=' + narrowRuns.scroll + '/' + narrowRuns.inner + ' · panelRight=' + narrowRuns.right + ' · 越界行=' + narrowRuns.spilled
+          : '读不到几何');
       return checks;
     },
   },

@@ -1938,3 +1938,36 @@ export interface SessionSchedulePatch {
   everySecs?: number;
   enabled?: boolean;
 }
+
+/**
+ * 一轮执行的结局。
+ *
+ * `empty` 是**成功但没产出**：回合跑完了，模型什么也没吐（或只吐了空白），
+ * 所以既不该算 `ok`（它没东西可看），也不该算 `failed`（它没出错）——
+ * 界面上单独给一个「空产出」档，运维一眼能分出「坏了」和「白跑了」。
+ */
+export type ScheduleRunOutcome = 'ok' | 'empty' | 'failed';
+
+/**
+ * 一轮执行记录（`GET /api/session-schedules/{id}/runs`）。
+ *
+ * `messageId` 只在这一轮把结论真落进会话时才有（有它界面才能「跳到那条消息」）；
+ * `error` 只在 `outcome === 'failed'` 时有，正文原样来自执行侧，界面只做两行截断。
+ */
+export interface ScheduleRun {
+  id: string;
+  scheduleId: string;
+  ranAt: IsoUtc;
+  outcome: ScheduleRunOutcome;
+  messageId?: string | null;
+  error?: string | null;
+}
+
+/**
+ * 一页运行历史。**`count` 是总数，`items` 只是最近 `limit` 条**（后端按 `ranAt` 倒序截断）：
+ * 两者不等时界面必须自己把差数说出来，别让人把一页当全部。
+ */
+export interface ScheduleRunsPage {
+  count: number;
+  items: ScheduleRun[];
+}

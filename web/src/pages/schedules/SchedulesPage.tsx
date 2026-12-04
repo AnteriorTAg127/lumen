@@ -7,10 +7,10 @@
  * 说成「已执行」会让用户盯着 `runs` 不动，以为坏了。重试**不擦** `lastError`：
  * 错误是上一轮执行的结论，只有服务端下一次真正跑完才能改写它。
  */
-import { CalendarClock, CircleAlert, Play, Plus, Power, RefreshCw, Trash2 } from 'lucide-react';
+import { CalendarClock, ChevronRight, CircleAlert, History, Play, Plus, Power, RefreshCw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { NewSessionSchedule, Session, SessionSchedule } from '../../lib/types';
+import type { NewSessionSchedule, ScheduleRun, ScheduleRunOutcome, Session, SessionSchedule } from '../../lib/types';
 import './schedules.css';
 
 /**
@@ -63,6 +63,31 @@ function errorText(cause: unknown) {
 /** 排期中的行在本地亮 8 秒：「已排入下一轮」是这一页最需要说清的一句话。 */
 const PENDING_MS = 8000;
 
+/** 运行历史一屏 10 条：再多也没人看，只会把一行撑成一页。 */
+const RUNS_LIMIT = 10;
+
+/** 结局的界面文案。三种结局各自有话说：成功 / 空产出（跑完了但没东西）/ 失败。 */
+const RUN_LABEL: Record<ScheduleRunOutcome, string> = { ok: '成功', empty: '空产出', failed: '失败' };
+
+/**
+ * 运行历史的时间恒为 `MM-DD HH:mm`，不像「下次」那样今天省略日期：
+ * 历史是往回翻的，几天前的记录和十分钟前的并排，「今天」这个词反而会骗人。
+ */
+function formatRunTime(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '—';
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/**
+ * 一行的运行历史本地态。
+ *
+ * `count` 与 `items` 分开放，是因为它们的寿命不一样：收起时 `items` 要扔掉（不留隐藏数据），
+ * 而 `count` 是按钮上那个数字，留着才不用为了显示「运行历史 6」再拉一次。
+ * `count` 是**总数**、`items` 只是这一页，两者不等时列表尾巴要自己说差多少。
+ */
+type RunsState = { count?: number; items?: ScheduleRun[]; loading?: boolean; error?: string };
+
 /**
  * 筛选档位。`failing` 的口径与后端体检一致：`lastError` 非空**且** `enabled`——
  * 已停用的任务用户已经关了它，不该继续出现在「一直在失败」里吓人。
@@ -97,6 +122,9 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   const [startDisabled, setStartDisabled] = useState(false);
   /** 结果块展开态：纯本页状态，收起时整块不留占位（没有结果就什么都不渲染）。 */
   const [openResults, setOpenResults] = useState<Record<string, true>>({});
+  /** 运行历史的展开态与数据（收起时数据跟着卸载，见 `toggleRuns`）。 */
+  const [openRuns, setOpenRuns] = useState<Record<string, true>>({});
+  const [runHistory, setRunHistory] = useState<Record<string, RunsState>>({});
   const timers = useRef<number[]>([]);
 
   const notify = useCallback((text: string) => { onNotice?.(text); }, [onNotice]);
@@ -108,6 +136,33 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
       return next;
     });
   }, []);
+
+  /** 运行历史：只拉展开过的那几行，按 id 存，行与行互不影响。 */
+  const loadRuns = useCallback(async (id: string) => {
+    setRunHistory(current => ({ ...current, [id]: { ...current[id], loading: true, error: '' } }));
+    try {
+      const page = await api.scheduleRuns(id, RUNS_LIMIT);
+      setRunHistory(current => ({ ...current, [id]: { count: page.count, items: page.items } }));
+    } catch (cause) {
+      setRunHistory(current => ({ ...current, [id]: { ...current[id], loading: false, error: errorText(cause) } }));
+    }
+  }, []);
+
+  /**
+   * 展开才去取、收起就卸载（连数据一起扔）：运行历史的唯一价值是「现在长什么样」，
+   * 留一份旧数据在 DOM 里比重新拉一次更糟。行与行之间互不影响，因为状态是按 id 存的。
+   */
+  const toggleRuns = useCallback((id: string) => {
+    const open = openRuns[id] === true;
+    setOpenRuns(current => {
+      const next = { ...current };
+      if (open) delete next[id]; else next[id] = true;
+      return next;
+    });
+    if (!open) { void loadRuns(id); return; }
+    // 收起：只留按钮上的那个数字，列表数据整块丢掉（下次展开重新取）。
+    setRunHistory(current => (current[id] ? { ...current, [id]: { count: current[id].count } } : current));
+  }, [openRuns, loadRuns]);
 
   useEffect(() => {
     const registered = timers.current;
@@ -347,6 +402,14 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
             const resultOpen = openResults[item.id] === true;
             // 正在重试或刚点过重试：这行显示的是上一轮的结论，淡出提示别当成这一轮。
             const resultStale = retried[item.id] === true || (running && retry);
+            const runsOpen = openRuns[item.id] === true;
+            const history = runHistory[item.id];
+            const runsLoading = runsOpen && history?.loading === true;
+            const runsError = runsOpen ? history?.error ?? '' : '';
+            const runsTotal = history?.count;
+            const runRows = history?.items ?? [];
+            // count 是总数、items 只是最近一页：差出来的那些必须写出来，不能悄悄吞掉。
+            const olderRuns = runsTotal === undefined ? 0 : Math.max(runsTotal - runRows.length, 0);
             return <li
               className="schedules-row"
               key={item.id}
@@ -384,6 +447,23 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                     onClick={event => event.stopPropagation()}
                   >到对话里看这条</a>}
                 </div>}
+                {/* 运行历史：懒加载——没展开过就不发请求，展开才取最近 10 轮。 */}
+                <button
+                  type="button"
+                  className="schedules-runs-toggle"
+                  data-schedule-runs-toggle=""
+                  data-state={runsOpen ? 'open' : 'closed'}
+                  aria-expanded={runsOpen}
+                  aria-controls={`schedule-runs-${item.id}`}
+                  title="最近几轮都跑成了什么样（展开时才去取）"
+                  onClick={() => toggleRuns(item.id)}
+                >
+                  <ChevronRight className="schedules-runs-caret" size={12} aria-hidden="true"/>
+                  <History size={12} aria-hidden="true"/>
+                  {runsLoading
+                    ? '正在取…'
+                    : <>运行历史{runsTotal !== undefined && <> <b data-schedule-runs-count="">{runsTotal}</b></>}</>}
+                </button>
               </div>
               <div className="schedules-cell" data-label="节奏">
                 <span className="schedules-every">{everyLabel(item.everySecs)}</span>
@@ -432,6 +512,50 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                   onClick={() => void remove(item)}
                 ><Trash2 size={13} aria-hidden="true"/> 删除</button>
               </div>
+              {/* 展开区整块跨列；收起时这里什么都不渲染（不是 display:none，那会留着数据）。 */}
+              {runsOpen && <div
+                className="schedules-runs"
+                id={`schedule-runs-${item.id}`}
+                data-schedule-runs=""
+                role="group"
+                aria-label={`「${item.name}」的运行历史`}
+              >
+                {runsError && <div className="schedules-runs-error" data-schedule-runs-error="" role="alert">
+                  <span>读取运行历史失败：{runsError}</span>
+                  <button type="button" className="schedules-runs-retry" onClick={() => void loadRuns(item.id)}>重试</button>
+                </div>}
+                {!runsError && runsLoading && <p className="schedules-runs-note" role="status">正在取…</p>}
+                {/* 列表空但 count > 0（服务端只回了 count）也走「尾巴补白」，不假装没跑过。 */}
+                {!runsError && !runsLoading && runRows.length === 0 && olderRuns === 0 && <div className="schedules-runs-empty" data-schedule-runs-empty="">
+                  还没有跑过
+                </div>}
+                {!runsError && (runRows.length > 0 || olderRuns > 0) && <ul className="schedules-runs-list">
+                  {runRows.map(runRow => <li
+                    className="schedules-run"
+                    key={runRow.id}
+                    data-schedule-run={runRow.outcome}
+                  >
+                    <span className="schedules-run-time">{formatRunTime(runRow.ranAt)}</span>
+                    <span
+                      className="schedules-run-chip"
+                      data-run-outcome={runRow.outcome}
+                    >{RUN_LABEL[runRow.outcome]}</span>
+                    {runRow.outcome === 'ok' && runRow.messageId && <a
+                      className="schedules-run-link"
+                      data-schedule-run-link=""
+                      href={`/?session=${encodeURIComponent(item.sessionId)}&message=${encodeURIComponent(runRow.messageId)}`}
+                      title="跳到那条消息"
+                    >看这条</a>}
+                    {runRow.outcome === 'failed' && runRow.error && <p
+                      className="schedules-run-error"
+                      title={runRow.error}
+                    >{runRow.error}</p>}
+                  </li>)}
+                  {olderRuns > 0 && <li className="schedules-runs-more" data-schedule-runs-more="">
+                    另有 {olderRuns} 轮更早的记录（最多显示 {RUNS_LIMIT} 条）
+                  </li>}
+                </ul>}
+              </div>}
             </li>;
           })}
         </ol>

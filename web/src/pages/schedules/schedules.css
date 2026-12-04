@@ -193,3 +193,93 @@
   .schedules-heading p { font-size: 12.5px; }
   .schedules-empty { align-items: flex-start; padding: 16px 14px; }
 }
+/* ---------------------------------------------------------------- 运行历史 */
+/* 一行一条：时间 → 结局 chip →（成功的）看这条 /（失败的）错误两行。
+   只在这行展开时存在，收起就整块卸载——所以这里不需要任何「隐藏态」样式。 */
+.schedules-runs-toggle {
+  display: inline-flex; align-items: center; gap: 5px; align-self: flex-start; max-width: 100%;
+  margin: 5px 0 0; padding: 2px 8px 2px 5px;
+  border: 1px solid transparent; border-radius: 999px; background: transparent;
+  color: var(--dim); font: inherit; font-size: 11.5px; font-weight: 560; white-space: nowrap; cursor: pointer;
+  transition: color var(--ease), border-color var(--ease), background var(--ease);
+}
+.schedules-runs-toggle:hover {
+  color: var(--accent); border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+}
+.schedules-runs-toggle[data-state='open'] {
+  color: var(--accent); border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+.schedules-runs-toggle:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px;
+}
+.schedules-runs-toggle b { font-weight: 640; font-variant-numeric: tabular-nums; }
+.schedules-runs-caret { transition: transform var(--ease); }
+.schedules-runs-toggle[data-state='open'] .schedules-runs-caret { transform: rotate(90deg); }
+
+/* 展开区跨满整行；`min-width: 0` + `overflow-wrap` 是窄屏不横向溢出的关键。 */
+.schedules-runs {
+  grid-column: 1 / -1; align-self: stretch; min-width: 0; margin-top: -2px;
+  padding: 9px 11px 10px; border: 1px solid var(--line); border-radius: 10px;
+  background: color-mix(in srgb, var(--field) 62%, var(--surface)); overflow-wrap: anywhere;
+}
+.schedules-runs-list { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.schedules-run {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 9px;
+  min-width: 0; font-size: 11.5px; color: var(--body);
+}
+.schedules-run-time { font-family: var(--mono); font-size: 11.5px; color: var(--body); white-space: nowrap; }
+.schedules-run-chip {
+  display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px 1px 7px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--surface);
+  font-size: 11px; font-weight: 560; white-space: nowrap;
+}
+.schedules-run-chip::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.schedules-run-chip[data-run-outcome='ok'] {
+  color: var(--green); border-color: color-mix(in srgb, var(--green) 34%, var(--line));
+  background: color-mix(in srgb, var(--green) 9%, var(--surface));
+}
+/* 空产出不是失败也不是成功：用中性灰，别和「成功」的绿抢注意力。 */
+.schedules-run-chip[data-run-outcome='empty'] { color: var(--dim); background: var(--field); }
+.schedules-run-chip[data-run-outcome='failed'] {
+  color: var(--danger); border-color: color-mix(in srgb, var(--danger) 32%, var(--line));
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+}
+.schedules-run-link {
+  color: var(--accent); font-size: 11.5px; text-decoration: none;
+  border-bottom: 1px dashed color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.schedules-run-link:hover { border-bottom-style: solid; }
+.schedules-run-link:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px; border-radius: 3px;
+}
+/* 失败原因占满一行、只露两行；全文在 `title` 里（和行内那条红字同一套口径）。 */
+.schedules-run-error {
+  flex: 1 1 100%; margin: 0; min-width: 0;
+  color: var(--danger); font-size: 11.5px; line-height: 1.5;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; overflow-wrap: anywhere; word-break: break-word;
+}
+.schedules-runs-note,
+.schedules-runs-empty,
+.schedules-runs-more { margin: 0; color: var(--dim); font-size: 11.5px; line-height: 1.5; }
+.schedules-runs-empty { color: var(--muted); }
+/* count 比这一页多出来的那些：明说差多少，不装成「就这么几轮」。 */
+.schedules-runs-more { padding-top: 5px; border-top: 1px dashed var(--soft-line); }
+.schedules-runs-error { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--danger); font-size: 11.5px; }
+.schedules-runs-retry {
+  padding: 1px 9px; border: 1px solid color-mix(in srgb, var(--danger) 32%, var(--line)); border-radius: 999px;
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface)); color: var(--danger);
+  font: inherit; font-size: 11.5px; cursor: pointer;
+}
+.schedules-runs-retry:hover { background: color-mix(in srgb, var(--danger) 13%, var(--surface)); }
+
+@media (max-width: 1080px) {
+  .schedules-runs { display: block; margin-top: 9px; padding: 9px 10px; }
+  .schedules-runs-toggle { margin-top: 7px; }
+}
+@media (max-width: 760px) {
+  .schedules-runs { padding: 8px 9px; }
+  .schedules-run { gap: 3px 8px; }
+}
