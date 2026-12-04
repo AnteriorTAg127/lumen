@@ -707,3 +707,67 @@ agent 侧的 `TurnOutcome.steps` 是 `usize`，由调用方在写库前转换）
 代价：将来多一个取值就要一次迁移（而读取语义一点没变，纯粹是标签变多）；CHECK 还会逼着
 store 认识 agent 的语义——「`tools` 算不算异常」是调度器的判断，不是数据库的判断。写入侧
 保证取值集合，store 只负责存，旧行与老调用方留 `NULL`（读成「没记录」）。
+
+### 在终端里看运行历史
+
+0.101.0 起运行历史不必开页面：`lumen schedule runs <id>` 打最近 10 轮，
+`--limit N` 往回多看几轮（1–200，越界按参数错误退 2，文案与 `lumen skill usage --limit`
+同一句），`--json` 打机器可读的一份（`{count, items:[{id, scheduleId, ranAt, outcome,
+steps, stopReason, messageId, error}]}`，与 `GET /api/session-schedules/{id}/runs` 同名字段，
+三个可空键在 `null` 时保留）。
+
+人读表格五列，固定列宽（中文按两格算，否则 `空产出` 那行会把整张表顶歪）：
+
+```
+时间        结局   步数 停因         摘要/错误
+12-05 06:25 失败      0 出错         provider 401：invalid api key 请检查设置页里的密钥是…
+12-05 06:20 空产出    3 只调了工具
+12-05 06:10 成功      4 正常回答
+共 3 条（最多显示 10 条；更早的用 --limit 调大）
+```
+
+- **时间**：RFC3339 转成本地时区 `MM-DD HH:mm`（与页面一致，走 `lumen_core::time`，
+  不为这一列给 CLI 新引 chrono）；
+- **结局**：`ok → 成功`、`empty → 空产出`、`failed → 失败`；
+- **停因**：`text → 正常回答`、`tools → 只调了工具`、`max_steps → 撞到步数上限`、
+  `empty → 没产出`、`canceled → 被取消`、`error → 出错`；旧行没有这一列时显示 `—`；
+- **摘要/错误**：只认这一行自己的 `error`（**历史行没有 summary 字段**，不去消息表
+  拼摘要），按 `char` 截 40 补 `…`；没有错误时留空——空白本身就是「这轮没报错」。
+
+`N = 0` 时只打一行 `这个任务还没有跑过`（退 0）；任务 id 不存在时 stderr 打
+`定时任务 <id> 不存在` 并退 1。`store.list_schedule_runs` 对不存在的任务回空数组，
+所以 CLI 先单独查一次任务，免得把「id 打错了」说成「没跑过」。
+
+### 连续空产出会被体检抓出来
+
+0.101.0 起，`lumen doctor` 的第 15 项 `schedules.empty-streak` 专门盯「连续几轮都没产出」
+的任务。它和 `schedules.failing` 是两件事：后者看 `last_error`（最近一轮**挂了**），
+前者看运行历史里的 `outcome`（最近几轮**有没有真产出**）。一个任务可以每轮都「成功结束」
+却什么都没写出来——模型把步数全花在调工具上、或者一直在重试同一个动作——这时
+`last_error` 是空的，只有成排的 `empty` 能说明问题。
+
+判据写死在 `lumen_store::session_schedules` 的一条 SQL 里（`Store::empty_streaks`）：
+
+- 只看 `enabled = 1` 的任务（停用的不该刷屏，同 `schedules.failing`）；
+- 每个任务取最近 `EMPTY_STREAK_WINDOW = 5` 轮（`ROW_NUMBER() OVER (PARTITION BY schedule_id
+  ORDER BY ran_at DESC, id DESC)`，与 `runs` 列表同序）；
+- 这 5 条里 `outcome = 'ok'` 的条数为 0，且总条数 ≥ `EMPTY_STREAK_MIN_RUNS = 3`；
+- 按 `runs DESC, name ASC` 排序——轮数多的先报，同轮数按名字稳定。
+
+**为什么是 `outcome` 而不是 `stop_reason`。** `outcome` 是「这一轮有没有产出」的持久事实，
+每一行都有值（写侧有 CHECK）；`stop_reason` 只是解释成因的诊断标签，0.99.0 写下的老行是
+`NULL`，`text` / `tools` / `max_steps` 各自语义又完全不同。拿标签当判据，会把「老记录」
+误判成「没产出」，也会把 `error`（失败，不是空产出）和 `tools`（空产出的一种成因）混成
+一件事。`stop_reason` 在这一项里只负责措辞：`detail` 写成
+`名字（连续 N 轮无产出 · 停在 调完工具没总结）`，让人一眼知道下一步该改什么。
+
+1~2 个任务 → `warn`，≥3 个 → `fail`（每个都在烧 token，而且不会自己好）；一个都没有时
+整行不出现（同 `schedules.failing`，没问题就别占屏幕）。`fixable: false`——`--fix` 不改
+用户的任务；`remedy` 指向 `lumen schedule runs <id>`：先看最近几轮停在哪儿，改完提示词再
+`lumen schedule run <id>` 手动排一次。
+
+`hint` 按停因给三条路：
+
+- `max_steps` → 调大设置的 `max_turn_steps`，或者把任务拆小；
+- `tools` → 在提示词里要求先给结论、再调工具；
+- `error` → 不算空产出，那是失败，先按 `schedules.failing` 修。

@@ -2677,7 +2677,7 @@ check "$(printf '%s' "$DOCTOR_SKIP" | grep -c '跳过（需人工确认）：ses
 rm -rf "$DEAD_DIR"
 
 # 缺失技能清单（0.73.0 的第四件产物）：会话白名单里的名字在磁盘上找不到时，`--fix` 顺手落一份
-# `exports/skills-missing.md`。它不是一项修复：写不进去只 warn，退出码照旧看十四项检查。
+# `exports/skills-missing.md`。它不是一项修复：写不进去只 warn，退出码照旧看十五项检查。
 say "缺失技能清单"
 MISS_DIR=$(mktemp -d /tmp/lumen-doctor-missing-XXXXXX)
 "$BIN" doctor --json --data-dir "$MISS_DIR" >/dev/null 2>&1 || true
@@ -2719,7 +2719,7 @@ set +e
 MISS_STATUS=$?
 set -e
 check "$MISS_STATUS" "0" "doctor --fix --json 退出码 0（清单不属于退出码）"
-check "$(json 'd["checks"][0]["id"] == "data-dir" and len(d["checks"]) == 15' <"$MISS_DIR/fix.json")" "True" "--fix --json 的 stdout 仍是完整报告：十四项定义里 schedules.failing 没有失败任务时不占行（13）+ 两条按需出现的技能体检（MISS_DIR 里 pdf 没 description 且一次事件都没有）"
+check "$(json 'd["checks"][0]["id"] == "data-dir" and len(d["checks"]) == 15' <"$MISS_DIR/fix.json")" "True" "--fix --json 的 stdout 仍是完整报告：十五项定义里 schedules.failing 与 schedules.empty-streak 都没有对应任务时不占行（13）+ 两条按需出现的技能体检（MISS_DIR 里 pdf 没 description 且一次事件都没有）"
 check "$(grep -c '缺失技能清单：已写入' "$MISS_DIR/fix.err")" "1" "--fix --json 把清单提示写到 stderr"
 check "$(grep -c 'exports/skills-missing.md' "$MISS_DIR/fix.err"):$(grep -c '2 个会话 · 3 个技能' "$MISS_DIR/fix.err")" "1:1" "stderr 那句点名文件与统计"
 check "$(test -f "$MISS_MD" && echo True || echo False)" "True" "--fix 建了 exports/skills-missing.md"
@@ -2745,6 +2745,63 @@ check "$(grep -c '缺失技能清单' "$MISS_DIR/clean.err")" "0" "没有缺失�
 check "$(printf '%s' "$CLEAN_TEXT" | json 'next(c["level"] for c in d["checks"] if c["id"] == "sessions.skill-missing")')" "ok" "补上技能后该项回到 ok"
 check "$(test -f "$MISS_MD" && echo True || echo False)" "True" "没有缺失项时不删旧清单"
 rm -rf "$MISS_DIR"
+
+# 连续空产出（0.101.0）：最近几轮一条 ok 都没有的任务，体检要一眼看见。
+# 不真等调度器跑（那要等好几分钟）：直接往运行历史里写 outcome='empty'，
+# 这正是「每一轮都成功结束，但什么都没产出」的状态。
+say "定时任务连续空产出（体检）"
+ES_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"空产出冒烟"}' | json 'd["id"]')
+es_task() {
+  curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" -H 'content-type: application/json' \
+    -d "{\"sessionId\":\"$ES_SID\",\"name\":\"$1\",\"prompt\":\"把进展摘成三行\",\"everySecs\":3600}" \
+    | json 'd["id"]'
+}
+es_empty_runs() {
+  python3 - "$DATA_DIR" "$@" <<'ESRUNS'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+base = conn.execute("SELECT COUNT(*) FROM session_schedule_runs").fetchone()[0]
+rows = []
+for n, sid in enumerate(sys.argv[2:]):
+    for i in range(3):
+        rows.append((f"srun_smoke_es_{base + len(rows)}", sid,
+                     f"2026-01-01T00:0{i + 1}:00.000Z", "empty", None, None, 3, "tools"))
+conn.executemany(
+    "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,stop_reason)"
+    " VALUES(?,?,?,?,?,?,?,?)",
+    rows,
+)
+conn.commit()
+print(len(rows))
+ESRUNS
+}
+ES_A=$(es_task "冒烟·空转A")
+ES_WROTE=$(es_empty_runs "$ES_A")
+check "$ES_WROTE:$(curl -fsS "${AUTH[@]}" "$BASE/doctor" | json '"%s:%d:%s" % (next(c["level"] for c in d["checks"] if c["id"] == "schedules.empty-streak"), next(c["facts"]["streaks"] for c in d["checks"] if c["id"] == "schedules.empty-streak"), "冒烟·空转A" in next(c["detail"] for c in d["checks"] if c["id"] == "schedules.empty-streak"))')" \
+  "3:warn:1:True" "3 条 outcome=empty 的运行记录 → schedules.empty-streak 出现且 warn，detail 带任务名"
+ES_B=$(es_task "冒烟·空转B")
+ES_C=$(es_task "冒烟·空转C")
+ES_WROTE=$(es_empty_runs "$ES_B" "$ES_C")
+check "$ES_WROTE:$(curl -fsS "${AUTH[@]}" "$BASE/doctor" | json '"%s:%d:%s" % (next(c["level"] for c in d["checks"] if c["id"] == "schedules.empty-streak"), next(c["facts"]["streaks"] for c in d["checks"] if c["id"] == "schedules.empty-streak"), next(c["fixable"] for c in d["checks"] if c["id"] == "schedules.empty-streak"))')" \
+  "6:fail:3:False" "再造两个任务后 3 个连续空产出 → fail，fixable:false（--fix 不改用户任务）"
+python3 - "$DATA_DIR" "$ES_A" <<'ESOK'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+base = conn.execute("SELECT COUNT(*) FROM session_schedule_runs").fetchone()[0]
+conn.execute(
+    "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,stop_reason)"
+    " VALUES(?,?,?,?,?,?,?,?)",
+    (f"srun_smoke_es_{base}", sys.argv[2], "2026-01-02T00:00:00.000Z", "ok", None, None, 2, "text"),
+)
+conn.commit()
+ESOK
+check "$(curl -fsS "${AUTH[@]}" "$BASE/doctor" | json 'str("冒烟·空转A" in next(c["detail"] for c in d["checks"] if c["id"] == "schedules.empty-streak")) + ":" + str(next(c["facts"]["streaks"] for c in d["checks"] if c["id"] == "schedules.empty-streak"))')" \
+  "False:2" "补一条 ok 后它从 detail 里消失（不是「再报一次」，是整条不再算）"
+for ES_ID in "$ES_A" "$ES_B" "$ES_C"; do
+  curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$ES_ID"
+done
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$ES_SID"
 
 # 监视模式：--watch 只打印变化。跑两轮（间隔取到下限 5 秒），首轮整表 + 一行说明，
 # 第二轮要么「无变化」一行、要么变化行——两种都算过，重点是「不再刷整表」。

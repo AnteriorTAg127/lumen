@@ -3463,13 +3463,13 @@ interface AttemptRecord extends Timestamped {
 
 ## 体检（Doctor）
 
-`GET /api/doctor` 需要令牌，只读。它不是「实例整体怎么样」的另一个版本（那是 `GET /api/diagnostics`：体积大、逐项脱敏的诊断包），而是回答**「现在为什么不对劲」**：固定十四项检查，每项一句结论 + 一条可复制的 hint；其中第 3 项 `schedules.failing` 只在真有「最近一轮失败、且仍然启用」的定时任务时出现（一条都没有时整行不出现，理由见下）；技能库里一旦有技能，再多两项按需检查 `skills.thin-description`（第 15 项）与 `skills.idle`（第 16 项，见下）。CLI 的 `lumen doctor [--json]` 打的是**同一个函数产出的同一份报告**（`crates/lumen-api/src/routes/doctor.rs::report`），所以页面上看到什么、命令行就打印什么。
+`GET /api/doctor` 需要令牌，只读。它不是「实例整体怎么样」的另一个版本（那是 `GET /api/diagnostics`：体积大、逐项脱敏的诊断包），而是回答**「现在为什么不对劲」**：固定十五项检查，每项一句结论 + 一条可复制的 hint；其中第 3 项 `schedules.failing` 只在真有「最近一轮失败、且仍然启用」的定时任务时出现，第 15 项 `schedules.empty-streak` 只在真有「最近几轮一条产出都没有」的任务时出现（都没有时整行不出现，理由见下）；技能库里一旦有技能，再多两项按需检查 `skills.thin-description`（第 16 项）与 `skills.idle`（第 17 项，见下）。CLI 的 `lumen doctor [--json]` 打的是**同一个函数产出的同一份报告**（`crates/lumen-api/src/routes/doctor.rs::report`），所以页面上看到什么、命令行就打印什么。
 
 CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同，只在顶层多一个 `fixes` 数组，列出**只做三件安全动作**的结果（建 `<dataDir>/exports/`、清超龄 `.tmp`、修剪 90 天前的按天台账，见下文）。**端点不提供修复**，`GET /api/doctor` 永远只读。
 
-每个 `checks[]` 还带一个布尔 `fixable`：`false` = **只报告、`--fix` 不碰它**，`--fix` 只多打一行 `跳过（需人工确认）：<id>`，一个字节都不改。目前 `fixable: false` 的是六项：`data.dir-fs`（把数据目录搬到本地盘不是在报告里能做完的事）、`schedules.failing`（失败的是**用户的**任务：要不要继续跑、要不要先停用，只有用户知道）、两项会话引用体检（`sessions.preset-missing` / `sessions.skill-missing`）与两项技能体检（`skills.thin-description` / `skills.idle`）——后两者的「修」是改一句人写的话、或在「删技能」和「补说明 + 加白名单」之间二选一，没有可以自动做的安全动作（体检不替人删技能，同理也不替人动任务）。
+每个 `checks[]` 还带一个布尔 `fixable`：`false` = **只报告、`--fix` 不碰它**，`--fix` 只多打一行 `跳过（需人工确认）：<id>`，一个字节都不改。目前 `fixable: false` 的是七项：`data.dir-fs`（把数据目录搬到本地盘不是在报告里能做完的事）、`schedules.failing`（失败的是**用户的**任务：要不要继续跑、要不要先停用，只有用户知道）、`schedules.empty-streak`（要改的是提示词与步数预算，那是用户的意图本身）、两项会话引用体检（`sessions.preset-missing` / `sessions.skill-missing`）与两项技能体检（`skills.thin-description` / `skills.idle`）——后两者的「修」是改一句人写的话、或在「删技能」和「补说明 + 加白名单」之间二选一，没有可以自动做的安全动作（体检不替人删技能，同理也不替人动任务、改提示词）。
 
-另有一个**可缺省**的字符串 `remedy`：`fixable` 回答「`--fix` 做不做」，`remedy` 回答「人按哪里就能好」。它比 `hint` 严得多——`hint` 每项都有（解释问题在哪），`remedy` 只在真存在一个「知道按哪儿、按一下就能收敛」的动作时才写，所以现在**只有 `schedules.failing`、那两项会话引用体检与 `skills.thin-description` / `skills.idle` 在非 `ok` 时**带它，其余各项一律不出现这个键（不是 `null`，与 `fixes` 同一个风格：缺键 = 没有）。
+另有一个**可缺省**的字符串 `remedy`：`fixable` 回答「`--fix` 做不做」，`remedy` 回答「人按哪里就能好」。它比 `hint` 严得多——`hint` 每项都有（解释问题在哪），`remedy` 只在真存在一个「知道按哪儿、按一下就能收敛」的动作时才写，所以现在**只有 `schedules.failing`、`schedules.empty-streak`、那两项会话引用体检与 `skills.thin-description` / `skills.idle` 在非 `ok` 时**带它，其余各项一律不出现这个键（不是 `null`，与 `fixes` 同一个风格：缺键 = 没有）。
 
 ```json
 {"checks":[{"id":"data-dir","level":"ok","title":"数据目录可写","detail":"写入并删除探针文件成功","hint":"数据目录可写，不用做什么。","facts":{"dir":"…","exists":true,"removed":true},"fixable":true}],"summary":{"ok":11,"warn":1,"fail":0},"generatedAt":"2026-12-01T04:01:27Z","version":"0.73.0"}
@@ -3487,7 +3487,7 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 
 **不许**把 warn 当 fail 用（用户没在受损），也**不许**为了页面好看把 warn 压成 ok（坑还在）。
 
-### 十四项检查
+### 十五项检查
 
 | id | 结论来自 | `facts` 关键字段 |
 | --- | --- | --- |
@@ -3505,6 +3505,7 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 | `upgrade` | `plugins.autoUpgrade`：开着 + `trustRequired` + 没有任何信任公钥 = 这个策略装不了任何东西；`detail` 末尾追加一条定期检查事实：`每 N 小时自动检查（上次 …）` 或 `未开启自动检查`（只读快照，体检**不触发**检查） | `enabled`,`channel`,`trustRequired`,`trustedKeys`,`checkEveryHours`,`lastCheckedAt`,`nextCheckAt` |
 | `sessions.preset-missing` | 会话 `meta.presetId` 在 `agent_presets` 里查不到（预设被删 / 导入丢了）；1~4 个会话 → warn，≥5 → fail。**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `sessions`,`missingSessions`,`groups`,`presets[]{id,name,sessions}` |
 | `sessions.skill-missing` | 会话 `meta.skills` 里有磁盘上不存在的技能（`<dataDir>/skills/<name>/SKILL.md` 不在，或名字本身不合法）；阈值同上。**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `sessions`,`missingSessions`,`groups`,`skills[]{id,name,sessions}` |
+| `schedules.empty-streak` | **按需项**：`Store::empty_streaks()`——最近 5 轮（`EMPTY_STREAK_WINDOW`）里 `outcome = 'ok'` 为 0、且至少有 3 条（`EMPTY_STREAK_MIN_RUNS`）的 `enabled = 1` 任务；按 `runs DESC, name ASC` 排序。1~2 个 → `warn`，≥3 个 → `fail`（每个都在烧 token 且不会自己好）；一条都没有时**不出现这一项**。**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `streaks`,`items[]{id,name,sessionId,runs,lastStopReason,lastRanAt,lastError}` |
 | `skills.thin-description` | **按需项**：`<dataDir>/skills/` 下每个 `SKILL.md` 的 `description`（缺省回落正文首行）`trim` 后按字符数 < 12；技能库为空时**不出现这一项**。最多 `warn`（描述短不阻止使用），**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `skills`,`thin`,`threshold`,`items[]{name,chars}` |
 | `skills.idle` | **按需项**：最近 7 天的技能台账（`Store::skill_usage(7)`）里 `picked`/`searched`/`read`/`blocked` 四列全 0 的技能（`items` 只含有事件的技能，所以是拿 `SkillStore::list()` 全量减掉露过面的名字）；1~4 个 → `warn`，≥5 → `fail`；技能库为空时**不出现这一项**。**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `skills`,`idle`,`days`,`since`,`ledgerSkills`,`items[]{name}` |
 
@@ -3530,6 +3531,28 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 - **一条都没有时不出这一项**：与 `skills.thin-description` / `skills.idle` 同策略——「没有失败任务」不是缺陷，给一条「0 条任务失败」只会教人忽略体检。注意 `summary` 三项相加仍恒等于 `checks.len()`，缺项时总数也跟着少一。
 - **`fixable: false`**：`--fix` 不碰用户的表。`remedy` 给的是两条路：修好提供商/网络后 `lumen schedule run <id>` 先手动排一次，或者「不想再跑就先停用」（`PATCH {"enabled": false}`）。
 - **命令行一半**：`lumen schedule list --failing` 查的是同一个 store 方法，人读输出末尾补一行 `N 条一直在失败（修好后 lumen schedule run <id> 先手动排一次）`。
+
+### 连续空产出体检（`schedules.empty-streak`）
+
+0.101.0 加的第 15 项，回答的是「它每一轮都成功结束了，可到底产出了什么」。`schedules.failing` 看的是 `last_error`（最近一轮**挂了**），这一项看的是运行历史里的 `outcome`（最近几轮**有没有真产出**）——模型把步数全花在调工具上、或者反复重试同一个动作时，任务每轮都"正常结束"，`last_error` 是空的，只有成排的 `empty` 能说明问题。
+
+- **判定在一条 SQL 里**：`Store::empty_streaks()` 用 `ROW_NUMBER() OVER (PARTITION BY schedule_id ORDER BY ran_at DESC, id DESC)` 给每个任务取最近 5 轮（`EMPTY_STREAK_WINDOW = 5`），这些记录里 `outcome = 'ok'` 的条数为 0、且总条数 ≥ 3（`EMPTY_STREAK_MIN_RUNS = 3`）才算；按 `runs DESC, name ASC` 排序。不做「每个任务查一次历史」的 N+1。
+- **只看 `enabled = 1`**：停用的任务不该刷屏，理由同 `schedules.failing`。
+- **只认 `outcome`，不认 `stop_reason`**：`outcome` 是「这一轮有没有产出」的持久事实，每一行都有值；`stop_reason` 只是解释成因的诊断标签，0.99.0 之前的老行是 `NULL`，而且 `text` / `tools` / `max_steps` 各自语义不同。拿标签当判据会把老记录误判成「没产出」。
+- **`error` 不算空产出**：失败轮次在窗口里当然算「非 ok」，但它的病因是失败（`schedules.failing` 管），这一项的 `hint` 专门提醒别混；`detail` 里照实标「出错」，不假装是「调完工具没总结」。
+- **等级**：1~2 个 → `warn`；≥3 个 → `fail`——每个任务每个 tick 都照扣 token，而且「连着几轮一条 ok 都没有」不会自己好。
+- **`detail` 列前 5 个**：`名字（连续 N 轮无产出 · 停在 <停因中文短标签>）`，超过 5 个补 `等 M 个`（M 是**总数**）；`facts.items` 与 `detail` 同一批，带 `runs`、`lastStopReason`、`lastRanAt`、`lastError`。
+- **一条都没有时不出这一项**（同 `schedules.failing`，`summary` 三项相加仍恒等于 `checks.len()`）。
+- **`fixable: false`**：要改的是提示词 / 步数预算，`--fix` 不替人改用户的任务。`remedy` 指向 `lumen schedule runs <id>`：先看它最近几轮停在哪儿，改完提示词再 `lumen schedule run <id>` 手动排一次。
+
+```json
+{"id":"schedules.empty-streak","level":"warn","title":"定时任务连续空产出",
+ "detail":"1 个启用的定时任务最近 5 轮里一条产出都没有（至少 3 轮；每轮都照扣 token，而且不会自己好）：晨报（连续 3 轮无产出 · 停在 调完工具没总结）",
+ "hint":"停因 `max_steps` → 调大设置的 `max_turn_steps`（或把任务拆小）；`tools` → 在提示词里要求先给结论、再调工具；`error` 不算空产出，那是失败，先按 `schedules.failing` 修。",
+ "remedy":"用 `lumen schedule runs <id>` 看它最近几轮停在哪儿；改完提示词再 `lumen schedule run <id>` 手动排一次。",
+ "facts":{"streaks":1,"items":[{"id":"sched_…","name":"晨报","sessionId":"ses_…","runs":3,"lastStopReason":"tools","lastRanAt":"2026-12-05T00:00:00.000Z","lastError":null}]},
+ "fixable":false}
+```
 
 ### 技能描述体检（`skills.thin-description`）
 
@@ -3590,14 +3613,14 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 
 另一条（`sessions.preset-missing`）是：`预设已被删除：在聊天页「套用预设」重新选一个（会覆盖这条会话的旧引用），或直接清掉该会话的 meta.presetId。` 人读渲染里 `→` 打的是 `hint`、`⇒` 打的是 `remedy`，两条都在 `[warn]`/`[fail]` 下面缩进。
 
-为什么另外十一项不给（`data.dir-fs` 与两条按需的技能体检 `skills.thin-description` / `skills.idle` 之外）：`backup` / `providers` / `upgrade` 这些的「下一步」都要人先做取舍（备份能不能停服务、apiKey 填什么、要不要信任公钥），写一条 remedy 只会变成第二句 `hint`。判据是「有没有一个按钮能让这一项收敛」，没有就不写——宁缺勿滥。
+为什么其余各项不给（`data.dir-fs` 与两条按需的技能体检 `skills.thin-description` / `skills.idle` 之外）：`backup` / `providers` / `upgrade` 这些的「下一步」都要人先做取舍（备份能不能停服务、apiKey 填什么、要不要信任公钥），写一条 remedy 只会变成第二句 `hint`。判据是「有没有一个按钮能让这一项收敛」，没有就不写——宁缺勿滥。
 
 ### 它刻意不做的事
 
 - **不做出网探测**：`network` 只报配置，要真连通性走 `POST /api/network/test`（hint 直接指过去）。doctor 是给人贴进工单的，不能因为一条代理挂了就卡十秒。
 - **不扫描插件目录**：扫描会改写 `plugins.status`，体检不该改被体检的东西；状态取库里的现值（`blocked`/`error` 仍是扫描时的结论）。
 - **不改存储层**：只有 `PRAGMA` 与现成的 `Store` 方法（`app_settings` / `list_plugins` / `list_grants` / `call`）。读授权用 `list_grants` 而不是 `grant_view`——后者会顺手写授权记录。
-- 十四项检查里唯一的写操作是 `data-dir` 的探针文件（写完立刻删）——「可写」只能这么验，它也是唯一一项必须落到磁盘上的检查。`--fix` 的写只发生在 CLI 那条路上（且只在 `--fix` 打开时）。
+- 十五项检查里唯一的写操作是 `data-dir` 的探针文件（写完立刻删）——「可写」只能这么验，它也是唯一一项必须落到磁盘上的检查。`--fix` 的写只发生在 CLI 那条路上（且只在 `--fix` 打开时）。
 - 不包含：`/api/network/test` 式的连通性探测、日志尾部、正在跑的任务列表、用量与计费、插件市场可达性。这些各自有专门的入口，塞进体检会让它从「一眼看结论」变成「再读一份诊断包」。
 
 ### CLI
@@ -3692,7 +3715,7 @@ lumen doctor --remote http://127.0.0.1:7787 --watch --fail-only
 
 四条边界与 `--watch` 本身一致，值得单独点名：
 
-1. **首轮永远整表**：两个开关都不碰第一轮的十四项表与那行「之后…」说明，否则人不知道基线长什么样。收尾句会按档位改措辞（`之后只在变坏时打印，变好只报一行合计（每 30 秒；Ctrl-C 停）` / `之后只打 fail 相关（…）`），免得安静了几十轮之后以为程序卡住。
+1. **首轮永远整表**：两个开关都不碰第一轮的十五项表与那行「之后…」说明，否则人不知道基线长什么样。收尾句会按档位改措辞（`之后只在变坏时打印，变好只报一行合计（每 30 秒；Ctrl-C 停）` / `之后只打 fail 相关（…）`），免得安静了几十轮之后以为程序卡住。
 2. **退出码不变**：过滤只发生在打印前；哪一轮有 `fail`（或单轮跑不起来）最终退出码仍是 1，与开不开这两个开关无关。
 3. **只配 `--watch`**：没有 `--watch` 就给 `--only-changes` / `--fail-only` 是退出码 2（没有「之后」可过滤），且在碰数据目录之前返回；`--json` / `--fix` / `--dry-run` 的互斥沿用原有规则（同样退出码 2）。`--verbose` 只在 `--watch --only-changes` 下改变输出，别处给了不报错、也没有效果。
 4. **合计行只在真打了行的时候出现**：安静档静默的一轮连合计都不打——合计就是「没事」的另一种说法，`tail -f` 里一样是噪声。要看每轮计数就别开这两个开关。
@@ -3771,7 +3794,7 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
 
 ### `--fix`：只做三件安全动作
 
-`lumen doctor --fix` 在跑完上面十四项**之后**，执行**且仅执行**下表三件事。默认（不带 `--fix`）行为完全不变；`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
+`lumen doctor --fix` 在跑完上面十五项**之后**，执行**且仅执行**下表三件事。默认（不带 `--fix`）行为完全不变；`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
 
 | id | 动作 | 什么时候算 `done` | 边界（这些不碰） |
 | --- | --- | --- | --- |
@@ -3788,14 +3811,14 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
  "fixes":[{"id":"backup-dir","level":"done","title":"创建备份目录","detail":"已创建 /home/me/.lumen/exports","facts":{"path":"/home/me/.lumen/exports","created":true,"exists":true,"dryRun":false}},
           {"id":"tmp-cleanup","level":"skipped","title":"清理临时残留","detail":"没有超过 1 小时的 .tmp（扫到 1 个，1 个还在写）","facts":{"dir":"/home/me/.lumen/plugin-config","removed":0,"wouldRemove":0,"kept":1,"dryRun":false}},
           {"id":"prune-stats","level":"done","title":"修剪按天台账","detail":"已从 plugin_stats_daily 删除 2 行（day < 2026-09-03，保留最近 90 天）","facts":{"keepDays":90,"cutoff":"2026-09-03","removed":2,"wouldRemove":0,"dryRun":false}}],
- "fixesNote":"修复在十四项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十四项；schedules.failing 一条失败任务都没有时也不占行），下一轮体检才知道修好没有。"}
+ "fixesNote":"修复在十五项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十五项；schedules.failing 与 schedules.empty-streak 没有对应任务时也不占行），下一轮体检才知道修好没有。"}
 ```
 
 人读模式在「合计」后面追加一段：
 
 ```
 修复（--fix）：3 项
-  注：修复在十四项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十四项；schedules.failing 一条失败任务都没有时也不占行），下一轮体检才知道修好没有。
+  注：修复在十五项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十五项；schedules.failing 与 schedules.empty-streak 没有对应任务时也不占行），下一轮体检才知道修好没有。
 [done]    创建备份目录 — 已创建 /home/me/.lumen/exports
 [skipped] 清理临时残留 — 没有超过 1 小时的 .tmp（扫到 1 个，1 个还在写）
 [done]    修剪按天台账 — 已从 plugin_stats_daily 删除 2 行（day < 2026-09-03，保留最近 90 天）
@@ -3833,13 +3856,13 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
 | 同一天跑多次 | 文件名固定、覆盖同一份，不堆 `skills-missing-<日期>` 这种文件 |
 | `--dry-run` | 只回一句 `--dry-run，没有写 <路径>`，一个字节都不落盘 |
 | 没有缺失项 | **不建文件，也不删旧文件**（删不删是人的决定），连提示都没有 |
-| 写失败（`exports` 被占、只读盘…） | 只 warn：`写不进 <路径>：<系统原话>（不影响退出码）`，退出码仍只按十四项检查与三条修复算 |
+| 写失败（`exports` 被占、只读盘…） | 只 warn：`写不进 <路径>：<系统原话>（不影响退出码）`，退出码仍只按十五项检查与三条修复算 |
 | 读不出会话表 | 什么都不写——那一项自己已经是 `fail`，再补一句「没写清单」只是噪音 |
 | `--watch` | 文件照更新，但不把那行提示塞进退化的 diff 流（否则每轮都「有变化」） |
 
 表格里的一格会转义 `|`、换行并截断到 160 字符（技能名来自用户可写的 `meta.skills`）；行顺序跟着会话 `id` 升序，同一份库每次生成的内容除时间戳外一致。
 
-**做完不重跑检查，这是刻意的**：顺序是「先跑十四项 → 再修」，所以报告里的十四项是修复**前**那一刻的状态——`backup` 项可能还在说「没有 exports/」，而 `fixes` 里已经是 `[done]`。重跑会让人以为「修好了、体检通过」，而事实是下一轮体检才知道。
+**做完不重跑检查，这是刻意的**：顺序是「先跑十五项 → 再修」，所以报告里的十五项是修复**前**那一刻的状态——`backup` 项可能还在说「没有 exports/」，而 `fixes` 里已经是 `[done]`。重跑会让人以为「修好了、体检通过」，而事实是下一轮体检才知道。
 
 ### 刻意不做进 `--fix` 的事
 
@@ -4509,6 +4532,8 @@ DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN
 把任务标红；但连续多次 `empty` 说明提示词该改了——这正是 `lastError`（只看最后一轮）
 答不出来的问题。`ok` 那条的 `messageId` 与任务行上的 `lastMessageId` 是同一条（后者只在
 成功轮更新），所以「这一轮到底产出了什么」可以从历史里直接点进去。
+
+命令行同一份数据：`lumen schedule runs <id> [--limit N] [--json]`（`--limit` 缺省 10、1–200，越界退 2；id 不存在退 1 并打 `定时任务 <id> 不存在`；`--json` 的 `items` 字段与上表逐个同名，`null` 的三个键原样保留）。
 
 ## 技能库（Skills）
 
