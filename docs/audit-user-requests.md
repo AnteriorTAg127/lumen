@@ -3,8 +3,9 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.92.0-c69`，`cargo test --workspace` 1012 passed、smoke 595 项、e2e 869 项（58 组），
-Linux release ≈ 45.5 MB、Windows `lumen.exe` 48.0 MB。
+版本基线：`v0.95.0-f72`，`cargo test --workspace` 1043 passed、release smoke 618 项、
+release e2e 968 项（65 组）、openapi 248 ops / 200 paths，Linux release 50,513,080 B。
+（0.92.0 时的基线是 1012 / 595 / 869。）
 
 ## 一、初始目标（m00001）
 
@@ -1143,3 +1144,28 @@ Windows 真机跑测、崩溃栈符号化（release `strip = true` 只剩地址�
 **证据**：`GET /api/doctor` 前四项 `[(data-dir,ok),(data.dir-fs,ok),(instance-lock,ok),(database,ok)]`、summary `{ok:12,warn:3,fail:0}`；`--json` 里 `facts.{dir,fstype,network,platform}` 齐全。
 
 **数字**：tests **1021**（1012 → +9：纯函数 8 + 集成 1）、smoke **598**（595 → +3）、e2e **917 @ 63 组**（前端未动，沿用上一版实测），clippy/fmt 全绿；release 48,549,688 B；7787 = 0.94.0。
+
+## 六十七、0.95.0 的复核：让 Lumen 按节奏自己干活
+
+需求侧一直缺一块「时间」：记忆与工具都是「人说一句、它做一次」。AstrBot 的计划任务、
+DSH 的自动化，落到 Lumen 就是这次的一张表加一个 tick。
+
+- **表名先撞了一次**：`schedules` 在 v2 就被编排计划占着（`root_session_id`/`workflow_id`/
+  `paused`/`next_at`），`CREATE TABLE IF NOT EXISTS` 会静默成功、随后 INSERT 缺列；类型
+  `Schedule` 与 `create_schedule`/`due_schedules` 也在 `impl Store` 上，同名直接 E0592。
+  改叫 `session_schedules` / `SessionSchedule` / `create_session_schedule`，编排那套一字未动。
+- **路径又撞一次**：`/schedules` 已经挂了编排计划的 GET/POST/PATCH，axum 的 matchit 不允许
+  同路径同方法两个 handler，会在建路由时 panic（七条 openapi 测试连环炸）。新资源让到
+  `/api/session-schedules`，对外文档写清两套「计划」的区别。
+- **`/run` 只排期不执行**：真在请求里跑一轮对话会撑爆超时，还会让手动与定时走两条回合路径。
+  页面文案三处统一为「已排入下一轮 · 15 秒内」，e2e 专门断言「排期不动上次/次数」。
+- **调度器的三条防线**：Semaphore(2)（名额必须 move 进 spawn 的任务，否则循环一结束就释放，
+  上限形同虚设）、进程内声明集（同一任务的上一轮没跑完，下个 tick 不再领）、`is_running`
+  让路（同会话有回合就留到下次，不算失败）。
+- **先跑后记**：中途被杀会下一 tick 重跑一次；反过来先记会 `runs` 加两次且丢掉重试。
+  选看得见的那种，并写进 `docs/features/schedules.md`。
+
+**数字**：tests **1043**（1021 → +22：store 9 + api 5 + scheduler 6 + openapi 与既有断言 +2）、
+smoke **618**（598 → +20：CRUD/CLI/`/run` 只置 due/禁用 400/调度器跑一轮 7 条）、
+e2e **968 @ 65 组**（917 → +51：`/schedules` 37 + 窄屏 14），clippy/fmt/tsc/build 全绿；
+release 50,513,080 B；7787 = 0.95.0。
