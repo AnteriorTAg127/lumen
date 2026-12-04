@@ -3109,5 +3109,103 @@ check "$("$BIN" skill --data-dir "$DATA_DIR" idle --json | json 'str(d["total"])
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/zz-idle-a" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/zz-idle-b" >/dev/null
 
+# ---- 0.95.0：会话定时任务（存储 + HTTP + CLI 同一套规则）----
+# 路径是 `/api/session-schedules` 而不是 `/api/schedules`：后者是 0.94.0 的编排计划
+# （teams.rs 里 GET/POST/PATCH 三条，要 rootSessionId + workflowId + cron），同一路径
+# 同一方法挂两个 handler 会让 axum 的 matchit 直接 panic。表名同理。
+say "会话定时任务（lumen schedule）"
+SSID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"定时任务冒烟"}' | json 'd["id"]')
+# 60 秒的配方：创建不立刻跑，nextRunAt 必须落在创建时刻之后（不是 <= now）。
+SCHED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
+  -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$SSID\",\"name\":\"冒烟·每分钟\",\"prompt\":\"把最新一条失败日志摘成三行\",\"everySecs\":60}")
+CHECK_ID=$(printf '%s' "$SCHED" | json 'd["id"][:6] + ":" + str(d["everySecs"]) + ":" + str(d["enabled"]) + ":" + str(d["runs"])')
+check "$CHECK_ID" "sched_:60:True:0" "POST 建一条 60 秒的（id 前缀 sched_、enabled、runs=0）"
+SCHED_ID=$(printf '%s' "$SCHED" | json 'd["id"]')
+check "$(printf '%s' "$SCHED" | json 'str(d["nextRunAt"] > d["createdAt"]) + ":" + str(d["lastRunAt"] is None)')" \
+  "True:True" "nextRunAt 在创建时刻之后（创建不立刻跑），lastRunAt 还是 null"
+
+check "$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules?session=$SSID" \
+  | json 'str(d["count"]) + ":" + d["items"][0]["id"]')" \
+  "1:$SCHED_ID" "GET 列表（?session=）能看到同一条，count=1"
+
+SCHED_NEXT=$(printf '%s' "$SCHED" | json 'd["nextRunAt"]')
+PATCHED=$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/session-schedules/$SCHED_ID" \
+  -H 'content-type: application/json' -d '{"name":"冒烟·改名"}')
+check "$(printf '%s' "$PATCHED" | json 'd["name"]')" "冒烟·改名" "PATCH 改名生效"
+check "$(printf '%s' "$PATCHED" | json 'd["nextRunAt"]')" "$SCHED_NEXT" \
+  "PATCH 只改名字不动时间表（用户只是改字，不该重置节奏）"
+
+# CLI 与服务端同一个库：`--data-dir` 指过去就能看到刚才 HTTP 建的那条。
+CLI_LIST=$("$BIN" schedule --data-dir "$DATA_DIR" list --session "$SSID") && CLI_RC=0 || CLI_RC=$?
+check "$CLI_RC" "0" "lumen schedule list 退出码 0"
+check "$(printf '%s\n' "$CLI_LIST" | grep -c "^$SCHED_ID  冒烟·改名  每 1 分钟  enabled  下次 ")" "1" \
+  "人读输出逐字段对得上：<id>  <name>  每 N 分钟  <enabled|disabled>  下次 <RFC3339>"
+
+# `run` 只置到期：下一次被拉到 now，runs 不动（真正执行归下一轮 tick）。
+check "$("$BIN" schedule --data-dir "$DATA_DIR" run "$SCHED_ID" 2>&1)" "已排到下一轮 tick：冒烟·改名" \
+  "CLI run 只排进下一轮 tick，并点名是哪一条"
+RUN_STATE=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$SCHED_ID" \
+  | json 'str(d["runs"]) + ":" + d["nextRunAt"]')
+check "${RUN_STATE%%:*}" "0" "run 之后 runs 仍为 0（只置到期，不算跑过一轮）"
+check "$([ "$(printf '%s' "${RUN_STATE#*:}")" \< "$SCHED_NEXT" ] && echo True || echo False)" \
+  "True" "run 把 nextRunAt 从 now+60s 拉到 now（早于原来的截止时刻）"
+
+# `--every` 越界是参数错误（退出码 2），不是运行期失败。
+"$BIN" schedule --data-dir "$DATA_DIR" add --session "$SSID" --name 越界 --prompt x --every 59 >/dev/null 2>&1 \
+  && BAD_RC=0 || BAD_RC=$?
+check "$BAD_RC" "2" "lumen schedule add --every 59 退出码 2（越界算参数错）"
+
+check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$SCHED_ID")" \
+  "204" "DELETE 返回 204"
+check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/session-schedules/$SCHED_ID")" \
+  "404" "删完之后 GET 单条 404"
+
+# ---- 0.95.0：调度器真的跑（tick 15 秒）----
+# 不等 60 秒：直接把 next_run_at 拨到过去，剩下交给后台 tick 自己捡起来。
+# 写入格式必须与 store 的 `shift` 完全一致（UTC + 毫秒 + Z），否则字典序比较不成立。
+say "定时任务调度器（到期的真的跑一轮）"
+TICK_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"调度器冒烟"}' | json 'd["id"]')
+TICK_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
+  -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$TICK_SID\",\"name\":\"冒烟·到点就跑\",\"prompt\":\"把今天的进度整理成三条\",\"everySecs\":60}" \
+  | json 'd["id"]')
+TICK_BEFORE=$(python3 - "$DATA_DIR" "$TICK_ID" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+conn.execute(
+    "UPDATE session_schedules SET next_run_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+    (sys.argv[2],),
+)
+conn.commit()
+print(conn.execute("SELECT next_run_at FROM session_schedules WHERE id = ?", (sys.argv[2],)).fetchone()[0])
+PY
+)
+check "$TICK_BEFORE" "2020-01-01T00:00:00.000Z" "直接改库把 next_run_at 拨到过去（不用等 60 秒）"
+
+# 最多等 30 秒（tick 15 秒 + 一轮 mock 回合的余量）。
+TICK_STATE=""
+for _ in $(seq 1 60); do
+  TICK_STATE=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$TICK_ID")
+  [[ "$(printf '%s' "$TICK_STATE" | json 'str(d["runs"])')" == "1" ]] && break
+  sleep 0.5
+done
+check "$(printf '%s' "$TICK_STATE" | json 'str(d["runs"]) + ":" + str(d["lastRunAt"] is not None) + ":" + str(d["lastError"] is None)')" \
+  "1:True:True" "tick 跑过一轮：runs=1、lastRunAt 有值、lastError 为 null"
+check "$(printf '%s' "$TICK_STATE" | json 'str(d["nextRunAt"] > "2020-01-01T00:00:00.000Z")')" \
+  "True" "跑完把 nextRunAt 从过去前移（先跑后记）"
+
+TICK_MSGS=$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$TICK_SID/messages")
+check "$(printf '%s' "$TICK_MSGS" | json 'any(m["role"]=="user" and "".join(p.get("text","") for p in m.get("parts",[])).startswith("[定时] 冒烟·到点就跑") for m in d)')" \
+  "True" "会话里出现以「[定时] 冒烟·到点就跑」开头的 user 消息"
+check "$(printf '%s' "$TICK_MSGS" | json '",".join(m["role"] for m in d)')" \
+  "user,assistant" "定时回合真的落了一问一答"
+check "$(printf '%s' "$TICK_MSGS" | json '[m["meta"].get("scheduleId") for m in d if m["role"]=="user"][0]')" \
+  "$TICK_ID" "user 消息的 meta.scheduleId 指向这条任务"
+check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$TICK_ID")" \
+  "204" "清理调度器冒烟任务"
+
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
 [[ "$FAIL" -eq 0 ]]
