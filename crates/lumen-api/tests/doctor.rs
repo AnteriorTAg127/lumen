@@ -1064,3 +1064,113 @@ async fn skill_lists_carry_thin_description() {
     assert_eq!(thin["facts"]["thin"], json!(1), "{thin}");
     assert_eq!(thin["level"], "warn", "{thin}");
 }
+
+// ---------------------------------------------------------------------------
+// 14) skills.idle（冷技能）
+// ---------------------------------------------------------------------------
+//
+// 「冷」= 台账四列（picked / searched / read / blocked）全是 0。注意 `skill_usage` 的
+// `items` **只包含有过事件的技能**，所以这些用例都靠「库里有、台账里没有」来造冷技能，
+// 而不是去插一行全 0：那一行在真实数据里根本不会出现（写侧一次只加一列，没有 0 增量）。
+
+/// 一个从没露过面的技能 → `Warn`，`detail` 点名，而且不牵连有事件的技能。
+#[tokio::test]
+async fn one_idle_skill_is_a_warn_that_names_it() {
+    let (dir, app, store) = fixture().await;
+    write_skill_with(&dir.0, "idle-doc", "整理会议记录成待办"); // 9 字，够长，不 thin
+    write_skill_with(&dir.0, "used-doc", "把图片转成可以搜索的文字"); // 12 字，够长
+
+    // 只给 used-doc 造一次检索命中：docs 里出现的事件会让它「被看见」。
+    store
+        .bump_skill_usage(&[("used-doc", lumen_store::SkillUsageKind::Searched)])
+        .await
+        .unwrap();
+
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "skills.idle");
+
+    assert_eq!(item["level"], "warn", "{item}");
+    assert_eq!(item["fixable"], json!(false), "只报告：{item}");
+    assert_eq!(item["facts"]["idle"], json!(1), "{item}");
+    assert_eq!(item["facts"]["skills"], json!(2), "{item}");
+    assert_eq!(item["facts"]["days"], json!(7), "{item}");
+
+    let detail = item["detail"].as_str().unwrap();
+    assert!(detail.contains("idle-doc"), "detail 要点名：{detail}");
+    assert!(
+        !detail.contains("used-doc"),
+        "有事件的技能不该被点名：{detail}"
+    );
+
+    // `remedy` 说的是那条「删掉 / 补一句什么时候该用 + 加白名单」的路，不是一句安慰。
+    let remedy = item["remedy"].as_str().expect("冷技能有 remedy");
+    assert!(remedy.contains("删掉"), "{remedy}");
+    assert!(remedy.contains("什么时候该用"), "{remedy}");
+    assert!(remedy.contains("白名单"), "{remedy}");
+
+    // 顺序：紧跟在 skills.thin-description 之后。
+    let ids: Vec<&str> = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    let thin_at = ids
+        .iter()
+        .position(|id| *id == "skills.thin-description")
+        .expect("两个技能够长，thin-description 仍然按需出现");
+    assert_eq!(ids[thin_at + 1], "skills.idle", "{ids:?}");
+}
+
+/// 5 个及以上的冷技能 → `Fail`；第 6 个只在 `detail` 里以「等 N 个」出现。
+#[tokio::test]
+async fn five_idle_skills_are_a_fail() {
+    let (dir, app, store) = fixture().await;
+    for name in ["cold-a", "cold-b", "cold-c", "cold-d", "cold-e"] {
+        write_skill_with(&dir.0, name, "把会议记录整理成带负责人的待办清单");
+    }
+    write_skill_with(&dir.0, "warm", "把会议记录整理成带负责人的待办清单");
+    store
+        .bump_skill_usage(&[("warm", lumen_store::SkillUsageKind::Read)])
+        .await
+        .unwrap();
+
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "skills.idle");
+    assert_eq!(item["level"], "fail", "5 个冷技能算坏消息：{item}");
+    assert_eq!(item["facts"]["idle"], json!(5), "{item}");
+    let detail = item["detail"].as_str().unwrap();
+    for name in ["cold-a", "cold-b", "cold-c", "cold-d", "cold-e"] {
+        assert!(detail.contains(name), "detail 要列全 5 个：{detail}");
+    }
+    assert!(!detail.contains("等 5 个"), "刚好 5 个不补尾巴：{detail}");
+
+    // 再加一个：仍然 fail，但名单只列前 5 个，「等 N 个」里的 N 是总数。
+    write_skill_with(&dir.0, "cold-f", "把会议记录整理成带负责人的待办清单");
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "skills.idle");
+    assert_eq!(item["level"], "fail", "{item}");
+    assert_eq!(item["facts"]["idle"], json!(6), "{item}");
+    let detail = item["detail"].as_str().unwrap();
+    assert!(detail.contains("等 6 个"), "{detail}");
+    assert!(!detail.contains("cold-f"), "只列前 5 个：{detail}");
+}
+
+/// 技能库为空 → 这一项**不出现**（不是 `Ok`）：与 `skills.thin-description` 同一条理由，
+/// 「0 个技能的 0 个冷技能」没有任何可行动的信息，只会教人忽略体检。
+#[tokio::test]
+async fn empty_skill_library_has_no_idle_check() {
+    let (_dir, app, _store) = fixture().await;
+    let body = get(&app, "/api/doctor").await;
+    let ids: Vec<&str> = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, CHECK_IDS, "空技能库时不该多出第 13 / 14 项");
+    assert!(
+        !ids.contains(&"skills.idle"),
+        "没有技能就没有冷技能：{ids:?}"
+    );
+}

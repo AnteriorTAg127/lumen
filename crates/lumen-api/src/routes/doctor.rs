@@ -1,4 +1,5 @@
-//! 体检：`GET /api/doctor` 与 `lumen doctor [--json]` 共用的十二项检查。
+//! 体检：`GET /api/doctor` 与 `lumen doctor [--json]` 共用的十二项固定检查，技能库非空时
+//! 末尾再按需追加两项技能体检（`skills.thin-description`、`skills.idle`）。
 //!
 //! 与诊断包（[`super::diagnostics`]）的分工：诊断包是「一大坨状态」，给人贴工单；
 //! 体检是**一组检查项**，每项一句结论 + 一句该怎么办。两者都不写数据目录。
@@ -21,7 +22,7 @@
 //! `--fix` 是第三条路（见 [`apply_fixes`]）：**只做三件安全动作**——建
 //! `<data>/exports/`、清掉超过 1 小时的 `plugin-config/**/*.tmp`、用
 //! `prune_plugin_stats_daily(90)` 修剪按天台账。三个动作互相独立，一个失败只记一条
-//! `failed`，不影响另外两个。做完**不重跑检查**：报告里的十二项仍是修复前那一刻的状态
+//! `failed`，不影响另外两个。做完**不重跑检查**：报告里的十二项（+ 按需的两项技能体检）仍是修复前那一刻的状态
 //! （否则看起来像「修好了」，而事实是下一轮体检才知道）。`--dry-run` 只报计划，
 //! 一个字节都不改。`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
 //!
@@ -108,18 +109,36 @@ pub const FIX_IDS: [&str; 3] = ["backup-dir", "tmp-cleanup", "prune-stats"];
 
 /// **只报告、`--fix` 不动**的检查项（`Check::fixable == false` 的那几项）。
 ///
-/// 两项会话引用体检 + 一项技能描述体检。为什么不动：前两项一旦"修"，改的就是会话本身
+/// 两项会话引用体检 + 两项技能体检。为什么不动：前两项一旦"修"，改的就是会话本身
 /// （清 `meta.presetId`、从 `meta.skills` 里删名字、甚至删会话），而会话是用户的
-/// 内容，删改不可逆；`skills.thin-description` 要改的是人写的描述文本，体检更没理由
-/// 替人编一句「什么时候该用这个技能」。三者都只负责把问题摆出来，怎么修由人决定。
-pub const MANUAL_CHECK_IDS: [&str; 3] = [
+/// 内容，删改不可逆；`skills.thin-description` 要改的是人写的描述文本、
+/// `skills.idle` 要在「删技能」和「补说明 + 加白名单」之间选一条，体检更没理由替人
+/// 编一句话或删一个技能。四者都只负责把问题摆出来，怎么修由人决定。
+pub const MANUAL_CHECK_IDS: [&str; 4] = [
     "sessions.preset-missing",
     "sessions.skill-missing",
     "skills.thin-description",
+    "skills.idle",
 ];
 
 /// 「描述太短」体检项的 id。**按需出现**（技能库为空时不报），所以不在 [`CHECK_IDS`] 里。
 pub const SKILLS_THIN_CHECK_ID: &str = "skills.thin-description";
+
+/// 「冷技能」体检项的 id。**按需出现**（技能库为空时不报），紧跟在
+/// [`SKILLS_THIN_CHECK_ID`] 之后，所以同样不在 [`CHECK_IDS`] 里。
+pub const SKILLS_IDLE_CHECK_ID: &str = "skills.idle";
+
+/// 「冷技能」的观察窗口：最近 7 天（与 `GET /api/skills/usage` 的缺省窗口同一个手感）。
+///
+/// 不跟着页面上的 1 / 7 / 30 天开关走：体检要的是一句稳定的结论，窗口一旦可变，
+/// 「昨天还是 ok」和「今天变 warn」就分不清是技能没人用了还是人把开关拨了。
+const SKILL_IDLE_DAYS: i64 = 7;
+
+/// 「冷技能」的等级阈值：1~4 个 → `Warn`，5 个及以上 → `Fail`。
+///
+/// 和 [`SESSION_REF_WARN_MAX`] 同一条线、同一个理由：一个技能没人用可能是「还没轮到它」，
+/// 攒到 5 个说明技能库里已经躺着一批废条目（模型挑不中、也搜不到），值得当坏消息报。
+const SKILL_IDLE_WARN_MAX: usize = SESSION_REF_WARN_MAX;
 
 /// 会话引用体检的等级阈值：1~4 个会话 → `Warn`，5 个及以上 → `Fail`。
 ///
@@ -129,7 +148,7 @@ const SESSION_REF_WARN_MAX: usize = 4;
 
 /// `--fix` 报告里那句必须写清的话：修完不重跑检查。
 pub const FIXES_NOTE: &str =
-    "修复在十二项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（技能描述那条是按需出现的第 13 项，不计入那十二项），下一轮体检才知道修好没有。";
+    "修复在十二项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十二项），下一轮体检才知道修好没有。";
 
 /// 检查项的等级。序列化成 `ok` / `warn` / `fail`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -321,8 +340,12 @@ async fn run_checks(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -
         sessions_preset_check(session_refs.as_deref(), presets.as_deref()),
         sessions_skill_check(config, session_refs.as_deref()),
     ];
-    // 第 13 项按需出现：技能库为空时它没有诊断意义，连行都不占。
+    // 第 13 / 14 项按需出现：技能库为空时它们没有诊断意义，连行都不占。
+    // 顺序写死成 thin → idle（`checks` 的顺序是对外契约，与 [`MANUAL_CHECK_IDS`] 无关）。
     if let Some(item) = skills_thin_check(&config.data_dir.join(SKILLS_DIR)) {
+        checks.push(item);
+    }
+    if let Some(item) = skills_idle_check(store, &config.data_dir.join(SKILLS_DIR)).await {
         checks.push(item);
     }
     debug_assert!(
@@ -2201,6 +2224,127 @@ fn skills_thin_check(root: &Path) -> Option<Check> {
 /// 描述字数：与 `lumen_store::thin_description` 同一口径（先 `trim` 再数**字符**）。
 fn description_chars(description: &str) -> usize {
     description.trim().chars().count()
+}
+
+// ---------------------------------------------------------------------------
+// 14) skills.idle：最近 7 天一次都没被看见的技能（「冷技能」）
+// ---------------------------------------------------------------------------
+//
+// 和 13) 一样是**按需出现的第 14 项**：技能库为空时连行都不占，所以也不在 [`CHECK_IDS`] 里。
+
+/// `skills.idle`：技能库里那些「最近 7 天一次都没被看见过」的技能。
+///
+/// 「看见过」= 台账四列之和 > 0：被挑进候选清单（`picked`）、出现在检索命中里
+/// （`searched`）、被 `skill_read` 读过（`read`）、或者曾经被白名单挡掉（`blocked`）。
+/// 四条全 0 意味着这个技能**既没被挑中、也没被搜到、也没被读过，连挡掉都没发生过**
+/// ——白名单里根本没提过它。它大概率是一条废条目：描述写不到让人（和模型）想不起来
+/// 什么时候该用它。
+///
+/// **必须用「技能库全量 − 台账里出现过的名字」来算，不能去 `items` 里找全 0 的行。**
+/// `Store::skill_usage` 的 `items` 是 `skill_usage_daily` 按 `skill` 聚合出来的：没有
+/// 事件就没有行，一个「冷」技能在最常见的形态下**根本不在 `items` 里**。指望 `items`
+/// 给出 `picked == searched == read == blocked == 0` 的行，等于要求有人先给它记一笔
+/// 「什么都没发生」——那正是它不满足的条件。所以分母取 `SkillStore::list()`（磁盘上的
+/// 技能库），台账只用来**减掉**已经露过面的名字。
+///
+/// 三条取舍（与 13) 的写法刻意保持一致）：
+/// - **技能库为空 → 不出现**（返回 `None`）：没有技能就没有可诊断的东西，一条「0 个技能的
+///   0 个冷技能」只会教人忽略体检；这也是它进不了 [`CHECK_IDS`] 的原因。
+/// - **1~4 → `Warn`、≥5 → `Fail`**（[`SKILL_IDLE_WARN_MAX`]）：一个冷技能可能只是「还没轮到
+///   它」，攒到 5 个就说明技能库里躺着一批模型挑不中、也搜不到的废条目。
+/// - **`fixable: false`**（在 [`MANUAL_CHECK_IDS`] 里）：两条修法（删掉它 / 补一句
+///   「什么时候该用」再加进会话或预设的白名单）都要人先判断「这个技能还有没有用」，
+///   体检不替人删技能，也不替人编那句话。
+async fn skills_idle_check(store: &Store, root: &Path) -> Option<Check> {
+    const ID: &str = SKILLS_IDLE_CHECK_ID;
+    const TITLE: &str = "有没有从没被看见的技能";
+    let items = match SkillStore::new(root).list() {
+        Ok(items) => items,
+        // 与 13) 同一句措辞：目录读不出来时这一项也判不了，别谎报 ok（`hint` 指回 `database`）。
+        Err(err) => return Some(read_fail(ID, TITLE, "技能目录", &err.to_string())),
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let usage = match store.skill_usage(SKILL_IDLE_DAYS).await {
+        Ok(usage) => usage,
+        Err(err) => return Some(read_fail(ID, TITLE, "技能台账", &err.to_string())),
+    };
+
+    // 「露过面」= 四列之和 > 0。`items` 里本来只会有 bump 过的技能（写侧一次只加一列），
+    // 这里仍然按和判一次：坏库/手改出来的全 0 行不该把某个技能从冷名单里捞出去。
+    let seen: HashSet<&str> = usage
+        .items
+        .iter()
+        .filter(|row| row.picked + row.searched + row.read + row.blocked > 0)
+        .map(|row| row.skill.as_str())
+        .collect();
+    // 名字升序：同一份库每次体检列出的前 5 个逐字相同（`list()` 已按名字排，这里不依赖它）。
+    let mut idle: Vec<&str> = items
+        .iter()
+        .map(|item| item.name.as_str())
+        .filter(|name| !seen.contains(name))
+        .collect();
+    idle.sort_unstable();
+
+    let facts = json!({
+        "skills": items.len(),
+        "idle": idle.len(),
+        "days": SKILL_IDLE_DAYS,
+        "since": usage.since,
+        "ledgerSkills": usage.totals.skills,
+        "items": idle
+            .iter()
+            .take(TOP_N)
+            .map(|name| json!({ "name": clip(name) }))
+            .collect::<Vec<_>>(),
+    });
+
+    if idle.is_empty() {
+        return Some(check(
+            ID,
+            Level::Ok,
+            TITLE,
+            format!(
+                "{} 天内每个技能都至少被看见过一次（{} 个技能：挑中、搜到、读过、被挡掉，四者之一）",
+                SKILL_IDLE_DAYS,
+                items.len()
+            ),
+            "不用做什么；以后新增技能时记得给它配一个能用上它的会话/预设白名单。",
+            facts,
+        ));
+    }
+
+    let level = if idle.len() > SKILL_IDLE_WARN_MAX {
+        Level::Fail
+    } else {
+        Level::Warn
+    };
+    let listed: Vec<&str> = idle.iter().take(TOP_N).copied().collect();
+    let mut detail = format!(
+        "最近 {} 天有 {} 个技能一次都没被看见（没挑中、没搜到、没读过，也没被白名单挡过）：{}",
+        SKILL_IDLE_DAYS,
+        idle.len(),
+        listed.join("、")
+    );
+    if idle.len() > TOP_N {
+        // 「等 N 个」里的 N 是总数，不是剩下的条数：这句话要让人知道名单有多长。
+        detail.push_str(&format!(" 等 {} 个", idle.len()));
+    }
+
+    Some(with_remedy(
+        check(
+            ID,
+            level,
+            TITLE,
+            detail,
+            "先 `lumen skill show <name>` 看一眼正文：要么补一句「什么时候该用」并加进某个\
+             会话/预设的白名单，要么从 `<dataDir>/skills/<name>/` 删掉它。",
+            facts,
+        ),
+        "删掉它，或给它补一句能说明「什么时候该用」的描述并加进某个会话/预设的白名单\
+         （`lumen skill show <name>` 先看一眼正文）；只是警告/坏消息，`--fix` 不替人删技能。",
+    ))
 }
 
 // ---------------------------------------------------------------------------

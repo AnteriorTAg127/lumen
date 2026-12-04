@@ -2719,7 +2719,7 @@ set +e
 MISS_STATUS=$?
 set -e
 check "$MISS_STATUS" "0" "doctor --fix --json 退出码 0（清单不属于退出码）"
-check "$(json 'd["checks"][0]["id"] == "data-dir" and len(d["checks"]) == 13' <"$MISS_DIR/fix.json")" "True" "--fix --json 的 stdout 仍是完整报告：十二项固定 + skills.thin-description（MISS_DIR 里 pdf/ocr/sheet 都没 description）"
+check "$(json 'd["checks"][0]["id"] == "data-dir" and len(d["checks"]) == 14' <"$MISS_DIR/fix.json")" "True" "--fix --json 的 stdout 仍是完整报告：十二项固定 + 两条按需出现的技能体检（MISS_DIR 里 pdf 没 description 且一次事件都没有）"
 check "$(grep -c '缺失技能清单：已写入' "$MISS_DIR/fix.err")" "1" "--fix --json 把清单提示写到 stderr"
 check "$(grep -c 'exports/skills-missing.md' "$MISS_DIR/fix.err"):$(grep -c '2 个会话 · 3 个技能' "$MISS_DIR/fix.err")" "1:1" "stderr 那句点名文件与统计"
 check "$(test -f "$MISS_MD" && echo True || echo False)" "True" "--fix 建了 exports/skills-missing.md"
@@ -3039,6 +3039,26 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/skills" | json 'next(str(i["descriptionCh
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/chars-smoke" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/short-smoke" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/thin-smoke" >/dev/null
+
+# ---- 0.91.0：四项计数全是 0 的技能是废条目，得能体检出来 ----
+# 「冷」只能靠「库里有、台账里没有」判定：`skill_usage` 的 items 是台账按技能聚合出来的，
+# 没事件就没有行，冷技能在 items 里连一行都不占——所以体检拿技能库全量去减「露过面」的名字。
+say "冷技能体检（skills.idle）"
+# `aa-` 前缀：名字升序排在 smoke 里其他技能之前，detail 的前 5 个里稳定有它们。
+for name in aa-idle-cold aa-idle-seen; do
+  curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/$name" \
+    -H 'content-type: application/json' \
+    -d '{"description":"把一次发布整理成给人看的变更摘要，写清影响面与回滚方式","body":"正文"}' >/dev/null
+done
+check "$(curl -fsS "${AUTH[@]}" "$BASE/doctor" | json 'next(str(c["level"] in ("warn", "fail")) + ":" + str("aa-idle-cold" in c["detail"]) + ":" + str("aa-idle-seen" in c["detail"]) + ":" + str(c["fixable"]) for c in d["checks"] if c["id"] == "skills.idle")')" \
+  "True:True:True:False" "doctor 有 skills.idle：两个新技能都没事件 → warn/fail，detail 点名，且 fixable:false"
+# 一次真检索命中：`skill_search` 在命中之后 bump `searched`，aa-idle-seen 就不再是「冷」。
+curl -fsS "${AUTH[@]}" -X POST "$BASE/tools/skill_search/call" \
+  -H 'content-type: application/json' -d '{"arguments":{"query":"aa-idle-seen"}}' >/dev/null
+check "$(curl -fsS "${AUTH[@]}" "$BASE/doctor" | json 'next(str("aa-idle-seen" not in c["detail"]) + ":" + str("aa-idle-cold" in c["detail"]) for c in d["checks"] if c["id"] == "skills.idle")')" \
+  "True:True" "被搜到过一次的冷技能离开冷名单（searched 一列就够），没事件的那个还在"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/aa-idle-cold" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/aa-idle-seen" >/dev/null
 
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
 [[ "$FAIL" -eq 0 ]]
