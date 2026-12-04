@@ -10266,8 +10266,9 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('每行都有名称、会话标题小字与节奏文案',
         info.every(row => row.name && row.session && row.cadence),
         info.map(row => row.name + ' @ ' + row.cadence + ' / ' + row.session).join(' ;; '));
-      add('「下次」排成今天的 HH:mm（不是空白也不是 ISO 串）',
-        info.length === 3 && info.every(row => /^\\d{2}:\\d{2}$/.test(row.next)), info.map(row => row.next).join('/'));
+      // 本页时间口径：今天只给 HH:mm，跨天补 MM-DD（临近午夜时 3600 秒的种子必然跨天）。
+      add('「下次」排成 HH:mm（跨天补 MM-DD，不是空白也不是 ISO 串）',
+        info.length === 3 && info.every(row => /^(\\d{2}-\\d{2} )?\\d{2}:\\d{2}$/.test(row.next)), info.map(row => row.next).join('/'));
       add('状态 chip 两条启用、一条禁用',
         info.filter(row => row.chip === '启用').length === 2 && info.filter(row => row.chip === '禁用').length === 1,
         info.map(row => row.chip).join('/'));
@@ -10276,9 +10277,38 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         !!broken && /mock 流/.test(broken.error), broken ? broken.error.slice(0, 70) : '没有错误行');
       add('只有带 lastError 的那一行出现错误行',
         info.filter(row => row.error).length === 1, 'errorRows=' + info.filter(row => row.error).length);
-      add('「上次 / 次数」两件都有（HH:mm · N 次）',
-        info.every(row => /^\\d{2}:\\d{2} · \\d+ 次$/.test(row.last)), info.map(row => row.last).join(' / '));
+      add('「上次 / 次数」两件都有（HH:mm 或跨天 MM-DD HH:mm · N 次）',
+        info.every(row => /^(\\d{2}-\\d{2} )?\\d{2}:\\d{2} · \\d+ 次$/.test(row.last)), info.map(row => row.last).join(' / '));
       add('空态此刻不该出现', !document.querySelector('[data-schedules-empty]'));
+
+      // 失败筛选（0.96.0）：两个档位 + 实时计数，失败行按钮叫「重试」。
+      const filters = [...document.querySelectorAll('[data-schedules-filter]')];
+      const allButton = document.querySelector('[data-schedules-filter="all"]');
+      const failingButton = document.querySelector('[data-schedules-filter="failing"]');
+      add('筛选条在新建表单与列表之间',
+        filters.length === 2 && !!form && !!document.querySelector('.schedules-panel')
+          && !!(form.compareDocumentPosition(filters[0]) & Node.DOCUMENT_POSITION_FOLLOWING)
+          && !!(filters[0].compareDocumentPosition(document.querySelector('.schedules-panel')) & Node.DOCUMENT_POSITION_FOLLOWING),
+        filters.map(node => clean(node)).join(' / '));
+      add('默认档位是「全部」（aria-pressed）',
+        !!allButton && allButton.getAttribute('aria-pressed') === 'true'
+          && !!failingButton && failingButton.getAttribute('aria-pressed') === 'false',
+        [allButton, failingButton].map(node => node ? node.getAttribute('aria-pressed') : '缺').join('/'));
+      add('「全部 3」与三行任务同数', !!allButton && clean(allButton) === '全部 3', clean(allButton));
+      add('「一直在失败 1」只算 lastError + enabled',
+        !!failingButton && clean(failingButton) === '一直在失败 1', clean(failingButton));
+      const retryRow = rows.find(node => node.getAttribute('data-schedule-row') === 'sched_demo_interview');
+      const okRow = rows.find(node => node.getAttribute('data-schedule-row') === 'sched_demo_digest');
+      add('失败行按钮文案是「重试」，正常行仍是「立即执行」',
+        !!retryRow && clean(retryRow.querySelector('[data-schedule-run]')) === '重试'
+          && !!okRow && clean(okRow.querySelector('[data-schedule-run]')) === '立即执行',
+        [retryRow, okRow].map(node => node ? clean(node.querySelector('[data-schedule-run]')) : '缺').join(' / '));
+      const errNode = retryRow && retryRow.querySelector('[data-schedule-error]');
+      add('失败红字：两行截断 + title 全文 + data-schedule-error',
+        !!errNode && getComputedStyle(errNode).webkitLineClamp === '2'
+          && errNode.getAttribute('title') === (errNode.textContent || '').trim()
+          && /mock 流/.test(errNode.getAttribute('title') || ''),
+        errNode ? 'clamp=' + getComputedStyle(errNode).webkitLineClamp + ' · title=' + String(errNode.getAttribute('title') || '').slice(0, 40) : '缺红字');
       return { checks };
     })()`,
     after: async ({ cdp }) => {
@@ -10480,6 +10510,185 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       })()`, 6000);
       add('确认后该行消失（列表回到 3 条）', gone === 3, 'rows=' + gone);
 
+      // —— 失败筛选与重试（0.96.0）：切档只过滤；档位进 URL；重试同一个接口、不清 lastError。
+      const clickFilter = async selector => {
+        await dismiss();
+        return clickWithScript(cdp, `
+          const button = document.querySelector('${selector}');
+          if (!button) return { missing: '没有 ${selector}' };
+          button.scrollIntoView({ block: 'center' });
+          const rect = button.getBoundingClientRect();
+          const x = Math.round(rect.x + rect.width / 2);
+          const y = Math.round(rect.y + rect.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+            hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      };
+
+      const failFilterClick = await clickFilter('[data-schedules-filter="failing"]');
+      add('真鼠标点「一直在失败」：按钮命中自己', failFilterClick.ok, failFilterClick.ok ? '命中按钮' : failFilterClick.detail);
+      const filtered = await waitFor(`(() => {
+        const rows = [...document.querySelectorAll('[data-schedule-row]')];
+        const button = document.querySelector('[data-schedules-filter="failing"]');
+        if (rows.length !== 1 || !button || button.getAttribute('aria-pressed') !== 'true') return null;
+        return {
+          ids: rows.map(node => node.getAttribute('data-schedule-row')).join(','),
+          search: location.search,
+          text: (button.textContent || '').replace(/\\s+/g, ' ').trim(),
+        };
+      })()`, 5000);
+      add('切到「一直在失败」后只剩失败那一行（data-schedule-row 数量=1）',
+        !!filtered && filtered.ids === 'sched_demo_interview', filtered ? filtered.ids : '5 秒内没过滤出来');
+      add('URL 写进 filter=failing，且 ?demo=1 仍在',
+        !!filtered && /filter=failing/.test(filtered.search) && /demo=1/.test(filtered.search),
+        filtered ? filtered.search : '读不到 location.search');
+      add('筛选条在失败档高亮、计数仍是「一直在失败 1」',
+        !!filtered && filtered.text === '一直在失败 1', filtered ? filtered.text : '缺按钮');
+
+      // 刷新：同一个 URL 重新导航，档位必须还在（读的是地址栏，不是内存状态）。
+      const filteredHref = await evaluate(cdp, '(() => location.href)()');
+      await cdp.send('Page.navigate', { url: filteredHref }).catch(() => {});
+      await waitForDom(cdp);
+      await dismiss();
+      // 整页刷新会把前面注入的 window.confirm 垫片一起冲掉，后面删空流程还要点「删除」，重新装回来。
+      await evaluate(cdp, '(() => { window.confirm = () => true; return true; })()');
+      const persisted = await waitFor(`(() => {
+        const rows = [...document.querySelectorAll('[data-schedule-row]')];
+        const button = document.querySelector('[data-schedules-filter="failing"]');
+        if (rows.length !== 1 || !button || button.getAttribute('aria-pressed') !== 'true') return null;
+        return {
+          id: rows[0].getAttribute('data-schedule-row'),
+          search: location.search,
+          retried: rows[0].getAttribute('data-schedule-retried'),
+        };
+      })()`, 9000);
+      add('刷新后筛选仍在：仍只有失败行、按钮仍高亮',
+        !!persisted && persisted.id === 'sched_demo_interview' && /filter=failing/.test(persisted.search),
+        persisted ? persisted.id + ' · ' + persisted.search : '9 秒内没恢复筛选');
+
+      const beforeRetry = await evaluate(cdp, `(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        if (!row) return null;
+        const button = row.querySelector('[data-schedule-run]');
+        const error = row.querySelector('[data-schedule-error]');
+        return {
+          label: button ? (button.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          error: error ? (error.textContent || '').trim() : '',
+        };
+      })()`);
+      add('刷新后失败行按钮仍是「重试」，红字还在',
+        !!beforeRetry && beforeRetry.label === '重试' && /mock 流/.test(beforeRetry.error),
+        beforeRetry ? beforeRetry.label + ' · ' + beforeRetry.error.slice(0, 40) : '没有失败行');
+
+      await dismiss();
+      const retried = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-run]');
+        if (!button) return { missing: '失败行没有 [data-schedule-run]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点「重试」：按钮命中自己', retried.ok, retried.ok ? '命中按钮' : retried.detail);
+      const retriedState = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        if (!row || row.getAttribute('data-schedule-retried') !== '1') return null;
+        const error = row.querySelector('[data-schedule-error]');
+        const next = row.querySelector('[data-schedule-next]');
+        return {
+          retried: row.getAttribute('data-schedule-retried'),
+          error: error ? (error.textContent || '').trim() : '',
+          errorTitle: error ? String(error.getAttribute('title') || '') : '',
+          next: next ? next.getAttribute('data-schedule-next') : '',
+          toast: [...document.querySelectorAll('.toast')].map(node => (node.textContent || '').replace(/\\s+/g, ' ').trim()).join(' | '),
+        };
+      })()`, 6000);
+      add('重试后该行带 data-schedule-retried="1" 并排入下一轮',
+        !!retriedState && retriedState.retried === '1' && retriedState.next === 'pending',
+        retriedState ? 'retried=' + retriedState.retried + ' · next=' + retriedState.next : '6 秒内没置位');
+      add('toast 写明「已排入下一轮 · 15 秒内重试」',
+        !!retriedState && /「访谈摘要回灌」已排入下一轮 · 15 秒内重试/.test(retriedState.toast),
+        retriedState ? retriedState.toast : '没有 toast');
+      add('重试不清 lastError：红字与 title 全文仍在（证据留给下一轮）',
+        !!retriedState && /mock 流/.test(retriedState.error) && /mock 流/.test(retriedState.errorTitle),
+        retriedState ? retriedState.error.slice(0, 50) : '读不到红字');
+
+      // 切回「全部」：行数必须复原（过滤不是清空），URL 里的档位去掉。
+      const backClick = await clickFilter('[data-schedules-filter="all"]');
+      add('真鼠标点「全部」：按钮命中自己', backClick.ok, backClick.ok ? '命中按钮' : backClick.detail);
+      const restored = await waitFor(`(() => {
+        const rows = [...document.querySelectorAll('[data-schedule-row]')];
+        const button = document.querySelector('[data-schedules-filter="all"]');
+        if (rows.length !== 3 || !button || button.getAttribute('aria-pressed') !== 'true') return null;
+        return { rows: rows.length, search: location.search };
+      })()`, 5000);
+      add('切回「全部」后行数复原为 3', !!restored && restored.rows === 3, restored ? 'rows=' + restored.rows : '5 秒内没复原');
+      add('切回「全部」后 URL 去掉 filter=failing', !!restored && !/filter=failing/.test(restored.search),
+        restored ? restored.search : '读不到 location.search');
+
+      // 停用一条失败任务：计数实时掉到 0（与后端体检同一口径：停用的不算）。
+      await dismiss();
+      await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-toggle]');
+        if (!button) return { missing: '失败行没有 [data-schedule-toggle]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const zeroCount = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const button = document.querySelector('[data-schedules-filter="failing"]');
+        if (!row || !button) return null;
+        const chip = ((row.querySelector('.schedules-chip') || {}).textContent || '').trim();
+        if (chip !== '禁用') return null;
+        return (button.textContent || '').replace(/\\s+/g, ' ').trim();
+      })()`, 6000);
+      add('停用失败任务后「一直在失败」实时变 0（不用刷新）',
+        zeroCount === '一直在失败 0', zeroCount || '6 秒内没变');
+
+      const emptyFailClick = await clickFilter('[data-schedules-filter="failing"]');
+      add('真鼠标点「一直在失败」（此时 0 条）：按钮命中自己', emptyFailClick.ok, emptyFailClick.ok ? '命中按钮' : emptyFailClick.detail);
+      const failEmpty = await waitFor(`(() => {
+        const node = document.querySelector('[data-schedules-empty="failing"]');
+        if (!node) return null;
+        return { kind: node.getAttribute('data-schedules-empty'), text: (node.textContent || '').replace(/\\s+/g, ' ').trim(),
+          rows: document.querySelectorAll('[data-schedule-row]').length, search: location.search,
+          none: !!document.querySelector('[data-schedules-empty="none"]') };
+      })()`, 5000);
+      add('没有失败任务时给「都在正常跑」专属空态（不是「一条都没有」）',
+        !!failEmpty && failEmpty.kind === 'failing' && /都在正常跑/.test(failEmpty.text)
+          && failEmpty.rows === 0 && failEmpty.none === false,
+        failEmpty ? failEmpty.text.slice(0, 50) : '5 秒内没等到空态');
+
+      await clickFilter('[data-schedules-filter="all"]');
+      await waitFor(`(() => document.querySelectorAll('[data-schedule-row]').length === 3)()`, 5000);
+      // 重新启用，失败计数回到 1——后面的删空流程仍从三条种子开始。
+      await dismiss();
+      await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-toggle]');
+        if (!button) return { missing: '失败行没有 [data-schedule-toggle]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const oneCount = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const button = document.querySelector('[data-schedules-filter="failing"]');
+        if (!row || !button) return null;
+        const chip = ((row.querySelector('.schedules-chip') || {}).textContent || '').trim();
+        if (chip !== '启用') return null;
+        return (button.textContent || '').replace(/\\s+/g, ' ').trim();
+      })()`, 6000);
+      add('重新启用后「一直在失败」回到 1', oneCount === '一直在失败 1', oneCount || '6 秒内没变回');
+
       // 空态：把剩下三条种子也删掉（mock 全在页面内存里，删完即空）。
       for (const id of ['sched_demo_interview', 'sched_demo_digest', 'sched_demo_weekly']) {
         await dismiss();
@@ -10505,6 +10714,18 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         empty ? empty.slice(0, 80) : '8 秒内没等到空态');
       add('空态时表格整块收掉',
         await evaluate(cdp, '(() => document.querySelectorAll(\'[data-schedule-row]\').length === 0)()'));
+      const emptySnapshot = await evaluate(cdp, `(() => ({
+        none: !!document.querySelector('[data-schedules-empty="none"]'),
+        failing: !!document.querySelector('[data-schedules-empty="failing"]'),
+        counts: [...document.querySelectorAll('[data-schedules-filter]')]
+          .map(node => (node.textContent || '').replace(/\\s+/g, ' ').trim()),
+      }))()`);
+      add('删空后计数归零（全部 0 / 一直在失败 0）',
+        !!emptySnapshot && emptySnapshot.counts.join('|') === '全部 0|一直在失败 0',
+        emptySnapshot ? emptySnapshot.counts.join(' / ') : '读不到筛选条');
+      add('一条任务都没有时是「none」空态，不是失败筛选空态',
+        !!emptySnapshot && emptySnapshot.none === true && emptySnapshot.failing === false,
+        emptySnapshot ? 'none=' + emptySnapshot.none + ' · failing=' + emptySnapshot.failing : '读不到空态');
       return checks;
     },
   },
@@ -10549,6 +10770,27 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           card.querySelectorAll('.schedules-actions .button').length === 3,
           'buttons=' + card.querySelectorAll('.schedules-actions .button').length);
       }
+      // 失败筛选条在 390 宽下必须一行放下、不溢出；卡片里的红字最多两行。
+      const filters = [...document.querySelectorAll('[data-schedules-filter]')];
+      const bar = document.querySelector('.schedules-filters');
+      const filterRects = filters.map(node => node.getBoundingClientRect());
+      add('窄屏两个筛选按钮都在且不溢出视口',
+        filters.length === 2 && filterRects.every(rect => rect.left >= -1 && rect.right <= window.innerWidth + 2),
+        filterRects.map(rect => Math.round(rect.left) + '→' + Math.round(rect.right)).join(' / '));
+      add('筛选条自身没有横向溢出，两个按钮同一行',
+        !!bar && bar.scrollWidth <= bar.clientWidth + 2
+          && filterRects.length === 2 && Math.abs(filterRects[0].top - filterRects[1].top) <= 2,
+        bar ? 'scroll=' + bar.scrollWidth + '/' + bar.clientWidth + ' · top=' + filterRects.map(rect => Math.round(rect.top)).join('/') : '没有筛选条');
+      const narrowError = cards[0] && cards[0].querySelector('[data-schedule-error]');
+      const errorRect = narrowError ? narrowError.getBoundingClientRect() : null;
+      const errorLine = narrowError ? parseFloat(getComputedStyle(narrowError).lineHeight) || 0 : 0;
+      add('卡片里失败红字可见且最多两行（line-clamp: 2）',
+        !!narrowError && !!errorRect && errorRect.width > 10 && errorRect.height > 0
+          && getComputedStyle(narrowError).webkitLineClamp === '2'
+          && errorRect.height <= errorLine * 2 + 3,
+        narrowError && errorRect
+          ? 'clamp=' + getComputedStyle(narrowError).webkitLineClamp + ' · h=' + Math.round(errorRect.height) + ' · line=' + errorLine
+          : '第一张卡片没有失败红字');
       return { checks };
     })()`,
     after: async ({ cdp }) => {
@@ -10613,7 +10855,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         const hit = document.elementFromPoint(x, y);
         return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
           hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
-      add('窄屏下「立即执行」按钮真的点得到', ran.ok, ran.ok ? '命中按钮' : ran.detail);
+      add('窄屏下「重试」按钮真的点得到（失败行的排期按钮）', ran.ok, ran.ok ? '命中按钮' : ran.detail);
       const pending = await waitFor(`(() => {
         const card = document.querySelector('[data-schedule-row="${target}"]');
         if (!card) return null;

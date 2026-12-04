@@ -2,9 +2,10 @@
  * 定时任务页：一张列表 + 一条新建表单，没有弹窗。
  *
  * 这一页刻意只做「排期」这一件事。`POST /api/session-schedules/{id}/run` 在后端
- * 只把 `nextRunAt` 拉到当下，真正的执行交给服务端 tick——所以按钮叫「立即执行」，
- * 但成功后的文案是「已排入下一轮 · 15 秒内」：说成「已执行」会让用户盯着 `runs`
- * 不动，以为坏了。
+ * 只把 `nextRunAt` 拉到当下，真正的执行交给服务端 tick——所以按钮叫「立即执行」
+ * （上一轮失败的行叫「重试」，接口同一个），但成功后的文案是「已排入下一轮 · 15 秒内」：
+ * 说成「已执行」会让用户盯着 `runs` 不动，以为坏了。重试**不擦** `lastError`：
+ * 错误是上一轮执行的结论，只有服务端下一次真正跑完才能改写它。
  */
 import { CalendarClock, CircleAlert, Play, Plus, Power, RefreshCw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -62,6 +63,20 @@ function errorText(cause: unknown) {
 /** 排期中的行在本地亮 8 秒：「已排入下一轮」是这一页最需要说清的一句话。 */
 const PENDING_MS = 8000;
 
+/**
+ * 筛选档位。`failing` 的口径与后端体检一致：`lastError` 非空**且** `enabled`——
+ * 已停用的任务用户已经关了它，不该继续出现在「一直在失败」里吓人。
+ */
+type ScheduleFilter = 'all' | 'failing';
+
+const isFailing = (item: SessionSchedule) => !!item.lastError && item.enabled;
+
+/** 从地址栏读初始档位：刷新后筛选不能丢，`?demo=1` 这类既有参数也不该被覆盖。 */
+const filterFromLocation = (): ScheduleFilter => {
+  if (typeof window === 'undefined') return 'all';
+  return new URLSearchParams(window.location.search).get('filter') === 'failing' ? 'failing' : 'all';
+};
+
 export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void }) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [items, setItems] = useState<SessionSchedule[]>([]);
@@ -69,6 +84,9 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   const [loadError, setLoadError] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
   const [pending, setPending] = useState<Record<string, true>>({});
+  /** 刚点过「重试」的行：亮 8 秒 + `data-schedule-retried="1"`，等下一次拉列表时清掉。 */
+  const [retried, setRetried] = useState<Record<string, true>>({});
+  const [filter, setFilter] = useState<ScheduleFilter>(filterFromLocation);
   const [busy, setBusy] = useState<Record<string, true>>({});
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState('');
@@ -84,6 +102,13 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   useEffect(() => {
     const registered = timers.current;
     return () => { for (const timer of registered) window.clearTimeout(timer); };
+  }, []);
+
+  /** 浏览器前进/后退时把档位同步回地址栏；「重试」本身只写 replaceState，不产生历史条目。 */
+  useEffect(() => {
+    const sync = () => setFilter(filterFromLocation());
+    window.addEventListener('popstate', sync);
+    return () => window.removeEventListener('popstate', sync);
   }, []);
 
   useEffect(() => {
@@ -116,10 +141,23 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   const scheduleRefresh = useCallback(() => {
     const timer = window.setTimeout(() => {
       setPending({});
+      setRetried({});
       setReloadKey(key => key + 1);
     }, PENDING_MS);
     timers.current.push(timer);
   }, []);
+
+  /**
+   * 切档：只过滤，不清空列表（数据一直在 `items` 里）；档位写进 URL 但不新增历史条目，
+   * `?demo=1` 等既有参数原样保留，刷新后仍是同一档。
+   */
+  const chooseFilter = (next: ScheduleFilter) => {
+    setFilter(next);
+    const url = new URL(window.location.href);
+    if (next === 'failing') url.searchParams.set('filter', 'failing');
+    else url.searchParams.delete('filter');
+    window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+  };
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -142,12 +180,18 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
 
   const run = async (item: SessionSchedule) => {
     if (busy[item.id]) return;
+    // 带 lastError 的行按钮叫「重试」，接口不变——仍然只把 nextRunAt 拉到当下。
+    const retry = !!item.lastError;
     setBusy(current => ({ ...current, [item.id]: true }));
     try {
       const result = await api.runSessionSchedule(item.id);
+      // 重试**不清** lastError：错误是上一轮执行的结论，前端不能替服务端把证据擦掉。
       setItems(current => sortSchedules(current.map(row => row.id === item.id ? result.schedule : row)));
       setPending(current => ({ ...current, [item.id]: true }));
-      notify(`「${item.name}」已排入下一轮 · 15 秒内执行`);
+      if (retry) setRetried(current => ({ ...current, [item.id]: true }));
+      notify(retry
+        ? `「${item.name}」已排入下一轮 · 15 秒内重试`
+        : `「${item.name}」已排入下一轮 · 15 秒内执行`);
       scheduleRefresh();
     } catch (cause) { notify(`排期失败：${errorText(cause)}`); }
     finally { setBusy(current => { const next = { ...current }; delete next[item.id]; return next; }); }
@@ -178,6 +222,10 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   };
 
   const empty = !loading && !loadError && items.length === 0;
+  // 计数全部从 `items` 现算：停用 / 删除 / 重试之后立刻跟着变，不等下一次拉列表。
+  const failingCount = items.filter(isFailing).length;
+  const visible = filter === 'failing' ? items.filter(isFailing) : items;
+  const noFailing = !loading && !loadError && items.length > 0 && filter === 'failing' && failingCount === 0;
 
   return <section className="schedules-page" data-schedules-page>
     <div className="page-inner schedules-inner">
@@ -246,25 +294,51 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
 
       {loading && !items.length && <p className="schedules-loading" role="status">正在读取定时任务…</p>}
 
-      {empty && <div className="schedules-empty" data-schedules-empty>
+      {/* 筛选条在「新建」和列表之间：切档只过滤，不动数据，也不清空表格。 */}
+      {!loadError && <div className="schedules-filters" role="group" aria-label="筛选定时任务">
+        <button
+          type="button"
+          className="schedules-filter"
+          data-schedules-filter="all"
+          aria-pressed={filter === 'all'}
+          onClick={() => chooseFilter('all')}
+        >全部 <b>{items.length}</b></button>
+        <button
+          type="button"
+          className="schedules-filter"
+          data-schedules-filter="failing"
+          aria-pressed={filter === 'failing'}
+          title="上一轮失败、且仍在启用的任务；已停用的不算"
+          onClick={() => chooseFilter('failing')}
+        >一直在失败 <b>{failingCount}</b></button>
+      </div>}
+
+      {empty && <div className="schedules-empty" data-schedules-empty="none">
         <span className="schedules-empty-icon"><CalendarClock size={18} aria-hidden="true"/></span>
         <div><strong>这里还没有节奏</strong><p>{EMPTY_NOTE}</p></div>
       </div>}
 
-      {items.length > 0 && <div className="schedules-panel">
+      {noFailing && <div className="schedules-empty" data-schedules-empty="failing">
+        <span className="schedules-empty-icon"><CalendarClock size={18} aria-hidden="true"/></span>
+        <div><strong>都在正常跑</strong><p>没有「上一轮失败、并且还开着」的任务。切回「全部」看排期。</p></div>
+      </div>}
+
+      {visible.length > 0 && <div className="schedules-panel">
         <div className="schedules-head" aria-hidden="true">
           <span>名称</span><span>节奏</span><span>下次</span><span>上次 / 次数</span><span>状态</span><span className="schedules-head-actions">操作</span>
         </div>
         <ol className="schedules-list">
-          {items.map(item => {
+          {visible.map(item => {
             const isPending = pending[item.id] === true;
             const running = busy[item.id] === true;
+            const retry = !!item.lastError;
             return <li
               className="schedules-row"
               key={item.id}
               data-schedule-card=""
               data-schedule-row={item.id}
               data-enabled={item.enabled ? 'true' : 'false'}
+              data-schedule-retried={retried[item.id] ? '1' : undefined}
             >
               <div className="schedules-cell schedules-cell-name">
                 <strong>{item.name}</strong>
@@ -296,9 +370,13 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                   data-schedule-run=""
                   disabled={running}
                   // 「只是排期」写在 title 里：按钮不提「跑完」，因为这一下确实不会跑完。
-                  title="只置到期：服务端下一轮 tick（15 秒内）才会真正执行"
+                  title={retry
+                    ? '重试只把它排入下一轮：服务端下一轮 tick（15 秒内）才会真正执行，上次的错误留作证据'
+                    : '只置到期：服务端下一轮 tick（15 秒内）才会真正执行'}
                   onClick={() => void run(item)}
-                ><Play size={13} aria-hidden="true"/> 立即执行</button>
+                >{retry
+                  ? <RefreshCw size={13} aria-hidden="true"/>
+                  : <Play size={13} aria-hidden="true"/>} {retry ? '重试' : '立即执行'}</button>
                 <button
                   type="button"
                   className="button secondary schedules-action"
