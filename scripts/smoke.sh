@@ -3285,6 +3285,75 @@ print("%s:%s:%s" % (d["lastError"], d["lastSummary"] == sys.argv[1], d["enabled"
 check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$RES_ID")" \
   "204" "清理结果记录冒烟任务"
 
+# ---- 0.99.0：每跑一轮写一条运行历史（ok / empty / failed）----
+# 历史是「一行一轮」，与任务行上的 lastSummary/lastMessageId（只保留最近一次）不同：
+# 这里要能查到「这一轮跑成了什么」。第一轮成功 → 一条 outcome=ok，且 messageId 与任务行
+# 上的 lastMessageId 是同一条；再排一轮 → count 涨到 2，而不是被覆盖。
+say "定时任务运行历史（每轮一条）"
+HIST_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"运行历史冒烟"}' | json 'd["id"]')
+HIST_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
+  -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$HIST_SID\",\"name\":\"冒烟·每轮留一条\",\"prompt\":\"把今天的进度整理成三条\",\"everySecs\":60}" \
+  | json 'd["id"]')
+python3 - "$DATA_DIR" "$HIST_ID" <<'HISTDUE'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+conn.execute(
+    "UPDATE session_schedules SET next_run_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+    (sys.argv[2],),
+)
+conn.commit()
+HISTDUE
+
+HIST_STATE=""
+for _ in $(seq 1 60); do
+  HIST_STATE=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$HIST_ID")
+  [[ "$(printf '%s' "$HIST_STATE" | json 'str(d["runs"])')" == "1" ]] && break
+  sleep 0.5
+done
+HIST_RUNS=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$HIST_ID/runs")
+check "$(python3 -c 'import json,sys
+sched = json.loads(sys.argv[1])
+runs = json.loads(sys.argv[2])
+item = runs["items"][0]
+print("%s:%s:%s:%s" % (
+    len(runs["items"]), item["outcome"],
+    item["messageId"] == sched["lastMessageId"], item["error"] is None))' \
+  "$HIST_STATE" "$HIST_RUNS")" \
+  "1:ok:True:True" \
+  "GET /session-schedules/{id}/runs：一条 outcome=ok，messageId 就是任务行上的 lastMessageId，不带 error"
+
+# 同一段提示词再跑一轮：历史是追加，不是覆盖。
+python3 - "$DATA_DIR" "$HIST_ID" <<'HISTDUE2'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+conn.execute(
+    "UPDATE session_schedules SET next_run_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+    (sys.argv[2],),
+)
+conn.commit()
+HISTDUE2
+
+for _ in $(seq 1 60); do
+  HIST_STATE=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$HIST_ID")
+  [[ "$(printf '%s' "$HIST_STATE" | json 'str(d["runs"])')" == "2" ]] && break
+  sleep 0.5
+done
+HIST_RUNS2=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$HIST_ID/runs")
+check "$(printf '%s' "$HIST_RUNS2" | json 'str(d["count"] >= 2) + ":" + ",".join(i["outcome"] for i in sorted(d["items"], key=lambda i: i["ranAt"]))')" \
+  "True:ok,ok" "再跑一轮后 count>=2：历史按轮追加，两条都是 ok"
+
+# limit 越界要响亮地错，不 clamp：静默截断会让客户端按没生效的页长算「还有没有下一轮」。
+check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/session-schedules/$HIST_ID/runs?limit=0")" \
+  "400" "limit=0 → 400（limit 必须是 1–200 的整数）"
+check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$HIST_ID")" \
+  "204" "清理运行历史冒烟任务"
+# 删任务连带清历史（表里没有外键，delete_session_schedule 顺手清）：再查是 404，不是空数组——
+# `{count:0,items:[]}` 会被误读成「任务还在，只是最近没跑过」。
+check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/session-schedules/$HIST_ID/runs")" \
+  "404" "删任务后再查运行历史 → 404（不是空数组）"
+
 # ---- 0.96.0：定时任务一直在失败，体检与 CLI 都一眼看见 ----
 # 不真造一次失败（provider 在这一轮里是 mock，造不出 401）：直接改库写 last_error，
 # 这正是「上一次 tick 失败、用户还没修」的状态。另一条健康的任务用来证明 --failing 会过滤。

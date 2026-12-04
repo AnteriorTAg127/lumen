@@ -14,6 +14,8 @@
 //! - **先跑后记**。回合结束才写 `last_run_at` / `next_run_at` / `runs`；成功时一并写
 //!   `last_message_id` / `last_summary`（这一轮到底说了什么），失败只写 `last_error`
 //!   并保留上一次的产出。
+//! - **每轮一条历史**。收尾时按真实结局写一行 `schedule_runs`：`ok` / `empty` /
+//!   `failed`。先写历史、再写聚合结果；写历史失败只 `warn!`，绝不影响这一轮本身。
 //!
 //! 先跑后记的代价写清楚：进程若在回合中途被杀，这一条仍是「到期」状态，下一 tick
 //! （15 秒后）会立刻重跑一次——用户会看到同一个提示词进了两次对话。反过来「先标记
@@ -34,7 +36,9 @@ use chrono::{Duration as ChronoDuration, SecondsFormat};
 use lumen_core::events::ChatEvent;
 use lumen_core::models::Role;
 use lumen_core::{time, Error, Result};
-use lumen_store::{SessionSchedule, SessionSchedulePatch, Store};
+use lumen_store::{
+    NewScheduleRun, ScheduleRunOutcome, SessionSchedule, SessionSchedulePatch, Store,
+};
 use tokio::sync::mpsc;
 
 use crate::{AgentService, TurnRequest};
@@ -178,6 +182,14 @@ impl TurnCapture {
     fn summary(&self) -> Option<String> {
         summarize(&self.assistant_text)
     }
+
+    /// 这一轮到底有没有「话」：只有空白字符的文本按没有处理。
+    ///
+    /// 用来区分 [`ScheduleRunOutcome::Ok`] 与 [`ScheduleRunOutcome::Empty`]：上游只回了
+    /// `tool_call` 就结束、或助手消息是空串时，回合本身是成功的，但任务等于没产出。
+    fn has_text(&self) -> bool {
+        !self.assistant_text.trim().is_empty()
+    }
 }
 
 fn summarize(text: &str) -> Option<String> {
@@ -191,6 +203,22 @@ fn summarize(text: &str) -> Option<String> {
         out.push('…');
     }
     Some(out)
+}
+
+/// 历史里错误串的上限：500 个 `char`（截断时 499 + `…`，含省略号正好 500）。
+///
+/// 上游的错误体可能是整段 HTML（Cloudflare 拦截页、网关的 502 页），原样进库会让
+/// `schedule_runs` 一行就顶掉几十 KB，列表接口和页面都跟着遭殃。500 个字符够看清
+/// 状态码、URL 和第一句原因——排障要的是「哪一类错误」，不是整页原文。
+const ERROR_MAX_CHARS: usize = 500;
+
+/// 把错误串截到 [`ERROR_MAX_CHARS`] 以内；没超长就原样返回。
+fn truncate_error(text: &str) -> String {
+    let mut out: String = text.chars().take(ERROR_MAX_CHARS - 1).collect();
+    if text.chars().count() > ERROR_MAX_CHARS - 1 {
+        out.push('…');
+    }
+    out
 }
 
 /// 边跑回合边把事件流抽干，顺手记下本轮的用户消息与产出。
@@ -314,9 +342,11 @@ pub async fn run_due<H: ScheduleHost + ?Sized>(state: &Arc<H>) -> usize {
 /// 执行一条任务：跑完一轮对话，再把结果写回这一行。
 ///
 /// 顺序（**先跑后记**，见模块注释）：
-/// 1. 读会话；已删除 → 记 `last_error` 并停用，返回错误；
+/// 1. 读会话；已删除 → 写一条 `failed` 历史、记 `last_error` 并停用，返回错误；
 /// 2. 登记回合 → 跑完 `AgentService::run_turn` → 收尾登记；
-/// 3. 成功走 `record_session_schedule_result(id, started_at, next, None, message_id,
+/// 3. 按这一轮的真实结局写一条历史（`ok` / `empty` / `failed`，见
+///    [`ScheduleRunOutcome`]）；**写失败只 `warn!`**，不影响这一轮的成败；
+/// 4. 成功走 `record_session_schedule_result(id, started_at, next, None, message_id,
 ///    summary)`，把「这一轮说了什么」记到任务行上；失败走
 ///    `mark_session_schedule_run(id, started_at, next, Some(err))`，**不清上次的产出**
 ///    （store 侧 `COALESCE` 保留旧值）。拿不到助手消息时 `message_id` / `summary`
@@ -338,6 +368,25 @@ pub async fn run_one<H: ScheduleHost + ?Sized>(
         Err(err) if err.code() == "not_found" => {
             let reason = "会话已删除";
             let next = advance(&started_at, schedule.every_secs)?;
+            // 和收尾处同一个顺序：先历史、后聚合。这一轮也确实算跑过（`runs` 会 +1），
+            // 历史里就该有一条 `failed`，否则「runs=1 但历史为空」对不上账。
+            if let Err(err) = state
+                .store()
+                .record_schedule_run(NewScheduleRun {
+                    schedule_id: &schedule.id,
+                    ran_at: &started_at,
+                    outcome: ScheduleRunOutcome::Failed,
+                    message_id: None,
+                    error: Some(reason),
+                })
+                .await
+            {
+                tracing::warn!(
+                    schedule = %schedule.id,
+                    error = %err,
+                    "写定时任务运行历史失败（不影响停用与记账）"
+                );
+            }
             state
                 .store()
                 .mark_session_schedule_run(&schedule.id, &started_at, &next, Some(reason))
@@ -390,9 +439,55 @@ pub async fn run_one<H: ScheduleHost + ?Sized>(
         }
     }
 
-    // 3) 先跑后记：写回执行结果。
+    // 3) 先写这一轮的历史，再写聚合结果。
+    //
+    //    顺序是有意的：聚合写入（`record_session_schedule_result` / `mark_session_schedule_run`）
+    //    只保留「最近一次」的状态，一旦它失败，这一轮就从任务行上消失了。历史先落库，
+    //    排障时至少还能看到「这一轮确实跑过、结局是什么」。
     let next = advance(&time::now_iso(), schedule.every_secs)?;
     let error_text = result.as_ref().err().map(ToString::to_string);
+
+    // 三种结局按「回合成功没有 + 有没有产出文本」判定，与 `TurnCapture` 的字段一一对应：
+    // - 成功且有 assistant 文本 → `Ok`，带那条消息的 id（前端要能直链过去）；
+    // - 成功但只有 `tool_call` / 空文本 → `Empty`，`message_id` 传 `None`；
+    // - 回合失败 → `Failed`，错误串截到 500 字符再进库。
+    //
+    // `Empty` 不并进 `Ok`：前者是「任务在当前提示词下产不出话」（模型只肯调工具、
+    // 或者回了个空串），后者是「正常跑完并说了点什么」。并成一种，用户在历史里就分不清
+    // 「一切正常」和「该改写提示词了」。
+    let outcome = match (result.is_ok(), capture.has_text()) {
+        (true, true) => ScheduleRunOutcome::Ok,
+        (true, false) => ScheduleRunOutcome::Empty,
+        (false, _) => ScheduleRunOutcome::Failed,
+    };
+    let history_message_id = match outcome {
+        ScheduleRunOutcome::Ok => capture.assistant_message_id.as_deref(),
+        _ => None,
+    };
+    let history_error = error_text.as_deref().map(truncate_error);
+    // 写历史**不能影响主流程**：历史是旁证，回合本身的结果才是这一轮的成败。这里
+    // 无论 `record_schedule_run` 出什么问题都只 `warn!`，绝不把「记录失败」上升成
+    // 「任务失败」——否则一次库抖动就会让用户以为提示词挂了。
+    if let Err(err) = state
+        .store()
+        .record_schedule_run(NewScheduleRun {
+            schedule_id: &schedule.id,
+            ran_at: &started_at,
+            outcome,
+            message_id: history_message_id,
+            error: history_error.as_deref(),
+        })
+        .await
+    {
+        tracing::warn!(
+            schedule = %schedule.id,
+            session = %schedule.session_id,
+            error = %err,
+            "写定时任务运行历史失败（不影响这一轮的结果）"
+        );
+    }
+
+    // 4) 再写聚合结果。
     let written = match error_text.as_deref() {
         // 失败：只记错误，**不动**上一次的产出。`COALESCE` 会让 `last_message_id` /
         // `last_summary` 保持原值——「上次跑出来什么 + 这次为什么失败」比「只有错误」有用。

@@ -11,7 +11,7 @@ use lumen_agent::scheduler::{self, ScheduleHost};
 use lumen_agent::AgentService;
 use lumen_core::models::{AppSettings, ModelSpec, Persona, Provider, ProviderKind, Role, Session};
 use lumen_core::time;
-use lumen_store::{NewSessionSchedule, Store};
+use lumen_store::{NewSessionSchedule, ScheduleRunOutcome, Store};
 use lumen_tools::ToolRegistry;
 
 /// 测试用宿主：把 `AppState` 里调度器真正用到的那几件事手搓一遍。
@@ -501,4 +501,121 @@ async fn long_reply_is_truncated_to_200_chars() {
         raw.chars().take(200).collect::<String>(),
         "前 200 字符要原样保留"
     );
+}
+
+#[tokio::test]
+async fn successful_run_records_ok_history() {
+    let (host, session) = host("历史：成功一轮").await;
+    let id = add_schedule(&host, &session, "留一条 ok").await;
+    host.store
+        .mark_session_schedule_due(&id)
+        .await
+        .expect("拉到到期");
+
+    assert_eq!(scheduler::run_due(&host).await, 1, "应当跑成功一轮");
+
+    // `list_schedule_runs(id, 10)`：一行一轮，最新在前。
+    let runs = host
+        .store
+        .list_schedule_runs(&id, 10)
+        .await
+        .expect("运行历史");
+    assert_eq!(runs.len(), 1, "跑一轮只该有一条历史：{runs:#?}");
+    let run = &runs[0];
+    assert_eq!(run.schedule_id, id, "历史要挂在触发它的那条任务上");
+    assert_eq!(run.outcome, ScheduleRunOutcome::Ok, "成功一轮的结局是 ok");
+
+    let messages = host.store.all_messages(&session.id).await.expect("消息");
+    let last_assistant = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+        .expect("成功一轮要落一条 assistant");
+    assert_eq!(
+        run.message_id.as_deref(),
+        Some(last_assistant.id.as_str()),
+        "ok 必须带产出消息的 id（页面上要能直链过去）：{messages:#?}"
+    );
+    assert_eq!(run.error, None, "ok 没有错误");
+}
+
+#[tokio::test]
+async fn failed_run_records_failed_history_with_error() {
+    let (host, session) = host("历史：失败一轮").await;
+    // 指向一个必然连不上的本地端口：请求立即失败，重试两次后整轮报错。
+    // 非 auto 路由没有 fallback，链上只有主候选，不会回落到 Mock。
+    host.store
+        .upsert_provider(provider(
+            "prov_dead",
+            "连不上的提供商",
+            ProviderKind::OpenAi,
+            "http://127.0.0.1:1/v1",
+        ))
+        .await
+        .expect("provider");
+    let mut broken = host.store.get_session(&session.id).await.expect("会话");
+    broken.provider_id = Some("prov_dead".into());
+    host.store.update_session(broken).await.expect("改会话");
+
+    let id = add_schedule(&host, &session, "留一条 failed").await;
+    host.store
+        .mark_session_schedule_due(&id)
+        .await
+        .expect("拉到到期");
+
+    assert_eq!(scheduler::run_due(&host).await, 0, "回合失败不算成功执行");
+
+    let runs = host
+        .store
+        .list_schedule_runs(&id, 10)
+        .await
+        .expect("运行历史");
+    assert_eq!(runs.len(), 1, "失败也要留一条历史：{runs:#?}");
+    let run = &runs[0];
+    assert_eq!(run.outcome, ScheduleRunOutcome::Failed, "回合失败 → failed");
+    assert!(
+        run.error.as_deref().is_some_and(|e| !e.is_empty()),
+        "failed 必须带错误原因，实际: {:?}",
+        run.error
+    );
+    let chars = run.error.as_deref().unwrap_or_default().chars().count();
+    assert!(
+        chars <= 500,
+        "错误串进库前截到 500 字符（上游错误体可能是整段 HTML），实际 {chars}"
+    );
+    assert_eq!(run.message_id, None, "失败的一轮没有产出消息");
+}
+
+#[tokio::test]
+async fn history_does_not_break_the_turn() {
+    let (host, session) = host("历史不挡主流程").await;
+    let id = add_schedule(&host, &session, "两者都要写成功").await;
+    host.store
+        .mark_session_schedule_due(&id)
+        .await
+        .expect("拉到到期");
+
+    assert_eq!(scheduler::run_due(&host).await, 1, "历史写入不该挡住这一轮");
+
+    // 「历史写失败只 warn」是刻意的，但那条路径在公开 API 上造不出来：
+    // `record_schedule_run` 与聚合写共用同一个 `Store`，要让它单独失败得先把库弄坏，
+    // 那时聚合写也会跟着失败，断言的就不再是「历史失败不影响回合」了。所以这里钉的是
+    // 正常态——**历史写成功 + 聚合结果也写成功**两者同时成立。只要调度器仍然先历史、
+    // 后聚合，且历史失败只 `warn!`（不向上返回错误），任何一轮成功都该是这个形状。
+    let runs = host
+        .store
+        .list_schedule_runs(&id, 10)
+        .await
+        .expect("运行历史");
+    assert_eq!(runs.len(), 1, "历史写成功");
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Ok);
+
+    let schedule = host.store.get_session_schedule(&id).await.expect("任务");
+    assert_eq!(schedule.runs, 1, "聚合结果也写成功");
+    assert_eq!(
+        schedule.last_message_id.as_deref(),
+        runs[0].message_id.as_deref(),
+        "聚合的 last_message_id 与历史里的 message_id 指向同一条消息"
+    );
+    assert_eq!(schedule.last_error, None);
 }
