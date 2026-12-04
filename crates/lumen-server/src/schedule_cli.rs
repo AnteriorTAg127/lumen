@@ -215,10 +215,18 @@ fn human_line(schedule: &SessionSchedule) -> String {
     } else {
         "disabled"
     };
-    format!(
+    let head = format!(
         "{}  {}  {}  {}  下次 {}",
         schedule.id, schedule.name, cadence, state, schedule.next_run_at
-    )
+    );
+    // 有结果就多给一行：`lumen schedule list` 是「现在到底在跑什么」的入口，
+    // 只报下次时间等于让人再去开页面看它上次说了什么。
+    match schedule.last_summary.as_deref() {
+        Some(summary) if !summary.is_empty() => {
+            format!("{head}\n    最近：{summary}")
+        }
+        _ => head,
+    }
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> lumen_core::Result<()> {
@@ -245,6 +253,8 @@ mod tests {
             last_run_at: None,
             next_run_at: "2026-12-05T01:00:00.000Z".into(),
             last_error: None,
+            last_message_id: None,
+            last_summary: None,
             runs: 0,
             created_at: "2026-12-04T01:00:00.000Z".into(),
             updated_at: "2026-12-04T01:00:00.000Z".into(),
@@ -257,6 +267,26 @@ mod tests {
             human_line(&sample(600, true)),
             "sched_0123456789abcdef0123456789abcdef  早上总结  每 10 分钟  enabled  下次 2026-12-05T01:00:00.000Z"
         );
+    }
+
+    #[test]
+    fn last_summary_gets_its_own_indented_line() {
+        let mut schedule = sample(600, true);
+        schedule.last_summary = Some("昨天合并了 12 个提交，其中 2 个动了迁移。".into());
+        let line = human_line(&schedule);
+        let mut lines = line.lines();
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .starts_with("sched_0123456789abcdef0123456789abcdef"),
+            "{line}"
+        );
+        assert_eq!(
+            lines.next(),
+            Some("    最近：昨天合并了 12 个提交，其中 2 个动了迁移。")
+        );
+        assert_eq!(lines.next(), None, "只应多出一行");
     }
 
     #[test]
