@@ -4255,6 +4255,74 @@ export interface NetworkProbe {
 }
 ```
 
+## 会话定时任务（Session Schedules）
+
+让某个会话按固定间隔自动跑一段提示词（「每 10 分钟看一眼构建队列」）。存的是**秒数**不是
+cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」，而这批任务的间隔是刻意的
+「每隔多久看一眼」，秒数一列就能答完。路由实现见
+`crates/lumen-api/src/routes/schedules.rs`，规则（校验、`nextRunAt` 算法、到期挑选）全在
+`lumen-store/src/session_schedules.rs`，CLI `lumen schedule` 走同一套，所以同一句话在三个
+入口逐字一致。
+
+**挂 `/api/session-schedules` 而不是 `/api/schedules`**：后者已被 0.94.0 的编排计划占用
+（`teams.rs` 的 GET/POST/PATCH，语义是「到点跑 workflow」，要 `rootSessionId` + `workflowId`
++ `cron`）。axum 的 matchit 不允许同一路径同一方法挂两个 handler，会直接 panic，所以两条
+资源必须分开；表名 `session_schedules` 与路径同名。
+
+| 方法和路径 | 用途 | 请求 / 查询 | 成功 | 业务错误 |
+| --- | --- | --- | --- | --- |
+| `GET /api/session-schedules` | 列出定时任务 | `?session=<会话 id>`（空串 = 不过滤） | `{items: Schedule[], count}` | — |
+| `POST /api/session-schedules` | 新建 | `{sessionId, name, prompt, everySecs, enabled?}` | 201 `Schedule` | 400 `bad_request`：`everySecs` 越界 / `name` 空 / `prompt` 空或过长；404 `not_found`：`sessionId` 不存在 |
+| `GET /api/session-schedules/{id}` | 单条 | — | `Schedule` | 404 `not_found` |
+| `PATCH /api/session-schedules/{id}` | 局部更新（只传要改的字段） | `{name?, prompt?, everySecs?, enabled?}` | `Schedule` | 400 `bad_request`；404 `not_found` |
+| `DELETE /api/session-schedules/{id}` | 删除 | — | **204**（无响应体） | 404 `not_found` |
+| `POST /api/session-schedules/{id}/run` | **只置到期**，不同步执行 | — | `{due: true, schedule}` | 400 `bad_request`：任务已禁用；404 `not_found` |
+
+`Schedule`（`SchedulePatch` 是同一形状去掉 `id` / `sessionId` / 时间戳，全部可选）：
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+| --- | --- | --- | --- | --- |
+| `id` | string | — | — | `sched_` + 32 hex |
+| `sessionId` | string | POST 是 | — | 归属会话；建任务时会话必须存在 |
+| `name` | string | POST 是 | — | 去首尾空白后 1..=80 字符；空 → `name 不能为空` |
+| `prompt` | string | POST 是 | — | 去首尾空白后 1..=8000 字符；空 → `prompt 不能为空` |
+| `everySecs` | 整数 | POST 是 | — | **60..=2592000**（1 分钟 .. 30 天），越界 400 `everySecs 必须在 60 到 2592000 之间（秒）`，不裁剪 |
+| `enabled` | boolean | 否 | `true` | 禁用中的任务不会被领走，也不能手动置到期 |
+| `nextRunAt` | string | — | `now + everySecs` | RFC3339 毫秒；只在「改 `everySecs`」或「`enabled` false→true」时从 now 重算 |
+| `lastRunAt` | string \| null | — | null | 最近一次**真正执行**的时刻 |
+| `lastError` | string \| null | — | null | 最近一轮的失败摘要；成功一轮清回 null |
+| `runs` | 整数 | — | 0 | 真正跑过的轮数；`/run` **不增** |
+| `createdAt` / `updatedAt` | string | — | — | RFC3339 毫秒 |
+
+三条时间表规则（都是「用户以为的默认」而不是实现方便）：
+
+1. **创建不立刻跑**。`nextRunAt = now + everySecs`。若创建即到期，「每分钟」的配方会在保存
+   瞬间凭空打一发，用户会当成 bug；
+2. **改字不重置节奏**。只改 `name` / `prompt` 时 `nextRunAt` 原样不动——否则改个错字就把
+   下一次触发推后一整个周期；
+3. **禁用保留截止时刻，重新启用才从 now 重算**。禁用期间「欠下」的轮次不会补跑（补跑
+   一串只会把队列灌满），重新启用等于「从现在开始，隔 `everySecs` 再来」。
+
+`/run` 的语义值得单说：它**不执行**，只把 `nextRunAt` 拉到 `now` 并回 `{due: true}`，
+`runs` / `lastRunAt` 都不动。真正那一轮由服务端调度器的下一次 tick（≤30 秒）领走。理由有
+两条：一轮对话几十秒到几分钟，塞进 HTTP 请求必然撞超时，重试还会把同一件事做两遍；更重要的是
+「手动触发」若自己跑执行逻辑，就和定时触发成了两条代码路径，早晚在 `runs` 怎么涨、
+`lastError` 谁写上分叉。CLI 的 `lumen schedule run <id>` 与它同语义。
+
+错误文案（store 一处产出，HTTP 的 `error` 与 CLI 的 `✗ …` 都是这一句）：
+
+| 触发条件 | `code` | `error` |
+| --- | --- | --- |
+| `everySecs` 不在 60..=2592000 | `bad_request` | `everySecs 必须在 60 到 2592000 之间（秒）` |
+| `name` 去空白后为空 | `bad_request` | `name 不能为空` |
+| `name` 超 80 字符 | `bad_request` | `name 最多 80 个字符（当前 N 个）` |
+| `prompt` 去空白后为空 | `bad_request` | `prompt 不能为空` |
+| `prompt` 超 8000 字符 | `bad_request` | `prompt 最多 8000 个字符（当前 N 个）` |
+| `sessionId` 为空 | `bad_request` | `sessionId 不能为空` |
+| `sessionId` 指向的会话不存在 | `not_found` | `会话 <id> 不存在` |
+| `id` 不存在（GET/PATCH/DELETE/run） | `not_found` | `定时任务 <id> 不存在` |
+| 对禁用任务 `POST …/run` | `bad_request` | `定时任务「<name>」已禁用，先启用再手动触发` |
+
 ## 技能库（Skills）
 
 技能是**磁盘上的提示词流程**，不是数据库记录：`<data_dir>/skills/<name>/SKILL.md`。
