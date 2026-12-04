@@ -98,3 +98,32 @@
 是否还贴着底、`unread` 记脱离后新增的助手内容条数；`pin()` / `unpin()` 只翻转状态（离底 48 px
 以内不算脱离），`stickToBottom()` 是唯一写 `scrollTop` 的入口，`scheduleStick` 保证一帧最多粘一次。
 用户往上翻之后新内容不抢滚动，输入框上方出现「回到底部 · N 条」，点它才回落并清零 `unread`。
+
+## 5. 从别处跳进某条消息（0.98.0）
+
+定时任务把结论落回会话之后，「到对话里看这条」要能把人直接放到那条消息上；同一套能力也让
+任何外部链接可以用 `?message=<id>` 精确指一条消息，而不是只把人丢进会话底部。
+
+- 只在会话消息加载完之后试一次（`!chat.loading && chat.messages.length > 0`），同一条 id 只试
+  一次（`ChatPage.tsx` 的 `anchoredId` ref），所以流式刷新不会把视口反复拽回去；
+- 命中就调现成的 `jump(seq)`：滚到视口中央、加 `message-jump-flash` 高亮 2 秒；额外给命中元素
+  打上 `data-message-anchor="1"`（同一个 2 秒后撤掉），给 e2e 一个可直接断言的标记；
+- 随后 `new URL(location.href)` + `searchParams.delete('message')` 再 `replaceState`：`session` /
+  `demo` 等其它参数原样保留，刷新不会重复定位；
+- 找不到这条 id 就什么都不做：不 toast、不报错、**地址栏一个字都不改**（`replaceState` 只在
+  `chat.messages.find(...)` 命中之后才执行）。会话可能已折叠、消息可能已被删，没有可跳的目标
+  就不该假装处理过；
+- 定时任务写进会话的 user 消息在 `meta` 上带 `{ scheduleId, scheduleName }`，聊天记录在头部行渲
+  `span.message-schedule[data-message-schedule]`：文案「定时任务 · <名字>」，名字缺省退回
+  `scheduleId` 前 8 位，`title` 写「由定时任务「<名字>」触发，不是人打的」；只对 user 消息显示，
+  assistant 的回复是它引出的，不重复标注；
+- 视觉克制：10px、`--dim`、单行省略；≤720px 时上限收到 9em，宁可出省略号也不撑破头部行；
+- `/schedules` 的「到对话里看这条」在有 `lastMessageId` 时带上 `&message=`（title「跳到那条消息」），
+  没有就只回会话（title「跳到该会话」）；
+- `?demo=1` 也能看：mock 把 research 会话那条 user 消息钉成 `msg_demo_schedule_digest` 并挂上
+  `sched_demo_digest / 早报`，assistant 那条对上 `sched_demo_interview.lastMessageId`，所以定位和
+  「到对话里看这条」在演示数据里都能真跳到东西。
+
+验收：`scripts/e2e-web.mjs` 的 `chat-message-anchor` 组（10 条：定位 / 视口 / 高亮 / 摘参数 /
+徽标文案与 title / 只挂 user / 二次打开仍定位 / 390 宽不撑破 / 不存在的 id 不改地址栏 / 末次定位留截图），
+外加 `schedules` 组里「href 同时带 session 与 message」一条。
