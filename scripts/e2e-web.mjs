@@ -686,6 +686,61 @@ async function seedFocusSkill(base) {
   }
 }
 
+/**
+ * 0.93.0「加进会话白名单」组的播种：一颗冷技能 + 一条**别的**技能 + 两个会话。
+ *
+ * 为什么要两把技能：`PATCH /api/sessions/{id}` 收的是**整数组**，直接传 `[name]` 会把
+ * 人既有的白名单全删掉。所以「甲」会话先放 `keep`，点完必须看到 `[keep, name]`——
+ * 这是这版最容易出的错，也是这组存在的理由。
+ *
+ * 为什么「乙」会话一开始就含它：浮层要给「已在白名单」的灰行，那颗按钮 disabled，
+ * 不点也不该消失（点下去什么都没变，比灰着更让人以为坏了）。
+ */
+const WHITELIST_SKILL_NAME = 'e2e-whitelist-cold';
+const WHITELIST_KEEP_NAME = 'e2e-whitelist-keep';
+
+async function seedWhitelistSkill(base) {
+  const json = { 'content-type': 'application/json' };
+  const put = (name, description) => fetch(`${base}/api/skills/${encodeURIComponent(name)}`, {
+    method: 'PUT', headers: json,
+    body: JSON.stringify({ description, body: `## ${name}\n播种：只给「加进会话白名单」那组用。`, enabled: true }),
+  });
+  const makeSession = async (title, skills) => {
+    const created = await (await fetch(`${base}/api/sessions`, { method: 'POST', headers: json, body: JSON.stringify({ title }) })).json();
+    if (skills && skills.length) {
+      await fetch(`${base}/api/sessions/${created.id}`, { method: 'PATCH', headers: json, body: JSON.stringify({ skills }) });
+    }
+    return created;
+  };
+  try {
+    await put(WHITELIST_SKILL_NAME, 'e2e 播种：还没被任何人用过');
+    await put(WHITELIST_KEEP_NAME, 'e2e 播种：白名单里本来就有的那一条');
+    const stamp = Date.now().toString(36).slice(-5);
+    const openTitle = `e2e 白名单 甲 ${stamp}`;
+    const hasTitle = `e2e 白名单 乙 ${stamp}`;
+    const open = await makeSession(openTitle, [WHITELIST_KEEP_NAME]);
+    const has = await makeSession(hasTitle, [WHITELIST_SKILL_NAME]);
+    return {
+      base, name: WHITELIST_SKILL_NAME, keep: WHITELIST_KEEP_NAME,
+      openId: open.id, hasId: has.id, titles: { open: openTitle, has: hasTitle },
+      ok: Boolean(open.id && has.id), detail: `甲=${open.id} 乙=${has.id}`,
+    };
+  } catch (error) {
+    return { base, name: WHITELIST_SKILL_NAME, keep: WHITELIST_KEEP_NAME, ok: false, detail: `播种失败：${error.message}` };
+  }
+}
+
+/** 收尾：删两个会话与两颗技能（404 不算错）。 */
+async function cleanWhitelistSkill(seed) {
+  if (!seed || !seed.base) return;
+  for (const id of [seed.openId, seed.hasId]) {
+    if (id) await fetch(`${seed.base}/api/sessions/${id}`, { method: 'DELETE' }).catch(() => null);
+  }
+  for (const name of [seed.name, seed.keep]) {
+    if (name) await fetch(`${seed.base}/api/skills/${encodeURIComponent(name)}`, { method: 'DELETE' }).catch(() => null);
+  }
+}
+
 /** 收尾：删掉播种技能（404 不算错，别的组可能已经收过）。 */
 async function cleanFocusSkill(seed) {
   if (!seed || !seed.base || !seed.name) return;
@@ -3970,6 +4025,89 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     },
   },
   {
+    key: 'skills-whitelist-add',
+    before: async ({ base }) => seedWhitelistSkill(base),
+    path: '/skills?idleOnly=1',
+    title: '技能页·把冷技能加进会话白名单',
+    timeout: 25000,
+    expression: `(async () => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const waitFor = async (fn, timeout = 10000) => {
+        const until = Date.now() + timeout;
+        while (Date.now() < until) { const value = fn(); if (value) return value; await new Promise(r => setTimeout(r, 120)); }
+        return null;
+      };
+      const NAME = "e2e-whitelist-cold";
+      const entry = document.querySelector('[data-skill-whitelist-add="' + NAME + '"]');
+      add('冷技能那行有「加进会话…」这颗按钮', !!entry, entry ? 'tag=' + entry.tagName : '没有 data-skill-whitelist-add');
+      add('它是 <button>，不是伪装成按钮的链接', !!entry && entry.tagName === 'BUTTON', entry ? entry.tagName : '');
+      add('按钮的可访问名字带技能名与「白名单」',
+        !!entry && String(entry.getAttribute('aria-label') || '').includes(NAME)
+          && String(entry.getAttribute('aria-label') || '').includes('白名单'),
+        entry ? JSON.stringify(entry.getAttribute('aria-label')) : '');
+      if (entry) entry.click();
+      const dialog = await waitFor(() => document.querySelector('[data-skill-whitelist="' + NAME + '"]'));
+      add('点开后有浮层（data-skill-whitelist = 技能名）', !!dialog, dialog ? 'ok' : '没有浮层');
+      add('浮层是 role="dialog" + aria-modal="true"',
+        !!dialog && dialog.getAttribute('role') === 'dialog' && dialog.getAttribute('aria-modal') === 'true',
+        dialog ? 'role=' + dialog.getAttribute('role') + ' · aria-modal=' + dialog.getAttribute('aria-modal') : '');
+      add('标题写着这个技能名', !!dialog && clean(dialog.querySelector('.skill-whitelist-lead')).includes(NAME),
+        dialog ? clean(dialog.querySelector('.skill-whitelist-lead')) : '');
+      const note = dialog ? dialog.querySelector('.skill-whitelist-note') : null;
+      add('说明里写了「空白等于不限」——白名单是收窄，不是追加权限', !!note && clean(note).includes('不限'), note ? clean(note) : '');
+      add('说明里写了「显式收窄」', !!note && clean(note).includes('收窄'), note ? clean(note) : '');
+      const rows = await waitFor(() => {
+        const list = dialog ? Array.from(dialog.querySelectorAll('[data-skill-whitelist-session]')) : [];
+        return list.length >= 2 ? list : null;
+      }) || [];
+      add('会话清单非空（两个播种会话都在）', rows.length >= 2, rows.length + ' 行');
+      const hasRow = rows.find(row => row.getAttribute('data-skill-whitelist-has') === '1');
+      const openRow = rows.find(row => row.getAttribute('data-skill-whitelist-has') !== '1');
+      add('已含该技能的会话那行标了「已在白名单」', !!hasRow && clean(hasRow).includes('已在白名单'), hasRow ? clean(hasRow) : '没有那一行');
+      add('「已在白名单」那行是 disabled（点了也不会有变化）', !!hasRow && hasRow.disabled === true, hasRow ? 'disabled=' + hasRow.disabled : '');
+      add('另一行可点（不是全灰）', !!openRow && openRow.disabled === false, openRow ? 'disabled=' + openRow.disabled : '没有可点的那一行');
+      const title = openRow ? clean(openRow.querySelector('.skill-whitelist-title')) : '';
+      if (openRow) openRow.click();
+      const toast = await waitFor(() => {
+        const node = document.querySelector('.skills-toast');
+        return node && clean(node).includes('已加进') ? node : null;
+      });
+      add('点完有 toast 说「已加进「<会话标题>」」', !!toast && clean(toast).includes('已加进') && clean(toast).includes(title),
+        toast ? clean(toast) : '没有成功提示（title=' + title + '）');
+      add('toast 说明了「下一轮对话就会出现在提示词里」', !!toast && clean(toast).includes('下一轮'), toast ? clean(toast) : '');
+      add('成功后浮层自己收起', !document.querySelector('[data-skill-whitelist]'),
+        document.querySelector('[data-skill-whitelist]') ? '还开着' : '已收起');
+      return { checks };
+    })()`,
+    after: async ({ cdp, behaviorError, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      add('页面没有未捕获异常', !behaviorError, behaviorError ? String(behaviorError).slice(0, 200) : '');
+      if (!seed || !seed.ok) {
+        add('播种成功', false, (seed && seed.detail) || '没有 seed');
+        await cleanWhitelistSkill(seed);
+        return checks;
+      }
+      try {
+        const sessions = await (await fetch(`${seed.base}/api/sessions`)).json();
+        const open = sessions.find(item => item.id === seed.openId);
+        const has = sessions.find(item => item.id === seed.hasId);
+        const openSkills = (open && open.meta && Array.isArray(open.meta.skills)) ? open.meta.skills : [];
+        const hasSkills = (has && has.meta && Array.isArray(has.meta.skills)) ? has.meta.skills : [];
+        add('回读：甲会话的白名单里多了这颗技能', openSkills.includes(seed.name), JSON.stringify(openSkills));
+        add('回读：甲会话原有的那条**没被顶掉**（PATCH 是整数组替换，必须是并集）', openSkills.includes(seed.keep), JSON.stringify(openSkills));
+        add('回读：乙会话没有被改动（仍是它原来那份）', hasSkills.length === 1 && hasSkills[0] === seed.name, JSON.stringify(hasSkills));
+      } catch (error) {
+        add('回读会话失败', false, error.message);
+      }
+      await cleanWhitelistSkill(seed);
+      return checks;
+    },
+  },
+
+  {
     // 技能复盘条（桌面）：页头下方那条「最近 N 天：M 个技能被挑中却没读过」。
     //
     // 数据从哪来：这组不另造回合，也没有可复用的「POST 一条消息 + 等 SSE」helper
@@ -6025,6 +6163,434 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
             + ' · 数字输入 ' + numbers.length + ' 个，可编辑 ' + numbers.filter(row => !row.disabled).length + ' 个'
             + ' · 视口=' + (audit ? audit.innerWidth + '×' + audit.innerHeight : '—')
           : '没有读到 .kb-embed-grid 里的控件');
+      return checks;
+    },
+  },
+  {
+    // /cost · 390×844 窄屏（known-gaps.md:64 那条「其余页面只按桌面宽度断言」的缺口之一）。
+    // 两块栅格在 620px 断点塌成单列（web/src/pages/cost/cost.css:71-74），
+    // 所以这里只量几何：卡片右边界、相邻卡片是否真的上下排、tab 与会话选择框还点不点得到。
+    // 结构全走类名（都逐条对过源码）：
+    //   .cost-page / .page-inner.cost-stack / header.cost-hero → CostPage.tsx:23-24（会话 select 在 :25）
+    //   .settings-tabs.cost-tabs + [role=tabpanel]             → cost/common.tsx:33-35
+    //   .cost-metrics（section[aria-label=回合统计]）> 3× .cost-card → cost/Overview.tsx:51-55
+    //   .cost-detail-grid > 2× section.page-card.cost-card    → cost/Overview.tsx:58-64
+    //   预算面板的 3 个 form.page-card.cost-card.cost-form → cost/Budgets.tsx:47
+    // 点 tab 的交互放在 after：pollChecks 会反复求值 expression，表达式里点一下「预算」就把概览面板卸了，
+    // 下一轮自己就量不到 .cost-detail-grid —— 那是把自己弄红的写法。
+    key: 'cost-narrow',
+    path: '/cost',
+    title: '成本与可靠性页 · 窄屏（390×844）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const box = node => node ? node.getBoundingClientRect() : null;
+      const size = node => { const rect = box(node); return rect ? Math.round(rect.left) + ',' + Math.round(rect.top) + ' ' + Math.round(rect.width) + '×' + Math.round(rect.height) : '无'; };
+      const fitsRight = node => { const rect = box(node); return !!rect && rect.width > 0 && rect.height > 0 && rect.right <= window.innerWidth + 2; };
+      const hero = document.querySelector('.cost-page .page-inner.cost-stack > .cost-hero');
+      add('成本页骨架存在、视口确实被压到 390（.cost-page / .page-inner.cost-stack / .cost-hero）',
+        !!document.querySelector('.cost-page') && !!document.querySelector('.cost-page > .page-inner.cost-stack')
+          && !!hero && window.innerWidth <= 420,
+        'page=' + (document.querySelector('.cost-page') ? '有' : '无')
+          + ' · inner=' + (document.querySelector('.page-inner.cost-stack') ? '有' : '无')
+          + ' · hero=' + size(hero) + ' · innerWidth=' + window.innerWidth);
+      const doc = document.documentElement;
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        doc.scrollWidth <= window.innerWidth + 2,
+        'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      const metrics = document.querySelector('.cost-metrics');
+      const cards = [...(metrics ? metrics.querySelectorAll('.cost-card') : [])];
+      add('「回合统计」卡片区渲染、三张指标卡都在、整块右边界不越界（.cost-metrics > .cost-card）',
+        cards.length === 3 && fitsRight(metrics),
+        'cards=' + cards.length + ' · metrics=' + size(metrics)
+          + ' · 首卡=' + size(cards[0]) + ' · 视口宽=' + window.innerWidth);
+      const first = box(cards[0]);
+      const second = box(cards[1]);
+      const detailCards = [...document.querySelectorAll('.cost-detail-grid > .page-card')];
+      const upper = box(detailCards[0]);
+      const lower = box(detailCards[1]);
+      add('窄屏下栅格塌成一列：三张指标卡逐张下移、「按模型汇总 / 慢 Trace」两块也纵向堆叠',
+        !!first && !!second && second.top >= first.bottom - 2
+          && detailCards.length === 2 && !!upper && !!lower && lower.top >= upper.bottom - 2
+          && fitsRight(detailCards[0]) && fitsRight(detailCards[1]),
+        '卡片1 bottom=' + (first ? Math.round(first.bottom) : '—') + ' · 卡片2 top=' + (second ? Math.round(second.top) : '—')
+          + ' · 明细块=' + detailCards.length
+          + ' · 明细1 bottom=' + (upper ? Math.round(upper.bottom) : '—') + ' · 明细2 top=' + (lower ? Math.round(lower.top) : '—')
+          + ' · 明细2=' + size(detailCards[1]));
+      const tabs = [...document.querySelectorAll('.cost-tabs [role=tab]')];
+      const tabRow = document.querySelector('.cost-tabs');
+      const session = document.querySelector('.cost-hero .cost-session select');
+      add('关键控件仍可见可点：三个 tab 与会话维度选择框都有尺寸、不越右边界、未被禁用',
+        tabs.length === 3 && tabs.every(tab => fitsRight(tab) && !tab.disabled) && fitsRight(tabRow)
+          && !!session && !session.disabled && fitsRight(session),
+        'tabs=' + (tabs.map(tab => (tab.textContent || '').trim()).join('/') || '无')
+          + ' · tab 行=' + size(tabRow)
+          + ' · 会话 select=' + size(session) + ' · select.disabled=' + (session ? session.disabled : '—'));
+      return { checks };
+    })()`,
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const clickTab = async label => {
+        const clicked = await evaluate(cdp, `(() => {
+          const tab = [...document.querySelectorAll('.cost-tabs [role=tab]')].find(node => (node.textContent || '').trim() === ${JSON.stringify('预算')});
+          if (!tab) return false;
+          tab.click();
+          return true;
+        })()`);
+        await sleep(400);
+        return clicked;
+      };
+      const clickBack = async () => {
+        const clicked = await evaluate(cdp, `(() => {
+          const tab = [...document.querySelectorAll('.cost-tabs [role=tab]')].find(node => (node.textContent || '').trim() === ${JSON.stringify('概览')});
+          if (!tab) return false;
+          tab.click();
+          return true;
+        })()`);
+        await sleep(400);
+        return clicked;
+      };
+      const panelState = () => evaluate(cdp, `(() => {
+        const tabs = [...document.querySelectorAll('.cost-tabs [role=tab]')];
+        const forms = [...document.querySelectorAll('[role=tabpanel] .cost-form')];
+        return {
+          selected: tabs.filter(node => node.getAttribute('aria-selected') === 'true').map(node => (node.textContent || '').trim()),
+          forms: forms.length,
+          formsFit: forms.length > 0 && forms.every(node => {
+            const rect = node.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && rect.right <= window.innerWidth + 2;
+          }),
+          detailGrid: !!document.querySelector('.cost-detail-grid'),
+          innerWidth: window.innerWidth,
+        };
+      })()`);
+      const toBudget = await clickTab('预算');
+      const budget = await panelState();
+      const toOverview = await clickBack();
+      const overview = await panelState();
+      add('点「预算」真的切过去（aria-selected=预算、tabpanel 里 3 个 .cost-form 有尺寸且不越右边界），再点回「概览」明细栅格回来',
+        toBudget === true && !!budget && budget.selected.length === 1 && budget.selected[0] === '预算'
+          && budget.forms === 3 && budget.formsFit
+          && toOverview === true && !!overview && overview.selected.length === 1 && overview.selected[0] === '概览'
+          && overview.detailGrid,
+        '点预算=' + toBudget + ' · selected=' + (budget ? (budget.selected.join('/') || '无') : '读不到')
+          + ' · .cost-form=' + (budget ? budget.forms : '—') + '（有尺寸且不越界=' + (budget ? budget.formsFit : '—') + '）'
+          + ' · 点回概览=' + toOverview + ' · selected=' + (overview ? (overview.selected.join('/') || '无') : '读不到')
+          + ' · 明细栅格回来=' + (overview ? overview.detailGrid : '—')
+          + ' · 视口宽=' + (overview ? overview.innerWidth : '—'));
+      return checks;
+    },
+  },
+  {
+    // /stats · 390×844 窄屏。StatsPage.tsx:31-47 依次是 header.page-intro（内含 .segmented 两个区间按钮）、
+    // p.stats-range-note、section.page-card.cache-lifetime（stats/StatsWidgets.tsx:37；两列 minmax(0,1fr) auto 见 stats/stats.css:22）、
+    // .stats-widget（:21）、section.page-card.trend-card、最后一个 section.page-card（按模型汇总，
+    // 有数据→div.data-scroll[aria-label=按模型汇总表]，空数据→p.panel-empty，加载→div.skeleton）。
+    // 「按模型汇总」卡按「里面有 .data-scroll 或 .panel-empty」定位，不数卡片也不认中文标题。
+    key: 'stats-narrow',
+    path: '/stats',
+    title: '用量统计页 · 窄屏（390×844）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const box = node => node ? node.getBoundingClientRect() : null;
+      const size = node => { const rect = box(node); return rect ? Math.round(rect.left) + ',' + Math.round(rect.top) + ' ' + Math.round(rect.width) + '×' + Math.round(rect.height) : '无'; };
+      const fitsRight = node => { const rect = box(node); return !!rect && rect.width > 0 && rect.height > 0 && rect.right <= window.innerWidth + 2; };
+      const cache = document.querySelector('.stats-page section.page-card.cache-lifetime');
+      add('统计页骨架存在、视口确实被压到 390（.stats-page / .page-inner / .cache-lifetime）',
+        !!document.querySelector('.stats-page') && !!document.querySelector('.stats-page > .page-inner')
+          && !!cache && window.innerWidth <= 420,
+        'page=' + (document.querySelector('.stats-page') ? '有' : '无') + ' · cache=' + size(cache)
+          + ' · innerWidth=' + window.innerWidth);
+      const doc = document.documentElement;
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        doc.scrollWidth <= window.innerWidth + 2,
+        'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      add('主要内容卡片「总平均缓存命中率」右边界不越界（.cache-lifetime，两列 minmax(0,1fr) auto）',
+        fitsRight(cache),
+        'cache=' + size(cache) + ' · right=' + (cache ? Math.round(box(cache).right) : '无')
+          + ' · 视口宽=' + window.innerWidth
+          + ' · 内部 meta 列数=' + (cache ? getComputedStyle(cache.querySelector('.cache-lifetime-meta') || cache).gridTemplateColumns.split(' ').length : '—'));
+      const widget = document.querySelector('.stats-page .stats-widget');
+      const trend = document.querySelector('.stats-page .trend-card');
+      const cacheRect = box(cache);
+      const widgetRect = box(widget);
+      const trendRect = box(trend);
+      add('窄屏下相邻区块纵向堆叠：缓存卡 → 指标区 → 每日用量（后一块顶端不低于前一块底端）',
+        !!cacheRect && !!widgetRect && !!trendRect
+          && widgetRect.top >= cacheRect.bottom - 2 && trendRect.top >= widgetRect.bottom - 2
+          && fitsRight(widget) && fitsRight(trend),
+        'cache.bottom=' + (cacheRect ? Math.round(cacheRect.bottom) : '—')
+          + ' · widget.top/bottom=' + (widgetRect ? Math.round(widgetRect.top) + '/' + Math.round(widgetRect.bottom) : '—')
+          + ' · trend.top=' + (trendRect ? Math.round(trendRect.top) : '—')
+          + ' · 指标卡=' + document.querySelectorAll('.stats-page .stats-cards .metric-card').length + ' 张');
+      const modelCard = [...document.querySelectorAll('.stats-page section.page-card')]
+        .find(node => node.querySelector('.data-scroll, .panel-empty'));
+      const table = modelCard ? modelCard.querySelector('.data-scroll') : null;
+      const empty = modelCard ? modelCard.querySelector('.panel-empty') : null;
+      add('「按模型汇总」卡渲染（表格容器 .data-scroll 或空态 .panel-empty 二选一）且右边界不越界',
+        !!modelCard && fitsRight(modelCard) && (!!table !== !!empty),
+        'card=' + size(modelCard)
+          + ' · 表格容器=' + (table ? Math.round(box(table).width) + '×' + Math.round(box(table).height) + '（表格 ' + table.querySelectorAll('tbody tr').length + ' 行）' : '无')
+          + ' · 空态=' + (empty ? '有' : '无')
+          + ' · 视口宽=' + window.innerWidth);
+      return { checks };
+    })()`,
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const pressed = () => evaluate(cdp, `(() => [...document.querySelectorAll('.stats-page .segmented button')].map(node => ({
+        text: (node.textContent || '').trim(),
+        pressed: node.getAttribute('aria-pressed'),
+        width: Math.round(node.getBoundingClientRect().width),
+        right: Math.round(node.getBoundingClientRect().right),
+        innerWidth: window.innerWidth,
+      })))()`);
+      const click = index => evaluate(cdp, `(() => {
+        const buttons = [...document.querySelectorAll('.stats-page .segmented button')];
+        if (!buttons[${index}]) return false;
+        buttons[${index}].click();
+        return true;
+      })()`);
+      const before = await pressed();
+      const to30 = await click(1);
+      await sleep(700);
+      const thirty = await pressed();
+      const settled = await pollChecks(cdp, `(() => {
+        const widget = document.querySelector('.stats-page .stats-widget');
+        const cache = document.querySelector('.stats-page section.page-card.cache-lifetime');
+        const note = document.querySelector('.stats-page .stats-range-note');
+        const scrollWidth = document.documentElement.scrollWidth;
+        return { checks: [{
+          name: '区间切换后不破版',
+          pass: !!widget && widget.getAttribute('aria-busy') === 'false' && !!cache && !!note && scrollWidth <= window.innerWidth + 2,
+          detail: 'aria-busy=' + (widget ? widget.getAttribute('aria-busy') : '无') + ' · cache=' + (cache ? '在' : '不见')
+            + ' · scrollWidth=' + scrollWidth + ' · innerWidth=' + window.innerWidth,
+        }]};
+      })()`, 8000);
+      const back = await click(0);
+      await sleep(500);
+      const restored = await pressed();
+      add('区间切换（近 7 天 → 近 30 天 → 近 7 天）真的生效、aria-pressed 跟着走、切完不破版',
+        to30 === true && !!thirty && thirty.length === 2
+          && thirty[1].pressed === 'true' && thirty[0].pressed === 'false'
+          && thirty.every(row => row.width > 0 && row.right <= row.innerWidth + 2)
+          && settled.checks.every(check => check.pass)
+          && back === true && !!restored && restored.length === 2
+          && restored[0].pressed === 'true' && restored[1].pressed === 'false'
+          && restored.every(row => row.width > 0 && row.right <= row.innerWidth + 2),
+        '切换前=' + (before ? before.map(row => row.text + ':' + row.pressed).join(' / ') : '读不到')
+          + ' · 切到 30 天=' + (to30 === true)
+          + ' · 切后=' + (thirty ? thirty.map(row => row.text + ':' + row.pressed + ' w=' + row.width + ' right=' + row.right).join(' / ') : '读不到')
+          + ' · 落定检查=' + (settled.checks.map(check => check.detail).join(' | ') || '没读到')
+          + ' · 切回 7 天=' + (back === true)
+          + ' · 复原=' + (restored ? restored.map(row => row.text + ':' + row.pressed).join(' / ') : '读不到'));
+      return checks;
+    },
+  },
+  {
+    // /chat · 390×844 窄屏。ChatPage.tsx:600-601 是 div.chat-layout > section.conversation[aria-label=对话]，
+    // 它的直接子元素依次是 div.conversation-bar（:604）、div.chat-flow（:644 起，末尾 :674 闭合）、
+    // div.composer-wrap（:675）> form.composer.glass（:687）> textarea[aria-label=输入消息]（:699）
+    // + div.composer-actions（:706）里的 .attachment-button（:707）、select[aria-label=审批模式]（:717）、
+    // button.send-button（:718）。760px 断点把 .composer-wrap/.message-stack 收到 calc(100% - 24px)（global.css:203），
+    // 390 下左右抽屉都关（App.tsx:263 起按 matchMedia 取反），所以这条流程是单列。
+    key: 'chat-narrow',
+    path: '/chat',
+    title: '对话页 · 窄屏（390×844）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const box = node => node ? node.getBoundingClientRect() : null;
+      const size = node => { const rect = box(node); return rect ? Math.round(rect.left) + ',' + Math.round(rect.top) + ' ' + Math.round(rect.width) + '×' + Math.round(rect.height) : '无'; };
+      const fitsRight = node => { const rect = box(node); return !!rect && rect.width > 0 && rect.height > 0 && rect.right <= window.innerWidth + 2; };
+      const layout = document.querySelector('.chat-layout');
+      const conversation = document.querySelector('.chat-layout > .conversation');
+      const bar = document.querySelector('.conversation > .conversation-bar');
+      const flow = document.querySelector('.conversation > .chat-flow');
+      const wrap = document.querySelector('.conversation > .composer-wrap');
+      const form = document.querySelector('.composer-wrap > form.composer');
+      add('对话页骨架存在、视口确实被压到 390（.chat-layout / .conversation / .chat-flow / .composer-wrap）',
+        !!layout && !!conversation && !!bar && !!flow && !!wrap && !!form && window.innerWidth <= 420
+          && layout.getBoundingClientRect().width <= window.innerWidth + 2,
+        'layout=' + size(layout) + ' · conversation=' + size(conversation)
+          + ' · flow=' + size(flow) + ' · wrap=' + size(wrap) + ' · innerWidth=' + window.innerWidth);
+      const doc = document.documentElement;
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        doc.scrollWidth <= window.innerWidth + 2,
+        'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth
+          + ' · body.scrollWidth=' + document.body.scrollWidth);
+      add('输入区整块不越右边界（form.composer.glass 在 390 宽下仍是 100% 内的一个块）',
+        fitsRight(form),
+        'composer=' + size(form) + ' · right=' + (form ? Math.round(box(form).right) : '无')
+          + ' · 视口宽=' + window.innerWidth);
+      const barRect = box(bar);
+      const flowRect = box(flow);
+      const wrapRect = box(wrap);
+      add('三段相邻区块纵向堆叠：标题栏 → 消息流 → 输入区（后一块顶端不低于前一块底端）',
+        !!barRect && !!flowRect && !!wrapRect
+          && flowRect.top >= barRect.bottom - 2 && wrapRect.top >= flowRect.bottom - 2
+          && fitsRight(flow) && fitsRight(wrap),
+        'bar.bottom=' + (barRect ? Math.round(barRect.bottom) : '—')
+          + ' · flow.top/bottom=' + (flowRect ? Math.round(flowRect.top) + '/' + Math.round(flowRect.bottom) : '—')
+          + ' · wrap.top=' + (wrapRect ? Math.round(wrapRect.top) : '—')
+          + ' · wrap.right=' + (wrapRect ? Math.round(wrapRect.right) : '—'));
+      const area = document.querySelector('.composer textarea[aria-label="输入消息"]');
+      let hitSelf = false;
+      let hitName = '';
+      const areaRect = box(area);
+      if (areaRect && areaRect.width > 0 && areaRect.height > 0) {
+        const x = Math.round(areaRect.left + areaRect.width / 2);
+        const y = Math.round(areaRect.top + areaRect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        hitSelf = !!hit && (hit === area || area.contains(hit));
+        hitName = hit ? String(hit.className || hit.tagName) : '';
+      }
+      add('关键输入框可点：textarea[aria-label=输入消息] 有尺寸、不越右边界、未禁用、命中测试落在自己身上',
+        !!area && !area.disabled && fitsRight(area) && hitSelf,
+        'textarea=' + size(area) + ' · disabled=' + (area ? area.disabled : '—')
+          + ' · 命中=' + (hitSelf ? '自身' : '被挡：' + hitName));
+      // ChatPage.tsx:687-718 的 DOM 顺序是 textarea 在上、div.composer-actions 在下，所以「控件行仍在
+      // 输入框下面、且整行没被 form 底边裁掉」才是这条要量的几何关系（不要凭直觉写成「在输入框上方」）。
+      const actions = document.querySelector('.composer-actions');
+      const attachments = document.querySelector('.composer-actions .attachment-button');
+      const approval = document.querySelector('.composer-actions select[aria-label="审批模式"]');
+      const send = document.querySelector('.composer-actions button.send-button');
+      const actionsRect = box(actions);
+      const formRect = box(form);
+      const areaRect2 = box(area);
+      add('输入区关键控件都还在原位：附件按钮 / 审批模式选择 / 发送按钮都有尺寸、不越右边界、控件行没被 form 底边裁掉',
+        !!actions && fitsRight(attachments) && fitsRight(approval) && fitsRight(send) && fitsRight(actions)
+          && !!areaRect2 && !!actionsRect && actionsRect.top >= areaRect2.bottom - 2
+          && !!formRect && actionsRect.bottom <= formRect.bottom + 2,
+        '附件按钮=' + size(attachments) + ' · 审批模式=' + size(approval) + ' · 发送=' + size(send)
+          + ' · 控件行=' + size(actions)
+          + ' · 控件行在输入框下方=' + (areaRect2 && actionsRect ? actionsRect.top >= areaRect2.bottom - 2 : '—')
+          + ' · 控件行底边 vs form 底边=' + (actionsRect && formRect ? Math.round(actionsRect.bottom) + '/' + Math.round(formRect.bottom) : '—')
+          + ' · 视口宽=' + window.innerWidth);
+      return { checks };
+    })()`,
+  },
+  {
+    // /teams · 390×844 窄屏。teams/TeamsPage.tsx:169-179 是 div.teams-page，直接子元素依次
+    // header.teams-hero、nav.teams-toggle.teams-mobile-nav[aria-label=编排面板]（运行列表/运行详情/创建与设置，
+    // 带 aria-pressed）、Workspace 返回的 div.teams-grid[data-panel=...]。
+    // teams.css 末尾 @media (max-width: 767px) 把 .teams-grid 换成 display:block、让 .teams-mobile-nav 显形，
+    // 并按 data-panel 只留一栏；数据是空态（没选根会话）也照样渲染 p.teams-empty。
+    key: 'teams-narrow',
+    path: '/teams',
+    title: '团队与编排页 · 窄屏（390×844）',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const box = node => node ? node.getBoundingClientRect() : null;
+      const size = node => { const rect = box(node); return rect ? Math.round(rect.left) + ',' + Math.round(rect.top) + ' ' + Math.round(rect.width) + '×' + Math.round(rect.height) : '无'; };
+      const fitsRight = node => { const rect = box(node); return !!rect && rect.width > 0 && rect.height > 0 && rect.right <= window.innerWidth + 2; };
+      const page = document.querySelector('.teams-page');
+      const hero = document.querySelector('.teams-page > .teams-hero');
+      const nav = document.querySelector('.teams-page > .teams-mobile-nav');
+      const grid = document.querySelector('.teams-page > .teams-grid');
+      add('编排页骨架存在、视口确实被压到 390（.teams-page / .teams-hero / .teams-mobile-nav / .teams-grid）',
+        !!page && !!hero && !!nav && !!grid && window.innerWidth <= 420,
+        'page=' + size(page) + ' · hero=' + size(hero) + ' · nav=' + size(nav) + ' · grid=' + size(grid)
+          + ' · innerWidth=' + window.innerWidth);
+      const doc = document.documentElement;
+      add('没有横向溢出（scrollWidth 不超过视口）',
+        doc.scrollWidth <= window.innerWidth + 2,
+        'scrollWidth=' + doc.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      add('主要内容面板 header.teams-hero 右边界不越界',
+        fitsRight(hero),
+        'hero=' + size(hero) + ' · right=' + (hero ? Math.round(box(hero).right) : '无')
+          + ' · 视口宽=' + window.innerWidth);
+      const heroRect = box(hero);
+      const navRect = box(nav);
+      const gridRect = box(grid);
+      const navStyle = nav ? getComputedStyle(nav) : null;
+      const gridStyle = grid ? getComputedStyle(grid) : null;
+      add('窄屏下三段纵向堆叠且栅格塌成一列：hero → 面板切换条 → .teams-grid（display 从 grid 变 block）',
+        !!heroRect && !!navRect && !!gridRect
+          && navRect.top >= heroRect.bottom - 2 && gridRect.top >= navRect.bottom - 2
+          && !!gridStyle && gridStyle.display === 'block' && !!navStyle && navStyle.display === 'flex',
+        'hero.bottom=' + (heroRect ? Math.round(heroRect.bottom) : '—')
+          + ' · nav.top/display=' + (navRect ? Math.round(navRect.top) : '—') + '/' + (navStyle ? navStyle.display : '—')
+          + ' · grid.top/display=' + (gridRect ? Math.round(gridRect.top) : '—') + '/' + (gridStyle ? gridStyle.display : '—')
+          + ' · data-panel=' + (grid ? grid.getAttribute('data-panel') : '—'));
+      const list = document.querySelector('.teams-grid > .teams-list');
+      const empty = document.querySelector('.teams-grid > .teams-list .teams-empty');
+      const navButtons = [...document.querySelectorAll('.teams-mobile-nav > button')];
+      add('关键面板与控件可用：运行列表可见（空态 .teams-empty 也有尺寸）、切换条三个按钮都点得到',
+        fitsRight(list) && fitsRight(empty)
+          && navButtons.length === 3 && navButtons.every(button => fitsRight(button) && !button.disabled)
+          && navButtons.filter(button => button.getAttribute('aria-pressed') === 'true').length === 1,
+        'list=' + size(list) + ' · 空态=' + size(empty)
+          + ' · 切换条=' + navButtons.map(button => (button.textContent || '').trim()
+            + '(' + Math.round(box(button).width) + '×' + Math.round(box(button).height) + '·pressed=' + button.getAttribute('aria-pressed') + ')').join(' / '));
+      return { checks };
+    })()`,
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const switchPanel = async label => {
+        const clicked = await evaluate(cdp, `(() => {
+          const button = [...document.querySelectorAll('.teams-mobile-nav > button')]
+            .find(node => (node.textContent || '').trim() === ${JSON.stringify('运行详情')});
+          if (!button) return false;
+          button.click();
+          return true;
+        })()`);
+        await sleep(350);
+        return clicked;
+      };
+      const switchList = async () => {
+        const clicked = await evaluate(cdp, `(() => {
+          const button = [...document.querySelectorAll('.teams-mobile-nav > button')]
+            .find(node => (node.textContent || '').trim() === ${JSON.stringify('运行列表')});
+          if (!button) return false;
+          button.click();
+          return true;
+        })()`);
+        await sleep(350);
+        return clicked;
+      };
+      const state = () => evaluate(cdp, `(() => {
+        const grid = document.querySelector('.teams-grid');
+        const detail = document.querySelector('.teams-grid > .teams-detail');
+        const list = document.querySelector('.teams-grid > .teams-list');
+        const rect = detail ? detail.getBoundingClientRect() : null;
+        const buttons = [...document.querySelectorAll('.teams-mobile-nav > button')];
+        return {
+          panel: grid ? grid.getAttribute('data-panel') : '—',
+          detail: !!detail && !!rect && rect.width > 0 && rect.height > 0 && rect.right <= window.innerWidth + 2,
+          listDisplay: list ? getComputedStyle(list).display : '—',
+          pressed: buttons.filter(node => node.getAttribute('aria-pressed') === 'true').map(node => (node.textContent || '').trim()),
+          innerWidth: window.innerWidth,
+        };
+      })()`);
+      const toDetail = await switchPanel('运行详情');
+      const detailView = await state();
+      const backToList = await switchList();
+      const listView = await state();
+      add('切换条真的切换单栏：点「运行详情」→ detail 占满且 list 被隐藏、点回「运行列表」→ list 回来',
+        toDetail === true && !!detailView && detailView.panel === 'detail' && detailView.detail
+          && detailView.listDisplay === 'none' && detailView.pressed.length === 1 && detailView.pressed[0] === '运行详情'
+          && backToList === true && !!listView && listView.panel === 'list'
+          && listView.listDisplay !== 'none',
+        '点运行详情=' + toDetail + ' · data-panel=' + (detailView ? detailView.panel : '—')
+          + ' · detail 有尺寸不越界=' + (detailView ? detailView.detail : '—')
+          + ' · list display=' + (detailView ? detailView.listDisplay : '—')
+          + ' · aria-pressed=' + (detailView ? (detailView.pressed.join('/') || '无') : '—')
+          + ' · 点回列表=' + backToList + ' · data-panel=' + (listView ? listView.panel : '—')
+          + ' · list display=' + (listView ? listView.listDisplay : '—')
+          + ' · 视口宽=' + (listView ? listView.innerWidth : '—'));
       return checks;
     },
   },
