@@ -2,7 +2,7 @@ import { ApiError } from './api';
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -1481,6 +1481,73 @@ function pluginLogSessionSummaries(entries: PluginLogEntry[]): PluginLogSessionS
     .slice(0, 20);
 }
 
+
+/* ------------------------------------------------------------ 会话定时任务（演示） */
+/**
+ * 演示用的定时任务：三条刚好覆盖界面的三种形态——启用的、禁用的、上一轮失败的。
+ *
+ * 时间线在模块加载时算一次（`now + everySecs`），和真后端「创建不立刻跑」一致；
+ * 之后所有写路径都只是在这个数组上改，不做持久化——演示库刷新即回到这三条，
+ * 和 `?demo=1` 的「临时工作区」语义一致。
+ */
+const scheduleSeeds = (): SessionSchedule[] => {
+  const now = Date.now();
+  const at = (offsetSecs: number) => new Date(now + offsetSecs * 1000).toISOString();
+  const created = new Date(now - 3 * 86_400_000).toISOString();
+  return [
+    {
+      id: 'sched_demo_digest', sessionId: 'welcome', name: '工作台晨间摘要',
+      prompt: '用三句话总结工作台里最近的进展，并列出今天最值得做的一件事。',
+      everySecs: 600, enabled: true, lastRunAt: at(-600), nextRunAt: at(600), lastError: null,
+      runs: 12, createdAt: created, updatedAt: at(-600),
+    },
+    {
+      id: 'sched_demo_weekly', sessionId: 'weekly', name: '周报骨架',
+      prompt: '按「本周交付 / 观察到的问题 / 下周优先级」给我一份周报草稿。',
+      everySecs: 3600, enabled: false, lastRunAt: at(-7200), nextRunAt: at(2400), lastError: null,
+      runs: 3, createdAt: created, updatedAt: at(-7200),
+    },
+    {
+      id: 'sched_demo_interview', sessionId: 'research', name: '访谈摘要回灌',
+      prompt: '把最近一轮访谈记录里的阻力点提炼成三条主题。',
+      everySecs: 1800, enabled: true, lastRunAt: at(-1800), nextRunAt: at(300),
+      lastError: '提供商没有返回响应：mock 流在 30 秒内没有送出任何事件（演示数据，不是真跑）',
+      runs: 7, createdAt: created, updatedAt: at(-1800),
+    },
+  ];
+};
+const sessionSchedules: SessionSchedule[] = scheduleSeeds();
+
+/** 与后端 store 同一套校验（`SCHEDULE_*` 常量），演示模式报错文案也照抄。 */
+const SCHEDULE_EVERY_MIN = 60;
+const SCHEDULE_EVERY_MAX = 2_592_000;
+const scheduleName = (raw: string) => {
+  const name = raw.trim();
+  if (!name) throw new Error('name 不能为空');
+  if ([...name].length > 80) throw new Error(`name 最多 80 个字符（当前 ${[...name].length} 个）`);
+  return name;
+};
+const schedulePrompt = (raw: string) => {
+  const prompt = raw.trim();
+  if (!prompt) throw new Error('prompt 不能为空');
+  if ([...prompt].length > 8000) throw new Error(`prompt 最多 8000 个字符（当前 ${[...prompt].length} 个）`);
+  return prompt;
+};
+const scheduleEvery = (value: number) => {
+  if (!Number.isInteger(value) || value < SCHEDULE_EVERY_MIN || value > SCHEDULE_EVERY_MAX) {
+    throw new Error('everySecs 必须在 60 到 2592000 之间（秒）');
+  }
+  return value;
+};
+/** 列表顺序与后端一致：`next_run_at ASC, id ASC`。 */
+const sortedSchedules = (items: SessionSchedule[]) =>
+  [...items].sort((left, right) => left.nextRunAt.localeCompare(right.nextRunAt) || left.id.localeCompare(right.id));
+const requireSchedule = (id: string) => {
+  const schedule = sessionSchedules.find(item => item.id === id);
+  if (!schedule) throw new Error(`定时任务 ${id} 不存在`);
+  return schedule;
+};
+
 export const mock = {
   meta: (): Meta => ({ name: 'lumen', version: '0.1.0 (Mock)', features: { wasmPlugins: true, contextManagement: true },
     counts: { sessions: db.sessions.length, memories: db.memory.length, plugins: db.plugins.length, providers: db.providers.length }, toolCount: tools().length }),
@@ -2534,5 +2601,59 @@ export const mock = {
   pluginHookCalls: (sessionId: string, limit = 5): PluginHookCallsView => {
     requireSession(sessionId);
     return clone({ sessionId, calls: mockHookCalls(sessionId, limit) });
+  },
+
+  /* ---------------------------------------------------------- 会话定时任务 */
+  sessionSchedules: (session?: string) => {
+    const needle = session?.trim();
+    const items = needle ? sessionSchedules.filter(item => item.sessionId === needle) : sessionSchedules;
+    return clone({ items: sortedSchedules(items), count: items.length });
+  },
+  /** 与后端同一条时间语义：`nextRunAt = now + everySecs`（新建不立刻跑）。 */
+  createSessionSchedule: (input: NewSessionSchedule): SessionSchedule => {
+    requireSession(input.sessionId);
+    const now = new Date().toISOString();
+    const everySecs = scheduleEvery(input.everySecs);
+    const schedule: SessionSchedule = {
+      id: makeId('sched_'), sessionId: input.sessionId.trim(), name: scheduleName(input.name),
+      prompt: schedulePrompt(input.prompt), everySecs, enabled: input.enabled ?? true,
+      lastRunAt: null, nextRunAt: new Date(Date.now() + everySecs * 1000).toISOString(),
+      lastError: null, runs: 0, createdAt: now, updatedAt: now,
+    };
+    sessionSchedules.push(schedule);
+    return clone(schedule);
+  },
+  /**
+   * 改文案不动节奏；只有「改 everySecs」或「从禁用切回启用」才把下一次推到
+   * `now + everySecs`——与 store 的 `every_changed || reenabled` 一条规则。
+   */
+  patchSessionSchedule: (id: string, patch: SessionSchedulePatch): SessionSchedule => {
+    const current = requireSchedule(id);
+    const everySecs = patch.everySecs === undefined ? current.everySecs : scheduleEvery(patch.everySecs);
+    const enabled = patch.enabled ?? current.enabled;
+    const shift = (everySecs !== current.everySecs) || (!current.enabled && enabled);
+    const now = new Date().toISOString();
+    const next: SessionSchedule = {
+      ...current,
+      name: patch.name === undefined ? current.name : scheduleName(patch.name),
+      prompt: patch.prompt === undefined ? current.prompt : schedulePrompt(patch.prompt),
+      everySecs, enabled,
+      nextRunAt: shift ? new Date(Date.now() + everySecs * 1000).toISOString() : current.nextRunAt,
+      updatedAt: now,
+    };
+    sessionSchedules.splice(sessionSchedules.indexOf(current), 1, next);
+    return clone(next);
+  },
+  deleteSessionSchedule: (id: string): Deleted => {
+    const current = requireSchedule(id);
+    sessionSchedules.splice(sessionSchedules.indexOf(current), 1);
+    return deleted(id);
+  },
+  /** 只置到期：`nextRunAt = now`，`runs` / `lastRunAt` 不动（真跑是 tick 的事）。 */
+  runSessionSchedule: (id: string) => {
+    const current = requireSchedule(id);
+    const schedule: SessionSchedule = { ...current, nextRunAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    sessionSchedules.splice(sessionSchedules.indexOf(current), 1, schedule);
+    return clone({ due: true, schedule });
   },
 };

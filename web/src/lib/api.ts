@@ -16,6 +16,7 @@ import type { PluginBundle, PluginImportReport,
   DraftBucket, DraftPurgeReport,
   SkillIndexStats, SkillListResult, SkillSaveInput, SkillSaveResult, SkillSearchResult, SkillToggleResult,
   SkillUsageOptions, SkillUsageSummary,
+  SessionSchedule, NewSessionSchedule, SessionSchedulePatch,
   StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
 } from './types';
@@ -862,6 +863,32 @@ export const api = {
   deleteSkillDraft: (name: string) => via(
     () => del<SkillDraftDeleted>(`/skills/drafts/${segment(name)}`),
     () => mock.deleteSkillDraft(name),
+  ),
+
+  // ------------------------------------------------------------ 会话定时任务
+  // 路径是 `/session-schedules` 不是 `/schedules`：后者是 0.94.0 的编排计划
+  //（rootSessionId + workflowId + cron），两条资源在 axum 里不能共用一个路径。
+  // 五个方法都走 `via(live, demo)`，所以 `?demo=1` 不会去打真接口。
+  sessionSchedules: (session?: string) => via(
+    () => get<{ items: SessionSchedule[]; count: number }>(`/session-schedules${query({ session })}`),
+    () => mock.sessionSchedules(session),
+  ),
+  createSessionSchedule: (input: NewSessionSchedule) => via(
+    () => post<SessionSchedule>('/session-schedules', input),
+    () => mock.createSessionSchedule(input),
+  ),
+  patchSessionSchedule: (id: string, input: SessionSchedulePatch) => via(
+    () => patch<SessionSchedule>(`/session-schedules/${segment(id)}`, input),
+    () => mock.patchSessionSchedule(id, input),
+  ),
+  deleteSessionSchedule: (id: string) => via(
+    () => del<Deleted>(`/session-schedules/${segment(id)}`),
+    () => mock.deleteSessionSchedule(id),
+  ),
+  /** 只「置到期」：`due: true` 表示已排进下一轮 tick，不代表已经跑完。 */
+  runSessionSchedule: (id: string) => via(
+    () => post<{ due: boolean; schedule: SessionSchedule }>(`/session-schedules/${segment(id)}/run`),
+    () => mock.runSessionSchedule(id),
   ),
 };
 

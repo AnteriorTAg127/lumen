@@ -1895,3 +1895,42 @@ export interface SkillDraftInput {
 export interface SkillDraftPromoteResult { skill: SkillDetail; promoted: true }
 /** 丢弃结果。 */
 export interface SkillDraftDeleted { deleted: true; name: string }
+
+/* ------------------------------------------------------------------ 会话定时任务 */
+/**
+ * 一条会话定时任务（`GET /api/session-schedules`）。
+ *
+ * 与后端 `lumen_store::SessionSchedule` 一一对应（camelCase）。两点容易误读：
+ * - `nextRunAt` 是**排期**，不是「已经跑过」；`POST …/{id}/run` 只把它拉到当下，
+ *   `runs` 与 `lastRunAt` 仍然停在上一轮——它们只有服务端 tick 真正跑完才动。
+ * - `lastError` 非空表示上一轮失败，正文原样来自执行侧，界面不做截断加工。
+ */
+export interface SessionSchedule {
+  id: string;
+  sessionId: string;
+  name: string;
+  prompt: string;
+  everySecs: number;
+  enabled: boolean;
+  lastRunAt: IsoUtc | null;
+  nextRunAt: IsoUtc;
+  lastError: string | null;
+  runs: number;
+  createdAt: IsoUtc;
+  updatedAt: IsoUtc;
+}
+/** `POST /api/session-schedules` 的请求体；`enabled` 缺省由后端补 `true`。 */
+export interface NewSessionSchedule {
+  sessionId: string;
+  name: string;
+  prompt: string;
+  everySecs: number;
+  enabled?: boolean;
+}
+/** `PATCH /api/session-schedules/{id}`：字段缺省即「不动」，不是「改成空」。 */
+export interface SessionSchedulePatch {
+  name?: string;
+  prompt?: string;
+  everySecs?: number;
+  enabled?: boolean;
+}

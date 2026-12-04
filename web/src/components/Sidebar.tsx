@@ -1,11 +1,11 @@
-import { Boxes, GitBranch, ScrollText, Archive, BarChart3, ChevronDown, Gauge, CircleHelp, Ellipsis, GitFork, Library, MessageSquare, Pencil, Pin, Plus, Search, Settings2, MonitorSmartphone, Trash2, Download, Users, Wand2, Puzzle, X, Sparkles } from 'lucide-react';
+import { Boxes, CalendarClock, GitBranch, ScrollText, Archive, BarChart3, ChevronDown, Gauge, CircleHelp, Ellipsis, GitFork, Library, MessageSquare, Pencil, Pin, Plus, Search, Settings2, MonitorSmartphone, Trash2, Download, Users, Wand2, Puzzle, X, Sparkles } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { localDay } from '../lib/format';
 import type { AgentPreset, Session } from '../lib/types';
 import { errorText } from '../store/useChat';
 
-export type Page = 'chat' | 'teams' | 'knowledge' | 'collab' | 'models' | 'skills' | 'plugins' | 'logs' | 'stats' | 'cost' | 'traces' | 'audit' | 'settings';
+export type Page = 'chat' | 'teams' | 'knowledge' | 'collab' | 'models' | 'skills' | 'schedules' | 'plugins' | 'logs' | 'stats' | 'cost' | 'traces' | 'audit' | 'settings';
 export const urlFor = (page: Page) => page === 'chat' ? '/' : `/${page}`;
 export type SessionAction = 'pin' | 'rename' | 'fork' | 'archive' | 'export' | 'delete';
 export function LumenMark({ large = false }: { large?: boolean }) {
@@ -118,6 +118,7 @@ export function Sidebar({ sessions, activeId, page, demo, loading, creating, onN
       <a href="/cost" className={`side-link ${page === 'cost' ? 'selected' : ''}`} aria-current={page === 'cost' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('cost'); }}><Gauge size={16}/> 成本与可靠性</a>
       <a href="/models" className={`side-link ${page === 'models' ? 'selected' : ''}`} aria-current={page === 'models' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('models'); }}><Boxes size={16}/> 模型与能力</a>
       <a href="/skills" className={`side-link ${page === 'skills' ? 'selected' : ''}`} aria-current={page === 'skills' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('skills'); }}><Wand2 size={16}/> 技能</a>
+      <a href="/schedules" className={`side-link ${page === 'schedules' ? 'selected' : ''}`} aria-current={page === 'schedules' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('schedules'); }}><CalendarClock size={16}/> 定时任务</a>
       <a href="/plugins" className={`side-link ${page === 'plugins' ? 'selected' : ''}`} aria-current={page === 'plugins' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('plugins'); }}><Puzzle size={16}/> 插件</a>
       <a href="/logs" className={`side-link ${page === 'logs' ? 'selected' : ''}`} aria-current={page === 'logs' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('logs'); }}><ScrollText size={16}/> 插件日志</a>
       <a href="/traces" className={`side-link ${page === 'traces' ? 'selected' : ''}`} aria-current={page === 'traces' ? 'page' : undefined} onClick={event => { event.preventDefault(); onNavigate('traces'); }}><GitBranch size={16}/> 回合轨迹</a>

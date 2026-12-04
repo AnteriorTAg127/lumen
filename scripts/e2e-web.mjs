@@ -4,6 +4,7 @@
  *
  * 用法：
  *   node scripts/e2e-web.mjs --base http://127.0.0.1:7811 --out /tmp/lumen-e2e
+ *   node scripts/e2e-web.mjs --only schedules,schedules-narrow --port 7931
  *   CHROME_BIN=/usr/bin/chromium node scripts/e2e-web.mjs
  *
  * 零第三方依赖：Node 24 自带 fetch 与 WebSocket。
@@ -27,6 +28,7 @@ function parseArgs(argv) {
     const key = argv[index];
     const value = argv[index + 1];
     if (key === '--only' && value) { args.only = value; index += 1; }
+    else if (key === '--port' && value) { args.base = `http://127.0.0.1:${value}`; index += 1; }
     else if (key === '--base' && value) { args.base = value.replace(/\/$/, ''); index += 1; }
     else if (key === '--out' && value) { args.out = value; index += 1; }
     else if (key === '--chrome' && value) { args.chrome = value; index += 1; }
@@ -39,7 +41,7 @@ function parseArgs(argv) {
     else if (key === '--warn-plugin' && value) { args.warnPlugin = value; index += 1; }
     else if (key === '--trace-session' && value) { args.traceSession = value; index += 1; }
     else if (key === '--help' || key === '-h') {
-      console.log('用法: node scripts/e2e-web.mjs [--base URL] [--out DIR] [--chrome PATH] [--market-repo DIR] [--market-url URL] [--trusted-key HEX] [--foreign-key HEX] [--cmd-session ID] [--page-plugin ID] [--warn-plugin ID] [--trace-session ID] [--only PAGE_KEY]');
+      console.log('用法: node scripts/e2e-web.mjs [--base URL | --port N] [--out DIR] [--chrome PATH] [--market-repo DIR] [--market-url URL] [--trusted-key HEX] [--foreign-key HEX] [--cmd-session ID] [--page-plugin ID] [--warn-plugin ID] [--trace-session ID] [--only PAGE_KEY]');
       process.exit(0);
     }
   }
@@ -10195,6 +10197,443 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
     },
   },
 
+{
+    // 定时任务页（0.95.0）。这一组全程用 `?demo=1`：三条种子任务活在页面内存里
+    // （mock.sessionSchedules 等五个方法都实现了同一套校验/排序/前移语义），所以不用后端播种；
+    // 更关键的是不打真接口——否则 `/run` 会把 next_run_at 拉到当下，服务端 tick 真给某个会话
+    // 塞一条 `[定时]` 消息，其它组的消息计数与轨迹断言就会被这一组污染。
+    key: 'schedules',
+    path: '/schedules?demo=1',
+    title: '定时任务 · 列表 / 新建 / 排期 / 启停 / 删除 / 空态',
+    timeout: 20000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const page = document.querySelector('[data-schedules-page]');
+      add('定时任务页渲染', !!page, page ? '' : '缺少 section[data-schedules-page]');
+      add('标题是「定时任务」', clean(document.querySelector('.schedules-heading h1')) === '定时任务',
+        clean(document.querySelector('.schedules-heading h1')));
+      const intro = clean(document.querySelector('.schedules-heading p'));
+      add('说明写清「每分钟检查、最多同时跑两条」',
+        intro.includes('每分钟检查') && intro.includes('最多同时跑两条'), intro.slice(0, 90));
+      const nav = document.querySelector('.side-bottom a[href="/schedules"]');
+      add('侧栏有「定时任务」入口且当前高亮',
+        !!nav && clean(nav) === '定时任务' && nav.getAttribute('aria-current') === 'page',
+        nav ? 'text=' + clean(nav) + ' · aria-current=' + nav.getAttribute('aria-current') : '侧栏缺链接');
+
+      const form = document.querySelector('[data-schedule-create]');
+      const select = form && form.querySelector('select[aria-label="目标会话"]');
+      const nameBox = form && form.querySelector('input[aria-label="任务名称"]');
+      const promptBox = form && form.querySelector('textarea[aria-label="提示词"]');
+      const everySelect = form && form.querySelector('select[aria-label="间隔"]');
+      const flag = form && form.querySelector('.schedules-flag input[type=checkbox]');
+      add('新建表单：会话 / 名称 / 提示词 / 间隔 / 先禁用 / 提交 六件齐',
+        !!form && !!select && !!nameBox && !!promptBox && !!everySelect && !!flag
+          && !!form.querySelector('button[type=submit]'),
+        [select, nameBox, promptBox, everySelect, flag].map(node => node ? 'ok' : '缺').join('/'));
+      add('会话下拉有选项（演示会话已就位）',
+        !!select && select.options.length >= 1, select ? 'options=' + select.options.length : 'missing');
+      add('间隔下拉是 7 档常用值',
+        !!everySelect && everySelect.options.length === 7,
+        everySelect ? [...everySelect.options].map(option => option.textContent).join('/') : 'missing');
+      add('默认间隔「每 10 分钟」= 600 秒',
+        !!everySelect && everySelect.value === '600', everySelect ? everySelect.value : 'missing');
+
+      const rows = [...document.querySelectorAll('[data-schedule-row]')];
+      add('三条种子任务都渲染了', rows.length === 3, 'rows=' + rows.length);
+      const ids = rows.map(node => node.getAttribute('data-schedule-row'));
+      add('按 nextRunAt 升序（300s 访谈 → 600s 摘要 → 3600s 周报）',
+        ids.join(',') === 'sched_demo_interview,sched_demo_digest,sched_demo_weekly', ids.join(','));
+      const head = [...document.querySelectorAll('.schedules-head span')].map(clean);
+      add('表头六列：名称 / 节奏 / 下次 / 上次 / 状态 / 操作',
+        head.join('|') === '名称|节奏|下次|上次 / 次数|状态|操作', head.join('|'));
+
+      const info = rows.map(node => {
+        const next = node.querySelector('[data-schedule-next]');
+        return {
+          id: node.getAttribute('data-schedule-row'),
+          name: clean(node.querySelector('.schedules-cell-name strong')),
+          session: clean(node.querySelector('.schedules-cell-name small')),
+          cadence: clean(node.querySelector('.schedules-every')),
+          next: clean(next),
+          nextState: next ? next.getAttribute('data-schedule-next') : '',
+          last: clean(node.querySelector('.schedules-last')),
+          chip: clean(node.querySelector('.schedules-chip')),
+          error: clean(node.querySelector('[data-schedule-error]')),
+        };
+      });
+      add('每行都有名称、会话标题小字与节奏文案',
+        info.every(row => row.name && row.session && row.cadence),
+        info.map(row => row.name + ' @ ' + row.cadence + ' / ' + row.session).join(' ;; '));
+      add('「下次」排成今天的 HH:mm（不是空白也不是 ISO 串）',
+        info.length === 3 && info.every(row => /^\\d{2}:\\d{2}$/.test(row.next)), info.map(row => row.next).join('/'));
+      add('状态 chip 两条启用、一条禁用',
+        info.filter(row => row.chip === '启用').length === 2 && info.filter(row => row.chip === '禁用').length === 1,
+        info.map(row => row.chip).join('/'));
+      const broken = info.find(row => row.id === 'sched_demo_interview');
+      add('lastError 行在名称下方给红字（原样显示）',
+        !!broken && /mock 流/.test(broken.error), broken ? broken.error.slice(0, 70) : '没有错误行');
+      add('只有带 lastError 的那一行出现错误行',
+        info.filter(row => row.error).length === 1, 'errorRows=' + info.filter(row => row.error).length);
+      add('「上次 / 次数」两件都有（HH:mm · N 次）',
+        info.every(row => /^\\d{2}:\\d{2} · \\d+ 次$/.test(row.last)), info.map(row => row.last).join(' / '));
+      add('空态此刻不该出现', !document.querySelector('[data-schedules-empty]'));
+      return { checks };
+    })()`,
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail == null ? '' : String(detail) });
+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const waitFor = async (expression, timeout = 8000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          const value = await evaluate(cdp, expression);
+          if (value) return value;
+          await sleep(150);
+        }
+        return null;
+      };
+      const name = 'e2e-节奏-' + Date.now().toString(36);
+      // ?demo=1 会让 App 首屏自动跑一轮演示对话（App.tsx:120-124 的 demo auto-run），
+      // 它请求 fs_write 审批 → 全局 ApprovalDialog 会盖住整页按钮。这里按 Esc 关掉它
+      // （Modal 用 document 捕获阶段监听 Escape，dispatch 到 document 就能触发 onClose）。
+      const dismiss = async () => {
+        for (let attempt = 0; attempt < 12; attempt += 1) {
+          const open = await evaluate(cdp, '(() => !!document.querySelector(\'.modal-overlay\'))()');
+          if (!open) return true;
+          await evaluate(cdp, '(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true; })()');
+          await sleep(200);
+        }
+        return false;
+      };
+
+      // 填表：React 受控输入必须走 native setter + input 事件；select 走 change 事件。
+      const filled = await evaluate(cdp, `(() => {
+        const form = document.querySelector('[data-schedule-create]');
+        const select = form.querySelector('select[aria-label="目标会话"]');
+        const nameBox = form.querySelector('input[aria-label="任务名称"]');
+        const promptBox = form.querySelector('textarea[aria-label="提示词"]');
+        const everySelect = form.querySelector('select[aria-label="间隔"]');
+        const setText = (node, value) => {
+          const proto = node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          Object.getOwnPropertyDescriptor(proto, 'value').set.call(node, value);
+          node.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        setText(nameBox, ${JSON.stringify(name)});
+        setText(promptBox, '只回一句话：OK。');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(everySelect, '60');
+        everySelect.dispatchEvent(new Event('change', { bubbles: true }));
+        return { name: nameBox.value, prompt: promptBox.value, every: everySelect.value, session: select.value };
+      })()`);
+      add('表单能填进名称 / 提示词 / 60 秒间隔（受控组件值真的变了）',
+        !!filled && filled.name === name && filled.prompt === '只回一句话：OK。' && filled.every === '60' && !!filled.session,
+        filled ? 'name=' + filled.name + ' · every=' + filled.every + ' · session=' + filled.session : '填表失败');
+
+      await dismiss();
+      const submitted = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-create] button[type=submit]');
+        if (!button) return { missing: '没有提交按钮' };
+        button.scrollIntoView({ block: 'center' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点「新建」：按钮命中自己', submitted.ok, submitted.ok ? '命中按钮' : submitted.detail);
+      if (!submitted.ok) return checks;
+
+      const created = await waitFor(`(() => {
+        const rows = [...document.querySelectorAll('[data-schedule-row]')];
+        const row = rows.find(node => (node.querySelector('.schedules-cell-name strong') || {}).textContent === ${JSON.stringify(name)});
+        if (!row) return null;
+        const nameBox = document.querySelector('input[aria-label="任务名称"]');
+        const promptBox = document.querySelector('textarea[aria-label="提示词"]');
+        return {
+          id: row.getAttribute('data-schedule-row'),
+          total: rows.length,
+          first: rows[0].getAttribute('data-schedule-row'),
+          next: ((row.querySelector('[data-schedule-next]') || {}).textContent || '').trim(),
+          last: ((row.querySelector('.schedules-last') || {}).textContent || '').trim(),
+          cleared: !!nameBox && !!promptBox && nameBox.value === '' && promptBox.value === '',
+        };
+      })()`);
+      add('新建成功后列表里出现新行（3 → 4）', !!created && created.total === 4,
+        created ? 'rows=' + created.total : '8 秒内没等到新行');
+      if (!created) return checks;
+      add('新行「下次」立刻有值（60 秒后，HH:mm）', /^\d{2}:\d{2}$/.test(created.next), created.next);
+      add('60 秒的任务排到列表最前（按 nextRunAt 重排）', created.first === created.id,
+        'first=' + created.first + ' · new=' + created.id);
+      add('提交成功后表单清空', created.cleared === true, 'name/prompt 清空：' + created.cleared);
+
+      const before = await evaluate(cdp, `(() => {
+        const row = document.querySelector('[data-schedule-row="${created.id}"]');
+        if (!row) return null;
+        return {
+          next: ((row.querySelector('[data-schedule-next]') || {}).textContent || '').trim(),
+          last: ((row.querySelector('.schedules-last') || {}).textContent || '').trim(),
+        };
+      })()`);
+      await dismiss();
+      const ran = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="${created.id}"] [data-schedule-run]');
+        if (!button) return { missing: '没有 [data-schedule-run]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点「立即执行」：按钮命中自己', ran.ok, ran.ok ? '命中按钮' : ran.detail);
+      if (!ran.ok) return checks;
+
+      const pending = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="${created.id}"]');
+        if (!row) return null;
+        const next = row.querySelector('[data-schedule-next]');
+        if (!next || next.getAttribute('data-schedule-next') !== 'pending') return null;
+        return {
+          text: (next.textContent || '').trim(),
+          last: ((row.querySelector('.schedules-last') || {}).textContent || '').trim(),
+          toast: [...document.querySelectorAll('.toast')].map(node => (node.textContent || '').replace(/\\s+/g, ' ').trim()).join(' | '),
+        };
+      })()`, 6000);
+      add('排期后该行「下次」变成「已排入下一轮 · 15 秒内」',
+        !!pending && pending.text === '已排入下一轮 · 15 秒内', pending ? pending.text : '没等到 pending');
+      add('toast 出现且说的是「已排入下一轮」（不是「已执行」）',
+        !!pending && /已排入下一轮 · 15 秒内执行/.test(pending.toast), pending ? pending.toast : '没有 toast');
+      add('排期不动「上次 / 次数」——这一下确实没执行',
+        !!pending && !!before && pending.last === before.last, before && pending ? before.last + ' → ' + pending.last : '读不到');
+
+      // 8 秒后页面自己重拉列表：pending 让位给真实排期（mock 的 run 把 nextRunAt 置到当下）。
+      const reverted = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="${created.id}"]');
+        if (!row) return null;
+        const next = row.querySelector('[data-schedule-next]');
+        if (!next || next.getAttribute('data-schedule-next') !== 'scheduled') return null;
+        return (next.textContent || '').trim();
+      })()`, 14000);
+      add('8 秒后重新拉列表，状态回到真实排期（HH:mm）',
+        !!reverted && /^\d{2}:\d{2}$/.test(reverted), reverted || '14 秒内没回到 scheduled');
+
+      await dismiss();
+      const toggled = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="${created.id}"] [data-schedule-toggle]');
+        if (!button) return { missing: '没有 [data-schedule-toggle]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点「停用」：按钮命中自己', toggled.ok, toggled.ok ? '命中按钮' : toggled.detail);
+      const off = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="${created.id}"]');
+        if (!row) return null;
+        const chip = (row.querySelector('.schedules-chip') || {}).textContent || '';
+        const toggle = (row.querySelector('[data-schedule-toggle]') || {}).textContent || '';
+        if (chip.trim() !== '禁用') return null;
+        return { chip: chip.trim(), toggle: toggle.trim() };
+      })()`, 6000);
+      add('停用后 chip 文案变「禁用」，按钮变「启用」',
+        !!off && off.chip === '禁用' && off.toggle === '启用', off ? off.chip + ' / ' + off.toggle : '6 秒内没变');
+
+      await dismiss();
+      await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="${created.id}"] [data-schedule-toggle]');
+        if (!button) return { missing: '没有 [data-schedule-toggle]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const on = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="${created.id}"]');
+        if (!row) return null;
+        const chip = ((row.querySelector('.schedules-chip') || {}).textContent || '').trim();
+        return chip === '启用' ? chip : null;
+      })()`, 6000);
+      add('再点一次恢复「启用」', on === '启用', on || '6 秒内没变回启用');
+
+      // 删除走 window.confirm：e2e 里把它替成「确认」，不为一个确认框去点系统弹窗。
+      await evaluate(cdp, '(() => { window.confirm = () => true; return true; })()');
+      await dismiss();
+      const removed = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="${created.id}"] [data-schedule-delete]');
+        if (!button) return { missing: '没有 [data-schedule-delete]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('真鼠标点「删除」：按钮命中自己', removed.ok, removed.ok ? '命中按钮' : removed.detail);
+      const gone = await waitFor(`(() => {
+        if (document.querySelector('[data-schedule-row="${created.id}"]')) return null;
+        return document.querySelectorAll('[data-schedule-row]').length;
+      })()`, 6000);
+      add('确认后该行消失（列表回到 3 条）', gone === 3, 'rows=' + gone);
+
+      // 空态：把剩下三条种子也删掉（mock 全在页面内存里，删完即空）。
+      for (const id of ['sched_demo_interview', 'sched_demo_digest', 'sched_demo_weekly']) {
+        await dismiss();
+        await clickWithScript(cdp, `
+          const button = document.querySelector('[data-schedule-row="${id}"] [data-schedule-delete]');
+          if (!button) return { missing: '行已不在' };
+          button.scrollIntoView({ block: 'center', inline: 'nearest' });
+          const rect = button.getBoundingClientRect();
+          const x = Math.round(rect.x + rect.width / 2);
+          const y = Math.round(rect.y + rect.height / 2);
+          const hit = document.elementFromPoint(x, y);
+          return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+            hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+        await sleep(180);
+      }
+      const empty = await waitFor(`(() => {
+        const node = document.querySelector('[data-schedules-empty]');
+        if (!node) return null;
+        return (node.textContent || '').replace(/\\s+/g, ' ').trim();
+      })()`, 8000);
+      add('删空后给空态说明卡而不是空白',
+        !!empty && /还没有定时任务。新建一条，让 Lumen 按节奏自己干活。/.test(empty),
+        empty ? empty.slice(0, 80) : '8 秒内没等到空态');
+      add('空态时表格整块收掉',
+        await evaluate(cdp, '(() => document.querySelectorAll(\'[data-schedule-row]\').length === 0)()'));
+      return checks;
+    },
+  },
+  {
+    // 窄屏（390×844）：表格必须变成卡片，标签靠 `::before { content: attr(data-label) }` 补，
+    // 且三个操作按钮在触摸宽度下仍然点得到——这一组顺手用真鼠标点两个按钮证明它不是摆设。
+    key: 'schedules-narrow',
+    path: '/schedules?demo=1',
+    title: '定时任务 · 窄屏 390×844 卡片化',
+    viewport: { width: 390, height: 844, mobile: true },
+    timeout: 20000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      add('视口确实是 390 宽（<= 420）', window.innerWidth <= 420, 'innerWidth=' + window.innerWidth);
+      add('整页没有横向溢出（scrollWidth <= innerWidth + 2）',
+        document.documentElement.scrollWidth <= window.innerWidth + 2,
+        'scrollWidth=' + document.documentElement.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      const head = document.querySelector('.schedules-head');
+      add('窄屏隐藏表头', !head || getComputedStyle(head).display === 'none',
+        head ? 'display=' + getComputedStyle(head).display : '没有表头');
+      const cards = [...document.querySelectorAll('[data-schedule-card]')];
+      add('三条任务转成三张卡片', cards.length === 3, 'cards=' + cards.length);
+      const card = cards[0];
+      if (card) {
+        const rect = node => node.getBoundingClientRect();
+        const nameCell = card.querySelector('.schedules-cell-name');
+        const nextCell = card.querySelector('[data-schedule-next]');
+        const actions = card.querySelector('.schedules-actions');
+        add('卡片不越过视口右边界', rect(card).right <= window.innerWidth + 2,
+          'right=' + Math.round(rect(card).right) + ' · innerWidth=' + window.innerWidth);
+        add('名称 / 下次 / 操作纵向排列（一排压一排）',
+          !!nameCell && !!nextCell && !!actions
+            && rect(nameCell).bottom <= rect(nextCell).top + 2 && rect(nextCell).bottom <= rect(actions).top + 2,
+          [nameCell, nextCell, actions].map(node => node ? Math.round(rect(node).top) : 'x').join(' → '));
+        const labels = [...card.querySelectorAll('.schedules-cell[data-label]')]
+          .map(node => getComputedStyle(node, '::before').content);
+        add('每个字段由 data-label 提供左侧标签',
+          labels.length >= 3 && labels.every(text => text && text !== 'none' && text !== 'normal'),
+          labels.join(' / '));
+        add('卡片里三个操作按钮都在',
+          card.querySelectorAll('.schedules-actions .button').length === 3,
+          'buttons=' + card.querySelectorAll('.schedules-actions .button').length);
+      }
+      return { checks };
+    })()`,
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail == null ? '' : String(detail) });
+      const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const waitFor = async (expression, timeout = 7000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          const value = await evaluate(cdp, expression);
+          if (value) return value;
+          await sleep(150);
+        }
+        return null;
+      };
+      const target = await evaluate(cdp, `(() => {
+        const card = document.querySelector('[data-schedule-card]');
+        return card ? card.getAttribute('data-schedule-row') : '';
+      })()`);
+      if (!target) { add('取到一张卡片', false, '没有 [data-schedule-card]'); return checks; }
+      // ?demo=1 会让 App 首屏自动跑一轮演示对话（App.tsx:120-124 的 demo auto-run），
+      // 它请求 fs_write 审批 → 全局 ApprovalDialog 会盖住整页按钮。这里按 Esc 关掉它
+      // （Modal 用 document 捕获阶段监听 Escape，dispatch 到 document 就能触发 onClose）。
+      const dismiss = async () => {
+        for (let attempt = 0; attempt < 12; attempt += 1) {
+          const open = await evaluate(cdp, '(() => !!document.querySelector(\'.modal-overlay\'))()');
+          if (!open) return true;
+          await evaluate(cdp, '(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return true; })()');
+          await sleep(200);
+        }
+        return false;
+      };
+
+      await dismiss();
+      const toggled = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="${target}"] [data-schedule-toggle]');
+        if (!button) return { missing: '卡片里没有 [data-schedule-toggle]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('窄屏下「停用」按钮真的点得到', toggled.ok, toggled.ok ? '命中按钮' : toggled.detail);
+      const flipped = await waitFor(`(() => {
+        const card = document.querySelector('[data-schedule-row="${target}"]');
+        if (!card) return null;
+        const chip = ((card.querySelector('.schedules-chip') || {}).textContent || '').trim();
+        return chip === '禁用' ? chip : null;
+      })()`);
+      add('点完卡片里的 chip 变成「禁用」', flipped === '禁用', flipped || '7 秒内没变');
+
+      await dismiss();
+      const ran = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="${target}"] [data-schedule-run]');
+        if (!button) return { missing: '卡片里没有 [data-schedule-run]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('窄屏下「立即执行」按钮真的点得到', ran.ok, ran.ok ? '命中按钮' : ran.detail);
+      const pending = await waitFor(`(() => {
+        const card = document.querySelector('[data-schedule-row="${target}"]');
+        if (!card) return null;
+        const next = card.querySelector('[data-schedule-next]');
+        return next && next.getAttribute('data-schedule-next') === 'pending' ? (next.textContent || '').trim() : null;
+      })()`);
+      add('点完「下次」变成「已排入下一轮 · 15 秒内」',
+        !!pending && /已排入下一轮 · 15 秒内/.test(pending), pending || '7 秒内没变');
+
+      const overflow = await evaluate(cdp, `(() => ({
+        scroll: document.documentElement.scrollWidth,
+        inner: window.innerWidth,
+        toast: !!document.querySelector('.toast'),
+      }))()`);
+      add('交互后整页仍无横向溢出（scrollWidth <= innerWidth + 2）',
+        !!overflow && overflow.scroll <= overflow.inner + 2,
+        overflow ? 'scrollWidth=' + overflow.scroll + ' · innerWidth=' + overflow.inner : '读不到');
+      return checks;
+    },
+  },
 ];
 
 // ---------- 主流程 ----------
