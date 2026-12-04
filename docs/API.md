@@ -3463,11 +3463,11 @@ interface AttemptRecord extends Timestamped {
 
 ## 体检（Doctor）
 
-`GET /api/doctor` 需要令牌，只读。它不是「实例整体怎么样」的另一个版本（那是 `GET /api/diagnostics`：体积大、逐项脱敏的诊断包），而是回答**「现在为什么不对劲」**：固定十二项检查，每项一句结论 + 一条可复制的 hint；技能库里一旦有技能，再多两项按需检查 `skills.thin-description`（第 13 项）与 `skills.idle`（第 14 项，见下）。CLI 的 `lumen doctor [--json]` 打的是**同一个函数产出的同一份报告**（`crates/lumen-api/src/routes/doctor.rs::report`），所以页面上看到什么、命令行就打印什么。
+`GET /api/doctor` 需要令牌，只读。它不是「实例整体怎么样」的另一个版本（那是 `GET /api/diagnostics`：体积大、逐项脱敏的诊断包），而是回答**「现在为什么不对劲」**：固定十三项检查，每项一句结论 + 一条可复制的 hint；技能库里一旦有技能，再多两项按需检查 `skills.thin-description`（第 14 项）与 `skills.idle`（第 15 项，见下）。CLI 的 `lumen doctor [--json]` 打的是**同一个函数产出的同一份报告**（`crates/lumen-api/src/routes/doctor.rs::report`），所以页面上看到什么、命令行就打印什么。
 
 CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同，只在顶层多一个 `fixes` 数组，列出**只做三件安全动作**的结果（建 `<dataDir>/exports/`、清超龄 `.tmp`、修剪 90 天前的按天台账，见下文）。**端点不提供修复**，`GET /api/doctor` 永远只读。
 
-每个 `checks[]` 还带一个布尔 `fixable`：`false` = **只报告、`--fix` 不碰它**，`--fix` 只多打一行 `跳过（需人工确认）：<id>`，一个字节都不改。目前 `fixable: false` 的是四项：两项会话引用体检（`sessions.preset-missing` / `sessions.skill-missing`）与两项技能体检（`skills.thin-description` / `skills.idle`）——后两者的「修」是改一句人写的话、或在「删技能」和「补说明 + 加白名单」之间二选一，没有可以自动做的安全动作（体检不替人删技能）。
+每个 `checks[]` 还带一个布尔 `fixable`：`false` = **只报告、`--fix` 不碰它**，`--fix` 只多打一行 `跳过（需人工确认）：<id>`，一个字节都不改。目前 `fixable: false` 的是五项：`data.dir-fs`（把数据目录搬到本地盘不是在报告里能做完的事）、两项会话引用体检（`sessions.preset-missing` / `sessions.skill-missing`）与两项技能体检（`skills.thin-description` / `skills.idle`）——后两者的「修」是改一句人写的话、或在「删技能」和「补说明 + 加白名单」之间二选一，没有可以自动做的安全动作（体检不替人删技能）。
 
 另有一个**可缺省**的字符串 `remedy`：`fixable` 回答「`--fix` 做不做」，`remedy` 回答「人按哪里就能好」。它比 `hint` 严得多——`hint` 每项都有（解释问题在哪），`remedy` 只在真存在一个「知道按哪儿、按一下就能收敛」的动作时才写，所以现在**只有那两项会话引用体检与 `skills.thin-description` / `skills.idle` 在非 `ok` 时**带它，其余各项一律不出现这个键（不是 `null`，与 `fixes` 同一个风格：缺键 = 没有）。
 
@@ -3487,11 +3487,12 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 
 **不许**把 warn 当 fail 用（用户没在受损），也**不许**为了页面好看把 warn 压成 ok（坑还在）。
 
-### 十二项检查
+### 十三项检查
 
 | id | 结论来自 | `facts` 关键字段 |
 | --- | --- | --- |
 | `data-dir` | 往 `<dataDir>` 写 `.doctor-<pid>-<nanos>.tmp` 再删掉 | `dir`,`exists`,`removed` |
+| `data.dir-fs` | 读 `/proc/self/mountinfo`，按**最长前缀**找 `<dataDir>` 所在挂载点的 fstype（解 `\040` / `\011` / `\012` / `\134` 转义）；`nfs` / `nfs4` / `cifs` / `smb3` / `smbfs` / `9p` / `fuse.*` → **warn**（`flock` 在这类文件系统上可能不互斥，独占锁的保证变弱），其余 → ok。非 Linux 不读 mountinfo，`fstype` 记 `unknown`、恒 ok。**只报告，`fixable: false`** | `dir`,`fstype`,`network`,`platform` |
 | `instance-lock` | 解析 `<dataDir>/lumen.lock`：pid 是不是本进程 / 进程是否还在 / 心跳是否 <5 分钟 | `holderPid`,`holderAlive`,`heldByThisProcess`,`heartbeatAt`,`heartbeatAgeSecs` |
 | `database` | `PRAGMA user_version` 对 `SCHEMA_VERSION`、`PRAGMA quick_check`、WAL 体积 | `schemaVersion`,`expectedSchemaVersion`,`quickCheck`,`walBytes` |
 | `plugins` | 库里那份 `plugins.status`（**不重扫**）：`blocked` / `error` / `last_crash` / 缺依赖，每类最多列 5 条 | `installed`,`loaded`,`blocked[]`,`error[]`,`disabled[]`,`crashes[]`,`missingDependencies[]` |
@@ -3575,14 +3576,14 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 
 另一条（`sessions.preset-missing`）是：`预设已被删除：在聊天页「套用预设」重新选一个（会覆盖这条会话的旧引用），或直接清掉该会话的 meta.presetId。` 人读渲染里 `→` 打的是 `hint`、`⇒` 打的是 `remedy`，两条都在 `[warn]`/`[fail]` 下面缩进。
 
-为什么另外十项不给（两条按需的技能体检 `skills.thin-description` / `skills.idle` 之外）：`backup` / `providers` / `upgrade` 这些的「下一步」都要人先做取舍（备份能不能停服务、apiKey 填什么、要不要信任公钥），写一条 remedy 只会变成第二句 `hint`。判据是「有没有一个按钮能让这一项收敛」，没有就不写——宁缺勿滥。
+为什么另外十一项不给（`data.dir-fs` 与两条按需的技能体检 `skills.thin-description` / `skills.idle` 之外）：`backup` / `providers` / `upgrade` 这些的「下一步」都要人先做取舍（备份能不能停服务、apiKey 填什么、要不要信任公钥），写一条 remedy 只会变成第二句 `hint`。判据是「有没有一个按钮能让这一项收敛」，没有就不写——宁缺勿滥。
 
 ### 它刻意不做的事
 
 - **不做出网探测**：`network` 只报配置，要真连通性走 `POST /api/network/test`（hint 直接指过去）。doctor 是给人贴进工单的，不能因为一条代理挂了就卡十秒。
 - **不扫描插件目录**：扫描会改写 `plugins.status`，体检不该改被体检的东西；状态取库里的现值（`blocked`/`error` 仍是扫描时的结论）。
 - **不改存储层**：只有 `PRAGMA` 与现成的 `Store` 方法（`app_settings` / `list_plugins` / `list_grants` / `call`）。读授权用 `list_grants` 而不是 `grant_view`——后者会顺手写授权记录。
-- 十二项检查里唯一的写操作是 `data-dir` 的探针文件（写完立刻删）——「可写」只能这么验，它也是唯一一项必须落到磁盘上的检查。`--fix` 的写只发生在 CLI 那条路上（且只在 `--fix` 打开时）。
+- 十三项检查里唯一的写操作是 `data-dir` 的探针文件（写完立刻删）——「可写」只能这么验，它也是唯一一项必须落到磁盘上的检查。`--fix` 的写只发生在 CLI 那条路上（且只在 `--fix` 打开时）。
 - 不包含：`/api/network/test` 式的连通性探测、日志尾部、正在跑的任务列表、用量与计费、插件市场可达性。这些各自有专门的入口，塞进体检会让它从「一眼看结论」变成「再读一份诊断包」。
 
 ### CLI
@@ -3677,7 +3678,7 @@ lumen doctor --remote http://127.0.0.1:7787 --watch --fail-only
 
 四条边界与 `--watch` 本身一致，值得单独点名：
 
-1. **首轮永远整表**：两个开关都不碰第一轮的十二项表与那行「之后…」说明，否则人不知道基线长什么样。收尾句会按档位改措辞（`之后只在变坏时打印，变好只报一行合计（每 30 秒；Ctrl-C 停）` / `之后只打 fail 相关（…）`），免得安静了几十轮之后以为程序卡住。
+1. **首轮永远整表**：两个开关都不碰第一轮的十三项表与那行「之后…」说明，否则人不知道基线长什么样。收尾句会按档位改措辞（`之后只在变坏时打印，变好只报一行合计（每 30 秒；Ctrl-C 停）` / `之后只打 fail 相关（…）`），免得安静了几十轮之后以为程序卡住。
 2. **退出码不变**：过滤只发生在打印前；哪一轮有 `fail`（或单轮跑不起来）最终退出码仍是 1，与开不开这两个开关无关。
 3. **只配 `--watch`**：没有 `--watch` 就给 `--only-changes` / `--fail-only` 是退出码 2（没有「之后」可过滤），且在碰数据目录之前返回；`--json` / `--fix` / `--dry-run` 的互斥沿用原有规则（同样退出码 2）。`--verbose` 只在 `--watch --only-changes` 下改变输出，别处给了不报错、也没有效果。
 4. **合计行只在真打了行的时候出现**：安静档静默的一轮连合计都不打——合计就是「没事」的另一种说法，`tail -f` 里一样是噪声。要看每轮计数就别开这两个开关。
@@ -3756,7 +3757,7 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
 
 ### `--fix`：只做三件安全动作
 
-`lumen doctor --fix` 在跑完上面十二项**之后**，执行**且仅执行**下表三件事。默认（不带 `--fix`）行为完全不变；`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
+`lumen doctor --fix` 在跑完上面十三项**之后**，执行**且仅执行**下表三件事。默认（不带 `--fix`）行为完全不变；`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
 
 | id | 动作 | 什么时候算 `done` | 边界（这些不碰） |
 | --- | --- | --- | --- |
@@ -3773,14 +3774,14 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
  "fixes":[{"id":"backup-dir","level":"done","title":"创建备份目录","detail":"已创建 /home/me/.lumen/exports","facts":{"path":"/home/me/.lumen/exports","created":true,"exists":true,"dryRun":false}},
           {"id":"tmp-cleanup","level":"skipped","title":"清理临时残留","detail":"没有超过 1 小时的 .tmp（扫到 1 个，1 个还在写）","facts":{"dir":"/home/me/.lumen/plugin-config","removed":0,"wouldRemove":0,"kept":1,"dryRun":false}},
           {"id":"prune-stats","level":"done","title":"修剪按天台账","detail":"已从 plugin_stats_daily 删除 2 行（day < 2026-09-03，保留最近 90 天）","facts":{"keepDays":90,"cutoff":"2026-09-03","removed":2,"wouldRemove":0,"dryRun":false}}],
- "fixesNote":"修复在十二项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十二项），下一轮体检才知道修好没有。"}
+ "fixesNote":"修复在十三项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十三项），下一轮体检才知道修好没有。"}
 ```
 
 人读模式在「合计」后面追加一段：
 
 ```
 修复（--fix）：3 项
-  注：修复在十二项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十二项），下一轮体检才知道修好没有。
+  注：修复在十三项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十三项），下一轮体检才知道修好没有。
 [done]    创建备份目录 — 已创建 /home/me/.lumen/exports
 [skipped] 清理临时残留 — 没有超过 1 小时的 .tmp（扫到 1 个，1 个还在写）
 [done]    修剪按天台账 — 已从 plugin_stats_daily 删除 2 行（day < 2026-09-03，保留最近 90 天）
@@ -3818,13 +3819,13 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
 | 同一天跑多次 | 文件名固定、覆盖同一份，不堆 `skills-missing-<日期>` 这种文件 |
 | `--dry-run` | 只回一句 `--dry-run，没有写 <路径>`，一个字节都不落盘 |
 | 没有缺失项 | **不建文件，也不删旧文件**（删不删是人的决定），连提示都没有 |
-| 写失败（`exports` 被占、只读盘…） | 只 warn：`写不进 <路径>：<系统原话>（不影响退出码）`，退出码仍只按十二项检查与三条修复算 |
+| 写失败（`exports` 被占、只读盘…） | 只 warn：`写不进 <路径>：<系统原话>（不影响退出码）`，退出码仍只按十三项检查与三条修复算 |
 | 读不出会话表 | 什么都不写——那一项自己已经是 `fail`，再补一句「没写清单」只是噪音 |
 | `--watch` | 文件照更新，但不把那行提示塞进退化的 diff 流（否则每轮都「有变化」） |
 
 表格里的一格会转义 `|`、换行并截断到 160 字符（技能名来自用户可写的 `meta.skills`）；行顺序跟着会话 `id` 升序，同一份库每次生成的内容除时间戳外一致。
 
-**做完不重跑检查，这是刻意的**：顺序是「先跑十二项 → 再修」，所以报告里的十二项是修复**前**那一刻的状态——`backup` 项可能还在说「没有 exports/」，而 `fixes` 里已经是 `[done]`。重跑会让人以为「修好了、体检通过」，而事实是下一轮体检才知道。
+**做完不重跑检查，这是刻意的**：顺序是「先跑十三项 → 再修」，所以报告里的十三项是修复**前**那一刻的状态——`backup` 项可能还在说「没有 exports/」，而 `fixes` 里已经是 `[done]`。重跑会让人以为「修好了、体检通过」，而事实是下一轮体检才知道。
 
 ### 刻意不做进 `--fix` 的事
 

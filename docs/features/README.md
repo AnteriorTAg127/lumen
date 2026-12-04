@@ -191,7 +191,7 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M60 | 0.52.0 | 待确认收件箱 `GET /api/approvals/inbox`（工具审批 + 插件页面动作统一形状、`detail` 脱敏、GET 只读不动过期项），审计页顶部「待确认」卡（允许 / 拒绝直接打各自的 resolve 端点）；插件崩溃记录补 `op` 与 `argsPreview`（脱敏、按字符截 200）；e2e 窄屏从「看得见」升级到「点得通」（知识库弹窗 / 导出菜单 / 轨迹切换，**34 页 309 项**）；修导出菜单在 390 宽下左溢出的真 bug（`≤620px` 改左对齐并夹宽）并给菜单补「点空白 / Escape 收起」 |
 | M61 | 0.53.0 | 待确认的**唯一裁决入口** `POST /api/approvals/resolve`（按 `pa_` 前缀分流页面动作与工具审批，200/400/404/410 四种状态，过期留 5 分钟墓碑）；工具审批补 TTL（默认 600 秒、`LUMEN_APPROVAL_TTL_SECS` 可改，过期项不进收件箱但裁决回 410）；收件箱两类的 `expiresAt`/`remainingMs` 都有值，前端倒计时按秒递减、过期行灰化禁用；`scripts/smoke.sh` 363 项、e2e 34 页 311 项 |
 | M62 | 0.54.0 | `v0.54.0-q31` | 自动升级策略（patch/minor 建议 + 计划预览 + dryRun）、收件箱按来源过滤、插件详情与轨迹页窄屏真交互 |
-| M63 | 0.55.0 | `v0.55.0-r32` | 待确认只留一个读入口（旧端点带 deprecated）、`lumen doctor` 十项体检（现为十二项） |
+| M63 | 0.55.0 | `v0.55.0-r32` | 待确认只留一个读入口（旧端点带 deprecated）、`lumen doctor` 十项体检（现为十三项） |
 | M64 | 0.56.0 | `v0.56.0-s33` | 删除旧 `GET /api/approvals`（读只留收件箱）、`lumen doctor --fix` 三件安全动作 |
 | M65 | 0.57.0 | `v0.57.0-t34` | 审批队列事件优先（SSE 供内容、10 秒轮询只补 id、空闲不发请求） |
 | M66 | 0.58.0 | `v0.58.0-u35` | 插件日志级别/时间过滤与游标翻页、市场定期检查（只出建议）、崩溃记录带调用栈 |
@@ -221,7 +221,8 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M97 | 0.88.0 | `v0.88.0-y65` | **描述字数是服务端算的**：`SkillSummary`/`DraftSummary` 加 `descriptionChars`（与 `thinDescription` 同一次 `trim().chars().count()` 出，`description_metrics` 是唯一判据）；`lumen skill show` 打出「描述 N 字（不到 12 字…）」；编辑器实时显示「N / 12 字 · 再写 M 个字」——显示不 trim（打字时数字要动）、判定 trim（与后端同源），`11 字 + 1 空格` 的不对称被 e2e 钉住 |
 | M98 | 0.89.0 | `v0.89.0-z66` | **台账第四列「挡掉」**：迁移 v18 加 `skill_usage_daily.blocked`；提示词装配时「能在话题下挑中、却被会话/预设白名单挡在 12 槽位之外」的技能记 `Blocked`——白名单为空（不限）时恒 0，且 `blocked` 不进 `gap`（gap 的主语是模型看见过的技能）。`/skills` 新建五列台账表，0 显示 `—`（`0` 是断言、`—` 是无值），合计 >0 才出解释句。附带修掉演示模式里 `readSkill`/`saveSkill`/`toggleSkill`/`deleteSkill` 没有替身、`?demo=1` 仍打真接口留 404 的老 bug |
 | M99 | 0.90.0 | `v0.90.0-a67` | **台账时间窗可切 1 / 7 / 30 天**：档位记在 URL（`?usageDays=30`，`replaceState`，不写 localStorage——口径该可分享可断言）；切档同时做三件事：`offset: 0`、作废累积名单、`thinEpoch` 让在途旧页作废。**任何一次请求的 offset 只能对应当前 `days` 那一份名单** |
-| M100 | 0.91.0 | `v0.91.0-b68` | **冷技能**：医生加 `skills.idle`（12 项固定 + 2 项按需；冷 = 技能库全量 − 台账里四列有任一 >0 的名字，因为「四列全 0 的行」在数据里结构上不可能产生），1–4 warn / ≥5 fail，`--fix` 只打「跳过（需人工确认）」；`/skills` 左栏给冷技能标「没被用过」并加「只看没被用过的 N 个」开关（URL `?idleOnly=1`），**加载中一律不标**——「还不知道」不能画成「没用过」 |
+| M100 | 0.91.0 | `v0.91.0-b68` | **冷技能**：医生加 `skills.idle`（当时的 12 项固定 + 2 项按需；现为 13 项固定）；冷 = 技能库全量 − 台账里四列有任一 >0 的名字，因为「四列全 0 的行」在数据里结构上不可能产生），1–4 warn / ≥5 fail，`--fix` 只打「跳过（需人工确认）」；`/skills` 左栏给冷技能标「没被用过」并加「只看没被用过的 N 个」开关（URL `?idleOnly=1`），**加载中一律不标**——「还不知道」不能画成「没用过」 |
+| M103 | 0.94.0 | `v0.94.0-e71` | **数据目录的文件系统**：医生新增第 13 项固定检查 `data.dir-fs`——从 `/proc/self/mountinfo` 按最长前缀认出数据目录所在挂载点，NFS/CIFS/9p/fuse.sshfs 报 warn（`flock` 在那类盘上可能不互斥，独占锁保证变弱），本地盘报 ok；非 Linux 只写「不检查」；纯函数 `fstype_for_path` 可单测 |
 | M102 | 0.93.0 | `v0.93.0-d70` | **加进会话白名单**：冷技能两种病，描述短只治一半——不在白名单里就进不了提示词。左栏冷行与台账技能名各一颗「加进会话…」，浮层列出会话、已在白名单的灰行标出、PATCH 前做**并集**（整数组替换，只传新名字会清掉旧白名单）；`skills: []` 等于不限（删键）说清在浮层里；顺手补齐 `/cost /stats /chat /teams` 四页窄屏断言 |
 | M101 | 0.92.0 | `v0.92.0-c69` | **从诊断到修**：冷技能的判据下沉成 store 纯函数 `idle_skills(library, seen)`（只吃两份现成数据 → 体检与 CLI 不可能给出两份名单），CLI 新增 `lumen skill idle [--days N] [--json]`（一次看全，不像体检只列前 5 个）；`/skills?skill=<name>&focus=description` 深链把焦点直接送到描述框，并提示「补完描述还要加进会话/预设白名单」——补描述不会让技能自动被看见 |
 | M89 | 0.82.0 | `v0.82.0-s59` | **技能复盘分清新旧**：迁移 v17 `skill_registry(skill, first_seen_at, last_seen_at)`（upsert 只更新 `last_seen_at`，首见永不改写）+ `Store::touch_skill_seen`，唯一写入点是提示词装配（与 `Picked` 同批）；`skill_usage` 行加 `firstSeenAt`、`gaps[].kind`（`newcomer`/`stale`，窗口边界只比日期前缀）、`totals.newcomers`（全量、不受 20 条截断）；`/skills` 复盘条分两组、每组最多 3 个 chip |
@@ -251,4 +252,4 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | [skills.md](skills.md) | 技能库格式（`SKILL.md`/frontmatter/名字规则）、会话与预设的技能白名单、候选技能（draft）与它的分档/清理、检索索引与三个上限、使用台账（挑中/检索/读/挡掉 · 时间窗 · 翻页 · 复盘）、冷技能与 `lumen skill idle`、从诊断到修的深链 |
 | [plugin-management.md](plugin-management.md) | `/plugins` 页、运行时台账、备份与报告 |
 | [approval-ledger.md](approval-ledger.md) | 审批账本 v9、`/api/audit`、`/audit` 页、`lumen audit`、待确认收件箱 |
-| `lumen doctor`（无独立页，见 [API.md](../API.md) 的「体检（Doctor）」） | 十二项固定检查 + 两项按需出现的技能体检（描述过短、冷技能）、`--fix` 三件安全动作 + 缺失技能清单、`--remote`、`--watch` 去抖、`--webhook` 推送 |
+| `lumen doctor`（无独立页，见 [API.md](../API.md) 的「体检（Doctor）」） | 十三项固定检查 + 两项按需出现的技能体检（描述过短、冷技能）、`--fix` 三件安全动作 + 缺失技能清单、`--remote`、`--watch` 去抖、`--webhook` 推送 |
