@@ -341,3 +341,159 @@ async fn provider_failure_records_last_error_but_keeps_enabled() {
         "下一跳照常推进，避免每 tick 都撞同一个错误"
     );
 }
+
+/// 把一段文本压成「压平空白 + 截断」的形式，与调度器里的规则一致：
+/// 摘要里不许有换行，长度上限 200 字符，截断时末尾补 `…`。
+fn flattened(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[tokio::test]
+async fn successful_run_stores_message_id_and_summary() {
+    let (host, session) = host("记录产出").await;
+    let id = add_schedule(&host, &session, "记录这一轮").await;
+    host.store
+        .mark_session_schedule_due(&id)
+        .await
+        .expect("拉到到期");
+
+    let ran = scheduler::run_due(&host).await;
+    assert_eq!(ran, 1, "到期任务应当真的跑了一轮");
+
+    let messages = host.store.all_messages(&session.id).await.expect("消息");
+    let last_assistant = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+        .expect("一轮对话至少要落一条 assistant");
+
+    let schedule = host.store.get_session_schedule(&id).await.expect("任务");
+    assert_eq!(
+        schedule.last_message_id.as_deref(),
+        Some(last_assistant.id.as_str()),
+        "last_message_id 要指向会话里最后一条 assistant：{messages:#?}"
+    );
+
+    let summary = schedule
+        .last_summary
+        .as_deref()
+        .expect("成功一轮必须留摘要");
+    assert!(!summary.trim().is_empty(), "摘要不能是空白");
+    assert!(!summary.contains('\n'), "摘要要压成一行，实际: {summary:?}");
+    let expected = flattened(&last_assistant.text());
+    assert!(
+        expected.starts_with(summary.trim_end_matches('…')),
+        "摘要应当是最后一条 assistant 文本的前缀：摘要 {summary:?} / 原文 {expected:?}"
+    );
+    assert_eq!(schedule.runs, 1, "跑完才记，记一次");
+    assert_eq!(schedule.last_error, None, "成功要把上一次的错误清掉");
+}
+
+#[tokio::test]
+async fn failed_run_keeps_previous_summary() {
+    let (host, session) = host("失败不清摘要").await;
+    let id = add_schedule(&host, &session, "先成功后失败").await;
+
+    // 第一轮：Mock 正常回一段，落一条摘要。
+    host.store
+        .mark_session_schedule_due(&id)
+        .await
+        .expect("拉到到期");
+    assert_eq!(scheduler::run_due(&host).await, 1, "第一轮应当成功");
+    let after_ok = host.store.get_session_schedule(&id).await.expect("任务");
+    let previous_summary = after_ok.last_summary.clone().expect("第一次成功要留摘要");
+    let previous_message_id = after_ok
+        .last_message_id
+        .clone()
+        .expect("第一次成功要留消息 id");
+
+    // 第二轮：把会话指到一个必然连不上的提供商。链上只有主候选（非 auto 路由没有
+    // fallback），所以这一轮一定失败，不会回落到 Mock。
+    host.store
+        .upsert_provider(provider(
+            "prov_dead",
+            "连不上的提供商",
+            ProviderKind::OpenAi,
+            "http://127.0.0.1:1/v1",
+        ))
+        .await
+        .expect("provider");
+    let mut broken = host.store.get_session(&session.id).await.expect("会话");
+    broken.provider_id = Some("prov_dead".into());
+    host.store.update_session(broken).await.expect("改会话");
+
+    host.store
+        .mark_session_schedule_due(&id)
+        .await
+        .expect("拉到到期");
+    assert_eq!(scheduler::run_due(&host).await, 0, "第二轮注定失败");
+
+    let after_fail = host.store.get_session_schedule(&id).await.expect("任务");
+    assert!(
+        after_fail
+            .last_error
+            .as_deref()
+            .is_some_and(|e| !e.is_empty()),
+        "失败必须留下原因，实际: {:?}",
+        after_fail.last_error
+    );
+    assert_eq!(
+        after_fail.last_summary.as_deref(),
+        Some(previous_summary.as_str()),
+        "失败不清上一次的摘要（COALESCE 保留旧值）"
+    );
+    assert_eq!(
+        after_fail.last_message_id.as_deref(),
+        Some(previous_message_id.as_str()),
+        "失败也不动上一次的消息 id"
+    );
+    assert_eq!(after_fail.runs, 2, "两次都被记了");
+}
+
+#[tokio::test]
+async fn long_reply_is_truncated_to_200_chars() {
+    let (host, session) = host("长回复截断").await;
+    let id = add_schedule(&host, &session, "长文任务").await;
+    host.store
+        .mark_session_schedule_due(&id)
+        .await
+        .expect("拉到到期");
+
+    assert_eq!(scheduler::run_due(&host).await, 1, "应当跑成功一轮");
+
+    let messages = host.store.all_messages(&session.id).await.expect("消息");
+    let last_assistant = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+        .expect("要有一条 assistant");
+    let raw = flattened(&last_assistant.text());
+    assert!(
+        raw.chars().count() > 200,
+        "Mock 的普通回复本来就超过 200 字符，这条用例才有意义（实际 {} 字符）",
+        raw.chars().count()
+    );
+
+    let schedule = host.store.get_session_schedule(&id).await.expect("任务");
+    let summary = schedule.last_summary.as_deref().expect("要有摘要");
+    let chars = summary.chars().count();
+    assert!(
+        chars <= 201,
+        "摘要（含省略号）不超过 201 字符，实际 {chars}"
+    );
+    assert!(
+        summary.ends_with('…'),
+        "被截断时要补省略号，实际: {summary:?}"
+    );
+    assert_eq!(
+        summary.chars().count(),
+        201,
+        "200 个字符 + 一个省略号，不多不少"
+    );
+    let head: String = summary.chars().take(200).collect();
+    assert_eq!(
+        head,
+        raw.chars().take(200).collect::<String>(),
+        "前 200 字符要原样保留"
+    );
+}

@@ -11,7 +11,9 @@
 //!   UI 上分不清「排队中」和「卡住了」。
 //! - **同一时刻最多 2 个回合**（[`MAX_CONCURRENT`]）。拿不到名额就**跳过本 tick**，
 //!   不排队：排队等于把任务越堆越多，最后一拥而上把提供商打到限流。
-//! - **先跑后记**。回合结束才写 `last_run_at` / `next_run_at` / `runs`。
+//! - **先跑后记**。回合结束才写 `last_run_at` / `next_run_at` / `runs`；成功时一并写
+//!   `last_message_id` / `last_summary`（这一轮到底说了什么），失败只写 `last_error`
+//!   并保留上一次的产出。
 //!
 //! 先跑后记的代价写清楚：进程若在回合中途被杀，这一条仍是「到期」状态，下一 tick
 //! （15 秒后）会立刻重跑一次——用户会看到同一个提示词进了两次对话。反过来「先标记
@@ -147,24 +149,100 @@ async fn mark_schedule_meta(store: &Store, message_id: &str, schedule_id: &str) 
     }
 }
 
-/// 边跑回合边把事件流抽干，顺便记下本轮用户消息的 id。
+/// 摘要上限：200 个字符（按 `char` 数，不按字节）。超出的部分截掉再补 `…`，
+/// 所以最长是 201 个字符。
+const SUMMARY_MAX_CHARS: usize = 200;
+
+/// 抽干事件流时顺带记下的东西：本轮的用户消息、产出消息、产出文本。
+#[derive(Debug, Default)]
+struct TurnCapture {
+    /// `TurnStarted.user_message` 的 id：用来补 `meta.scheduleId`。
+    user_message_id: Option<String>,
+    /// 本轮的助手消息 id，取**最后一条**（工具循环里每一步都是一条新助手消息）。
+    assistant_message_id: Option<String>,
+    /// 最后那条助手消息的文本，按 `TextDelta` 顺序拼起来。
+    assistant_text: String,
+}
+
+impl TurnCapture {
+    /// 把一段文本压成一行摘要：空白折叠成单个空格，取前 200 个字符；被截断就补 `…`。
+    ///
+    /// 折叠空白是为了让 `last_summary` 在列表里始终只占一行：模型动不动回一段带
+    /// 空行和缩进的小作文，原样塞进去前端得自己再做一次 CSS 截断。
+    fn summary(&self) -> Option<String> {
+        summarize(&self.assistant_text)
+    }
+}
+
+fn summarize(text: &str) -> Option<String> {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    let truncated = flat.chars().count() > SUMMARY_MAX_CHARS;
+    let mut out: String = flat.chars().take(SUMMARY_MAX_CHARS).collect();
+    if truncated {
+        out.push('…');
+    }
+    Some(out)
+}
+
+/// 边跑回合边把事件流抽干，顺手记下本轮的用户消息与产出。
 ///
 /// 必须抽干：通道容量 256，长回答的 `TextDelta` 很快就能填满，没人收就轮到
 /// `tx.send` 阻塞，回合会停在中途等一个永远不会空出来的槽位。
-async fn drain_user_message(mut rx: mpsc::Receiver<ChatEvent>) -> Option<String> {
-    let mut user_message_id = None;
+///
+/// 用到的变体（按 `ChatEvent` 的实际定义，没有 `MessageCompleted` 这种名字）：
+/// - `TurnStarted { user_message, assistant_message_id }`：用户消息 id + 本轮助手消息的
+///   初始 id（消息在跑第一步之前就已经落库，占位为空）；
+/// - `TextDelta { message_id, delta }`：助手文本增量。`message_id` 变了就说明进了下一
+///   步，前面的文本丢掉——我们要的是**最后一条**助手消息；
+/// - `MessageUpdated { message }`：定稿，`message.text()` 是权威全文，覆盖增量拼出来的
+///   副本（定稿会带上被缓冲/被裁剪后的真实内容）；
+/// - `TurnFinished { message_id }`：最终消息 id，空串表示这一轮失败了。
+async fn drain_turn(mut rx: mpsc::Receiver<ChatEvent>) -> TurnCapture {
+    let mut capture = TurnCapture::default();
     while let Some(event) = rx.recv().await {
-        if let ChatEvent::TurnStarted {
-            user_message: Some(message),
-            ..
-        } = event
-        {
-            if message.role == Role::User {
-                user_message_id = Some(message.id);
+        match event {
+            ChatEvent::TurnStarted {
+                user_message,
+                assistant_message_id,
+                ..
+            } => {
+                if let Some(message) = user_message {
+                    if message.role == Role::User {
+                        capture.user_message_id = Some(message.id);
+                    }
+                }
+                if !assistant_message_id.is_empty() {
+                    capture.assistant_message_id = Some(assistant_message_id);
+                }
             }
+            ChatEvent::TextDelta { message_id, delta } => {
+                if capture.assistant_message_id.as_deref() != Some(message_id.as_str()) {
+                    capture.assistant_message_id = Some(message_id);
+                    capture.assistant_text.clear();
+                }
+                capture.assistant_text.push_str(&delta);
+            }
+            ChatEvent::MessageUpdated { message } if message.role == Role::Assistant => {
+                if capture.assistant_message_id.as_deref() != Some(message.id.as_str()) {
+                    capture.assistant_text.clear();
+                }
+                capture.assistant_message_id = Some(message.id.clone());
+                capture.assistant_text = message.text();
+            }
+            ChatEvent::TurnFinished { message_id, .. } if !message_id.is_empty() => {
+                if capture.assistant_message_id.as_deref() != Some(message_id.as_str()) {
+                    // 没见过这条消息的增量：宁可没有摘要，也不要拿上一步的文本冒充。
+                    capture.assistant_text.clear();
+                }
+                capture.assistant_message_id = Some(message_id);
+            }
+            _ => {}
         }
     }
-    user_message_id
+    capture
 }
 
 /// 跑一轮 tick：取到期任务、逐个执行，返回**成功**条数。
@@ -232,8 +310,11 @@ pub async fn run_due<H: ScheduleHost + ?Sized>(state: &Arc<H>) -> usize {
 /// 顺序（**先跑后记**，见模块注释）：
 /// 1. 读会话；已删除 → 记 `last_error` 并停用，返回错误；
 /// 2. 登记回合 → 跑完 `AgentService::run_turn` → 收尾登记；
-/// 3. `mark_session_schedule_run(id, started_at, next, error)`：成功记 `None`，
-///    失败记 `Some(err)`。**失败不自动停用**——网络抖动、模型抽风都不该让用户的
+/// 3. 成功走 `record_session_schedule_result(id, started_at, next, None, message_id,
+///    summary)`，把「这一轮说了什么」记到任务行上；失败走
+///    `mark_session_schedule_run(id, started_at, next, Some(err))`，**不清上次的产出**
+///    （store 侧 `COALESCE` 保留旧值）。拿不到助手消息时 `message_id` / `summary`
+///    传 `None`，同样保留旧值。**失败不自动停用**——网络抖动、模型抽风都不该让用户的
 ///    任务悄无声息地死掉；只有「会话没了」这种不可恢复的情形才停用。
 ///
 /// 下一跳从**收尾时刻**起算：60 秒的任务真跑了 90 秒，从开始时刻起算会立刻又到期，
@@ -294,24 +375,45 @@ pub async fn run_one<H: ScheduleHost + ?Sized>(
     request.cancel = Some(cancel);
 
     let (tx, rx) = mpsc::channel::<ChatEvent>(256);
-    let (result, user_message_id) =
-        tokio::join!(state.agent().run_turn(request, tx), drain_user_message(rx));
+    let (result, capture) = tokio::join!(state.agent().run_turn(request, tx), drain_turn(rx));
     state.finish_turn(&schedule.session_id);
 
     if result.is_ok() {
-        if let Some(message_id) = user_message_id {
-            mark_schedule_meta(state.store(), &message_id, &schedule.id).await;
+        if let Some(message_id) = capture.user_message_id.as_deref() {
+            mark_schedule_meta(state.store(), message_id, &schedule.id).await;
         }
     }
 
     // 3) 先跑后记：写回执行结果。
     let next = advance(&time::now_iso(), schedule.every_secs)?;
     let error_text = result.as_ref().err().map(ToString::to_string);
-    if let Err(err) = state
-        .store()
-        .mark_session_schedule_run(&schedule.id, &started_at, &next, error_text.as_deref())
-        .await
-    {
+    let written = match error_text.as_deref() {
+        // 失败：只记错误，**不动**上一次的产出。`COALESCE` 会让 `last_message_id` /
+        // `last_summary` 保持原值——「上次跑出来什么 + 这次为什么失败」比「只有错误」有用。
+        Some(err) => {
+            state
+                .store()
+                .mark_session_schedule_run(&schedule.id, &started_at, &next, Some(err))
+                .await
+        }
+        // 成功：把「这次说了什么」一并记到任务行上。没拿到助手消息时传 `None`，
+        // 与失败路径同理：`COALESCE` 保留旧值，而不是把上次的摘要擦成空。
+        None => {
+            let summary = capture.summary();
+            state
+                .store()
+                .record_session_schedule_result(
+                    &schedule.id,
+                    &started_at,
+                    &next,
+                    None,
+                    capture.assistant_message_id.as_deref(),
+                    summary.as_deref(),
+                )
+                .await
+        }
+    };
+    if let Err(err) = written {
         tracing::warn!(schedule = %schedule.id, error = %err, "写回定时任务执行结果失败");
     }
 

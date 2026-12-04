@@ -3207,6 +3207,82 @@ check "$(printf '%s' "$TICK_MSGS" | json '[m["meta"].get("scheduleId") for m in 
 check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$TICK_ID")" \
   "204" "清理调度器冒烟任务"
 
+# ---- 0.97.0：每跑完一轮，把「这次说了什么」记到任务行上 ----
+# 成功轮把 lastSummary / lastMessageId 写上去（并且顺着 id 真能查到那条 assistant 消息）；
+# 失败轮不清上一次的产出。失败用「会话被删」造：mock 回合本身不会失败，删会话是调度器
+# 唯一一条不需要真实 provider 就能确定失败的路径——它走的正是只写 last_error 的那条收尾
+# 分支（`mark_session_schedule_run(id, …, Some("会话已删除"))`），也就是 COALESCE 要防的
+# 那次调用。两轮都靠「把 next_run_at 拨到过去 + 等 tick」推动，与上一段同一套办法。
+say "定时任务的结果记录（lastSummary / lastMessageId）"
+RES_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"结果记录冒烟"}' | json 'd["id"]')
+RES_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
+  -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$RES_SID\",\"name\":\"冒烟·记住这次说了什么\",\"prompt\":\"把今天的进度整理成三条\",\"everySecs\":60}" \
+  | json 'd["id"]')
+python3 - "$DATA_DIR" "$RES_ID" <<'RESDUE'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+conn.execute(
+    "UPDATE session_schedules SET next_run_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+    (sys.argv[2],),
+)
+conn.commit()
+RESDUE
+
+RES_STATE=""
+for _ in $(seq 1 60); do
+  RES_STATE=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$RES_ID")
+  [[ "$(printf '%s' "$RES_STATE" | json 'str(d["runs"])')" == "1" ]] && break
+  sleep 0.5
+done
+check "$(printf '%s' "$RES_STATE" | json 'str(bool(d["lastSummary"]) and "\n" not in d["lastSummary"])')" \
+  "True" "成功一轮把摘要记到任务行上（lastSummary 非空、单行）"
+
+# 摘要必须是「最后一条 assistant 消息」的文本压出来的：压平空白、取前 200 个字符、
+# 超了补 …；lastMessageId 必须就是那条消息的 id（页面上要能直链过去）。
+RES_SUMMARY=$(printf '%s' "$RES_STATE" | json 'd["lastSummary"]')
+RES_CHECK=$(curl -fsS "${AUTH[@]}" "$BASE/sessions/$RES_SID/messages" | python3 -c 'import json,sys
+sched = json.loads(sys.argv[1])
+msgs = json.load(sys.stdin)
+assistants = [m for m in msgs if m["role"] == "assistant"]
+last = assistants[-1] if assistants else None
+flat = " ".join("".join(p.get("text", "") for p in last["parts"]).split()) if last else ""
+summary = sched["lastSummary"] or ""
+print("%s:%s:%s:%s" % (
+    last is not None and sched["lastMessageId"] == last["id"],
+    bool(flat) and flat.startswith(summary.rstrip("…")),
+    len(flat) > 200 and summary.endswith("…"),
+    len(summary) <= 201,
+))' "$RES_STATE")
+check "$RES_CHECK" "True:True:True:True" \
+  "lastMessageId 指向最后一条 assistant，lastSummary 是它压平后的前 200 字符 + …（≤201 字符）"
+
+check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/sessions/$RES_SID")" \
+  "200" "删掉会话（下一轮必然失败：会话已删除）"
+python3 - "$DATA_DIR" "$RES_ID" <<'RESDUE2'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+conn.execute(
+    "UPDATE session_schedules SET next_run_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+    (sys.argv[2],),
+)
+conn.commit()
+RESDUE2
+
+RES_FAIL=""
+for _ in $(seq 1 60); do
+  RES_FAIL=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$RES_ID")
+  [[ "$(printf '%s' "$RES_FAIL" | json 'str(d["runs"])')" == "2" ]] && break
+  sleep 0.5
+done
+check "$(printf '%s' "$RES_FAIL" | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+print("%s:%s:%s" % (d["lastError"], d["lastSummary"] == sys.argv[1], d["enabled"]))' "$RES_SUMMARY")" \
+  "会话已删除:True:False" "失败一轮只写 lastError，lastSummary 原样保留（COALESCE），任务自动停用"
+check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$RES_ID")" \
+  "204" "清理结果记录冒烟任务"
+
 # ---- 0.96.0：定时任务一直在失败，体检与 CLI 都一眼看见 ----
 # 不真造一次失败（provider 在这一轮里是 mock，造不出 401）：直接改库写 last_error，
 # 这正是「上一次 tick 失败、用户还没修」的状态。另一条健康的任务用来证明 --failing 会过滤。
