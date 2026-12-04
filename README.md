@@ -103,7 +103,7 @@ sdk/ 插件 SDK（wasm32）   web/ React SPA   plugins/ 示例插件 crate   des
 | --- | --- |
 | `scripts/dev.sh` | 缺 `web/dist` 时先构建前端，然后 `cargo run -p lumen-server`；`--no-web` 跳过前端 |
 | `scripts/smoke.sh` | 临时数据目录起真二进制，跑 **595 项**端到端断言（`BIN=… PORT=… bash scripts/smoke.sh`） |
-| `scripts/e2e-web.sh` | 真浏览器 e2e：headless Chromium 走 **58 页 / 869 项** DOM 断言，需本机 chromium（`CHROME_BIN` 可指定），默认不联网 |
+| `scripts/e2e-web.sh` | 真浏览器 e2e：headless Chromium 走 **63 组 / 917 项** DOM 断言，需本机 chromium（`CHROME_BIN` 可指定），默认不联网 |
 | `scripts/build-plugins.sh [name]` | 构建 `plugins/*` 到 `wasm32-unknown-unknown`，中间产物收在 `target/plugins-wasm/` 再按清单拷回 |
 | `scripts/verify-windows.ps1` | **真机 Windows 校验**（PowerShell 5.1+）：在临时数据目录里跑六节 16 项——CLI 能跑、起服务与健康检查、第二个实例退出码 3（独占锁）、硬杀后接管且会话仍在（WAL）、技能与候选读写、`lumen skill` 读同一份数据、`doctor --json` 的形状。默认自建自删，不碰 `%LOCALAPPDATA%\lumen`；失败退出码 1。Linux 侧只有交叉编译与 CI 的编译+单测，锁与 DDL 的**运行期**行为只能靠它 |
 | `scripts/cross-windows.sh` | 在 Linux 上交叉编译 Windows 可执行文件（mingw-w64 + `x86_64-pc-windows-gnu`） |
