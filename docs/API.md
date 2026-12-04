@@ -3463,13 +3463,13 @@ interface AttemptRecord extends Timestamped {
 
 ## 体检（Doctor）
 
-`GET /api/doctor` 需要令牌，只读。它不是「实例整体怎么样」的另一个版本（那是 `GET /api/diagnostics`：体积大、逐项脱敏的诊断包），而是回答**「现在为什么不对劲」**：固定十二项检查，每项一句结论 + 一条可复制的 hint；技能库里一旦有技能，再多一项按需检查 `skills.thin-description`（第 13 项，见下）。CLI 的 `lumen doctor [--json]` 打的是**同一个函数产出的同一份报告**（`crates/lumen-api/src/routes/doctor.rs::report`），所以页面上看到什么、命令行就打印什么。
+`GET /api/doctor` 需要令牌，只读。它不是「实例整体怎么样」的另一个版本（那是 `GET /api/diagnostics`：体积大、逐项脱敏的诊断包），而是回答**「现在为什么不对劲」**：固定十二项检查，每项一句结论 + 一条可复制的 hint；技能库里一旦有技能，再多两项按需检查 `skills.thin-description`（第 13 项）与 `skills.idle`（第 14 项，见下）。CLI 的 `lumen doctor [--json]` 打的是**同一个函数产出的同一份报告**（`crates/lumen-api/src/routes/doctor.rs::report`），所以页面上看到什么、命令行就打印什么。
 
 CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同，只在顶层多一个 `fixes` 数组，列出**只做三件安全动作**的结果（建 `<dataDir>/exports/`、清超龄 `.tmp`、修剪 90 天前的按天台账，见下文）。**端点不提供修复**，`GET /api/doctor` 永远只读。
 
-每个 `checks[]` 还带一个布尔 `fixable`：`false` = **只报告、`--fix` 不碰它**，`--fix` 只多打一行 `跳过（需人工确认）：<id>`，一个字节都不改。目前 `fixable: false` 的是三项：两项会话引用体检（`sessions.preset-missing` / `sessions.skill-missing`）与技能描述体检（`skills.thin-description`）——后者的「修」是改一句人写的话，没有可以自动做的安全动作。
+每个 `checks[]` 还带一个布尔 `fixable`：`false` = **只报告、`--fix` 不碰它**，`--fix` 只多打一行 `跳过（需人工确认）：<id>`，一个字节都不改。目前 `fixable: false` 的是四项：两项会话引用体检（`sessions.preset-missing` / `sessions.skill-missing`）与两项技能体检（`skills.thin-description` / `skills.idle`）——后两者的「修」是改一句人写的话、或在「删技能」和「补说明 + 加白名单」之间二选一，没有可以自动做的安全动作（体检不替人删技能）。
 
-另有一个**可缺省**的字符串 `remedy`：`fixable` 回答「`--fix` 做不做」，`remedy` 回答「人按哪里就能好」。它比 `hint` 严得多——`hint` 每项都有（解释问题在哪），`remedy` 只在真存在一个「知道按哪儿、按一下就能收敛」的动作时才写，所以现在**只有那两项会话引用体检与 `skills.thin-description` 在非 `ok` 时**带它，其余各项一律不出现这个键（不是 `null`，与 `fixes` 同一个风格：缺键 = 没有）。
+另有一个**可缺省**的字符串 `remedy`：`fixable` 回答「`--fix` 做不做」，`remedy` 回答「人按哪里就能好」。它比 `hint` 严得多——`hint` 每项都有（解释问题在哪），`remedy` 只在真存在一个「知道按哪儿、按一下就能收敛」的动作时才写，所以现在**只有那两项会话引用体检与 `skills.thin-description` / `skills.idle` 在非 `ok` 时**带它，其余各项一律不出现这个键（不是 `null`，与 `fixes` 同一个风格：缺键 = 没有）。
 
 ```json
 {"checks":[{"id":"data-dir","level":"ok","title":"数据目录可写","detail":"写入并删除探针文件成功","hint":"数据目录可写，不用做什么。","facts":{"dir":"…","exists":true,"removed":true},"fixable":true}],"summary":{"ok":11,"warn":1,"fail":0},"generatedAt":"2026-12-01T04:01:27Z","version":"0.73.0"}
@@ -3504,6 +3504,7 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 | `sessions.preset-missing` | 会话 `meta.presetId` 在 `agent_presets` 里查不到（预设被删 / 导入丢了）；1~4 个会话 → warn，≥5 → fail。**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `sessions`,`missingSessions`,`groups`,`presets[]{id,name,sessions}` |
 | `sessions.skill-missing` | 会话 `meta.skills` 里有磁盘上不存在的技能（`<dataDir>/skills/<name>/SKILL.md` 不在，或名字本身不合法）；阈值同上。**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `sessions`,`missingSessions`,`groups`,`skills[]{id,name,sessions}` |
 | `skills.thin-description` | **按需项**：`<dataDir>/skills/` 下每个 `SKILL.md` 的 `description`（缺省回落正文首行）`trim` 后按字符数 < 12；技能库为空时**不出现这一项**。最多 `warn`（描述短不阻止使用），**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `skills`,`thin`,`threshold`,`items[]{name,chars}` |
+| `skills.idle` | **按需项**：最近 7 天的技能台账（`Store::skill_usage(7)`）里 `picked`/`searched`/`read`/`blocked` 四列全 0 的技能（`items` 只含有事件的技能，所以是拿 `SkillStore::list()` 全量减掉露过面的名字）；1~4 个 → `warn`，≥5 → `fail`；技能库为空时**不出现这一项**。**只报告，`fixable: false`**，非 `ok` 时带 `remedy` | `skills`,`idle`,`days`,`since`,`ledgerSkills`,`items[]{name}` |
 
 ### 两条会话引用体检怎么计数
 
@@ -3536,6 +3537,26 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
  "fixable":false}
 ```
 
+### 冷技能体检（`skills.idle`）
+
+技能台账（`GET /api/skills/usage`，`Store::skill_usage(days)`）对每个技能记四列：`picked`（被挑进候选清单）、`searched`（出现在检索命中里）、`read`（被 `skill_read` 真读过）、`blocked`（本该进候选、却被白名单挡掉）。**四列在最近 7 天全是 0** 的技能叫「冷技能」：它既没被挑中、也没被搜到、也没被读过，连**挡掉**都没发生过——白名单里根本没提过它。换句话说，这个技能对模型完全不存在，大概率是一条废条目（描述写不到让人想起「什么时候该用它」）。
+
+- **为什么必须用「全量 − 出现过」而不是去 `items` 里找全 0 的行**：`skill_usage` 的 `items` 是 `skill_usage_daily` 按 `skill` 聚合出来的，**没有事件就没有行**。一个冷技能在任何真实数据里都不会以一行 `picked = searched = read = blocked = 0` 的形式存在——那行数据意味着「有人给它记了一笔『什么都没发生』」，而写侧（`bump_skill_usage`）一次只加一列，从不写 0 增量。所以分母取磁盘上的技能库（`SkillStore::list()`，`<dataDir>/skills/*/SKILL.md`），台账只用来**减掉**已经露过面的名字：`冷 = list() 的名字 − items 里四列之和 > 0 的名字`。按 `items` 判，这一项永远报 0 个冷技能——那是最坏的一种谎报 `ok`。
+- **窗口固定 7 天**：不跟页面上 1 / 7 / 30 天的开关走。窗口一旦可变，「昨天还 ok、今天 warn」就分不清是技能没人用了还是人把开关拨了；体检的结论要能跨天比较。
+- **分档**：1~4 个 → `warn`；≥5 → `fail`（`SKILL_IDLE_WARN_MAX`）。一个悬空引用只是「那一个会话套不回原样」，而技能攒到 5 个没人用，说明库里躺的是一批模型挑不中、也搜不到的条目，值得当坏消息报。0 个 → `ok`（`detail` 写「7 天内每个技能都至少被看见过一次」）。
+- **`detail`**：按名字升序列前 5 个（`a、b、c、d、e`），超过 5 个补 `等 N 个`（`N` 是**总数**，不是剩下的条数）。
+- **`remedy` 语义**：只有两条路，且都得人来选——**删掉它**，或者**给它补一句能说明「什么时候该用」的描述并加进某个会话/预设的白名单**（先 `lumen skill show <name>` 看正文）。体检不替人删技能，也不替人编那句话，所以 `fixable: false`，`--fix` 只打一行 `跳过（需人工确认）：skills.idle`。
+- **技能库为空时不出这一项**：与 `skills.thin-description` 同一条理由，「0 个技能的 0 个冷技能」没有任何可行动的信息，只会教人忽略体检。技能目录 / 台账**读失败**时按既有风格记一条 `fail`。
+
+```json
+{"id":"skills.idle","level":"warn","title":"有没有从没被看见的技能",
+ "detail":"最近 7 天有 2 个技能一次都没被看见（没挑中、没搜到、没读过，也没被白名单挡过）：aa-idle-cold、release-notes",
+ "hint":"先 `lumen skill show <name>` 看一眼正文：要么补一句「什么时候该用」并加进某个会话/预设的白名单，要么从 `<dataDir>/skills/<name>/` 删掉它。",
+ "remedy":"删掉它，或给它补一句能说明「什么时候该用」的描述并加进某个会话/预设的白名单（`lumen skill show <name>` 先看一眼正文）；只是警告/坏消息，`--fix` 不替人删技能。",
+ "facts":{"skills":6,"idle":2,"days":7,"since":"2026-11-27","ledgerSkills":4,"items":[{"name":"aa-idle-cold"},{"name":"release-notes"}]},
+ "fixable":false}
+```
+
 ### 为什么不动会话
 
 这两项**永远不自动修**（`fixable: false`，`--fix` 只打一行 `跳过（需人工确认）：sessions.preset-missing`）。删/改会话是破坏性的：清掉 `meta.presetId` 会把「这个会话套过哪个预设」这段历史抹掉，从 `meta.skills` 里删名字会改掉技能的权限边界，删会话更是不可逆。体检的职责是把不一致**摆出来**，怎么修（重建预设？把技能目录放回去？还是承认这条会话不再需要那个引用）只有人知道。所以这两项给的是 `hint` + `remedy`，不是动作。
@@ -3552,7 +3573,7 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 
 另一条（`sessions.preset-missing`）是：`预设已被删除：在聊天页「套用预设」重新选一个（会覆盖这条会话的旧引用），或直接清掉该会话的 meta.presetId。` 人读渲染里 `→` 打的是 `hint`、`⇒` 打的是 `remedy`，两条都在 `[warn]`/`[fail]` 下面缩进。
 
-为什么另外十项不给（含第 13 项 `skills.thin-description` 之外的按需项）：`backup` / `providers` / `upgrade` 这些的「下一步」都要人先做取舍（备份能不能停服务、apiKey 填什么、要不要信任公钥），写一条 remedy 只会变成第二句 `hint`。判据是「有没有一个按钮能让这一项收敛」，没有就不写——宁缺勿滥。
+为什么另外十项不给（两条按需的技能体检 `skills.thin-description` / `skills.idle` 之外）：`backup` / `providers` / `upgrade` 这些的「下一步」都要人先做取舍（备份能不能停服务、apiKey 填什么、要不要信任公钥），写一条 remedy 只会变成第二句 `hint`。判据是「有没有一个按钮能让这一项收敛」，没有就不写——宁缺勿滥。
 
 ### 它刻意不做的事
 
@@ -3750,18 +3771,18 @@ lumen doctor --remote 127.0.0.1:7787                            # 没有 scheme 
  "fixes":[{"id":"backup-dir","level":"done","title":"创建备份目录","detail":"已创建 /home/me/.lumen/exports","facts":{"path":"/home/me/.lumen/exports","created":true,"exists":true,"dryRun":false}},
           {"id":"tmp-cleanup","level":"skipped","title":"清理临时残留","detail":"没有超过 1 小时的 .tmp（扫到 1 个，1 个还在写）","facts":{"dir":"/home/me/.lumen/plugin-config","removed":0,"wouldRemove":0,"kept":1,"dryRun":false}},
           {"id":"prune-stats","level":"done","title":"修剪按天台账","detail":"已从 plugin_stats_daily 删除 2 行（day < 2026-09-03，保留最近 90 天）","facts":{"keepDays":90,"cutoff":"2026-09-03","removed":2,"wouldRemove":0,"dryRun":false}}],
- "fixesNote":"修复在十二项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（技能描述那条是按需出现的第 13 项，不计入那十二项），下一轮体检才知道修好没有。"}
+ "fixesNote":"修复在十二项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十二项），下一轮体检才知道修好没有。"}
 ```
 
 人读模式在「合计」后面追加一段：
 
 ```
 修复（--fix）：3 项
-  注：修复在十二项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（技能描述那条是按需出现的第 13 项，不计入那十二项），下一轮体检才知道修好没有。
+  注：修复在十二项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十二项），下一轮体检才知道修好没有。
 [done]    创建备份目录 — 已创建 /home/me/.lumen/exports
 [skipped] 清理临时残留 — 没有超过 1 小时的 .tmp（扫到 1 个，1 个还在写）
 [done]    修剪按天台账 — 已从 plugin_stats_daily 删除 2 行（day < 2026-09-03，保留最近 90 天）
-跳过（需人工确认）：sessions.preset-missing
+跳过（需人工确认）：sessions.preset-missing、skills.idle
 ```
 
 最后那几行是 `fixable: false` 的项（只有非 `ok` 时才出现）：`--fix` 一个字节都不改它们，只报一句「跳过」。见上文「为什么不动会话」。
