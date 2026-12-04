@@ -6,7 +6,7 @@
 //!
 //! 三条边界，与 `plugin_cli` 一致：
 //!
-//! 1. **只读**：`list` / `show` / `search` / `drafts` / `usage` 一个字节都不写。建、改、删、采纳都留在 HTTP 与
+//! 1. **只读**：`list` / `show` / `search` / `drafts` / `usage` / `idle` 一个字节都不写。建、改、删、采纳都留在 HTTP 与
 //!    `/skills` 页——写入路径需要 review 与二次确认，不该在脚本里一行带过。
 //! 2. **不建目录**：`SkillStore::ensure()` 只在写路径调用；这里根目录不存在就报「还没有
 //!    技能库」，而不是顺手 `mkdir` 一个空库。
@@ -16,6 +16,7 @@
 //!
 //! `--json` 打的是与 HTTP 同一份字段名（camelCase），方便 `jq` 直接接。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
@@ -203,6 +204,31 @@ struct UsageView {
     totals: UsageTotalsView,
 }
 
+/// `skill idle --json` 的一项：名字 + 描述。
+///
+/// 描述缺失时给空串，**不**在这里画「（无描述）」：JSON 是给 `jq` 用的，中文占位符
+/// 混进数据字段会让「这条到底有没有写描述」要靠字符串比较判断。占位符只出现在人读层。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IdleEntryView {
+    name: String,
+    description: String,
+}
+
+/// `skill idle --json`：`days` / `since` 与台账同口径，`total` 是**全量**。
+///
+/// 体检的 `skills.idle` 只列前 5 个（那是给一屏十二项留的位置），这条命令存在的理由
+/// 正是「一次看全」，所以这里不截断——`total` 与 `idle.len()` 恒相等，两个都留是
+/// 为了让调用方能像其它视图一样直接读 `total`。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IdleView {
+    days: i64,
+    since: String,
+    idle: Vec<IdleEntryView>,
+    total: usize,
+}
+
 /// 打印一份 JSON 并返回退出码：序列化失败按运行期失败（1）处理，不 panic。
 fn emit<T: serde::Serialize>(value: &T) -> i32 {
     match serde_json::to_string(value) {
@@ -283,6 +309,14 @@ pub enum SkillAction {
         #[command(flatten)]
         out: Output,
     },
+    /// 列出最近 N 天一次都没被看见的技能（与医生 `skills.idle` 同一判据，但不截断）
+    Idle {
+        /// 看最近几天（UTC 天，1–365，默认 7）
+        #[arg(long, default_value_t = 7, value_name = "N")]
+        days: i64,
+        #[command(flatten)]
+        out: Output,
+    },
 }
 
 /// 跑完返回退出码：0 正常、1 运行期失败、2 参数错误。
@@ -317,6 +351,7 @@ pub fn run(action: SkillAction, data_dir: Option<PathBuf>) -> i32 {
             offset,
             out,
         } => usage(&data_dir, out.json, days, thin_only, limit, offset),
+        SkillAction::Idle { days, out } => idle(&data_dir, out.json, days),
     }
 }
 
@@ -539,6 +574,141 @@ fn gap_line(summary: &lumen_store::SkillUsageSummary) -> String {
         return "没有被挑中却没读过的技能（明细看 --json）".to_string();
     }
     lines.join("\n")
+}
+
+/// 冷技能：技能库里有、最近 N 天在台账里一次都没出现过。
+///
+/// 判据不在这个文件里：`lumen_store::idle_skills`（纯函数，吃「库」与「露过面的名字」
+/// 两份现成数据），体检 `skills.idle` 调的是同一个函数——两条路径不可能给出两份名单。
+/// 0.92.0 之前这段集合运算内联在 `doctor.rs` 里，CLI 再抄一遍就是第二套口径。
+///
+/// 唯一会开库的第二个只读命令（另一个是 `usage`）：取窗口台账；`lumen.db` 不存在时
+/// 按「什么都没露过面」算，**不建库**。
+fn idle(data_dir: &Path, json: bool, days: i64) -> i32 {
+    // 与 `usage --days` 同一句文案、同一个退出码：两个命令对「N 天」的理解不许不一样。
+    if !(1..=365).contains(&days) {
+        eprintln!("--days 必须是 1–365 的整数（收到：{days}）");
+        return 2;
+    }
+    let store = store(data_dir);
+    let root = store.root();
+    if !root.is_dir() {
+        // 不建库：`SkillStore::ensure()` 只属于写路径。
+        if json {
+            return emit(&IdleView {
+                days,
+                since: lumen_store::since_day(days),
+                idle: Vec::new(),
+                total: 0,
+            });
+        }
+        println!(
+            "还没有技能库：{}（用 /skills 页或 skill_write 建第一个）",
+            root.display()
+        );
+        return 0;
+    }
+    let items = match store.list() {
+        Ok(items) => items,
+        Err(err) => return fail(&format!("读技能库失败：{err}")),
+    };
+    if items.is_empty() {
+        // 库在、但是空的：与「没有库」同一句话（冷技能无从谈起），同样退出 0。
+        if json {
+            return emit(&IdleView {
+                days,
+                since: lumen_store::since_day(days),
+                idle: Vec::new(),
+                total: 0,
+            });
+        }
+        println!("还没有技能库：{}（库是空的）", root.display());
+        return 0;
+    }
+    let db_path = data_dir.join("lumen.db");
+    let (since, rows) = if db_path.is_file() {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(err) => return fail(&format!("创建运行时失败：{err}")),
+        };
+        let db = match lumen_store::Store::open(&db_path) {
+            Ok(db) => db,
+            Err(err) => return fail(&format!("打开数据库失败：{err}")),
+        };
+        match runtime.block_on(db.skill_usage(days)) {
+            // 摘要里的 `since` 是台账自己算的窗口起点：CLI 不另算一遍，免得两边
+            // 对「7 天」的边界理解差一天（只有跨月才暴露）。
+            Ok(summary) => (summary.since.clone(), summary.items),
+            Err(err) => return fail(&format!("读台账失败：{err}")),
+        }
+    } else {
+        (lumen_store::since_day(days), Vec::new())
+    };
+    // 「露过面」= 四列之和 > 0，与医生同一条过滤（坏库/手改出来的全 0 行不算看见过）。
+    let seen: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.picked + row.searched + row.read + row.blocked > 0)
+        .map(|row| row.skill.as_str())
+        .collect();
+    let library: Vec<String> = items.iter().map(|item| item.name.clone()).collect();
+    let idle = lumen_store::idle_skills(&library, &seen);
+    let entries = idle_entries(&items, &idle);
+    if json {
+        return emit(&IdleView {
+            days,
+            since,
+            total: entries.len(),
+            idle: entries,
+        });
+    }
+    print!("{}", render_idle(days, &entries));
+    0
+}
+
+/// 给冷名字配上描述：名字来自库全量，描述查不到时留空（占位符由人读层画）。
+///
+/// 用 `BTreeMap` 而不是再扫一遍 `items`：冷名单可能有几十条，每个名字一次线性查找
+/// 是 O(n·m)——虽然库很小，但这层查找没有任何必要。
+fn idle_entries(items: &[SkillSummary], idle: &[String]) -> Vec<IdleEntryView> {
+    let descriptions: BTreeMap<&str, &str> = items
+        .iter()
+        .map(|item| (item.name.as_str(), item.description.as_str()))
+        .collect();
+    idle.iter()
+        .map(|name| IdleEntryView {
+            name: name.clone(),
+            description: descriptions
+                .get(name.as_str())
+                .copied()
+                .unwrap_or_default()
+                .to_string(),
+        })
+        .collect()
+}
+
+/// 人读的 `skill idle`：一句总数 + 每行 `名字  描述`，末尾一行「怎么办」。
+///
+/// 与 `render_table` 一样攒成整块再打，单测才能逐字断言；描述**不截断**——「一次看全」
+/// 是这条命令的全部意义，截到 60 字就成了另一份摘要。
+fn render_idle(days: i64, entries: &[IdleEntryView]) -> String {
+    if entries.is_empty() {
+        return format!("最近 {days} 天每个技能都被看见过\n");
+    }
+    let mut out = format!("最近 {days} 天没被看见的 {} 个技能\n", entries.len());
+    for entry in entries {
+        // 空描述在终端里画成「（无描述）」：它同时也是「该补的那句话还没写」的提示。
+        let description = if entry.description.trim().is_empty() {
+            "（无描述）"
+        } else {
+            entry.description.as_str()
+        };
+        out.push_str(&format!("{}  {description}\n", entry.name));
+    }
+    out.push_str("\n补一句「什么时候该用」并加进会话/预设白名单，或删掉它。\n");
+    out
 }
 
 fn list(
@@ -1314,5 +1484,129 @@ mod tests {
         .expect("serialize");
         assert!(text.contains("\"descriptionChars\":11"), "{text}");
         assert!(text.contains("\"thinDescription\":true"), "{text}");
+    }
+
+    /// 造一个「连描述都没有」的技能：frontmatter 不写 `description`、正文也空，
+    /// `assemble` 的兜底（拿首行当描述）同样得到空串——正是「该补那句话」的那种条目。
+    fn seed_bare(store: &SkillStore, name: &str) {
+        store
+            .save(name, &format!("---\nname: {name}\nenabled: true\n---\n"))
+            .expect("save bare skill");
+    }
+
+    /// 0.92.0 `skill idle`：一行总数、每行 `名字  描述`（空描述画「（无描述）」）、
+    /// 末尾一句「怎么办」。断言的是渲染出来的整块文本——那才是终端里看见的东西。
+    #[test]
+    fn idle_prints_names_and_hint() {
+        let dir = TempDir::new("idle-print");
+        let store = dir.store();
+        seed(
+            &store,
+            "release-notes",
+            "把一次发布整理成给人看的变更摘要，写清影响面与回滚方式",
+        );
+        seed_bare(&store, "zz-bare");
+        let items = store.list().expect("list");
+        // 没有台账（新目录里没有 lumen.db）→ 一个都没露过面，两个都在名单里。
+        let library: Vec<String> = items.iter().map(|item| item.name.clone()).collect();
+        let idle = lumen_store::idle_skills(&library, &[]);
+        assert_eq!(
+            idle,
+            vec!["release-notes".to_string(), "zz-bare".to_string()],
+            "库全量 − 空集合 = 全量，且名字升序"
+        );
+
+        let text = render_idle(7, &idle_entries(&items, &idle));
+        assert!(text.contains("最近 7 天没被看见的 2 个技能"), "{text}");
+        assert!(
+            text.contains("release-notes  把一次发布整理成给人看的变更摘要，写清影响面与回滚方式"),
+            "描述原样给、不截断：{text}"
+        );
+        assert!(text.contains("zz-bare  （无描述）"), "{text}");
+        assert!(
+            text.contains("补一句「什么时候该用」并加进会话/预设白名单，或删掉它。"),
+            "末尾要有「怎么办」：{text}"
+        );
+
+        // 一个都不冷时不再列名字：只留一句「都看过」。
+        assert_eq!(
+            render_idle(7, &[]),
+            "最近 7 天每个技能都被看见过\n".to_string()
+        );
+    }
+
+    /// `--json` 的形状：`{days, since, idle:[{name, description}], total}`。
+    ///
+    /// 键名与体检 facts / HTTP 同一套 camelCase；空描述是空串（不是 `null`，也不是
+    /// 中文占位符——那会逼调用方按字符串判断「有没有写描述」）。
+    #[test]
+    fn idle_json_is_camel_case() {
+        let view = IdleView {
+            days: 7,
+            since: "2026-03-01".to_string(),
+            total: 2,
+            idle: vec![
+                IdleEntryView {
+                    name: "doc-draft".to_string(),
+                    description: "起草与润色文档，先给结构再给正文。".to_string(),
+                },
+                IdleEntryView {
+                    name: "zz-bare".to_string(),
+                    description: String::new(),
+                },
+            ],
+        };
+        let text = serde_json::to_string(&view).expect("serialize");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("parse");
+        assert_eq!(value["days"], serde_json::json!(7), "{text}");
+        assert_eq!(value["since"], serde_json::json!("2026-03-01"), "{text}");
+        assert_eq!(value["total"], serde_json::json!(2), "{text}");
+        assert_eq!(
+            value["idle"][0]["name"],
+            serde_json::json!("doc-draft"),
+            "{text}"
+        );
+        assert_eq!(
+            value["idle"][0]["description"],
+            serde_json::json!("起草与润色文档，先给结构再给正文。"),
+            "{text}"
+        );
+        assert_eq!(
+            value["idle"][1]["description"],
+            serde_json::json!(""),
+            "{text}"
+        );
+        // 序列化出来的顺序就是文档里写的顺序：days / since / idle / total。
+        assert!(
+            text.starts_with("{\"days\":7,\"since\":\"2026-03-01\",\"idle\":["),
+            "{text}"
+        );
+        assert!(text.ends_with("],\"total\":2}"), "{text}");
+        // 顶层只有这四个键（`idle` 里只有 name / description），没有 snake_case 漏出来。
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["days", "idle", "since", "total"], "{text}");
+        assert!(!text.contains("descriptionChars"), "{text}");
+    }
+
+    /// `--days` 的口径与 `usage --days` 完全一致：1–365，越界是参数错误（2），
+    /// 且在碰文件系统之前就返回。
+    #[test]
+    fn idle_days_out_of_range_exits_2() {
+        let dir = TempDir::new("idle-days");
+        assert_eq!(idle(&dir.path, false, 0), 2, "0 天不是窗口");
+        assert_eq!(idle(&dir.path, true, 366), 2, "366 超出上限");
+        // 边界 365 合法；目录里还没有技能库，于是「还没有技能库」→ 0（且不 mkdir）。
+        assert_eq!(idle(&dir.path, true, 365), 0);
+        assert!(
+            !dir.path.join("skills").exists(),
+            "只读命令不该顺手建技能库：{}",
+            dir.path.display()
+        );
     }
 }

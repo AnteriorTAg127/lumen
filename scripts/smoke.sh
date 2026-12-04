@@ -3060,5 +3060,39 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/doctor" | json 'next(str("aa-idle-seen" n
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/aa-idle-cold" >/dev/null
 curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/aa-idle-seen" >/dev/null
 
+# ---- 0.92.0：冷技能判据下沉到 store，终端也能一次看全 ----
+# 判据（库全量 − 露过面）现在只有一个实现：`lumen_store::idle_skills`。体检 `skills.idle`
+# 与 `lumen skill idle` 调的是同一个函数，所以下面这几条同时也是「两条路径同名同单」的证据。
+# 两个技能只 PUT 进库、一个事件都没有 → 都是冷的；`gap-thin` 在台账里有 picked，不算。
+say "冷技能 CLI（lumen skill idle）"
+# 两条描述刻意不同：检索是 AND 语义的倒排索引，description 一模一样时同一个词会同时命中
+# 两个技能（`searched` 一起涨），下面「命中一个、只剩另一个」的断言就失去意义了。
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/zz-idle-a" \
+  -H 'content-type: application/json' \
+  -d '{"description":"把一次发布整理成给人看的变更摘要，写清回滚方式","body":"正文"}' >/dev/null
+curl -fsS "${AUTH[@]}" -X PUT "$BASE/skills/zz-idle-b" \
+  -H 'content-type: application/json' \
+  -d '{"description":"起草周报，先把事实列清再写结论","body":"正文"}' >/dev/null
+IDLE_HUMAN=$("$BIN" skill --data-dir "$DATA_DIR" idle) && IDLE_RC=0 || IDLE_RC=$?
+check "$IDLE_RC" "0" "lumen skill idle 退出码 0（库里有冷技能不是错误）"
+check "$(printf '%s\n' "$IDLE_HUMAN" | grep -c '^zz-idle-[ab]  ')" "2" \
+  "人读输出逐行点名两个没被看见的技能（每行「名字  描述」）"
+check "$(printf '%s\n' "$IDLE_HUMAN" | grep -c '最近 7 天没被看见的 2 个技能')" "1" \
+  "首行报总数：最近 7 天没被看见的 2 个技能（默认 --days 7）"
+IDLE_JSON=$("$BIN" skill --data-dir "$DATA_DIR" idle --json)
+check "$(printf '%s' "$IDLE_JSON" | json 'str(d["total"]) + ":" + ",".join(i["name"] for i in d["idle"]) + ":" + ",".join(sorted(d["idle"][0].keys()))')" \
+  "2:zz-idle-a,zz-idle-b:description,name" \
+  "--json 的 total==2、名字升序，每项只有 name/description（camelCase）"
+check "$(printf '%s' "$IDLE_JSON" | json 'str(d["days"]) + ":" + str(len(d["since"]) == 10)')" \
+  "7:True" "--json 回显 days==7，since 是与台账同口径的 UTC 日期"
+# 一次真检索命中（`回滚` 只出现在 zz-idle-a 的描述里）：`skill_search` 命中后 bump `searched`，
+# zz-idle-a 就不再是冷的；`searched` 一列就够——不必被挑中、也不必被读过。
+curl -fsS "${AUTH[@]}" -X POST "$BASE/tools/skill_search/call" \
+  -H 'content-type: application/json' -d '{"arguments":{"query":"回滚"}}' >/dev/null
+check "$("$BIN" skill --data-dir "$DATA_DIR" idle --json | json 'str(d["total"]) + ":" + ",".join(i["name"] for i in d["idle"])')" \
+  "1:zz-idle-b" "被检索命中过一次的 zz-idle-a 离开冷名单，只剩 zz-idle-b"
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/zz-idle-a" >/dev/null
+curl -fsS "${AUTH[@]}" -X DELETE "$BASE/skills/zz-idle-b" >/dev/null
+
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
 [[ "$FAIL" -eq 0 ]]

@@ -122,8 +122,24 @@
 //!   `first_seen_at` 都是 UTC，字典序即时间序，跨时区/夏令时都不该影响「哪天」。
 //!
 //! 时间一律走 [`chrono`]，日期字符串交给库算，不手拼——跨月、闰年都归它管。
+//!
+//! # 冷技能：[`idle_skills`]（0.92.0）
+//!
+//! 「技能库里有、但最近 N 天一次都没露面」的名单。判据原先只长在体检里
+//! （`crates/lumen-api/src/routes/doctor.rs` 的 `skills_idle_check`），0.92.0 把它下沉到
+//! 库层的一个**纯函数**：`lumen doctor` 与 `lumen skill idle` 从此不可能给出两份名单。
+//!
+//! **不能按「`items` 里四列全 0」筛。** `bump_skill_usage` 一次只加一列、从不写 0 增量，
+//! 所以「四列全 0」的行在数据里结构上不可能产生：没有事件就没有行，冷技能在 `items`
+//! 里连一行都不占。按它筛会永远得到空集，然后恒报「都看过」。所以分母取技能库全量
+//! （[`crate::SkillStore::list()`]），台账只用来**减掉**露过面的名字。
+//!
+//! 之所以收两份现成数据而不是 `&Store`：判据是 `库 − 出现过` 这个集合运算，和
+//! async、SQLite、文件系统都无关。收 `&Store` 会把它绑成一个 async 调用，单测就得起
+//! 运行时 + 建库 + 造事件才能验证排序和「库外名字不影响结果」——那测的是管道，
+//! 不是判据。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use chrono::{Duration, Utc};
@@ -177,6 +193,35 @@ pub const fn gap_limit(thin_only: bool) -> usize {
 pub const SKILL_USAGE_KIND_NEWCOMER: &str = "newcomer";
 /// `gaps[].kind`：首见在窗口之前——「一直在清单里、一直被跳过」。
 pub const SKILL_USAGE_KIND_STALE: &str = "stale";
+
+/// 冷技能：技能库里有、但最近 `days` 天在台账里一次都没出现。
+///
+/// 两份输入都是**现成的数据**，不是库句柄：`library` 是 `SkillStore::list()` 里的名字，
+/// `seen` 是窗口台账里露过面的名字（四列之和 `> 0`，由调用方过滤好）。所以它是纯函数，
+/// 单测不用 async、不用建库、不用造事件——排序与「多出来的名字不影响结果」都能直接断言。
+///
+/// 语义是 `库全量 − 出现过`，**不是**「`items` 里四列全 0 的行」：写侧一次只加一列、
+/// 从不写 0 增量，那种行结构上不可能产生；按它筛恒得空集，然后永远报「都看过」。
+/// 详见模块文档「冷技能」一节。
+///
+/// 三条约定：
+/// - **`seen` 里出现库里没有的名字是正常的**（技能被删了、台账还留着行）：减法只从
+///   `library` 出发，多出来的名字既不会凭空造出一条冷技能，也不会把谁从名单里挤掉。
+/// - **只出现在 `seen` 的边角也算「露过面」**：哪怕只是被白名单挡掉一次（`blocked`），
+///   模型至少知道这个话题存在——那是白名单的问题，不是「废条目」的问题。
+/// - **结果按名字升序**（并对重复名字去重）：同一份库每次给出的名单、以及前 N 个，
+///   逐字相同；体检的前 5 个与终端的整份名单顺序一致，不依赖 `list()` 的排序。
+pub fn idle_skills(library: &[String], seen: &[&str]) -> Vec<String> {
+    let seen: HashSet<&str> = seen.iter().copied().collect();
+    let mut idle: Vec<String> = library
+        .iter()
+        .filter(|name| !seen.contains(name.as_str()))
+        .cloned()
+        .collect();
+    idle.sort_unstable();
+    idle.dedup();
+    idle
+}
 
 /// 一次 bump 记哪种信号。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,6 +403,15 @@ fn utc_today() -> String {
 fn utc_day_before(days: i64) -> String {
     let date = Utc::now().date_naive() - Duration::days(days.max(0));
     date.format("%Y-%m-%d").to_string()
+}
+
+/// 窗口起点（UTC `YYYY-MM-DD`，含当天）：`days` 夹到 1–365 后往前数 `days - 1` 天。
+///
+/// 这是「`since` 与台账同口径」的唯一出处：[`Store::skill_usage_window`] 用它算查询下界，
+/// CLI 在没有台账文件时也用它——只报一个日期，不值得为了它开一次库。两处共用，
+/// 才不会出现「CLI 说 7 天、台账按 6 天算」这种只有跨月才暴露的偏差。
+pub fn since_day(days: i64) -> String {
+    utc_day_before(days.clamp(SKILL_USAGE_DAYS_MIN, SKILL_USAGE_DAYS_MAX) - 1)
 }
 
 fn row_to_usage(row: &Row<'_>) -> rusqlite::Result<SkillUsageRow> {
@@ -643,7 +697,7 @@ impl Store {
         offset: usize,
     ) -> Result<(SkillUsageSummary, SkillUsagePage)> {
         let days = days.clamp(SKILL_USAGE_DAYS_MIN, SKILL_USAGE_DAYS_MAX);
-        let since = utc_day_before(days - 1);
+        let since = since_day(days);
         let since_for_query = since.clone();
         // 技能库与库文件同属一个数据目录（`<data_dir>/lumen.db` + `<data_dir>/skills`）；
         // 没有父目录的怪路径按「读不到技能库」处理，所有技能判为不薄。

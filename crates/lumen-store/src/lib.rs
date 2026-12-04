@@ -88,10 +88,10 @@ pub use prompt_templates::{prompt_bucket, release_version, render, render_with_s
 pub use sessions::{auto_title, SessionFilter, SessionRefs};
 pub use skill_index::{shared_index, tokenize, IndexStats, SearchOutcome, SkillIndex, SkillMatch};
 pub use skill_usage::{
-    gap_limit, SkillUsageGap, SkillUsageKind, SkillUsagePage, SkillUsageRow, SkillUsageSummary,
-    SkillUsageTotals, SKILL_USAGE_DAYS_MAX, SKILL_USAGE_DAYS_MIN, SKILL_USAGE_GAPS_MAX,
-    SKILL_USAGE_KIND_NEWCOMER, SKILL_USAGE_KIND_STALE, SKILL_USAGE_PAGE_LIMIT_MAX,
-    SKILL_USAGE_THIN_GAPS_MAX,
+    gap_limit, idle_skills, since_day, SkillUsageGap, SkillUsageKind, SkillUsagePage,
+    SkillUsageRow, SkillUsageSummary, SkillUsageTotals, SKILL_USAGE_DAYS_MAX, SKILL_USAGE_DAYS_MIN,
+    SKILL_USAGE_GAPS_MAX, SKILL_USAGE_KIND_NEWCOMER, SKILL_USAGE_KIND_STALE,
+    SKILL_USAGE_PAGE_LIMIT_MAX, SKILL_USAGE_THIN_GAPS_MAX,
 };
 pub use skills::{
     description_chars, thin_description, Draft, DraftBucket, DraftOrigin, DraftSummary,

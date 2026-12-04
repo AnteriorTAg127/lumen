@@ -2273,19 +2273,17 @@ async fn skills_idle_check(store: &Store, root: &Path) -> Option<Check> {
 
     // 「露过面」= 四列之和 > 0。`items` 里本来只会有 bump 过的技能（写侧一次只加一列），
     // 这里仍然按和判一次：坏库/手改出来的全 0 行不该把某个技能从冷名单里捞出去。
-    let seen: HashSet<&str> = usage
+    let seen: Vec<&str> = usage
         .items
         .iter()
         .filter(|row| row.picked + row.searched + row.read + row.blocked > 0)
         .map(|row| row.skill.as_str())
         .collect();
-    // 名字升序：同一份库每次体检列出的前 5 个逐字相同（`list()` 已按名字排，这里不依赖它）。
-    let mut idle: Vec<&str> = items
-        .iter()
-        .map(|item| item.name.as_str())
-        .filter(|name| !seen.contains(name))
-        .collect();
-    idle.sort_unstable();
+    // 集合运算（库全量 − 出现过、去重、名字升序）交给 `lumen_store::idle_skills`：
+    // `lumen skill idle` 调的是同一个函数，两条路径不可能给出两份名单。这里只负责
+    // 取数据与拼 `Check`。0.92.0 之前这段是内联的，行为一个字都没变。
+    let library: Vec<String> = items.iter().map(|item| item.name.clone()).collect();
+    let idle: Vec<String> = lumen_store::idle_skills(&library, &seen);
 
     let facts = json!({
         "skills": items.len(),
@@ -2296,7 +2294,7 @@ async fn skills_idle_check(store: &Store, root: &Path) -> Option<Check> {
         "items": idle
             .iter()
             .take(TOP_N)
-            .map(|name| json!({ "name": clip(name) }))
+            .map(|name| json!({ "name": clip(name.as_str()) }))
             .collect::<Vec<_>>(),
     });
 
@@ -2320,7 +2318,7 @@ async fn skills_idle_check(store: &Store, root: &Path) -> Option<Check> {
     } else {
         Level::Warn
     };
-    let listed: Vec<&str> = idle.iter().take(TOP_N).copied().collect();
+    let listed: Vec<&str> = idle.iter().take(TOP_N).map(String::as_str).collect();
     let mut detail = format!(
         "最近 {} 天有 {} 个技能一次都没被看见（没挑中、没搜到、没读过，也没被白名单挡过）：{}",
         SKILL_IDLE_DAYS,
