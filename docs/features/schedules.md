@@ -106,6 +106,18 @@ $ lumen schedule rm sched_1f0c…
 退出码：0 成功、1 运行期失败（读库/写库）、2 参数错（`--every` 越界或非整数、必填缺失）。
 `--json` 打与 HTTP 同名字段，方便 `jq`。`--data-dir` 是全局参数，沿用其它子命令。
 
+`list --failing` 只列「最近一轮失败、且仍然启用」的任务：它查的是体检用的**同一个**
+store 方法（`Store::failing_session_schedules`），不是另一套过滤逻辑。`--session` 可以
+叠加（在内存里再按会话过一遍）。人读输出在末尾补一行：
+
+```console
+$ lumen schedule list --failing
+sched_1f0c…  早上总结  每 10 分钟  enabled  下次 2026-12-05T01:00:00.000Z
+1 条一直在失败（修好后 lumen schedule run <id> 先手动排一次）
+```
+
+`--json` 的形状不变：还是那个数组（过滤之后的那一批），字段与 HTTP 一致。
+
 ## 测试与冒烟
 
 - `crates/lumen-store/tests/schedules_store.rs`（9 条）：创建偏移、改名不动时间表、改秒数重算、
@@ -189,3 +201,113 @@ $ lumen schedule rm sched_1f0c…
 `[data-schedule-delete]`、`[data-schedule-error]`、`[data-schedules-empty]`、
 `[data-schedule-next]`（值 `scheduled` / `pending`）。回归在 `scripts/e2e-web.mjs` 的
 `schedules` 与 `schedules-narrow` 两组。
+
+## 失败可见性
+
+0.96.0 的主题只有一句话：**「定时任务一直在失败」必须一眼看见**，而不是等人自己去
+`GET /api/session-schedules` 逐条读 `lastError`。现在有三个地方能看见，数据源只有一个：
+`session_schedules.last_error`。
+
+**唯一的事实来源，还是那张表。** 没有新表、没有迁移、没有「失败次数」计数器：
+`last_error` 非空 = 最近一轮失败（成功一轮就清回 `NULL`），`runs` 只增不减。想数
+「连续失败了几轮」得再加一列，而现在的问题不是精度、是**看不见**——先解决看得见。
+只读查询是 `Store::failing_session_schedules(limit)`：
+
+```sql
+SELECT … FROM session_schedules
+ WHERE last_error IS NOT NULL AND last_error <> '' AND enabled = 1
+ ORDER BY updated_at DESC, id ASC
+ LIMIT ?
+```
+
+`limit` 夹在 `1..=200`，与 `due_session_schedules` 的 `clamp(1, 32)` 同一套写法。
+
+**为什么禁用的不算。** 禁用是用户**已经做过**的动作：他知道这条坏了，先停了它。
+把禁用中的任务继续算进「一直在失败」，体检就会一直红着，而用户除了「再删一次」没有
+别的动作可做——一条永远红着的检查项，唯一的效果是教人忽略体检。`enabled = 1` 这条
+条件是这一项的定义的一部分，不是优化。
+
+**为什么 ≥3 条升 `fail`。** 1~2 条是「有坑」（`warn`），≥3 条是**在漏**：每条任务
+每个 tick 都会重试——tick 15 秒、单体并发 2，三条任务就是每轮 tick 都在撞同一个
+401，token 与配额照烧，而用户以为它在干活。这一档不是为了吓人，是因为这时候「什么都不
+做」的代价是持续的，与「数据目录写在网络盘上」那种潜在风险不同。**不是按比例**：任务
+总数 100 条里坏 3 条也照样 `fail`——烧的是同一批 token。
+
+**`schedules.failing`（第 3 项固定检查）** 与 `lumen schedule list --failing` 共用上面
+那条 SQL，所以「哪几条算在报错」只有一份定义。两者都是只读：`fixable: false`，
+`--fix` 不碰用户的表（要不要继续跑、要不要先停用，只有用户知道）。`remedy` 给两条路：
+修好提供商/网络后 `lumen schedule run <id>` 先手动排一次（比等 tick 更快知道修好没有），
+或者「不想再跑就先停用」。
+
+**一条都没有时这一项不出现**，与 `skills.thin-description` / `skills.idle` 同策略：
+「0 条任务失败」不是缺陷，写成一行 `ok` 只会稀释真正红的那几行。`summary` 三项相加
+仍恒等于 `checks.len()`，缺项时总数跟着少一。
+
+**`/schedules` 页面**那一列红色小字（`data-schedule-error`）读的是同一个 `lastError`，
+所以这三处不会互相矛盾：页面说红、命令行 `--failing` 列得出、体检点得出名字。
+
+**冒烟**：`scripts/smoke.sh` 的「定时任务失败可见性（体检 + CLI）」段不真造一次失败
+（provider 在那一轮是 mock，造不出 401），而是直接改库写 `last_error`——这正是「上一轮
+失败、用户还没修」的状态。三条断言：`GET /api/doctor` 的 `schedules.failing` 是 `warn`
+且 `facts.failing == 1`、`fixable == false`；`list --failing` 只列出那一条、末尾那行汇总
+对得上；清空 `last_error` 之后整项消失（不是变 `ok`）。
+
+## 失败筛选与重排
+
+**同一口径，两个入口。** 页面上的「一直在失败 M」与体检的 `schedules.failing`、
+`lumen schedule list --failing` 数的是同一批行：`lastError` 非空 **并且** `enabled`
+（`web/src/pages/schedules/SchedulesPage.tsx:72` 的 `isFailing`）。禁用的不算——用户
+已经关了它，前端不该替他重新报警。M 直接从当前列表算（`items.filter(isFailing).length`），
+不另发请求、不缓存：停用、删除、重试成功后数字立刻跟着变，不用刷新。
+
+**筛选条在新建表单与表格之间**（`SchedulesPage.tsx:298`）。两个按钮
+`button[data-schedules-filter="all"]`「全部 N」与 `button[data-schedules-filter="failing"]`
+「一直在失败 M」，选中档位靠 `aria-pressed` 表达，不是靠样式类。切档只**过滤**、不清空
+数据：列表本身还是那一份 `items`，`visible = filter === 'failing' ? items.filter(isFailing) : items`
+（`SchedulesPage.tsx:227`）。
+
+**档位进地址栏**。`chooseFilter` 用 `history.replaceState` 把 `?filter=failing` 写进去、
+切回「全部」时删掉这个参数，其余参数（`?demo=1` 等）原样保留；不进历史栈，所以「后退」
+不会在档位之间来回跳，而 `popstate` 监听只在浏览器真前进/后退时把档位同步回来
+（`SchedulesPage.tsx:75`、`107`、`154`）。刷新后仍在：首屏 `useState(filterFromLocation)`
+直接读地址栏，不依赖任何内存状态。
+
+**两种空态分清楚**。一条任务都没有时是 `[data-schedules-empty="none"]`，保留原来的新建
+引导（「还没有定时任务。新建一条……」）；有任务但没有一条一直在失败时是
+`[data-schedules-empty="failing"]`，文案「都在正常跑」。把两者写成一个「空列表」会让
+用户以为任务被删了——它们要说的完全是两件事（`SchedulesPage.tsx:316`、`321`）。
+
+**失败行的「重试」**。`lastError` 非空的行，操作区里的「立即执行」改叫「重试」——同一个
+按钮、**同一个接口** `POST /api/session-schedules/{id}/run`（前端 `api.runSessionSchedule`），
+不新增「再跑一次」的语义，后端照旧只把 `nextRunAt` 拉到当下，真正执行在下一轮 tick。
+`lastError` 为空的行仍显示「立即执行」，成功后错误已由服务端清掉，那里不该再叫重试。
+toast 对应地写「「名字」已排入下一轮 · 15 秒内重试」（`SchedulesPage.tsx:193`）。
+
+**重试不清 `lastError`**。这是刻意的：错误是**下一次执行的结论**，不是「用户点过按钮」
+的记录。前端在重试成功时只做两件事——给该行打 `data-schedule-retried="1"`（亮 8 秒，
+`retried` 状态在 8 秒后的重拉里一起清掉），并 toast 一句「已排入下一轮」。红字继续留在
+原地、`title` 里的全文也继续留着，等下一轮真的成功，由服务端的 `last_error = NULL` 让
+它自己消失。理由很直白：如果前端替服务端把证据擦掉，一次仍然失败的重试就会在页面上
+「看起来好了」，而 `lastError` 恰恰是体检、`--failing`、这一列红字共用的唯一事实来源。
+
+**红字两行封顶**。行内红字原样显示文本，但 `-webkit-line-clamp: 2` + `overflow-wrap:
+anywhere` 截到两行，全文放 `title`，并带 `[data-schedule-error]` 供断言
+（`SchedulesPage.tsx:346`、`schedules.css:113`）。长错误（比如带 URL 的 401）不该把
+一行表格撑成三段，但也不该被悄悄截断到看不见原因。
+
+**窄屏**。筛选条 `flex-wrap: wrap` + `white-space: nowrap`，390 宽下两个按钮同一行、
+不溢出（`scrollWidth <= clientWidth`）；卡片里的红字同样两行封顶。
+
+**e2e**。`scripts/e2e-web.mjs` 的 `schedules` 组新增 25 条：筛选条位置与默认档位、
+「全部 3 / 一直在失败 1」、失败行「重试」而正常行「立即执行」、点失败档后只剩一行且
+URL 出现 `filter=failing`、`Page.navigate` 重进同一 URL 后筛选仍在、点「重试」后
+`data-schedule-retried="1"` 且 toast 含「15 秒内重试」、红字与 `title` 仍在（不清
+`lastError`）、切回「全部」行数复原且 URL 去掉档位、停用后计数实时变 0、失败档专属空态
+（`none` 不出现）、重新启用后回到 1、删空后两个计数归零且只给 `none` 空态；每次切档/重试/
+删除都带一条「真鼠标点得到」的命中自检，不做程序化 `element.click()` 的假通过。
+`schedules-narrow` 组新增 3 条：两个筛选按钮不溢出视口、筛选条自身无横向溢出且同一行、
+卡片内红字可见且 `-webkit-line-clamp: 2`。两组共 79 条断言全绿。
+
+**可测性钩子（新增）**：`[data-schedules-filter="all"|"failing"]`（选中态看
+`aria-pressed`，计数在子元素 `<b>` 里）、`[data-schedule-retried="1"]`、
+`[data-schedules-empty="none"|"failing"]`。

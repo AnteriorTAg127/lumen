@@ -2677,7 +2677,7 @@ check "$(printf '%s' "$DOCTOR_SKIP" | grep -c '跳过（需人工确认）：ses
 rm -rf "$DEAD_DIR"
 
 # 缺失技能清单（0.73.0 的第四件产物）：会话白名单里的名字在磁盘上找不到时，`--fix` 顺手落一份
-# `exports/skills-missing.md`。它不是一项修复：写不进去只 warn，退出码照旧看十三项检查。
+# `exports/skills-missing.md`。它不是一项修复：写不进去只 warn，退出码照旧看十四项检查。
 say "缺失技能清单"
 MISS_DIR=$(mktemp -d /tmp/lumen-doctor-missing-XXXXXX)
 "$BIN" doctor --json --data-dir "$MISS_DIR" >/dev/null 2>&1 || true
@@ -2719,7 +2719,7 @@ set +e
 MISS_STATUS=$?
 set -e
 check "$MISS_STATUS" "0" "doctor --fix --json 退出码 0（清单不属于退出码）"
-check "$(json 'd["checks"][0]["id"] == "data-dir" and len(d["checks"]) == 15' <"$MISS_DIR/fix.json")" "True" "--fix --json 的 stdout 仍是完整报告：十三项固定 + 两条按需出现的技能体检（MISS_DIR 里 pdf 没 description 且一次事件都没有）"
+check "$(json 'd["checks"][0]["id"] == "data-dir" and len(d["checks"]) == 15' <"$MISS_DIR/fix.json")" "True" "--fix --json 的 stdout 仍是完整报告：十四项定义里 schedules.failing 没有失败任务时不占行（13）+ 两条按需出现的技能体检（MISS_DIR 里 pdf 没 description 且一次事件都没有）"
 check "$(grep -c '缺失技能清单：已写入' "$MISS_DIR/fix.err")" "1" "--fix --json 把清单提示写到 stderr"
 check "$(grep -c 'exports/skills-missing.md' "$MISS_DIR/fix.err"):$(grep -c '2 个会话 · 3 个技能' "$MISS_DIR/fix.err")" "1:1" "stderr 那句点名文件与统计"
 check "$(test -f "$MISS_MD" && echo True || echo False)" "True" "--fix 建了 exports/skills-missing.md"
@@ -3206,6 +3206,55 @@ check "$(printf '%s' "$TICK_MSGS" | json '[m["meta"].get("scheduleId") for m in 
   "$TICK_ID" "user 消息的 meta.scheduleId 指向这条任务"
 check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$TICK_ID")" \
   "204" "清理调度器冒烟任务"
+
+# ---- 0.96.0：定时任务一直在失败，体检与 CLI 都一眼看见 ----
+# 不真造一次失败（provider 在这一轮里是 mock，造不出 401）：直接改库写 last_error，
+# 这正是「上一次 tick 失败、用户还没修」的状态。另一条健康的任务用来证明 --failing 会过滤。
+say "定时任务失败可见性（体检 + CLI）"
+FAIL_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"失败可见性冒烟"}' | json 'd["id"]')
+FAIL_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
+  -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$FAIL_SID\",\"name\":\"冒烟·一直失败\",\"prompt\":\"把最新的报错摘成三行\",\"everySecs\":60}" \
+  | json 'd["id"]')
+OK_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
+  -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$FAIL_SID\",\"name\":\"冒烟·好好的\",\"prompt\":\"把最新的进度摘成三行\",\"everySecs\":60}" \
+  | json 'd["id"]')
+python3 - "$DATA_DIR" "$FAIL_ID" <<'FAILERR'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+conn.execute(
+    "UPDATE session_schedules SET last_error = ? WHERE id = ?",
+    ("provider 401：invalid api key", sys.argv[2]),
+)
+conn.commit()
+print(conn.execute("SELECT last_error FROM session_schedules WHERE id = ?", (sys.argv[2],)).fetchone()[0])
+FAILERR
+
+check "$(curl -fsS "${AUTH[@]}" "$BASE/doctor" | json '"%s:%d:%s" % (next(c["level"] for c in d["checks"] if c["id"] == "schedules.failing"), next(c["facts"]["failing"] for c in d["checks"] if c["id"] == "schedules.failing"), next(c["fixable"] for c in d["checks"] if c["id"] == "schedules.failing"))')" \
+  "warn:1:False" "GET /api/doctor 出现 schedules.failing：1 条失败 → warn、fixable:false"
+
+# 人读末尾多一行总结；健康的任务不许出现在这一批里（awk 同时数「命中失败那条」与「误入的健康那条」）。
+FAIL_CLI=$("$BIN" schedule --data-dir "$DATA_DIR" list --failing)
+check "$(printf '%s\n' "$FAIL_CLI" | awk -v id="$FAIL_ID" -v ok="$OK_ID" '
+  index($0, id) { hit++ }
+  index($0, ok) { bad++ }
+  { last = $0 }
+  END { printf "%d:%d:%d", hit + 0, bad + 0, (last ~ /^[0-9]+ 条一直在失败（修好后 lumen schedule run <id> 先手动排一次）$/) }')" \
+  "1:0:1" "lumen schedule list --failing 只列失败的那条，末尾补一行「N 条一直在失败…」"
+
+# 修好之后（下一轮成功会把 last_error 清回 NULL）这一项就不该再占行。
+python3 - "$DATA_DIR" "$FAIL_ID" <<'FAILCLEAR'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+conn.execute("UPDATE session_schedules SET last_error = NULL WHERE id = ?", (sys.argv[2],))
+conn.commit()
+FAILCLEAR
+check "$(curl -fsS "${AUTH[@]}" "$BASE/doctor" | json 'next((c["level"] for c in d["checks"] if c["id"] == "schedules.failing"), "absent")')" \
+  "absent" "清空 last_error 之后 schedules.failing 整行不出现（不是 ok）"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$FAIL_ID"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$OK_ID"
 
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
 [[ "$FAIL" -eq 0 ]]
