@@ -53,10 +53,24 @@ pub const SCHEDULE_DUE_LIMIT_MAX: i64 = 32;
 /// 用来让人扫一眼。夹在 200 是防一个坏掉的库把输出刷到没法看。
 pub const SCHEDULE_FAILING_LIMIT_MAX: i64 = 200;
 
+/// 每条任务最多留多少条运行历史（0.99.0，表 `session_schedule_runs`）。
+///
+/// 50 是「够排障、又不至于随任务数线性膨胀」的折中：一天一轮能回看一个多月，
+/// 每分钟一轮能回看最近一小时——后者恰恰是最需要「刚才连续失败了几次」的场景。
+/// 剪枝跟着写入走（同一个事务里一条 `DELETE`），不另外起定时清理任务。
+pub const SCHEDULE_RUNS_PER_TASK: i64 = 50;
+
+/// 一次最多读多少条运行历史。和 `/api/skills/usage` 的 `limit` 同一个上限，
+/// 免得两个分页参数的边界各自漂移。
+pub const SCHEDULE_RUNS_LIMIT_MAX: i64 = 200;
+
 /// 所有读取共用的列序，和 [`row_to_session_schedule`] 一一对应。
 const COLUMNS: &str = "id, session_id, name, prompt, every_secs, enabled, \
                        last_run_at, next_run_at, last_error, last_message_id, last_summary, \
                        runs, created_at, updated_at";
+
+/// 运行历史表的列序，和 [`row_to_schedule_run`] 一一对应。
+const RUN_COLUMNS: &str = "id, schedule_id, ran_at, outcome, message_id, error";
 
 /// 一条定时任务。
 ///
@@ -107,6 +121,87 @@ pub struct SessionSchedulePatch {
 
 fn id() -> String {
     ids::prefixed("sched")
+}
+
+/// 一轮执行最后落在哪个状态上（0.99.0）。
+///
+/// 三个值就是调度器能得出的全部结论，没有第四个：
+///
+/// - `Ok`：真的产出了东西（有 `message_id`，通常还有摘要）；
+/// - `Empty`：跑完了、没报错，但**没有可展示的产出**（模型返回空、或者这一轮被
+///   判定为无事可做）。它和 `Failed` 必须分开：`empty` 不该把任务标红，但连续
+///   10 次 `empty` 又确实说明提示词该改了；
+/// - `Failed`：这一轮报错了（有 `error`，没有产出）。
+///
+/// 序列化成小写字面量（`ok` / `empty` / `failed`），和库里的 `CHECK` 约束、索引
+/// 顺序、前端 `=== 'ok'` 的判断三处同一套词。`FromStr` 只在读库时用，所以非法值
+/// 走 `internal` 而不是 `bad_request`：库里的脏值不是调用方的错。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleRunOutcome {
+    Ok,
+    Empty,
+    Failed,
+}
+
+impl ScheduleRunOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Empty => "empty",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// 这一轮算不算「没问题」。`Empty` 也算：没报错就是没报错，要不要标红是调用方
+    /// 的事（体检只看 `Failed`，避免把「空产出」渲染成故障）。
+    pub fn is_ok(self) -> bool {
+        matches!(self, Self::Ok | Self::Empty)
+    }
+}
+
+impl std::str::FromStr for ScheduleRunOutcome {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "ok" => Ok(Self::Ok),
+            "empty" => Ok(Self::Empty),
+            "failed" => Ok(Self::Failed),
+            _ => Err(Error::internal(format!("无效的运行结果: {value}"))),
+        }
+    }
+}
+
+impl std::fmt::Display for ScheduleRunOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 一条运行历史（0.99.0）。一行一轮，不再被下一轮覆盖。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleRun {
+    pub id: String,
+    pub schedule_id: String,
+    /// 定长 UTC RFC3339（毫秒 + `Z`），字典序即时间序，可直接当排序键。
+    pub ran_at: String,
+    pub outcome: ScheduleRunOutcome,
+    /// 这一轮产出的 assistant 消息 id。`empty` / `failed` 没有。
+    pub message_id: Option<String>,
+    /// 这一轮的报错。`ok` / `empty` 没有。
+    pub error: Option<String>,
+}
+
+/// 写入一条运行历史。`id` 由 store 生成，调用方无从干预（和 `sched_` 一样）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewScheduleRun<'a> {
+    pub schedule_id: &'a str,
+    pub ran_at: &'a str,
+    pub outcome: ScheduleRunOutcome,
+    pub message_id: Option<&'a str>,
+    pub error: Option<&'a str>,
 }
 
 /// 在定长 RFC3339 上加秒。写 `next_run_at` 的唯一入口。
@@ -175,6 +270,17 @@ fn row_to_session_schedule(row: &Row<'_>) -> rusqlite::Result<SessionSchedule> {
         runs: row.get("runs")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
+    })
+}
+
+fn row_to_schedule_run(row: &Row<'_>) -> rusqlite::Result<ScheduleRun> {
+    Ok(ScheduleRun {
+        id: row.get("id")?,
+        schedule_id: row.get("schedule_id")?,
+        ran_at: row.get("ran_at")?,
+        outcome: crate::read_enum(row, "outcome")?,
+        message_id: row.get("message_id")?,
+        error: row.get("error")?,
     })
 }
 
@@ -375,15 +481,28 @@ impl Store {
     }
 
     /// 删除。已删过再删就是 404——静默成功会让「我以为删掉了」变成长期幻觉。
+    ///
+    /// 0.99.0 起同一个事务里顺手清掉这条任务的运行历史（`session_schedule_runs`
+    /// 没有外键，见 `migrate_v21`）。放在这里而不是靠 CASCADE，是因为「删任务」
+    /// 只有这一个入口；把连带清理写在同一处，删完不会留下没人认领的行。
     pub async fn delete_session_schedule(&self, id: &str) -> Result<()> {
         let id = id.to_owned();
-        self.call(move |conn| {
-            let affected = conn
+        self.call_mut(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let affected = tx
                 .execute("DELETE FROM session_schedules WHERE id = ?1", params![id])
                 .map_err(db_err)?;
             if affected == 0 {
                 return Err(Error::not_found(format!("定时任务 {id} 不存在")));
             }
+            tx.execute(
+                "DELETE FROM session_schedule_runs WHERE schedule_id = ?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
             Ok(())
         })
         .await
@@ -551,6 +670,87 @@ impl Store {
             .map_err(db_err)?;
             tx.commit().map_err(db_err)?;
             Ok(updated)
+        })
+        .await
+    }
+
+    /// 记一轮运行历史（0.99.0）。插入之后立刻剪枝，**同一事务**里只留最新
+    /// [`SCHEDULE_RUNS_PER_TASK`] 条。
+    ///
+    /// 不校验任务是否存在：调度器写这一行时任务可能刚被删掉（`delete_session_schedule`
+    /// 会把已有历史一起清走），这时留一条孤立的运行记录反而比报错有用——「它确实跑过」
+    /// 这件事不该因为任务被删就消失得无影无踪。清理是紧接着的那个事务的副产物。
+    ///
+    /// 剪枝只写一条 `DELETE`（`NOT IN (SELECT … LIMIT 50)`），不写循环：SQLite 对
+    /// 这个形状能用 `idx_session_schedule_runs_by_schedule` 直接走索引取最新 50 个 id，
+    /// 行数再涨也只是一次索引扫描。
+    pub async fn record_schedule_run(&self, run: NewScheduleRun<'_>) -> Result<()> {
+        let run_id = ids::prefixed("srun");
+        let schedule_id = run.schedule_id.to_owned();
+        let ran_at = run.ran_at.to_owned();
+        let outcome = run.outcome;
+        let message_id = run.message_id.map(str::to_owned);
+        let error = run.error.map(str::to_owned);
+        self.call_mut(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO session_schedule_runs \
+                 (id, schedule_id, ran_at, outcome, message_id, error) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    run_id,
+                    schedule_id,
+                    ran_at,
+                    outcome.as_str(),
+                    message_id,
+                    error
+                ],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN \
+                 (SELECT id FROM session_schedule_runs WHERE schedule_id = ?1 \
+                  ORDER BY ran_at DESC, id DESC LIMIT ?2)",
+                params![schedule_id, SCHEDULE_RUNS_PER_TASK],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// 读一条任务的最近若干轮，**最新在前**（`ran_at DESC, id DESC`）。
+    ///
+    /// `limit` 夹在 `1..=200`：夹而不是报错，是因为这是「读多少」而不是「写什么」，
+    /// 多要几条不算错误；HTTP 层的 400 在 handler 里做，好让 CLI 也能拿到一个能用的结果。
+    ///
+    /// 任务不存在时返回空 `Vec` 而不是 404：这个函数只回答「有哪些历史」，存不存在是
+    /// `get_session_schedule` 的问题。HTTP 的 404 由 handler 先查一次给出来。
+    pub async fn list_schedule_runs(
+        &self,
+        schedule_id: &str,
+        limit: i64,
+    ) -> Result<Vec<ScheduleRun>> {
+        let schedule_id = schedule_id.to_owned();
+        let limit = limit.clamp(1, SCHEDULE_RUNS_LIMIT_MAX);
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {RUN_COLUMNS} FROM session_schedule_runs WHERE schedule_id = ?1 \
+                     ORDER BY ran_at DESC, id DESC LIMIT ?2"
+                ))
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![schedule_id, limit], row_to_schedule_run)
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
         })
         .await
     }

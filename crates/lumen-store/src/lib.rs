@@ -20,6 +20,7 @@ mod migrate_v18;
 mod migrate_v19;
 mod migrate_v2;
 mod migrate_v20;
+mod migrate_v21;
 mod migrate_v3;
 mod migrate_v4;
 mod migrate_v5;
@@ -89,9 +90,10 @@ pub use presets::{
 };
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use session_schedules::{
-    NewSessionSchedule, SessionSchedule, SessionSchedulePatch, SCHEDULE_DUE_LIMIT_MAX,
-    SCHEDULE_EVERY_SECS_MAX, SCHEDULE_EVERY_SECS_MIN, SCHEDULE_FAILING_LIMIT_MAX,
-    SCHEDULE_NAME_MAX_CHARS, SCHEDULE_PROMPT_MAX_CHARS,
+    NewScheduleRun, NewSessionSchedule, ScheduleRun, ScheduleRunOutcome, SessionSchedule,
+    SessionSchedulePatch, SCHEDULE_DUE_LIMIT_MAX, SCHEDULE_EVERY_SECS_MAX, SCHEDULE_EVERY_SECS_MIN,
+    SCHEDULE_FAILING_LIMIT_MAX, SCHEDULE_NAME_MAX_CHARS, SCHEDULE_PROMPT_MAX_CHARS,
+    SCHEDULE_RUNS_LIMIT_MAX, SCHEDULE_RUNS_PER_TASK,
 };
 pub use sessions::{auto_title, SessionFilter, SessionRefs};
 pub use skill_index::{shared_index, tokenize, IndexStats, SearchOutcome, SkillIndex, SkillMatch};

@@ -11,7 +11,10 @@ use chrono::{DateTime, Utc};
 use lumen_core::models::Session;
 use lumen_core::time;
 use lumen_core::Error;
-use lumen_store::{NewSessionSchedule, SessionSchedulePatch, Store};
+use lumen_store::{
+    NewScheduleRun, NewSessionSchedule, ScheduleRunOutcome, SessionSchedulePatch, Store,
+    SCHEDULE_RUNS_PER_TASK,
+};
 
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
@@ -793,4 +796,282 @@ async fn new_schedule_serializes_result_fields_as_null() {
     }
     // 和 `lastError` 一样是显式 null，不是被省掉的键。
     assert_eq!(value["lastError"], serde_json::Value::Null);
+}
+
+// ---------------------------------------------------------------------------
+// 0.99.0：运行历史（`session_schedule_runs`，一行一轮）
+// ---------------------------------------------------------------------------
+
+/// 写进去的一轮要能原样读回来：`id` 形状、四个业务字段、两个可空列。
+#[tokio::test]
+async fn record_run_is_readable_back() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "运行历史").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "每轮记一条", 60))
+        .await
+        .unwrap();
+
+    store
+        .record_schedule_run(NewScheduleRun {
+            schedule_id: &schedule.id,
+            ran_at: "2026-03-01T00:00:00.000Z",
+            outcome: ScheduleRunOutcome::Ok,
+            message_id: Some("msg_001"),
+            error: None,
+        })
+        .await
+        .unwrap();
+
+    let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+    assert_eq!(runs.len(), 1, "写一条就该读到一条");
+    let run = &runs[0];
+    assert!(
+        run.id.starts_with("srun_"),
+        "id 应为 srun_ 前缀，实际 {}",
+        run.id
+    );
+    assert_eq!(
+        run.id.len(),
+        "srun_".len() + 32,
+        "srun_ 后接 32 个 hex 字符，实际 {}",
+        run.id
+    );
+    assert!(
+        run.id["srun_".len()..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit()),
+        "后缀必须全是 hex：{}",
+        run.id
+    );
+    assert_eq!(run.schedule_id, schedule.id);
+    assert_eq!(run.ran_at, "2026-03-01T00:00:00.000Z");
+    assert_eq!(run.outcome, ScheduleRunOutcome::Ok);
+    assert_eq!(run.message_id.as_deref(), Some("msg_001"));
+    assert!(run.error.is_none(), "成功轮没有报错");
+
+    // 历史独立于汇总列：写历史不会替调度器涨 `runs`（那是 record_session_schedule_result 的事）。
+    let after = store.get_session_schedule(&schedule.id).await.unwrap();
+    assert_eq!(after.runs, 0, "历史行不碰任务汇总");
+}
+
+/// 最新在前：插入顺序打乱也按 `ran_at DESC` 读，不看插入先后。
+#[tokio::test]
+async fn list_runs_returns_newest_first() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "倒序").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "三轮", 60))
+        .await
+        .unwrap();
+
+    for ran_at in [
+        "2026-03-01T00:02:00.000Z",
+        "2026-03-01T00:00:00.000Z",
+        "2026-03-01T00:01:00.000Z",
+    ] {
+        store
+            .record_schedule_run(NewScheduleRun {
+                schedule_id: &schedule.id,
+                ran_at,
+                outcome: ScheduleRunOutcome::Empty,
+                message_id: None,
+                error: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+    let times: Vec<&str> = runs.iter().map(|run| run.ran_at.as_str()).collect();
+    assert_eq!(
+        times,
+        vec![
+            "2026-03-01T00:02:00.000Z",
+            "2026-03-01T00:01:00.000Z",
+            "2026-03-01T00:00:00.000Z",
+        ],
+        "必须按 ran_at 降序，而不是插入顺序"
+    );
+
+    // limit 是「最多读几条」，从最新一侧切。
+    let page = store.list_schedule_runs(&schedule.id, 2).await.unwrap();
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0].ran_at, "2026-03-01T00:02:00.000Z");
+    assert_eq!(page[1].ran_at, "2026-03-01T00:01:00.000Z");
+}
+
+/// 超过 50 条只留最新 50 条：剪枝跟着写入走，不靠外部清理。
+#[tokio::test]
+async fn record_run_keeps_only_latest_fifty() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "剪枝").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "每分钟一轮", 60))
+        .await
+        .unwrap();
+
+    let total = SCHEDULE_RUNS_PER_TASK + 5;
+    for minute in 0..total {
+        let ran_at = format!("2026-03-01T00:{minute:02}:00.000Z");
+        store
+            .record_schedule_run(NewScheduleRun {
+                schedule_id: &schedule.id,
+                ran_at: &ran_at,
+                outcome: ScheduleRunOutcome::Ok,
+                message_id: None,
+                error: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let runs = store.list_schedule_runs(&schedule.id, 200).await.unwrap();
+    assert_eq!(
+        runs.len() as i64,
+        SCHEDULE_RUNS_PER_TASK,
+        "读满 200 也只该有 {SCHEDULE_RUNS_PER_TASK} 条"
+    );
+    assert_eq!(runs[0].ran_at, "2026-03-01T00:54:00.000Z", "最新一条在最前");
+    assert_eq!(
+        runs.last().unwrap().ran_at,
+        "2026-03-01T00:05:00.000Z",
+        "最早的 5 条（00:00–00:04）应被剪掉"
+    );
+
+    // 直接数库里的行：剪枝是 DELETE，不是读的时候过滤。
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_schedule_runs WHERE schedule_id = ?1",
+            rusqlite::params![schedule.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        rows, SCHEDULE_RUNS_PER_TASK,
+        "库里也只能剩 {SCHEDULE_RUNS_PER_TASK} 行"
+    );
+}
+
+/// 删任务连带清历史（表里没有外键，靠 `delete_session_schedule` 顺手删）。
+#[tokio::test]
+async fn delete_schedule_removes_run_history() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "删任务").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "删了就清", 60))
+        .await
+        .unwrap();
+    let other = store
+        .create_session_schedule(new_schedule(&session, "别人的历史", 60))
+        .await
+        .unwrap();
+
+    for (id, ran_at) in [
+        (&schedule.id, "2026-03-01T00:00:00.000Z"),
+        (&schedule.id, "2026-03-01T00:01:00.000Z"),
+        (&other.id, "2026-03-01T00:02:00.000Z"),
+    ] {
+        store
+            .record_schedule_run(NewScheduleRun {
+                schedule_id: id,
+                ran_at,
+                outcome: ScheduleRunOutcome::Failed,
+                message_id: None,
+                error: Some("provider 502"),
+            })
+            .await
+            .unwrap();
+    }
+
+    store.delete_session_schedule(&schedule.id).await.unwrap();
+
+    assert!(
+        store
+            .list_schedule_runs(&schedule.id, 20)
+            .await
+            .unwrap()
+            .is_empty(),
+        "任务删掉后历史一起清走"
+    );
+    assert_eq!(
+        store.list_schedule_runs(&other.id, 20).await.unwrap().len(),
+        1,
+        "只清被删那一条的历史，不能误伤别的任务"
+    );
+    assert!(
+        matches!(
+            store.delete_session_schedule(&schedule.id).await,
+            Err(Error::NotFound(_))
+        ),
+        "重复删除仍是 404"
+    );
+}
+
+/// `outcome` 序列化是 `ok` / `empty` / `failed` 三个小写字面量，键名 camelCase。
+#[tokio::test]
+async fn run_outcome_serializes_lowercase() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "序列化").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "三种结果", 60))
+        .await
+        .unwrap();
+
+    let inputs = [
+        (ScheduleRunOutcome::Ok, Some("msg_ok"), None),
+        (ScheduleRunOutcome::Empty, None, None),
+        (ScheduleRunOutcome::Failed, None, Some("provider 502")),
+    ];
+    for (index, (outcome, message_id, error)) in inputs.into_iter().enumerate() {
+        let ran_at = format!("2026-03-01T00:0{index}:00.000Z");
+        store
+            .record_schedule_run(NewScheduleRun {
+                schedule_id: &schedule.id,
+                ran_at: &ran_at,
+                outcome,
+                message_id,
+                error,
+            })
+            .await
+            .unwrap();
+    }
+
+    let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+    let values: Vec<serde_json::Value> = runs
+        .iter()
+        .map(|run| serde_json::to_value(run).expect("序列化 ScheduleRun"))
+        .collect();
+
+    // 最新在前：failed / empty / ok。
+    let outcomes: Vec<&str> = values
+        .iter()
+        .map(|value| value["outcome"].as_str().expect("outcome 是字符串"))
+        .collect();
+    assert_eq!(outcomes, vec!["failed", "empty", "ok"]);
+
+    for value in &values {
+        let object = value.as_object().expect("ScheduleRun 是对象");
+        for key in ["id", "scheduleId", "ranAt", "outcome", "messageId", "error"] {
+            assert!(
+                object.contains_key(key),
+                "序列化结果里要有 {key}（缺键会让客户端分叉）：{value}"
+            );
+        }
+    }
+    assert_eq!(values[0]["messageId"], serde_json::Value::Null);
+    assert_eq!(
+        values[0]["error"],
+        serde_json::Value::String("provider 502".into())
+    );
+    assert_eq!(
+        values[2]["messageId"],
+        serde_json::Value::String("msg_ok".into()),
+        "成功轮的 messageId 指回那条 assistant 消息"
+    );
+    assert_eq!(values[2]["error"], serde_json::Value::Null);
+    // `empty` 既没有消息也没有报错——这正是「光看 lastError 看不出问题」的那种情况。
+    assert_eq!(values[1]["messageId"], serde_json::Value::Null);
+    assert_eq!(values[1]["error"], serde_json::Value::Null);
 }

@@ -1228,6 +1228,14 @@ pub fn routes() -> Vec<Route> {
             "手动置到期（不执行）",
             false,
         ),
+        // 0.99.0：运行历史。一个任务最多留 50 轮，读接口的 limit 允许 1–200。
+        (
+            "GET",
+            "/api/session-schedules/{id}/runs",
+            "编排",
+            "读取运行历史",
+            false,
+        ),
         ("POST", "/api/teams/roots", "编排", "创建根会话", false),
         ("GET", "/api/teams/runs", "编排", "列出运行", false),
         ("POST", "/api/teams/runs", "编排", "创建运行", false),
@@ -1462,6 +1470,39 @@ fn schedule_patch_schema() -> Value {
             "enabled": {
                 "type": "boolean",
                 "description": "false 保留 nextRunAt；true（从 false 变过来）会从 now 重算"
+            }
+        }
+    })
+}
+
+/// 运行历史的一条（对外 schema 名 `ScheduleRun`，0.99.0）。
+///
+/// `outcome` 的三个值是封闭集合：库里那一列有
+/// `CHECK (outcome IN ('ok','empty','failed'))` 兜着，任何别的拼写都不可能落库，
+/// 所以 schema 里直接写 `enum`，不用再解释「未知值怎么办」。
+fn schedule_run_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["id", "scheduleId", "ranAt", "outcome", "messageId", "error"],
+        "properties": {
+            "id": { "type": "string", "description": "`srun_` + 32 个 hex 字符" },
+            "scheduleId": { "type": "string", "description": "归属任务；任务删掉后历史也被一起清掉" },
+            "ranAt": { "type": "string", "description": "这一轮开始的时刻（RFC3339 毫秒）；排序键，字典序即时间序" },
+            "outcome": {
+                "type": "string",
+                "enum": ["ok", "empty", "failed"],
+                "description": "ok = 有产出；empty = 跑完没报错但没有可展示产出；\
+                    failed = 这一轮报错。empty 与 failed 必须分开：连续多次 empty 说明提示词该改了，\
+                    但它不该把任务标红"
+            },
+            "messageId": {
+                "type": ["string", "null"],
+                "description": "这一轮产出的 assistant 消息 id；empty / failed 是 null。\
+                    注意它与 Schedule.lastMessageId 不同：后者只在成功轮更新、失败轮保留旧值"
+            },
+            "error": {
+                "type": ["string", "null"],
+                "description": "这一轮的报错摘要；ok / empty 是 null"
             }
         }
     })
@@ -2138,6 +2179,45 @@ pub fn document() -> Value {
                 });
                 op["responses"]["400"] = json!({
                     "description": "任务已禁用：先启用再手动触发（置了 due 也不会被调度器领走）"
+                });
+            }
+            ("GET", "/api/session-schedules/{id}/runs") => {
+                query_parameters.push(json!({
+                    "name": "limit",
+                    "in": "query",
+                    "required": false,
+                    "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
+                    "description": "最多读多少轮，缺省 20。显式值必须是 1–200 的整数，\
+                        0 / 201 / -1 / abc / 小数 / 空串 → 400，消息固定为「limit 必须是 1–200 的整数」；\
+                        越界不 clamp：静默截断会让客户端按没生效的页长算「还有没有下一轮」"
+                }));
+                op["responses"]["200"] = json!({
+                    "description": "{ count, items: [ScheduleRun…] }，按 ranAt 降序、id 兜底（最新在前）。\
+                        count 是**本次返回的条数**，不是历史总数：每任务只留最新 50 轮（0.99.0），\
+                        报「总数」会让人以为能翻页",
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["count", "items"],
+                                "properties": {
+                                    "count": { "type": "integer", "minimum": 0, "maximum": 200 },
+                                    "items": {
+                                        "type": "array",
+                                        "items": { "$ref": "#/components/schemas/ScheduleRun" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+                op["responses"]["400"] = json!({
+                    "description": "limit 不是 1–200 的整数（含 0 / 201 / -1 / abc / 小数 / 空串）；\
+                        文案固定为「limit 必须是 1–200 的整数」。参数校验排在 404 之前"
+                });
+                op["responses"]["404"] = json!({
+                    "description": "定时任务不存在（「定时任务 {id} 不存在」）。删掉的任务再查历史是 404，\
+                        不是空数组——空数组会被误读成「任务还在，只是最近没跑过」"
                 });
             }
             _ => {}
@@ -2894,6 +2974,7 @@ pub fn document() -> Value {
                 "Schedule": schedule_schema(),
                 "NewSchedule": new_schedule_schema(),
                 "SchedulePatch": schedule_patch_schema(),
+                "ScheduleRun": schedule_run_schema(),
                 "AgentPreset": agent_preset_schema(),
                 "SkillSummary": skill_summary_schema(),
                 "DraftSummary": draft_summary_schema(),

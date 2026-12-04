@@ -21,11 +21,13 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use lumen_store::{NewSessionSchedule, SessionSchedule, SessionSchedulePatch};
+use lumen_store::{
+    NewSessionSchedule, SessionSchedule, SessionSchedulePatch, SCHEDULE_RUNS_LIMIT_MAX,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::error::{ApiResult, IntoApi};
+use crate::error::{ApiError, ApiResult, IntoApi};
 use crate::state::AppState;
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -50,6 +52,10 @@ pub fn router() -> Router<Arc<AppState>> {
         // 静态尾段写在 `{id}` 之后也不会被吃掉：matchit 按段数匹配，`{id}/run`
         // 和 `{id}` 是两个不同的形状。
         .route("/session-schedules/{id}/run", post(run_schedule))
+        // 0.99.0：运行历史。读的是 `session_schedule_runs`（一行一轮），不是
+        // `session_schedules` 上的汇总列——后者只有「最近一次」，说不清「最近 30
+        // 轮里几次空产出」。
+        .route("/session-schedules/{id}/runs", get(list_runs))
 }
 
 /// `GET /api/session-schedules?session=<id>`
@@ -133,6 +139,59 @@ async fn delete_schedule(
 ) -> ApiResult<StatusCode> {
     state.store.delete_session_schedule(&id).await.api()?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/session-schedules/{id}/runs?limit=20` 的查询参数。
+///
+/// `limit` 收成字符串而不是 `i64`：交给 axum 的 Query 反序列化时，`?limit=abc`
+/// 会被框架拒成一段英文的提取失败，文案与本接口的 400 对不上。自己 parse，非法值
+/// 走**同一句**中文。
+#[derive(Debug, Default, Deserialize)]
+pub struct RunsQuery {
+    #[serde(default)]
+    pub limit: Option<String>,
+}
+
+/// 不带 `limit` 时读多少轮。20 和 `/api/skills/usage` 的默认页长同一个量级：
+/// 列表页一屏就能显示完，真要翻更多再显式传。
+const RUNS_DEFAULT_LIMIT: i64 = 20;
+
+/// `limit` 的解析：缺省 20，显式值只接受 1–`SCHEDULE_RUNS_LIMIT_MAX`（200）。
+///
+/// 空串、非数字、小数、`0`、`201`、`-1` 一律 400，**不静默 clamp**：分页参数必须
+/// 响亮地错。`limit=0` 尤其要拒——它看起来像「不要数据」，实际语义不明，客户端
+/// 拿到空数组只会以为是「还没跑过」。
+fn parse_runs_limit(text: Option<&str>) -> ApiResult<i64> {
+    match text {
+        None => Ok(RUNS_DEFAULT_LIMIT),
+        Some(text) => text
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|limit| (1..=SCHEDULE_RUNS_LIMIT_MAX).contains(limit))
+            .ok_or_else(|| ApiError::bad_request("limit 必须是 1–200 的整数")),
+    }
+}
+
+/// `GET /api/session-schedules/{id}/runs`：这一条任务的最近若干轮，最新在前。
+///
+/// 返回 `{ "count": n, "items": [ … ] }`，与列表接口同一个形状（`count` 是**本次
+/// 返回的条数**，不是历史总数——历史被 50 条上限剪过，报一个「总数」只会让人以为
+/// 能翻页）。
+///
+/// 任务不存在 → 404，而不是空数组：删掉的任务再查历史，回 `{count:0,items:[]}` 会被
+/// 误读成「任务还在，只是最近没跑过」。limit 的 400 排在 404 之前：请求本身不合法时，
+/// 先谈它是怎么写的，而不是去库里找有没有这条任务。
+async fn list_runs(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<RunsQuery>,
+) -> ApiResult<Json<Value>> {
+    let limit = parse_runs_limit(query.limit.as_deref())?;
+    state.store.get_session_schedule(&id).await.api()?;
+    let items = state.store.list_schedule_runs(&id, limit).await.api()?;
+    let count = items.len();
+    Ok(Json(json!({ "count": count, "items": items })))
 }
 
 /// `POST /api/session-schedules/{id}/run`：只置到期，不执行。
