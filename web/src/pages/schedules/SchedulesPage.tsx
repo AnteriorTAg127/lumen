@@ -379,8 +379,8 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                   {resultOpen && item.lastMessageId && <a
                     className="schedules-result-link"
                     data-schedule-result-link=""
-                    href={`/?session=${encodeURIComponent(item.sessionId)}`}
-                    title="跳到该会话"
+                    href={`/?session=${encodeURIComponent(item.sessionId)}&message=${encodeURIComponent(item.lastMessageId)}`}
+                    title="跳到那条消息"
                     onClick={event => event.stopPropagation()}
                   >到对话里看这条</a>}
                 </div>}

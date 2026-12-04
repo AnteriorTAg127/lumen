@@ -10422,9 +10422,9 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('点开结果：data-schedule-result="open"，两行截断放开、高度变大',
         !!expanded && expanded.height > collapsed.height + 4 && expanded.chars >= collapsed.chars,
         expanded ? collapsed.height + 'px → ' + expanded.height + 'px · chars=' + expanded.chars : '4 秒内没展开');
-      add('有 lastMessageId 的行展开后给「到对话里看这条」，title 写「跳到该会话」',
-        !!expanded && expanded.link && /session=research/.test(expanded.href) && !/message=/.test(expanded.href)
-          && expanded.linkTitle === '跳到该会话' && expanded.linkText === '到对话里看这条',
+      add('有 lastMessageId 的行展开后给「到对话里看这条」，href 同时带 session 与 message，title 写「跳到那条消息」',
+        !!expanded && expanded.link && /session=research/.test(expanded.href) && /message=msg_demo_interview_summary/.test(expanded.href)
+          && expanded.linkTitle === '跳到那条消息' && expanded.linkText === '到对话里看这条',
         expanded ? expanded.href + ' · ' + expanded.linkTitle + ' · ' + expanded.linkText : '没有链接');
 
       const digestCollapsed = await resultState('sched_demo_digest');
@@ -11046,6 +11046,140 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           : '7 秒内没展开');
       add('窄屏展开态里带 lastMessageId 的行有跳转入口',
         !!narrowOpen && narrowOpen.link === true, narrowOpen ? 'link=' + narrowOpen.link : '没有展开态');
+      return checks;
+    },
+  },
+  {
+    // 聊天页消息定位（0.98.0）：`?message=<id>` 在消息加载完之后**只试一次** ——
+    // 找到就 `jump()` 过去（复用 message-jump-flash）、给命中元素打上 `data-message-anchor="1"`、
+    // 再把 `message` 从地址栏摘掉；找不到就什么都不做（地址栏原样，没有 toast）。
+    // 全程 `?demo=1`：mock.ts 把 research 会话那条 user 消息钉成 id=msg_demo_schedule_digest
+    // 且挂了 `meta.scheduleId`，所以「定位」和「定时任务来源徽标」能在同一个页面里一起验。
+    key: 'chat-message-anchor',
+    path: '/chat?demo=1&session=research',
+    title: '对话页 · `?message=` 定位 / 定时任务来源徽标',
+    timeout: 25000,
+    expression: `(() => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const stack = document.querySelector('.chat-flow .message-stack');
+      add('对话页渲染出消息列表（?demo=1 的 research 会话）',
+        !!document.querySelector('.chat-layout') && !!stack && stack.querySelectorAll('.message').length >= 2,
+        stack ? '消息 ' + stack.querySelectorAll('.message').length + ' 条' : '缺少 .message-stack');
+      return { checks };
+    })()`,
+    after: async ({ cdp }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      // `args` 是 main() 里的局部变量，页组这里拿不到；`keys.base` 与它同一个值（main 传进来的就是 args.base）。
+      const anchorUrl = `${keys.base}/chat?demo=1&session=research&message=msg_demo_schedule_digest`;
+      const missingUrl = `${keys.base}/chat?demo=1&session=research&message=msg_not_exist`;
+      /**
+       * 打开一个地址，抓「定位命中」那一刻的快照。`data-message-anchor` 只活 2 秒
+       * （和 message-jump-flash 同一个定时器），所以轮询压到 60ms：抓到就返回，不等它消失。
+       */
+      const anchorShot = async url => {
+        await cdp.send('Page.navigate', { url }).catch(() => {});
+        const deadline = Date.now() + 15000;
+        while (Date.now() < deadline) {
+          let shot = null;
+          try {
+            shot = await evaluate(cdp, `(() => {
+              const node = document.querySelector('[data-message-anchor="1"]');
+              if (!node) return null;
+              const rect = node.getBoundingClientRect();
+              const author = node.querySelector('.message-author');
+              const badge = author ? author.querySelector('[data-message-schedule]') : null;
+              const search = new URLSearchParams(location.search);
+              return {
+                id: String(node.getAttribute('data-message-id') || ''),
+                user: node.classList.contains('message-user'),
+                top: Math.round(rect.top), height: Math.round(rect.height), inner: window.innerHeight,
+                badge: badge ? String(badge.textContent || '').trim() : '',
+                badgeTitle: badge ? String(badge.getAttribute('title') || '') : '',
+                badgeRight: badge ? Math.round(badge.getBoundingClientRect().right) : 0,
+                rowRight: author ? Math.round(author.getBoundingClientRect().right) : 0,
+                overflow: document.documentElement.scrollWidth - window.innerWidth,
+                flash: node.classList.contains('message-jump-flash'),
+                session: search.get('session'), demo: search.get('demo'), message: search.get('message'),
+                assistants: document.querySelectorAll('.message-assistant [data-message-schedule]').length,
+              };
+            })()`);
+          } catch { shot = null; }  // 导航那一瞬的执行上下文会被销毁，重试即可
+          if (shot) return shot;
+          await sleep(60);
+        }
+        return null;
+      };
+      /** 找不到 id 的那一页：轮询到消息真的渲染出来，再静态读一次地址栏与命中标记。 */
+      const missingShot = async () => {
+        await cdp.send('Page.navigate', { url: missingUrl }).catch(() => {});
+        const deadline = Date.now() + 12000;
+        while (Date.now() < deadline) {
+          const loaded = await evaluate(cdp, `(() => {
+            const stack = document.querySelector('.chat-flow .message-stack');
+            return stack ? stack.querySelectorAll('.message').length : 0;
+          })()`).catch(() => 0);
+          if (loaded >= 2) break;
+          await sleep(150);
+        }
+        // 消息加载完那一拍才会跑定位 effect：再等一会儿，确认它真的没改地址栏。
+        await sleep(800);
+        return evaluate(cdp, `(() => {
+          const stack = document.querySelector('.chat-flow .message-stack');
+          return {
+            messages: stack ? stack.querySelectorAll('.message').length : 0,
+            search: location.search,
+            anchor: !!document.querySelector('[data-message-anchor="1"]'),
+            flashes: document.querySelectorAll('.message-jump-flash').length,
+          };
+        })()`);
+      };
+
+      const first = await anchorShot(anchorUrl);
+      add('打开 ?message=<id>：命中元素带 data-message-anchor="1"，且停在视口里',
+        !!first && first.id === 'msg_demo_schedule_digest' && first.height > 0
+          && first.top >= 0 && first.top < first.inner,
+        first ? 'id=' + first.id + ' · top=' + first.top + ' / inner=' + first.inner + ' · h=' + first.height
+          : '15 秒内没出现 data-message-anchor');
+      add('定位复用的是 jump() 的高亮动画（命中元素同时带 message-jump-flash）',
+        !!first && first.flash === true, first ? 'flash=' + first.flash : '没有命中');
+      add('定位后地址栏摘掉 message，session / demo 原样保留',
+        !!first && first.message === null && first.session === 'research' && first.demo === '1',
+        first ? 'search 里 message=' + first.message + ' · session=' + first.session + ' · demo=' + first.demo : '没有命中');
+      add('命中消息的头部有 [data-message-schedule]，文案以「定时任务 · 」开头',
+        !!first && first.badge.startsWith('定时任务 · '),
+        first ? '「' + first.badge + '」' : '没有命中');
+      add('徽标只挂在 user 消息上（assistant 一条都没有），title 说明是定时任务触发的',
+        !!first && first.user === true && first.assistants === 0
+          && first.badgeTitle === '由定时任务「早报」触发，不是人打的',
+        first ? 'user=' + first.user + ' · assistant 徽标 ' + first.assistants + ' 个 · title=「' + first.badgeTitle + '」' : '没有命中');
+
+      const again = await anchorShot(anchorUrl);
+      add('再打开一次同一个 id 仍然能定位（不靠页面内「只做一次」的状态）',
+        !!again && again.id === 'msg_demo_schedule_digest' && again.top >= 0 && again.top < again.inner,
+        again ? 'id=' + again.id + ' · top=' + again.top + ' / inner=' + again.inner : '第二次打开没定位');
+
+      // ≤720px：徽标是单行省略（max-width: 9em），头部行与整页都不许被它撑破。
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+      const narrow = await anchorShot(anchorUrl);
+      add('≤720px（390 宽）下徽标仍单行且不撑破头部行 / 整页',
+        !!narrow && narrow.badge.startsWith('定时任务 · ') && narrow.badgeRight <= narrow.rowRight + 1
+          && narrow.overflow <= 2 && narrow.top >= 0 && narrow.top < narrow.inner,
+        narrow ? 'inner=' + narrow.inner + ' · 徽标右缘=' + narrow.badgeRight + ' / 行右缘=' + narrow.rowRight
+          + ' · 横向溢出=' + narrow.overflow : '窄屏没定位');
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+
+      const missing = await missingShot();
+      add('message=msg_not_exist：页面照常渲染、不打 anchor、地址栏一个字都不改',
+        !!missing && missing.messages >= 2 && missing.anchor === false && missing.flashes === 0
+          && /session=research/.test(missing.search) && /message=msg_not_exist/.test(missing.search),
+        missing ? '消息 ' + missing.messages + ' 条 · anchor=' + missing.anchor + ' · search=' + missing.search : '读不到页面');
+
+      // 截图留在「定位命中」的那一屏上：最后再跳一次，别把 is-not-found 的状态拍进去。
+      const final = await anchorShot(anchorUrl);
+      add('最后再定位一次（截图停在高亮的那条消息上）',
+        !!final && final.id === 'msg_demo_schedule_digest', final ? 'top=' + final.top + ' · h=' + final.height : '没定位');
       return checks;
     },
   },

@@ -81,6 +81,17 @@ function diagnosticText(event: TurnDiagnostic): string {
 }
 const budgetScope = (scope: string) => ({ day: '日', month: '月', session: '会话' })[scope as 'day' | 'month' | 'session'] ?? scope;
 const persistedTrace = (message: Message) => message.meta && typeof message.meta === 'object' && !Array.isArray(message.meta) && typeof message.meta.traceId === 'string' ? message.meta.traceId || undefined : undefined;
+/** 定时任务落库的 user 消息在 `meta` 上带 `scheduleId` / `scheduleName`；正文同样的字段是历史消息，照旧按普通消息渲染。 */
+type ScheduleBadge = { text: string; title: string };
+const scheduleBadge = (message: Message): ScheduleBadge | undefined => {
+  const meta = message.meta;
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta) || typeof meta.scheduleId !== 'string') return undefined;
+  const scheduleId = meta.scheduleId.trim();
+  if (!scheduleId) return undefined;
+  // 名称缺失就退回 id 前 8 位——宁可显示半个 id，也不要一个没有名字的圆点。
+  const name = typeof meta.scheduleName === 'string' && meta.scheduleName.trim() ? meta.scheduleName.trim() : scheduleId.slice(0, 8);
+  return { text: `定时任务 · ${name}`, title: `由定时任务「${name}」触发，不是人打的` };
+};
 
 type Props = {
   session?: Session; chat: ChatController; right: boolean; onRight: (open: boolean) => void; models: ModelRow[]; personas: Persona[]; settings?: AppSettings;
@@ -339,12 +350,14 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     return () => window.removeEventListener('keydown', onKey);
   }, [unpin]);
   const flashTimer = useRef<number>();
+  const anchorTimer = useRef<number>();
+  /** 定位并高亮一条消息，返回命中的元素；目标没渲染出来（折叠块以外找不到）时返回 `null`。 */
   const jump = useCallback((seq: number) => {
     const message = chat.messages.find(m => m.seq === seq);
     const target = (message ? flow.current?.querySelector<HTMLElement>(`[data-message-id="${message.id}"]`) : null)
       ?? flow.current?.querySelector<HTMLElement>(`#message-${represented.get(seq) ?? seq}`)
       ?? (message?.foldedBlockId ? [...(flow.current?.querySelectorAll<HTMLElement>('[data-folded-id]') ?? [])].find(el => el.dataset.foldedId === message.foldedBlockId) : undefined);
-    if (!target) return false;
+    if (!target) return null;
     pinned.current = false;
     unreadBase.current = latestStats.current;
     unreadValue.current = 0;
@@ -359,13 +372,71 @@ export function ChatPage({ session, chat, right, onRight, models, personas, sett
     target.classList.add('message-jump-flash');
     window.clearTimeout(flashTimer.current);
     flashTimer.current = window.setTimeout(() => target.classList.remove('message-jump-flash'), 2000);
-    return true;
+    return target;
   }, [represented, chat.messages]);
   useEffect(() => {
     if (focusSeq === undefined) { lastFocused.current = undefined; return; }
     if (lastFocused.current === focusSeq || chat.loading) return;
     if (jump(focusSeq)) { lastFocused.current = focusSeq; onConsumeFocus(); }
   }, [focusSeq, chat.loading, jump, onConsumeFocus]);
+  /**
+   * `?message=<id>` 定位：消息加载完之后只试一次，命中的元素打上 `data-message-anchor`（随高亮一起撤），
+   * 然后把 `message` 从地址栏摘掉——`session` / `demo` 等其它参数按 `URL` 原样保留。
+   * 找不到这条 id 就什么都不做：会话可能已折叠、消息可能已删，地址栏也不改（没有可跳的目标就别留个假参数）。
+   */
+  const anchoredId = useRef<string>();
+  useEffect(() => () => window.clearTimeout(anchorTimer.current), []);
+  useEffect(() => {
+    if (chat.loading || !chat.messages.length) return;
+    const wanted = new URLSearchParams(location.search).get('message');
+    if (!wanted || anchoredId.current === wanted) return;
+    anchoredId.current = wanted;
+    const message = chat.messages.find(m => m.id === wanted);
+    if (!message) return;
+    const target = jump(message.seq);
+    if (target) {
+      target.dataset.messageAnchor = '1';
+      window.clearTimeout(anchorTimer.current);
+      anchorTimer.current = window.setTimeout(() => { delete target.dataset.messageAnchor; }, 2000);
+    }
+    const url = new URL(location.href);
+    url.searchParams.delete('message');
+    history.replaceState(history.state, '', url);
+  }, [chat.loading, chat.messages, jump]);
+  /**
+   * 定时任务来源徽标：`meta` 只有页面能读（MessageView 只吃 message），所以由页面把
+   * `span.message-schedule` 挂到那条 user 消息的头部行上，增量同步：有就补、字段变了就改、来源没了就撤。
+   */
+  useEffect(() => {
+    const root = flow.current;
+    if (!root) return;
+    const scheduled = new Map<string, ScheduleBadge>();
+    for (const message of chat.messages) {
+      if (message.role !== 'user') continue;
+      const badge = scheduleBadge(message);
+      if (badge) scheduled.set(message.id, badge);
+    }
+    for (const node of root.querySelectorAll<HTMLElement>('[data-message-id]')) {
+      const author = node.querySelector<HTMLElement>('.message-author');
+      if (!author) continue;
+      const badge = scheduled.get(node.dataset.messageId ?? '');
+      const existing = author.querySelector<HTMLElement>('[data-message-schedule]');
+      if (!badge) { existing?.remove(); continue; }
+      if (existing) {
+        if (existing.textContent !== badge.text) existing.textContent = badge.text;
+        if (existing.title !== badge.title) existing.title = badge.title;
+        continue;
+      }
+      const tag = document.createElement('span');
+      tag.className = 'message-schedule';
+      tag.dataset.messageSchedule = '';
+      tag.textContent = badge.text;
+      tag.title = badge.title;
+      // 头部行的顺序是「时间 · 锚点 · 角色名」，徽标插在角色名前面，贴着时间读。
+      const name = author.querySelector('strong');
+      if (name) author.insertBefore(tag, name); else author.append(tag);
+    }
+  }, [chat.messages]);
   useEffect(() => onDraft(insert => {
     setText(current => insert.mode === 'prepend'
       ? `${insert.text}${current}`

@@ -1526,6 +1526,24 @@ const scheduleSeeds = (): SessionSchedule[] => {
   ];
 };
 const sessionSchedules: SessionSchedule[] = scheduleSeeds();
+/**
+ * 演示库本来没有「定时任务写进来的消息」：这里把 research 会话的两条种子消息钉成固定 id。
+ * user 那条挂上定时任务的来源 `meta`（聊天页据此显示「定时任务 · 早报」徽标），
+ * assistant 那条对上 `sched_demo_interview` 的 `lastMessageId`——这样 `?message=` 定位
+ * 和 `/schedules` 的「到对话里看这条」在 `?demo=1` 下都真能跳到东西，不靠临时后端。
+ */
+const seedScheduledMessages = () => {
+  const messages = db.messages['research'];
+  if (!messages) return;
+  const question = messages.find(message => message.role === 'user');
+  if (question) {
+    question.id = 'msg_demo_schedule_digest';
+    question.meta = { scheduleId: 'sched_demo_digest', scheduleName: '早报' };
+  }
+  const answer = messages.find(message => message.role === 'assistant');
+  if (answer) answer.id = 'msg_demo_interview_summary';
+};
+seedScheduledMessages();
 
 /** 与后端 store 同一套校验（`SCHEDULE_*` 常量），演示模式报错文案也照抄。 */
 const SCHEDULE_EVERY_MIN = 60;

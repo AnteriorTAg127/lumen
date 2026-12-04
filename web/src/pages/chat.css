@@ -241,3 +241,9 @@
 @media (max-width: 720px) {
   .preset-undo { flex: 1 1 auto; }
 }
+/* 定时任务来源徽标（ChatPage 挂到 `.message-author` 上）：只说明「这条不是人打的」，
+   所以小号、浅色、不换行；窄屏给个上限，宁可省略号也不许把头部行撑破。 */
+.message-author .message-schedule { flex: 0 1 auto; min-width: 0; max-width: 20em; overflow: hidden; color: var(--dim); font-size: 10px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 720px) {
+  .message-author .message-schedule { max-width: 9em; }
+}
