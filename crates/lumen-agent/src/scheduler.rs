@@ -128,17 +128,23 @@ fn schedule_prompt(schedule: &SessionSchedule) -> String {
     format!("[定时] {}\n{}", schedule.name, schedule.prompt)
 }
 
-/// 把回合里落库的那条用户消息标上 `scheduleId`。
+/// 把回合里落库的那条用户消息标上 `scheduleId` 与 `scheduleName`。
 ///
 /// `TurnRequest` 没有 meta 字段，用户消息由 `turn::run_turn` 内部构造；本模块不改
 /// 那条路径，而是从事件流里拿到 `TurnStarted.user_message` 的 id 再补一次写。
 /// 只在回合成功后补：失败时消息本身还留着（便于排查），但没有「这一轮属于哪条任务」
 /// 的语义。
-async fn mark_schedule_meta(store: &Store, message_id: &str, schedule_id: &str) {
+async fn mark_schedule_meta(
+    store: &Store,
+    message_id: &str,
+    schedule_id: &str,
+    schedule_name: &str,
+) {
     let Ok(mut message) = store.get_message(message_id).await else {
         return;
     };
-    message.meta = serde_json::json!({ "scheduleId": schedule_id });
+    // 名字也写进来：任务之后可能被改名或删掉，聊天记录里这条得能自己说明来历。
+    message.meta = serde_json::json!({ "scheduleId": schedule_id, "scheduleName": schedule_name });
     if let Err(err) = store.update_message(message).await {
         tracing::warn!(
             message = %message_id,
@@ -380,7 +386,7 @@ pub async fn run_one<H: ScheduleHost + ?Sized>(
 
     if result.is_ok() {
         if let Some(message_id) = capture.user_message_id.as_deref() {
-            mark_schedule_meta(state.store(), message_id, &schedule.id).await;
+            mark_schedule_meta(state.store(), message_id, &schedule.id, &schedule.name).await;
         }
     }
 

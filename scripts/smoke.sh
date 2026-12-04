@@ -3204,6 +3204,8 @@ check "$(printf '%s' "$TICK_MSGS" | json '",".join(m["role"] for m in d)')" \
   "user,assistant" "定时回合真的落了一问一答"
 check "$(printf '%s' "$TICK_MSGS" | json '[m["meta"].get("scheduleId") for m in d if m["role"]=="user"][0]')" \
   "$TICK_ID" "user 消息的 meta.scheduleId 指向这条任务"
+check "$(printf '%s' "$TICK_MSGS" | json '[m["meta"].get("scheduleName") for m in d if m["role"]=="user"][0]')" \
+  "冒烟·到点就跑" "user 消息的 meta.scheduleName 记下任务名（改名后仍能说明来历）"
 check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$TICK_ID")" \
   "204" "清理调度器冒烟任务"
 

@@ -160,6 +160,11 @@ async fn due_schedule_runs_a_turn_and_advances_next() {
         serde_json::json!(id),
         "meta 要记下是哪条任务触发的"
     );
+    assert_eq!(
+        user.meta["scheduleName"],
+        serde_json::json!("早报"),
+        "名字也写进来：任务被改名或删掉之后，这条聊天记录仍能说明来历"
+    );
 
     let schedule = host.store.get_session_schedule(&id).await.expect("任务");
     assert_eq!(schedule.runs, 1, "跑完才记，记一次");
