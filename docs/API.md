@@ -4291,6 +4291,7 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 | `PATCH /api/session-schedules/{id}` | 局部更新（只传要改的字段） | `{name?, prompt?, everySecs?, enabled?}` | `Schedule` | 400 `bad_request`；404 `not_found` |
 | `DELETE /api/session-schedules/{id}` | 删除 | — | **204**（无响应体） | 404 `not_found` |
 | `POST /api/session-schedules/{id}/run` | **只置到期**，不同步执行 | — | `{due: true, schedule}` | 400 `bad_request`：任务已禁用；404 `not_found` |
+| `GET /api/session-schedules/{id}/runs` | 最近 N 轮运行历史（0.99.0） | `?limit=1..200`（缺省 20） | `{count, items: ScheduleRun[]}` | 400 `bad_request`：`limit` 不是 1–200 的整数（`limit 必须是 1–200 的整数`）；404 `not_found` |
 
 `Schedule`（`SchedulePatch` 是同一形状去掉 `id` / `sessionId` / 时间戳，全部可选）：
 
@@ -4384,6 +4385,96 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 
 老库（schema ≤ v19）升级后自动跑 v20，历史行两列都是 `null`（不回填）——「升级前跑过的
 那几轮没记产出」是事实，编一个空串反而会让页面显示成「跑过但没内容」。
+
+## 运行历史
+
+0.99.0（迁移 v21）给每个任务留一份「最近 N 轮」的记录：新表 `session_schedule_runs`，
+**一行一轮**。`runs` 计数与 `lastSummary` / `lastError` 都是单值，翻不回「上一轮」——
+「最近 30 轮里几次空产出」这类问题只有逐轮行答得出来。
+
+```sql
+CREATE TABLE IF NOT EXISTS session_schedule_runs (
+  id TEXT PRIMARY KEY,
+  schedule_id TEXT NOT NULL,
+  ran_at TEXT NOT NULL,
+  outcome TEXT NOT NULL CHECK (outcome IN ('ok','empty','failed')),
+  message_id TEXT,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_session_schedule_runs_by_schedule
+  ON session_schedule_runs (schedule_id, ran_at DESC);
+```
+
+**没有外键**：任务删掉之后历史多留一会儿更好排障，清理由 `DELETE
+/api/session-schedules/{id}` 顺手做（同一个事务里先删任务行、再删它的历史）。
+
+**每任务只留最新 50 条**（`SCHEDULE_RUNS_PER_TASK`）。剪枝跟着写入走，一条 SQL：
+
+```sql
+DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN
+  (SELECT id FROM session_schedule_runs WHERE schedule_id = ?1
+   ORDER BY ran_at DESC, id DESC LIMIT 50);
+```
+
+`GET /api/session-schedules/{id}/runs?limit=20` 返回 `{ "count": n, "items": [ … ] }`，
+按 `ranAt` 降序、`id` 兜底（最新在前）。`count` 是**本次返回的条数**，不是历史总数——
+历史被 50 条上限剪过，报「总数」会让人以为能翻页。
+
+`limit` 缺省 20，显式值必须是 1–200 的整数：`0` / `201` / `-1` / `abc` / `1.5` / 空串
+一律 400 `bad_request`，消息固定为 `limit 必须是 1–200 的整数`，**不静默 clamp**。
+任务不存在 → 404 `not_found`（`定时任务 {id} 不存在`），不是空数组：删掉的任务再查历史
+回 `{count:0,items:[]}` 会被误读成「任务还在，只是最近没跑过」。`limit` 的 400 排在
+404 之前——请求本身不合法时，先谈它是怎么写的。
+
+`ScheduleRun`：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | string | `srun_` + 32 hex |
+| `scheduleId` | string | 归属任务 |
+| `ranAt` | string | 这一轮的 RFC3339 毫秒时刻；排序键，字典序即时间序 |
+| `outcome` | string | `ok` \| `empty` \| `failed`（小写字面量，库里有 CHECK 兜着） |
+| `messageId` | string \| null | 这一轮产出的 assistant 消息 id；`empty` / `failed` 是 null |
+| `error` | string \| null | 这一轮的报错摘要；`ok` / `empty` 是 null |
+
+三种结果各一条（同一任务的真实响应，最新在前）：
+
+```json
+{
+  "count": 3,
+  "items": [
+    {
+      "id": "srun_9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+      "scheduleId": "sched_0123456789abcdef0123456789abcdef",
+      "ranAt": "2026-12-05T02:02:00.000Z",
+      "outcome": "failed",
+      "messageId": null,
+      "error": "provider 502：upstream timeout"
+    },
+    {
+      "id": "srun_1a2b3c4d5e6f708192a3b4c5d6e7f809",
+      "scheduleId": "sched_0123456789abcdef0123456789abcdef",
+      "ranAt": "2026-12-05T02:01:00.000Z",
+      "outcome": "empty",
+      "messageId": null,
+      "error": null
+    },
+    {
+      "id": "srun_00112233445566778899aabbccddeeff",
+      "scheduleId": "sched_0123456789abcdef0123456789abcdef",
+      "ranAt": "2026-12-05T02:00:00.000Z",
+      "outcome": "ok",
+      "messageId": "msg_0123456789abcdef0123456789abcdef",
+      "error": null
+    }
+  ]
+}
+```
+
+`empty` 与 `failed` 必须分开：`empty` 是「跑完了、没报错、但没有可展示的产出」，它不该
+把任务标红；但连续多次 `empty` 说明提示词该改了——这正是 `lastError`（只看最后一轮）
+答不出来的问题。`ok` 那条的 `messageId` 与任务行上的 `lastMessageId` 是同一条（后者只在
+成功轮更新），所以「这一轮到底产出了什么」可以从历史里直接点进去。
 
 ## 技能库（Skills）
 

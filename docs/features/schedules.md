@@ -210,6 +210,27 @@ sched_1f0c…  早上总结  每 10 分钟  enabled  下次 2026-12-05T01:00:00.
 会话消息列表里查到；再用 sqlite 把 `last_error` 改脏后重排一轮，`lastError` 非空但
 `lastSummary` 不变（`COALESCE` 生效的端到端证据）。
 
+### 三种结局
+
+0.99.0 起，每跑一轮都会往 `session_schedule_runs` 写一行，结局只有三种（`ScheduleRunOutcome`）：
+
+- **`ok`**：回合成功，并且 `TurnCapture` 拿到了 assistant 文本——这一轮真的说了点什么，
+  行上带 `message_id`，点开历史能直接跳到那条回答；
+- **`empty`**：回合成功，但助手只回了 `tool_call` 就结束（或文本全空白）——没报错，也没产出，
+  `message_id` 是 `NULL`；
+- **`failed`**：回合失败——行上带 `error`，进库前截到 **500 个字符**（上游错误体常常是整段
+  HTML，原样入库会撑爆列表），`message_id` 是 `NULL`。
+
+**为什么 `empty` 不并进 `ok`**：`ok` 是「任务正常、有东西可看」，`empty` 是「任务没坏，但当前
+提示词产不出话」。并成一种，用户就分不清「一切正常」和「该改写提示词了」；反过来把 `empty`
+当失败又会把提示词问题渲染成故障（体检只看 `failed`）。两者的处置完全不同，所以是两个值。
+
+**为什么历史写失败只 `warn`**：历史是旁证，回合本身的结果才是这一轮的成败。`record_schedule_run`
+无论因为什么失败都只打一条 `warn!` 日志，绝不把「记录失败」上升成「任务失败」——否则一次库
+抖动就会让用户以为提示词挂了。顺序上也是先写历史、再写聚合结果（`record_session_schedule_result`
+/ `mark_session_schedule_run`）：聚合只保留「最近一次」，它失败时这一轮就从任务行上消失了，
+而先落库的历史仍然能证明「这一轮确实跑过、结局是什么」。
+
 ## 页面
 
 `/schedules`（侧栏「定时任务」，与「技能」「插件」同级）是这套接口唯一的图形入口：
@@ -485,3 +506,112 @@ last_summary   = COALESCE(?7, last_summary)
   点开能展开、展开后 `h=35→86` 且整页无横向溢出、展开态有入口。
 - 本次实跑：`schedules` + `schedules-narrow` 共 **94 条断言，0 失败**；截图
   `/tmp/lumen-e2e/schedules.png`、`/tmp/lumen-e2e/schedules-narrow.png`。
+
+## 每轮留一条记录
+
+0.99.0（迁移 v21）加了一张 `session_schedule_runs`：**一行一轮**，不再是任务行上的一个数。
+500 行的 `session_schedules` 仍然是一条任务一行——汇总列（`runs` / `lastRunAt` /
+`lastError` / `lastMessageId` / `lastSummary`）都还在，只是它们答不了「过程」类的问题。
+
+**为什么留历史而不是只留一个计数。** `runs` 只会涨，`lastError` 只保最后一轮，`lastSummary`
+只保最近一次成功。于是「最近 30 轮里几次空产出」「昨天连着的三次失败是什么错误」这类问题
+在这五列上根本无从回答——中间发生过的抖动被下一次覆盖掉了。一行一轮之后，同样的问题变成
+一次 `ORDER BY ran_at DESC LIMIT 30` 加一个 `COUNT(outcome='empty')`。代价是一张表，收益是
+「这个过程到底稳不稳」从不可知变成可查——排障时这是唯一真正缺的那块证据。
+
+**50 条上限（`SCHEDULE_RUNS_PER_TASK`）。** 一天一轮能回看一个多月，每分钟一轮能回看最近
+一小时——后者恰恰是最需要「刚才连续失败了几次」的场景。剪枝**跟着写入走**、在同一个事务里
+一条 SQL 完成，不另起后台清理任务：
+
+```sql
+DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN
+  (SELECT id FROM session_schedule_runs WHERE schedule_id = ?1
+   ORDER BY ran_at DESC, id DESC LIMIT 50);
+```
+
+一次索引扫描（`idx_session_schedule_runs_by_schedule` 正好是 `(schedule_id, ran_at DESC)`），
+代价只跟单个任务的行数有关。写成循环删就是在替 SQLite 手写它已经会的事，还多一个「删到一半
+崩了」的中间态。
+
+**没有外键。** 任务删掉之后历史多留一会儿对排障更有用（「昨天那个每小时的活到底跑没跑成」
+往往在删除之后才被问起，所以反而不要 `ON DELETE CASCADE` 在库里悄悄清）。清理交给
+`delete_session_schedule` 同一个事务里顺手做——它是唯一会删任务的入口，把「连带清历史」写在
+同一处比藏在 schema 里更好解释。
+
+**`outcome` 是封闭集合**：`ok` / `empty` / `failed`，库里有
+`CHECK (outcome IN ('ok','empty','failed'))` 兜着。`empty` 与 `failed` 分开不是洁癖：前者是
+「没坏，但提示词产不出话」，后者是「这一轮坏了」；处置完全不同，并成一个值就分不清「该改
+提示词」和「该修 provider」了。
+
+**读接口**：`GET /api/session-schedules/{id}/runs?limit=20`，最新在前，`{count, items}`，
+`count` 是本次返回条数（历史被 50 条剪过，没有「总数」可报）。`limit` 必须是 1–200 的整数，
+越界 400、不 clamp；任务不存在 404（删掉的任务再查历史回空数组会被误读成「还在，只是没跑过」）。
+每种结果的响应样例见 `docs/API.md` 的「## 运行历史」。
+
+**测试**（`cargo test -p lumen-store -p lumen-api`）：
+
+- `record_run_is_readable_back`：写一条能原样读回（`srun_` + 32 hex、四个业务字段、两个可空列）。
+- `list_runs_returns_newest_first`：插入顺序打乱也按 `ran_at DESC` 读，`limit` 从最新一侧切。
+- `record_run_keeps_only_latest_fifty`：写 55 条，读满 200 只有 50 条，且直接数库里也只剩 50 行。
+- `delete_schedule_removes_run_history`：删任务连带清历史，不误伤别的任务，重复删仍是 404。
+- `run_outcome_serializes_lowercase`：`ok` / `empty` / `failed` 三个小写字面量 + camelCase 键。
+- `runs_returns_count_and_items_shape`：200 形状、最新在前、缺省 20、`limit=2` 截断。
+- `runs_unknown_schedule_is_404`：不存在与删掉之后都是 404，文案 `定时任务 {id} 不存在`。
+- `runs_rejects_bad_limit`：`0` / `201` / `-1` / `abc` / `1.5` / 空串 → 400 且文案固定。
+
+**冒烟**（`scripts/smoke.sh`，真起 server）：跑一轮调度后 `GET …/runs` 至少一条 `outcome=ok`，
+且它的 `messageId` 就是任务行上的 `lastMessageId`；再排一轮 → `count` 涨到 2（追加而不是覆盖）；
+`limit=0` → 400；删任务后再查 → 404。
+
+## 页面上的运行历史
+
+0.99.0 起，`/schedules` 的每一行都能展开看「最近几轮都怎么样了」。数据来自
+`GET /api/session-schedules/{id}/runs?limit=…`（页面固定 `limit=10`），前端函数是
+`api.scheduleRuns(id, limit?)`；`?demo=1` 时由 `mock.scheduleRunsMock(id, limit)` 供数。
+接口返回 `{ count, items }`：`count` 是一共跑过多少轮，`items` 只是最近 `limit` 条。
+
+**懒加载。** 收起态只有一个按钮 `button[data-schedule-runs-toggle]`，文案「运行历史」；
+这时 DOM 里**没有** `[data-schedule-runs]`，也没发过请求。点开那一刻才去取 `limit=10`，
+请求在路上时按钮文字变「正在取…」，落地后按钮末尾补上总数（`<b data-schedule-runs-count>`，
+如「运行历史 12」）。取失败则是 `div[data-schedule-runs-error]` + 「重试」，重试只重拉这一行。
+
+**收起就是卸载。** 展开态只是 `{ [id]: true }`；收起时把这个 id 摘掉、整块 DOM 卸载，
+列表数据也从 `runHistory` 里丢掉（只留 `count` 给按钮显示）——不留隐藏数据，下次展开重新取。
+状态按 id 存，所以 A 行展开不影响 B 行。
+
+**一行一条 `li[data-schedule-run="<outcome>"]`**，从左到右：
+
+| 位置 | 内容 |
+| --- | --- |
+| `.schedules-run-time` | 时间，恒为 `MM-DD HH:mm`（历史只看最近几轮，年份不是信息） |
+| `.schedules-run-chip[data-run-outcome]` | `成功` / `空产出` / `失败`，三态各有配色（绿 / 中性灰 / 红），`title` 各补一句说明 |
+| `a.schedules-run-link` | 仅 `ok` 且有 `messageId` 时出现：文案「看这条」，`title="跳到那条消息"`，href 是 `/?session=<sessionId>&message=<messageId>`（0.98.0 的 `?message=` 定位正是为它准备的） |
+| `p.schedules-run-error` | 仅 `failed` 且有 `error` 时出现：`-webkit-line-clamp: 2` + `overflow-wrap: anywhere`，`title` 是整段全文 |
+
+**`count` 与 `items.length` 不一致时不撒谎。** 两者相等时什么都不加；`count > items.length`
+时列表尾补一行 `li[data-schedule-runs-more]`：`另有 N 轮更早的记录（最多显示 10 条）`
+（N = `count − items.length`）。少了这行，界面就把「只显示了 10 条」说成「一共就 10 条」。
+
+**空历史**：`count === 0` 给 `div[data-schedule-runs-empty]`「还没有跑过」，不渲染空列表。
+
+**演示数据**（`?demo=1`）：`sched_demo_digest` 固定 6 轮——4 成功 / 1 空产出 / 1 失败
+（最新那条 `ok` 带 `messageId: msg_demo_digest_run`，指向 welcome 会话里被钉住 id 的那条
+assistant 消息；失败那条的 `error` 特意写长，用来演示两行截断）。`sched_demo_weekly` 与
+`sched_demo_interview` 给空数组，展开就是「还没有跑过」。
+
+**窄屏**（≤720px）：`.schedules-runs` 从「跨表格列」退回块级，靠 `min-width: 0` +
+`overflow-wrap: anywhere` 收住，时间与 chip 允许换行；390×844 下整页 `scrollWidth` 仍等于
+`innerWidth`，展开区右边界也不越视口。
+
+**e2e**（`scripts/e2e-web.mjs`，`--only schedules,schedules-narrow`）：
+
+- `schedules` 组 +15 条：展开前无 `[data-schedule-runs]` 且按钮不带数字、真鼠标点命中自己、
+  `li` 数 = `min(count, 10)`、按钮补出 count 且 `aria-expanded`/`data-state` 正确、三种 chip
+  文案与顺序（ok,ok,empty,ok,failed,ok）、时间格式、`messageId` 行的 href/title、失败行 clamp
+  与 title 全文、`count === items.length` 时不补 more、再点收起整块卸载、另一行的空历史、
+  两行同时展开互不影响、全部收起后 DOM 干净。
+- `schedules-narrow` 组 +3 条：窄屏点得到、6 条记录的时间与三种 chip 都在、整页与运行历史块
+  都不横向溢出（`scrollWidth <= innerWidth + 2`、面板右边界同）。
+- `count > items.length` 的补白用一次性夹具验过：把演示历史临时撑到 12 轮，按钮显示
+  「运行历史 12」、列表只画 10 条、尾行是 `另有 2 轮更早的记录（最多显示 10 条）`
+  （截图 `/tmp/lumen-e2e/sched-runs-more.png`，夹具随后已撤掉）。
