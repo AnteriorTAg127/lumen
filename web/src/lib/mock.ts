@@ -1489,6 +1489,9 @@ function pluginLogSessionSummaries(entries: PluginLogEntry[]): PluginLogSessionS
  * 时间线在模块加载时算一次（`now + everySecs`），和真后端「创建不立刻跑」一致；
  * 之后所有写路径都只是在这个数组上改，不做持久化——演示库刷新即回到这三条，
  * 和 `?demo=1` 的「临时工作区」语义一致。
+ *
+ * 最近结果也刻意覆盖三种状态：没有结果（周报）/ 一段短结果（晨间摘要）/
+ * 服务端截到 200 字满的结果（访谈，且带 lastMessageId，能走「到对话里看这条」）。
  */
 const scheduleSeeds = (): SessionSchedule[] => {
   const now = Date.now();
@@ -1499,12 +1502,16 @@ const scheduleSeeds = (): SessionSchedule[] => {
       id: 'sched_demo_digest', sessionId: 'welcome', name: '工作台晨间摘要',
       prompt: '用三句话总结工作台里最近的进展，并列出今天最值得做的一件事。',
       everySecs: 600, enabled: true, lastRunAt: at(-600), nextRunAt: at(600), lastError: null,
+      lastSummary: '三条进展：会话侧栏支持折叠；定时任务列表补了失败档位；插件页日志能按级别过滤。',
+      lastMessageId: null,
       runs: 12, createdAt: created, updatedAt: at(-600),
     },
     {
       id: 'sched_demo_weekly', sessionId: 'weekly', name: '周报骨架',
       prompt: '按「本周交付 / 观察到的问题 / 下周优先级」给我一份周报草稿。',
       everySecs: 3600, enabled: false, lastRunAt: at(-7200), nextRunAt: at(2400), lastError: null,
+      lastSummary: null,
+      lastMessageId: null,
       runs: 3, createdAt: created, updatedAt: at(-7200),
     },
     {
@@ -1512,6 +1519,8 @@ const scheduleSeeds = (): SessionSchedule[] => {
       prompt: '把最近一轮访谈记录里的阻力点提炼成三条主题。',
       everySecs: 1800, enabled: true, lastRunAt: at(-1800), nextRunAt: at(300),
       lastError: '提供商没有返回响应：mock 流在 30 秒内没有送出任何事件（演示数据，不是真跑）',
+      lastSummary: '这一轮按阻力点把访谈记录重新归并了一遍：第一类是排期信息不够明确，用户不知道下一次到底什么时候跑；第二类是结果散在会话里，回头找不到上一次输出；第三类是失败之后没有可见的证据，重试像在碰运气。建议先把最近结果放进列表，再补一条跳转到原消息的入口，最后把失败原因留在原地看着下一轮是否真的修好。另外两位受访者都提到，如果列表能直接摘出结论，就不必每次点进会话翻记录；他们愿意接受摘要被截断，但希望悬停…',
+      lastMessageId: 'msg_demo_interview_summary',
       runs: 7, createdAt: created, updatedAt: at(-1800),
     },
   ];

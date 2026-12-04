@@ -10309,6 +10309,42 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           && errNode.getAttribute('title') === (errNode.textContent || '').trim()
           && /mock 流/.test(errNode.getAttribute('title') || ''),
         errNode ? 'clamp=' + getComputedStyle(errNode).webkitLineClamp + ' · title=' + String(errNode.getAttribute('title') || '').slice(0, 40) : '缺红字');
+
+      // 最近结果（0.97.0）：只有 lastSummary 非空的行才渲染结果块；空结果不留「暂无」占位。
+      const resultInfo = rows.map(node => {
+        const block = node.querySelector('[data-schedule-result]');
+        const text = block && block.querySelector('.schedules-result-text');
+        const error = node.querySelector('[data-schedule-error]');
+        return {
+          id: node.getAttribute('data-schedule-row'),
+          has: !!block,
+          state: block ? block.getAttribute('data-schedule-result') : '',
+          text: clean(text),
+          raw: text ? (text.textContent || '') : '',
+          title: block ? String(block.getAttribute('title') || '') : '',
+          clamp: text ? getComputedStyle(text).webkitLineClamp : '',
+          error: !!error,
+          errorTop: error ? Math.round(error.getBoundingClientRect().top) : null,
+          blockTop: block ? Math.round(block.getBoundingClientRect().top) : null,
+        };
+      });
+      add('有 lastSummary 的两行出现 [data-schedule-result]，无结果的行一个都没有',
+        resultInfo.filter(row => row.has).map(row => row.id).join(',') === 'sched_demo_interview,sched_demo_digest'
+          && resultInfo.every(row => row.id !== 'sched_demo_weekly' || !row.has),
+        resultInfo.map(row => row.id + '=' + (row.has ? '有' : '无')).join(' '));
+      add('结果文案以「最近结果：」开头',
+        resultInfo.filter(row => row.has).every(row => row.raw.startsWith('最近结果：')),
+        resultInfo.filter(row => row.has).map(row => row.raw.slice(0, 20)).join(' / '));
+      add('结果块两行截断、title 是全文（含服务端 200 字满的一条）',
+        resultInfo.filter(row => row.has).every(row => row.clamp === '2'
+          && row.title.length >= 30 && row.raw === '最近结果：' + row.title),
+        resultInfo.filter(row => row.has).map(row => 'clamp=' + row.clamp + ' · title=' + row.title.length + ' 字').join(' / '));
+      const failureResult = resultInfo.find(row => row.id === 'sched_demo_interview');
+      add('失败行红字在上、结果在下，两者都可见',
+        !!failureResult && failureResult.has && failureResult.error
+          && failureResult.errorTop <= failureResult.blockTop
+          && failureResult.raw.length > 60,
+        failureResult ? 'errorTop=' + failureResult.errorTop + ' · resultTop=' + failureResult.blockTop + ' · 结果 ' + failureResult.raw.length + ' 字' : '缺失败行');
       return { checks };
     })()`,
     after: async ({ cdp }) => {
@@ -10337,6 +10373,81 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         }
         return false;
       };
+
+      // —— 最近结果（0.97.0）：真鼠标点正文展开/收起；跳转入口只在有 lastMessageId 时出现。
+      const resultState = async id => evaluate(cdp, `(() => {
+        const row = document.querySelector('[data-schedule-row="${id}"]');
+        const block = row && row.querySelector('[data-schedule-result]');
+        const text = block && block.querySelector('.schedules-result-text');
+        const link = block && block.querySelector('[data-schedule-result-link]');
+        return {
+          state: block ? block.getAttribute('data-schedule-result') : 'missing',
+          height: text ? Math.round(text.getBoundingClientRect().height) : 0,
+          chars: text ? (text.textContent || '').length : 0,
+          link: !!link,
+          href: link ? String(link.getAttribute('href') || '') : '',
+          linkTitle: link ? String(link.getAttribute('title') || '') : '',
+          linkText: link ? (link.textContent || '').trim() : '',
+        };
+      })()`);
+      const clickResult = async id => clickWithScript(cdp, `
+        const target = document.querySelector('[data-schedule-row="${id}"] [data-schedule-result] .schedules-result-text');
+        if (!target) return { missing: '没有结果正文' };
+        target.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = target.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + Math.min(rect.height / 2, 14));
+        const hit = document.elementFromPoint(x, y);
+        const block = target.closest('[data-schedule-result]');
+        return { x, y, inside: !!hit && !!block && (hit === target || target.contains(hit) || block.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+
+      const collapsed = await resultState('sched_demo_interview');
+      const expandClick = await clickResult('sched_demo_interview');
+      add('真鼠标点「最近结果」正文：命中自己', expandClick.ok, expandClick.ok ? '命中结果正文' : expandClick.detail);
+      const expanded = await waitFor(`(() => {
+        const block = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-result]');
+        if (!block || block.getAttribute('data-schedule-result') !== 'open') return null;
+        const text = block.querySelector('.schedules-result-text');
+        const link = block.querySelector('[data-schedule-result-link]');
+        return {
+          height: text ? Math.round(text.getBoundingClientRect().height) : 0,
+          chars: text ? (text.textContent || '').length : 0,
+          link: !!link,
+          href: link ? String(link.getAttribute('href') || '') : '',
+          linkTitle: link ? String(link.getAttribute('title') || '') : '',
+          linkText: link ? (link.textContent || '').trim() : '',
+        };
+      })()`, 4000);
+      add('点开结果：data-schedule-result="open"，两行截断放开、高度变大',
+        !!expanded && expanded.height > collapsed.height + 4 && expanded.chars >= collapsed.chars,
+        expanded ? collapsed.height + 'px → ' + expanded.height + 'px · chars=' + expanded.chars : '4 秒内没展开');
+      add('有 lastMessageId 的行展开后给「到对话里看这条」，title 写「跳到该会话」',
+        !!expanded && expanded.link && /session=research/.test(expanded.href) && !/message=/.test(expanded.href)
+          && expanded.linkTitle === '跳到该会话' && expanded.linkText === '到对话里看这条',
+        expanded ? expanded.href + ' · ' + expanded.linkTitle + ' · ' + expanded.linkText : '没有链接');
+
+      const digestCollapsed = await resultState('sched_demo_digest');
+      await clickResult('sched_demo_digest');
+      const digestOpen = await waitFor(`(() => {
+        const block = document.querySelector('[data-schedule-row="sched_demo_digest"] [data-schedule-result]');
+        return block && block.getAttribute('data-schedule-result') === 'open'
+          ? { link: !!block.querySelector('[data-schedule-result-link]') } : null;
+      })()`, 4000);
+      add('没有 lastMessageId 的行展开后不出现跳转入口',
+        !!digestOpen && digestCollapsed.link === false && digestOpen.link === false,
+        digestOpen ? 'link=' + digestOpen.link : '4 秒内没展开');
+
+      await clickResult('sched_demo_interview');
+      const collapsedAgain = await waitFor(`(() => {
+        const block = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-result]');
+        if (!block || block.getAttribute('data-schedule-result') !== 'preview') return null;
+        const text = block.querySelector('.schedules-result-text');
+        return { height: text ? Math.round(text.getBoundingClientRect().height) : 0 };
+      })()`, 4000);
+      add('再点一次收起：回到 preview，高度缩回两行',
+        !!collapsedAgain && collapsedAgain.height <= collapsed.height + 2,
+        collapsedAgain ? collapsed.height + 'px → ' + collapsedAgain.height + 'px' : '4 秒内没收起');
 
       // 填表：React 受控输入必须走 native setter + input 事件；select 走 change 事件。
       const filled = await evaluate(cdp, `(() => {
@@ -10597,11 +10708,14 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         if (!row || row.getAttribute('data-schedule-retried') !== '1') return null;
         const error = row.querySelector('[data-schedule-error]');
         const next = row.querySelector('[data-schedule-next]');
+        const result = row.querySelector('[data-schedule-result]');
         return {
           retried: row.getAttribute('data-schedule-retried'),
           error: error ? (error.textContent || '').trim() : '',
           errorTitle: error ? String(error.getAttribute('title') || '') : '',
           next: next ? next.getAttribute('data-schedule-next') : '',
+          resultBusy: result ? result.getAttribute('aria-busy') : '',
+          resultOpacity: result ? getComputedStyle(result).opacity : '',
           toast: [...document.querySelectorAll('.toast')].map(node => (node.textContent || '').replace(/\\s+/g, ' ').trim()).join(' | '),
         };
       })()`, 6000);
@@ -10614,6 +10728,9 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('重试不清 lastError：红字与 title 全文仍在（证据留给下一轮）',
         !!retriedState && /mock 流/.test(retriedState.error) && /mock 流/.test(retriedState.errorTitle),
         retriedState ? retriedState.error.slice(0, 50) : '读不到红字');
+      add('重试中结果块标成上一轮：aria-busy="true" 且淡出（opacity < 1）',
+        !!retriedState && retriedState.resultBusy === 'true' && Number(retriedState.resultOpacity) < 1,
+        retriedState ? 'aria-busy=' + retriedState.resultBusy + ' · opacity=' + retriedState.resultOpacity : '没有结果块');
 
       // 切回「全部」：行数必须复原（过滤不是清空），URL 里的档位去掉。
       const backClick = await clickFilter('[data-schedules-filter="all"]');
@@ -10791,6 +10908,23 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         narrowError && errorRect
           ? 'clamp=' + getComputedStyle(narrowError).webkitLineClamp + ' · h=' + Math.round(errorRect.height) + ' · line=' + errorLine
           : '第一张卡片没有失败红字');
+
+      // 最近结果（0.97.0）：窄屏结果块也必须可见、两行截断、不越卡片右边界。
+      const narrowResult = cards[0] && cards[0].querySelector('[data-schedule-result]');
+      const narrowText = narrowResult && narrowResult.querySelector('.schedules-result-text');
+      const narrowRect = narrowText ? narrowText.getBoundingClientRect() : null;
+      const narrowLine = narrowText ? parseFloat(getComputedStyle(narrowText).lineHeight) || 0 : 0;
+      add('窄屏：失败卡有最近结果，无结果的那张没有',
+        !!narrowResult && !!cards[2] && !cards[2].querySelector('[data-schedule-result]'),
+        cards.map(node => node.getAttribute('data-schedule-row') + '=' + (node.querySelector('[data-schedule-result]') ? '有' : '无')).join(' '));
+      add('窄屏结果块可见、最多两行、不越过视口右边界',
+        !!narrowResult && !!narrowRect && narrowRect.width > 20 && narrowRect.height > 0
+          && getComputedStyle(narrowText).webkitLineClamp === '2'
+          && narrowRect.height <= narrowLine * 2 + 3
+          && narrowResult.getBoundingClientRect().right <= window.innerWidth + 2,
+        narrowRect
+          ? 'h=' + Math.round(narrowRect.height) + ' · line=' + narrowLine + ' · right=' + Math.round(narrowResult.getBoundingClientRect().right)
+          : '第一张卡片没有结果块');
       return { checks };
     })()`,
     after: async ({ cdp }) => {
@@ -10873,6 +11007,45 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('交互后整页仍无横向溢出（scrollWidth <= innerWidth + 2）',
         !!overflow && overflow.scroll <= overflow.inner + 2,
         overflow ? 'scrollWidth=' + overflow.scroll + ' · innerWidth=' + overflow.inner : '读不到');
+
+      // 最近结果（0.97.0）：窄屏点开正文后，块要自然变高，整页不能横向溢出。
+      const resultBefore = await evaluate(cdp, `(() => {
+        const text = document.querySelector('[data-schedule-row="${target}"] .schedules-result-text');
+        return text ? Math.round(text.getBoundingClientRect().height) : 0;
+      })()`);
+      await dismiss();
+      const resultClick = await clickWithScript(cdp, `
+        const target = document.querySelector('[data-schedule-row="${target}"] [data-schedule-result] .schedules-result-text');
+        if (!target) return { missing: '卡片里没有结果正文' };
+        target.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = target.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + Math.min(rect.height / 2, 14));
+        const hit = document.elementFromPoint(x, y);
+        const block = target.closest('[data-schedule-result]');
+        return { x, y, inside: !!hit && !!block && (hit === target || target.contains(hit) || block.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      add('窄屏点结果正文能展开', resultClick.ok, resultClick.ok ? '命中结果正文' : resultClick.detail);
+      const narrowOpen = await waitFor(`(() => {
+        const block = document.querySelector('[data-schedule-row="${target}"] [data-schedule-result]');
+        if (!block || block.getAttribute('data-schedule-result') !== 'open') return null;
+        const text = block.querySelector('.schedules-result-text');
+        return {
+          height: text ? Math.round(text.getBoundingClientRect().height) : 0,
+          scroll: document.documentElement.scrollWidth,
+          inner: window.innerWidth,
+          right: Math.round(block.getBoundingClientRect().right),
+          link: !!block.querySelector('[data-schedule-result-link]'),
+        };
+      })()`);
+      add('窄屏展开后结果块自然变高，整页仍无横向溢出',
+        !!narrowOpen && narrowOpen.height > resultBefore + 4
+          && narrowOpen.scroll <= narrowOpen.inner + 2 && narrowOpen.right <= narrowOpen.inner + 2,
+        narrowOpen
+          ? 'h=' + resultBefore + '→' + narrowOpen.height + ' · scroll=' + narrowOpen.scroll + '/' + narrowOpen.inner + ' · right=' + narrowOpen.right
+          : '7 秒内没展开');
+      add('窄屏展开态里带 lastMessageId 的行有跳转入口',
+        !!narrowOpen && narrowOpen.link === true, narrowOpen ? 'link=' + narrowOpen.link : '没有展开态');
       return checks;
     },
   },

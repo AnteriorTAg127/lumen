@@ -1916,6 +1916,10 @@ export interface SessionSchedule {
   nextRunAt: IsoUtc;
   lastError: string | null;
   runs: number;
+  /** 上一轮真正落到会话里的那条 assistant 消息；没跑过或没落库时为 `null`。 */
+  lastMessageId?: string | null;
+  /** 上一轮的结论摘要，服务端已截到 200 字（末尾可能带 `…`）；没结果时为 `null`。 */
+  lastSummary?: string | null;
   createdAt: IsoUtc;
   updatedAt: IsoUtc;
 }

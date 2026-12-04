@@ -95,9 +95,19 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   const [prompt, setPrompt] = useState('');
   const [everySecs, setEverySecs] = useState<number>(DEFAULT_EVERY);
   const [startDisabled, setStartDisabled] = useState(false);
+  /** 结果块展开态：纯本页状态，收起时整块不留占位（没有结果就什么都不渲染）。 */
+  const [openResults, setOpenResults] = useState<Record<string, true>>({});
   const timers = useRef<number[]>([]);
 
   const notify = useCallback((text: string) => { onNotice?.(text); }, [onNotice]);
+
+  const toggleResult = useCallback((id: string) => {
+    setOpenResults(current => {
+      const next = { ...current };
+      if (next[id]) delete next[id]; else next[id] = true;
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     const registered = timers.current;
@@ -332,6 +342,11 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
             const isPending = pending[item.id] === true;
             const running = busy[item.id] === true;
             const retry = !!item.lastError;
+            // 空串/全空白等于「没有结果」：不渲染，绝不显示「暂无结果」占位。
+            const summary = (item.lastSummary ?? '').trim();
+            const resultOpen = openResults[item.id] === true;
+            // 正在重试或刚点过重试：这行显示的是上一轮的结论，淡出提示别当成这一轮。
+            const resultStale = retried[item.id] === true || (running && retry);
             return <li
               className="schedules-row"
               key={item.id}
@@ -344,6 +359,31 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                 <strong>{item.name}</strong>
                 <small title={item.sessionId}>{titleOf(item.sessionId)}</small>
                 {item.lastError && <p className="schedules-row-error" data-schedule-error title={item.lastError}>{item.lastError}</p>}
+                {summary && <div
+                  className="schedules-result"
+                  data-schedule-result={resultOpen ? 'open' : 'preview'}
+                  aria-busy={resultStale ? 'true' : undefined}
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={resultOpen}
+                  title={summary}
+                  onClick={() => toggleResult(item.id)}
+                  onKeyDown={event => {
+                    if (event.target !== event.currentTarget) return;
+                    if (event.key !== 'Enter' && event.key !== ' ') return;
+                    event.preventDefault();
+                    toggleResult(item.id);
+                  }}
+                >
+                  <span className="schedules-result-text">最近结果：{summary}</span>
+                  {resultOpen && item.lastMessageId && <a
+                    className="schedules-result-link"
+                    data-schedule-result-link=""
+                    href={`/?session=${encodeURIComponent(item.sessionId)}`}
+                    title="跳到该会话"
+                    onClick={event => event.stopPropagation()}
+                  >到对话里看这条</a>}
+                </div>}
               </div>
               <div className="schedules-cell" data-label="节奏">
                 <span className="schedules-every">{everyLabel(item.everySecs)}</span>
