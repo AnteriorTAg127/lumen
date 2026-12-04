@@ -17,6 +17,7 @@ mod migrate_v15;
 mod migrate_v16;
 mod migrate_v17;
 mod migrate_v18;
+mod migrate_v19;
 mod migrate_v2;
 mod migrate_v3;
 mod migrate_v4;
@@ -47,6 +48,7 @@ mod presets;
 mod prompt_templates;
 mod providers;
 mod routing;
+mod session_schedules;
 mod sessions;
 mod settings;
 mod skill_index;
@@ -85,6 +87,11 @@ pub use presets::{
     PRESET_SKILLS_MAX,
 };
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
+pub use session_schedules::{
+    NewSessionSchedule, SessionSchedule, SessionSchedulePatch, SCHEDULE_DUE_LIMIT_MAX,
+    SCHEDULE_EVERY_SECS_MAX, SCHEDULE_EVERY_SECS_MIN, SCHEDULE_NAME_MAX_CHARS,
+    SCHEDULE_PROMPT_MAX_CHARS,
+};
 pub use sessions::{auto_title, SessionFilter, SessionRefs};
 pub use skill_index::{shared_index, tokenize, IndexStats, SearchOutcome, SkillIndex, SkillMatch};
 pub use skill_usage::{

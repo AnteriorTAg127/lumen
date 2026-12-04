@@ -1,0 +1,472 @@
+//! 会话定时任务（Session Schedules）：存储层。
+//!
+//! 名字里的 `session_schedule` 前缀不是啰嗦：0.94.0 的 `orchestration.rs` 已经
+//! 占了 `create_schedule` / `list_schedules` / `get_schedule` / `update_schedule`
+//! / `due_schedules(now)` 这组方法名，表 `schedules` 也被编排计划占用。同一张
+//! `impl Store` 上不能有两个同名方法，所以本模块的方法与表统一带 `session_`
+//! 前缀；类型名保持 `Schedule` / `NewSchedule` / `SchedulePatch`（在 crate 根
+//! 导出，不与 `orchestration::Schedule` 冲突）。
+//!
+//! 一张表、七个动词。整个模块只做一件事：让「哪个会话该在什么时候跑哪段提示词」
+//! 有一个唯一的事实来源，并且**同一套校验**同时服务于 HTTP 与 CLI——校验放在
+//! store 里而不是 handler 里，是因为 CLI 也走这里：两处各写一遍必然漂移，最后
+//! 表现为「curl 建得出来、`lumen schedule add` 报错」这种没人愿意查的差异。
+//!
+//! 时间语义（三句话概括）：
+//!
+//! - **创建不立刻跑**。`next_run_at = now + every_secs`。新建即触发会让「每 60 秒」
+//!   的配方在保存的瞬间先打一发，用户看到对话里凭空多出一轮，第一反应是 bug。
+//! - **改文案不动节奏**。改 `name` / `prompt` 只是改字，用户不该因为顺手修了个
+//!   错别字就重置「下一次」；只有改 `every_secs`、或从禁用切回启用才重算。
+//! - **禁用保留时间**。禁用时 `next_run_at` 保持原值——不重置成过去，也不推到
+//!   未来；重新启用那一刻才从 `now` 重新起算，避免启用瞬间补跑一堆欠账。
+//!
+//! 到期判定用字符串比较（`next_run_at <= ?`）：`time::now_iso()` 固定输出
+//! UTC + 毫秒 + `Z` 的定长 RFC3339，字典序等于时间序，所以不必在 SQL 里解时间。
+//! 这条前提由 write 侧的 `shift` 统一保证——**任何写 `next_run_at` 的路径都必须
+//! 经过它**，否则比较就不可靠了。
+
+use chrono::{Duration, SecondsFormat};
+use lumen_core::ids;
+use lumen_core::{time, Error, Result};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+
+use crate::db::{bool_to_i64, db_err, i64_to_bool, Store};
+
+/// 最短间隔：1 分钟。再短就和「一轮对话」的耗时同量级，调度器会挤在一起跑。
+pub const SCHEDULE_EVERY_SECS_MIN: i64 = 60;
+
+/// 最长间隔：30 天。再长就属于「记 calendar」而不是「定时任务」，也没人验证得了。
+pub const SCHEDULE_EVERY_SECS_MAX: i64 = 2_592_000;
+
+/// 名字上限（按字符数，不按字节）：长到 80 已经能在列表里显示不下了。
+pub const SCHEDULE_NAME_MAX_CHARS: usize = 80;
+
+/// 提示词上限：和 `session prompt` 的量级对齐，避免一次 tick 塞进几万字。
+pub const SCHEDULE_PROMPT_MAX_CHARS: usize = 8_000;
+
+/// 一轮 tick 最多领多少条：上限夹住，防止某个坏掉的库把 tick 拖成分钟级。
+pub const SCHEDULE_DUE_LIMIT_MAX: i64 = 32;
+
+/// 所有读取共用的列序，和 [`row_to_schedule`] 一一对应。
+const COLUMNS: &str = "id, session_id, name, prompt, every_secs, enabled, \
+                       last_run_at, next_run_at, last_error, runs, created_at, updated_at";
+
+/// 一条定时任务。
+///
+/// 字段全部是「读出来的样子」，不做懒计算：`next_run_at` 已经在库里，`runs` 已经
+/// 是累计值，前端/CLI 拿到就能直接显示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSchedule {
+    pub id: String,
+    pub session_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub every_secs: i64,
+    pub enabled: bool,
+    pub last_run_at: Option<String>,
+    pub next_run_at: String,
+    pub last_error: Option<String>,
+    pub runs: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 创建入参。`next_run_at` 不在这里：它由 `every_secs` 推出来，调用方无从干预。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSessionSchedule {
+    pub session_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub every_secs: i64,
+    pub enabled: bool,
+}
+
+/// 局部更新。`None` 一律表示「这一项没动」，不是「改成空」。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSchedulePatch {
+    pub name: Option<String>,
+    pub prompt: Option<String>,
+    pub every_secs: Option<i64>,
+    pub enabled: Option<bool>,
+}
+
+fn id() -> String {
+    ids::prefixed("sched")
+}
+
+/// 在定长 RFC3339 上加秒。写 `next_run_at` 的唯一入口。
+fn shift(from: &str, secs: i64) -> Result<String> {
+    let base =
+        time::parse_iso(from).ok_or_else(|| Error::internal(format!("时间戳无法解析: {from}")))?;
+    let secs = Duration::try_seconds(secs)
+        .ok_or_else(|| Error::internal(format!("间隔超出可表示范围: {secs}")))?;
+    let next = base
+        .checked_add_signed(secs)
+        .ok_or_else(|| Error::internal(format!("next_run_at 溢出: {from} + {secs}s")))?;
+    Ok(next.to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+fn validate_every_secs(every_secs: i64) -> Result<i64> {
+    if (SCHEDULE_EVERY_SECS_MIN..=SCHEDULE_EVERY_SECS_MAX).contains(&every_secs) {
+        Ok(every_secs)
+    } else {
+        Err(Error::bad_request(
+            "everySecs 必须在 60 到 2592000 之间（秒）",
+        ))
+    }
+}
+
+fn validate_name(raw: &str) -> Result<String> {
+    let name = raw.trim();
+    let chars = name.chars().count();
+    if chars == 0 {
+        return Err(Error::bad_request("name 不能为空"));
+    }
+    if chars > SCHEDULE_NAME_MAX_CHARS {
+        return Err(Error::bad_request(format!(
+            "name 最多 {SCHEDULE_NAME_MAX_CHARS} 个字符（当前 {chars} 个）"
+        )));
+    }
+    Ok(name.to_owned())
+}
+
+fn validate_prompt(raw: &str) -> Result<String> {
+    let prompt = raw.trim();
+    let chars = prompt.chars().count();
+    if chars == 0 {
+        return Err(Error::bad_request("prompt 不能为空"));
+    }
+    if chars > SCHEDULE_PROMPT_MAX_CHARS {
+        return Err(Error::bad_request(format!(
+            "prompt 最多 {SCHEDULE_PROMPT_MAX_CHARS} 个字符（当前 {chars} 个）"
+        )));
+    }
+    Ok(prompt.to_owned())
+}
+
+fn row_to_session_schedule(row: &Row<'_>) -> rusqlite::Result<SessionSchedule> {
+    Ok(SessionSchedule {
+        id: row.get("id")?,
+        session_id: row.get("session_id")?,
+        name: row.get("name")?,
+        prompt: row.get("prompt")?,
+        every_secs: row.get("every_secs")?,
+        enabled: i64_to_bool(row.get("enabled")?),
+        last_run_at: row.get("last_run_at")?,
+        next_run_at: row.get("next_run_at")?,
+        last_error: row.get("last_error")?,
+        runs: row.get("runs")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn select_by_id(conn: &Connection, id: &str) -> Result<Option<SessionSchedule>> {
+    conn.query_row(
+        &format!("SELECT {COLUMNS} FROM session_schedules WHERE id = ?1"),
+        params![id],
+        row_to_session_schedule,
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+impl Store {
+    /// 新建一条定时任务。`next_run_at = now + every_secs`（**不是**立刻到期）。
+    ///
+    /// 会话必须存在：`prompt` 最终是喂给那个会话的，悬空的 `session_id` 只会在
+    /// 触发那一刻才炸，那时候「谁建的、为什么建」早就没人记得了。
+    pub async fn create_session_schedule(
+        &self,
+        input: NewSessionSchedule,
+    ) -> Result<SessionSchedule> {
+        let session_id = input.session_id.trim().to_owned();
+        let name = validate_name(&input.name)?;
+        let prompt = validate_prompt(&input.prompt)?;
+        let every_secs = validate_every_secs(input.every_secs)?;
+        if session_id.is_empty() {
+            return Err(Error::bad_request("sessionId 不能为空"));
+        }
+        // 文案带上「不存在」而不是复用 `get_session` 的裸 id：这个 404 会直接显示给
+        // 用户（HTTP `{ "error": … }` 与 CLI 的 `✗ …`），「会话 ses_x」读起来像半句话。
+        match self.get_session(&session_id).await {
+            Ok(_) => {}
+            Err(Error::NotFound(_)) => {
+                return Err(Error::not_found(format!("会话 {session_id} 不存在")));
+            }
+            Err(err) => return Err(err),
+        }
+
+        let now = time::now_iso();
+        let schedule = SessionSchedule {
+            id: id(),
+            session_id,
+            name,
+            prompt,
+            every_secs,
+            enabled: input.enabled,
+            last_run_at: None,
+            next_run_at: shift(&now, every_secs)?,
+            last_error: None,
+            runs: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        let write = schedule.clone();
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO session_schedules \
+                 (id, session_id, name, prompt, every_secs, enabled, last_run_at, next_run_at, \
+                  last_error, runs, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, NULL, 0, ?8, ?9)",
+                params![
+                    write.id,
+                    write.session_id,
+                    write.name,
+                    write.prompt,
+                    write.every_secs,
+                    bool_to_i64(write.enabled),
+                    write.next_run_at,
+                    write.created_at,
+                    write.updated_at,
+                ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await?;
+
+        Ok(schedule)
+    }
+
+    /// 列出定时任务。`None` 表示全库；排序固定 `next_run_at ASC, id ASC`，
+    /// 让「马上要跑的先出现」，同一时刻的按 id 定序（否则列表顺序随磁盘）。
+    pub async fn list_session_schedules(
+        &self,
+        session: Option<&str>,
+    ) -> Result<Vec<SessionSchedule>> {
+        let session = session
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.call(move |conn| {
+            let mut out = Vec::new();
+            match session {
+                Some(session_id) => {
+                    let mut stmt = conn
+                        .prepare(&format!(
+                            "SELECT {COLUMNS} FROM session_schedules WHERE session_id = ?1 \
+                             ORDER BY next_run_at ASC, id ASC"
+                        ))
+                        .map_err(db_err)?;
+                    let rows = stmt
+                        .query_map(params![session_id], row_to_session_schedule)
+                        .map_err(db_err)?;
+                    for row in rows {
+                        out.push(row.map_err(db_err)?);
+                    }
+                }
+                None => {
+                    let mut stmt = conn
+                        .prepare(&format!(
+                            "SELECT {COLUMNS} FROM session_schedules ORDER BY next_run_at ASC, id ASC"
+                        ))
+                        .map_err(db_err)?;
+                    let rows = stmt.query_map((), row_to_session_schedule).map_err(db_err)?;
+                    for row in rows {
+                        out.push(row.map_err(db_err)?);
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 读一条。不存在就是 404，不做 `Option` 让调用方各写一遍。
+    pub async fn get_session_schedule(&self, id: &str) -> Result<SessionSchedule> {
+        let id = id.to_owned();
+        self.call(move |conn| {
+            select_by_id(conn, &id)?
+                .ok_or_else(|| Error::not_found(format!("定时任务 {id} 不存在")))
+        })
+        .await
+    }
+
+    /// 局部更新，返回更新后的整行。
+    ///
+    /// 重算 `next_run_at` 只有两种情况：改了 `every_secs`，或 `enabled` 从 false
+    /// 变 true（从 `now` 重新起算）。改名字/提示词、以及禁用动作本身都不动时间表。
+    pub async fn update_session_schedule(
+        &self,
+        id: &str,
+        patch: SessionSchedulePatch,
+    ) -> Result<SessionSchedule> {
+        let name = patch.name.as_deref().map(validate_name).transpose()?;
+        let prompt = patch.prompt.as_deref().map(validate_prompt).transpose()?;
+        let every_secs = patch.every_secs.map(validate_every_secs).transpose()?;
+        let id = id.to_owned();
+        let now = time::now_iso();
+
+        self.call_mut(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let current = select_by_id(&tx, &id)?
+                .ok_or_else(|| Error::not_found(format!("定时任务 {id} 不存在")))?;
+
+            let every_changed = every_secs.is_some_and(|e| e != current.every_secs);
+            let enabled = patch.enabled.unwrap_or(current.enabled);
+            let reenabled = !current.enabled && enabled;
+            let every = every_secs.unwrap_or(current.every_secs);
+            let next_run_at = if every_changed || reenabled {
+                shift(&now, every)?
+            } else {
+                current.next_run_at.clone()
+            };
+
+            let updated = SessionSchedule {
+                name: name.unwrap_or_else(|| current.name.clone()),
+                prompt: prompt.unwrap_or_else(|| current.prompt.clone()),
+                every_secs: every,
+                enabled,
+                next_run_at,
+                updated_at: now.clone(),
+                ..current
+            };
+            tx.execute(
+                "UPDATE session_schedules SET name = ?2, prompt = ?3, every_secs = ?4, enabled = ?5, \
+                 next_run_at = ?6, updated_at = ?7 WHERE id = ?1",
+                params![
+                    id,
+                    updated.name,
+                    updated.prompt,
+                    updated.every_secs,
+                    bool_to_i64(updated.enabled),
+                    updated.next_run_at,
+                    updated.updated_at,
+                ],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// 删除。已删过再删就是 404——静默成功会让「我以为删掉了」变成长期幻觉。
+    pub async fn delete_session_schedule(&self, id: &str) -> Result<()> {
+        let id = id.to_owned();
+        self.call(move |conn| {
+            let affected = conn
+                .execute("DELETE FROM session_schedules WHERE id = ?1", params![id])
+                .map_err(db_err)?;
+            if affected == 0 {
+                return Err(Error::not_found(format!("定时任务 {id} 不存在")));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// 这一轮该跑谁：启用 + 到期，按到期时间升序，`limit` 夹在 1..=32。
+    ///
+    /// 夹上限不是洁癖：调度器是串行跑的，一次领 500 条只会让后面 499 条全部
+    /// 迟到，而且用户在 UI 上根本区分不出「排队中」和「卡住了」。
+    pub async fn due_session_schedules(
+        &self,
+        now: &str,
+        limit: i64,
+    ) -> Result<Vec<SessionSchedule>> {
+        let now = now.to_owned();
+        let limit = limit.clamp(1, SCHEDULE_DUE_LIMIT_MAX);
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {COLUMNS} FROM session_schedules WHERE enabled = 1 AND next_run_at <= ?1 \
+                     ORDER BY next_run_at ASC, id ASC LIMIT ?2"
+                ))
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![now, limit], row_to_session_schedule)
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 记录一次执行：写回 `last_run_at` / 下一跳 / 最近错误，`runs += 1`。
+    ///
+    /// 任务在执行途中被人删掉时返回 `Ok(())` 而不是 404：这一轮确实跑完了，
+    /// 把它当错误只会让调度器为一个已经不存在的东西打日志。
+    pub async fn mark_session_schedule_run(
+        &self,
+        id: &str,
+        ran_at: &str,
+        next: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let id = id.to_owned();
+        let ran_at = ran_at.to_owned();
+        let next = next.to_owned();
+        let error = error.map(str::to_owned);
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE session_schedules SET last_run_at = ?2, next_run_at = ?3, last_error = ?4, \
+                 runs = runs + 1, updated_at = ?2 WHERE id = ?1",
+                params![id, ran_at, next, error],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// 手动触发：**只把 `next_run_at` 拉到 `now`**，真正执行交给下一轮 tick。
+    ///
+    /// 不在 HTTP 里跑完整对话，是因为一次对话动辄几十秒到几分钟，请求早超时了；
+    /// 而且「手动触发」与「定时触发」走两条代码路径，时间一长必定行为分叉。
+    /// 置 due 之后两条路径归一，用户看到的 `runs` 增长、`last_error` 口径都一致。
+    ///
+    /// 禁用中的任务直接拒绝：置了 due 也不会被调度器领走，返回成功等于骗人。
+    pub async fn mark_session_schedule_due(&self, id: &str) -> Result<SessionSchedule> {
+        let id = id.to_owned();
+        let now = time::now_iso();
+        self.call_mut(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let current = select_by_id(&tx, &id)?
+                .ok_or_else(|| Error::not_found(format!("定时任务 {id} 不存在")))?;
+            if !current.enabled {
+                return Err(Error::bad_request(format!(
+                    "定时任务「{}」已禁用，先启用再手动触发",
+                    current.name
+                )));
+            }
+            let updated = SessionSchedule {
+                next_run_at: now.clone(),
+                updated_at: now.clone(),
+                ..current
+            };
+            tx.execute(
+                "UPDATE session_schedules SET next_run_at = ?2, updated_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(updated)
+        })
+        .await
+    }
+}
