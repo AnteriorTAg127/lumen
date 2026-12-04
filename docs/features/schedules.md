@@ -163,6 +163,53 @@ sched_1f0c…  早上总结  每 10 分钟  enabled  下次 2026-12-05T01:00:00.
 「正在对话」登记，因此 HTTP 的 `POST /api/sessions/{id}/messages` 看得见它（返回 409），
 `/cancel` 也能停掉一轮正在跑的定时任务。
 
+### 调度器如何记录结果
+
+存储契约（两列 + `record_session_schedule_result`）见「最近一次结果」一节；这里只说调度器
+怎么把「这一轮说了什么」从事件流里捞出来、以及两条收尾路径的分工。
+
+**抽干事件流的那个循环顺手就记了**。`run_one` 用 `tokio::join!` 同时等 `run_turn` 与
+`drain_turn(rx)`；后者必须把 `ChatEvent` 读干净（通道容量 256，长回答的 `TextDelta`
+很快填满，没人收就会把回合卡在中途）。它在抽干的同时填一个 `TurnCapture`：
+
+| 变体 | 用了什么 | 为什么 |
+| --- | --- | --- |
+| `TurnStarted { user_message, assistant_message_id }` | 用户消息 id、本轮助手消息的初始 id | 用户 id 用来补 `meta.scheduleId`；助手消息在跑第一步之前就已落库（占位为空） |
+| `TextDelta { message_id, delta }` | 按顺序拼文本 | 唯一的增量来源。`message_id` 一变就说明进了下一步，前面的文本丢掉——要的是**最后一条**助手消息，不是整轮所有步骤的拼接 |
+| `MessageUpdated { message }`（`role == Assistant`） | `message.id` + `message.text()` | 定稿是权威全文，覆盖增量拼出来的副本 |
+| `TurnFinished { message_id }` | 最终消息 id（空串 = 这一轮失败） | 最后兜底：与增量见过的 id 不一致时清掉文本，宁可没有摘要，也不拿上一步的文本冒充这一轮的产出 |
+
+注意**没有 `MessageCompleted` 这种变体**：`ChatEvent` 的实际定义在
+`crates/lumen-core/src/events.rs`，完成态是 `MessageUpdated`，终态是 `TurnFinished`。
+
+**摘要规则**。`summary = assistant_text.split_whitespace().join(" ")` 取前 **200 个
+`char`**（不是字节，中文才不会被切成半个字）；被截断时补 `…`，所以最长 201 字符。折叠
+空白是为了让 `last_summary` 在列表里始终只占一行——模型动不动回一段带空行和缩进的小作文，
+原样塞进去前端还得自己再做一次截断。工具循环里只有 `tool_call`、没有文本的轮次产出空摘要，
+此时 `summary = None`。
+
+**两条收尾路径**：
+
+- 成功 → `record_session_schedule_result(id, started_at, next, None, Some(&message_id),
+  Some(&summary))`：把这一轮的产出记到任务行上。拿不到助手消息（上游只回 `tool_call`
+  就结束、回合被提前取消）时两个参数都是 `None`。
+- 失败 → 仍然 `mark_session_schedule_run(id, started_at, next, Some(&err))`：只写错误，
+  **不动**上一次的产出（store 侧 `COALESCE` 保留旧值）。「上次跑出来什么 + 这次为什么
+  失败」比「只有错误」有用得多，失败不清上次的结果是设计，不是漏写。
+
+**测试**（`crates/lumen-agent/tests/scheduler.rs`，+3）：
+
+| 测试 | 钉的是什么 |
+| --- | --- |
+| `successful_run_stores_message_id_and_summary` | 成功一轮：`last_summary` 非空且是最后一条 assistant 文本的前缀（无换行）、`last_message_id` 就是会话里最后那条 assistant、`runs == 1`、`last_error` 清回 `NULL` |
+| `failed_run_keeps_previous_summary` | 先成功（Mock）→ 把会话指到一个必然连不上的提供商（非 auto 路由没有 fallback，链上只有主候选）→ 失败轮：`last_error` 非空，`last_summary` / `last_message_id` 仍是上一次的，`runs == 2` |
+| `long_reply_is_truncated_to_200_chars` | Mock 的普通回复本来就超过 200 字符：断言原文确实 > 200，而摘要正好 201 字符（200 + `…`）、以 `…` 结尾、前 200 字符与原文逐字相同 |
+
+**冒烟**（`scripts/smoke.sh`，定时任务调度器那一段之后 +2）：tick 跑完一轮后
+`GET /api/session-schedules?session=…` 里该行的 `lastSummary` 非空、`lastMessageId` 能在
+会话消息列表里查到；再用 sqlite 把 `last_error` 改脏后重排一轮，`lastError` 非空但
+`lastSummary` 不变（`COALESCE` 生效的端到端证据）。
+
 ## 页面
 
 `/schedules`（侧栏「定时任务」，与「技能」「插件」同级）是这套接口唯一的图形入口：
@@ -311,3 +358,130 @@ URL 出现 `filter=failing`、`Page.navigate` 重进同一 URL 后筛选仍在�
 **可测性钩子（新增）**：`[data-schedules-filter="all"|"failing"]`（选中态看
 `aria-pressed`，计数在子元素 `<b>` 里）、`[data-schedule-retried="1"]`、
 `[data-schedules-empty="none"|"failing"]`。
+
+## 最近一次结果
+
+0.97.0（迁移 v20）给 `session_schedules` 加了两列，回答的是「上一次到底跑出了什么」。
+v19 只记了「跑过没有」（`last_run_at` / `runs` / `last_error`），用户点开一条任务想知道
+结果，只能顺着会话往回翻。现在产出落成两列：`last_message_id`（产出消息的 id，可以直链
+过去）与 `last_summary`（一句话摘要，列表里不必再拉整条消息）。
+
+**两列都可空，且没有默认值**。可空是语义上的「还没有」——新建任务是 `NULL`，不在建表时
+编一个空串冒充「跑过了但没内容」，两者在页面上是不同的话。无默认值让 `ALTER TABLE ADD
+COLUMN` 保持 O(1)：SQLite 只改 schema 头，历史行读出来就是 `NULL`，升级不重写整张表。
+两列不参与任何 `WHERE` / `ORDER BY`，所以不建索引；tick 的到期查询仍然只走 v19 的
+`(enabled, next_run_at)`。
+
+**写入侧用 `COALESCE`，不是「没值就写 NULL」**。执行记账收敛到一个方法
+（`crates/lumen-store/src/session_schedules.rs::record_session_schedule_result`）：
+
+```rust
+pub async fn record_session_schedule_result(
+    &self, id: &str, ran_at: &str, next: &str,
+    error: Option<&str>, message_id: Option<&str>, summary: Option<&str>,
+) -> Result<()>
+```
+
+一条 UPDATE 写 `last_run_at` / `next_run_at` / `last_error` / `runs = runs + 1` /
+`updated_at`，产出两列则是：
+
+```sql
+last_message_id = COALESCE(?6, last_message_id),
+last_summary   = COALESCE(?7, last_summary)
+```
+
+失败那一轮没有产出，传进来的是 `None`；直接赋值会把它擦成 `NULL`，用户点开只剩一句报错，
+反而丢了「这任务产出过什么」这条唯一有用的信息。`COALESCE` 取第一个非 `NULL` 参数，所以：
+
+- **成功轮传 `Some` → 覆盖**，两列永远指向最近一次**成功**；
+- **失败轮传 `None` → 保留旧值**，页面上能同时显示「上次跑出来的东西」+「这次为什么失败」；
+- 失败**不会**清空 `last_summary` / `last_message_id`，而 `last_error` 反过来由成功轮清回
+  `NULL`——两套语义各管一件事，别合并。
+
+`mark_session_schedule_run(id, ran_at, next, error)` 保留，内部委托
+`record_session_schedule_result(id, ran_at, next, error, None, None)`：失败路径（调度器
+报错、CLI 记账）本来就没有消息可记，多传两个 `None` 只是噪音。调度器**成功**一轮应调用
+新方法把 `message_id` / `summary` 一起带上；`runs` 的语义不变（成功失败都 +1）。
+
+**序列化**。`SessionSchedule` 的两个新字段没有 `skip_serializing_if`，所以 HTTP `/api/session-schedules`、
+`--json`、SSE 里这两个键**永远在**，值是 `null` 而不是缺键：
+
+```json
+{
+  "id": "sched_0123456789abcdef0123456789abcdef",
+  "lastRunAt": "2026-12-05T01:00:00.000Z",
+  "lastError": "provider 502：upstream timeout",
+  "lastMessageId": "msg_0123456789abcdef0123456789abcdef",
+  "lastSummary": "昨天的构建结论：3 个队列全绿",
+  "runs": 42
+}
+```
+
+客户端按 `=== null` 判断「从没成功过」，不必先查键存不存在。`crates/lumen-api/src/openapi.rs`
+的 `schedule_schema()` 把两个字段写进 `properties`（`["string","null"]`）与 `required`（12 → 14
+条），和 `lastError` 同一个风格。
+
+**测试**（`crates/lumen-store/tests/schedules_store.rs`，+4）：
+
+| 测试 | 钉的是什么 |
+| --- | --- |
+| `record_result_writes_message_and_summary` | 成功一轮写入 `last_message_id` / `last_summary`，`runs` 加一，`last_error` 仍为 `NULL` |
+| `failed_round_keeps_last_result_and_notes_error` | `Some("boom")` 的一轮：`last_error` 有值、`runs` 加一，但两列仍是上次成功的值 |
+| `coalesce_swaps_summary_on_next_success` | 成功 → 失败 → 成功：两列换成第二次成功的，最后一轮的 `last_error` 清回 `NULL` |
+| `new_schedule_serializes_result_fields_as_null` | 新建任务两列是 `None`，序列化里 `lastMessageId` / `lastSummary` 是 `null` 而非缺键 |
+
+升级路径：老库（≤v19）打开后自动跑 v20，`user_version` 变 20，历史行两列为 `NULL`——
+`crates/lumen-store/tests/presets_store.rs::migration_v14_gives_old_rows_zero_and_null` 里那条
+断言 schema head 的测试跟着从 19 改成 20。
+
+## 页面上的最近结果
+
+0.97.0 的前端切片。列表行原本只回答「跑过几次 / 下次什么时候」，要判断「上一轮到底跑出了什么」
+还得点进会话翻记录；现在 `lastSummary` 直接落在行内。它和 `lastError` 同列：失败行红字在上、
+结果在下，两块都只占两行，展开才给全文。
+
+**只读字段**。`SessionSchedule` 新增两个可选字段（`web/src/lib/types.ts`）：
+`lastMessageId?: string | null`、`lastSummary?: string | null`。服务端已把摘要截到 200 字，
+末尾可能带 `…`；前端**不再截字符串**，只负责版式。`null` 与空串都按「没有结果」处理。
+
+**空值不渲染**。`(item.lastSummary ?? '').trim()` 为空时整块 `div[data-schedule-result]`
+不出现——列表里不放「暂无结果」占位。一行「暂无」会让人以为每次都得点进去看，
+反而制造了它想省掉的那次点击。
+
+**两行 + 展开**。收起态是浅色小字，前缀固定为「最近结果：」，`-webkit-line-clamp: 2`；
+`title` 始终是全文，悬停就能看，不必先展开。点击正文或聚焦后按 Enter / Space 展开，
+`data-schedule-result` 从 `preview` 变成 `open`，line-clamp 放开、整段自然换行；再点一次收起。
+展开态是纯本页状态（`openResults`），不写地址栏，也不跨行记忆。
+
+**上一轮的标记**。该行正在重试，或刚点过「重试」而 `data-schedule-retried="1"` 还在亮时，
+`div[data-schedule-result]` 带 `aria-busy="true"` 并把 `opacity` 降到 0.5：这块是上一轮的结论，
+不是这一轮的新结果。`lastError` 同样不会被重试清掉（证据留给下一轮）。
+
+**到对话里看这条**。仅当 `lastMessageId` 存在且结果块已展开时出现
+`a[data-schedule-result-link]`，文案「到对话里看这条」，`title="跳到该会话"`，点击跳到
+`/?session=<sessionId>`（`stopPropagation`，不会顺手把结果收起）。
+这里**没有** `&message=<id>`：`ChatPage` 的消息定位只有 `focusSeq`（数字 seq）这条内部通道，
+没有从地址栏读 `message` 的逻辑；`/chat` 路径虽能落到聊天页，但带 message 参数只会被忽略。
+所以按钮只承诺「跳到该会话」，真正做到「按消息 id 定位」要等 ChatPage 支持 `?message=`，
+届时把 href 补上即可，`data-schedule-result-link` 不用改。
+
+**三种演示种子**（`web/src/lib/mock.ts`，`?demo=1` 直接可看）：
+
+| 行 | `lastSummary` | `lastMessageId` | 覆盖的分支 |
+| --- | --- | --- | --- |
+| `sched_demo_weekly` 周报骨架 | `null` | `null` | 没有结果 → 整块不渲染 |
+| `sched_demo_digest` 工作台晨间摘要 | 39 字短结果 | `null` | 有结果、无跳转入口 |
+| `sched_demo_interview` 访谈摘要回灌（带 `lastError`） | 200 字满（末尾 `…`） | `msg_demo_interview_summary` | 失败行同时有红字与结果、展开有入口、重试时 `aria-busy` |
+
+**窄屏**。390×844 下结果块仍是最多两行，`overflow-wrap: anywhere` 保证长中文不把卡片顶宽；
+展开后块在卡片内自然变高，整页 `scrollWidth` 仍等于 `innerWidth`（e2e 两组都量了收起与展开两态）。
+
+**e2e**（`scripts/e2e-web.mjs`，`--only schedules,schedules-narrow`）：
+
+- `schedules` 组新增 10 条：有结果/无结果行的渲染差异、前缀、两行截断与 `title` 全文、
+  失败行红字在上结果在下、真鼠标点开（高度 35px → 86px）、`lastMessageId` 行的入口 href/title、
+  无 id 行没有入口、再点收起、重试时 `aria-busy="true"` + `opacity=0.5`。
+- `schedules-narrow` 组新增 5 条：失败卡有结果/无结果卡没有、结果块可见且最多两行不越界、
+  点开能展开、展开后 `h=35→86` 且整页无横向溢出、展开态有入口。
+- 本次实跑：`schedules` + `schedules-narrow` 共 **94 条断言，0 失败**；截图
+  `/tmp/lumen-e2e/schedules.png`、`/tmp/lumen-e2e/schedules-narrow.png`。

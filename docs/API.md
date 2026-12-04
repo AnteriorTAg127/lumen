@@ -4337,6 +4337,54 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 | `id` 不存在（GET/PATCH/DELETE/run） | `not_found` | `定时任务 <id> 不存在` |
 | 对禁用任务 `POST …/run` | `bad_request` | `定时任务「<name>」已禁用，先启用再手动触发` |
 
+## 最近一次结果
+
+0.97.0（迁移 v20）给定时任务加了「上一次跑出什么」，两个字段落在 `Schedule` 里（与
+`lastError` 同一形状，camelCase、可空、**永远出现在响应里**）：
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `lastMessageId` | string \| null | null | 最近一次**成功**一轮产出的消息 id；失败轮不覆盖 |
+| `lastSummary` | string \| null | null | 最近一次**成功**一轮的一句话摘要；失败轮保留上一次成功的值 |
+
+三条语义（服务端一处保证，HTTP / CLI `--json` / 页面读的都是这两列）：
+
+1. **只在成功时覆盖**。写入用 `COALESCE(新值, 旧值)`，失败轮不带产出，于是保留上一次
+   成功的值——失败行能同时显示「上次跑出来的东西」与「这次为什么失败」；
+2. **`lastError` 的写法相反**：成功一轮清回 `null`，失败一轮覆盖成这次的摘要。所以一条
+   失败行可以**同时**有 `lastError`（这次为什么失败）与上一次成功的 `lastSummary`——这
+   正是要的效果；只有从没成功过的任务三者才都是 `null`；
+3. **`runs` 不变**：成功、失败都加一；`POST …/run` 仍然只置到期，不增计数、不写这两列。
+
+序列化不 skip 空值，所以「从没成功过」是 `null` 而不是缺键，客户端按 `=== null` 判断即可：
+
+```json
+{
+  "id": "sched_0123456789abcdef0123456789abcdef",
+  "sessionId": "ses_0123456789abcdef0123456789abcdef",
+  "name": "早上总结",
+  "everySecs": 600,
+  "enabled": true,
+  "lastRunAt": "2026-12-05T01:00:00.000Z",
+  "nextRunAt": "2026-12-05T01:10:00.000Z",
+  "lastError": "provider 502：upstream timeout",
+  "lastMessageId": "msg_0123456789abcdef0123456789abcdef",
+  "lastSummary": "昨天的构建结论：3 个队列全绿",
+  "runs": 42,
+  "createdAt": "2026-12-01T01:00:00.000Z",
+  "updatedAt": "2026-12-05T01:00:00.000Z"
+}
+```
+
+新建任务的响应里这两个键就是 `null`：
+
+```json
+{ "lastMessageId": null, "lastSummary": null, "lastError": null, "runs": 0 }
+```
+
+老库（schema ≤ v19）升级后自动跑 v20，历史行两列都是 `null`（不回填）——「升级前跑过的
+那几轮没记产出」是事实，编一个空串反而会让页面显示成「跑过但没内容」。
+
 ## 技能库（Skills）
 
 技能是**磁盘上的提示词流程**，不是数据库记录：`<data_dir>/skills/<name>/SKILL.md`。
