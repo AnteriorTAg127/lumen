@@ -222,6 +222,7 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | M98 | 0.89.0 | `v0.89.0-z66` | **台账第四列「挡掉」**：迁移 v18 加 `skill_usage_daily.blocked`；提示词装配时「能在话题下挑中、却被会话/预设白名单挡在 12 槽位之外」的技能记 `Blocked`——白名单为空（不限）时恒 0，且 `blocked` 不进 `gap`（gap 的主语是模型看见过的技能）。`/skills` 新建五列台账表，0 显示 `—`（`0` 是断言、`—` 是无值），合计 >0 才出解释句。附带修掉演示模式里 `readSkill`/`saveSkill`/`toggleSkill`/`deleteSkill` 没有替身、`?demo=1` 仍打真接口留 404 的老 bug |
 | M99 | 0.90.0 | `v0.90.0-a67` | **台账时间窗可切 1 / 7 / 30 天**：档位记在 URL（`?usageDays=30`，`replaceState`，不写 localStorage——口径该可分享可断言）；切档同时做三件事：`offset: 0`、作废累积名单、`thinEpoch` 让在途旧页作废。**任何一次请求的 offset 只能对应当前 `days` 那一份名单** |
 | M100 | 0.91.0 | `v0.91.0-b68` | **冷技能**：医生加 `skills.idle`（12 项固定 + 2 项按需；冷 = 技能库全量 − 台账里四列有任一 >0 的名字，因为「四列全 0 的行」在数据里结构上不可能产生），1–4 warn / ≥5 fail，`--fix` 只打「跳过（需人工确认）」；`/skills` 左栏给冷技能标「没被用过」并加「只看没被用过的 N 个」开关（URL `?idleOnly=1`），**加载中一律不标**——「还不知道」不能画成「没用过」 |
+| M101 | 0.92.0 | `v0.92.0-c69` | **从诊断到修**：冷技能的判据下沉成 store 纯函数 `idle_skills(library, seen)`（只吃两份现成数据 → 体检与 CLI 不可能给出两份名单），CLI 新增 `lumen skill idle [--days N] [--json]`（一次看全，不像体检只列前 5 个）；`/skills?skill=<name>&focus=description` 深链把焦点直接送到描述框，并提示「补完描述还要加进会话/预设白名单」——补描述不会让技能自动被看见 |
 | M89 | 0.82.0 | `v0.82.0-s59` | **技能复盘分清新旧**：迁移 v17 `skill_registry(skill, first_seen_at, last_seen_at)`（upsert 只更新 `last_seen_at`，首见永不改写）+ `Store::touch_skill_seen`，唯一写入点是提示词装配（与 `Picked` 同批）；`skill_usage` 行加 `firstSeenAt`、`gaps[].kind`（`newcomer`/`stale`，窗口边界只比日期前缀）、`totals.newcomers`（全量、不受 20 条截断）；`/skills` 复盘条分两组、每组最多 3 个 chip |
 | M88 | 0.81.0 | `v0.81.0-r58` | **技能复盘**：`SkillUsageRow.unread = max(picked − read, 0)` + `gaps[]`（只含 `unread > 0`，`gap` 降序同分名字升序，最多 20 条）+ `totals.gaps`（全量，不受截断）；`gaps` 从已聚合的 `items` 现算，不新增 SQL/列；`/skills` 页复盘条「最近 7 天：N 个技能被挑中却没读过」+ 名字 chip（点击选中该技能） |
 | M87 | 0.80.0 | `v0.80.0-q57` | **技能使用台账**：迁移 v16 `skill_usage_daily`（UTC 天 × 技能，`picked`/`searched`/`read` 三列 + `last_at`，`ON CONFLICT DO UPDATE` 累加）；三个写入点都在程序里（提示词挑中、检索命中、`skill_read` 成功），**没有 HTTP 写入口**；`GET /api/skills/usage?days=7`、`lumen skill usage`、`/skills` 页每行「7 天：挑中 X · 检索 Y · 读 Z / 没被用上」 |
@@ -246,7 +247,7 @@ MiniMax 接法、出网代理、常见问题。设计取舍仍在各专题文档
 | [plugin-trust-rotation.md](plugin-trust-rotation.md) | 当前/退役密钥三档与轮换步骤 |
 | [plugin-logs.md](plugin-logs.md) | 插件日志、崩溃栈、筛选与导出 |
 | [agent-presets.md](agent-presets.md) | 会话预设：把模型 / 人设 / 工具白名单存成一套，套到任意会话 |
-| [skills.md](skills.md) | 技能库格式（`SKILL.md`/frontmatter/名字规则）、会话与预设的技能白名单、候选技能（draft）与它的分档/清理、检索索引与三个上限 |
+| [skills.md](skills.md) | 技能库格式（`SKILL.md`/frontmatter/名字规则）、会话与预设的技能白名单、候选技能（draft）与它的分档/清理、检索索引与三个上限、使用台账（挑中/检索/读/挡掉 · 时间窗 · 翻页 · 复盘）、冷技能与 `lumen skill idle`、从诊断到修的深链 |
 | [plugin-management.md](plugin-management.md) | `/plugins` 页、运行时台账、备份与报告 |
 | [approval-ledger.md](approval-ledger.md) | 审批账本 v9、`/api/audit`、`/audit` 页、`lumen audit`、待确认收件箱 |
 | `lumen doctor`（无独立页，见 [API.md](../API.md) 的「体检（Doctor）」） | 十二项固定检查 + 两项按需出现的技能体检（描述过短、冷技能）、`--fix` 三件安全动作 + 缺失技能清单、`--remote`、`--watch` 去抖、`--webhook` 推送 |

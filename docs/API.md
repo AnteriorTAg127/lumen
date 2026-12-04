@@ -3548,6 +3548,8 @@ CLI 多一个 `lumen doctor --fix [--dry-run]`：报告与上面逐字段相同�
 - **`remedy` 语义**：只有两条路，且都得人来选——**删掉它**，或者**给它补一句能说明「什么时候该用」的描述并加进某个会话/预设的白名单**（先 `lumen skill show <name>` 看正文）。体检不替人删技能，也不替人编那句话，所以 `fixable: false`，`--fix` 只打一行 `跳过（需人工确认）：skills.idle`。
 - **技能库为空时不出这一项**：与 `skills.thin-description` 同一条理由，「0 个技能的 0 个冷技能」没有任何可行动的信息，只会教人忽略体检。技能目录 / 台账**读失败**时按既有风格记一条 `fail`。
 
+同一条判据在终端也有一份入口：`lumen skill idle [--days N] [--json]` 调的是同一个 `lumen_store::idle_skills`，只是**不截断到 5 个**（一次看全）、并且空库/没有库时打「还没有技能库」而不是报错（退出码 0，不建库）。
+
 ```json
 {"id":"skills.idle","level":"warn","title":"有没有从没被看见的技能",
  "detail":"最近 7 天有 2 个技能一次都没被看见（没挑中、没搜到、没读过，也没被白名单挡过）：aa-idle-cold、release-notes",
@@ -4271,6 +4273,12 @@ export interface NetworkProbe {
 | GET | `/api/skills/search?q=&limit=` | 按内容检索（倒排索引，见下「技能检索索引」）；`q` 必填 |
 | GET | `/api/skills/index` | 索引规模体检：`docs` / `tokens` / `postings` / 丢弃数 / 本次重读篇数 |
 | GET | `/api/skills/usage?days=7&thinOnly=1&limit=20&offset=0` | 使用台账：按 UTC 天累加的 `picked` / `searched` / `read`（见下「技能使用台账」）；`days` 缺省 7，非 1–365 整数 → 400；`thinOnly` 只看描述短的缺口（缺省 0），非 1/0/true/false → 400（空值视作 0）；`limit` / `offset` 翻页名单（缺省 20，`thinOnly=1` 时 50；`limit` 限 1–200、`offset` ≥0，越界一律 400） |
+
+冷技能（库里有、但最近 N 天一次都没被看见）的判据只有一份实现：`lumen_store::idle_skills` —— 0.92.0
+从 `doctor.rs` 下沉到 store 的**纯函数**（吃「技能库全量」与「露过面的名字」两份现成数据）。医生
+`skills.idle` 与 CLI 的 `lumen skill idle [--days N] [--json]` 调的是同一个函数，所以终端与体检不会给出
+两份名单；CLI 的 `--json` 是 `{days, since, idle:[{name, description}], total}`，细节见
+`docs/features/skills.md` 的「冷技能：`lumen skill idle` 与 `skills.idle`」。
 
 ```ts
 interface SkillSummary {
