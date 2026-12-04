@@ -17,18 +17,35 @@
 //! 禁用中的不算、`last_error` 空的不算。
 //!
 //! 退出码沿用其它子命令的约定：0 成功、1 运行期失败（读库/写库）、2 参数写错
-//! （`--every` 越界、必填缺失——后者由 clap 直接按 2 退出）。
+//! （`--every` 越界、`--limit` 越界、必填缺失——后者由 clap 直接按 2 退出）。
+//!
+//! `runs` 是「运行历史」的命令行入口（0.101.0）：数据来自 `list_schedule_runs`，与
+//! 页面和 `GET /api/session-schedules/{id}/runs` 同一份记录。它**只读**，也不去
+//! 消息表里拼摘要——历史行没有 `summary` 字段，摘要/错误列只认这一行自己的 `error`。
 
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
 use lumen_core::config::AppConfig;
 use lumen_store::{
-    NewSessionSchedule, SessionSchedule, Store, SCHEDULE_EVERY_SECS_MAX, SCHEDULE_EVERY_SECS_MIN,
+    NewSessionSchedule, ScheduleRun, ScheduleRunOutcome, SessionSchedule, Store,
+    SCHEDULE_EVERY_SECS_MAX, SCHEDULE_EVERY_SECS_MIN, SCHEDULE_RUNS_LIMIT_MAX,
 };
 
 /// 用法错误的退出码：与 clap 自己的参数错误一致（2 = 命令行用错了）。
 const EXIT_USAGE: i32 = 2;
+
+/// `runs` 缺省显示几轮。与页面的「最近 10 轮」对齐。
+const RUNS_LIMIT_DEFAULT: usize = 10;
+
+/// 摘要/错误列最多显示多少个字符（按 `char` 算，不按字节）。
+const RUNS_SUMMARY_CHARS: usize = 40;
+
+/// 人读表格的列宽（按显示宽度算，中文占两格）。
+const COL_TIME: usize = 11; // `MM-DD HH:mm`
+const COL_OUTCOME: usize = 6; // 空产出 = 6 格
+const COL_STEPS: usize = 4;
+const COL_STOP: usize = 12; // 撞到步数上限 = 12 格
 
 /// `lumen schedule` 的参数（由 `main.rs` 的 `Command::Schedule` 传入）。
 #[derive(Debug, Args)]
@@ -47,6 +64,8 @@ pub enum ScheduleAction {
     Rm(RmArgs),
     /// 手动置到期（只排进下一轮 tick，不同步执行）
     Run(RunArgs),
+    /// 看最近几轮运行历史：结局、步数、停因、摘要/错误（`--json` 打机器可读的一份）
+    Runs(RunsArgs),
 }
 
 #[derive(Debug, Args)]
@@ -98,9 +117,31 @@ pub struct RunArgs {
     pub id: String,
 }
 
+#[derive(Debug, Args)]
+pub struct RunsArgs {
+    /// 定时任务 id（`sched_…`）
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// 最多显示几轮（1–200，缺省 10；更早的用更大的值往回看）
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// 输出 JSON（字段与 `GET /api/session-schedules/{id}/runs` 一致）
+    #[arg(long)]
+    pub json: bool,
+}
+
 pub fn run(args: ScheduleCli, data_dir: Option<PathBuf>) -> i32 {
-    // `--every` 的区间在调用 store 之前就挡住：store 也会报同一句话，但那是 400，
-    // CLI 这边必须退 2（「参数写错」），否则脚本没法区分「我写错了」与「库坏了」。
+    // 参数错误在调用 store 之前就挡住：store 读历史时会静默 clamp，CLI 这边必须退 2，
+    // 否则脚本没法区分「我写错了」与「库坏了」。文案与退出码同 `lumen skill usage --limit`。
+    if let ScheduleAction::Runs(runs) = &args.action {
+        if let Some(limit) = runs.limit {
+            if !(1..=SCHEDULE_RUNS_LIMIT_MAX as usize).contains(&limit) {
+                eprintln!("--limit 必须是 1–200 的整数（收到：{limit}）");
+                return EXIT_USAGE;
+            }
+        }
+    }
+    // `--every` 的区间同理。
     if let ScheduleAction::Add(add) = &args.action {
         let every = add.every;
         if !(SCHEDULE_EVERY_SECS_MIN..=SCHEDULE_EVERY_SECS_MAX).contains(&every) {
@@ -111,7 +152,9 @@ pub fn run(args: ScheduleCli, data_dir: Option<PathBuf>) -> i32 {
         }
     }
     match run_inner(&args.action, data_dir) {
-        Ok(()) => 0,
+        // 返回值就是退出码：多数分支是 0，`runs` 找不到任务时是 1（已经按契约把
+        // 裸文案打到 stderr，不再套 `✗`）。
+        Ok(code) => code,
         Err(err) => {
             eprintln!("✗ {err}");
             1
@@ -119,7 +162,7 @@ pub fn run(args: ScheduleCli, data_dir: Option<PathBuf>) -> i32 {
     }
 }
 
-fn run_inner(action: &ScheduleAction, data_dir: Option<PathBuf>) -> lumen_core::Result<()> {
+fn run_inner(action: &ScheduleAction, data_dir: Option<PathBuf>) -> lumen_core::Result<i32> {
     let config = AppConfig::resolve(data_dir, None)?;
     let store = Store::open(config.db_path())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -146,7 +189,7 @@ fn run_inner(action: &ScheduleAction, data_dir: Option<PathBuf>) -> lumen_core::
             // `--json` 的形状不变：还是那个数组（过滤之后的那一批），字段与 HTTP 一致。
             if list.json {
                 print_json(&items)?;
-                return Ok(());
+                return Ok(0);
             }
             if items.is_empty() {
                 // 空列表也打一行：脚本里 `| wc -l` 得到 0 比「什么都没有」更好判断。
@@ -158,7 +201,7 @@ fn run_inner(action: &ScheduleAction, data_dir: Option<PathBuf>) -> lumen_core::
                         "（没有定时任务）"
                     }
                 );
-                return Ok(());
+                return Ok(0);
             }
             for item in &items {
                 println!("{}", human_line(item));
@@ -170,7 +213,7 @@ fn run_inner(action: &ScheduleAction, data_dir: Option<PathBuf>) -> lumen_core::
                     items.len()
                 );
             }
-            Ok(())
+            Ok(0)
         }
         ScheduleAction::Add(add) => {
             let created = runtime.block_on(store.create_session_schedule(NewSessionSchedule {
@@ -185,19 +228,45 @@ fn run_inner(action: &ScheduleAction, data_dir: Option<PathBuf>) -> lumen_core::
             } else {
                 println!("{}", human_line(&created));
             }
-            Ok(())
+            Ok(0)
         }
         ScheduleAction::Rm(rm) => {
             // 先读一遍拿到名字：删完就查不到了，而「删了哪条」比「删了某个 id」好核对。
             let schedule = runtime.block_on(store.get_session_schedule(&rm.id))?;
             runtime.block_on(store.delete_session_schedule(&rm.id))?;
             println!("已删除：{}", schedule.name);
-            Ok(())
+            Ok(0)
         }
         ScheduleAction::Run(run) => {
             let schedule = runtime.block_on(store.mark_session_schedule_due(&run.id))?;
             println!("已排到下一轮 tick：{}", schedule.name);
-            Ok(())
+            Ok(0)
+        }
+        ScheduleAction::Runs(runs) => {
+            // 先单独查一次任务：`list_schedule_runs` 对不存在的任务回空数组，
+            // 直接打「这个任务还没有跑过」会把「id 打错了」说成「没跑过」。
+            match runtime.block_on(store.get_session_schedule(&runs.id)) {
+                Ok(_) => {}
+                Err(err) if err.code() == "not_found" => {
+                    eprintln!("定时任务 {} 不存在", runs.id);
+                    return Ok(1);
+                }
+                Err(err) => return Err(err),
+            }
+            let limit = runs.limit.unwrap_or(RUNS_LIMIT_DEFAULT);
+            let items = runtime.block_on(store.list_schedule_runs(&runs.id, limit as i64))?;
+            if runs.json {
+                print_json(&RunsJson::of(&items))?;
+                return Ok(0);
+            }
+            if items.is_empty() {
+                // 与空列表同一个思路：一句话，而不是半个空表。
+                println!("这个任务还没有跑过");
+                return Ok(0);
+            }
+            print!("{}", runs_table(&items));
+            println!("{}", runs_footer(items.len(), limit));
+            Ok(0)
         }
     }
 }
@@ -226,6 +295,175 @@ fn human_line(schedule: &SessionSchedule) -> String {
             format!("{head}\n    最近：{summary}")
         }
         _ => head,
+    }
+}
+
+/// 人读表格：一行表头 + 每行一轮，最新在前（store 已排序）。
+///
+/// 列宽按**显示宽度**算（中文两格）：`结局` / `停因` 两列的值是中文，用 `{:<6}`
+/// 这种按 `char` 补空格的写法会让 `空产出` 那行整体左移一格，表格就歪了。
+fn runs_table(runs: &[ScheduleRun]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} {} {} {} 摘要/错误",
+        pad_display("时间", COL_TIME),
+        pad_display("结局", COL_OUTCOME),
+        pad_display("步数", COL_STEPS),
+        pad_display("停因", COL_STOP),
+    );
+    for run in runs {
+        let row = format!(
+            "{} {} {:>width$} {} {}",
+            pad_display(&short_ran_at(&run.ran_at), COL_TIME),
+            pad_display(outcome_cn(run.outcome), COL_OUTCOME),
+            run.steps,
+            pad_display(stop_reason_cn(run.stop_reason.as_deref()), COL_STOP),
+            summary_cell(run.error.as_deref()),
+            width = COL_STEPS,
+        );
+        // 摘要列没有内容时不留下行尾空格，管道里 diff 才干净。
+        let _ = writeln!(out, "{}", row.trim_end());
+    }
+    out
+}
+
+/// 表尾那句：条数与上限一起说，避免 `--limit` 的输出被误读成「历史只有这么多」。
+fn runs_footer(count: usize, limit: usize) -> String {
+    format!("共 {count} 条（最多显示 {limit} 条；更早的用 --limit 调大）")
+}
+
+/// 时间列：RFC3339 → 本地时区 `MM-DD HH:mm`（与页面同一套「本地时间」口径）。
+///
+/// 不为这一列把 chrono 拖进 `lumen-server`：`lumen_core::time` 已经拿着它，并且
+/// `resolve_tz("")` 就回退到系统本地时区。
+fn short_ran_at(ran_at: &str) -> String {
+    let Some(at) = lumen_core::time::parse_iso(ran_at) else {
+        // 库里的脏值不该让整张表消失：原样显示，至少还认得出是哪一行。
+        return ran_at.to_string();
+    };
+    at.with_timezone(&lumen_core::time::resolve_tz(""))
+        .format("%m-%d %H:%M")
+        .to_string()
+}
+
+fn outcome_cn(outcome: ScheduleRunOutcome) -> &'static str {
+    match outcome {
+        ScheduleRunOutcome::Ok => "成功",
+        ScheduleRunOutcome::Empty => "空产出",
+        ScheduleRunOutcome::Failed => "失败",
+    }
+}
+
+fn stop_reason_cn(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("text") => "正常回答",
+        Some("tools") => "只调了工具",
+        Some("max_steps") => "撞到步数上限",
+        Some("empty") => "没产出",
+        Some("canceled") => "被取消",
+        Some("error") => "出错",
+        // 旧行（0.99.0 之前）没有这一列，未知标签也只是「诊断信息缺一块」，
+        // 统一显示占位符，不猜。
+        _ => "—",
+    }
+}
+
+/// 摘要/错误列：只认这一行自己的 `error`（历史行没有 `summary` 字段），
+/// 超过 [`RUNS_SUMMARY_CHARS`] 个字符就截断补 `…`；没有错误就留空。
+fn summary_cell(error: Option<&str>) -> String {
+    let Some(error) = error else {
+        return String::new();
+    };
+    let text = error.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out: String = text.chars().take(RUNS_SUMMARY_CHARS).collect();
+    if text.chars().count() > RUNS_SUMMARY_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+/// 按终端显示宽度补空格（CJK 与全角标点占两格）。
+fn pad_display(text: &str, width: usize) -> String {
+    let mut out = String::from(text);
+    let mut used = display_width(text);
+    while used < width {
+        out.push(' ');
+        used += 1;
+    }
+    out
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().map(|c| if is_wide(c) { 2 } else { 1 }).sum()
+}
+
+/// 粗略的「东亚宽字符」判定：够这张表用（中文、全角标点），不引 unicode-width。
+fn is_wide(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+    )
+}
+
+/// `--json` 的顶层：`{"count":N,"items":[…]}`，与 HTTP 同一形状。
+#[derive(serde::Serialize)]
+struct RunsJson<'a> {
+    count: usize,
+    items: Vec<RunView<'a>>,
+}
+
+impl<'a> RunsJson<'a> {
+    fn of(runs: &'a [ScheduleRun]) -> Self {
+        Self {
+            count: runs.len(),
+            items: runs.iter().map(RunView::of).collect(),
+        }
+    }
+}
+
+/// 一行的 JSON 形状。单独一个结构体是为了**固定键序**（`steps` / `stopReason`
+/// 排在 `messageId` 之前），也让 `null` 的三个键原样出现——HTTP 那边不 skip，
+/// 这里同样不 skip。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RunView<'a> {
+    id: &'a str,
+    schedule_id: &'a str,
+    ran_at: &'a str,
+    outcome: ScheduleRunOutcome,
+    steps: i64,
+    stop_reason: Option<&'a str>,
+    message_id: Option<&'a str>,
+    error: Option<&'a str>,
+}
+
+impl<'a> RunView<'a> {
+    fn of(run: &'a ScheduleRun) -> Self {
+        Self {
+            id: &run.id,
+            schedule_id: &run.schedule_id,
+            ran_at: &run.ran_at,
+            outcome: run.outcome,
+            steps: run.steps,
+            stop_reason: run.stop_reason.as_deref(),
+            message_id: run.message_id.as_deref(),
+            error: run.error.as_deref(),
+        }
     }
 }
 
@@ -296,5 +534,183 @@ mod tests {
             human_line(&sample(90, false)),
             "sched_0123456789abcdef0123456789abcdef  早上总结  每 90 秒  disabled  下次 2026-12-05T01:00:00.000Z"
         );
+    }
+
+    /// 一行历史：时间固定，结局/停因/步数/错误由用例给。
+    fn stored_run(
+        outcome: ScheduleRunOutcome,
+        stop_reason: Option<&str>,
+        steps: i64,
+        error: Option<&str>,
+    ) -> ScheduleRun {
+        ScheduleRun {
+            id: "srun_0123456789abcdef0123456789abcdef".into(),
+            schedule_id: "sched_0123456789abcdef0123456789abcdef".into(),
+            ran_at: "2026-12-05T01:02:00.000Z".into(),
+            outcome,
+            message_id: None,
+            error: error.map(str::to_owned),
+            steps,
+            stop_reason: stop_reason.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn runs_prints_table_with_outcomes() {
+        let runs = [
+            stored_run(ScheduleRunOutcome::Ok, Some("text"), 3, None),
+            stored_run(ScheduleRunOutcome::Empty, Some("max_steps"), 8, None),
+            stored_run(
+                ScheduleRunOutcome::Failed,
+                Some("error"),
+                0,
+                Some("provider 401：invalid api key"),
+            ),
+        ];
+        let table = runs_table(&runs);
+        let lines: Vec<&str> = table.lines().collect();
+        // 一行表头 + 三行数据：不多不少。
+        assert_eq!(lines.len(), 4, "{table}");
+        for header in ["时间", "结局", "步数", "停因", "摘要/错误"] {
+            assert!(lines[0].contains(header), "表头缺 {header}：{}", lines[0]);
+        }
+        // 时间列固定 11 字符（`MM-DD HH:mm`）+ 一列间距；三行都从同一列起。
+        for row in &lines[1..] {
+            assert_eq!(row.len() - row[12..].len(), 12, "时间列宽度变了：{row}");
+            assert!(row[..12].ends_with(' '), "时间列后应有分隔：{row}");
+        }
+        let cells: Vec<Vec<&str>> = lines[1..]
+            .iter()
+            .map(|row| row[12..].split_whitespace().collect())
+            .collect();
+        assert_eq!(cells[0][..3], ["成功", "3", "正常回答"], "{:?}", cells[0]);
+        assert_eq!(
+            cells[1][..3],
+            ["空产出", "8", "撞到步数上限"],
+            "{:?}",
+            cells[1]
+        );
+        assert_eq!(cells[2][..3], ["失败", "0", "出错"], "{:?}", cells[2]);
+        // 摘要列只认这一行的 error，按 char 截 40。
+        assert_eq!(
+            cells[2][3..].join(" "),
+            "provider 401：invalid api key",
+            "{:?}",
+            cells[2]
+        );
+        assert_eq!(
+            cells[0].len(),
+            3,
+            "没有 error 时摘要列应为空：{:?}",
+            cells[0]
+        );
+        // 表尾那句单独渲染：条数 + 上限。
+        assert_eq!(
+            runs_footer(runs.len(), 10),
+            "共 3 条（最多显示 10 条；更早的用 --limit 调大）"
+        );
+    }
+
+    #[test]
+    fn runs_json_is_camel_case() {
+        let mut ok = stored_run(ScheduleRunOutcome::Ok, Some("text"), 4, None);
+        ok.message_id = Some("msg_0123456789abcdef0123456789abcdef".into());
+        let runs = [
+            ok,
+            stored_run(ScheduleRunOutcome::Failed, None, 0, Some("model timeout")),
+        ];
+        let value = serde_json::to_value(RunsJson::of(&runs)).expect("serialize");
+        assert_eq!(value["count"], 2);
+        let items = value["items"].as_array().expect("items 是数组");
+        let first = items[0].as_object().expect("一行是对象");
+        let mut keys: Vec<&str> = first.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "error",
+                "id",
+                "messageId",
+                "outcome",
+                "ranAt",
+                "scheduleId",
+                "steps",
+                "stopReason",
+            ]
+        );
+        assert_eq!(
+            first["scheduleId"],
+            "sched_0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(first["outcome"], "ok");
+        assert_eq!(first["steps"], 4);
+        assert_eq!(first["stopReason"], "text");
+        assert_eq!(first["messageId"], "msg_0123456789abcdef0123456789abcdef");
+        // null 也保留键，客户端才能按 `=== null` 判断，而不是「缺键」。
+        assert!(first["error"].is_null());
+        let second = items[1].as_object().expect("一行是对象");
+        assert!(second.contains_key("messageId") && second["messageId"].is_null());
+        assert!(second.contains_key("stopReason") && second["stopReason"].is_null());
+        assert_eq!(second["error"], "model timeout");
+    }
+
+    #[test]
+    fn runs_limit_out_of_range_exits_2() {
+        for limit in [0, 201] {
+            let code = run(
+                ScheduleCli {
+                    action: ScheduleAction::Runs(RunsArgs {
+                        id: "sched_0123456789abcdef0123456789abcdef".into(),
+                        limit: Some(limit),
+                        json: false,
+                    }),
+                },
+                None,
+            );
+            assert_eq!(code, EXIT_USAGE, "--limit {limit} 应退 2");
+        }
+    }
+
+    #[test]
+    fn runs_unknown_id_exits_1() {
+        let dir = TempDir::new("runs-unknown");
+        let code = run(
+            ScheduleCli {
+                action: ScheduleAction::Runs(RunsArgs {
+                    id: "sched_00000000000000000000000000000000".into(),
+                    limit: None,
+                    json: false,
+                }),
+            },
+            Some(dir.path.clone()),
+        );
+        assert_eq!(code, 1, "任务不存在应退 1");
+    }
+
+    /// 每个用例一个临时数据目录，`Drop` 时删掉（与 `skill_cli` / `instance` 的测试
+    /// 同一形状：本 crate 没有 `tempfile` 依赖，为一个夹具引新依赖不值得）。
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default();
+            let path = std::env::temp_dir().join(format!(
+                "lumen-schedule-cli-{}-{tag}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }

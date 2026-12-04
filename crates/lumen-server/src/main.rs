@@ -112,7 +112,7 @@ enum Command {
         #[command(subcommand)]
         action: skill_cli::SkillAction,
     },
-    /// 会话定时任务：到点把一段提示词喂给某个会话（`run` 只置到期，真正执行交给服务端调度器）
+    /// 会话定时任务：到点把一段提示词喂给某个会话（`run` 只置到期，真正执行交给服务端调度器；`runs` 看最近几轮运行历史）
     Schedule(schedule_cli::ScheduleCli),
 }
 
