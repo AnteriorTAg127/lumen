@@ -13,7 +13,7 @@ use lumen_core::time;
 use lumen_core::Error;
 use lumen_store::{
     NewScheduleRun, NewSessionSchedule, ScheduleRunOutcome, SessionSchedulePatch, Store,
-    SCHEDULE_RUNS_PER_TASK,
+    EMPTY_STREAK_WINDOW, SCHEDULE_RUNS_PER_TASK,
 };
 
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
@@ -1201,4 +1201,242 @@ async fn old_rows_default_to_zero_steps() {
         runs[0].stop_reason.is_none(),
         "旧行的 stop_reason 是 NULL，读成「没记录」"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 0.101.0：连续空产出（`empty_streaks`）
+// ---------------------------------------------------------------------------
+
+/// 写一轮运行历史。`stop_reason` 单独给：它只解释成因，不参与判定。
+async fn seed_run(
+    store: &Store,
+    schedule_id: &str,
+    ran_at: &str,
+    outcome: ScheduleRunOutcome,
+    stop_reason: Option<&str>,
+) {
+    store
+        .record_schedule_run(NewScheduleRun {
+            schedule_id,
+            ran_at,
+            outcome,
+            message_id: None,
+            error: None,
+            steps: 1,
+            stop_reason,
+        })
+        .await
+        .unwrap();
+}
+
+/// 两条 `empty` 还不够：样本太少，「刚建好还没跑出东西」不该被当成病。
+/// 第三条进来才成立，`last_stop_reason` 取窗口内最新一条。
+#[tokio::test]
+async fn empty_streak_needs_three_runs() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "连续空产出").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "只调工具不总结", 60))
+        .await
+        .unwrap();
+
+    for (index, at) in ["2026-03-01T00:01:00.000Z", "2026-03-01T00:02:00.000Z"]
+        .into_iter()
+        .enumerate()
+    {
+        let reason = if index == 0 { "tools" } else { "max_steps" };
+        seed_run(
+            &store,
+            &schedule.id,
+            at,
+            ScheduleRunOutcome::Empty,
+            Some(reason),
+        )
+        .await;
+    }
+    assert!(
+        store.empty_streaks().await.unwrap().is_empty(),
+        "只有 2 条记录：样本不够，不算连续空产出"
+    );
+
+    seed_run(
+        &store,
+        &schedule.id,
+        "2026-03-01T00:03:00.000Z",
+        ScheduleRunOutcome::Empty,
+        Some("max_steps"),
+    )
+    .await;
+
+    let streaks = store.empty_streaks().await.unwrap();
+    assert_eq!(streaks.len(), 1, "{streaks:?}");
+    let streak = &streaks[0];
+    assert_eq!(streak.schedule_id, schedule.id);
+    assert_eq!(streak.name, "只调工具不总结");
+    assert_eq!(streak.session_id, session);
+    assert_eq!(streak.runs, 3, "窗口内实际 3 条");
+    assert_eq!(
+        streak.last_stop_reason.as_deref(),
+        Some("max_steps"),
+        "取窗口内最新一条的停因"
+    );
+    assert_eq!(
+        streak.last_ran_at, None,
+        "任务行自己的 last_run_at 由记账写，这里没写过"
+    );
+    assert_eq!(streak.last_error, None, "空产出不是失败");
+}
+
+/// 窗口里只要有一条 `ok`，就不再是「连续空产出」——哪怕其余四条都是 `empty`。
+#[tokio::test]
+async fn empty_streak_breaks_on_ok() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "中间成功过一次").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "偶尔能成", 60))
+        .await
+        .unwrap();
+
+    for at in [
+        "2026-03-01T00:01:00.000Z",
+        "2026-03-01T00:02:00.000Z",
+        "2026-03-01T00:04:00.000Z",
+        "2026-03-01T00:05:00.000Z",
+    ] {
+        seed_run(
+            &store,
+            &schedule.id,
+            at,
+            ScheduleRunOutcome::Empty,
+            Some("tools"),
+        )
+        .await;
+    }
+    seed_run(
+        &store,
+        &schedule.id,
+        "2026-03-01T00:03:00.000Z",
+        ScheduleRunOutcome::Ok,
+        Some("text"),
+    )
+    .await;
+
+    assert!(
+        store.empty_streaks().await.unwrap().is_empty(),
+        "4 条 empty + 1 条 ok 不算连续空产出"
+    );
+}
+
+/// 只数最近 5 条：更早的 `ok` 救不了它；最近 5 条里有一条 `ok` 就能救。
+#[tokio::test]
+async fn empty_streak_only_counts_recent_window() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "窗口").await;
+    let old_ok = store
+        .create_session_schedule(new_schedule(&session, "旧的成功救不了", 60))
+        .await
+        .unwrap();
+    let recent_ok = store
+        .create_session_schedule(new_schedule(&session, "最近成功过一次", 60))
+        .await
+        .unwrap();
+
+    // A：ok 在最旧的一条（第 6 条，窗口外），最近 5 条全是 empty → 仍然算。
+    seed_run(
+        &store,
+        &old_ok.id,
+        "2026-03-01T00:00:00.000Z",
+        ScheduleRunOutcome::Ok,
+        Some("text"),
+    )
+    .await;
+    for minute in 1..=5 {
+        seed_run(
+            &store,
+            &old_ok.id,
+            &format!("2026-03-01T00:0{minute}:00.000Z"),
+            ScheduleRunOutcome::Empty,
+            Some("tools"),
+        )
+        .await;
+    }
+
+    // B：一共 6 条，但 `ok` 落在最近 5 条里 → 不算。
+    for minute in 0..=4 {
+        seed_run(
+            &store,
+            &recent_ok.id,
+            &format!("2026-03-01T00:1{minute}:00.000Z"),
+            ScheduleRunOutcome::Empty,
+            Some("tools"),
+        )
+        .await;
+    }
+    seed_run(
+        &store,
+        &recent_ok.id,
+        "2026-03-01T00:15:00.000Z",
+        ScheduleRunOutcome::Ok,
+        Some("text"),
+    )
+    .await;
+
+    let streaks = store.empty_streaks().await.unwrap();
+    assert_eq!(streaks.len(), 1, "只有旧成功那条还算：{streaks:?}");
+    assert_eq!(streaks[0].schedule_id, old_ok.id);
+    assert_eq!(
+        streaks[0].runs, EMPTY_STREAK_WINDOW,
+        "只数窗口内的 5 条，不是全部 6 条"
+    );
+}
+
+/// 停用的任务不算：用户已经关了它，不该在体检里刷屏。
+#[tokio::test]
+async fn empty_streak_skips_disabled() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "停用").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "关掉就别报了", 60))
+        .await
+        .unwrap();
+
+    for minute in 1..=3 {
+        seed_run(
+            &store,
+            &schedule.id,
+            &format!("2026-03-01T00:0{minute}:00.000Z"),
+            ScheduleRunOutcome::Empty,
+            Some("tools"),
+        )
+        .await;
+    }
+    store
+        .update_session_schedule(
+            &schedule.id,
+            SessionSchedulePatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        store.empty_streaks().await.unwrap().is_empty(),
+        "enabled = 0 的任务不看运行历史"
+    );
+
+    // 重新启用：历史还在，判定立刻回来。
+    store
+        .update_session_schedule(
+            &schedule.id,
+            SessionSchedulePatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let streaks = store.empty_streaks().await.unwrap();
+    assert_eq!(streaks.len(), 1, "{streaks:?}");
+    assert_eq!(streaks[0].runs, 3);
 }

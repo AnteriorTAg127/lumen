@@ -1,6 +1,7 @@
-//! 体检：`GET /api/doctor` 与 `lumen doctor [--json]` 共用的十四项固定检查，技能库非空时
-//! 末尾再按需追加两项技能体检（`skills.thin-description`、`skills.idle`）。十四项里
-//! `schedules.failing` 只在真有执行失败的任务时出现（理由同技能两项，见下）。
+//! 体检：`GET /api/doctor` 与 `lumen doctor [--json]` 共用的十五项固定检查，技能库非空时
+//! 末尾再按需追加两项技能体检（`skills.thin-description`、`skills.idle`）。十五项里
+//! `schedules.failing` 只在真有执行失败的任务时出现，`schedules.empty-streak` 只在
+//! 真有「连续几轮没产出」的任务时出现（理由同技能两项，见下）。
 //!
 //! 与诊断包（[`super::diagnostics`]）的分工：诊断包是「一大坨状态」，给人贴工单；
 //! 体检是**一组检查项**，每项一句结论 + 一句该怎么办。两者都不写数据目录。
@@ -23,7 +24,7 @@
 //! `--fix` 是第三条路（见 [`apply_fixes`]）：**只做三件安全动作**——建
 //! `<data>/exports/`、清掉超过 1 小时的 `plugin-config/**/*.tmp`、用
 //! `prune_plugin_stats_daily(90)` 修剪按天台账。三个动作互相独立，一个失败只记一条
-//! `failed`，不影响另外两个。做完**不重跑检查**：报告里的十四项（+ 按需的两项技能体检）仍是修复前那一刻的状态
+//! `failed`，不影响另外两个。做完**不重跑检查**：报告里的十五项（+ 按需的两项技能体检）仍是修复前那一刻的状态
 //! （否则看起来像「修好了」，而事实是下一轮体检才知道）。`--dry-run` 只报计划，
 //! 一个字节都不改。`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
 //!
@@ -53,10 +54,10 @@ use crate::{plugins_bridge, ApiResult, AppState, VERSION};
 
 /// 检查项 id，顺序即输出顺序。**这是对外契约**，改名 = 破坏兼容。
 ///
-/// `schedules.failing` 在列表里，但**一条失败任务都没有时它不出现**（见
-/// [`schedules_failing_check`]）：这一条与技能两项同策略，`checks` 里少一行比多一行
-/// 「0 条失败」更有信息量。
-pub const CHECK_IDS: [&str; 14] = [
+/// `schedules.failing` 与 `schedules.empty-streak` 在列表里，但**没有对应任务时它们
+/// 不出现**（见 [`schedules_failing_check`] / [`schedules_empty_streak_check`]）：这两条
+/// 与技能两项同策略，`checks` 里少一行比多一行「0 条」更有信息量。
+pub const CHECK_IDS: [&str; 15] = [
     "data-dir",
     "data.dir-fs",
     "schedules.failing",
@@ -71,6 +72,7 @@ pub const CHECK_IDS: [&str; 14] = [
     "upgrade",
     "sessions.preset-missing",
     "sessions.skill-missing",
+    "schedules.empty-streak",
 ];
 
 /// 实例锁文件名（与 `crates/lumen-server/src/instance.rs` 的 `LOCK_FILE` 同一个）。
@@ -126,15 +128,18 @@ pub const FIX_IDS: [&str; 3] = ["backup-dir", "tmp-cleanup", "prune-stats"];
 ///   `meta.skills` 里删名字、甚至删会话），而会话是用户的内容，删改不可逆。
 /// - `skills.thin-description` 要改的是人写的描述文本、`skills.idle` 要在「删技能」和
 ///   「补说明 + 加白名单」之间选一条，体检更没理由替人编一句话或删一个技能。
+/// - `schedules.empty-streak` 要动的是任务的提示词 / 步数预算，那是用户的意图本身；
+///   `--fix` 替人改提示词只会把「它不产出」变成「它产出了你不想要的东西」。
 ///
-/// 六者都只负责把问题摆出来，怎么修由人决定。
-pub const MANUAL_CHECK_IDS: [&str; 6] = [
+/// 七者都只负责把问题摆出来，怎么修由人决定。
+pub const MANUAL_CHECK_IDS: [&str; 7] = [
     "data.dir-fs",
     "schedules.failing",
     "sessions.preset-missing",
     "sessions.skill-missing",
     "skills.thin-description",
     "skills.idle",
+    "schedules.empty-streak",
 ];
 
 /// 「描述太短」体检项的 id。**按需出现**（技能库为空时不报），所以不在 [`CHECK_IDS`] 里。
@@ -164,7 +169,7 @@ const SESSION_REF_WARN_MAX: usize = 4;
 
 /// `--fix` 报告里那句必须写清的话：修完不重跑检查。
 pub const FIXES_NOTE: &str =
-    "修复在十四项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十四项；schedules.failing 一条失败任务都没有时也不占行），下一轮体检才知道修好没有。";
+    "修复在十五项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十五项；schedules.failing 与 schedules.empty-streak 没有对应任务时也不占行），下一轮体检才知道修好没有。";
 
 /// 检查项的等级。序列化成 `ok` / `warn` / `fail`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -233,7 +238,7 @@ pub struct Summary {
 #[serde(rename_all = "camelCase")]
 pub struct Report {
     /// 固定检查，顺序同 [`CHECK_IDS`]（`schedules.failing` 一条失败任务都没有时不出现，
-    /// 所以行数可能是 13 或 14）。
+    /// `schedules.empty-streak` 同理，所以行数可能是 14 或 15）。
     pub checks: Vec<Check>,
     /// 按等级计数。
     pub summary: Summary,
@@ -363,6 +368,11 @@ async fn run_checks(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -
     // 「0 个失败」干净，也免得人扫过这张表。所以它是先建列表、再插进去。
     if let Some(item) = schedules_failing_check(store).await {
         checks.insert(2, item);
+    }
+    // `schedules.empty-streak` 同理按需出现，但它是**固定项的最后一项**
+    // （`CHECK_IDS` 的第 15 项），所以插在技能两项之前。
+    if let Some(item) = schedules_empty_streak_check(store).await {
+        checks.push(item);
     }
     // 技能两项按需出现（追加在最后）：技能库为空时它们没有诊断意义，连行都不占。
     // 顺序写死成 thin → idle（`checks` 的顺序是对外契约，与 [`MANUAL_CHECK_IDS`] 无关）。
@@ -675,6 +685,117 @@ fn error_head(text: &str) -> String {
         out.push('…');
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// 3b) schedules.empty-streak：连着几轮一条产出都没有的任务
+// ---------------------------------------------------------------------------
+//
+// 与 `schedules.failing` 的分工：那条问「最近一轮是不是挂了」（`last_error`），这条问
+// 「最近几轮有没有真的产出东西」。一个任务可以每轮都"成功结束"却什么都没写出来
+// （模型把步数花在调工具上、或者一直在重试同一个动作），这时 `last_error` 是空的，
+// 只有运行历史里成排的 `empty` 能说明问题。
+//
+// 判据完全在 `Store::empty_streaks` 的一条 SQL 里（窗口 5 轮、至少 3 条、只看 enabled），
+// 这里只负责措辞与分档，不再二次过滤——否则同一条规则会有两份实现。
+
+/// 连续空产出的等级阈值：1~2 个 → `Warn`，3 个及以上 → `Fail`。
+///
+/// 和 [`SCHEDULES_FAILING_WARN_MAX`] 同一条线：一个任务没产出可能是提示词偶尔没写清，
+/// 攒到 3 个说明「每个 tick 都在烧 token，而且永远不会自己好」是常态了。
+const SCHEDULES_EMPTY_STREAK_WARN_MAX: usize = 2;
+
+/// 停因 → `detail` 里的中文短标签。
+///
+/// **只用于措辞**：判定看 `outcome`（见 [`lumen_store::EmptyStreak`]）。老记录没写
+/// `stop_reason`（`None`），照实说「未记录」，不猜。
+fn stop_reason_label(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("text") => "正常收尾",
+        Some("max_steps") => "步数上限",
+        Some("tools") => "调完工具没总结",
+        Some("canceled") => "被取消",
+        Some("error") => "出错",
+        Some("empty") => "什么都没输出",
+        Some(_) => "未知停因",
+        None => "未记录",
+    }
+}
+
+/// `schedules.empty-streak`：最近几轮一条 `ok` 都没有、且仍然启用的定时任务。
+///
+/// 三条取舍与 `schedules.failing` 一致，原因也一致：
+/// - **一条都没有 → 不出现**：没有任务在空转时，多一行「0 个」只是噪音；
+/// - **禁用中的不算**：`Store::empty_streaks` 的 SQL 里就写着 `enabled = 1`；
+/// - **`fixable: false`**（在 [`MANUAL_CHECK_IDS`] 里）：要改的是提示词 / 步数预算，
+///   `--fix` 替人改提示词只会把「它不产出」变成「它产出了你不想要的东西」。
+async fn schedules_empty_streak_check(store: &Store) -> Option<Check> {
+    const ID: &str = "schedules.empty-streak";
+    const TITLE: &str = "定时任务连续空产出";
+    let streaks = match store.empty_streaks().await {
+        Ok(items) => items,
+        Err(err) => return Some(read_fail(ID, TITLE, "定时任务运行历史", &err.to_string())),
+    };
+    if streaks.is_empty() {
+        return None;
+    }
+
+    let facts = json!({
+        "streaks": streaks.len(),
+        "items": streaks
+            .iter()
+            .take(TOP_N)
+            .map(|item| json!({
+                "id": item.schedule_id,
+                "name": item.name,
+                "sessionId": item.session_id,
+                "runs": item.runs,
+                "lastStopReason": item.last_stop_reason,
+                "lastRanAt": item.last_ran_at,
+                "lastError": item.last_error.as_deref().map(error_head),
+            }))
+            .collect::<Vec<_>>(),
+    });
+
+    let listed: Vec<String> = streaks
+        .iter()
+        .take(TOP_N)
+        .map(|item| {
+            format!(
+                "{}（连续 {} 轮无产出 · 停在 {}）",
+                item.name,
+                item.runs,
+                stop_reason_label(item.last_stop_reason.as_deref())
+            )
+        })
+        .collect();
+    let mut detail = format!(
+        "{} 个启用的定时任务最近 5 轮里一条产出都没有（至少 3 轮；每轮都照扣 token，而且不会自己好）：{}",
+        streaks.len(),
+        listed.join("、")
+    );
+    if streaks.len() > TOP_N {
+        // 「等 N 个」里的 N 是总数，不是剩下的条数（与 `schedules.failing` 一致）。
+        detail.push_str(&format!(" 等 {} 个", streaks.len()));
+    }
+
+    let level = if streaks.len() > SCHEDULES_EMPTY_STREAK_WARN_MAX {
+        Level::Fail
+    } else {
+        Level::Warn
+    };
+
+    Some(with_remedy(
+        check(
+            ID,
+            level,
+            TITLE,
+            detail,
+            "停因 `max_steps` → 调大设置的 `max_turn_steps`（或把任务拆小）；`tools` → 在提示词里要求先给结论、再调工具；`error` 不算空产出，那是失败，先按 `schedules.failing` 修。",
+            facts,
+        ),
+        "用 `lumen schedule runs <id>` 看它最近几轮停在哪儿；改完提示词再 `lumen schedule run <id>` 手动排一次。",
+    ))
 }
 
 // ---------------------------------------------------------------------------

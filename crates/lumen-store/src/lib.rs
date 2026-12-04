@@ -91,8 +91,9 @@ pub use presets::{
 };
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use session_schedules::{
-    NewScheduleRun, NewSessionSchedule, ScheduleRun, ScheduleRunOutcome, SessionSchedule,
-    SessionSchedulePatch, SCHEDULE_DUE_LIMIT_MAX, SCHEDULE_EVERY_SECS_MAX, SCHEDULE_EVERY_SECS_MIN,
+    EmptyStreak, NewScheduleRun, NewSessionSchedule, ScheduleRun, ScheduleRunOutcome,
+    SessionSchedule, SessionSchedulePatch, EMPTY_STREAK_MIN_RUNS, EMPTY_STREAK_WINDOW,
+    SCHEDULE_DUE_LIMIT_MAX, SCHEDULE_EVERY_SECS_MAX, SCHEDULE_EVERY_SECS_MIN,
     SCHEDULE_FAILING_LIMIT_MAX, SCHEDULE_NAME_MAX_CHARS, SCHEDULE_PROMPT_MAX_CHARS,
     SCHEDULE_RUNS_LIMIT_MAX, SCHEDULE_RUNS_PER_TASK,
 };

@@ -64,6 +64,18 @@ pub const SCHEDULE_RUNS_PER_TASK: i64 = 50;
 /// 免得两个分页参数的边界各自漂移。
 pub const SCHEDULE_RUNS_LIMIT_MAX: i64 = 200;
 
+/// 「连续空产出」的观察窗口（0.101.0）：只看每个任务最近这么多轮。
+///
+/// 5 和每天的节奏无关，它回答的是「这几天它到底产出了什么」：一次偶发的 `empty`
+/// 不值得报，连着五轮都没一条 `ok` 才说明这个任务**现在**不工作。
+pub const EMPTY_STREAK_WINDOW: i64 = 5;
+
+/// 「连续空产出」的最少样本数（0.101.0）：窗口内至少这么多条记录才判。
+///
+/// 2 条 `empty` 可能只是刚建好的任务头两次没跑出东西；攒到 3 条才说明
+/// 「这不是一次意外，是它一直这样」。
+pub const EMPTY_STREAK_MIN_RUNS: i64 = 3;
+
 /// 所有读取共用的列序，和 [`row_to_session_schedule`] 一一对应。
 const COLUMNS: &str = "id, session_id, name, prompt, every_secs, enabled, \
                        last_run_at, next_run_at, last_error, last_message_id, last_summary, \
@@ -220,6 +232,28 @@ pub struct NewScheduleRun<'a> {
     pub stop_reason: Option<&'a str>,
 }
 
+/// 一个「连续几轮都没产出」的定时任务（0.101.0）。
+///
+/// 判据写在 [`Store::empty_streaks`] 的 SQL 里：最近 [`EMPTY_STREAK_WINDOW`] 轮
+/// **没有任何一条 `outcome = 'ok'`**，且至少有 [`EMPTY_STREAK_MIN_RUNS`] 条记录。
+/// `last_stop_reason` 只解释「为什么会这样」，不参与判定——`stop_reason` 是诊断
+/// 标签（老记录还是 `NULL`），`outcome` 才是「这一轮到底产出没产出」的事实。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmptyStreak {
+    pub schedule_id: String,
+    pub name: String,
+    pub session_id: String,
+    /// 窗口内实际有几条记录（`>= EMPTY_STREAK_MIN_RUNS`）。
+    pub runs: i64,
+    /// 窗口内**最新一条**的停因。`None` 表示老记录没写（或这一路没记录）。
+    pub last_stop_reason: Option<String>,
+    /// 任务行自己的 `last_run_at`。
+    pub last_ran_at: Option<String>,
+    /// 任务行自己的 `last_error`（不是某一轮的错误）。
+    pub last_error: Option<String>,
+}
+
 /// 在定长 RFC3339 上加秒。写 `next_run_at` 的唯一入口。
 fn shift(from: &str, secs: i64) -> Result<String> {
     let base =
@@ -299,6 +333,18 @@ fn row_to_schedule_run(row: &Row<'_>) -> rusqlite::Result<ScheduleRun> {
         error: row.get("error")?,
         steps: row.get("steps")?,
         stop_reason: row.get("stop_reason")?,
+    })
+}
+
+fn row_to_empty_streak(row: &Row<'_>) -> rusqlite::Result<EmptyStreak> {
+    Ok(EmptyStreak {
+        schedule_id: row.get("schedule_id")?,
+        name: row.get("name")?,
+        session_id: row.get("session_id")?,
+        runs: row.get("runs")?,
+        last_stop_reason: row.get("last_stop_reason")?,
+        last_ran_at: row.get("last_ran_at")?,
+        last_error: row.get("last_error")?,
     })
 }
 
@@ -576,6 +622,57 @@ impl Store {
             let rows = stmt
                 .query_map(params![limit], row_to_session_schedule)
                 .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 连续几轮都没产出的任务（0.101.0，体检 `schedules.empty-streak` 的唯一判据）。
+    ///
+    /// 判定在**一条 SQL** 里做完（窗口函数，不按任务逐个查）：
+    ///
+    /// - 只看 `enabled = 1` 的任务：停用的不该刷屏（同 [`Self::failing_session_schedules`]）；
+    /// - 每个任务取最近 [`EMPTY_STREAK_WINDOW`] 条运行记录（`ROW_NUMBER()` 按
+    ///   `ran_at DESC, id DESC` 排，与 [`Self::list_schedule_runs`] 同序）；
+    /// - 这些记录里 `outcome = 'ok'` 的条数**为 0**，且总条数 `>= EMPTY_STREAK_MIN_RUNS`；
+    /// - 按 `runs DESC, name ASC` 排序（轮数多的先报，同轮数按名字稳定）。
+    ///
+    /// **为什么用 `outcome` 而不是 `stop_reason` 判**：`outcome` 是「这一轮有没有
+    /// 产出」的持久事实（`ok` / `empty` / `failed`，写侧有 CHECK），每一行都有值；
+    /// `stop_reason` 只是解释成因的诊断标签，0.99.0 写下的老行是 `NULL`，而且
+    /// `text` / `tools` / `max_steps` / `canceled` / `error` 各自语义完全不同。
+    /// 拿标签当判据会把「老记录」误判成「没产出」，也会把 `error`（失败，不是空产出）
+    /// 和 `tools`（空产出的一种成因）混成一件事。
+    pub async fn empty_streaks(&self) -> Result<Vec<EmptyStreak>> {
+        let sql = format!(
+            "WITH recent AS (\
+               SELECT r.schedule_id AS schedule_id, r.outcome AS outcome, \
+                      ROW_NUMBER() OVER (PARTITION BY r.schedule_id \
+                                         ORDER BY r.ran_at DESC, r.id DESC) AS rn \
+               FROM session_schedule_runs r \
+               JOIN session_schedules s ON s.id = r.schedule_id \
+               WHERE s.enabled = 1\
+             ) \
+             SELECT s.id AS schedule_id, s.name AS name, s.session_id AS session_id, \
+                    COUNT(*) AS runs, \
+                    (SELECT r2.stop_reason FROM session_schedule_runs r2 \
+                      WHERE r2.schedule_id = s.id \
+                      ORDER BY r2.ran_at DESC, r2.id DESC LIMIT 1) AS last_stop_reason, \
+                    s.last_run_at AS last_ran_at, s.last_error AS last_error \
+             FROM recent JOIN session_schedules s ON s.id = recent.schedule_id \
+             WHERE recent.rn <= {EMPTY_STREAK_WINDOW} \
+             GROUP BY s.id \
+             HAVING SUM(CASE WHEN recent.outcome = 'ok' THEN 1 ELSE 0 END) = 0 \
+                AND COUNT(*) >= {EMPTY_STREAK_MIN_RUNS} \
+             ORDER BY runs DESC, s.name ASC"
+        );
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let rows = stmt.query_map([], row_to_empty_streak).map_err(db_err)?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row.map_err(db_err)?);

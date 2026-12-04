@@ -24,7 +24,9 @@ use lumen_core::config::AppConfig;
 use lumen_core::ids;
 use lumen_core::models::{AgentPreset, Session};
 use lumen_mcp::McpManager;
-use lumen_store::{DailyStats, NewSessionSchedule, SessionSchedulePatch, Store};
+use lumen_store::{
+    DailyStats, NewScheduleRun, NewSessionSchedule, ScheduleRunOutcome, SessionSchedulePatch, Store,
+};
 use lumen_tools::ToolRegistry;
 
 const TOKEN: &str = "doctor-fixture";
@@ -104,12 +106,13 @@ fn check<'a>(body: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("checks 里没有 `{id}`：{}", body["checks"]))
 }
 
-/// 夹具里没有定时任务时 `schedules.failing` 整行不出现：固定检查剩 [`CHECK_IDS`] 去掉它。
+/// 夹具里没有定时任务时 `schedules.failing` 与 `schedules.empty-streak` 整行不出现：
+/// 固定检查剩 [`CHECK_IDS`] 去掉这两条。
 fn fixed_ids_without_schedules() -> Vec<&'static str> {
     CHECK_IDS
         .iter()
         .copied()
-        .filter(|id| *id != "schedules.failing")
+        .filter(|id| *id != "schedules.failing" && *id != "schedules.empty-streak")
         .collect()
 }
 
@@ -165,7 +168,7 @@ async fn default_instance_has_no_fail() {
     assert_eq!(
         ids,
         fixed_ids_without_schedules(),
-        "没有定时任务时固定检查是 13 项：schedules.failing 不出现"
+        "没有定时任务时固定检查是 13 项：schedules.failing 与 schedules.empty-streak 都不出现"
     );
 
     for item in body["checks"].as_array().unwrap() {
@@ -316,8 +319,8 @@ async fn json_shape_is_stable() {
     let checks = body["checks"].as_array().unwrap();
     assert_eq!(
         checks.len(),
-        CHECK_IDS.len() - 1,
-        "夹具里没有定时任务：schedules.failing 不出现，所以是 13 行"
+        CHECK_IDS.len() - 2,
+        "夹具里没有定时任务：schedules.failing 与 schedules.empty-streak 都不出现，所以是 13 行"
     );
     for item in checks {
         for key in ["id", "level", "title", "detail", "hint", "facts"] {
@@ -783,8 +786,8 @@ async fn only_broken_reference_checks_show_up_with_a_remedy() {
     let checks = body["checks"].as_array().unwrap();
     assert_eq!(
         checks.len(),
-        CHECK_IDS.len() - 1,
-        "夹具里没有定时任务：schedules.failing 不出现，所以是 13 行"
+        CHECK_IDS.len() - 2,
+        "夹具里没有定时任务：schedules.failing 与 schedules.empty-streak 都不出现，所以是 13 行"
     );
     for item in checks {
         let id = item["id"].as_str().unwrap();
@@ -1340,7 +1343,11 @@ async fn one_failing_schedule_is_a_warn_that_names_it() {
     assert_eq!(ids[1], "data.dir-fs", "{ids:?}");
     assert_eq!(ids[2], "schedules.failing", "{ids:?}");
     assert_eq!(ids[3], "instance-lock", "{ids:?}");
-    assert_eq!(ids.len(), CHECK_IDS.len(), "14 项全在：{ids:?}");
+    assert_eq!(
+        ids.len(),
+        CHECK_IDS.len() - 1,
+        "15 项定义里只有 schedules.empty-streak 不占行：{ids:?}"
+    );
 
     assert_eq!(item["fixable"], false, "打不开的任务要人修：{item}");
     let remedy = item["remedy"].as_str().unwrap_or_default();
@@ -1449,4 +1456,156 @@ async fn disabled_failing_schedules_leave_the_check_out() {
         .unwrap();
     let body = get(&app, "/api/doctor").await;
     assert_eq!(check(&body, "schedules.failing")["level"], "warn");
+}
+
+// ---------------------------------------------------------------------------
+// `schedules.empty-streak`：连着几轮都没产出，体检要一眼看见
+// ---------------------------------------------------------------------------
+
+/// 造一条「连续空产出」的任务：`rounds` 条 `outcome = 'empty'` 的运行记录。
+///
+/// 时间戳递增，`stop_reason` 默认 `tools`（最典型的空产出：一直在调工具，没总结）。
+async fn empty_streak_schedule(
+    store: &Store,
+    session: &str,
+    name: &str,
+    rounds: usize,
+    stop_reason: &str,
+) -> String {
+    let schedule = store
+        .create_session_schedule(new_schedule(session, name))
+        .await
+        .expect("create schedule");
+    for index in 0..rounds {
+        let ran_at = format!("2026-01-01T00:{:02}:00.000Z", index + 1);
+        store
+            .record_schedule_run(NewScheduleRun {
+                schedule_id: &schedule.id,
+                ran_at: &ran_at,
+                outcome: ScheduleRunOutcome::Empty,
+                message_id: None,
+                error: None,
+                steps: 4,
+                stop_reason: Some(stop_reason),
+            })
+            .await
+            .expect("record empty run");
+    }
+    schedule.id
+}
+
+/// 样本不够时整行不出现：2 条 `empty` 可能只是刚建好的任务还没跑出东西，
+/// 不值得占一行（判据在 store，`EMPTY_STREAK_MIN_RUNS = 3`）。
+#[tokio::test]
+async fn too_few_empty_rounds_leave_the_check_out() {
+    let (_dir, app, store) = fixture().await;
+    let session = store
+        .create_session(Session::new("刚建好"))
+        .await
+        .unwrap()
+        .id;
+    empty_streak_schedule(&store, &session, "还没跑够", 2, "tools").await;
+
+    let body = get(&app, "/api/doctor").await;
+    let ids: Vec<&str> = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        !ids.contains(&"schedules.empty-streak"),
+        "2 条空产出样本不够，不算连续空产出：{ids:?}"
+    );
+    assert_eq!(ids, fixed_ids_without_schedules(), "{ids:?}");
+}
+
+/// 一个任务连续 3 轮没产出 → `warn`，`detail` 点名 + 轮数 + 停因标签，
+/// `fixable: false` 且 `remedy` 指向 `lumen schedule runs <id>`。
+#[tokio::test]
+async fn one_empty_streak_is_a_warn_that_names_it() {
+    let (_dir, app, store) = fixture().await;
+    let session = store.create_session(Session::new("空转")).await.unwrap().id;
+    empty_streak_schedule(&store, &session, "只调工具不总结", 3, "tools").await;
+
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "schedules.empty-streak");
+    assert_eq!(item["level"], "warn", "一个任务只 warn：{item}");
+    assert_eq!(item["title"], "定时任务连续空产出");
+    assert_eq!(item["facts"]["streaks"], 1, "{item}");
+    assert_eq!(item["facts"]["items"][0]["name"], "只调工具不总结");
+    assert_eq!(item["facts"]["items"][0]["sessionId"], session.as_str());
+    assert_eq!(item["facts"]["items"][0]["runs"], 3, "{item}");
+    assert_eq!(
+        item["facts"]["items"][0]["lastStopReason"], "tools",
+        "{item}"
+    );
+
+    let detail = item["detail"].as_str().unwrap();
+    assert!(detail.contains("只调工具不总结"), "detail 要点名：{detail}");
+    assert!(
+        detail.contains("连续 3 轮无产出"),
+        "detail 要写清几轮：{detail}"
+    );
+    assert!(
+        detail.contains("调完工具没总结"),
+        "停因要翻成中文短标签：{detail}"
+    );
+    assert!(!detail.contains("等 1 个"), "只有一条不补尾巴：{detail}");
+
+    // 位置：固定项的最后一项（`CHECK_IDS` 的第 15 项），技能两项在它后面。
+    let ids: Vec<&str> = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids.last().copied(),
+        Some("schedules.empty-streak"),
+        "{ids:?}"
+    );
+    assert_eq!(ids.len(), CHECK_IDS.len() - 1, "{ids:?}");
+
+    assert_eq!(item["fixable"], false, "改提示词是人的事：{item}");
+    let remedy = item["remedy"].as_str().unwrap_or_default();
+    assert!(remedy.contains("lumen schedule runs <id>"), "{remedy}");
+    let hint = item["hint"].as_str().unwrap();
+    for needle in [
+        "max_steps",
+        "max_turn_steps",
+        "tools",
+        "error",
+        "schedules.failing",
+    ] {
+        assert!(hint.contains(needle), "hint 缺 `{needle}`：{hint}");
+    }
+}
+
+/// 三条及以上 → `fail`：每个都在烧 token 而且永远不会自己好。
+#[tokio::test]
+async fn three_empty_streaks_are_a_fail() {
+    let (_dir, app, store) = fixture().await;
+    let session = store
+        .create_session(Session::new("集体空转"))
+        .await
+        .unwrap()
+        .id;
+    for name in ["晨报", "晚报", "周报"] {
+        empty_streak_schedule(&store, &session, name, 3, "max_steps").await;
+    }
+
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "schedules.empty-streak");
+    assert_eq!(item["level"], "fail", "3 个就该当坏消息：{item}");
+    assert_eq!(item["facts"]["streaks"], 3, "{item}");
+    let detail = item["detail"].as_str().unwrap();
+    for name in ["晨报", "晚报", "周报"] {
+        assert!(detail.contains(name), "detail 要列全 3 个：{detail}");
+    }
+    assert!(!detail.contains("等 3 个"), "刚好 3 个不补尾巴：{detail}");
+    assert!(
+        detail.contains("步数上限"),
+        "max_steps 要翻成「步数上限」：{detail}"
+    );
 }

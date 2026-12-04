@@ -286,7 +286,7 @@ pub fn routes() -> Vec<Route> {
             "GET",
             "/api/doctor",
             "meta",
-            "体检：十项检查（数据目录/实例锁/数据库/插件/授权/提供商/出网/磁盘/备份/自动升级），每项带 hint",
+            "体检：十五项固定检查（数据目录/实例锁/数据库/插件/授权/提供商/出网/磁盘/备份/自动升级/会话引用/定时任务），每项带 hint；schedules.failing 与 schedules.empty-streak 没有对应任务时不占行",
             false,
         ),
         ("GET", "/api/openapi.json", "meta", "路由表", false),
