@@ -3324,6 +3324,13 @@ print("%s:%s:%s:%s" % (
   "1:ok:True:True" \
   "GET /session-schedules/{id}/runs：一条 outcome=ok，messageId 就是任务行上的 lastMessageId，不带 error"
 
+# 0.100.0（迁移 v22）：一行还带「跑了几步」与「停在哪」。正常一轮至少一步、
+# 有话说（stopReason=text）——否则 v22 的两列只是白加。
+check "$(printf '%s' "$HIST_RUNS" | json 'str(d["items"][0]["steps"] >= 1)')" \
+  "True" "运行历史第一条 steps >= 1（步数真的落库）"
+check "$(printf '%s' "$HIST_RUNS" | json 'str(d["items"][0]["stopReason"] == "text")')" \
+  "True" "运行历史第一条 stopReason=text（正常一轮有话说）"
+
 # 同一段提示词再跑一轮：历史是追加，不是覆盖。
 python3 - "$DATA_DIR" "$HIST_ID" <<'HISTDUE2'
 import sqlite3, sys

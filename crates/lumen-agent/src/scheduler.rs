@@ -15,7 +15,8 @@
 //!   `last_message_id` / `last_summary`（这一轮到底说了什么），失败只写 `last_error`
 //!   并保留上一次的产出。
 //! - **每轮一条历史**。收尾时按真实结局写一行 `schedule_runs`：`ok` / `empty` /
-//!   `failed`。先写历史、再写聚合结果；写历史失败只 `warn!`，绝不影响这一轮本身。
+//!   `failed`，连同这一轮的 `steps` 与 `stop_reason`（跑了几步、停在哪，见
+//!   [`stop_reason`]）。先写历史、再写聚合结果；写历史失败只 `warn!`，绝不影响这一轮本身。
 //!
 //! 先跑后记的代价写清楚：进程若在回合中途被杀，这一条仍是「到期」状态，下一 tick
 //! （15 秒后）会立刻重跑一次——用户会看到同一个提示词进了两次对话。反过来「先标记
@@ -163,7 +164,7 @@ async fn mark_schedule_meta(
 /// 所以最长是 201 个字符。
 const SUMMARY_MAX_CHARS: usize = 200;
 
-/// 抽干事件流时顺带记下的东西：本轮的用户消息、产出消息、产出文本。
+/// 抽干事件流时顺带记下的东西：本轮的用户消息、产出消息、产出文本、调了几次工具。
 #[derive(Debug, Default)]
 struct TurnCapture {
     /// `TurnStarted.user_message` 的 id：用来补 `meta.scheduleId`。
@@ -172,6 +173,12 @@ struct TurnCapture {
     assistant_message_id: Option<String>,
     /// 最后那条助手消息的文本，按 `TextDelta` 顺序拼起来。
     assistant_text: String,
+    /// 这一轮真的执行了几次工具（数 `ToolStarted`，不数 `ToolCallDelta`）。
+    ///
+    /// 为什么不用 `ToolCallDelta`：那是流式参数碎片，**一次**调用会来几十条（每个分片一条），
+    /// 累加出来的是 token 数而不是调用次数。`ToolStarted` 是「参数收齐、开始执行」那一刻，
+    /// 一次调用一条，与 [`ChatEvent::ToolFinished`] 一一对应。
+    tool_calls: usize,
 }
 
 impl TurnCapture {
@@ -273,10 +280,79 @@ async fn drain_turn(mut rx: mpsc::Receiver<ChatEvent>) -> TurnCapture {
                 }
                 capture.assistant_message_id = Some(message_id);
             }
+            // 工具真的开始执行了才算一次调用。碎片（`ToolCallDelta`）不数，见字段注释。
+            ChatEvent::ToolStarted { .. } => capture.tool_calls += 1,
             _ => {}
         }
     }
     capture
+}
+
+/// 「撞上限」判定的步数尺子。
+///
+/// 与 `turn.rs` 的 `MAX_STEPS_CAP` 同一个形状（`clamp(1, N)`）：写坏的配置不能让每一轮都
+/// 被判成 `max_steps`，0 也不行（那样任何一轮都算撞上限）。
+const STOP_MAX_STEPS_CAP: usize = 32;
+
+/// 读设置失败时的步数上限兜底值（与 `AppSettings::default()` 的 12 不同：这里只是
+/// 「不知道上限时按一个保守的小值遮一下」，见 [`capture_max_steps`] 的注释）。
+const FALLBACK_MAX_STEPS: usize = 8;
+
+/// 本轮的 `max_turn_steps`，clamp 到 `1..=STOP_MAX_STEPS_CAP`。
+///
+/// **读设置失败按 [`FALLBACK_MAX_STEPS`] 兜底、绝不向上返回错误**：停因是旁证，读一次
+/// 设置失败不该把一轮成功的回合变成失败（那会让 `runs` 记成 `failed`、`last_error` 被写上，
+/// 用户在界面上看到的是「模型挂了」，而真相只是这一次读库抖动）。
+async fn capture_max_steps<H: ScheduleHost + ?Sized>(state: &Arc<H>, schedule_id: &str) -> usize {
+    match state.store().app_settings().await {
+        Ok(settings) => (settings.max_turn_steps as usize).clamp(1, STOP_MAX_STEPS_CAP),
+        Err(err) => {
+            tracing::warn!(
+                schedule = %schedule_id,
+                error = %err,
+                max_steps = FALLBACK_MAX_STEPS,
+                "读取设置失败，步数上限按兜底值判定停因"
+            );
+            FALLBACK_MAX_STEPS
+        }
+    }
+}
+
+/// 这一轮到底为什么停下——写进 `schedule_runs.stop_reason`，也是「下一轮该改什么」的线索。
+///
+/// 六种取值，判据按顺序短路（顺序即优先级，与 `run_one` 里的注释一一对应）：
+///
+/// - `error`：回合失败（`run_turn` 返回 `Err`）。此时 `steps` 一定是 0，错误串另存一列；
+/// - `canceled`：被 `/cancel` 停掉（或登记回合时拿到的取消标志被置位）；
+/// - `text`：说完了话——有非空白的 assistant 文本。最常见的一种；
+/// - `max_steps`：`steps >= max_steps`，撞了步数上限就停了。**这一轮没有文本**也照样
+///   说明「模型一直在调工具、把预算烧完了」，下一轮该调 `max_turn_steps` 或收紧提示词；
+/// - `tools`：调过工具（`tool_calls > 0`）但没留下文本——只调工具就停了；
+/// - `empty`：什么都没发生（一步就跑完、没调工具、也没文本）。
+///
+/// 写成纯函数是为了能在 `#[cfg(test)]` 里把六条分支直接钉住：`run_one` 里那六个条件的
+/// 组合要真造出来得跑六个真实回合，而这里的判据本身与「回合」无关，只与几个计数有关。
+fn stop_reason(
+    result_ok: bool,
+    canceled: bool,
+    has_text: bool,
+    tool_calls: usize,
+    steps: usize,
+    max_steps: usize,
+) -> &'static str {
+    if !result_ok {
+        "error"
+    } else if canceled {
+        "canceled"
+    } else if has_text {
+        "text"
+    } else if steps >= max_steps {
+        "max_steps"
+    } else if tool_calls > 0 {
+        "tools"
+    } else {
+        "empty"
+    }
 }
 
 /// 跑一轮 tick：取到期任务、逐个执行，返回**成功**条数。
@@ -378,6 +454,10 @@ pub async fn run_one<H: ScheduleHost + ?Sized>(
                     outcome: ScheduleRunOutcome::Failed,
                     message_id: None,
                     error: Some(reason),
+                    // 一轮都没开始跑：0 步，停因就是「失败」。这一条不能省——它和正常收尾
+                    // 写的是同一张表，缺列会让人以为「这一轮没记步数」而不是「它没跑」。
+                    steps: 0,
+                    stop_reason: Some("error"),
                 })
                 .await
             {
@@ -465,6 +545,31 @@ pub async fn run_one<H: ScheduleHost + ?Sized>(
         _ => None,
     };
     let history_error = error_text.as_deref().map(truncate_error);
+
+    // 「跑了几步、停在哪」。步数只认 `TurnOutcome.steps`：失败的一轮是 0 步，**不要**
+    // 拿 `tool_calls + 1` 之类去猜——工具循环的「一步」是「一次模型往返」，与调了几次
+    // 工具不是一回事（一步里可以并行好几个工具，也可以一个都不调）。
+    let steps = result.as_ref().map(|o| o.steps).unwrap_or(0) as i64;
+    let canceled = result.as_ref().is_ok_and(|o| o.canceled);
+    let max_steps = capture_max_steps(state, &schedule.id).await;
+    let stop_reason = stop_reason(
+        result.is_ok(),
+        canceled,
+        capture.has_text(),
+        capture.tool_calls,
+        steps as usize,
+        max_steps,
+    );
+    if stop_reason == "max_steps" {
+        // 撞上限是「这一轮没说完」，不是「这一轮坏了」：留一行日志，方便对着步数上限排障。
+        tracing::info!(
+            schedule = %schedule.id,
+            steps = steps,
+            max_steps = max_steps,
+            "定时任务撞到步数上限，本轮没有产出文本"
+        );
+    }
+
     // 写历史**不能影响主流程**：历史是旁证，回合本身的结果才是这一轮的成败。这里
     // 无论 `record_schedule_run` 出什么问题都只 `warn!`，绝不把「记录失败」上升成
     // 「任务失败」——否则一次库抖动就会让用户以为提示词挂了。
@@ -476,6 +581,8 @@ pub async fn run_one<H: ScheduleHost + ?Sized>(
             outcome,
             message_id: history_message_id,
             error: history_error.as_deref(),
+            steps,
+            stop_reason: Some(stop_reason),
         })
         .await
     {
@@ -555,4 +662,43 @@ where
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stop_reason;
+
+    /// 默认这套参数：跑成功、没取消、有文本、调过一次工具、走了两步、上限 8。
+    /// 六个用例各自只改一处，这样「判据顺序」本身也被钉住了。
+    const MAX: usize = 8;
+
+    #[test]
+    fn failed_turn_is_error() {
+        // 失败压过其他一切：即使有文本、有工具调用，停因也只能是 error。
+        assert_eq!(stop_reason(false, false, true, 3, 5, MAX), "error");
+        assert_eq!(stop_reason(false, true, false, 0, 0, MAX), "error");
+    }
+
+    #[test]
+    fn canceled_turn_is_canceled() {
+        // 取消优先于「有文本」：被 /cancel 停掉的一轮可能已经吐了半段话。
+        assert_eq!(stop_reason(true, true, true, 1, 2, MAX), "canceled");
+        assert_eq!(stop_reason(true, true, false, 0, 1, MAX), "canceled");
+    }
+
+    #[test]
+    fn text_wins_over_steps_and_tools() {
+        // 说了话就是 text——哪怕同时撞了上限、调过工具。
+        assert_eq!(stop_reason(true, false, true, 2, MAX, MAX), "text");
+    }
+
+    #[test]
+    fn no_text_falls_back_to_max_steps_tools_empty() {
+        // 没文本：撞上限 > 调过工具 > 什么都没发生。
+        assert_eq!(stop_reason(true, false, false, 1, MAX, MAX), "max_steps");
+        assert_eq!(stop_reason(true, false, false, 1, 3, MAX), "tools");
+        assert_eq!(stop_reason(true, false, false, 0, 1, MAX), "empty");
+        // 边界：`steps == max_steps` 就算撞上限（`>=`，不是 `>`）。
+        assert_eq!(stop_reason(true, false, false, 0, MAX, MAX), "max_steps");
+    }
 }

@@ -619,3 +619,83 @@ async fn history_does_not_break_the_turn() {
     );
     assert_eq!(schedule.last_error, None);
 }
+
+/// 0.100.0：历史除了结局，还要记「跑了几步、停在哪」。
+///
+/// Mock 回合是一问一答：模型回一段文本就收尾，所以 `steps >= 1`（至少一次模型往返）、
+/// 停因是 `text`。这与 `failed_run_records_error_stop_reason` 的 `0 / error` 正好成对。
+#[tokio::test]
+async fn run_history_records_steps_and_stop_reason() {
+    let (host, session) = host("历史：记步数与停因").await;
+    let id = add_schedule(&host, &session, "记下跑了几步").await;
+    host.store
+        .mark_session_schedule_due(&id)
+        .await
+        .expect("拉到到期");
+
+    assert_eq!(scheduler::run_due(&host).await, 1, "应当跑成功一轮");
+
+    let runs = host
+        .store
+        .list_schedule_runs(&id, 10)
+        .await
+        .expect("运行历史");
+    assert_eq!(runs.len(), 1, "跑一轮只该有一条历史：{runs:#?}");
+    let run = &runs[0];
+    assert_eq!(run.outcome, ScheduleRunOutcome::Ok);
+    assert!(
+        run.steps >= 1,
+        "成功一轮至少走一步（一次模型往返），实际 {} 步",
+        run.steps
+    );
+    assert_eq!(
+        run.stop_reason.as_deref(),
+        Some("text"),
+        "有问有答的一轮，停因是 text"
+    );
+}
+
+/// 失败的一轮没有「步」可言：`steps == 0`、停因是 `error`，而不是从工具调用数猜出来的值。
+#[tokio::test]
+async fn failed_run_records_error_stop_reason() {
+    let (host, session) = host("历史：失败一轮的停因").await;
+    // 必然连不上的本地端口：整轮在第一次往返就失败，一步都没走完。
+    host.store
+        .upsert_provider(provider(
+            "prov_dead",
+            "连不上的提供商",
+            ProviderKind::OpenAi,
+            "http://127.0.0.1:1/v1",
+        ))
+        .await
+        .expect("provider");
+    let mut broken = host.store.get_session(&session.id).await.expect("会话");
+    broken.provider_id = Some("prov_dead".into());
+    host.store.update_session(broken).await.expect("改会话");
+
+    let id = add_schedule(&host, &session, "注定失败的那一轮").await;
+    host.store
+        .mark_session_schedule_due(&id)
+        .await
+        .expect("拉到到期");
+
+    assert_eq!(scheduler::run_due(&host).await, 0, "回合失败不算成功执行");
+
+    let runs = host
+        .store
+        .list_schedule_runs(&id, 10)
+        .await
+        .expect("运行历史");
+    assert_eq!(runs.len(), 1, "失败也要留一条历史：{runs:#?}");
+    let run = &runs[0];
+    assert_eq!(run.outcome, ScheduleRunOutcome::Failed);
+    assert_eq!(
+        run.steps, 0,
+        "失败的一轮是 0 步，不要拿 tool_calls + 1 去猜"
+    );
+    assert_eq!(
+        run.stop_reason.as_deref(),
+        Some("error"),
+        "停因与结局同源：回合失败 → error"
+    );
+}
