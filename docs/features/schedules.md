@@ -615,3 +615,95 @@ assistant 消息；失败那条的 `error` 特意写长，用来演示两行截�
 - `count > items.length` 的补白用一次性夹具验过：把演示历史临时撑到 12 轮，按钮显示
   「运行历史 12」、列表只画 10 条、尾行是 `另有 2 轮更早的记录（最多显示 10 条）`
   （截图 `/tmp/lumen-e2e/sched-runs-more.png`，夹具随后已撤掉）。
+
+### 步数与停因
+
+0.100.0 起，每一轮历史除了「结局」（`ok` / `empty` / `failed`），还记两列：`steps`（这一轮
+跑了几步）与 `stopReason`（停在哪）。结局回答「成没成」，这两列回答「为什么只到这儿」——
+同样一条 `empty`，撞步数上限和一步就跑完（什么都没干）要改的东西完全不同：前者该调
+`max_turn_steps` 或收紧提示词，后者该看这条任务到底还有没有意义。
+
+**`steps` 是 `TurnOutcome.steps`，一次模型往返算一步。** 失败的一轮记 `0`（一步都没走完），
+不用「工具调用次数 + 1」去猜：一步里可以并行好几个工具，也可以一个都不调，两者不是一回事。
+
+**`stopReason` 六种取值**（判据是 `stop_reason()`，按这个顺序短路，先命中的赢）：
+
+- `error`：回合失败（`run_turn` 返回错误）。错误串另存 `error` 一列，`steps` 恒为 0。
+- `canceled`：被 `/cancel` 停掉。可能已经吐出半段话，但这一轮不算说完。
+- `text`：有非空白的 assistant 文本——最常见的一种，正常的「说完了」。
+- `max_steps`：`steps >= max_turn_steps`（读设置失败时按 8 兜底，clamp 到 1–32）。
+  撞上限、这一轮没有文本：模型一直在调工具把预算烧完了。
+- `tools`：调过工具但没留下文本——只调工具就停了（模型以为还有下一步，其实没了）。
+- `empty`：一步跑完、没调工具、也没文本——什么都没发生。
+
+**工具次数数的是 `ToolStarted`，不是 `ToolCallDelta`。** `ToolCallDelta` 是流式参数碎片，
+**一次**调用会来几十条（一个分片一条），累加出来的是 token 数而不是调用次数；
+`ToolStarted` 是「参数收齐、开始执行」那一刻，一次调用一条，与 `ToolFinished` 一一对应。
+`tools` 这一档正是靠它判定的，数错了就会把「一步、没调工具」误报成「调了一堆工具」。
+
+读取方式：`GET /api/session-schedules/{id}/runs` 的每一项带 `steps`（整数）与 `stopReason`
+（字符串，老记录可能为 `null`——0.99.0 写下的行没有这两列的值）。
+
+## 页面上怎么读步数与停因
+
+运行历史的每一行在结局 chip 后面多一段 `.schedule-run-shape`：`N 步 · <停因>`。
+位置是「先看结局，再看形状」——`成功` 只说明这轮没失败，`3 步 · 正常回答` 才说明它是怎么成的。
+
+**六种停因的界面文案写在一张表里**：`web/src/pages/schedules/SchedulesPage.tsx` 的
+`STOP_REASON_TEXT`（`Record<ScheduleStopReason, string>`）。JSX 只查表，不在行里写三元表达式；
+以后后端加一种停因，改类型和这张表就够。
+
+| `stopReason` | 行上显示 |
+| --- | --- |
+| `text` | `N 步 · 正常回答` |
+| `tools` | `N 步 · 只调了工具` |
+| `max_steps` | `N 步 · 撞到步数上限` |
+| `empty` | `N 步 · 没产出` |
+| `canceled` | `N 步 · 被取消` |
+| `error` | `N 步 · 出错` |
+
+**`null` / 未知停因只显示 `N 步`。** 老记录（0.99.0 写下的行）没有 `stopReason`，也没有
+`steps` 的语义保证；界面不补「未知」占位。`0 步` 本身是信息（失败的一轮一步都没走完），
+拿「未知」盖掉等于把能用的信息换成噪音。
+
+**`max_steps` 多一句 `title`**：悬停提示「步数用完前没给出回答：把 max_turn_steps 调高，
+或让提示词更明确地要求先总结」。它是唯一一个「不是失败、但需要人动手改配置」的停因。
+
+样式：小号、次要色（`--muted`）、`white-space: nowrap`；窄屏（≤760px）允许换行，
+宁可行内折一行也不把展开区顶宽。`max_steps` 走琥珀色 `var(--warn, #d08a3a)`
+（`data-run-shape="max_steps"`），和 `failed` 的红分开——红色是「坏了」，琥珀是「该调参数了」。
+
+**演示数据**（`?demo=1`）：`sched_demo_digest` 的 6 轮带上步数与停因——最新两条 `ok` 是
+`2 步 / 3 步 · 正常回答`，`empty` 是 `1 步 · 只调了工具`，`failed` 是 `0 步 · 出错`；
+`sched_demo_interview` 额外给 1 轮 `8 步 · 撞到步数上限`（`empty` 结局 + 完整 `title`），
+让六种取值里最需要解释的那个在演示里也看得到。`sched_demo_weekly` 仍是空历史。
+
+**e2e**（`--only schedules,schedules-narrow`）：`schedules` 组新增 4 条——第一条 `ok` 带
+「步 · 」与「正常回答」、`empty` 行写「只调了工具」、`failed` 行写「出错」、访谈任务展开后
+含「撞到步数上限」且 `title` 非空；`schedules-narrow` 组新增 1 条——390 宽下每条元信息都在
+视口内（`scrollWidth <= innerWidth + 2`）。
+
+## 步数与停因（0.100.0）
+
+迁移 v22 给 `session_schedule_runs` 补了两列：`steps INTEGER NOT NULL DEFAULT 0` 与
+`stop_reason TEXT`（可空）。前者是这一轮执行了多少步（`i64`，和 SQLite `INTEGER` 同宽；
+agent 侧的 `TurnOutcome.steps` 是 `usize`，由调用方在写库前转换），后者是「为什么停下」的
+标签：`text` / `tools` / `max_steps` / `empty` / `canceled` / `error`。
+
+### 为什么记步数与停因
+
+`empty` 只有结局，说不清成因。同样是一条 `empty`：
+
+- 模型只调了工具就停（`stopReason: "tools"`）→ 提示词该要求它说人话；
+- 撞上步数上限（`stopReason: "max_steps"`）→ 该调大上限或把任务拆小；
+- 被取消（`stopReason: "canceled"`）→ 什么都不用修。
+
+三者的修法完全不同，而 `outcome` 一个字都一样。没有 `stop_reason` 时，用户看到「空产出」
+只能猜；有了它，`runs` 列表里一眼就能分出「该改提示词」和「不是任务的问题」。`steps`
+是同一类证据：它把「跑了两步就停」和「跑了四十步才停」分开——前者像提示词没说完，后者
+像上限卡住了。
+
+**为什么不给 `stop_reason` 加 CHECK。** 它是诊断标签，不是状态机。在库里写死枚举有两个
+代价：将来多一个取值就要一次迁移（而读取语义一点没变，纯粹是标签变多）；CHECK 还会逼着
+store 认识 agent 的语义——「`tools` 算不算异常」是调度器的判断，不是数据库的判断。写入侧
+保证取值集合，store 只负责存，旧行与老调用方留 `NULL`（读成「没记录」）。

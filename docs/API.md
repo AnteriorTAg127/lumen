@@ -4390,7 +4390,8 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 
 0.99.0（迁移 v21）给每个任务留一份「最近 N 轮」的记录：新表 `session_schedule_runs`，
 **一行一轮**。`runs` 计数与 `lastSummary` / `lastError` 都是单值，翻不回「上一轮」——
-「最近 30 轮里几次空产出」这类问题只有逐轮行答得出来。
+「最近 30 轮里几次空产出」这类问题只有逐轮行答得出来。0.100.0（迁移 v22）又给每行补了
+`steps` / `stopReason`：光有 `outcome` 说不清一个 `empty` 是怎么来的。
 
 ```sql
 CREATE TABLE IF NOT EXISTS session_schedule_runs (
@@ -4404,6 +4405,17 @@ CREATE TABLE IF NOT EXISTS session_schedule_runs (
 CREATE INDEX IF NOT EXISTS idx_session_schedule_runs_by_schedule
   ON session_schedule_runs (schedule_id, ran_at DESC);
 ```
+
+0.100.0（迁移 v22）再加两列，记录「跑了几步」与「停在哪」：
+
+```sql
+ALTER TABLE session_schedule_runs ADD COLUMN steps INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session_schedule_runs ADD COLUMN stop_reason TEXT;
+```
+
+`steps` 是 `i64`（SQLite `INTEGER`），旧行默认 0 表示「升级前没记录」。
+`stop_reason` **没有 CHECK 约束**：它是诊断标签，不是状态机；写入侧（调度器）保证取值
+集合 `text | tools | max_steps | empty | canceled | error`，将来多一个标签不需要迁移。
 
 **没有外键**：任务删掉之后历史多留一会儿更好排障，清理由 `DELETE
 /api/session-schedules/{id}` 顺手做（同一个事务里先删任务行、再删它的历史）。
@@ -4436,6 +4448,22 @@ DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN
 | `outcome` | string | `ok` \| `empty` \| `failed`（小写字面量，库里有 CHECK 兜着） |
 | `messageId` | string \| null | 这一轮产出的 assistant 消息 id；`empty` / `failed` 是 null |
 | `error` | string \| null | 这一轮的报错摘要；`ok` / `empty` 是 null |
+| `steps` | number | 这一轮执行了多少步（0.100.0）。旧库升级来的行是 `0`，表示没记录 |
+| `stopReason` | string \| null | 这一轮为什么停下（0.100.0）；旧行 / 老调用方是 `null` |
+
+`stopReason` 的取值（由调度器写，库列不校验）：
+
+| 值 | 含义 | 通常对应的 `outcome` |
+| --- | --- | --- |
+| `text` | 正常说完，有可展示的文本 | `ok` |
+| `tools` | 只调了工具就停，这一轮没有话说 | `empty` |
+| `max_steps` | 撞上步数上限 | `empty` |
+| `empty` | 跑完但产出为空 | `empty` |
+| `canceled` | 被用户/上层取消 | `empty` |
+| `error` | 这一轮报错 | `failed` |
+
+`empty` 只说得清「结局」，说不清「成因」：只调工具就停 / 撞上步数上限 / 被取消，
+三者修法完全不同（改提示词 / 调大上限 / 不用修），所以要 `stopReason` 一起看。
 
 三种结果各一条（同一任务的真实响应，最新在前）：
 
@@ -4449,7 +4477,9 @@ DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN
       "ranAt": "2026-12-05T02:02:00.000Z",
       "outcome": "failed",
       "messageId": null,
-      "error": "provider 502：upstream timeout"
+      "error": "provider 502：upstream timeout",
+      "steps": 1,
+      "stopReason": "error"
     },
     {
       "id": "srun_1a2b3c4d5e6f708192a3b4c5d6e7f809",
@@ -4457,7 +4487,9 @@ DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN
       "ranAt": "2026-12-05T02:01:00.000Z",
       "outcome": "empty",
       "messageId": null,
-      "error": null
+      "error": null,
+      "steps": 3,
+      "stopReason": "tools"
     },
     {
       "id": "srun_00112233445566778899aabbccddeeff",
@@ -4465,7 +4497,9 @@ DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN
       "ranAt": "2026-12-05T02:00:00.000Z",
       "outcome": "ok",
       "messageId": "msg_0123456789abcdef0123456789abcdef",
-      "error": null
+      "error": null,
+      "steps": 4,
+      "stopReason": "text"
     }
   ]
 }
