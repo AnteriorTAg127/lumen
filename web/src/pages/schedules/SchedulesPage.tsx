@@ -10,7 +10,7 @@
 import { CalendarClock, ChevronRight, CircleAlert, History, Play, Plus, Power, RefreshCw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../lib/api';
-import type { NewSessionSchedule, ScheduleRun, ScheduleRunOutcome, Session, SessionSchedule } from '../../lib/types';
+import type { NewSessionSchedule, ScheduleRun, ScheduleRunOutcome, ScheduleStopReason, Session, SessionSchedule } from '../../lib/types';
 import './schedules.css';
 
 /**
@@ -68,6 +68,24 @@ const RUNS_LIMIT = 10;
 
 /** 结局的界面文案。三种结局各自有话说：成功 / 空产出（跑完了但没东西）/ 失败。 */
 const RUN_LABEL: Record<ScheduleRunOutcome, string> = { ok: '成功', empty: '空产出', failed: '失败' };
+
+/**
+ * 停因的界面文案。映射只在这里写一份，JSX 只查表——以后再补一种停因，
+ * 改的是类型和这张表，不是散落在行里的三元表达式。
+ *
+ * 文案都带「做了什么」而不是「状态名」：`tools` 说「只调了工具」比说「tools」有用。
+ */
+const STOP_REASON_TEXT: Record<ScheduleStopReason, string> = {
+  text: '正常回答',
+  tools: '只调了工具',
+  max_steps: '撞到步数上限',
+  empty: '没产出',
+  canceled: '被取消',
+  error: '出错',
+};
+
+/** `max_steps` 是唯一「不是失败、但需要人去改配置」的停因：行上给一句话指向两个出口。 */
+const MAX_STEPS_HINT = '步数用完前没给出回答：把 max_turn_steps 调高，或让提示词更明确地要求先总结';
 
 /**
  * 运行历史的时间恒为 `MM-DD HH:mm`，不像「下次」那样今天省略日期：
@@ -530,27 +548,38 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                   还没有跑过
                 </div>}
                 {!runsError && (runRows.length > 0 || olderRuns > 0) && <ul className="schedules-runs-list">
-                  {runRows.map(runRow => <li
-                    className="schedules-run"
-                    key={runRow.id}
-                    data-schedule-run={runRow.outcome}
-                  >
-                    <span className="schedules-run-time">{formatRunTime(runRow.ranAt)}</span>
-                    <span
-                      className="schedules-run-chip"
-                      data-run-outcome={runRow.outcome}
-                    >{RUN_LABEL[runRow.outcome]}</span>
-                    {runRow.outcome === 'ok' && runRow.messageId && <a
-                      className="schedules-run-link"
-                      data-schedule-run-link=""
-                      href={`/?session=${encodeURIComponent(item.sessionId)}&message=${encodeURIComponent(runRow.messageId)}`}
-                      title="跳到那条消息"
-                    >看这条</a>}
-                    {runRow.outcome === 'failed' && runRow.error && <p
-                      className="schedules-run-error"
-                      title={runRow.error}
-                    >{runRow.error}</p>}
-                  </li>)}
+                  {runRows.map(runRow => {
+                    // 停因查表；null / 旧数据没有这个字段时只显示步数——`0 步` 本身也有信息，
+                    // 用「未知」盖掉反而把可用的信息换成了噪音。
+                    const stopText = runRow.stopReason ? STOP_REASON_TEXT[runRow.stopReason] : undefined;
+                    return <li
+                      className="schedules-run"
+                      key={runRow.id}
+                      data-schedule-run={runRow.outcome}
+                    >
+                      <span className="schedules-run-time">{formatRunTime(runRow.ranAt)}</span>
+                      <span
+                        className="schedules-run-chip"
+                        data-run-outcome={runRow.outcome}
+                      >{RUN_LABEL[runRow.outcome]}</span>
+                      {/* 跑了几步、停在哪：紧跟结局 chip，先看结局再看形状。 */}
+                      <span
+                        className="schedule-run-shape"
+                        data-run-shape={stopText ? runRow.stopReason : 'steps'}
+                        title={runRow.stopReason === 'max_steps' ? MAX_STEPS_HINT : undefined}
+                      >{stopText ? `${runRow.steps} 步 · ${stopText}` : `${runRow.steps} 步`}</span>
+                      {runRow.outcome === 'ok' && runRow.messageId && <a
+                        className="schedules-run-link"
+                        data-schedule-run-link=""
+                        href={`/?session=${encodeURIComponent(item.sessionId)}&message=${encodeURIComponent(runRow.messageId)}`}
+                        title="跳到那条消息"
+                      >看这条</a>}
+                      {runRow.outcome === 'failed' && runRow.error && <p
+                        className="schedules-run-error"
+                        title={runRow.error}
+                      >{runRow.error}</p>}
+                    </li>;
+                  })}
                   {olderRuns > 0 && <li className="schedules-runs-more" data-schedule-runs-more="">
                     另有 {olderRuns} 轮更早的记录（最多显示 {RUNS_LIMIT} 条）
                   </li>}

@@ -1555,34 +1555,59 @@ const DIGEST_RUN_MESSAGE = 'msg_demo_digest_run';
 
 /**
  * 一轮演示运行记录。`ranAt` 由「多少分钟以前」现算，越新的排在前面，与真后端 `ran_at DESC` 同序。
+ *
+ * `steps` / `stopReason` 是 0.100.0 的新字段：演示数据必须把这六种停因里最值得解释的几种
+ * 都铺出来，界面才不会只在真实失败里才看得到「停在哪」。
  */
-const demoRun = (id: string, minutes: number, outcome: ScheduleRunOutcome, extra: Partial<ScheduleRun> = {}): ScheduleRun => ({
+const demoRun = (
+  id: string,
+  minutes: number,
+  outcome: ScheduleRunOutcome,
+  steps: number,
+  stopReason: ScheduleRun['stopReason'],
+  extra: Partial<ScheduleRun> = {},
+): ScheduleRun => ({
   id,
   scheduleId: 'sched_demo_digest',
   ranAt: new Date(Date.now() - minutes * 60_000).toISOString(),
   outcome,
+  steps,
+  stopReason,
   ...extra,
 });
 
 /**
  * 晨间摘要的 6 轮历史：**4 成功 / 1 空产出 / 1 失败**，三种结局都出现在列表里。
  *
+ * 步数与停因按「像真的」铺：成功的两条 2/3 步正常回答，空产出那条 1 步只调了工具
+ *（跑完了但没落文本），失败那条 0 步报错。其余成功也补 `text`，不留下 `未知` 占位。
+ *
  * 只有一条成功带 `messageId`（其余几轮「跑成功但没落库」，界面上不该出现「看这条」），
  * 失败那条带真实错误文案——界面的两行截断与 `title` 全文都靠它验。
  */
 const digestRuns = (): ScheduleRun[] => [
-  demoRun('run_demo_digest_6', 10, 'ok', { messageId: DIGEST_RUN_MESSAGE }),
-  demoRun('run_demo_digest_5', 25, 'ok'),
-  demoRun('run_demo_digest_4', 40, 'empty'),
-  demoRun('run_demo_digest_3', 55, 'ok'),
-  demoRun('run_demo_digest_2', 70, 'failed', {
+  demoRun('run_demo_digest_6', 10, 'ok', 2, 'text', { messageId: DIGEST_RUN_MESSAGE }),
+  demoRun('run_demo_digest_5', 25, 'ok', 3, 'text'),
+  demoRun('run_demo_digest_4', 40, 'empty', 1, 'tools'),
+  demoRun('run_demo_digest_3', 55, 'ok', 4, 'text'),
+  demoRun('run_demo_digest_2', 70, 'failed', 0, 'error', {
     // 故意给一条长错误：行上只露两行（`-webkit-line-clamp: 2`），全文在 `title` 里——
     // 演示数据要有「截断」这件事，否则 e2e 只能证明这里有一条红字。
     error: '提供商没有返回响应：mock 流在 30 秒内没有送出任何事件（演示数据，不是真跑）。'
       + '这一轮被记成 failed，任务本身没停，下一轮照常排期；错误全文留在 title 里，'
       + '行上只露两行，想看完整的话把鼠标放上去。',
   }),
-  demoRun('run_demo_digest_1', 85, 'ok'),
+  demoRun('run_demo_digest_1', 85, 'ok', 3, 'text'),
+];
+
+/**
+ * 访谈摘要回灌的 1 轮历史：**撞到步数上限**（8 步，没产出）。
+ *
+ * 六种停因里 `max_steps` 最需要解释——它不是失败，但必须有人去调 `max_turn_steps`
+ * 或改提示词。只把它留在类型里、演示里看不到，等于没做这个功能。
+ */
+const interviewRuns = (): ScheduleRun[] => [
+  demoRun('run_demo_interview_1', 30, 'empty', 8, 'max_steps', { scheduleId: 'sched_demo_interview' }),
 ];
 
 /**
@@ -1593,11 +1618,11 @@ const digestRuns = (): ScheduleRun[] => [
  * - `limit` 夹在 1–200（后端同样拒越界，这里只夹不报错，够演示用）；
  * - `count` 是总数、`items` 是截断后的一页——**两者本来就可能不等**，界面得自己补「还有多少」。
  *
- * 除晨间摘要外都返回空历史：界面「还没有跑过」的那种空态需要有地方能看见。
+ * 除晨间摘要与访谈摘要外都返回空历史：界面「还没有跑过」的那种空态需要有地方能看见。
  */
 const scheduleRunsMock = (id: string, limit = 20): ScheduleRunsPage => {
   requireSchedule(id);
-  const all = id === 'sched_demo_digest' ? digestRuns() : [];
+  const all = id === 'sched_demo_digest' ? digestRuns() : id === 'sched_demo_interview' ? interviewRuns() : [];
   const size = Math.min(Math.max(Math.trunc(limit) || 20, 1), 200);
   return clone({ count: all.length, items: all.slice(0, size) });
 };

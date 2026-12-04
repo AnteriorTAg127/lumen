@@ -246,6 +246,13 @@
   color: var(--danger); border-color: color-mix(in srgb, var(--danger) 32%, var(--line));
   background: color-mix(in srgb, var(--danger) 8%, var(--surface));
 }
+/* 跑了几步、停在哪：次要信息，跟在结局 chip 后面；不换行才能和 chip 留在同一条视线上。 */
+.schedule-run-shape {
+  color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* max_steps 不是失败：琥珀色只提醒「该调步数上限了」，别和 failed 的红混成一个意思。 */
+.schedule-run-shape[data-run-shape='max_steps'] { color: var(--warn, #d08a3a); }
 .schedules-run-link {
   color: var(--accent); font-size: 11.5px; text-decoration: none;
   border-bottom: 1px dashed color-mix(in srgb, var(--accent) 45%, transparent);
@@ -282,4 +289,6 @@
 @media (max-width: 760px) {
   .schedules-runs { padding: 8px 9px; }
   .schedules-run { gap: 3px 8px; }
+  /* 窄屏宁可行内换行，也不让「8 步 · 撞到步数上限」把面板顶宽。 */
+  .schedule-run-shape { white-space: normal; }
 }

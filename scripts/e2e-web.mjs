@@ -10846,6 +10846,17 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
             const time = node.querySelector('.schedules-run-time');
             return time ? (time.textContent || '').trim() : '';
           }),
+          texts: items.map(node => (node.textContent || '').replace(/\\s+/g, ' ').trim()),
+          shapes: items.map(node => {
+            const shape = node.querySelector('.schedule-run-shape');
+            return shape ? {
+              text: (shape.textContent || '').replace(/\\s+/g, ' ').trim(),
+              title: String(shape.getAttribute('title') || ''),
+              tone: String(shape.getAttribute('data-run-shape') || ''),
+              right: Math.round(shape.getBoundingClientRect().right),
+              width: Math.round(shape.getBoundingClientRect().width),
+            } : null;
+          }),
           more: panel ? [...panel.querySelectorAll('[data-schedule-runs-more]')]
             .map(node => (node.textContent || '').replace(/\\s+/g, ' ').trim()) : [],
           empty: panel && panel.querySelector('[data-schedule-runs-empty]')
@@ -10957,6 +10968,27 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         !!runsDetail && runsDetail.times.length === 6
           && runsDetail.times.every(text => /^\d{2}-\d{2} \d{2}:\d{2}$/.test(text)),
         runsDetail ? runsDetail.times.join(' / ') : '读不到时间');
+      // 0.100.0：每行在结局 chip 后面补「跑了几步、停在哪」。旧数据没有 stopReason 时退化成「N 步」，
+      // 但演示数据必须六种取值都铺得到；这里验最常看的 ok / empty / failed 三条。
+      add('第一条 ok 那行带步数与停因：「2 步 · 正常回答」',
+        !!runsDetail && !!runsDetail.texts[0] && !!runsDetail.shapes[0]
+          && runsDetail.texts[0].includes('步 · ') && runsDetail.texts[0].includes('正常回答')
+          && runsDetail.shapes[0].text === '2 步 · 正常回答' && runsDetail.shapes[0].tone === 'text',
+        runsDetail && runsDetail.shapes[0] ? runsDetail.shapes[0].text : '第一条 ok 没有元信息');
+      const emptyShapeIndex = runsDetail ? runsDetail.outcomes.indexOf('empty') : -1;
+      const emptyShape = runsDetail && emptyShapeIndex >= 0 ? runsDetail.shapes[emptyShapeIndex] : null;
+      add('空产出那行写「1 步 · 只调了工具」',
+        !!runsDetail && emptyShapeIndex >= 0
+          && runsDetail.texts[emptyShapeIndex].includes('只调了工具')
+          && !!emptyShape && emptyShape.text === '1 步 · 只调了工具' && emptyShape.tone === 'tools',
+        emptyShape ? emptyShape.text : '没有 empty 行');
+      const failedShapeIndex = runsDetail ? runsDetail.outcomes.indexOf('failed') : -1;
+      const failedShape = runsDetail && failedShapeIndex >= 0 ? runsDetail.shapes[failedShapeIndex] : null;
+      add('失败那行写「0 步 · 出错」（steps=0 照常显示，不拿「未知」盖掉）',
+        !!runsDetail && failedShapeIndex >= 0
+          && runsDetail.texts[failedShapeIndex].includes('出错')
+          && !!failedShape && failedShape.text === '0 步 · 出错' && failedShape.tone === 'error',
+        failedShape ? failedShape.text : '没有 failed 行');
       add('带 messageId 的成功行有「看这条」：href 同时带 session= 与 message=，title 写「跳到那条消息」',
         !!runsDetail && !!runsDetail.link
           && /session=welcome/.test(runsDetail.link.href) && /message=msg_demo_digest_run/.test(runsDetail.link.href)
@@ -10978,6 +11010,34 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('count === items.length 时不补「另有 N 轮」（不无缘无故说还有更早的）',
         !!runsOpen && runsOpen.more === false && runsDetail.more.length === 0,
         runsDetail ? 'more=' + JSON.stringify(runsDetail.more) : '读不到');
+
+      // 六种停因里 max_steps 最需要解释：访谈摘要那行必须真能在演示里展开看到，
+      // 且 title 不是空字符串（「撞到步数上限」旁边要有一句该怎么办）。
+      const interviewOpen = await toggleRunsTo('sched_demo_interview', true);
+      const interviewMax = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const panel = row && row.querySelector('[data-schedule-runs]');
+        if (!panel) return null;
+        const run = panel.querySelector('[data-schedule-run]');
+        if (!run) return null;
+        const shape = run.querySelector('.schedule-run-shape');
+        return {
+          items: panel.querySelectorAll('[data-schedule-run]').length,
+          text: (run.textContent || '').replace(/\\s+/g, ' ').trim(),
+          shape: shape ? (shape.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          title: shape ? String(shape.getAttribute('title') || '') : '',
+          tone: shape ? String(shape.getAttribute('data-run-shape') || '') : '',
+        };
+      })()`, 6000);
+      add('访谈那条演示里看得到 max_steps：「8 步 · 撞到步数上限」且 title 指向调高步数上限',
+        !!interviewMax && interviewMax.items === 1
+          && interviewMax.text.includes('撞到步数上限')
+          && interviewMax.shape === '8 步 · 撞到步数上限'
+          && interviewMax.tone === 'max_steps' && interviewMax.title.length > 0,
+        interviewMax
+          ? interviewMax.shape + ' · title=' + interviewMax.title.length + ' 字'
+          : '6 秒内没展开 · ' + (interviewOpen.ok ? 'ok' : interviewOpen.detail));
+      await toggleRunsTo('sched_demo_interview', false);
 
       const closeClick = await toggleRunsTo('sched_demo_digest', false);
       const runsClosed = await waitFor(`(() => {
@@ -11328,6 +11388,14 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           outcomes: runs.map(node => node.getAttribute('data-schedule-run')),
           chips: runs.map(node => (chip(node) ? (chip(node).textContent || '').replace(/\\s+/g, ' ').trim() : '')),
           spilled: runs.filter(node => Math.round(node.getBoundingClientRect().right) > window.innerWidth + 2).length,
+          shapes: runs.map(node => {
+            const shape = node.querySelector('.schedule-run-shape');
+            return shape ? {
+              text: (shape.textContent || '').replace(/\\s+/g, ' ').trim(),
+              right: Math.round(shape.getBoundingClientRect().right),
+              wrap: getComputedStyle(shape).whiteSpace,
+            } : null;
+          }),
           right: Math.round(panel.getBoundingClientRect().right),
           scroll: document.documentElement.scrollWidth,
           inner: window.innerWidth,
@@ -11348,6 +11416,15 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         narrowRuns
           ? 'scroll=' + narrowRuns.scroll + '/' + narrowRuns.inner + ' · panelRight=' + narrowRuns.right + ' · 越界行=' + narrowRuns.spilled
           : '读不到几何');
+      // 0.100.0：元信息（N 步 · 停因）在 390 宽下允许换行，但不许把任何一行顶出视口。
+      add('窄屏：每行元信息都在视口内，不横向溢出（scrollWidth <= innerWidth + 2）',
+        !!narrowRuns && narrowRuns.shapes.length === 6
+          && narrowRuns.shapes.every(shape => !!shape && shape.right <= narrowRuns.inner + 2)
+          && narrowRuns.scroll <= narrowRuns.inner + 2,
+        narrowRuns
+          ? 'scroll=' + narrowRuns.scroll + '/' + narrowRuns.inner + ' · 元信息=' + narrowRuns.shapes.map(shape => shape ? shape.text : 'x').join(' / ')
+            + ' · maxRight=' + Math.max(...narrowRuns.shapes.filter(Boolean).map(shape => shape.right))
+          : '读不到元信息几何');
       return checks;
     },
   },

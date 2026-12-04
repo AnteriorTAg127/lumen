@@ -1949,8 +1949,19 @@ export interface SessionSchedulePatch {
 export type ScheduleRunOutcome = 'ok' | 'empty' | 'failed';
 
 /**
+ * 一轮执行「停在哪」。
+ *
+ * 与 `outcome` 正交：`outcome` 说这轮算不算成功，停因说它为什么停下。
+ * `text` 是正常给出回答；`tools` 是只调了工具没落文本；`max_steps` 是步数用完前没给出回答；
+ * `empty` 是跑完了但什么也没产出；`canceled` 被取消；`error` 是执行侧报错。
+ */
+export type ScheduleStopReason = 'text' | 'tools' | 'max_steps' | 'empty' | 'canceled' | 'error';
+
+/**
  * 一轮执行记录（`GET /api/session-schedules/{id}/runs`）。
  *
+ * `steps` 是这一轮实际走了几步（失败的一轮是 0）；
+ * `stopReason` 是停下时的原因，旧数据没有这个字段时按 `null` 处理（界面只显示 `N 步`）。
  * `messageId` 只在这一轮把结论真落进会话时才有（有它界面才能「跳到那条消息」）；
  * `error` 只在 `outcome === 'failed'` 时有，正文原样来自执行侧，界面只做两行截断。
  */
@@ -1959,6 +1970,8 @@ export interface ScheduleRun {
   scheduleId: string;
   ranAt: IsoUtc;
   outcome: ScheduleRunOutcome;
+  steps: number;
+  stopReason?: ScheduleStopReason | null;
   messageId?: string | null;
   error?: string | null;
 }
