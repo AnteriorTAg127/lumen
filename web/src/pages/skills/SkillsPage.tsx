@@ -56,6 +56,30 @@ function writeUsageDays(days: number): void {
   url.searchParams.set('usageDays', String(days));
   window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
 }
+
+/**
+ * 「只看没被用过的」（0.91.0）也记在 URL 上：`?idleOnly=1`。
+ *
+ * 和 `usageDays` 同一套理由（见上）：这是**这一次查看**的口径，不是永久偏好；
+ * 而且只有写进地址栏，e2e 和截图才验得了「开关真的生效了」。
+ *
+ * 只认 `1`：`0` / `true` / 空串 / 拼错的值一律当**关**。反过来的写法（「不等于 0 就算开」）
+ * 会把一个手抖的地址变成「清单被筛成空的、而屏幕上没有任何东西解释为什么」。
+ *
+ * 两个参数互不覆盖：各自 `URLSearchParams` 读写、其余参数原样带走，所以
+ * `?usageDays=30&idleOnly=1&demo=1` 这种组合可以同时成立、也经得起切档。
+ */
+function readIdleOnly(): boolean {
+  return new URLSearchParams(window.location.search).get('idleOnly') === '1';
+}
+
+function writeIdleOnly(on: boolean): void {
+  const url = new URL(window.location.href);
+  if (on) url.searchParams.set('idleOnly', '1');
+  else url.searchParams.delete('idleOnly');
+  window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+}
+
 /** 每股最多摊几个名字：两组各 3 个，合计 6 —— 再多就把这一条变成报表，点进左栏看。 */
 const REVIEW_GROUP_MAX = 3;
 /**
@@ -165,6 +189,9 @@ export function SkillsPage(): JSX.Element {
   // 切档期间：旧数据留在屏幕上、三颗 chip 一起 disabled；失败时旧数据仍留着，旁边补一行原因。
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageError, setUsageError] = useState<string>();
+  // 左栏「只看没被用过的」（0.91.0）：初值从 URL 读，拨一下写回 URL（写法见 `readIdleOnly`）。
+  // 它只过滤左栏清单，不动台账表与复盘条——那两块答的是「用过的账怎么记的」，不是「谁还没轮到」。
+  const [idleOnly, setIdleOnly] = useState<boolean>(readIdleOnly);
   // 薄视图（复盘条上「只看描述短」开启时渲染的那份）：懒加载一页就缓存，
   // 来回切开关不重复请求，也不会在响应回来之前把整块闪成空的。
   const [thinOnly, setThinOnly] = useState(false);
@@ -253,6 +280,16 @@ export function SkillsPage(): JSX.Element {
     if (next === usageDays) return;
     writeUsageDays(next);
     setUsageDays(next);
+  }
+
+  /**
+   * 「只看没被用过的」开关：同样先写 URL 再改状态（关掉时把参数**删掉**而不是写成 0，
+   * 免得地址栏里留一句「idleOnly=0」让人以为它是个有意义的口径）。
+   */
+  function toggleIdleOnly(): void {
+    const next = !idleOnly;
+    writeIdleOnly(next);
+    setIdleOnly(next);
   }
 
   /**
@@ -442,6 +479,40 @@ export function SkillsPage(): JSX.Element {
   const beforeSaved = creating ? `new:${seed?.name ?? 'blank'}` : selected;
   // 台账 items 只含用过的技能：查不到就是「没被用上」，不是数据缺失。
   const usageRows = new Map((usage?.items ?? []).map(row => [row.skill, row]));
+  /**
+   * 冷技能（0.91.0）：**「名字不在 `usage.items` 里」**，不是「某几个计数为 0」。
+   *
+   * 为什么不能用计数判：`skill_usage` 只给有过事件的技能出行——「四项全 0」的那一行
+   * 在后端根本不存在（没有事件就没有行，没有行就没有 0 可读）。按 `row.picked === 0 && …`
+   * 去筛，筛的是一份空集合，永远挑不出任何人；而「查不到」才是「一次都没发生」的正解，
+   * 也是 `usageText` 里那句「N 天：没被用上」一直在用的同一个判据（同一件事只有一把尺子）。
+   *
+   * 为什么 `usage === undefined` 时**一律不判**：这时不是「没用过」，是「还不知道」——
+   * 台账在路上、或者这一档取失败了。把这两种状态画成同一个标记，首屏那几百毫秒里每一条技能
+   * 都会挂着「没被用过」然后再撤掉，而失败时更糟：那标记会以一个**结论**的样子永远留着。
+   * 所以 `idleNames` 在拿不到台账时是空集，标记与开关数字跟着一起消失（见下面的 `idleKnown`）。
+   */
+  const idleKnown = usage !== undefined;
+  const idleNames = idleKnown
+    ? new Set(items.filter(item => !usageRows.has(item.name)).map(item => item.name))
+    : new Set<string>();
+  const idleCount = idleNames.size;
+  /**
+   * 过滤只在「台账到手」时生效：`usage` 还没回来时 `usageRows` 是空的，
+   * 若照着它筛，每一条都会被判成冷 → 开关按下去等于「全部照显示」，
+   * 一个写着「只看没被用过的」却在列全部的清单比不筛更坏。
+   */
+  const idleActive = idleOnly && idleKnown;
+  const visibleItems = idleActive ? items.filter(item => idleNames.has(item.name)) : items;
+  const idleLabel = !idleKnown ? '只看没被用过的'
+    : idleCount === 0 ? '没有没被用过的技能'
+      : `只看没被用过的 ${idleCount} 个`;
+  // 悬停说明把判据一次说完：四个动作 + 窗口。旧后端没有 `blocked` 也照样成立（那就是 0）。
+  const idleTitle = !idleKnown || usage === undefined
+    ? '台账还没回来，先不判「用没用过」'
+    : idleCount === 0
+      ? `最近 ${usage.days} 天里每条技能都至少被用过一次`
+      : `${idleCount} 个技能在最近 ${usage.days} 天里没被挑中、没被检索、也没被读过（点一下只看这些）`;
   /**
    * 「挡掉」的合计（0.89.0）：只用来决定那句解释要不要出现。
    *
@@ -674,25 +745,63 @@ export function SkillsPage(): JSX.Element {
             {root && <p className="skills-root" title={root}>{root}</p>}
           </div>
 
+          {/* 冷技能开关（0.91.0）：**只过滤下面这份清单**。台账表与复盘条讲的是「用过的账怎么记的」，
+              这枚开关讲的是「还有谁一次都没轮到」——两件事不该互相影响，所以开关只在 `.skills-items`
+              这一处生效（切档、翻页、薄筛的行为与条数一律不变）。
+              N 取**当前清单**里的冷条数（跟着搜索 / 只看启用一起变）：按钮上的数字必须和点下去真能
+              看到的条数一致，否则「写着 3 个」点开只剩 1 条就成了假线索。
+              `usage === undefined`（还没回来、或这一档取失败）时不给数字、也不许点：
+              此刻的 N 是「不知道」，写成 0 就是替后端宣称「每条都被用过」。 */}
+          <div className="skills-idle-row">
+            <button type="button" className={`skills-chip skills-idle-toggle${idleOnly ? ' is-on' : ''}`}
+              data-skills-idle-only="1"
+              data-skills-idle-count={idleKnown ? idleCount : undefined}
+              aria-pressed={idleOnly}
+              disabled={!idleKnown || idleCount === 0}
+              title={idleTitle}
+              onClick={toggleIdleOnly}>
+              {idleLabel}
+            </button>
+          </div>
+
           <div className="skills-items">
             {loading && items.length === 0 && [0, 1, 2].map(index => <span key={index} className="skills-item is-ghost" aria-hidden="true"/>
             )}
-            {items.map(item => <button key={item.name} type="button" className={`skills-item${item.name === beforeSaved ? ' is-active' : ''}`} aria-pressed={item.name === beforeSaved} onClick={() => select(item.name)}>
-              <span className="skills-item-head">
-                <span className="skills-dot" data-on={item.enabled} title={item.enabled ? '已启用' : '已停用'}/>
-                <b>{item.name}</b>
-              </span>
-              <span className="skills-item-desc">{item.description || '（没有描述）'}</span>
-              {/* 描述太短（判据在后端 `thinDescription`）：这一行只把布尔翻成一句人话。
-                  插在描述与台账之间，台账那行的位置与结构保持不变（e2e 有断言依赖）。 */}
-              {item.thinDescription === true && <span className="skills-item-thin" data-skill-thin={item.name}>描述太短，模型难判断何时该用</span>}
-              {/* 台账还没回来时整行不渲染：不占位，列表高度就不会先撑开再跳。 */}
-              {usage && <span className="skills-item-usage" data-skill-usage={usageRows.has(item.name) ? 'used' : 'unused'}>
-                {usageText(usage, usageRows.get(item.name))}
-              </span>}
-              <span className="skills-item-foot"><span>{sizeText(item.bytes)}</span><span>{updatedText(item.updatedAt)}</span></span>
-            </button>)}
+            {visibleItems.map(item => {
+              // 冷 = 名字不在台账 items 里（判据见上面 `idleNames` 那段）。台账没到手时
+              // `idleNames` 是空集 → 这里恒为 false，绝不会把「还不知道」画成「没用过」。
+              const idle = idleNames.has(item.name);
+              return <button key={item.name} type="button" className={`skills-item${item.name === beforeSaved ? ' is-active' : ''}`}
+                // 只有冷的才有这个属性：没有它的就是「有过事件」，e2e 靠「有没有属性」而不是「值等不等于 0」验。
+                data-skill-idle={idle ? '1' : undefined}
+                aria-pressed={item.name === beforeSaved} onClick={() => select(item.name)}>
+                <span className="skills-item-head">
+                  <span className="skills-dot" data-on={item.enabled} title={item.enabled ? '已启用' : '已停用'}/>
+                  <b>{item.name}</b>
+                  {/* 冷标记挂在名字后面而不是单占一行：它是这条技能的一个属性，不是又一条台账。
+                      `title` 把判据说全（四项全 0 + 窗口）——「没被用过」四个字单看容易被读成
+                      「刚建出来」，而实际建了三个月也可能一次都没轮到。 */}
+                  {idle && usage && <span className="skills-item-idle"
+                    title={`当前 ${usage.days} 天内：没被挑中、没被检索、没被读过`}>没被用过</span>}
+                </span>
+                <span className="skills-item-desc">{item.description || '（没有描述）'}</span>
+                {/* 描述太短（判据在后端 `thinDescription`）：这一行只把布尔翻成一句人话。
+                    插在描述与台账之间，台账那行的位置与结构保持不变（e2e 有断言依赖）。 */}
+                {item.thinDescription === true && <span className="skills-item-thin" data-skill-thin={item.name}>描述太短，模型难判断何时该用</span>}
+                {/* 台账还没回来时整行不渲染：不占位，列表高度就不会先撑开再跳。 */}
+                {usage && <span className="skills-item-usage" data-skill-usage={usageRows.has(item.name) ? 'used' : 'unused'}>
+                  {usageText(usage, usageRows.get(item.name))}
+                </span>}
+                <span className="skills-item-foot"><span>{sizeText(item.bytes)}</span><span>{updatedText(item.updatedAt)}</span></span>
+              </button>;
+            })}
             {!loading && items.length === 0 && <p className="skills-list-empty">{filtered ? '没有匹配的技能。' : '还没有技能，右边挑个模板起手。'}</p>}
+            {/* 开着开关却一条冷的都没有：清单是空的，但空的原因不是「搜不到」。
+                这句话只在**清单本身非空**时说——一条技能都没有时说「当前窗口内没有没被用过的技能」，
+                既绕又假（这个窗口里连技能都没有）。 */}
+            {!loading && items.length > 0 && visibleItems.length === 0 && (idleActive && idleCount === 0
+              ? <p className="skills-idle-empty" data-skills-idle-empty="1">当前窗口内没有没被用过的技能</p>
+              : <p className="skills-list-empty">没有匹配的技能。</p>)}
           </div>
         </aside>
 

@@ -606,6 +606,15 @@ async function cleanDemoSelectedSkill(seed) {
  * 它们不该出现在 `/api/skills/usage` 的 items 里，左栏也应当直说「没被用上」。
  */
 const USAGE_SKILL_NAMES = ['e2e-usage-alpha', 'e2e-usage-beta'];
+/**
+ * 0.91.0「冷技能」专用的那颗：建出来、**不搜、不读、也不进任何回合**——
+ * 台帐里就查不到它，页面必须把它标成「没被用过」。
+ *
+ * 为什么不复用上面那两条：它们已经挂在「台账小字 = 7 天：没被用上」那几条断言上，
+ * 名字一旦被别处引用，改一处就得追着改两套文案。这颗只服务一件事，
+ * 断言里可以放心写死「这颗必须带 data-skill-idle」。
+ */
+const IDLE_SKILL_NAME = 'e2e-idle-gamma';
 
 async function seedUsageSkills(base) {
   const put = async name => {
@@ -622,15 +631,16 @@ async function seedUsageSkills(base) {
   };
   try {
     const rows = [];
-    for (const name of USAGE_SKILL_NAMES) rows.push(await put(name));
+    for (const name of [...USAGE_SKILL_NAMES, IDLE_SKILL_NAME]) rows.push(await put(name));
     return {
       base,
-      names: [...USAGE_SKILL_NAMES],
+      names: [...USAGE_SKILL_NAMES, IDLE_SKILL_NAME],
+      idle: IDLE_SKILL_NAME,
       ok: rows.every(row => row.ok),
       detail: rows.map(row => `${row.name}=${row.status}`).join(' · '),
     };
   } catch (error) {
-    return { base, names: [...USAGE_SKILL_NAMES], ok: false, detail: `PUT 失败：${error.message}` };
+    return { base, names: [...USAGE_SKILL_NAMES, IDLE_SKILL_NAME], idle: IDLE_SKILL_NAME, ok: false, detail: `PUT 失败：${error.message}` };
   }
 }
 
@@ -3007,7 +3017,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         }
         return null;
       };
-      if (!seed || !seed.ok) add('播种两条台账技能', false, seed ? seed.detail : '没有播种结果');
+      if (!seed || !seed.ok) add('播种台账技能（两条做台账 + 一条专门做「冷」）', false, seed ? seed.detail : '没有播种结果');
       else {
         try {
           const response = await fetch(`${seed.base}/api/skills/usage?days=7`);
@@ -3229,6 +3239,146 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
             + (snapOne.more ? '还有下一页' : '没有下一页') + '），offset 归零由上面那条请求断言钉住' : '没等到 1 天态');
       }
 
+      // ---- 0.91.0：冷技能（当前窗口内「挑中 / 检索 / 读 / 挡掉」四项全 0）----
+      // 判据是**「名字不在 /api/skills/usage 的 items 里」**，所以断言必须在同屏做对照：
+      //   · e2e-idle-gamma 从建出来就没有任何事件 → 必须带 data-skill-idle="1" + 「没被用过」；
+      //   · e2e-demo 被播种回合挑中过 → 台账里有它的行 → **不许**带这个属性。
+      // 只验「有标记」会把「每条都标上」也判成通过，那是这个功能最坏的样子。
+      const idleState = async () => evaluate(cdp, `(() => {
+        const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const rows = [...document.querySelectorAll('.skills-item:not(.is-ghost)')];
+        const nameOf = node => clean(node.querySelector('.skills-item-head b'));
+        const markOf = node => node.querySelector('.skills-item-idle');
+        const usageOf = node => {
+          const line = node.querySelector('[data-skill-usage]');
+          return line ? line.getAttribute('data-skill-usage') : null;
+        };
+        const button = document.querySelector('button[data-skills-idle-only]');
+        return {
+          names: rows.map(nameOf),
+          idle: rows.filter(node => node.getAttribute('data-skill-idle') === '1').map(node => ({
+            name: nameOf(node),
+            mark: clean(markOf(node)),
+            title: markOf(node) ? markOf(node).getAttribute('title') : null,
+          })),
+          used: rows.filter(node => usageOf(node) === 'used').map(node => ({
+            name: nameOf(node),
+            idleAttr: node.getAttribute('data-skill-idle'),
+            mark: !!markOf(node),
+          })),
+          button: button ? {
+            text: clean(button),
+            pressed: button.getAttribute('aria-pressed'),
+            disabled: button.disabled === true,
+            count: button.getAttribute('data-skills-idle-count'),
+          } : null,
+          empty: clean(document.querySelector('.skills-idle-empty')),
+          url: location.search,
+        };
+      })()`);
+      const clickIdleOnly = () => clickWithScript(cdp, `
+        const button = document.querySelector('button[data-skills-idle-only]');
+        if (!button) return { missing: '找不到「只看没被用过的」开关' };
+        if (button.disabled) return { missing: '开关是 disabled 的（台账还没回来，或冷技能为 0）' };
+        button.scrollIntoView({ block: 'center' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.left + rect.width / 2);
+        const y = Math.round(rect.top + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      // 等「台账到手 + 开关可点 + 至少一条冷的」：标记本身就是「台账到手」的证据（加载中一律不标）。
+      const idleReady = await waitFor(`(() => {
+        const button = document.querySelector('button[data-skills-idle-only]');
+        if (!button || button.disabled === true) return null;
+        const rows = [...document.querySelectorAll('.skills-item:not(.is-ghost)')];
+        return rows.some(node => node.getAttribute('data-skill-idle') === '1') ? true : null;
+      })()`, 60, 150);
+      const idleBefore = await idleState();
+      add('0.91 台账到手后「只看没被用过的」开关可点（加载中不标，所以它必须等到有冷技能）',
+        !!idleReady, idleBefore && idleBefore.button
+          ? '文案=' + JSON.stringify(idleBefore.button.text) + ' · disabled=' + idleBefore.button.disabled
+            + ' · data-skills-idle-count=' + idleBefore.button.count
+          : '页面上没有 button[data-skills-idle-only]');
+      const idleRow = idleBefore ? idleBefore.idle.find(row => row.name === seed.idle) : null;
+      add('0.91 播种的冷技能（从没被搜/读/挑中）带 data-skill-idle="1" 和「没被用过」',
+        !!idleRow && idleRow.mark === '没被用过',
+        idleRow ? seed.idle + ' → data-skill-idle="1" · 标记=' + JSON.stringify(idleRow.mark)
+          : '左栏没有 ' + (seed ? seed.idle : '(没有播种结果)') + ' 这颗，或它没被标冷；冷名单='
+          + (idleBefore ? idleBefore.idle.map(row => row.name).join(' | ') || '（空）' : '没读到'));
+      // title 是「判据」的落点：只说「没被用过」会被读成「刚建出来」，得把窗口与四项说明白。
+      add('0.91 冷标记的 title 说清「当前 N 天内：没被挑中、没被检索、没被读过」',
+        !!idleRow && typeof idleRow.title === 'string'
+        && idleRow.title.includes('天内') && idleRow.title.includes('没被挑中') && idleRow.title.includes('没被检索') && idleRow.title.includes('没被读过'),
+        idleRow ? String(idleRow.title) : '没有冷标记可读');
+      const idleN = idleBefore ? idleBefore.idle.length : 0;
+      const idleDigits = idleBefore && idleBefore.button ? (idleBefore.button.text.match(/\d+/) || [null])[0] : null;
+      add('0.91 开关文案里的 N 与实际冷技能条数一致',
+        !!idleBefore && !!idleBefore.button && Number(idleDigits) === idleN && idleN > 0
+        && idleBefore.button.text === `只看没被用过的 ${idleN} 个`
+        && idleBefore.button.count === String(idleN),
+        idleBefore && idleBefore.button
+          ? '文案=' + JSON.stringify(idleBefore.button.text) + ' · 文案里的 N=' + idleDigits
+            + ' · DOM 里 data-skill-idle="1" 的条数=' + idleN + ' · data-skills-idle-count=' + idleBefore.button.count
+          : '没有开关');
+      // 反面：有过事件的技能（台账里有行 → data-skill-usage="used"）绝不能带这个属性。
+      // 「有没有属性」而不是「值等不等于 0」——属性只在冷的时候写，这样断言验的是判据本身。
+      add('0.91 有过事件的技能没有 data-skill-idle（不是每条都标）',
+        !!idleBefore && idleBefore.used.length > 0
+        && idleBefore.used.every(row => row.idleAttr === null && row.mark === false)
+        && idleBefore.used.length + idleN === idleBefore.names.length,
+        idleBefore
+          ? '用过的 ' + idleBefore.used.length + ' 条（' + idleBefore.used.map(row => row.name + '→idle=' + String(row.idleAttr)).join(' | ')
+            + '）· 冷 ' + idleN + ' 条 · 合计 ' + idleBefore.names.length + ' 条'
+          : '没读到左栏');
+      // ---- 打开「只看没被用过的」----
+      const idleOn = await clickIdleOnly();
+      const idleFiltered = await waitFor(`(() => {
+        const button = document.querySelector('button[data-skills-idle-only]');
+        if (!button || button.getAttribute('aria-pressed') !== 'true') return null;
+        const rows = [...document.querySelectorAll('.skills-item:not(.is-ghost)')];
+        if (!rows.length) return null;
+        if (!rows.every(node => node.getAttribute('data-skill-idle') === '1')) return null;
+        return { rows: rows.length };
+      })()`, 60, 150);
+      const idleAfterOn = await idleState();
+      add('0.91 点开关：左栏只剩冷技能', !!idleFiltered && !!idleAfterOn
+        && idleAfterOn.names.length === idleN && idleAfterOn.names.length + idleAfterOn.used.length === idleN,
+        `点击${idleOn.ok ? '成功（' + idleOn.spot.x + ',' + idleOn.spot.y + '）' : '失败：' + idleOn.detail}`
+        + ' · 筛后 ' + (idleAfterOn ? idleAfterOn.names.length : '?') + ' 条（冷 ' + idleN
+        + ' 条）· 名单=' + (idleAfterOn ? idleAfterOn.names.join(' | ') : '没读到'));
+      add('0.91 点开关：URL 带 idleOnly=1，且既有 usageDays=1 没被丢掉',
+        !!idleAfterOn && /[?&]idleOnly=1(&|$)/.test(idleAfterOn.url) && /[?&]usageDays=1(&|$)/.test(idleAfterOn.url),
+        idleAfterOn ? 'search=' + (idleAfterOn.url || '（空）') : '没读到 URL');
+      // 切档不能把开关丢掉（两个参数各自读写、互不覆盖）：换到 30 天，`idleOnly=1` 得活着。
+      const idleClickDays = await clickDays(30);
+      const idleDaysThirty = await waitFor(`(() => {
+        if (!/[?&]idleOnly=1(&|$)/.test(location.search)) return null;
+        if (!/[?&]usageDays=30(&|$)/.test(location.search)) return null;
+        const rows = [...document.querySelectorAll('.skills-item:not(.is-ghost)')];
+        if (!rows.length) return null;
+        return rows.every(node => node.getAttribute('data-skill-idle') === '1') ? { search: location.search } : null;
+      })()`, 60, 150);
+      add('0.91 筛选中切档：URL 同时留着 idleOnly=1 和 usageDays=30，清单仍是冷的那些',
+        !!idleDaysThirty, idleDaysThirty ? 'search=' + idleDaysThirty.search
+          : `等不到「idleOnly=1 + usageDays=30 + 全是冷条」的状态（点 30 天${idleClickDays.ok ? '成功' : '失败：' + idleClickDays.detail}）`);
+      // ---- 再点一次：恢复 ----
+      const idleOff = await clickIdleOnly();
+      const idleRestored = await waitFor(`(() => {
+        const button = document.querySelector('button[data-skills-idle-only]');
+        if (!button || button.getAttribute('aria-pressed') !== 'false') return null;
+        if (/[?&]idleOnly=1(&|$)/.test(location.search)) return null;
+        const rows = [...document.querySelectorAll('.skills-item:not(.is-ghost)')];
+        return rows.length > 0 && rows.some(node => node.getAttribute('data-skill-idle') !== '1')
+          ? { rows: rows.length } : null;
+      })()`, 60, 150);
+      const idleSearchOff = await evaluate(cdp, 'location.search').catch(() => '');
+      add('0.91 再点一次：清单恢复全部技能，URL 去掉 idleOnly（usageDays 仍留着）',
+        !!idleRestored && /[?&]usageDays=30(&|$)/.test(String(idleSearchOff || ''))
+        && !/[?&]idleOnly=1(&|$)/.test(String(idleSearchOff || '')),
+        `点击${idleOff.ok ? '成功' : '失败：' + idleOff.detail} · 恢复后 ${idleRestored ? idleRestored.rows : '?'} 条`
+        + ' · search=' + (idleSearchOff || '（空）'));
+
       // 0.89.0「挡掉」的正数分支只能在演示模式下验：真后端的 crates 还没加这个字段，
       // 真实例里永远没有 > 0 的行（上面的表达式已经把「老后端 → 全是 —」钉住了）。
       // `?demo=1` 走 mock（doc-draft 挡 3、code-review 挡 1），这里验数字、`—`、解释句
@@ -3420,6 +3570,49 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('窄屏：三颗时间窗没有把整页顶出横向滚动',
         document.documentElement.scrollWidth <= window.innerWidth + 2,
         'scrollWidth=' + document.documentElement.scrollWidth + ' · innerWidth=' + window.innerWidth);
+      // 0.91.0：冷标记（名字后面的「没被用过」）与「只看没被用过的」开关，390 宽下都得待在框里。
+      // 标记是 nowrap 的（四个字不许被拆散），所以让位只能由名字那截去省略号——这里量的是
+      // 「标记没撑出自己那张卡片」，而不是「标记完整显示」（允许被截，不允许顶出去）。
+      const idleNode = find(${JSON.stringify(IDLE_SKILL_NAME)});
+      const idleMark = idleNode ? idleNode.querySelector('.skills-item-idle') : null;
+      add('窄屏：冷技能带 data-skill-idle="1" 且名字后有「没被用过」',
+        !!idleNode && idleNode.getAttribute('data-skill-idle') === '1' && clean(idleMark) === '没被用过',
+        idleNode ? 'data-skill-idle=' + String(idleNode.getAttribute('data-skill-idle'))
+          + ' · 标记=' + JSON.stringify(clean(idleMark)) : '左栏没有 ' + ${JSON.stringify(IDLE_SKILL_NAME)});
+      if (idleMark && idleNode) {
+        const markRect = idleMark.getBoundingClientRect();
+        const cardRect = idleNode.getBoundingClientRect();
+        // 只量「标记没撑出自己那颗卡片」：≤899px 时 「.skills-items」 本来就是横向滚动条，
+        // 卡片 right 越过视口是**既有设计**（卡在滚动容器里滑），不是溢出——页级不横向滚动由
+        // 上面那条 scrollWidth 断言管。这里再要求标记 right ≤ 视口就等于要求「卡片必须刚好在屏内」，那是错的。
+        add('窄屏：冷标记没撑出自己那颗卡片（nowrap 的四个字只许被截、不许顶出去）',
+          markRect.width > 0 && markRect.right <= cardRect.right + 1,
+          '标记 [' + Math.round(markRect.left) + '→' + Math.round(markRect.right) + '] 宽 ' + Math.round(markRect.width)
+          + ' · 卡片 right=' + Math.round(cardRect.right) + ' · 卡片在横向滚动容器内滚动，页级 scrollWidth='
+          + document.documentElement.scrollWidth
+          + (() => {
+            // scrollWidth === 盒宽 ⇒ 没被省略号截断（文字完整，只是窄屏字形本来就窄）。
+            const cs = getComputedStyle(idleMark);
+            return ' · 自身 scrollWidth=' + idleMark.scrollWidth + ' / 盒宽 ' + Math.round(markRect.width)
+              + '（相等=没被省略号截）· maxWidth=' + cs.maxWidth + ' 相对 head ' + Math.round(idleMark.parentElement.getBoundingClientRect().width);
+          })());
+      } else add('窄屏：冷标记没撑出自己那颗卡片（nowrap 的四个字只许被截、不许顶出去）', false, '没有 .skills-item-idle');
+      const idleToggle = document.querySelector('button[data-skills-idle-only]');
+      const idleRowBox = document.querySelector('.skills-idle-row');
+      if (idleToggle && idleRowBox) {
+        const toggleRect = idleToggle.getBoundingClientRect();
+        const rowRect = idleRowBox.getBoundingClientRect();
+        add('窄屏：开关整颗在视口内，自己那一行也不横向溢出',
+          toggleRect.left >= -2 && toggleRect.right <= window.innerWidth + 2
+          && rowRect.left >= -2 && rowRect.right <= window.innerWidth + 2
+          && idleRowBox.scrollWidth <= idleRowBox.clientWidth + 2
+          && document.documentElement.scrollWidth <= window.innerWidth + 2,
+          '开关 [' + Math.round(toggleRect.left) + '→' + Math.round(toggleRect.right) + ']'
+          + ' · 行 [' + Math.round(rowRect.left) + '→' + Math.round(rowRect.right) + ']'
+          + ' · 行 clientWidth=' + idleRowBox.clientWidth + ' scrollWidth=' + idleRowBox.scrollWidth
+          + ' · 整页 scrollWidth=' + document.documentElement.scrollWidth + ' · 视口 ' + window.innerWidth);
+      } else add('窄屏：开关整颗在视口内，自己那一行也不横向溢出', false,
+        '没有 button[data-skills-idle-only] 或 .skills-idle-row');
       return { checks };
     })()`,
     after: async ({ cdp, seed }) => {

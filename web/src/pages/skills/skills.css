@@ -128,6 +128,37 @@
   background-size: 200% 100%; animation: skills-shimmer 1.4s ease-in-out infinite;
 }
 .skills-list-empty { margin: 6px 2px; color: var(--muted); font-size: 11.5px; line-height: 1.6; }
+/* ---------------------------------------------------------------- 冷技能（0.91.0） */
+/* 「没被用过」= 当前窗口内挑中 / 检索 / 读 / 挡掉四项全 0。它不是错误、不是警告：
+   所以不用红色、不用 `--warn`、不给整条卡片上底色（那会和 hover / `is-active` 抢同一块背景）。
+   只在左沿加一道很浅的竖线 + 名字后面跟一颗小字：扫一列时能分出「这些还没轮到」，
+   但不会比启用状态与选中态更抢眼——它描述的是无人问津，不是有人出事。 */
+.skills-item[data-skill-idle='1'] {
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--muted) 26%, transparent);
+}
+.skills-item[data-skill-idle='1']:hover { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--muted) 46%, transparent); }
+.skills-item.is-active[data-skill-idle='1'] { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent) 34%, transparent); }
+/* 名字后面的小字：`nowrap` 是硬要求（「没被用过」四个字不许折成两行把名字挤没），
+   `flex: 0 0 auto` 让它保尺寸、由 `<b>` 去省略号——标记是身份，名字可以截。 */
+.skills-item-idle {
+  flex: 0 0 auto; max-width: 52%; color: var(--dim);
+  font: 10px var(--mono); letter-spacing: .02em; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.skills-item.is-active .skills-item-idle { color: var(--muted); }
+/* 开关那一行：单独一行、可与搜索/统计那几块拉开距离；允许换行，390 宽下不顶出横向滚动。 */
+.skills-idle-row { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.skills-idle-toggle { max-width: 100%; white-space: nowrap; }
+/* `skills-chip` 自身没有 disabled 态（0.90.0 的三档是自己补的，见 `.skills-usage-day:disabled`）：
+   这里补一份——`N 为 0` 与「台账还没回来」两种情况下它只是说明，不是可以按的按钮。 */
+.skills-idle-toggle[disabled] {
+  color: var(--dim); border-color: var(--soft-line); background: transparent;
+  cursor: default; opacity: .78;
+}
+.skills-idle-toggle[disabled]:hover { color: var(--dim); border-color: var(--soft-line); }
+/* 开着开关但一条冷的都没有：这是「这一屏已经筛过了」的结论行，不是错误行——
+   语气与 `.skills-list-empty` 一致，颜色再弱一档（结论比「搜不到」更轻）。 */
+.skills-idle-empty { margin: 6px 2px; color: var(--dim); font-size: 11.5px; line-height: 1.6; }
 @keyframes skills-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 
 /* ---------------------------------------------------------------- 复盘条 */
@@ -730,6 +761,9 @@
   /* 窄屏（含 390×844）：台账小字再缩一点、严格限制在卡片内，避免横向溢出。 */
   .skills-item-usage { max-width: 100%; font-size: 10px; }
   .skills-item-thin { max-width: 100%; }
+  /* 冷标记与开关（0.91.0）：字号跟台账小字一起降一档、宽度严格收在卡片/视口里。 */
+  .skills-item-idle { max-width: 46%; font-size: 9.5px; }
+  .skills-idle-toggle { max-width: 100%; font-size: 10.5px; }
   /* 顶栏统计：窄屏只多占一行，不 nowrap、不把左栏撑宽（`anywhere` 兜住没有空格的长串）。 */
   .skills-thin-summary { max-width: 100%; font-size: 10px; white-space: normal; overflow-wrap: anywhere; }
   /* 描述字数与保存前的警告：允许折行、不横向溢出；警告独占一行，别和按钮挤在同一行里断字。 */
