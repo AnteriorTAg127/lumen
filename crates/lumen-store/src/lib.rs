@@ -89,8 +89,8 @@ pub use presets::{
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use session_schedules::{
     NewSessionSchedule, SessionSchedule, SessionSchedulePatch, SCHEDULE_DUE_LIMIT_MAX,
-    SCHEDULE_EVERY_SECS_MAX, SCHEDULE_EVERY_SECS_MIN, SCHEDULE_NAME_MAX_CHARS,
-    SCHEDULE_PROMPT_MAX_CHARS,
+    SCHEDULE_EVERY_SECS_MAX, SCHEDULE_EVERY_SECS_MIN, SCHEDULE_FAILING_LIMIT_MAX,
+    SCHEDULE_NAME_MAX_CHARS, SCHEDULE_PROMPT_MAX_CHARS,
 };
 pub use sessions::{auto_title, SessionFilter, SessionRefs};
 pub use skill_index::{shared_index, tokenize, IndexStats, SearchOutcome, SkillIndex, SkillMatch};

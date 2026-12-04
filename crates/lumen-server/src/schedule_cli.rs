@@ -12,6 +12,10 @@
 //! - **不读库外的东西**。`--session` 只透传给 `list_session_schedules`，会话存不
 //!   存在由 store 判（不存在时是 404 文案，不是空列表）。
 //!
+//! `list --failing` 是体检 `schedules.failing` 的命令行那一半：查的是**同一个 store
+//! 方法**（`failing_session_schedules`），所以「哪几条算在报错」只有一份定义——
+//! 禁用中的不算、`last_error` 空的不算。
+//!
 //! 退出码沿用其它子命令的约定：0 成功、1 运行期失败（读库/写库）、2 参数写错
 //! （`--every` 越界、必填缺失——后者由 clap 直接按 2 退出）。
 
@@ -35,7 +39,7 @@ pub struct ScheduleCli {
 
 #[derive(Debug, Subcommand)]
 pub enum ScheduleAction {
-    /// 列出定时任务（默认全库，`--session` 只看某个会话）
+    /// 列出定时任务（默认全库，`--session` 只看某个会话，`--failing` 只看在报错的）
     List(ListArgs),
     /// 新建一条：到点把 prompt 喂给会话
     Add(AddArgs),
@@ -50,6 +54,9 @@ pub struct ListArgs {
     /// 只看某个会话的定时任务
     #[arg(long, value_name = "ID")]
     pub session: Option<String>,
+    /// 只列「最近一轮执行失败、且仍然启用」的任务（体检 `schedules.failing` 的那一批）
+    #[arg(long)]
+    pub failing: bool,
     /// 输出 JSON（字段与 HTTP 响应一致）
     #[arg(long)]
     pub json: bool,
@@ -122,18 +129,46 @@ fn run_inner(action: &ScheduleAction, data_dir: Option<PathBuf>) -> lumen_core::
 
     match action {
         ScheduleAction::List(list) => {
-            let items = runtime.block_on(
-                store.list_session_schedules(list.session.as_deref().filter(|s| !s.is_empty())),
-            )?;
+            let session = list.session.as_deref().filter(|s| !s.is_empty());
+            let items = if list.failing {
+                // 与体检项同一个查询：禁用中的不算，`last_error` 空的不算。
+                // 上限交给 store 的 `clamp(1, 200)`，这里要的是「全部」。
+                let mut items = runtime.block_on(
+                    store.failing_session_schedules(lumen_store::SCHEDULE_FAILING_LIMIT_MAX),
+                )?;
+                if let Some(session) = session {
+                    items.retain(|item| item.session_id == session);
+                }
+                items
+            } else {
+                runtime.block_on(store.list_session_schedules(session))?
+            };
+            // `--json` 的形状不变：还是那个数组（过滤之后的那一批），字段与 HTTP 一致。
             if list.json {
                 print_json(&items)?;
-            } else if items.is_empty() {
+                return Ok(());
+            }
+            if items.is_empty() {
                 // 空列表也打一行：脚本里 `| wc -l` 得到 0 比「什么都没有」更好判断。
-                println!("（没有定时任务）");
-            } else {
-                for item in &items {
-                    println!("{}", human_line(item));
-                }
+                println!(
+                    "{}",
+                    if list.failing {
+                        "（没有一直在失败的任务）"
+                    } else {
+                        "（没有定时任务）"
+                    }
+                );
+                return Ok(());
+            }
+            for item in &items {
+                println!("{}", human_line(item));
+            }
+            if list.failing {
+                // 末尾这一行是给人看的总结：数一数，再给下一步命令。
+                println!(
+                    "{} 条一直在失败（修好后 lumen schedule run <id> 先手动排一次）",
+                    items.len()
+                );
             }
             Ok(())
         }

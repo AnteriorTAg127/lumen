@@ -1,5 +1,6 @@
-//! 体检：`GET /api/doctor` 与 `lumen doctor [--json]` 共用的十三项固定检查，技能库非空时
-//! 末尾再按需追加两项技能体检（`skills.thin-description`、`skills.idle`）。
+//! 体检：`GET /api/doctor` 与 `lumen doctor [--json]` 共用的十四项固定检查，技能库非空时
+//! 末尾再按需追加两项技能体检（`skills.thin-description`、`skills.idle`）。十四项里
+//! `schedules.failing` 只在真有执行失败的任务时出现（理由同技能两项，见下）。
 //!
 //! 与诊断包（[`super::diagnostics`]）的分工：诊断包是「一大坨状态」，给人贴工单；
 //! 体检是**一组检查项**，每项一句结论 + 一句该怎么办。两者都不写数据目录。
@@ -22,7 +23,7 @@
 //! `--fix` 是第三条路（见 [`apply_fixes`]）：**只做三件安全动作**——建
 //! `<data>/exports/`、清掉超过 1 小时的 `plugin-config/**/*.tmp`、用
 //! `prune_plugin_stats_daily(90)` 修剪按天台账。三个动作互相独立，一个失败只记一条
-//! `failed`，不影响另外两个。做完**不重跑检查**：报告里的十三项（+ 按需的两项技能体检）仍是修复前那一刻的状态
+//! `failed`，不影响另外两个。做完**不重跑检查**：报告里的十四项（+ 按需的两项技能体检）仍是修复前那一刻的状态
 //! （否则看起来像「修好了」，而事实是下一轮体检才知道）。`--dry-run` 只报计划，
 //! 一个字节都不改。`GET /api/doctor` 永远走只读那条，`fixes` 不出现。
 //!
@@ -51,9 +52,14 @@ use crate::error::IntoApi;
 use crate::{plugins_bridge, ApiResult, AppState, VERSION};
 
 /// 检查项 id，顺序即输出顺序。**这是对外契约**，改名 = 破坏兼容。
-pub const CHECK_IDS: [&str; 13] = [
+///
+/// `schedules.failing` 在列表里，但**一条失败任务都没有时它不出现**（见
+/// [`schedules_failing_check`]）：这一条与技能两项同策略，`checks` 里少一行比多一行
+/// 「0 条失败」更有信息量。
+pub const CHECK_IDS: [&str; 14] = [
     "data-dir",
     "data.dir-fs",
+    "schedules.failing",
     "instance-lock",
     "database",
     "plugins",
@@ -110,18 +116,21 @@ pub const FIX_IDS: [&str; 3] = ["backup-dir", "tmp-cleanup", "prune-stats"];
 
 /// **只报告、`--fix` 不动**的检查项（`Check::fixable == false` 的那几项）。
 ///
-/// `data.dir-fs` + 两项会话引用体检 + 两项技能体检。为什么不动：
+/// `data.dir-fs` + `schedules.failing` + 两项会话引用体检 + 两项技能体检。为什么不动：
 ///
 /// - `data.dir-fs` 要动的是**挂载本身**（把数据目录搬到本地盘），体检没有权限也没有
 ///   资格替人挪数据；它只负责把「`flock` 在这里不一定互斥」说出来。
+/// - `schedules.failing` 要动的是**用户的定时任务**（改还是停），而体检不知道那个
+///   401 是提供商挂了还是人把 key 删了；`--fix` 里改别人的任务比不动更糟。
 /// - 两项会话引用体检一旦"修"，改的就是会话本身（清 `meta.presetId`、从
 ///   `meta.skills` 里删名字、甚至删会话），而会话是用户的内容，删改不可逆。
 /// - `skills.thin-description` 要改的是人写的描述文本、`skills.idle` 要在「删技能」和
 ///   「补说明 + 加白名单」之间选一条，体检更没理由替人编一句话或删一个技能。
 ///
-/// 五者都只负责把问题摆出来，怎么修由人决定。
-pub const MANUAL_CHECK_IDS: [&str; 5] = [
+/// 六者都只负责把问题摆出来，怎么修由人决定。
+pub const MANUAL_CHECK_IDS: [&str; 6] = [
     "data.dir-fs",
+    "schedules.failing",
     "sessions.preset-missing",
     "sessions.skill-missing",
     "skills.thin-description",
@@ -155,7 +164,7 @@ const SESSION_REF_WARN_MAX: usize = 4;
 
 /// `--fix` 报告里那句必须写清的话：修完不重跑检查。
 pub const FIXES_NOTE: &str =
-    "修复在十三项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十三项），下一轮体检才知道修好没有。";
+    "修复在十四项固定检查之后执行，且做完不重跑检查：上面的结果仍是修复前那一刻的状态（两条按需出现的技能体检 skills.thin-description / skills.idle 不计入那十四项；schedules.failing 一条失败任务都没有时也不占行），下一轮体检才知道修好没有。";
 
 /// 检查项的等级。序列化成 `ok` / `warn` / `fail`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -223,7 +232,8 @@ pub struct Summary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
-    /// 十三项检查，顺序同 [`CHECK_IDS`]。
+    /// 固定检查，顺序同 [`CHECK_IDS`]（`schedules.failing` 一条失败任务都没有时不出现，
+    /// 所以行数可能是 13 或 14）。
     pub checks: Vec<Check>,
     /// 按等级计数。
     pub summary: Summary,
@@ -293,12 +303,12 @@ async fn doctor(State(state): State<Arc<AppState>>) -> ApiResult<Json<Report>> {
     Ok(Json(report(&state.store, &state.config, &plugins).await))
 }
 
-/// 跑一遍十三项检查。路由与 `lumen doctor` 都走这里，判定只有一份。
+/// 跑一遍固定检查。路由与 `lumen doctor` 都走这里，判定只有一份。
 pub async fn report(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -> Report {
     finish(run_checks(store, config, plugins).await)
 }
 
-/// `lumen doctor --fix` 的报告：先跑十三项检查（**修复前**那一刻的状态），再执行三类
+/// `lumen doctor --fix` 的报告：先跑固定检查（**修复前**那一刻的状态），再执行三类
 /// 安全动作，把结果挂到 `fixes` 上。检查**不会**在修复之后重跑——见 [`FIXES_NOTE`]。
 ///
 /// `dry_run` 只报计划，一个字节都不改（三个动作在 dry-run 下都不可能返回 `done`）。
@@ -348,7 +358,13 @@ async fn run_checks(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -
         sessions_preset_check(session_refs.as_deref(), presets.as_deref()),
         sessions_skill_check(config, session_refs.as_deref()),
     ];
-    // 第 14 / 15 项按需出现：技能库为空时它们没有诊断意义，连行都不占。
+    // `schedules.failing` 的位置写死在 `data.dir-fs` 之后（`CHECK_IDS` 的第 3 项），
+    // 但**一条在报错的任务都没有时整行不出现**：没有诊断意义就不占行，比多一行
+    // 「0 个失败」干净，也免得人扫过这张表。所以它是先建列表、再插进去。
+    if let Some(item) = schedules_failing_check(store).await {
+        checks.insert(2, item);
+    }
+    // 技能两项按需出现（追加在最后）：技能库为空时它们没有诊断意义，连行都不占。
     // 顺序写死成 thin → idle（`checks` 的顺序是对外契约，与 [`MANUAL_CHECK_IDS`] 无关）。
     if let Some(item) = skills_thin_check(&config.data_dir.join(SKILLS_DIR)) {
         checks.push(item);
@@ -356,14 +372,20 @@ async fn run_checks(store: &Store, config: &AppConfig, plugins: &[PluginInfo]) -
     if let Some(item) = skills_idle_check(store, &config.data_dir.join(SKILLS_DIR)).await {
         checks.push(item);
     }
-    debug_assert!(
-        checks
-            .iter()
-            .map(|item| item.id)
-            .take(CHECK_IDS.len())
-            .eq(CHECK_IDS),
-        "检查项顺序与 CHECK_IDS 不一致（第 14 项之前必须逐项对齐）"
-    );
+    // 固定项的顺序即 `CHECK_IDS` 的顺序。`schedules.failing` 允许整行缺席（一条失败
+    // 任务都没有时），所以比的是「实际出现的固定项」是否按 `CHECK_IDS` 排好，而不是
+    // 逐项对齐——技能那两项不在 `CHECK_IDS` 里，靠末尾的位置保证。
+    let fixed: Vec<&str> = checks
+        .iter()
+        .map(|item| item.id)
+        .filter(|id| CHECK_IDS.contains(id))
+        .collect();
+    let ordered: Vec<&str> = CHECK_IDS
+        .iter()
+        .copied()
+        .filter(|id| fixed.contains(id))
+        .collect();
+    debug_assert_eq!(fixed, ordered, "固定检查必须按 CHECK_IDS 的顺序出现");
     checks
 }
 
@@ -543,7 +565,120 @@ fn other_os_data_dir_fs_check(config: &AppConfig) -> Check {
 }
 
 // ---------------------------------------------------------------------------
-// 3) instance-lock：锁文件 / 心跳 / 本进程是否持锁
+// 3) schedules.failing：最近一轮跑挂了的定时任务还在每轮 tick 里重试
+// ---------------------------------------------------------------------------
+//
+// 它是**按需出现的固定项**：一条在报错的任务都没有时连行都不占（策略同技能两项），
+// 但它仍然在 [`CHECK_IDS`] 里——位置紧挨 `data.dir-fs`，因为这两项说的都是
+// 「实例照常在跑，只是某条流水线一直在失败」。
+//
+// 禁用中的任务不算：那是用户自己关掉的，属于「明确不要了」，不是「一直在报错」。
+
+/// 错误串进 `detail` 前截多少字符：`last_error` 常常是整段 HTML 或 JSON，全塞进来会
+/// 把一行结论变成一坨。
+const SCHEDULE_ERROR_CHARS: usize = 60;
+
+/// 失败任务的等级阈值：1~2 个 → `Warn`，3 个及以上 → `Fail`。
+///
+/// 一个任务挂着可能只是那次网络抖了、provider 临时 502；攒到 3 个说明「每个 tick 都在
+/// 烧 token 与配额」已经是常态，而用户还以为它在干活——这时候得当坏消息报。
+const SCHEDULES_FAILING_WARN_MAX: usize = 2;
+
+/// `schedules.failing`：最近一次执行失败、**且仍然启用**的定时任务。
+///
+/// 三条取舍，写在这里免得下一个人"顺手统一"：
+/// - **一条都没有 → 不出现**（返回 `None`）。全是过的任务，硬塞一条「0 个失败」只是让
+///   报告多一行噪音，还会教人扫过这张表。
+/// - **禁用中的不算**：`Store::failing_session_schedules` 的 `WHERE` 里就写着 `enabled = 1`。
+///   用户手动关掉的任务不该让体检永远红着——那会让人学会无视整项检查。
+/// - **`fixable: false`**（在 [`MANUAL_CHECK_IDS`] 里）：要修的是提供商/网络/凭据，体检
+///   不知道那个 401 是提供商挂了还是人把 key 删了；`--fix` 替人改任务（改间隔 / 停用）
+///   比不动更糟。
+async fn schedules_failing_check(store: &Store) -> Option<Check> {
+    const ID: &str = "schedules.failing";
+    const TITLE: &str = "定时任务执行失败";
+    // 上限交给 store 的 `clamp(1, 200)`，这里只要能拿到「全部」就够：
+    // 报告只列前 [`TOP_N`] 个，而 200 条失败任务的实例早就不止一处该报了。
+    let failing = match store
+        .failing_session_schedules(lumen_store::SCHEDULE_FAILING_LIMIT_MAX)
+        .await
+    {
+        Ok(items) => items,
+        // 读不出来就照实报坏：`hint` 指回 `database`，别把这行吞成 ok。
+        Err(err) => return Some(read_fail(ID, TITLE, "定时任务表", &err.to_string())),
+    };
+    if failing.is_empty() {
+        return None;
+    }
+
+    let facts = json!({
+        "failing": failing.len(),
+        "items": failing
+            .iter()
+            .take(TOP_N)
+            .map(|item| json!({
+                "id": item.id,
+                "name": item.name,
+                "sessionId": item.session_id,
+                "error": item.last_error.as_deref().map(error_head),
+            }))
+            .collect::<Vec<_>>(),
+    });
+
+    let listed: Vec<String> = failing
+        .iter()
+        .take(TOP_N)
+        .map(|item| {
+            format!(
+                "{}（{}）",
+                item.name,
+                item.last_error
+                    .as_deref()
+                    .map(error_head)
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    let mut detail = format!(
+        "{} 个启用的定时任务最近一轮执行失败（每个 tick 都会重试，token 与配额照烧）：{}",
+        failing.len(),
+        listed.join("、")
+    );
+    if failing.len() > TOP_N {
+        // 「等 N 个」里的 N 是总数，不是剩下的条数。
+        detail.push_str(&format!(" 等 {} 个", failing.len()));
+    }
+
+    let level = if failing.len() > SCHEDULES_FAILING_WARN_MAX {
+        Level::Fail
+    } else {
+        Level::Warn
+    };
+
+    Some(with_remedy(
+        check(
+            ID,
+            level,
+            TITLE,
+            detail,
+            "看 `lumen schedule list` 的最后一列，或 `/schedules` 页的红色小字。",
+            facts,
+        ),
+        "修好提供商/网络后 `lumen schedule run <id>` 先手动排一次；不想再跑就先停用。",
+    ))
+}
+
+/// `last_error` 掐头：超过 [`SCHEDULE_ERROR_CHARS`] 个字符就补一个省略号。
+fn error_head(text: &str) -> String {
+    let mut out: String = text.trim().chars().take(SCHEDULE_ERROR_CHARS).collect();
+    if text.trim().chars().count() > SCHEDULE_ERROR_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 4) instance-lock：锁文件 / 心跳 / 本进程是否持锁
 // ---------------------------------------------------------------------------
 
 /// 锁文件里我们关心的那几个字段。
@@ -750,7 +885,7 @@ fn process_is_lumen(pid: u32) -> Option<bool> {
 }
 
 // ---------------------------------------------------------------------------
-// 4) database：版本 / quick_check / WAL
+// 5) database：版本 / quick_check / WAL
 // ---------------------------------------------------------------------------
 
 async fn database_check(store: &Store, config: &AppConfig) -> Check {
@@ -857,7 +992,7 @@ async fn database_check(store: &Store, config: &AppConfig) -> Check {
 }
 
 // ---------------------------------------------------------------------------
-// 5) plugins：装了多少、谁没加载
+// 6) plugins：装了多少、谁没加载
 // ---------------------------------------------------------------------------
 
 fn plugins_check(plugins: &[PluginInfo]) -> Check {
@@ -975,7 +1110,7 @@ fn plugins_check(plugins: &[PluginInfo]) -> Check {
 }
 
 // ---------------------------------------------------------------------------
-// 6) plugin-grants：申请了 http 却没授权
+// 7) plugin-grants：申请了 http 却没授权
 // ---------------------------------------------------------------------------
 
 /// 每个声明了 `http` 的插件：是否已授权。第二个值只在读授权表失败时是 `Some`。
@@ -1064,7 +1199,7 @@ fn plugin_grants_check(plugins: &[PluginInfo], http: &HttpGrants) -> Check {
 }
 
 // ---------------------------------------------------------------------------
-// 7) providers：有没有能用的对话提供商
+// 8) providers：有没有能用的对话提供商
 // ---------------------------------------------------------------------------
 
 fn providers_check(
@@ -1192,7 +1327,7 @@ fn providers_check(
 }
 
 // ---------------------------------------------------------------------------
-// 8) network：只报配置，不做外网探测
+// 9) network：只报配置，不做外网探测
 // ---------------------------------------------------------------------------
 
 fn network_check(settings: &Result<AppSettings, String>) -> Check {
@@ -1276,7 +1411,7 @@ fn mask_proxy(proxy: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 9) disk
+// 10) disk
 // ---------------------------------------------------------------------------
 
 fn disk_check(config: &AppConfig) -> Check {
@@ -1327,7 +1462,7 @@ fn disk_check(config: &AppConfig) -> Check {
 }
 
 // ---------------------------------------------------------------------------
-// 10) backup：有没有一份能恢复的东西
+// 11) backup：有没有一份能恢复的东西
 // ---------------------------------------------------------------------------
 
 fn backup_check(config: &AppConfig) -> Check {
@@ -1417,7 +1552,7 @@ fn backup_check(config: &AppConfig) -> Check {
 }
 
 // ---------------------------------------------------------------------------
-// 11) upgrade：自动升级策略
+// 12) upgrade：自动升级策略
 // ---------------------------------------------------------------------------
 
 /// 插件自动升级这一项：策略事实 + 定期检查事实。
@@ -1881,7 +2016,7 @@ fn stats_cutoff(keep_days: i64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 12) sessions.preset-missing / 13) sessions.skill-missing：会话侧的外部引用
+// 13) sessions.preset-missing / 14) sessions.skill-missing：会话侧的外部引用
 // ---------------------------------------------------------------------------
 //
 // 会话上挂着两处「指向别处」的引用：`meta.presetId`（套用过的预设）与
@@ -2236,10 +2371,10 @@ fn ref_facts(sessions: usize, missing: usize, items: &[RefGroup], key: &str) -> 
 }
 
 // ---------------------------------------------------------------------------
-// 14) skills.thin-description：描述太短，模型挑不准
+// 15) skills.thin-description：描述太短，模型挑不准
 // ---------------------------------------------------------------------------
 //
-// 它是**按需出现的第 14 项**：技能库为空时连行都不占，所以不在 [`CHECK_IDS`] 里。
+// 它是**按需出现的第 15 项**：技能库为空时连行都不占，所以不在 [`CHECK_IDS`] 里。
 
 /// `skills.thin-description`：有几条技能的 description 短到模型难判断什么时候该用。
 ///
@@ -2334,10 +2469,10 @@ fn description_chars(description: &str) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// 15) skills.idle：最近 7 天一次都没被看见的技能（「冷技能」）
+// 16) skills.idle：最近 7 天一次都没被看见的技能（「冷技能」）
 // ---------------------------------------------------------------------------
 //
-// 和 14) 一样是**按需出现的第 15 项**：技能库为空时连行都不占，所以也不在 [`CHECK_IDS`] 里。
+// 和 15) 一样是**按需出现的第 16 项**：技能库为空时连行都不占，所以也不在 [`CHECK_IDS`] 里。
 
 /// `skills.idle`：技能库里那些「最近 7 天一次都没被看见过」的技能。
 ///
@@ -2354,7 +2489,7 @@ fn description_chars(description: &str) -> usize {
 /// 「什么都没发生」——那正是它不满足的条件。所以分母取 `SkillStore::list()`（磁盘上的
 /// 技能库），台账只用来**减掉**已经露过面的名字。
 ///
-/// 三条取舍（与 13) 的写法刻意保持一致）：
+/// 三条取舍（与 14) 的写法刻意保持一致）：
 /// - **技能库为空 → 不出现**（返回 `None`）：没有技能就没有可诊断的东西，一条「0 个技能的
 ///   0 个冷技能」只会教人忽略体检；这也是它进不了 [`CHECK_IDS`] 的原因。
 /// - **1~4 → `Warn`、≥5 → `Fail`**（[`SKILL_IDLE_WARN_MAX`]）：一个冷技能可能只是「还没轮到
@@ -2367,7 +2502,7 @@ async fn skills_idle_check(store: &Store, root: &Path) -> Option<Check> {
     const TITLE: &str = "有没有从没被看见的技能";
     let items = match SkillStore::new(root).list() {
         Ok(items) => items,
-        // 与 13) 同一句措辞：目录读不出来时这一项也判不了，别谎报 ok（`hint` 指回 `database`）。
+        // 与 14) 同一句措辞：目录读不出来时这一项也判不了，别谎报 ok（`hint` 指回 `database`）。
         Err(err) => return Some(read_fail(ID, TITLE, "技能目录", &err.to_string())),
     };
     if items.is_empty() {

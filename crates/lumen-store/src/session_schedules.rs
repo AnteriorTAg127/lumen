@@ -49,6 +49,10 @@ pub const SCHEDULE_PROMPT_MAX_CHARS: usize = 8_000;
 /// 一轮 tick 最多领多少条：上限夹住，防止某个坏掉的库把 tick 拖成分钟级。
 pub const SCHEDULE_DUE_LIMIT_MAX: i64 = 32;
 
+/// 「在报错的任务」最多列多少条：体检只取前 5 个做 `detail`，`--failing` 也只
+/// 用来让人扫一眼。夹在 200 是防一个坏掉的库把输出刷到没法看。
+pub const SCHEDULE_FAILING_LIMIT_MAX: i64 = 200;
+
 /// 所有读取共用的列序，和 [`row_to_schedule`] 一一对应。
 const COLUMNS: &str = "id, session_id, name, prompt, every_secs, enabled, \
                        last_run_at, next_run_at, last_error, runs, created_at, updated_at";
@@ -395,6 +399,35 @@ impl Store {
                 .map_err(db_err)?;
             let rows = stmt
                 .query_map(params![now, limit], row_to_session_schedule)
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 最近一次执行失败、且仍然启用的任务（`last_error` 非空）。
+    ///
+    /// 只读：体检的 `schedules.failing` 和 `schedule list --failing` 都用它，
+    /// 免得两边各写一份 SQL 再各自漂移。
+    ///
+    /// 禁用中的任务**不算**：用户已经手动关了它，就不是「一直在报错」，而是
+    /// 「明确不要了」。把停用的也算进来，只会让体检永远红着、教人无视线。
+    pub async fn failing_session_schedules(&self, limit: i64) -> Result<Vec<SessionSchedule>> {
+        let limit = limit.clamp(1, SCHEDULE_FAILING_LIMIT_MAX);
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {COLUMNS} FROM session_schedules \
+                     WHERE last_error IS NOT NULL AND last_error <> '' AND enabled = 1 \
+                     ORDER BY updated_at DESC, id ASC LIMIT ?1"
+                ))
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![limit], row_to_session_schedule)
                 .map_err(db_err)?;
             let mut out = Vec::new();
             for row in rows {

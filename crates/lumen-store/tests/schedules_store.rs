@@ -480,3 +480,135 @@ async fn validation_rejects_out_of_range_and_unknown_session() {
         other => panic!("不存在的任务应 404：{other:?}"),
     }
 }
+
+#[tokio::test]
+async fn failing_lists_enabled_tasks_with_error_newest_first() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "在报错").await;
+
+    let old = store
+        .create_session_schedule(new_schedule(&session, "早一点的错", 60))
+        .await
+        .unwrap();
+    let new = store
+        .create_session_schedule(new_schedule(&session, "晚一点的错", 120))
+        .await
+        .unwrap();
+    let fine = store
+        .create_session_schedule(new_schedule(&session, "没出过错", 180))
+        .await
+        .unwrap();
+    store
+        .mark_session_schedule_run(
+            &old.id,
+            "2026-01-01T00:01:00.000Z",
+            "2026-01-01T00:02:00.000Z",
+            Some("provider 401"),
+        )
+        .await
+        .unwrap();
+    store
+        .mark_session_schedule_run(
+            &new.id,
+            "2026-01-01T00:05:00.000Z",
+            "2026-01-01T00:06:00.000Z",
+            Some("模型超时"),
+        )
+        .await
+        .unwrap();
+
+    let failing = store.failing_session_schedules(10).await.unwrap();
+    let ids: Vec<&str> = failing.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![new.id.as_str(), old.id.as_str()],
+        "更新得晚的排前面"
+    );
+    assert!(
+        !ids.contains(&fine.id.as_str()),
+        "没出过错的不能出现：{}",
+        fine.name
+    );
+
+    // limit 同样夹在 1..=200：0 只给一条，999 不报错。
+    assert_eq!(store.failing_session_schedules(0).await.unwrap().len(), 1);
+    assert_eq!(store.failing_session_schedules(999).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn failing_skips_disabled_and_cleared_tasks() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "停用与修好").await;
+
+    let disabled = store
+        .create_session_schedule(new_schedule(&session, "关了但有错", 60))
+        .await
+        .unwrap();
+    store
+        .update_session_schedule(
+            &disabled.id,
+            SessionSchedulePatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .mark_session_schedule_run(
+            &disabled.id,
+            "2026-01-01T00:01:00.000Z",
+            "2026-01-01T00:02:00.000Z",
+            Some("provider 401"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_session_schedule(&disabled.id)
+            .await
+            .unwrap()
+            .last_error
+            .as_deref(),
+        Some("provider 401"),
+        "错误确实写在库上"
+    );
+    assert!(
+        store
+            .failing_session_schedules(10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "禁用的任务不算「一直在失败」，用户是自己关掉的"
+    );
+
+    // 启用但修好了（成功一轮把 last_error 清回 NULL）也不算。
+    let fixed = store
+        .create_session_schedule(new_schedule(&session, "修好了", 60))
+        .await
+        .unwrap();
+    store
+        .mark_session_schedule_run(
+            &fixed.id,
+            "2026-01-01T00:03:00.000Z",
+            "2026-01-01T00:04:00.000Z",
+            Some("模型超时"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.failing_session_schedules(10).await.unwrap().len(), 1);
+    store
+        .mark_session_schedule_run(
+            &fixed.id,
+            "2026-01-01T00:05:00.000Z",
+            "2026-01-01T00:06:00.000Z",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(store
+        .failing_session_schedules(10)
+        .await
+        .unwrap()
+        .is_empty());
+}

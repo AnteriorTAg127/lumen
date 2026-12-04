@@ -1,4 +1,5 @@
-//! 体检的契约：十三项都在、等级语义不被滥用、`--json` 的形状能贴给脚本。
+//! 体检的契约：固定检查都在（`schedules.failing` 只在有失败任务时出现）、等级语义不被滥用、
+//! `--json` 的形状能贴给脚本。
 //!
 //! 全部只靠响应正文断言——用户拿到的就是这个 JSON，CLI 的 `--json` 原样打它。
 //!
@@ -23,7 +24,7 @@ use lumen_core::config::AppConfig;
 use lumen_core::ids;
 use lumen_core::models::{AgentPreset, Session};
 use lumen_mcp::McpManager;
-use lumen_store::{DailyStats, Store};
+use lumen_store::{DailyStats, NewSessionSchedule, SessionSchedulePatch, Store};
 use lumen_tools::ToolRegistry;
 
 const TOKEN: &str = "doctor-fixture";
@@ -103,6 +104,53 @@ fn check<'a>(body: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("checks 里没有 `{id}`：{}", body["checks"]))
 }
 
+/// 夹具里没有定时任务时 `schedules.failing` 整行不出现：固定检查剩 [`CHECK_IDS`] 去掉它。
+fn fixed_ids_without_schedules() -> Vec<&'static str> {
+    CHECK_IDS
+        .iter()
+        .copied()
+        .filter(|id| *id != "schedules.failing")
+        .collect()
+}
+
+/// 一条定时任务（启用、每 10 分钟）。
+fn new_schedule(session_id: &str, name: &str) -> NewSessionSchedule {
+    NewSessionSchedule {
+        session_id: session_id.to_owned(),
+        name: name.to_owned(),
+        prompt: format!("{name}：看看有没有新进展"),
+        every_secs: 600,
+        enabled: true,
+    }
+}
+
+/// 造一条「最近一轮失败」的任务：`last_error` 由执行记账写进去（不是手改库）。
+///
+/// `ran_at` 显式给：`failing_session_schedules` 按 `updated_at DESC` 排，全部同一刻
+/// 就等于按随机 id 排，测「只列前 5 个」时会飘。
+async fn failing_schedule(
+    store: &Store,
+    session: &str,
+    name: &str,
+    error: &str,
+    ran_at: &str,
+) -> String {
+    let schedule = store
+        .create_session_schedule(new_schedule(session, name))
+        .await
+        .expect("create schedule");
+    store
+        .mark_session_schedule_run(
+            &schedule.id,
+            ran_at,
+            "2026-01-01T00:10:00.000Z",
+            Some(error),
+        )
+        .await
+        .expect("mark failed run");
+    schedule.id
+}
+
 #[tokio::test]
 async fn default_instance_has_no_fail() {
     let (dir, app, _store) = fixture().await;
@@ -114,7 +162,11 @@ async fn default_instance_has_no_fail() {
         .iter()
         .map(|item| item["id"].as_str().expect("id 是字符串"))
         .collect();
-    assert_eq!(ids, CHECK_IDS, "十三项检查，顺序固定");
+    assert_eq!(
+        ids,
+        fixed_ids_without_schedules(),
+        "没有定时任务时固定检查是 13 项：schedules.failing 不出现"
+    );
 
     for item in body["checks"].as_array().unwrap() {
         assert_ne!(
@@ -262,7 +314,11 @@ async fn json_shape_is_stable() {
     );
 
     let checks = body["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), CHECK_IDS.len());
+    assert_eq!(
+        checks.len(),
+        CHECK_IDS.len() - 1,
+        "夹具里没有定时任务：schedules.failing 不出现，所以是 13 行"
+    );
     for item in checks {
         for key in ["id", "level", "title", "detail", "hint", "facts"] {
             assert!(!item[key].is_null(), "{} 缺字段 {key}", item["id"]);
@@ -725,10 +781,14 @@ async fn only_broken_reference_checks_show_up_with_a_remedy() {
     let (_dir, app, _store) = fixture().await;
     let body = get(&app, "/api/doctor").await;
     let checks = body["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), CHECK_IDS.len());
+    assert_eq!(
+        checks.len(),
+        CHECK_IDS.len() - 1,
+        "夹具里没有定时任务：schedules.failing 不出现，所以是 13 行"
+    );
     for item in checks {
         let id = item["id"].as_str().unwrap();
-        // 十三条全绿：连这几项也不该挂 remedy——`ok` 的项没有要补的动作。
+        // 全绿：连这几项也不该挂 remedy——`ok` 的项没有要补的动作。
         assert!(
             item.get("remedy").is_none(),
             "`{id}` 是 {}，不该带 remedy：{}",
@@ -972,7 +1032,11 @@ async fn empty_skill_library_reports_no_thin_check_at_all() {
         .iter()
         .map(|item| item["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, CHECK_IDS, "没有技能就没有诊断意义：不该多出第 13 项");
+    assert_eq!(
+        ids,
+        fixed_ids_without_schedules(),
+        "没有技能就没有诊断意义：不该多出技能那两项"
+    );
     assert!(
         !ids.contains(&"skills.thin-description"),
         "空技能库不出现这一项"
@@ -1219,9 +1283,170 @@ async fn empty_skill_library_has_no_idle_check() {
         .iter()
         .map(|item| item["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, CHECK_IDS, "空技能库时不该多出第 13 / 14 项");
+    assert_eq!(
+        ids,
+        fixed_ids_without_schedules(),
+        "空技能库时不该多出技能那两项"
+    );
     assert!(
         !ids.contains(&"skills.idle"),
         "没有技能就没有冷技能：{ids:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// `schedules.failing`：定时任务一直在失败，体检要一眼看见
+// ---------------------------------------------------------------------------
+
+/// 一条失败任务 → `warn`，`detail` 点名是哪一条，`fixable: false` 且带 `remedy`。
+///
+/// `fail` 的门槛是 3 条（见下一个测试）：一条挂着可能只是那次 provider 502，
+/// 值得说，但不值得让整个体检变红。
+#[tokio::test]
+async fn one_failing_schedule_is_a_warn_that_names_it() {
+    let (_dir, app, store) = fixture().await;
+    let session = store.create_session(Session::new("晨报")).await.unwrap().id;
+    failing_schedule(
+        &store,
+        &session,
+        "早上总结",
+        "provider 401：invalid api key",
+        "2026-01-01T00:01:00.000Z",
+    )
+    .await;
+
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "schedules.failing");
+    assert_eq!(item["level"], "warn", "一条失败任务只 warn：{item}");
+    assert_eq!(item["title"], "定时任务执行失败");
+    assert_eq!(item["facts"]["failing"], 1, "{item}");
+    assert_eq!(item["facts"]["items"][0]["name"], "早上总结", "{item}");
+    assert_eq!(item["facts"]["items"][0]["sessionId"], session.as_str());
+    let detail = item["detail"].as_str().unwrap();
+    assert!(detail.contains("早上总结"), "detail 要点名：{detail}");
+    assert!(
+        detail.contains("provider 401"),
+        "detail 要带一眼错误：{detail}"
+    );
+    assert!(!detail.contains("等 1 个"), "只有一条不补尾巴：{detail}");
+
+    // 位置：紧跟 `data.dir-fs`（CHECK_IDS 的第 3 项），不许乱插。
+    let ids: Vec<&str> = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids[1], "data.dir-fs", "{ids:?}");
+    assert_eq!(ids[2], "schedules.failing", "{ids:?}");
+    assert_eq!(ids[3], "instance-lock", "{ids:?}");
+    assert_eq!(ids.len(), CHECK_IDS.len(), "14 项全在：{ids:?}");
+
+    assert_eq!(item["fixable"], false, "打不开的任务要人修：{item}");
+    let remedy = item["remedy"].as_str().unwrap_or_default();
+    assert!(remedy.contains("lumen schedule run <id>"), "{remedy}");
+    assert!(remedy.contains("停用"), "{remedy}");
+    let hint = item["hint"].as_str().unwrap();
+    assert!(hint.contains("lumen schedule list"), "{hint}");
+    assert!(hint.contains("/schedules"), "{hint}");
+}
+
+/// 三条及以上 → `fail`：每个 tick 都在烧 token 与配额，而用户以为它在干活。
+///
+/// `detail` 只列前 5 个，超过时补「等 N 个」——N 是总数，不是剩下的条数。
+#[tokio::test]
+async fn three_failing_schedules_are_a_fail() {
+    let (_dir, app, store) = fixture().await;
+    let session = store
+        .create_session(Session::new("三条齐挂"))
+        .await
+        .unwrap()
+        .id;
+    // 时间戳递增：最早的那条（早报）在 6 条时就该被挤出前 5。
+    for (index, name) in ["早报", "晚报", "周报"].iter().enumerate() {
+        let ran_at = format!("2026-01-01T00:0{}:00.000Z", index + 1);
+        failing_schedule(&store, &session, name, "provider 401", &ran_at).await;
+    }
+
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "schedules.failing");
+    assert_eq!(item["level"], "fail", "3 条就该当坏消息：{item}");
+    assert_eq!(item["facts"]["failing"], 3, "{item}");
+    let detail = item["detail"].as_str().unwrap();
+    for name in ["早报", "晚报", "周报"] {
+        assert!(detail.contains(name), "detail 要列全 3 个：{detail}");
+    }
+    assert!(!detail.contains("等 3 个"), "刚好 3 个不补尾巴：{detail}");
+
+    // 6 条：仍然 fail，但名单只列前 5 个，「等 N 个」里的 N 是总数。
+    for (index, name) in ["第四", "第五", "第六"].iter().enumerate() {
+        let ran_at = format!("2026-01-01T00:0{}:00.000Z", index + 4);
+        failing_schedule(&store, &session, name, "provider 401", &ran_at).await;
+    }
+    let body = get(&app, "/api/doctor").await;
+    let item = check(&body, "schedules.failing");
+    assert_eq!(item["level"], "fail", "{item}");
+    assert_eq!(item["facts"]["failing"], 6, "{item}");
+    let detail = item["detail"].as_str().unwrap();
+    assert!(detail.contains("等 6 个"), "{detail}");
+    assert!(detail.contains("第六"), "最新的一条必须在前 5：{detail}");
+    assert!(!detail.contains("早报"), "最早那条被挤出前 5：{detail}");
+}
+
+/// 全部停用 → 这一项**不出现**（不是 `Ok`）。
+///
+/// 用户自己关掉的任务不是「一直在报错」，算进来只会让体检永远红着、然后被无视。
+#[tokio::test]
+async fn disabled_failing_schedules_leave_the_check_out() {
+    let (_dir, app, store) = fixture().await;
+    let session = store
+        .create_session(Session::new("关掉了"))
+        .await
+        .unwrap()
+        .id;
+    let id = failing_schedule(
+        &store,
+        &session,
+        "别跑了",
+        "provider 401",
+        "2026-01-01T00:01:00.000Z",
+    )
+    .await;
+    store
+        .update_session_schedule(
+            &id,
+            SessionSchedulePatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let body = get(&app, "/api/doctor").await;
+    let ids: Vec<&str> = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        !ids.contains(&"schedules.failing"),
+        "停用的任务不算失败：{ids:?}"
+    );
+    assert_eq!(ids, fixed_ids_without_schedules(), "{ids:?}");
+
+    // 重新启用就回来：这一项跟的是「启用 + 有错」，不是「曾经出过错」。
+    store
+        .update_session_schedule(
+            &id,
+            SessionSchedulePatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let body = get(&app, "/api/doctor").await;
+    assert_eq!(check(&body, "schedules.failing")["level"], "warn");
 }
