@@ -19,6 +19,7 @@ mod migrate_v17;
 mod migrate_v18;
 mod migrate_v19;
 mod migrate_v2;
+mod migrate_v20;
 mod migrate_v3;
 mod migrate_v4;
 mod migrate_v5;

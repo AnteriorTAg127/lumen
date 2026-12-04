@@ -53,9 +53,10 @@ pub const SCHEDULE_DUE_LIMIT_MAX: i64 = 32;
 /// 用来让人扫一眼。夹在 200 是防一个坏掉的库把输出刷到没法看。
 pub const SCHEDULE_FAILING_LIMIT_MAX: i64 = 200;
 
-/// 所有读取共用的列序，和 [`row_to_schedule`] 一一对应。
+/// 所有读取共用的列序，和 [`row_to_session_schedule`] 一一对应。
 const COLUMNS: &str = "id, session_id, name, prompt, every_secs, enabled, \
-                       last_run_at, next_run_at, last_error, runs, created_at, updated_at";
+                       last_run_at, next_run_at, last_error, last_message_id, last_summary, \
+                       runs, created_at, updated_at";
 
 /// 一条定时任务。
 ///
@@ -73,6 +74,11 @@ pub struct SessionSchedule {
     pub last_run_at: Option<String>,
     pub next_run_at: String,
     pub last_error: Option<String>,
+    /// 最近一次成功产出的消息 id。失败的一轮不覆盖它（`COALESCE` 写入）。
+    pub last_message_id: Option<String>,
+    /// 最近一次成功产出的一句话摘要。同上：失败不清空，用户要能同时看到
+    /// 「上次跑出来的东西」和「这次为什么失败」。
+    pub last_summary: Option<String>,
     pub runs: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -164,6 +170,8 @@ fn row_to_session_schedule(row: &Row<'_>) -> rusqlite::Result<SessionSchedule> {
         last_run_at: row.get("last_run_at")?,
         next_run_at: row.get("next_run_at")?,
         last_error: row.get("last_error")?,
+        last_message_id: row.get("last_message_id")?,
+        last_summary: row.get("last_summary")?,
         runs: row.get("runs")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -217,6 +225,8 @@ impl Store {
             last_run_at: None,
             next_run_at: shift(&now, every_secs)?,
             last_error: None,
+            last_message_id: None,
+            last_summary: None,
             runs: 0,
             created_at: now.clone(),
             updated_at: now,
@@ -438,7 +448,61 @@ impl Store {
         .await
     }
 
-    /// 记录一次执行：写回 `last_run_at` / 下一跳 / 最近错误，`runs += 1`。
+    /// 记录一次执行的结果。`error` 非空表示这一轮失败。
+    ///
+    /// 失败时**不清空**上一次成功的 `last_summary`：用户看到「上次跑出来的东西」+「这次失败」，
+    /// 比只看到错误更有用。
+    ///
+    /// 一条 UPDATE 写完五个字段（`last_run_at` / `next_run_at` / `last_error` /
+    /// `runs + 1` / `updated_at`），两个产出列走 `COALESCE`：
+    ///
+    /// - `last_message_id = COALESCE(?6, last_message_id)`
+    /// - `last_summary = COALESCE(?7, last_summary)`
+    ///
+    /// 这里**不能**写成「没值就写 NULL」：失败那一轮没有产出，传的是 `None`，直接赋值
+    /// 会把上一次成功的摘要擦掉，用户点开只剩一句报错，反而丢了「这任务到底产出过什么」
+    /// 这条唯一有用的信息。反过来，成功一轮传 `Some` 才会覆盖（`COALESCE` 取第一个
+    /// 非 NULL 参数），所以「上次成功」永远是最近一次**成功**的那条。
+    ///
+    /// 任务在执行途中被人删掉时返回 `Ok(())` 而不是 404：这一轮确实跑完了，
+    /// 把它当错误只会让调度器为一个已经不存在的东西打日志。
+    pub async fn record_session_schedule_result(
+        &self,
+        id: &str,
+        ran_at: &str,
+        next: &str,
+        error: Option<&str>,
+        message_id: Option<&str>,
+        summary: Option<&str>,
+    ) -> Result<()> {
+        let id = id.to_owned();
+        let ran_at = ran_at.to_owned();
+        let next = next.to_owned();
+        let error = error.map(str::to_owned);
+        let message_id = message_id.map(str::to_owned);
+        let summary = summary.map(str::to_owned);
+        // `updated_at` 与 `last_run_at` 恒为同一刻，但单列成 ?5：产出两列因此稳定落在
+        // ?6 / ?7，和文档、契约里的 SQL 逐字对上，读的人不用在占位符之间倒推。
+        let updated_at = ran_at.clone();
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE session_schedules SET last_run_at = ?2, next_run_at = ?3, last_error = ?4, \
+                 runs = runs + 1, updated_at = ?5, \
+                 last_message_id = COALESCE(?6, last_message_id), \
+                 last_summary = COALESCE(?7, last_summary) WHERE id = ?1",
+                params![id, ran_at, next, error, updated_at, message_id, summary],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// 记录一次执行（不带产出）：写回 `last_run_at` / 下一跳 / 最近错误，`runs += 1`。
+    ///
+    /// 内部委托 [`Self::record_session_schedule_result`]，产出两列传 `None`——按
+    /// `COALESCE` 语义等于「这一轮不动上次的结果」。保留这个方法是因为失败路径
+    /// （调度器报错、CLI 的记账）本来就没有消息可记，多传两个 `None` 只是噪音。
     ///
     /// 任务在执行途中被人删掉时返回 `Ok(())` 而不是 404：这一轮确实跑完了，
     /// 把它当错误只会让调度器为一个已经不存在的东西打日志。
@@ -449,20 +513,8 @@ impl Store {
         next: &str,
         error: Option<&str>,
     ) -> Result<()> {
-        let id = id.to_owned();
-        let ran_at = ran_at.to_owned();
-        let next = next.to_owned();
-        let error = error.map(str::to_owned);
-        self.call(move |conn| {
-            conn.execute(
-                "UPDATE session_schedules SET last_run_at = ?2, next_run_at = ?3, last_error = ?4, \
-                 runs = runs + 1, updated_at = ?2 WHERE id = ?1",
-                params![id, ran_at, next, error],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
-        .await
+        self.record_session_schedule_result(id, ran_at, next, error, None, None)
+            .await
     }
 
     /// 手动触发：**只把 `next_run_at` 拉到 `now`**，真正执行交给下一轮 tick。

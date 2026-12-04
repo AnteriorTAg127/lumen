@@ -612,3 +612,185 @@ async fn failing_skips_disabled_and_cleared_tasks() {
         .unwrap()
         .is_empty());
 }
+
+/// 0.97.0：成功的一轮把「跑出了什么」写回两列，`runs` 照旧加一。
+#[tokio::test]
+async fn record_result_writes_message_and_summary() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "产出记账").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "产出", 60))
+        .await
+        .unwrap();
+    assert!(schedule.last_message_id.is_none(), "新建没有产出");
+    assert!(schedule.last_summary.is_none());
+
+    let ran_at = "2026-02-01T00:00:00.000Z";
+    let next = "2026-02-01T00:01:00.000Z";
+    store
+        .record_session_schedule_result(
+            &schedule.id,
+            ran_at,
+            next,
+            None,
+            Some("msg_0123456789abcdef"),
+            Some("构建全绿，3 个队列已清空"),
+        )
+        .await
+        .unwrap();
+
+    let after = store.get_session_schedule(&schedule.id).await.unwrap();
+    assert_eq!(after.runs, 1);
+    assert_eq!(after.last_run_at.as_deref(), Some(ran_at));
+    assert_eq!(after.next_run_at, next);
+    assert!(after.last_error.is_none(), "成功一轮不写 last_error");
+    assert_eq!(
+        after.last_message_id.as_deref(),
+        Some("msg_0123456789abcdef")
+    );
+    assert_eq!(
+        after.last_summary.as_deref(),
+        Some("构建全绿，3 个队列已清空")
+    );
+    assert_eq!(after.updated_at, ran_at);
+}
+
+/// 失败的一轮：`last_error` 有值、`runs` 仍加一，但**不动**上一次成功的产出。
+///
+/// 这是 v20 的核心语义：用户要能同时看到「上次跑出来的东西」和「这次为什么失败」。
+#[tokio::test]
+async fn failed_round_keeps_last_result_and_notes_error() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "失败不清空").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "会失败的", 60))
+        .await
+        .unwrap();
+
+    store
+        .record_session_schedule_result(
+            &schedule.id,
+            "2026-02-01T00:00:00.000Z",
+            "2026-02-01T00:01:00.000Z",
+            None,
+            Some("msg_aaa"),
+            Some("上次的成功摘要"),
+        )
+        .await
+        .unwrap();
+
+    // 失败一轮：没有 message_id / summary，传 None。
+    store
+        .record_session_schedule_result(
+            &schedule.id,
+            "2026-02-01T00:01:00.000Z",
+            "2026-02-01T00:02:00.000Z",
+            Some("boom"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let after = store.get_session_schedule(&schedule.id).await.unwrap();
+    assert_eq!(after.runs, 2, "失败也是跑过一轮，runs 照增");
+    assert_eq!(after.last_error.as_deref(), Some("boom"));
+    assert_eq!(
+        after.last_message_id.as_deref(),
+        Some("msg_aaa"),
+        "失败轮传 None 不能把上次的 message id 写成 NULL"
+    );
+    assert_eq!(
+        after.last_summary.as_deref(),
+        Some("上次的成功摘要"),
+        "失败轮保留上次的 summary——只留错误会让「产出过什么」丢失"
+    );
+    assert_eq!(after.next_run_at, "2026-02-01T00:02:00.000Z");
+}
+
+/// `COALESCE` 语义：先成功、再失败、再成功，两列换成第二次成功的那条。
+#[tokio::test]
+async fn coalesce_swaps_summary_on_next_success() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "覆盖顺序").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "三轮", 60))
+        .await
+        .unwrap();
+
+    store
+        .record_session_schedule_result(
+            &schedule.id,
+            "2026-02-01T00:00:00.000Z",
+            "2026-02-01T00:01:00.000Z",
+            None,
+            Some("msg_first"),
+            Some("第一条结论"),
+        )
+        .await
+        .unwrap();
+    store
+        .record_session_schedule_result(
+            &schedule.id,
+            "2026-02-01T00:01:00.000Z",
+            "2026-02-01T00:02:00.000Z",
+            Some("provider 502"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .record_session_schedule_result(
+            &schedule.id,
+            "2026-02-01T00:02:00.000Z",
+            "2026-02-01T00:03:00.000Z",
+            None,
+            Some("msg_second"),
+            Some("第二条结论"),
+        )
+        .await
+        .unwrap();
+
+    let after = store.get_session_schedule(&schedule.id).await.unwrap();
+    assert_eq!(after.runs, 3);
+    assert_eq!(after.last_message_id.as_deref(), Some("msg_second"));
+    assert_eq!(
+        after.last_summary.as_deref(),
+        Some("第二条结论"),
+        "新的成功轮要覆盖旧的，COALESCE 只在参数为 NULL 时保留旧值"
+    );
+    assert!(
+        after.last_error.is_none(),
+        "最后一轮成功，上一轮的报错要清回 NULL"
+    );
+}
+
+/// 新建的任务两列都是 `None`，序列化里是 `null` 而不是缺键。
+///
+/// serde 没有 `skip_serializing_if`，所以这两个键永远在：客户端可以按
+/// 「`lastSummary === null` = 还没跑出过东西」判断，不必先 `in` 再取。
+#[tokio::test]
+async fn new_schedule_serializes_result_fields_as_null() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "空产出").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "还没跑", 60))
+        .await
+        .unwrap();
+
+    assert!(schedule.last_message_id.is_none());
+    assert!(schedule.last_summary.is_none());
+
+    let value = serde_json::to_value(&schedule).expect("序列化");
+    let object = value.as_object().expect("SessionSchedule 是对象");
+    for key in ["lastMessageId", "lastSummary"] {
+        assert!(
+            object.contains_key(key),
+            "序列化结果里要有 {key}（缺键会让客户端分叉）：{value}"
+        );
+        assert_eq!(value[key], serde_json::Value::Null, "{key} 应为 null");
+    }
+    // 和 `lastError` 一样是显式 null，不是被省掉的键。
+    assert_eq!(value["lastError"], serde_json::Value::Null);
+}

@@ -1380,7 +1380,8 @@ fn schedule_schema() -> Value {
         "type": "object",
         "required": [
             "id", "sessionId", "name", "prompt", "everySecs", "enabled",
-            "lastRunAt", "nextRunAt", "lastError", "runs", "createdAt", "updatedAt"
+            "lastRunAt", "nextRunAt", "lastError", "lastMessageId", "lastSummary",
+            "runs", "createdAt", "updatedAt"
         ],
         "properties": {
             "id": { "type": "string", "description": "`sched_` + 32 个 hex 字符" },
@@ -1410,6 +1411,14 @@ fn schedule_schema() -> Value {
             "lastError": {
                 "type": ["string", "null"],
                 "description": "最近一轮的失败摘要；成功一轮清回 null"
+            },
+            "lastMessageId": {
+                "type": ["string", "null"],
+                "description": "最近一次**成功**一轮产出的消息 id（0.97.0）；失败轮不覆盖上一次成功的值，从没成功过是 null"
+            },
+            "lastSummary": {
+                "type": ["string", "null"],
+                "description": "最近一次**成功**一轮的一句话摘要（0.97.0）；失败轮保留上一次成功的摘要，所以「上次跑出什么」+「这次为什么失败」能同时显示；从没成功过是 null"
             },
             "runs": {
                 "type": "integer",
