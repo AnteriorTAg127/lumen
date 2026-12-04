@@ -61,15 +61,19 @@ pub fn fstype_for_path(mountinfo: &str, path: &Path) -> Option<String> {
         }
 
         let mount_point = unescape_mount_field(fields[4]);
-        let mount_path = Path::new(&mount_point);
-        if !mount_path.is_absolute() {
+        // 用「`/` 分隔的字符串」比较，而不是 `Path::starts_with`：mountinfo 里的路径永远
+        // 是 `/` 分隔且没有盘符，而 `Path` 的绝对性与分隔符跟随平台——同一份单测在
+        // windows-latest 上跑时 `/data` 不算绝对路径，整项会直接返回 None（CI 上真踩到过）。
+        if !mount_point.starts_with('/') {
             continue;
         }
-        if !path.starts_with(mount_path) {
+        let mount_norm = normalize_path(&mount_point);
+        let target = normalize_path(&path.to_string_lossy());
+        if !is_under(&target, &mount_norm) {
             continue;
         }
 
-        let depth = mount_path.components().count();
+        let depth = mount_norm.matches('/').count();
         // 只认更深的那个：`/` 与 `/data` 并存时，`/data/x` 必须命 `/data`。
         match &best {
             Some((best_depth, _)) if *best_depth >= depth => {}
@@ -78,6 +82,35 @@ pub fn fstype_for_path(mountinfo: &str, path: &Path) -> Option<String> {
     }
 
     best.map(|(_, fstype)| fstype)
+}
+
+/// 把路径归一成「`/` 分隔、无重复分隔符、无尾随分隔符」的形式（根保持 `/`）。
+fn normalize_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.replace('\\', "/").chars() {
+        if ch == '/' {
+            if !out.ends_with('/') {
+                out.push('/');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// `target` 是否落在 `mount` 之下（按路径分量，`/database` 不算 `/data` 之下）。
+fn is_under(target: &str, mount: &str) -> bool {
+    if mount == "/" {
+        return target.starts_with('/');
+    }
+    target == mount || target.starts_with(&format!("{mount}/"))
 }
 
 /// 这个 fstype 是不是「`flock` 不一定互斥」的网络文件系统。
