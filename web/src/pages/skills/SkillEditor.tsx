@@ -1,6 +1,6 @@
 /** 技能编辑器：名字 / 启停 / 描述 / allowed-tools / 正文，外加 frontmatter 与磁盘路径的折叠区。 */
 import { Check, CircleAlert, Copy, FileCode2, RotateCcw, Save, Trash2 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { api } from '../../lib/api';
 import { number } from '../../lib/format';
 import type { SkillDetail } from '../../lib/types';
@@ -17,6 +17,13 @@ export interface SkillEditorProps {
   seed?: SkillDraft;
   /** 已存在的技能名，用来提示「保存会覆盖同名技能」。 */
   existingNames: string[];
+  /**
+   * 这条技能是不是「冷」的（0.92.0）：最近 7 天没被挑中、没被检索、没被读过。
+   * 由页面算好传进来——判据在台账里，编辑器不该自己去猜「用没用过」。
+   */
+  idleHint?: boolean;
+  /** 描述框的 DOM（0.92.0）：深链要把焦点送进去，页面那一层才认识地址里的名字。 */
+  descriptionInputRef?: RefObject<HTMLInputElement>;
   toggling: boolean;
   notify: (message: string, error?: boolean) => void;
   onSaved: (detail: SkillDetail, notice: string) => void;
@@ -33,7 +40,18 @@ export interface SkillEditorProps {
  */
 const DESC_THIN_CHARS = 12;
 
-export function SkillEditor({ mode, detail, seed, existingNames, toggling, notify, onSaved, onToggle, onDelete }: SkillEditorProps): JSX.Element {
+/**
+ * 冷提示的 id（0.92.0）。描述框用 `aria-describedby` 指过来，屏幕阅读器读完「描述」再读这段。
+ *
+ * 为什么还要给输入框一个显式 `aria-label`：它被包在一个 `<label>` 里，`<label>` 的文本内容
+ * **整个**都是这个输入框的可访问名字——里面有实时计数（`0/200`）和下面那段 78 字的冷提示。
+ * 不盖掉的话，聚焦一次要先被念完「描述 清单里显示的一行 0/200 这个技能最近 7 天没被挑中…」。
+ * 名字只留「描述（清单里显示的一行）」，长的那段降级成 description。
+ */
+const DESC_HINT_ID = 'skill-desc-idle-hint';
+const DESC_LABEL = '描述（清单里显示的一行）';
+
+export function SkillEditor({ mode, detail, seed, existingNames, idleHint = false, descriptionInputRef, toggling, notify, onSaved, onToggle, onDelete }: SkillEditorProps): JSX.Element {
   const initial = seed ?? (detail ? toDraft(detail) : EMPTY_DRAFT);
   const [baseline, setBaseline] = useState<SkillDraft>(initial);
   const [draft, setDraft] = useState<SkillDraft>(initial);
@@ -166,7 +184,9 @@ export function SkillEditor({ mode, detail, seed, existingNames, toggling, notif
         </div>}
         <label className="skills-field">
           <span>描述 <small>清单里显示的一行</small></span>
-          <input value={draft.description} placeholder="一句话说明这个技能做什么" maxLength={200} data-skill-desc-input
+          <input ref={descriptionInputRef} value={draft.description} placeholder="一句话说明这个技能做什么" maxLength={200} data-skill-desc-input
+            aria-label={DESC_LABEL}
+            aria-describedby={idleHint ? DESC_HINT_ID : undefined}
             onChange={event => patch({ description: event.target.value })}/>
           {/* 实时计数只在编辑态出现：它长在这个可编辑的 <label> 里，草稿「查看」浮层（只摊原文）
               和清单行都不会渲染它，所以不必再加一个 readOnly 分支。 */}
@@ -174,6 +194,15 @@ export function SkillEditor({ mode, detail, seed, existingNames, toggling, notif
             {descCountText}
           </span>
           <small className="skills-hint">留空时由正文首行回落</small>
+          {/* 冷技能的提示（0.92.0）。为什么非得说「白名单」这一句：补一句描述**不会**让模型看见它——
+              模型看的是这一轮装配进 `<runtime_state>` 的 12 个技能，而装配名单还要经过会话/预设的技能
+              白名单。只说「补描述」等于把人送到一半：改完保存、刷新、发现还是没人用，然后不再相信这条诊断。
+              所以这句话长在描述框下面，说清两件事：补什么（什么时候该用）、补完还要做什么（加白名单）。
+              用 <span role="note"> 而不是 <p>：它在 <label> 里（label 只允许 phrasing content），
+              但排布上是一整段（CSS 给 display: block）。 */}
+          {idleHint && <span className="skill-idle-hint" id={DESC_HINT_ID} data-skill-idle-hint role="note">
+            这个技能最近 7 天没被挑中、没被搜到、也没被读过：补一句『什么时候该用』通常最有效；补完还要把它加进某个会话或预设的技能白名单，模型才会在提示词里看到它。
+          </span>}
         </label>
       </div>
 

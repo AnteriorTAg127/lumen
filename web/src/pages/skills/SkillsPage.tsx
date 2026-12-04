@@ -80,6 +80,36 @@ function writeIdleOnly(on: boolean): void {
   window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
 }
 
+/**
+ * 深链（0.92.0）：`?skill=<name>&focus=description` 是「这条技能没被用过 → 去修它的描述」那条地址。
+ *
+ * 为什么非要一条地址：诊断在页面这一头（左栏的冷标记、台账里没人用的那几行），能修的地方在另一头
+ * （右栏编辑器里的描述框）。中间那三步——选中、等详情、把光标放进描述框——只靠人手重复，
+ * 既不能贴给别人，也没法被断言。带 `focus` 的地址把这三步压成一次点击。
+ *
+ * `focus` 只认 `description`：别的值一律当「没要求焦点」。看不懂的指令照做才是编造。
+ */
+function readSkillParam(): string | undefined {
+  const raw = new URLSearchParams(window.location.search).get('skill');
+  return raw && raw.trim() ? raw.trim() : undefined;
+}
+
+function readFocusDescription(): boolean {
+  return new URLSearchParams(window.location.search).get('focus') === 'description';
+}
+
+/**
+ * 深链地址：`skill` + `focus=description`，**其余查询参数原样带走**（`?demo=1`、`?usageDays=30`、
+ * `?idleOnly=1`）。理由和 `writeUsageDays` 一样：一次「去修」不该顺手把演示模式或台账口径改掉——
+ * 那样点进去看到的会是一条不存在的技能，或者一块换了口径的账。
+ */
+function skillFixHref(name: string): string {
+  const url = new URL(window.location.href);
+  url.searchParams.set('skill', name);
+  url.searchParams.set('focus', 'description');
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
 /** 每股最多摊几个名字：两组各 3 个，合计 6 —— 再多就把这一条变成报表，点进左栏看。 */
 const REVIEW_GROUP_MAX = 3;
 /**
@@ -174,9 +204,17 @@ export function SkillsPage(): JSX.Element {
   // 编辑器按 key 重挂载才会重读 detail；候选采纳会换掉同一技能的正文，
   // 只 setDetail 不动 key 的话，编辑器里留着的还是采纳前的旧基线（保存就写回去了）。
   const [detailEpoch, setDetailEpoch] = useState(0);
-  const [selected, setSelected] = useState<string>();
+  // 深链（0.92.0）：`?skill=<name>` 从**首屏**就选中它，不等清单回来。否则第一帧会先画出空态、
+  // 再跳到目标，而且清单被搜索/「只看启用」挡住时，兜底会把它顶成第一项（见下面那段 effect）。
+  const [selected, setSelected] = useState<string | undefined>(readSkillParam);
   const [detail, setDetail] = useState<SkillDetail>();
   const [detailLoading, setDetailLoading] = useState(false);
+  // 「没有这个技能」（0.92.0）：深链里的名字在技能库里查不到时记住它。右栏要靠这个名字说一句
+  // 「地址写错了」，而不是回落到「没有匹配的技能」——后者听起来像筛选结果，会把用户引向清空搜索。
+  const [missing, setMissing] = useState<string>();
+  // 详情的读取要等清单先回来一次：知道名字在不在，才不会为一个不存在的名字发一次注定 404 的请求
+  // （404 在浏览器控制台里是**错误**，于是「地址写错了」会以「页面坏了」的样子出现）。
+  const [namesReady, setNamesReady] = useState(false);
   const [creating, setCreating] = useState(false);
   const [seed, setSeed] = useState<SkillDraft>();
   const [toggling, setToggling] = useState(false);
@@ -205,6 +243,20 @@ export function SkillsPage(): JSX.Element {
   // 台账那次 effect 里要读「薄视图开没开」，但不能把 `thinOnly` 塞进依赖（否则拨一下开关就重拉全量）。
   // 用 ref 转手：状态仍是唯一真相，effect 读到的是最近一次渲染提交后的值。
   const thinOnlyRef = useRef(false);
+  // 深链的目标名字：「这条地址指向谁」的唯一真相。「落到第一项」那条兜底靠它豁免，
+  // 右栏的缺失判定也靠它——名字变了才算换了一条地址。
+  const deepSkill = useRef<string | undefined>(readSkillParam());
+  // 焦点只送一次（0.92.0）：记住已经送过的名字，`<name>` 或 `focus` 变了才允许再送。
+  // 用 ref 而不是 state：送完不该再触发渲染（多一轮渲染正是「光标被拽回描述框」的成因）。
+  const focusedSkill = useRef<string | undefined>(undefined);
+  // 描述框的 DOM 从编辑器转手过来：`SkillEditor` 只管把 ref 挂到 input 上，
+  // 「什么时候该抢焦点」这件事留在页面这一层，因为它才认识地址里的名字。
+  const descInput = useRef<HTMLInputElement>(null);
+  // 深链要求把焦点放进描述框时，目标名字在这里；`focus` 不是 `description` 就一直是 undefined。
+  const [focusTarget, setFocusTarget] = useState<string | undefined>(() => (readFocusDescription() ? readSkillParam() : undefined));
+  // 已知名字的镜像 + 清单那次请求失败没失败：详情 effect 只在这个 effect 之后才能判「有没有这个技能」。
+  const namesRef = useRef<string[]>([]);
+  const namesFailed = useRef(false);
   const toastTimer = useRef<number>();
 
   const notify = useCallback((message: string, error?: boolean) => {
@@ -221,8 +273,16 @@ export function SkillsPage(): JSX.Element {
       if (!live) return;
       setTotals({ total: result.items.length, enabled: result.items.filter(item => item.enabled).length });
       setKnownNames(result.items.map(item => item.name));
+      namesRef.current = result.items.map(item => item.name);
       setRoot(result.root);
-    }).catch(reason => { if (live) notify(skillError(reason), true); });
+    }).catch(reason => {
+      if (!live) return;
+      // 清单失败 = 「技能库到底有什么」这件事没有答案：把 `namesFailed` 立起来，
+      // 详情才好**跳过**「名字不在库里」那条判定，直接去读（读失败会自己报原因），
+      // 而不是把一个可能存在的技能说成「没有这个技能」。
+      namesFailed.current = true;
+      notify(skillError(reason), true);
+    }).finally(() => { if (live) setNamesReady(true); });
     return () => { live = false; };
   }, [reloadKey, notify]);
 
@@ -364,23 +424,81 @@ export function SkillsPage(): JSX.Element {
   }
 
   // 当前选中被筛掉或删掉时，落到列表第一项。
+  //
+  // 深链目标例外（0.92.0）：它被搜索框或「只看启用」挡住时也要留着。右栏答的是「地址里点名的这条」，
+  // 左栏清单只是一个筛过的视图——把维修对象悄悄换成别的技能，是这个页面最不该做的事。
   useEffect(() => {
     if (creating) return;
-    if (selected && items.some(item => item.name === selected)) return;
+    if (selected && (items.some(item => item.name === selected) || selected === deepSkill.current)) return;
     setSelected(items[0]?.name);
   }, [items, creating, selected]);
 
   // 详情按需读取：清单里只有摘要，正文和 frontmatter 要看 SKILL.md 全文。
+  //
+  // 三件事按顺序发生（0.92.0）：
+  // 1. 先等清单回来一次（`namesReady`）——清单是「技能库里有什么」的唯一权威；
+  // 2. 深链点名的技能不在库里，就**不发请求**、直接给「没有这个技能」：发出去只会换回一条 404，
+  //    而 404 在浏览器控制台里是一条错误，于是「地址写错了」会以「页面坏了」的样子出现；
+  // 3. 其余情况照旧读详请。名字匹配只对深链目标做——自己刚保存/采纳出来的技能还没进
+  //    `namesRef`（清单要等 `reloadKey` 才重拉），拿旧清单去判会把它误判成缺失。
   useEffect(() => {
-    if (creating || !selected) { setDetail(undefined); return; }
+    if (creating || !selected) {
+      setDetail(undefined);
+      setMissing(undefined);
+      setDetailLoading(false);
+      return;
+    }
+    if (!namesReady) {
+      // 右栏这时该显示骨架而不是空态：名字已经有了，只是还不知道它在不在库里。
+      setDetailLoading(true);
+      return;
+    }
+    if (!namesFailed.current && deepSkill.current === selected && !namesRef.current.includes(selected)) {
+      setDetail(undefined);
+      setMissing(selected);
+      setDetailLoading(false);
+      return;
+    }
     let live = true;
     setDetailLoading(true);
     api.readSkill(selected)
-      .then(result => { if (live) setDetail(result); })
-      .catch(reason => { if (live) { setDetail(undefined); notify(skillError(reason), true); } })
+      .then(result => { if (live) { setDetail(result); setMissing(undefined); } })
+      .catch(reason => {
+        if (!live) return;
+        setDetail(undefined);
+        setMissing(selected);
+        notify(skillError(reason), true);
+      })
       .finally(() => { if (live) setDetailLoading(false); });
     return () => { live = false; };
-  }, [selected, creating, notify]);
+  }, [selected, creating, namesReady, notify]);
+
+  /**
+   * 深链的焦点（0.92.0）：详情真的挂上来之后再送，而且**只送一次**。
+   *
+   * 为什么是 effect + ref，不是 `requestAnimationFrame`：详情/弹窗卸载时会「还焦点」给别处，
+   * rAF 的那一帧抢不过它——用户会看到光标落进描述框、随即被拽走（这个坑已经踩过一次）。
+   * effect 在提交之后按依赖重跑，`focusedSkill` 记住送过的名字，于是「点完别处又被拽回」在结构上
+   * 不可能发生：依赖没变，它就不再跑。
+   *
+   * 什么时候允许再送：`focusTarget` 换成**另一个名字**（从另一条冷技能点进来）。同一个名字就一直是
+   * 「送过了」——同一条地址刷新、保存后重读详情，都不该二次抢焦点。
+   *
+   * `block: 'center'` 而不是 `start`：描述框在长表单的中段，滚到顶端会被页头/提示条压住，
+   * 只看得到半行；居中之后「补一句什么时候该用」这句话和光标在同一屏里。
+   */
+  useEffect(() => {
+    if (!focusTarget) return;
+    if (!detail || detail.summary.name !== focusTarget) return;
+    if (focusedSkill.current === focusTarget) return;
+    focusedSkill.current = focusTarget;
+    const input = descInput.current;
+    if (!input) return;
+    // 先聚焦再滚动：`focus()` 默认会把元素滚进视口（那一滚是 `nearest`，位置不可控），
+    // 用 `preventScroll` 压住它，位置只由下面这次的 `center` 决定。
+    input.focus({ preventScroll: true });
+    input.scrollIntoView({ block: 'center' });
+  }, [focusTarget, detail]);
 
   function startCreate(template?: SkillTemplate): void {
     setCreating(true);
@@ -393,6 +511,8 @@ export function SkillsPage(): JSX.Element {
     setCreating(false);
     setSeed(undefined);
     setSelected(name);
+    // 换了对象，「没有这个技能」那句话就该收回：它还挂在上一轮地址上。
+    setMissing(undefined);
     // SkillEditor 只在挂载时读一次 detail（key 是「名字:重读轮次」）。换技能时若把上一条详情
     // 留着，它会先被 key 重挂载成「新名字 + 上一条正文」，等新详情回来 key 又没变、也不重挂，
     // 于是右侧一直停在上一条的正文上。先摘掉旧详情，让下面的详情请求把新的挂回来。
@@ -400,6 +520,24 @@ export function SkillsPage(): JSX.Element {
       setDetail(undefined);
       setDetailLoading(true);
     }
+  }
+
+  /**
+   * 「去修这条技能」（0.92.0）：把地址换成深链，再在同一个事件里把选中与焦点目标改过去。
+   *
+   * 有两份地址，为什么两份都要动：
+   * - 地址栏：可复制、可贴给别人、可按后退键回到「诊断」那张视图。用 `pushState` 而不是
+   *   `replaceState`——这是一次「去哪儿」，不是「同一个视图换个口径」（那种才用 replace，见 `writeUsageDays`）。
+   * - 状态：`<a href>` 的同页点击已经被 `preventDefault` 接住，靠 React 状态换选中；
+   *   地址栏那一份只是给「复制链接 / 中键新开」用的，两者必须一致，否则刷新一下看到的又是另一条技能。
+   *
+   * `deepSkill` 也一起改：它决定右栏「没有这个技能」的判定，以及左栏那条兜底要不要豁免这次选中。
+   */
+  function openFix(name: string): void {
+    deepSkill.current = name;
+    window.history.pushState(window.history.state, '', skillFixHref(name));
+    setFocusTarget(name);
+    select(name);
   }
 
   async function toggle(enabled: boolean): Promise<void> {
@@ -497,6 +635,21 @@ export function SkillsPage(): JSX.Element {
     ? new Set(items.filter(item => !usageRows.has(item.name)).map(item => item.name))
     : new Set<string>();
   const idleCount = idleNames.size;
+  /**
+   * 编辑器里那句冷提示（0.92.0）：这条技能是不是「冷」的。
+   *
+   * 两个来源，一个是结论、一个是处境：
+   * - 台账说这个窗口里它一次都没被挑中/检索/读到。判据和左栏冷标记同一个（`!usageRows.has(name)`），
+   *   但**不**用 `idleNames`：那个集合是从当前清单筛出来的，而描述框里的这条技能完全可能是被搜索
+   *   或「只看启用」挡在清单外的那一条——提示该跟着右栏走，不跟着左栏的筛选走。
+   * - 从 `?focus=description` 点进来、这一趟却没拿到台账（旧后端 / 请求失败）：此刻「不知道用没用过」，
+   *   但用户的动作已经说明他是冲着「没被用过」来的。按冷处理比什么都不说有用——而且不能撒谎：
+   *   文案里那句「最近 7 天」只在窗口 ≥ 7 天时成立，所以 1 天档一律不说（`idleWindow`）。
+   */
+  const idleWindow = usageDays >= USAGE_DAYS;
+  const idleHint = detail !== undefined
+    && ((idleKnown && idleWindow && !usageRows.has(detail.summary.name))
+      || (!idleKnown && focusTarget === detail.summary.name));
   /**
    * 过滤只在「台账到手」时生效：`usage` 还没回来时 `usageRows` 是空的，
    * 若照着它筛，每一条都会被判成冷 → 开关按下去等于「全部照显示」，
@@ -690,8 +843,17 @@ export function SkillsPage(): JSX.Element {
             </tr></thead>
             <tbody>{usage.items.map(row => {
               const blocked = row.blocked ?? 0;
+              // 台账里的「没人用」（0.92.0）：被挑中 0 次、被读过 0 次——这一行之所以在表里，
+              // 可能只是被检索到过（`searched > 0`）。它和左栏的冷标记是两种视图下的同一件事，
+              // 所以入口给同一条深链：从账上看见「没人用」，下一步就该落在描述框里。
+              const unpicked = row.picked === 0 && row.read === 0;
               return <tr key={row.skill} data-skill-usage-row={row.skill}>
-                <td className="skills-usage-skill"><span title={row.skill}>{row.skill}</span></td>
+                <td className="skills-usage-skill">
+                  <span title={row.skill}>{row.skill}</span>
+                  {unpicked && <a className="skills-usage-fix" data-skill-idle-fix={row.skill} href={skillFixHref(row.skill)}
+                    target="_self" title={`打开 ${row.skill}，把光标放到描述框`}
+                    onClick={event => { event.preventDefault(); openFix(row.skill); }}>去补描述</a>}
+                </td>
                 <td>{row.picked}</td>
                 <td>{row.searched}</td>
                 <td>{row.read}</td>
@@ -771,29 +933,41 @@ export function SkillsPage(): JSX.Element {
               // 冷 = 名字不在台账 items 里（判据见上面 `idleNames` 那段）。台账没到手时
               // `idleNames` 是空集 → 这里恒为 false，绝不会把「还不知道」画成「没用过」。
               const idle = idleNames.has(item.name);
-              return <button key={item.name} type="button" className={`skills-item${item.name === beforeSaved ? ' is-active' : ''}`}
-                // 只有冷的才有这个属性：没有它的就是「有过事件」，e2e 靠「有没有属性」而不是「值等不等于 0」验。
-                data-skill-idle={idle ? '1' : undefined}
-                aria-pressed={item.name === beforeSaved} onClick={() => select(item.name)}>
-                <span className="skills-item-head">
-                  <span className="skills-dot" data-on={item.enabled} title={item.enabled ? '已启用' : '已停用'}/>
-                  <b>{item.name}</b>
-                  {/* 冷标记挂在名字后面而不是单占一行：它是这条技能的一个属性，不是又一条台账。
-                      `title` 把判据说全（四项全 0 + 窗口）——「没被用过」四个字单看容易被读成
-                      「刚建出来」，而实际建了三个月也可能一次都没轮到。 */}
-                  {idle && usage && <span className="skills-item-idle"
-                    title={`当前 ${usage.days} 天内：没被挑中、没被检索、没被读过`}>没被用过</span>}
-                </span>
-                <span className="skills-item-desc">{item.description || '（没有描述）'}</span>
-                {/* 描述太短（判据在后端 `thinDescription`）：这一行只把布尔翻成一句人话。
-                    插在描述与台账之间，台账那行的位置与结构保持不变（e2e 有断言依赖）。 */}
-                {item.thinDescription === true && <span className="skills-item-thin" data-skill-thin={item.name}>描述太短，模型难判断何时该用</span>}
-                {/* 台账还没回来时整行不渲染：不占位，列表高度就不会先撑开再跳。 */}
-                {usage && <span className="skills-item-usage" data-skill-usage={usageRows.has(item.name) ? 'used' : 'unused'}>
-                  {usageText(usage, usageRows.get(item.name))}
-                </span>}
-                <span className="skills-item-foot"><span>{sizeText(item.bytes)}</span><span>{updatedText(item.updatedAt)}</span></span>
-              </button>;
+              // 外面这层壳只为一件事存在（0.92.0）：`<a>` 不能放进 `<button>` 里（无效嵌套，
+              // 点击也会被 button 吞掉）。壳负责排布与窄屏的 `flex: 0 0 auto`，
+              // button 保持原样——它仍是「选中这条」的那一颗，结构和 e2e 里的 `.skills-item` 断言都不动。
+              return <div key={item.name} className="skills-item-shell">
+                <button type="button" className={`skills-item${item.name === beforeSaved ? ' is-active' : ''}`}
+                  // 只有冷的才有这个属性：没有它的就是「有过事件」，e2e 靠「有没有属性」而不是「值等不等于 0」验。
+                  data-skill-idle={idle ? '1' : undefined}
+                  aria-pressed={item.name === beforeSaved} onClick={() => select(item.name)}>
+                  <span className="skills-item-head">
+                    <span className="skills-dot" data-on={item.enabled} title={item.enabled ? '已启用' : '已停用'}/>
+                    <b>{item.name}</b>
+                    {/* 冷标记挂在名字后面而不是单占一行：它是这条技能的一个属性，不是又一条台账。
+                        `title` 把判据说全（四项全 0 + 窗口）——「没被用过」四个字单看容易被读成
+                        「刚建出来」，而实际建了三个月也可能一次都没轮到。 */}
+                    {idle && usage && <span className="skills-item-idle"
+                      title={`当前 ${usage.days} 天内：没被挑中、没被检索、没被读过`}>没被用过</span>}
+                  </span>
+                  <span className="skills-item-desc">{item.description || '（没有描述）'}</span>
+                  {/* 描述太短（判据在后端 `thinDescription`）：这一行只把布尔翻成一句人话。
+                      插在描述与台账之间，台账那行的位置与结构保持不变（e2e 有断言依赖）。 */}
+                  {item.thinDescription === true && <span className="skills-item-thin" data-skill-thin={item.name}>描述太短，模型难判断何时该用</span>}
+                  {/* 台账还没回来时整行不渲染：不占位，列表高度就不会先撑开再跳。 */}
+                  {usage && <span className="skills-item-usage" data-skill-usage={usageRows.has(item.name) ? 'used' : 'unused'}>
+                    {usageText(usage, usageRows.get(item.name))}
+                  </span>}
+                  <span className="skills-item-foot"><span>{sizeText(item.bytes)}</span><span>{updatedText(item.updatedAt)}</span></span>
+                </button>
+                {/* 「诊断 → 修」的那一步（0.92.0）：冷标记说「它没被用过」，这颗把「没被用过」变成
+                    「光标已经在描述框里」。为什么是 `<a href>` 而不是 button：地址可复制、可中键新开、
+                    也顺手满足了「进得去同一个深链」这件事；同页点击由 `openFix` 接住（不整页重载），
+                    于是又能保留左栏的筛选与台账口径。 */}
+                {idle && <a className="skills-item-fix" data-skill-idle-fix={item.name} href={skillFixHref(item.name)}
+                  target="_self" title={`打开 ${item.name}，把光标放到描述框`}
+                  onClick={event => { event.preventDefault(); openFix(item.name); }}>去补描述</a>}
+              </div>;
             })}
             {!loading && items.length === 0 && <p className="skills-list-empty">{filtered ? '没有匹配的技能。' : '还没有技能，右边挑个模板起手。'}</p>}
             {/* 开着开关却一条冷的都没有：清单是空的，但空的原因不是「搜不到」。
@@ -810,6 +984,7 @@ export function SkillsPage(): JSX.Element {
             notify={notify} onSaved={saved} onToggle={() => undefined} onDelete={() => undefined}/>}
 
           {!creating && detail && <SkillEditor key={`${beforeSaved}:${detailEpoch}`} mode="existing" detail={detail} existingNames={knownNames} toggling={toggling}
+            idleHint={idleHint} descriptionInputRef={descInput}
             notify={notify} onSaved={saved} onToggle={enabled => void toggle(enabled)} onDelete={() => setPendingDelete(detail.summary.name)}/>}
 
           {!creating && !detail && detailLoading && <div className="skills-loading" aria-live="polite">
@@ -818,7 +993,15 @@ export function SkillsPage(): JSX.Element {
             <p>正在读取 SKILL.md…</p>
           </div>}
 
-          {!creating && !detail && !detailLoading && <div className="skills-empty">
+          {/* 「没有这个技能」（0.92.0）：地址点名的名字在库里查不到。说这句话，而不是复用下面那句
+              「没有匹配的技能」——后者把用户引向「清空搜索框」，可他手里的是一条写错的地址。 */}
+          {!creating && !detail && !detailLoading && missing !== undefined && missing === selected && <div className="skills-empty" data-skill-missing={missing}>
+            <span className="skills-empty-icon"><CircleAlert size={22} aria-hidden="true"/></span>
+            <h2>没有这个技能</h2>
+            <p>地址里的 <code>{missing}</code> 不在这个实例的技能库里：可能被改名或删掉了。左边点一条，或者新建一个。</p>
+          </div>}
+
+          {!creating && !detail && !detailLoading && !(missing !== undefined && missing === selected) && <div className="skills-empty">
             <span className="skills-empty-icon"><Wand2 size={22} aria-hidden="true"/></span>
             <h2>{totals.total === 0 ? '还没有技能' : '没有匹配的技能'}</h2>
             <p>{totals.total === 0 ? '技能就是磁盘上的一个 SKILL.md：先挑一个模板改，或者从空白开始。' : '换个关键词，或者关掉「只看启用」。'}</p>

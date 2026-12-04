@@ -146,6 +146,23 @@
   overflow: hidden; text-overflow: ellipsis;
 }
 .skills-item.is-active .skills-item-idle { color: var(--muted); }
+
+/* 每一条技能的外壳（0.92.0）：`<a>` 不能放进 `<button>` 里（无效嵌套，点击还会被 button 吞掉），
+   所以「选中这条」仍是里面那颗 button，「去补描述」是它的**兄弟**。壳只负责排布，
+   `.skills-item` 的结构一个字符都没动（e2e 与样式都还按老结构认它）。 */
+.skills-item-shell { display: flex; flex-direction: column; min-width: 0; }
+/* 冷技能下面那颗「去补描述」：把「它没被用过」这句话变成「光标已经在描述框里」。
+   缩进对齐 button 的内边距（9px），看起来是这一条的子动作，而不是又一条技能；
+   `nowrap` 是硬要求——390 宽下折成两行会把左栏撑高，横向滚动也跟着抖。 */
+.skills-item-fix {
+  align-self: flex-start; margin: 0 0 3px 9px; padding: 1px 6px;
+  border: 1px solid var(--soft-line); border-radius: 999px; background: none;
+  color: var(--muted); font: 10.5px var(--mono); text-decoration: none; white-space: nowrap;
+}
+.skills-item-fix:hover {
+  color: var(--text); background: var(--field);
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
+}
 /* 开关那一行：单独一行、可与搜索/统计那几块拉开距离；允许换行，390 宽下不顶出横向滚动。 */
 .skills-idle-row { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .skills-idle-toggle { max-width: 100%; white-space: nowrap; }
@@ -339,6 +356,15 @@
 }
 .skills-usage-table th:first-child,
 .skills-usage-table td:first-child { text-align: left; }
+/* 台账里「没人用」那一行的入口（0.92.0）：名字右边一颗小字。
+   放在名字这一列而不是新开一列——列宽是给数字用的，多一列会把 5 个计数挤到要横向滚动。 */
+.skills-usage-fix {
+  margin-left: 6px; padding: 0 5px; border: 1px solid var(--soft-line); border-radius: 999px;
+  color: var(--dim); font: 10px var(--mono); text-decoration: none; white-space: nowrap;
+}
+.skills-usage-fix:hover {
+  color: var(--text); border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
+}
 /* 表头贴着滚动容器上沿：往下翻 73 行时还知道每列是什么（`--field` 是实底色，行会从下面穿过去）。 */
 .skills-usage-table thead th {
   position: sticky; top: 0; z-index: 1;
@@ -488,6 +514,16 @@
 }
 /* 不到 12 字：换成 `--warn`（与清单里「描述太短」那行同一个警示别名，不新造色板）。 */
 .skills-field > span.skill-desc-count[data-skill-desc-thin='true'] { color: var(--warn, #d08a3a); }
+
+/* 冷提示（0.92.0）：长在描述输入框下面的一整段话。它回答的是「我该补什么、补完还差哪一步」，
+   所以排版上是一段（display:block），语义上是一条 note——不是错误，也不是警告图标那一族。 */
+.skill-idle-hint {
+  display: block; margin-top: 3px; padding: 6px 8px; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warn, #d08a3a) 30%, var(--line));
+  background: color-mix(in srgb, var(--warn, #d08a3a) 8%, transparent);
+  color: var(--body); font-size: 11.5px; line-height: 1.55;
+  white-space: normal; overflow-wrap: anywhere;
+}
 
 /* 保存按钮旁的一句话：偏短 / 空描述共用这个槽位；窄屏靠 `.skills-actions` 的 flex-wrap 折行。 */
 .skill-desc-warn {
@@ -790,6 +826,8 @@
 /* ---------------------------------------------------------------- 窄屏 */
 @media (max-width: 899px) {
   .skills-items { flex-direction: row; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin; }
+  /* 外壳才是横向那一排的 flex item：宽度约束跟着它走，里面的 button 才能撑满外壳。 */
+  .skills-item-shell { flex: 0 0 auto; min-width: 190px; }
   .skills-item { flex: 0 0 auto; width: auto; min-width: 190px; scroll-snap-align: start; }
   .skills-list-bar .skills-button { margin-left: 0; }
   .skills-templates { max-width: none; }

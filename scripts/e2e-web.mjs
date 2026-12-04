@@ -653,6 +653,46 @@ async function cleanUsageSkills(seed) {
 }
 
 /**
+ * 0.92.0「从诊断到修」组的播种：一颗**冷**技能——建出来、不搜、不读、也不进任何回合，
+ * 所以台账里查不到它，左栏必须标「没被用过」，那正是这组要一路点到描述框里的入口。
+ *
+ * 为什么不复用 `e2e-idle-gamma`：那颗挂在 0.91.0 那组的两条断言上（左栏小字、开关数字），
+ * 收尾时机也不同（那组跑完就删）。这组要把它**点进深链再改地址**，共用会让两组互相踩。
+ */
+const FOCUS_SKILL_NAME = 'e2e-idle-focus';
+/** 深链指向一个不存在的名字时，右栏该说的是「没有这个技能」。 */
+const FOCUS_MISSING_NAME = 'e2e-no-such-skill';
+
+async function seedFocusSkill(base) {
+  try {
+    const response = await fetch(`${base}/api/skills/${encodeURIComponent(FOCUS_SKILL_NAME)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        description: 'e2e 播种：从诊断到修',
+        body: '## 从诊断到修\n这条技能只用来验证「点一下落到描述框」，没被挑中、没被检索、没被读过。',
+        enabled: true,
+      }),
+    });
+    return {
+      base,
+      name: FOCUS_SKILL_NAME,
+      missing: FOCUS_MISSING_NAME,
+      ok: response.ok,
+      detail: `${FOCUS_SKILL_NAME}=${response.status}`,
+    };
+  } catch (error) {
+    return { base, name: FOCUS_SKILL_NAME, missing: FOCUS_MISSING_NAME, ok: false, detail: `PUT 失败：${error.message}` };
+  }
+}
+
+/** 收尾：删掉播种技能（404 不算错，别的组可能已经收过）。 */
+async function cleanFocusSkill(seed) {
+  if (!seed || !seed.base || !seed.name) return;
+  await fetch(`${seed.base}/api/skills/${encodeURIComponent(seed.name)}`, { method: 'DELETE' }).catch(() => null);
+}
+
+/**
  * 0.86.0 分页组的播种：把「薄缺口」补到 60 条，量复盘条的「还有 N 条 · 再取 50」能不能一页页翻完。
  *
  * 台账（`skill_usage_daily`）**没有写入口**——计数是程序观测的结果，不是用户能填的表单
@@ -3702,6 +3742,230 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       }
       await cleanUsageSkills(seed);
       add('收尾删除两条播种技能', true, (seed && seed.names ? seed.names : []).join(' · ') || '没有播种结果');
+      return checks;
+    },
+  },
+  {
+    // 「从诊断到修」（0.92.0）：左栏那个冷标记、台账里没人用的那几行，点一下要落到**能修的地方**——
+    // 描述框里，光标已经在里面，旁边还写着「补完要加进白名单」。
+    //
+    // 为什么用深链进来而不是先点这个再点那个：这一版的核心就是**地址**本身。`?skill=&focus=description`
+    // 一进来就该是「选中它 + 详情已加载 + 光标在描述框」，一次性验完；随后的 after 再用真鼠标验
+    // 同一条地址能从页面上点出来（左栏冷标记那颗入口），以及口径参数会被原样带走。
+    //
+    // 不存在的名字（`?skill=e2e-no-such-skill`）在 after 里单独探：前端因此**不发**那次 GET
+    // （清单是权威，见 SkillsPage 里详情 effect 的第 2 步），所以这组没有 `allowErrors` 白名单——
+    // 白名单会把真事故一起放进来（理由见 seedDemoSelectedSkill 那段注释）。
+    //
+    // 焦点这组最容易做错的地方：`document.activeElement` 必须**就是**描述框，而且点完别处之后
+    // 不能又被拽回去（旧写法用 requestAnimationFrame，详情卸载时「还焦点」会把它抢回来）。
+    key: 'skills-idle-focus',
+    before: async ({ base }) => seedFocusSkill(base),
+    path: '/skills?skill=' + FOCUS_SKILL_NAME + '&focus=description',
+    title: '技能「从诊断到修」· 深链落到描述框',
+    timeout: 25000,
+    expression: `(async () => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const clean = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+      const NAME = ${JSON.stringify('e2e-idle-focus')};
+      const describe = node => (node
+        ? String(node.tagName || '').toLowerCase() + (node.hasAttribute && node.hasAttribute('data-skill-desc-input') ? '[data-skill-desc-input]' : '')
+        : 'null');
+      const item = Array.from(document.querySelectorAll('.skills-item')).find(node => {
+        const label = node.querySelector('b');
+        return !!label && clean(label) === NAME;
+      }) || null;
+      const input = document.querySelector('[data-skill-desc-input]');
+      const hint = document.querySelector('[data-skill-idle-hint]');
+      const fix = document.querySelector('[data-skill-idle-fix="' + NAME + '"]');
+      const mark = item ? item.querySelector('.skills-item-idle') : null;
+      const href = fix ? String(fix.getAttribute('href')) : '';
+
+      add('深链：左栏选中了地址里点名的技能', !!item && item.getAttribute('aria-pressed') === 'true',
+        item ? 'aria-pressed=' + item.getAttribute('aria-pressed') : '左栏里没有 ' + NAME);
+      add('深链：光标就落在描述框里（document.activeElement）', !!input && document.activeElement === input,
+        'activeElement=' + describe(document.activeElement));
+      const box = input ? input.getBoundingClientRect() : null;
+      add('深链：描述框整块都在视口内（scrollIntoView block:center 生效）',
+        !!box && box.width > 0 && box.top >= 0 && box.bottom <= window.innerHeight,
+        box ? 'top=' + Math.round(box.top) + ' · bottom=' + Math.round(box.bottom) + ' · 视口高=' + window.innerHeight
+          : '页面上没有描述框');
+      add('冷提示出现（data-skill-idle-hint）', !!hint,
+        hint ? clean(hint).length + ' 字' : '没有这段提示');
+      add('冷提示是 role="note" 而不是 alert', !!hint && hint.getAttribute('role') === 'note',
+        hint ? 'role=' + (hint.getAttribute('role') || '（无）') : '没有这段提示');
+      add('冷提示长在描述框下面（同一个 field，不是飘到别处）',
+        !!hint && !!input && hint.parentElement === input.parentElement,
+        hint && input ? 'hint.parentElement===input.parentElement 是 ' + (hint.parentElement === input.parentElement) : '缺一个');
+      // 可访问性：输入框被包在 <label> 里，<label> 的文本整个都是它的可访问名字。
+      // 所以描述框自己带一个短名字，长的那段用 aria-describedby 挂成 description——
+      // 否则聚焦一次要先被念完「描述 清单里显示的一行 0/200 这个技能最近 7 天…」。
+      add('描述框的可访问名字没有被整段提示污染（短名字 + aria-describedby）',
+        !!input && String(input.getAttribute('aria-label') || '').includes('描述')
+          && input.getAttribute('aria-label').length <= 20
+          && input.getAttribute('aria-describedby') === (hint ? hint.id : null),
+        input ? 'aria-label=' + JSON.stringify(input.getAttribute('aria-label'))
+          + ' · aria-describedby=' + JSON.stringify(input.getAttribute('aria-describedby')) : '没有描述框');
+      add('描述框指向的那段 description 就是这颗冷提示（id 对得上）',
+        !!hint && !!hint.id && hint.id === (input ? input.getAttribute('aria-describedby') : null)
+          && document.getElementById(hint.id) === hint,
+        hint ? 'id=' + JSON.stringify(hint.id) : '没有提示');
+      add('冷提示说了「7 天」这个窗口', !!hint && clean(hint).includes('7 天'),
+        hint ? clean(hint).slice(0, 30) + '…' : '');
+      add('冷提示说了「什么时候该用」', !!hint && clean(hint).includes('什么时候该用'),
+        hint ? clean(hint).slice(-30) : '');
+      add('冷提示说了「白名单」——补描述不会让它自动被看见',
+        !!hint && clean(hint).includes('白名单'),
+        hint ? clean(hint).slice(0, 60) + '…' : '');
+      add('左栏仍标着「没被用过」（data-skill-idle + 小字）',
+        !!item && item.getAttribute('data-skill-idle') === '1' && !!mark && clean(mark) === '没被用过',
+        item ? 'data-skill-idle=' + item.getAttribute('data-skill-idle') + ' · 小字=' + clean(mark) : '没有这一条');
+      add('冷标记旁边有入口，且是带 href 的 <a>',
+        !!fix && fix.tagName === 'A' && !!href,
+        fix ? 'tag=' + fix.tagName + ' · href=' + href : '没有 data-skill-idle-fix');
+      add('入口地址带着 skill= 与 focus=description',
+        href.includes('skill=' + encodeURIComponent(NAME)) && href.indexOf('focus=description') > 0, href);
+      add('入口是同页跳转（target="_self"）', !!fix && fix.getAttribute('target') === '_self',
+        fix ? 'target=' + (fix.getAttribute('target') || '（无）') : '');
+      return { checks };
+    })()`,
+    after: async ({ cdp, behaviorError, seed }) => {
+      const checks = [];
+      const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: detail ?? '' });
+      const waitFor = async (expression, timeout = 10000) => {
+        const until = Date.now() + timeout;
+        while (Date.now() < until) {
+          const value = await evaluate(cdp, expression);
+          if (value) return value;
+          await sleep(120);
+        }
+        return null;
+      };
+      const NAME = (seed && seed.name) || FOCUS_SKILL_NAME;
+      const MISSING = (seed && seed.missing) || FOCUS_MISSING_NAME;
+      const go = async path => {
+        await cdp.send('Page.navigate', { url: seed.base + path });
+        await waitForDom(cdp);
+      };
+      const pickItem = `Array.from(document.querySelectorAll('.skills-item')).find(node => {
+        const label = node.querySelector('b');
+        return !!label && label.textContent.trim() === '${NAME}';
+      })`;
+
+      // ① 口径参数原样带走：从台账切到 30 天、再拨开「只看没被用过的」，那颗入口仍指向同一条技能，
+      //    并且**没有**把这两颗参数丢掉——丢了就等于「去修」顺手把台账切回 7 天、把筛选关掉，
+      //    用户改完描述回来看到的是另一个人生的页面。
+      await go('/skills?usageDays=30&idleOnly=1');
+      const href = await waitFor(`(() => {
+        const node = document.querySelector('[data-skill-idle-fix="${NAME}"]');
+        return node ? String(node.getAttribute('href')) : null;
+      })()`);
+      const query = typeof href === 'string' ? href : '';
+      add('入口把 ?usageDays=30 与 ?idleOnly=1 原样带回',
+        query.includes('usageDays=30') && query.includes('idleOnly=1'), query || '10 秒内没等到入口');
+      add('筛选态下入口仍指向这条技能（skill= 与 focus=description 都在）',
+        query.includes('skill=' + encodeURIComponent(NAME)) && query.indexOf('focus=description') > 0, query);
+
+      // ② 真鼠标点一下那颗入口：地址要变、左栏要选中、光标要落进描述框（同页 pushState，不整页重载）。
+      const clicked = await clickWithScript(cdp, `
+        const node = document.querySelector('[data-skill-idle-fix="${NAME}"]');
+        if (!node) return { missing: '左栏里没有「去补描述」的入口' };
+        node.scrollIntoView({ block: 'center' });
+        const rect = node.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === node || node.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const landed = clicked.ok ? await waitFor(`(() => {
+        const input = document.querySelector('[data-skill-desc-input]');
+        const item = ${pickItem};
+        const search = String(window.location.search);
+        if (!input || document.activeElement !== input) return null;
+        if (!item || item.getAttribute('aria-pressed') !== 'true') return null;
+        if (search.indexOf('skill=') < 0) return null;
+        return { search };
+      })()`) : null;
+      add('真点击入口：地址带上 skill=、左栏选中这条、光标落进描述框', !!landed,
+        landed ? 'search=' + landed.search : (clicked.ok ? '点了但 10 秒内没落到描述框' : String(clicked.detail || '')));
+
+      // ③ 焦点只送一次：点别处之后不能再被拽回描述框。
+      //    这一条正是 rAF 写法会挂的地方（详情/弹窗卸载时「还焦点」把它抢回去），
+      //    所以点完要等一会儿再看：`focusedSkill` 记住送过的名字以后，effect 依赖没变就不会再跑。
+      await clickWithScript(cdp, `
+        const node = document.querySelector('.skills-editor-head h2');
+        if (!node) return { missing: '没有编辑器标题' };
+        const rect = node.getBoundingClientRect();
+        const x = Math.round(rect.x + Math.min(12, Math.max(2, rect.width / 2)));
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === node || node.contains(hit)),
+          hit: hit ? String(hit.tagName) : '' };`);
+      await sleep(250);
+      const blurred = await evaluate(cdp, `(() => {
+        const input = document.querySelector('[data-skill-desc-input]');
+        return { focused: !!input && document.activeElement === input,
+          tag: document.activeElement ? String(document.activeElement.tagName) : 'null' };
+      })()`);
+      await sleep(500);
+      const stillAway = await evaluate(cdp, `(() => {
+        const input = document.querySelector('[data-skill-desc-input]');
+        return !!input && document.activeElement !== input;
+      })()`);
+      add('焦点只送一次：点别处之后光标不会被拽回描述框',
+        !!blurred && blurred.focused === false && stillAway === true,
+        '点后 focused=' + (blurred ? blurred.focused : '?') + ' · 再等 500ms 仍在别处=' + stillAway);
+
+      // ④ 地址写错了名字：右栏说「没有这个技能」，而且不崩、不抛。
+      //    前端这时**不**发那次 GET（清单里没有这个名字就不发），所以控制台不会多一条 404——
+      //    整组的「无 console / 异常」门禁因此是真的绿，而不是被白名单放过的绿。
+      await go('/skills?skill=' + encodeURIComponent(MISSING) + '&focus=description');
+      const panel = await waitFor(`(() => {
+        const node = document.querySelector('[data-skill-missing]');
+        if (!node) return null;
+        return { text: node.textContent.replace(/\\s+/g, ' ').trim(), attr: node.getAttribute('data-skill-missing') };
+      })()`);
+      add('不存在的名字：右栏说「没有这个技能」', !!panel && panel.text.includes('没有这个技能'),
+        panel ? panel.text.slice(0, 44) : '10 秒内没有 data-skill-missing');
+      add('不存在的名字：面板点名了地址里那个名字', !!panel && panel.attr === MISSING,
+        panel ? 'data-skill-missing=' + panel.attr : '没有面板');
+      add('不存在的名字：没有退化成「没有匹配的技能」',
+        await evaluate(cdp, `(() => !document.querySelector('.skills-empty:not([data-skill-missing])'))()`),
+        '通用空态是否出现');
+      add('不存在的名字：没有触发下载 / 文件选择器这类行为错误', !behaviorError,
+        behaviorError ? String(behaviorError) : '空');
+
+      // ⑤ 窄屏 390×844：不溢出、提示看得见、光标仍在框里。
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+      await go('/skills?skill=' + encodeURIComponent(NAME) + '&focus=description');
+      const narrow = await waitFor(`(() => {
+        const input = document.querySelector('[data-skill-desc-input]');
+        const hint = document.querySelector('[data-skill-idle-hint]');
+        if (!input || !hint) return null;
+        if (document.activeElement !== input) return null;
+        const rect = hint.getBoundingClientRect();
+        return {
+          innerWidth: window.innerWidth,
+          scrollWidth: document.documentElement.scrollWidth,
+          hintWidth: Math.round(rect.width),
+          hintVisible: rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.bottom <= window.innerHeight,
+          focused: document.activeElement === input,
+        };
+      })()`);
+      add('窄屏 390：页级不横向溢出（scrollWidth === 390）',
+        !!narrow && narrow.scrollWidth <= narrow.innerWidth + 2,
+        narrow ? 'scrollWidth=' + narrow.scrollWidth + ' · innerWidth=' + narrow.innerWidth : '窄屏下 10 秒内没到「提示 + 光标」的状态');
+      add('窄屏 390：冷提示可见（在视口内、有尺寸）', !!narrow && narrow.hintVisible,
+        narrow ? '提示宽=' + narrow.hintWidth + 'px' : '没有提示');
+      add('窄屏 390：光标仍在描述框里', !!narrow && narrow.focused,
+        narrow ? String(narrow.focused) : '');
+
+      // 收尾：把播种技能删掉（技能数、台账分母都别留一颗假技能给后面的组）。
+      const removed = await fetch(seed.base + '/api/skills/' + encodeURIComponent(NAME), { method: 'DELETE' })
+        .then(response => ({ status: response.status, ok: response.ok }))
+        .catch(error => ({ status: 0, ok: false, detail: error.message }));
+      add('收尾删除播种技能', removed.ok || removed.status === 404, NAME + '=' + removed.status);
       return checks;
     },
   },
