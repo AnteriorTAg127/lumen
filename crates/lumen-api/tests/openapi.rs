@@ -189,6 +189,37 @@ async fn openapi_lists_every_route() {
 }
 
 #[tokio::test]
+async fn openapi_documents_schedule_run_shape() {
+    let document = fetch_document().await;
+    let schema = &document["components"]["schemas"]["ScheduleRun"];
+    let properties = schema["properties"]
+        .as_object()
+        .expect("ScheduleRun 必须有 properties");
+
+    // 0.100.0：跑了几步（整数、必填）与停在哪（可空标签）。
+    assert_eq!(
+        properties["steps"]["type"], "integer",
+        "steps 应是 JSON number"
+    );
+    let required = schema["required"]
+        .as_array()
+        .expect("ScheduleRun 必须有 required");
+    assert!(
+        required.iter().any(|key| key == "steps"),
+        "steps 必填：所有运行都有步数"
+    );
+    assert_eq!(properties["stopReason"]["type"][0], "string");
+    assert_eq!(
+        properties["stopReason"]["type"][1], "null",
+        "stopReason 可空（旧行 / 老调用方）"
+    );
+    assert_eq!(
+        properties["stopReason"]["type"].as_array().unwrap().len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn openapi_documents_conflict_verdicts() {
     let document = fetch_document().await;
     let paths = paths(&document);

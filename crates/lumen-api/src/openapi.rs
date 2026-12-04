@@ -1483,7 +1483,9 @@ fn schedule_patch_schema() -> Value {
 fn schedule_run_schema() -> Value {
     json!({
         "type": "object",
-        "required": ["id", "scheduleId", "ranAt", "outcome", "messageId", "error"],
+        "required": [
+            "id", "scheduleId", "ranAt", "outcome", "messageId", "error", "steps", "stopReason"
+        ],
         "properties": {
             "id": { "type": "string", "description": "`srun_` + 32 个 hex 字符" },
             "scheduleId": { "type": "string", "description": "归属任务；任务删掉后历史也被一起清掉" },
@@ -1503,6 +1505,19 @@ fn schedule_run_schema() -> Value {
             "error": {
                 "type": ["string", "null"],
                 "description": "这一轮的报错摘要；ok / empty 是 null"
+            },
+            "steps": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "这一轮实际执行了多少步（0.100.0）。旧库（schema < v22）的行是 0，\
+                    表示升级前没记录。整数不设上限：步数上限由调度器配置决定"
+            },
+            "stopReason": {
+                "type": ["string", "null"],
+                "description": "这一轮为什么停下（0.100.0）：text（正常说完）/ tools（只调了工具就停）/ \
+                    max_steps（撞上步数上限）/ empty（没有可展示产出）/ canceled（被取消）/ error（报错）。\
+                    写入侧（调度器）保证取值集合，库列没有 CHECK——它是诊断标签，不是状态机，\
+                    将来多一个取值不该要一次迁移。旧行与老调用方是 null"
             }
         }
     })

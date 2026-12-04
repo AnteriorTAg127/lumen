@@ -819,6 +819,8 @@ async fn record_run_is_readable_back() {
             outcome: ScheduleRunOutcome::Ok,
             message_id: Some("msg_001"),
             error: None,
+            steps: 1,
+            stop_reason: Some("text"),
         })
         .await
         .unwrap();
@@ -877,6 +879,8 @@ async fn list_runs_returns_newest_first() {
                 outcome: ScheduleRunOutcome::Empty,
                 message_id: None,
                 error: None,
+                steps: 1,
+                stop_reason: Some("tools"),
             })
             .await
             .unwrap();
@@ -921,6 +925,8 @@ async fn record_run_keeps_only_latest_fifty() {
                 outcome: ScheduleRunOutcome::Ok,
                 message_id: None,
                 error: None,
+                steps: 1,
+                stop_reason: Some("text"),
             })
             .await
             .unwrap();
@@ -980,6 +986,8 @@ async fn delete_schedule_removes_run_history() {
                 outcome: ScheduleRunOutcome::Failed,
                 message_id: None,
                 error: Some("provider 502"),
+                steps: 1,
+                stop_reason: Some("error"),
             })
             .await
             .unwrap();
@@ -1033,6 +1041,8 @@ async fn run_outcome_serializes_lowercase() {
                 outcome,
                 message_id,
                 error,
+                steps: 1,
+                stop_reason: None,
             })
             .await
             .unwrap();
@@ -1053,12 +1063,24 @@ async fn run_outcome_serializes_lowercase() {
 
     for value in &values {
         let object = value.as_object().expect("ScheduleRun 是对象");
-        for key in ["id", "scheduleId", "ranAt", "outcome", "messageId", "error"] {
+        for key in [
+            "id",
+            "scheduleId",
+            "ranAt",
+            "outcome",
+            "messageId",
+            "error",
+            "steps",
+            "stopReason",
+        ] {
             assert!(
                 object.contains_key(key),
                 "序列化结果里要有 {key}（缺键会让客户端分叉）：{value}"
             );
         }
+        // 每一轮都写了 `steps: 1`；`stop_reason` 这一组全是 None → 显式 null。
+        assert_eq!(value["steps"], serde_json::Value::from(1));
+        assert_eq!(value["stopReason"], serde_json::Value::Null);
     }
     assert_eq!(values[0]["messageId"], serde_json::Value::Null);
     assert_eq!(
@@ -1074,4 +1096,109 @@ async fn run_outcome_serializes_lowercase() {
     // `empty` 既没有消息也没有报错——这正是「光看 lastError 看不出问题」的那种情况。
     assert_eq!(values[1]["messageId"], serde_json::Value::Null);
     assert_eq!(values[1]["error"], serde_json::Value::Null);
+}
+
+// ---------------------------------------------------------------------------
+// 0.100.0：步数与停因（迁移 v22）
+// ---------------------------------------------------------------------------
+
+/// 写进去的 `steps` 与 `stop_reason` 要原样读回来：两者是「过程」证据，
+/// 和 `outcome` 这个「结局」分开存。
+#[tokio::test]
+async fn run_records_steps_and_stop_reason() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "步数与停因").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "跑了三步", 60))
+        .await
+        .unwrap();
+
+    store
+        .record_schedule_run(NewScheduleRun {
+            schedule_id: &schedule.id,
+            ran_at: "2026-03-01T00:00:00.000Z",
+            outcome: ScheduleRunOutcome::Empty,
+            message_id: None,
+            error: None,
+            steps: 3,
+            stop_reason: Some("tools"),
+        })
+        .await
+        .unwrap();
+
+    let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    assert_eq!(run.steps, 3, "steps 要按整数原样读回");
+    assert_eq!(
+        run.stop_reason.as_deref(),
+        Some("tools"),
+        "stop_reason 是字符串标签，store 不改写"
+    );
+}
+
+/// 老调用方不传停因：落库是 NULL，读回 `None`，不是空串也不是 0。
+#[tokio::test]
+async fn run_without_stop_reason_reads_back_null() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "没有停因").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "老调用方", 60))
+        .await
+        .unwrap();
+
+    store
+        .record_schedule_run(NewScheduleRun {
+            schedule_id: &schedule.id,
+            ran_at: "2026-03-01T00:00:00.000Z",
+            outcome: ScheduleRunOutcome::Ok,
+            message_id: Some("msg_001"),
+            error: None,
+            steps: 2,
+            stop_reason: None,
+        })
+        .await
+        .unwrap();
+
+    let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].steps, 2);
+    assert!(
+        runs[0].stop_reason.is_none(),
+        "NULL 要读成 None：空串会被前端当成一个真实标签"
+    );
+}
+
+/// v22 之前的行：直接 `INSERT` 省略两列（旧调用方的写法），读回 `steps == 0`、
+/// `stop_reason == None`。默认值让「没记录」不需要读侧兜底。
+#[tokio::test]
+async fn old_rows_default_to_zero_steps() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "旧行").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "升级前写的历史", 60))
+        .await
+        .unwrap();
+
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    conn.execute(
+        "INSERT INTO session_schedule_runs (id, schedule_id, ran_at, outcome, message_id, error) \
+         VALUES (?1, ?2, ?3, 'ok', ?4, NULL)",
+        rusqlite::params![
+            "srun_legacy0000000000000000000000000",
+            schedule.id,
+            "2026-03-01T00:00:00.000Z",
+            "msg_legacy",
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].steps, 0, "旧行的 steps 由 DEFAULT 0 兜住");
+    assert!(
+        runs[0].stop_reason.is_none(),
+        "旧行的 stop_reason 是 NULL，读成「没记录」"
+    );
 }

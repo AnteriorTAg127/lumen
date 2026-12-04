@@ -123,21 +123,27 @@ async fn seed_runs(store: &Store, schedule_id: &str) {
             ScheduleRunOutcome::Ok,
             Some("msg_ok"),
             None,
+            4,
+            Some("text"),
         ),
         (
             "2026-03-01T00:01:00.000Z",
             ScheduleRunOutcome::Empty,
             None,
             None,
+            3,
+            Some("tools"),
         ),
         (
             "2026-03-01T00:02:00.000Z",
             ScheduleRunOutcome::Failed,
             None,
             Some("provider 502"),
+            1,
+            None,
         ),
     ];
-    for (ran_at, outcome, message_id, error) in rows {
+    for (ran_at, outcome, message_id, error, steps, stop_reason) in rows {
         store
             .record_schedule_run(NewScheduleRun {
                 schedule_id,
@@ -145,6 +151,8 @@ async fn seed_runs(store: &Store, schedule_id: &str) {
                 outcome,
                 message_id,
                 error,
+                steps,
+                stop_reason,
             })
             .await
             .unwrap();
@@ -179,7 +187,16 @@ async fn runs_returns_count_and_items_shape() {
     assert_eq!(outcomes, vec!["failed", "empty", "ok"]);
 
     let newest = &items[0];
-    for key in ["id", "scheduleId", "ranAt", "outcome", "messageId", "error"] {
+    for key in [
+        "id",
+        "scheduleId",
+        "ranAt",
+        "outcome",
+        "messageId",
+        "error",
+        "steps",
+        "stopReason",
+    ] {
         assert!(
             newest.get(key).is_some(),
             "响应里要有 camelCase 键 {key}：{newest}"
@@ -281,4 +298,44 @@ async fn runs_rejects_bad_limit() {
         .await;
         assert_eq!(status, StatusCode::OK, "limit={good} 应可用：{body}");
     }
+}
+
+/// 0.100.0：每项多 `steps`（number）与 `stopReason`（string|null，键恒在）。
+///
+/// 键恒在比「有值才出现」重要：前端按 `item.stopReason === null` 判断「没记录」，
+/// 缺键会让它落到 `undefined` 分支；而 `steps` 必须是 JSON number，不是字符串。
+#[tokio::test]
+async fn runs_expose_steps_and_stop_reason() {
+    let (_dir, app, store) = fixture().await;
+    let session_id = seed_session(&app, "步数与停因").await;
+    let schedule_id = seed_schedule(&app, &session_id, "跑了三步").await;
+    seed_runs(&store, &schedule_id).await;
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/{schedule_id}/runs"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().expect("items 是数组");
+    assert_eq!(items.len(), 3);
+
+    for item in items {
+        assert!(
+            item["steps"].is_number(),
+            "steps 必须是 number（i64 落 JSON）：{item}"
+        );
+        assert!(
+            item["steps"].as_i64().unwrap() >= 0,
+            "steps 不应为负：{item}"
+        );
+        assert!(
+            item.get("stopReason").is_some(),
+            "stopReason 键必须恒在（可为 null）：{item}"
+        );
+    }
+
+    // 最新在前：failed(steps=1, null) → empty(steps=3, tools) → ok(steps=4, text)。
+    assert_eq!(items[0]["steps"], json!(1));
+    assert!(items[0]["stopReason"].is_null(), "老调用方写 NULL");
+    assert_eq!(items[1]["steps"], json!(3));
+    assert_eq!(items[1]["stopReason"], json!("tools"));
+    assert_eq!(items[2]["steps"], json!(4));
+    assert_eq!(items[2]["stopReason"], json!("text"));
 }

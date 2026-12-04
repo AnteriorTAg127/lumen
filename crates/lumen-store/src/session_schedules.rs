@@ -70,7 +70,7 @@ const COLUMNS: &str = "id, session_id, name, prompt, every_secs, enabled, \
                        runs, created_at, updated_at";
 
 /// 运行历史表的列序，和 [`row_to_schedule_run`] 一一对应。
-const RUN_COLUMNS: &str = "id, schedule_id, ran_at, outcome, message_id, error";
+const RUN_COLUMNS: &str = "id, schedule_id, ran_at, outcome, message_id, error, steps, stop_reason";
 
 /// 一条定时任务。
 ///
@@ -180,6 +180,10 @@ impl std::fmt::Display for ScheduleRunOutcome {
 }
 
 /// 一条运行历史（0.99.0）。一行一轮，不再被下一轮覆盖。
+///
+/// 0.100.0（迁移 v22）加了 `steps` / `stop_reason`：`outcome` 说的是「结局」，
+/// 这两个说的是「过程」——同样一个 `empty`，「只调了工具就停」「撞上步数上限」
+/// 「被取消」的修法完全不同。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleRun {
@@ -192,6 +196,13 @@ pub struct ScheduleRun {
     pub message_id: Option<String>,
     /// 这一轮的报错。`ok` / `empty` 没有。
     pub error: Option<String>,
+    /// 这一轮实际执行了多少步（0.100.0）。`i64` 与 SQLite `INTEGER` 对齐；
+    /// 旧库（v22 之前）的行一律读成 0，表示「没记录」。
+    pub steps: i64,
+    /// 这一轮为什么停下（0.100.0）：`text` / `tools` / `max_steps` / `empty` /
+    /// `canceled` / `error`。**store 不校验这个集合**（没有 CHECK 约束）：它是
+    /// 诊断标签，不是状态机；写侧的取值语义归 agent。旧行与老调用方是 `None`。
+    pub stop_reason: Option<String>,
 }
 
 /// 写入一条运行历史。`id` 由 store 生成，调用方无从干预（和 `sched_` 一样）。
@@ -202,6 +213,11 @@ pub struct NewScheduleRun<'a> {
     pub outcome: ScheduleRunOutcome,
     pub message_id: Option<&'a str>,
     pub error: Option<&'a str>,
+    /// 这一轮执行步数。调用方从 `TurnOutcome.steps`（`usize`）转成 `i64` 再传：
+    /// store 不引入平台相关的整数宽度。
+    pub steps: i64,
+    /// 停止原因标签；`None` 表示这一路没记录（旧调用方）。
+    pub stop_reason: Option<&'a str>,
 }
 
 /// 在定长 RFC3339 上加秒。写 `next_run_at` 的唯一入口。
@@ -281,6 +297,8 @@ fn row_to_schedule_run(row: &Row<'_>) -> rusqlite::Result<ScheduleRun> {
         outcome: crate::read_enum(row, "outcome")?,
         message_id: row.get("message_id")?,
         error: row.get("error")?,
+        steps: row.get("steps")?,
+        stop_reason: row.get("stop_reason")?,
     })
 }
 
@@ -677,6 +695,12 @@ impl Store {
     /// 记一轮运行历史（0.99.0）。插入之后立刻剪枝，**同一事务**里只留最新
     /// [`SCHEDULE_RUNS_PER_TASK`] 条。
     ///
+    /// 0.100.0 起一行还带 `steps` / `stop_reason`。两列都**只存不校验**：
+    /// `stop_reason` 是诊断标签（`text|tools|max_steps|empty|canceled|error` 由
+    /// agent 保证），库里的 CHECK 一旦写死枚举，将来多一个标签就要一次迁移，而且
+    /// 会逼着 store 认识 agent 的语义。`steps` 收 `i64`，调用方负责从
+    /// `TurnOutcome.steps`（`usize`）转换——store 不引入平台相关的宽度。
+    ///
     /// 不校验任务是否存在：调度器写这一行时任务可能刚被删掉（`delete_session_schedule`
     /// 会把已有历史一起清走），这时留一条孤立的运行记录反而比报错有用——「它确实跑过」
     /// 这件事不该因为任务被删就消失得无影无踪。清理是紧接着的那个事务的副产物。
@@ -691,21 +715,25 @@ impl Store {
         let outcome = run.outcome;
         let message_id = run.message_id.map(str::to_owned);
         let error = run.error.map(str::to_owned);
+        let steps = run.steps;
+        let stop_reason = run.stop_reason.map(str::to_owned);
         self.call_mut(move |conn| {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(db_err)?;
             tx.execute(
                 "INSERT INTO session_schedule_runs \
-                 (id, schedule_id, ran_at, outcome, message_id, error) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 (id, schedule_id, ran_at, outcome, message_id, error, steps, stop_reason) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     run_id,
                     schedule_id,
                     ran_at,
                     outcome.as_str(),
                     message_id,
-                    error
+                    error,
+                    steps,
+                    stop_reason
                 ],
             )
             .map_err(db_err)?;
