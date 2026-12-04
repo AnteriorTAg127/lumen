@@ -30,6 +30,7 @@ pub mod knowledge;
 pub mod memory;
 pub mod prompt;
 pub mod remote;
+pub mod scheduler;
 pub mod sync;
 pub mod teams;
 pub mod turn;

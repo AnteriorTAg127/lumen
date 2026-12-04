@@ -1199,6 +1199,35 @@ pub fn routes() -> Vec<Route> {
         ("GET", "/api/schedules", "编排", "列出计划", false),
         ("POST", "/api/schedules", "编排", "创建计划", false),
         ("PATCH", "/api/schedules", "编排", "更新计划", false),
+        // 会话定时任务（0.95.0）。注意 `/api/schedules` 这三个路径是 **0.94.0 的编排
+        // 计划**（teams.rs 里 GET/POST/PATCH 三条，要 rootSessionId + workflowId + cron），
+        // 不是这里的会话定时任务；两者撞在同一个 collection 上，axum 会直接 panic
+        // （`Overlapping method route. Handler for GET /schedules already exists`），
+        // 所以新资源落在 `/api/session-schedules`，与表名 `session_schedules` 一致。
+        ("GET", "/api/session-schedules", "编排", "列出会话定时任务", false),
+        ("POST", "/api/session-schedules", "编排", "新建会话定时任务", false),
+        ("GET", "/api/session-schedules/{id}", "编排", "读取会话定时任务", false),
+        (
+            "PATCH",
+            "/api/session-schedules/{id}",
+            "编排",
+            "更新会话定时任务",
+            false,
+        ),
+        (
+            "DELETE",
+            "/api/session-schedules/{id}",
+            "编排",
+            "删除会话定时任务",
+            false,
+        ),
+        (
+            "POST",
+            "/api/session-schedules/{id}/run",
+            "编排",
+            "手动置到期（不执行）",
+            false,
+        ),
         ("POST", "/api/teams/roots", "编排", "创建根会话", false),
         ("GET", "/api/teams/runs", "编排", "列出运行", false),
         ("POST", "/api/teams/runs", "编排", "创建运行", false),
@@ -1343,6 +1372,90 @@ fn path_parameters(path: &str) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// 会话定时任务的读形状（对外 schema 名 `Schedule`）。
+fn schedule_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": [
+            "id", "sessionId", "name", "prompt", "everySecs", "enabled",
+            "lastRunAt", "nextRunAt", "lastError", "runs", "createdAt", "updatedAt"
+        ],
+        "properties": {
+            "id": { "type": "string", "description": "`sched_` + 32 个 hex 字符" },
+            "sessionId": { "type": "string", "description": "归属会话；建任务时该会话必须存在，否则 404" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 80, "description": "trim 后 1..=80 个字符（按字符计）" },
+            "prompt": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8000,
+                "description": "trim 后 1..=8000 个字符；每轮原样作为用户输入喂给会话"
+            },
+            "everySecs": {
+                "type": "integer",
+                "minimum": 60,
+                "maximum": 2592000,
+                "description": "间隔秒数：60（1 分钟）..=2592000（30 天），越界 400，不做 clamp"
+            },
+            "enabled": { "type": "boolean", "description": "禁用中的任务不会被 tick 领走，也无法手动置到期" },
+            "lastRunAt": {
+                "type": ["string", "null"],
+                "description": "最近一次**真正执行**的时刻（RFC3339 毫秒）；从没跑过是 null"
+            },
+            "nextRunAt": {
+                "type": "string",
+                "description": "下一次到期时刻（RFC3339 毫秒）：创建 = now + everySecs；改 everySecs 或 false→true 时从 now 重算；禁用保留原值"
+            },
+            "lastError": {
+                "type": ["string", "null"],
+                "description": "最近一轮的失败摘要；成功一轮清回 null"
+            },
+            "runs": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "真正执行过的轮数；`/run` 只置到期，不增这个数"
+            },
+            "createdAt": { "type": "string", "description": "RFC3339 毫秒时间戳" },
+            "updatedAt": { "type": "string", "description": "RFC3339 毫秒时间戳；任何一次写都会刷新" }
+        }
+    })
+}
+
+/// 新建请求体（对外 schema 名 `NewSchedule`）。`enabled` 缺省为 true。
+fn new_schedule_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["sessionId", "name", "prompt", "everySecs"],
+        "properties": {
+            "sessionId": { "type": "string", "description": "已存在的会话 id" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "prompt": { "type": "string", "minLength": 1, "maxLength": 8000 },
+            "everySecs": { "type": "integer", "minimum": 60, "maximum": 2592000 },
+            "enabled": { "type": "boolean", "default": true, "description": "缺省 true" }
+        }
+    })
+}
+
+/// 局部更新请求体（对外 schema 名 `SchedulePatch`）：字段缺省即「这一项没动」。
+fn schedule_patch_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "prompt": { "type": "string", "minLength": 1, "maxLength": 8000 },
+            "everySecs": {
+                "type": "integer",
+                "minimum": 60,
+                "maximum": 2592000,
+                "description": "改这一项会从 now 重算 nextRunAt"
+            },
+            "enabled": {
+                "type": "boolean",
+                "description": "false 保留 nextRunAt；true（从 false 变过来）会从 now 重算"
+            }
+        }
+    })
 }
 
 /// 预设请求体 schema（POST 与 PATCH 共用；PATCH 靠“字段缺省即不改”实现局部更新）。
@@ -1907,6 +2020,118 @@ pub fn document() -> Value {
             op["responses"]["409"] = json!({
                 "description": "预设名冲突：name 已被另一条预设占用（trim 后比较，大小写不折叠）"
             });
+        }
+        // 会话定时任务（0.95.0）。schema 名用对外形状 `Schedule` / `NewSchedule` /
+        // `SchedulePatch`；Rust 侧类型叫 `SessionSchedule*` 只是因为 0.94.0 的编排计划
+        // 已经占了 `Schedule` 与 `create_schedule` 那组方法名（见
+        // `lumen-store/src/session_schedules.rs` 的模块注释）。
+        match (method, path) {
+            ("GET", "/api/session-schedules") => {
+                query_parameters.push(json!({
+                    "name": "session",
+                    "in": "query",
+                    "required": false,
+                    "schema": { "type": "string" },
+                    "description": "只列某个会话的定时任务；空串或缺省 = 全库"
+                }));
+                op["responses"]["200"] = json!({
+                    "description": "定时任务列表：{ items: [Schedule…], count }，按 nextRunAt 升序、id 兜底",
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["items", "count"],
+                                "properties": {
+                                    "items": {
+                                        "type": "array",
+                                        "items": { "$ref": "#/components/schemas/Schedule" }
+                                    },
+                                    "count": { "type": "integer", "minimum": 0 }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            ("POST", "/api/session-schedules") => {
+                op["requestBody"] = json!({
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/NewSchedule" }
+                        }
+                    }
+                });
+                op["responses"]["201"] = json!({
+                    "description": "已创建；nextRunAt = now + everySecs（创建不立刻跑，避免保存瞬间凭空多出一轮）",
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/Schedule" }
+                        }
+                    }
+                });
+                op["responses"]["400"] = json!({
+                    "description": "everySecs 越界（「everySecs 必须在 60 到 2592000 之间（秒）」）、\
+                        name/prompt 为空或过长、sessionId 为空"
+                });
+            }
+            ("GET", "/api/session-schedules/{id}") => {
+                op["responses"]["200"] = json!({
+                    "description": "一条定时任务",
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/Schedule" }
+                        }
+                    }
+                });
+            }
+            ("PATCH", "/api/session-schedules/{id}") => {
+                op["requestBody"] = json!({
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/SchedulePatch" }
+                        }
+                    }
+                });
+                op["responses"]["200"] = json!({
+                    "description": "更新后的整行；只有改 everySecs、或 enabled 从 false 变 true 才重算 nextRunAt\
+                        （改名字/提示词不动时间表；禁用保留原值）",
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/Schedule" }
+                        }
+                    }
+                });
+            }
+            ("DELETE", "/api/session-schedules/{id}") => {
+                op["responses"]["204"] = json!({ "description": "已删除（无响应体）" });
+                op["responses"]["404"] = json!({
+                    "description": "定时任务不存在（重复删除同样是 404，不静默成功）"
+                });
+            }
+            ("POST", "/api/session-schedules/{id}/run") => {
+                op["responses"]["200"] = json!({
+                    "description": "{ due: true, schedule }：只把 nextRunAt 拉到 now，真正执行由下一轮 tick 负责，\
+                        因此 runs / lastRunAt 都不变",
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["due", "schedule"],
+                                "properties": {
+                                    "due": { "type": "boolean" },
+                                    "schedule": { "$ref": "#/components/schemas/Schedule" }
+                                }
+                            }
+                        }
+                    }
+                });
+                op["responses"]["400"] = json!({
+                    "description": "任务已禁用：先启用再手动触发（置了 due 也不会被调度器领走）"
+                });
+            }
+            _ => {}
         }
         // 套用预设是唯一会同时动人格与会话的路由：响应里把两部分都回给前端。
         if matches!((method, path), ("POST", "/api/sessions/{id}/preset")) {
@@ -2657,6 +2882,9 @@ pub fn document() -> Value {
                 "bearer": { "type": "http", "scheme": "bearer", "description": "启动时 --token 或 LUMEN_TOKEN 设置" }
             },
             "schemas": {
+                "Schedule": schedule_schema(),
+                "NewSchedule": new_schedule_schema(),
+                "SchedulePatch": schedule_patch_schema(),
                 "AgentPreset": agent_preset_schema(),
                 "SkillSummary": skill_summary_schema(),
                 "DraftSummary": draft_summary_schema(),

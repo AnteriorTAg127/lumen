@@ -28,6 +28,7 @@ mod doctor_cli;
 mod instance;
 mod pair_cli;
 mod plugin_cli;
+mod schedule_cli;
 mod skill_cli;
 
 use instance::{AcquireError, InstanceLock};
@@ -111,6 +112,8 @@ enum Command {
         #[command(subcommand)]
         action: skill_cli::SkillAction,
     },
+    /// 会话定时任务：到点把一段提示词喂给某个会话（`run` 只置到期，真正执行交给服务端调度器）
+    Schedule(schedule_cli::ScheduleCli),
 }
 
 fn main() -> ExitCode {
@@ -138,6 +141,10 @@ fn main() -> ExitCode {
         Some(Command::Skill { action }) => {
             let data_dir = cli.data_dir.clone();
             return ExitCode::from(skill_cli::run(action, data_dir) as u8);
+        }
+        Some(Command::Schedule(args)) => {
+            let data_dir = cli.data_dir.clone();
+            return ExitCode::from(schedule_cli::run(args, data_dir) as u8);
         }
         Some(Command::Doctor(mut args)) => {
             let data_dir = cli.data_dir.clone();
@@ -262,6 +269,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     // 循环本身常驻：间隔是运行时可改的设置，改了不该要求重启；关着的时候每分钟只是
     // 读一次设置再 `continue`，代价可以忽略。
     spawn_scheduled_upgrade_checks(state.store.clone(), state.plugins.clone());
+
+    // 4.7) 会话定时任务：15 秒一轮 tick，把到期的任务真的跑成一轮对话。
+    // 执行逻辑全在 `lumen_agent::scheduler`，这里只把 `AppState` 接成它的宿主。
+    lumen_agent::scheduler::spawn(ScheduleHost::new(state.clone()));
 
     print_banner(&config, &addr, plugin_count, tool_count);
 
@@ -577,6 +588,44 @@ fn display_addr(addr: &SocketAddr) -> String {
         format!("[{}]:{}", addr.ip(), addr.port())
     } else {
         addr.to_string()
+    }
+}
+
+/// `AppState` 到 [`lumen_agent::scheduler::ScheduleHost`] 的适配器。
+///
+/// 为什么要这一层：`lumen-api` 依赖 `lumen-agent`，反向引用 `AppState` 会成环。
+/// 调度器因此只认一个五方法的 trait，由这里把 `/cancel` 共用的「回合登记」转进去——
+/// 定时回合会占住 `cancels` 表，HTTP 那边 `is_running` 看得见它，两个回合不会同时写
+/// 同一个会话。
+struct ScheduleHost {
+    state: Arc<AppState>,
+}
+
+impl ScheduleHost {
+    fn new(state: Arc<AppState>) -> Arc<Self> {
+        Arc::new(Self { state })
+    }
+}
+
+impl lumen_agent::scheduler::ScheduleHost for ScheduleHost {
+    fn store(&self) -> &Store {
+        &self.state.store
+    }
+
+    fn agent(&self) -> &AgentService {
+        &self.state.agent
+    }
+
+    fn begin_turn(&self, session_id: &str) -> Arc<std::sync::atomic::AtomicBool> {
+        self.state.begin_turn(session_id)
+    }
+
+    fn finish_turn(&self, session_id: &str) {
+        self.state.finish_turn(session_id);
+    }
+
+    fn is_running(&self, session_id: &str) -> bool {
+        self.state.is_running(session_id)
     }
 }
 

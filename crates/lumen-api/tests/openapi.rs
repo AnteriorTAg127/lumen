@@ -83,10 +83,10 @@ async fn openapi_lists_every_route() {
     // `paths.len()` 是路径条数（一个路径可挂多个方法），对账看的是后者。
     assert_eq!(
         operation_count(paths),
-        242,
+        248,
         "openapi 的 method×path 条数与实际路由不一致（新增/删除端点后同步改这个数字）"
     );
-    assert_eq!(paths.len(), 197, "路径条数与实际路由去重后的路径数不一致");
+    assert_eq!(paths.len(), 200, "路径条数与实际路由去重后的路径数不一致");
 
     // 0.20.0 补登记的几条：插件页桥、冲突裁决、插件状态、出网探针。
     let documented = [
@@ -97,6 +97,15 @@ async fn openapi_lists_every_route() {
         ("/api/presets/{id}", "patch"),
         ("/api/presets/{id}", "delete"),
         ("/api/sessions/{id}/preset", "post"),
+        // 0.95.0：会话定时任务（挂在 `/api/session-schedules`——`/api/schedules`
+        // 是 0.94.0 编排计划的 collection，同一路径同一方法挂两个 handler 会让
+        // axum 的 matchit 直接 panic）。
+        ("/api/session-schedules", "get"),
+        ("/api/session-schedules", "post"),
+        ("/api/session-schedules/{id}", "get"),
+        ("/api/session-schedules/{id}", "patch"),
+        ("/api/session-schedules/{id}", "delete"),
+        ("/api/session-schedules/{id}/run", "post"),
         // 0.70.0：套用前预览（只读，不落库）。
         ("/api/sessions/{id}/preset/{preset_id}/preview", "get"),
         // 0.72.0：撤销最近一次套用（只回退一步）。
