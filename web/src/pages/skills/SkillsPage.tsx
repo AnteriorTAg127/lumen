@@ -3,7 +3,7 @@ import { Check, CircleAlert, Filter, Plus, Search, Wand2, X } from 'lucide-react
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Modal } from '../../components/Modal';
 import { api } from '../../lib/api';
-import type { SkillDetail, SkillSummary, SkillUsageGap, SkillUsageRow, SkillUsageSummary } from '../../lib/types';
+import type { Json, Session, SkillDetail, SkillSummary, SkillUsageGap, SkillUsageRow, SkillUsageSummary } from '../../lib/types';
 import { SkillDrafts } from './SkillDrafts';
 import { SkillEditor } from './SkillEditor';
 import { SkillSearch } from './SkillSearch';
@@ -23,6 +23,55 @@ interface Notice { message: string; error?: boolean }
 const USAGE_DAY_STEPS = [1, 7, 30] as const;
 /** 缺省档（后端缺省也是 7）：URL 没写 `usageDays`、或写了个非法值时落在这里。 */
 const USAGE_DAYS = 7;
+
+/**
+ * 「加进会话白名单」浮层的上限（0.93.0）：最多列 20 个会话。
+ *
+ * 这个浮层问的是「放进哪个」，答案永远是最近动过的那几个。再多就不是挑选而是检索了，
+ * 而这里刻意没有搜索框（真要在几十个会话里找，去会话列表页更快）。
+ */
+const WHITELIST_SESSIONS_MAX = 20;
+
+/**
+ * 浮层顶上那句说明。三件事一次说完：加进去会发生什么（下一轮进提示词）、
+ * 空白是什么意思（不限）、以及为什么这事值得手动点一下（显式收窄）。
+ *
+ * 写在这里而不是 JSX 里：e2e 要逐字对这句话，字符串只留一处。
+ */
+const WHITELIST_NOTE = '加进白名单后，下一轮对话它会出现在提示词里；空白的白名单等于不限，所以这是显式收窄。';
+
+/**
+ * 读 `session.meta.skills`。
+ *
+ * `meta` 是 `Json`（对象、数组、null 都可能），所以这里不能直接 `meta.skills`：
+ * 拿到一个数组或字符串时点 `.skills` 在旧浏览器是 undefined、在新的是 undefined 也一样，
+ * 但 `Array.isArray` 这一道是必须的——后端允许 `meta` 被别的东西写坏（500 都有人为它写过）。
+ * 名字只认非空字符串：`skills: [""]` 这种脏值不该让「已在白名单」说谎。
+ */
+function whitelistOfSession(meta: Json | undefined): string[] {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return [];
+  const raw = (meta as Record<string, Json>).skills;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((name): name is string => typeof name === 'string' && name.trim().length > 0);
+}
+
+/**
+ * 并集，不是替换（0.93.0 最容易错的一行）。
+ *
+ * `PATCH /api/sessions/{id}` 收的 `skills` 是**整个数组**：直接传 `[name]` 会把这个会话
+ * 既有的白名单一次性抹掉（它本来可能是 5 条）。「加一条」必须先把旧的全带上，
+ * 去重之后再整份交回去——否则用户点一下「加进会话」，另外四条技能就从那个会话里消失了，
+ * 而且是静默消失（PATCH 成功、toast 还说「已加进」）。
+ */
+function withWhitelisted(name: string, skills: readonly string[]): string[] {
+  return [...new Set([...skills, name])];
+}
+
+/** `updatedAt` 排序用的时间戳：解析不出来的排到最后（不用 `NaN` 参与比较，否则顺序随实现漂）。 */
+function updatedStamp(session: Session): number {
+  const value = Date.parse(session.updatedAt);
+  return Number.isFinite(value) ? value : 0;
+}
 
 /**
  * 台账窗口记在 URL 上：`?usageDays=30`。
@@ -259,12 +308,70 @@ export function SkillsPage(): JSX.Element {
   const namesFailed = useRef(false);
   const toastTimer = useRef<number>();
 
+  // ---- 加进会话白名单（0.93.0）----------------------------------------------
+  // 浮层对着**一条技能**：目标是技能名，不是会话——因为入口挂在技能那一行上
+  // （左栏冷技能行、台账里没人用的行），点的是「这条技能想进谁家」。
+  const [whitelistTarget, setWhitelistTarget] = useState<string>();
+  // `undefined` = 还在读（浮层里显示「正在读会话…」）；`[]` = 读到了、一条都没有。
+  // 这两种状态必须分开：都画成空列表的话，一个 200ms 的等待会先说「还没有会话」再说实话。
+  const [whitelistSessions, setWhitelistSessions] = useState<Session[]>();
+  const [whitelistError, setWhitelistError] = useState<string>();
+  // 正在写的那条会话 id（灰掉整张列表，但不关浮层）：`undefined` = 没在写。
+  const [whitelistBusy, setWhitelistBusy] = useState<string>();
+  // 打开时把触发那颗按钮记下来。存 DOM 节点而不是技能名：同一条技能在左栏和台账里
+  // 各有一颗入口，按名字找回去会把焦点丢进另一块屏（而用户刚点的是这一颗）。
+  const whitelistTrigger = useRef<HTMLButtonElement | null>(null);
+  const whitelistOpen = whitelistTarget !== undefined;
+  // 上一帧开着没有：用来区分「刚关掉」和「一直是关的」（后者不该在挂载时抢任何焦点）。
+  const whitelistWasOpen = useRef(false);
+  // 在飞请求的 epoch：连点两条技能时，先发的那次回包不该盖住后发的那份清单。
+  const whitelistRequest = useRef(0);
+
   const notify = useCallback((message: string, error?: boolean) => {
     setToast({ message, error });
     window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(undefined), error ? 9000 : 5000);
   }, []);
   useEffect(() => () => window.clearTimeout(toastTimer.current), []);
+
+  /**
+   * 关掉浮层时把焦点还给开着它的那颗按钮（0.93.0）。
+   *
+   * 为什么是 ref + effect，而不是 `requestAnimationFrame`：0.92.0 在这个页面上踩过一次——
+   * rAF 那一帧跑在 effect **之后**，两个「还焦点」的时机各赢一次，光标最后落在一个
+   * 已经卸掉的节点上（= 焦点掉到 body，Tab 键要从页头重新走）。这里只在「上一帧开着、
+   * 这一帧关了」这个**明确的状态切换**上还一次焦点，依赖不变就不跑，结构上抢不起来。
+   *
+   * `isConnected` 那道：台账/左栏都会因为保存或重新加载而重排，触发按钮有可能已经不在了
+   * （比如刚把技能加进唯一一个会话、所在行被下一次渲染换掉）。对着一个脱钩节点 `focus()`
+   * 什么也不会发生，但会让人误以为「还焦点」成功过——所以先问一句，问过就不管了。
+   */
+  useEffect(() => {
+    if (whitelistWasOpen.current && !whitelistOpen) {
+      const trigger = whitelistTrigger.current;
+      whitelistTrigger.current = null;
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+    }
+    whitelistWasOpen.current = whitelistOpen;
+  }, [whitelistOpen]);
+
+  /**
+   * Escape 收起浮层。
+   *
+   * capture 阶段收、并且 `preventDefault` + `stopPropagation`：页面别处（编辑器、搜索框）
+   * 也听 Escape，让同一下按键既关浮层又清搜索框，用户会以为自己按了两下。
+   */
+  useEffect(() => {
+    if (!whitelistOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      setWhitelistTarget(undefined);
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => document.removeEventListener('keydown', onKeyDown, true);
+  }, [whitelistOpen]);
 
   // 全量清单：顶部的总数/启用数，以及新建时的重名检查，都不受搜索与筛选影响。
   useEffect(() => {
@@ -540,6 +647,62 @@ export function SkillsPage(): JSX.Element {
     select(name);
   }
 
+  /**
+   * 打开「把这个技能加进会话白名单」浮层（0.93.0）。
+   *
+   * 会话清单**每次打开都重读**：刚在别处新建的会话、刚被谁加过白名单的会话，
+   * 都只在服务端是新的。缓存一份「上次的会话列表」会让「已在白名单」这句话直接说谎，
+   * 而这句话正是这个浮层存在的理由（不然人点下去才发现没变化）。
+   *
+   * 取清单失败**不关浮层**：浮层已经开着，用户要的是「为什么没得选」。原因写在浮层里，
+   * 关掉只剩一个什么都没发生的页面——还得再点两次回到刚才的位置。
+   */
+  async function openWhitelist(name: string, trigger: HTMLButtonElement | null): Promise<void> {
+    whitelistTrigger.current = trigger;
+    const epoch = whitelistRequest.current + 1;
+    whitelistRequest.current = epoch;
+    setWhitelistTarget(name);
+    setWhitelistSessions(undefined);
+    setWhitelistError(undefined);
+    try {
+      const list = await api.sessions();
+      if (whitelistRequest.current !== epoch) return;
+      setWhitelistSessions(list);
+    } catch (reason) {
+      if (whitelistRequest.current !== epoch) return;
+      setWhitelistSessions([]);
+      setWhitelistError(skillError(reason));
+    }
+  }
+
+  /**
+   * 把这条技能写进某个会话的白名单（0.93.0）。
+   *
+   * 两份清单一起合：交回去的 `skills` 是**并集**（见 `withWhitelisted`），
+   * 手头这份会话列表也按回包换掉——于是再打开浮层时「已在白名单」立刻是这句话，
+   * 不用为了看见自己的动作再刷一次页面（不刷也无所谓：`openWhitelist` 每次都会重读）。
+   *
+   * 成功就关浮层（并还焦点）；失败留在原地，把原因写进浮层——人刚点的按钮还在那儿，
+   * 可以立刻换一个会话再试，或者看清是哪一条不合法。
+   */
+  async function addToWhitelist(session: Session, name: string): Promise<void> {
+    if (whitelistBusy !== undefined) return;
+    setWhitelistBusy(session.id);
+    setWhitelistError(undefined);
+    try {
+      const merged = withWhitelisted(name, whitelistOfSession(session.meta));
+      const updated = await api.updateSession(session.id, { skills: merged });
+      setWhitelistSessions(current => (current ?? []).map(item => (item.id === updated.id ? updated : item)));
+      const title = updated.title || session.title;
+      setWhitelistTarget(undefined);
+      notify(`已加进「${title}」：下一轮对话它就会出现在提示词里`);
+    } catch (reason) {
+      setWhitelistError(skillError(reason));
+    } finally {
+      setWhitelistBusy(undefined);
+    }
+  }
+
   async function toggle(enabled: boolean): Promise<void> {
     if (!detail) return;
     const name = detail.summary.name;
@@ -674,6 +837,18 @@ export function SkillsPage(): JSX.Element {
    * 因为「没这个字段」时前端**不知道**有没有挡过，唯一诚实的显示就是不宣称任何数字。
    */
   const blockedTotal = usage?.totals.blocked ?? 0;
+  /**
+   * 浮层里要列的会话（0.93.0）：按 `updatedAt` 降序取前 20。
+   *
+   * 为什么是「最近动过的」：这个浮层问的是「加进哪个会话」，答案几乎总是刚聊过的那一个；
+   * 按创建时间或名字排，等于让人在一张越用越长的表里找自己刚刚待过的地方。
+   * 同刻的按 id 兜底排序：`Array#sort` 稳定，但服务端两批回包之间没有稳定顺序可依赖，
+   * 定死一条副键，断言与截图才不会每次微调。
+   */
+  const whitelistList = (whitelistSessions ?? [])
+    .slice()
+    .sort((left, right) => updatedStamp(right) - updatedStamp(left) || left.id.localeCompare(right.id))
+    .slice(0, WHITELIST_SESSIONS_MAX);
   // 复盘分两组：新来的（窗口内首次被看见，还没轮到读）与一直被跳过的（窗口之前就在、一直跳过）。
   // 组内沿用 gaps 原序（gap 降序）只取前三个；某组空就不渲染那一组，两组都空整块不渲染。
   // `kind` 缺失（旧后端）时按 stale 兜底：newcomer 分组宁可不显示，也不把老技能谎报成新来的。
@@ -850,9 +1025,19 @@ export function SkillsPage(): JSX.Element {
               return <tr key={row.skill} data-skill-usage-row={row.skill}>
                 <td className="skills-usage-skill">
                   <span title={row.skill}>{row.skill}</span>
-                  {unpicked && <a className="skills-usage-fix" data-skill-idle-fix={row.skill} href={skillFixHref(row.skill)}
+                {unpicked && <div className="skills-usage-actions">
+                  <a className="skills-usage-fix" data-skill-idle-fix={row.skill} href={skillFixHref(row.skill)}
                     target="_self" title={`打开 ${row.skill}，把光标放到描述框`}
-                    onClick={event => { event.preventDefault(); openFix(row.skill); }}>去补描述</a>}
+                    onClick={event => { event.preventDefault(); openFix(row.skill); }}>去补描述</a>
+                  {/* 第二颗动作（0.93.0）：「补描述」治的是「模型不知道怎么用」，
+                      「加进会话…」治的是另一种冷——它明明有用，只是那个会话的白名单没放它进来。
+                      两个毛病长在同一行上，出路却不同，所以并排摆、不藏在菜单里。 */}
+                  <button type="button" className="skills-usage-fix skills-usage-whitelist"
+                    data-skill-whitelist-add={row.skill}
+                    aria-label={`把技能 ${row.skill} 加进某个会话的白名单`}
+                    title={`选一个会话，把 ${row.skill} 加进它的技能白名单`}
+                    onClick={event => { void openWhitelist(row.skill, event.currentTarget); }}>加进会话…</button>
+                </div>}
                 </td>
                 <td>{row.picked}</td>
                 <td>{row.searched}</td>
@@ -964,9 +1149,19 @@ export function SkillsPage(): JSX.Element {
                     「光标已经在描述框里」。为什么是 `<a href>` 而不是 button：地址可复制、可中键新开、
                     也顺手满足了「进得去同一个深链」这件事；同页点击由 `openFix` 接住（不整页重载），
                     于是又能保留左栏的筛选与台账口径。 */}
-                {idle && <a className="skills-item-fix" data-skill-idle-fix={item.name} href={skillFixHref(item.name)}
-                  target="_self" title={`打开 ${item.name}，把光标放到描述框`}
-                  onClick={event => { event.preventDefault(); openFix(item.name); }}>去补描述</a>}
+                {idle && <div className="skills-item-actions">
+                  <a className="skills-item-fix" data-skill-idle-fix={item.name} href={skillFixHref(item.name)}
+                    target="_self" title={`打开 ${item.name}，把光标放到描述框`}
+                    onClick={event => { event.preventDefault(); openFix(item.name); }}>去补描述</a>
+                  {/* 「加进会话…」贴着「去补描述」（0.93.0）：冷技能的两种病，一颗治描述、
+                      一颗治白名单。同一行里并排，才看得出这是两条出路而不是两步。 */}
+                  <button type="button" className="skills-item-fix skills-item-whitelist"
+                    data-skill-whitelist-add={item.name}
+                    aria-label={`把技能 ${item.name} 加进某个会话的白名单`}
+                    title={`选一个会话，把 ${item.name} 加进它的技能白名单`}
+                    onClick={event => { void openWhitelist(item.name, event.currentTarget); }}>加进会话…</button>
+                </div>}
+
               </div>;
             })}
             {!loading && items.length === 0 && <p className="skills-list-empty">{filtered ? '没有匹配的技能。' : '还没有技能，右边挑个模板起手。'}</p>}
@@ -1036,6 +1231,60 @@ export function SkillsPage(): JSX.Element {
         </button>
       </div>
     </Modal>}
+
+    {/* 加进会话白名单（0.93.0）。为什么不用 `<Modal>`：那是一张「标题 + 默认动作」的对话框，
+        而这里要的是贴着触发点的一小块面板——标题由 `aria-label` 一句说完就够了；
+        更实际的理由是 `Modal` 那套「Enter = 默认动作」在这里没有合适的默认
+        （「加进哪个会话」不该由浏览器替人猜，猜错就是往错的会话里塞白名单）。 */}
+    {whitelistTarget !== undefined && <div className="skill-whitelist-layer"
+      onMouseDown={event => { if (event.target === event.currentTarget) setWhitelistTarget(undefined); }}>
+      <div className="skill-whitelist" role="dialog" aria-modal="true"
+        aria-label="把这个技能加进会话白名单" data-skill-whitelist={whitelistTarget}>
+        <div className="skill-whitelist-head">
+          <span className="skill-whitelist-lead">把 <code>{whitelistTarget}</code> 加进会话白名单</span>
+          <button type="button" className="skills-icon-button" aria-label="关闭"
+            onClick={() => setWhitelistTarget(undefined)}><X size={13}/></button>
+        </div>
+        {/* 这句说明是「显式收窄」这句话本身：不说清「空白 = 不限」，人就不会明白
+            为什么加一条会让另外那些技能消失（白名单是**收窄**，不是追加权限）。 */}
+        <p className="skill-whitelist-note">{WHITELIST_NOTE}</p>
+        {whitelistSessions === undefined && <span className="skill-whitelist-loading" role="status">正在读会话…</span>}
+        {/* 失败一行红字、浮层不关：人刚点的那个会话按钮还在原地，可以立刻改点另一个。 */}
+        {whitelistError && <span className="skill-whitelist-error" data-skill-whitelist-error role="alert">{whitelistError}</span>}
+        {/* 一条会话都没有：给一句话 + 去哪儿建，**不渲染空列表**（一张空白的框看着像加载失败）。
+            取清单失败时这句不说——那时「没有会话」不是事实，只是没读到。 */}
+        {whitelistSessions !== undefined && !whitelistError && whitelistList.length === 0 && <div className="skill-whitelist-empty" data-skill-whitelist-empty="1">
+          <b>还没有会话</b>
+          <span>白名单挂在会话上：先去 <a href="/">聊天页</a> 开一个会话，再回来把它加进去。</span>
+        </div>}
+        {whitelistList.length > 0 && <div className="skill-whitelist-list">
+          {whitelistList.map(session => {
+            const already = whitelistOfSession(session.meta).includes(whitelistTarget);
+            const title = session.title || '未命名会话';
+            return <button key={session.id} type="button"
+              className={`skill-whitelist-session${already ? ' is-has' : ''}`}
+              data-skill-whitelist-session={session.id}
+              data-skill-whitelist-has={already ? '1' : undefined}
+              // 已在白名单的那行 disabled：再点一次是空操作，而「点下去什么都没变」
+              // 比「灰着的、旁边写着已在白名单」更像坏了。
+              disabled={already || whitelistBusy !== undefined}
+              aria-label={already
+                ? `会话 ${title} 的技能白名单里已经有 ${whitelistTarget}`
+                : `把技能 ${whitelistTarget} 加进会话 ${title} 的白名单`}
+              title={already ? `「${title}」的白名单里已经有 ${whitelistTarget}` : `把 ${whitelistTarget} 加进「${title}」`}
+              onClick={() => { void addToWhitelist(session, whitelistTarget); }}>
+              <span className="skill-whitelist-title">{title}</span>
+              {already
+                ? <span className="skill-whitelist-has">已在白名单</span>
+                : <span className="skill-whitelist-add">{whitelistBusy === session.id ? '正在加…' : '加进'}</span>}
+            </button>;
+          })}
+        </div>}
+        <div className="skill-whitelist-foot">
+          <button type="button" className="skills-button" onClick={() => setWhitelistTarget(undefined)}>取消</button>
+        </div>
+      </div>
+    </div>}
 
     {toast && <div className="skills-toast" data-error={toast.error === true} role="status">
       {toast.error ? <CircleAlert size={14} aria-hidden="true"/> : <Check size={14} aria-hidden="true"/>}
