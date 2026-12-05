@@ -1157,3 +1157,180 @@ baseline_ok)`；`record_schedule_run` 原地转调它（三列传 `None` / 0 / 0
   `baseline_runs=5` / `baseline_ok=0` 的历史 → `GET …/runs` 三项都读得到；`POST …/resume`
   → `recoveredAt` 非空；拨 `next_run_at` 到过去让真 tick 跑一轮 → `recoveredAt` 回到
   `null` 且最新历史 `verdict=better`、`baselineRuns=1`、`baselineOk=0`（基线只算插入前的行）。
+
+## 0.105.0 · 恢复过几次、每次结果如何
+
+0.104.0 只回答了「恢复后第一轮怎么样」。一个任务被反复救回来、每救一次都更差，这个事实
+散在运行历史里，得自己一行行读。这一版把它压成行内一条时间线，并在「在变差」时给出
+一个动作：**回退上一版提示词**。
+
+### 接口
+
+- `GET /api/session-schedules/{id}/attempts?limit=10` →
+  `{ items: [{ ranAt, verdict, baselineRuns, baselineOk, stopReason, steps, outcome }], trend }`。
+  与 `…/runs` **分两个端点**：`runs` 回答「跑成什么样」（全量历史），`attempts` 只挑恢复后的
+  那几轮、并且带服务端算好的基线。基线在前端算不出来——它要看恢复**之前**的几轮，界面手上
+  没有那份数据。
+- `trend = { attempts, improving, regressing, stuck, latest, advice }`：四个计数是**全量**，
+  `limit` 只截 `items`。`advice` 是后端给的一句话结论，界面**原样显示**，前端不再拼一句
+  （两处口径迟早会漂）。
+- `GET /api/session-schedules/{id}/rescue` 多一个 `previousPrompts: [{ prompt, replacedAt }]`，
+  最多 5 条、按换掉的时间倒序、**不含当前提示词**（回退到和现在一样的版本是空操作）。
+  `PATCH /api/session-schedules/{id}` 改提示词时会把旧的那一版记进这份历史。
+
+### 界面
+
+- **只在 `trend.attempts >= 2` 时**行长出 `div[data-schedule-attempts]`：标题「恢复后的结果」
+  + 由旧到新的一排圆点（`i[data-attempt-verdict]`，最多 8 个，更多在末尾压成一个 `…`），
+  `title` 写「12-05 09:12 · 更好了 · 和恢复前 5 轮比（0 轮正常）」。一次恢复不画：一个点
+  谈不上趋势，建议也只是复述那一次。
+- `trend.regressing > 0` 或 `advice` 里出现「回退」时，时间线右侧给
+  `button[data-schedule-rollback]`「回退上一版提示词」：点击取 `rescue.previousPrompts[0]`，
+  没有就走 toast「没有更早的提示词可回退」并停下——不弹一个空浮层。确认浮层
+  `div[role=dialog][data-schedule-rollback-dialog]` 用 `pre` 摆出旧提示词**全文**
+  （最多 240px 高，超出滚动）。
+- 确认后是**两次既有调用**：`PATCH { prompt: 旧 }` → `POST …/resume`。分开、失败就停：
+  提示词没改成时说「这一行没有动」；改成了但恢复失败时说清
+  「提示词已回退，但恢复失败：…。再点一次「恢复运行」即可」——不能让人以为白回退了一次。
+  成功 toast：「已回退到上一版提示词并恢复「X」：下一轮会给出新的对比」。
+- 窄屏（≤720px）：圆点一行不换行、不越过卡片右边界；回退按钮撑到 44px 并退到下一行。
+
+### 演示数据与已知边界
+
+- `sched_demo_interview` 有**两次** `worse`（`baselineRuns: 5`，`baselineOk` 分别 0 / 1）+
+  两条 `previousPrompts`，所以时间线与回退按钮在演示里可见；`sched_demo_digest` 只有一次
+  `better`，不够门槛，整块不出现。
+- **演示模式刷新会回种子**（mock 全在页面内存里）：回退后的 `patch` / `resume` 只活到刷新，
+  所以 e2e 只断言「浮层关闭 + toast 出现」，不断言刷新后的 `enabled` 持久态。真后端的
+  `PATCH + resume` 是写库的，刷新后任务仍是启用状态。
+
+## 提示词历史与尝试时间线（0.105.0）
+
+0.104.0 能把「改完恢复之后有没有变好」算成一句结论。可用户在 `worse` 之后问的是另一句话：
+
+> 那我改之前写的是什么呢？
+
+`session_schedules.prompt` 只有一个格子：`PATCH` 一落地，上一版就永久消失。于是「先回退上一
+版提示词再试」这条建议，在库里没有任何东西能支撑——建议本身成了空话。0.105.0 分两件事补齐：
+**留下旧文案**（迁移 v25，新表）与**把尝试串成时间线**（读侧，不加列）。
+
+### 旧文案：一张表，而不是几列
+
+```sql
+CREATE TABLE IF NOT EXISTS session_schedule_prompts (
+  id TEXT PRIMARY KEY,
+  schedule_id TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  replaced_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_schedule_prompts_by_schedule
+  ON session_schedule_prompts (schedule_id, replaced_at DESC);
+```
+
+- 行里存的是**被替换掉的那一版**；当前文案永远在 `session_schedules.prompt` 上。所以
+  「历史里不含当前提示词」是结构性的，`/rescue` 那次过滤只是给 `A → B → A` 兜底。
+- `replaced_at` 是它**不再是当前提示词**的时刻，定长 UTC RFC3339（字典序即时间序）。
+- 为什么不是 `prev_prompt` / `prev_prompt_2` 两列：回退要的是一**叠**版本，列数一旦写死，
+  想多留一版就得再来一次迁移；表天然「有多少留多少」，上限交给写侧剪枝。
+- 为什么没外键：和 `session_schedule_runs`（v21）同一个理由——`PRAGMA foreign_keys` 默认
+  是关的，忘了打开就等于没有约束却让人以为有。清理放在 `delete_session_schedule` 的同一个
+  事务里（先删任务行，再删 runs 与 prompts）。
+
+写侧的两个细节：
+
+1. **只在文案真的变了时写**。`patch.prompt` 若 `trim()` 后与当前文案相同，什么都不记；
+   否则前端每点一次保存都塞进一条读起来一模一样的「历史」，「上一版」立刻失去意义。
+2. **插入后立刻剪到 20 条**（`SCHEDULE_PROMPTS_PER_TASK`），同一条 SQL：
+
+   ```sql
+   DELETE FROM session_schedule_prompts WHERE schedule_id = ?1 AND id NOT IN
+     (SELECT id FROM session_schedule_prompts WHERE schedule_id = ?1
+      ORDER BY replaced_at DESC, id DESC LIMIT 20);
+   ```
+
+   剪枝在写事务里做，不在读时算：读接口要的是「最近 5 条」，让它去扫全表就白留了。
+
+读接口只有一个 `list_schedule_prompts(id, limit)`（`limit` clamp 1–20，`replaced_at` 降序、
+`id` 兜底）。对外只露一处：`GET …/rescue` 的 `previousPrompts`，最多 5 条，条目形状
+`{prompt, replacedAt}`。**读 20 再截 5**，不是直接读 5：`A → B → A` 会让某条旧版本与当前
+文案逐字相同，那些条目要被过滤掉——先按 5 条筛，过滤完可能只剩两条，反而丢掉更早的版本。
+
+0.104.0 的 `advice`（「先回退上一版」）到这里才可执行：客户端拿 `previousPrompts[0].prompt`
+回填 `PATCH prompt` 即可。**没有**自动回退端点：回退就是一次正常的 `PATCH`，多一条
+`POST …/rollback` 只会让「谁在什么时候改了提示词」多一个写入口。
+
+### 时间线：一条过滤，不是一张新表
+
+`session_schedule_runs` 里 **`verdict IS NOT NULL`** 的行，正好就是「每一次恢复后的第一轮」
+（0.104.0 只在这一轮写结论）。所以时间线不需要新表、新列：
+
+```text
+recovery_attempts(id, limit) -> Vec<RecoveryAttempt>
+  { ran_at, verdict, baseline_runs, baseline_ok, stop_reason, steps, outcome }
+  ORDER BY ran_at DESC, id DESC, limit = clamp(1, 50)，缺省 10
+```
+
+`baseline_runs` / `baseline_ok` 用 `COALESCE(…, 0)` 读：库里它们是 null 只可能来自「v24 之前
+写的行」或「写入方传了 0」，两种情况按 0 解释都是安全的（没有基线）。`steps` 同理。
+
+### 趋势：纯计算，只看最新两条
+
+```text
+recovery_trend(id) -> RecoveryTrend
+  { attempts, improving, regressing, stuck, latest, advice }
+```
+
+它读 `recovery_attempts(id, 20)`（`RECOVERY_TREND_WINDOW`），**不落库、不缓存**：判读是当前
+历史的一个纯函数，存下来就要处理「历史变了，判读过期」。
+
+- `attempts` = 窗口内条数；`improving` / `regressing` / `stuck` = 窗口内 `better` / `worse` /
+  其余结局的**累计数**（不是连续数）；`latest` = 最新那一条（0 条时 `null`）。
+- `advice`：
+  - 0 条、1 条 → `""`（一条只说明「改过一次」，谈不上趋势）；
+  - 最新两条都 `worse` → `连续两次更差：改的方向可能错了，先回退上一版提示词再试`；
+  - 最新一条 `better` → `""`；
+  - 其余 → `改了两轮还是没变好：先看看最近那一轮停在哪个原因，别再改提示词了`。
+
+**为什么连读判断只看最新两条，不用「连续几次」**：连续计数会把 `better → worse → better`
+说成「中间断过，所以没问题」——可用户手里此刻是那条 `worse`；也会把 `same → same → same`
+和 `worse → same` 压成同一个数字，前者是「改不动」，后者是「改坏了又拉平」。这个问题要回答的
+不是历史统计，而是**「此刻该不该再改提示词」**：给回退、给「别再改」，或什么都不说。所以计数
+照实累（`regressing` 数的是窗口内所有 `worse`），**决定只由最新两条做**。
+
+### 接口
+
+```text
+GET /api/session-schedules/{id}/attempts?limit=10
+  -> { items: RecoveryAttempt[], trend: RecoveryTrend }
+```
+
+- `items` 与 `trend` 同源；`trend.latest` 就是 `items[0]`，`limit` 只决定看得见几条。
+- `limit` 缺省 10，显式值必须是 1–50 的整数：`0` / `51` / `-1` / `abc` / `1.5` / 空串 → 400
+  `limit 必须是 1–50 的整数`，不静默 clamp；**400 排在 404 之前**（请求写错了先修请求）。
+- 没有任何恢复尝试 → 200 + 空 `items`（`trend.latest = null`）；未知 id → 404。空数组说的是
+  「这个任务没恢复过」，404 说的是「这个任务没了」。
+
+### 测试与冒烟
+
+- 存储层七条（`crates/lumen-store/tests/schedules_store.rs`）：
+  `prompt_change_records_history`（改两次 → 两条、倒序、内容正确、不含当前版）、
+  `prompt_same_is_not_recorded`（原样保存与前后带空白都不记）、
+  `prompt_history_capped_at_20`（改 25 次只剩最新 20 版，首版被剪）、
+  `delete_removes_prompts`（删任务连带删历史，直接数库里的行）、
+  `attempts_only_verdict_rows`（三轮历史里只有带 `verdict` 的那轮进时间线，字段逐个对）、
+  `trend_regressing_after_two_worse`（两条 `worse` → `advice` 是回退那句、`regressing=2`）、
+  `trend_needs_two_attempts`（0 条 → `latest` 为 `None`、`advice` 空；1 条 → 计数照实、
+  `advice` 仍空）。
+- 接口三条（`crates/lumen-api/tests/session_schedules.rs`）：
+  `attempts_exposes_trend`、`attempts_limit_validation_before_404`、
+  `rescue_exposes_previous_prompts`。
+- 文档形状一条（`crates/lumen-api/tests/openapi.rs`）：`openapi_documents_recovery_attempts`
+  （`limit` 上限是 50 而不是 `/runs` 的 200、`previousPrompts` 必填且 `maxItems=5`、
+  `RecoveryTrend` 六个字段、`SchedulePrompt` 已登记）。
+- 冒烟五条（`scripts/smoke.sh` 的 0.105.0 段）：建任务 → `PATCH prompt` 两次 →
+  `GET …/rescue` 的 `previousPrompts` 两条且不含当前版（最新在前、末条是首版原文）→ 写库种两条
+  `verdict=worse` → `GET …/attempts` 的 `items` 只有这两条、`trend.advice` 是「先回退上一版」
+  那句 → `?limit=0` → 400。
+
+迁移 head 也跟着走到 **v25**：`crates/lumen-store/tests/presets_store.rs` 的断言从 24 改成 25
+（并说明 v25 干了什么），是这次唯一的迁移断言改动。

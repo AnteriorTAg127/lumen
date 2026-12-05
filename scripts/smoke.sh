@@ -3702,6 +3702,64 @@ check "$RV_ORDINARY" "None:None:None:ok" \
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$RV_ID"
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$RV_SID"
 
+# ---- 0.105.0：改之前的提示词还在不在，以及改了两次到底有没有变好 ----
+# 0.104.0 能给结论（verdict），但用户被建议「先回退上一版」的时候，库里已经没有上一版了。
+# 这一段的验收就两句话：`/rescue` 的 `previousPrompts` 能给出被替换掉的旧文案（最新在前、
+# 不含当前这一版），`/attempts` 能把「恢复后的第一轮」串成时间线并给一句该不该再改的话。
+say "定时任务提示词历史与恢复尝试时间线"
+AT_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"提示词历史冒烟"}' | json 'd["id"]')
+AT_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
+  -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$AT_SID\",\"name\":\"冒烟·改之前的提示词\",\"prompt\":\"把今天的进度整理成三条\",\"everySecs\":60}" \
+  | json 'd["id"]')
+
+# 1) 改两次提示词：历史留下两版旧文案，最新在前，且**不含当前这一版**。
+#    当前那一版永远在 schedule.prompt 上，所以「不含当前」是结构性的，不是过滤出来的；
+#    这里仍然断言一次，防的是将来有人把历史写成「含当前」。
+curl -s -o /dev/null "${AUTH[@]}" -X PATCH "$BASE/session-schedules/$AT_ID" \
+  -H 'content-type: application/json' -d '{"prompt":"第二版：只看失败用例"}'
+curl -fsS "${AUTH[@]}" -X PATCH "$BASE/session-schedules/$AT_ID" \
+  -H 'content-type: application/json' -d '{"prompt":"第三版：只看失败用例并给出复现步骤"}' >/dev/null
+AT_RESCUE=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$AT_ID/rescue")
+check "$(printf '%s' "$AT_RESCUE" | json 'str(len(d["previousPrompts"]))')" "2" \
+  "GET /session-schedules/{id}/rescue：改两次 → previousPrompts 两条（迁移 v25 的历史表）"
+check "$(printf '%s' "$AT_RESCUE" | json \
+  'str(d["previousPrompts"][0]["prompt"]) + "|" + str(d["previousPrompts"][1]["prompt"]) + "|" + str(d["schedule"]["prompt"] not in [x["prompt"] for x in d["previousPrompts"]])')" \
+  "第二版：只看失败用例|把今天的进度整理成三条|True" \
+  "previousPrompts 最新在前、末条是首版原文，且不含当前提示词"
+
+# 2) 两条 worse：「恢复后第一轮」的两行，直接用写库造（HTTP 没有写历史的入口）。
+#    时间倒序取最新两条都是 worse → 该建议回退上一版，而不是继续改。
+python3 - "$DATA_DIR" "$AT_ID" <<'ATSEED'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+for i, at in enumerate(("2020-06-01T00:00:00.000Z", "2020-06-01T00:01:00.000Z")):
+    conn.execute(
+        "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,"
+        "stop_reason,verdict,baseline_runs,baseline_ok) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        ("srun_smoke_at_%d" % i, sys.argv[2], at, "failed", None, "provider 502", 0,
+         "error", "worse", 3, 2),
+    )
+conn.commit()
+print("inserted")
+ATSEED
+AT_ATT=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$AT_ID/attempts")
+check "$(printf '%s' "$AT_ATT" | json \
+  'str(len(d["items"])) + ":" + ":".join(str(x["verdict"]) for x in d["items"]) + ":" + str(d["trend"]["attempts"]) + ":" + str(d["trend"]["regressing"])')" \
+  "2:worse:worse:2:2" \
+  "GET /session-schedules/{id}/attempts：只含带 verdict 的行（最新在前），trend 里两次都记成 worse"
+check "$(printf '%s' "$AT_ATT" | json 'str(d["trend"]["latest"]["ranAt"]) + "|" + str(d["trend"]["advice"])')" \
+  "2020-06-01T00:01:00.000Z|连续两次更差：改的方向可能错了，先回退上一版提示词再试" \
+  "最新两条都 worse → trend.advice 直说「先回退上一版」，latest 与 items[0] 同一条"
+
+# 3) limit 越界先报错：400 排在 404 之前（这里是存在的任务，只验证 400 本身）。
+check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/session-schedules/$AT_ID/attempts?limit=0")" \
+  "400" "GET …/attempts?limit=0 → 400（limit 必须是 1–50 的整数，不静默 clamp）"
+
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$AT_ID"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$AT_SID"
+
 # ---- 0.96.0：定时任务一直在失败，体检与 CLI 都一眼看见 ----
 # 不真造一次失败（provider 在这一轮里是 mock，造不出 401）：直接改库写 last_error，
 # 这正是「上一次 tick 失败、用户还没修」的状态。另一条健康的任务用来证明 --failing 会过滤。

@@ -4316,7 +4316,8 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 | `POST /api/session-schedules/{id}/run` | **只置到期**，不同步执行 | — | `{due: true, schedule}` | 400 `bad_request`：任务已禁用；404 `not_found` |
 | `POST /api/session-schedules/{id}/resume` | 恢复被**自动暂停**的任务（0.102.0）：`enabled = true` + 清空 `pausedReason`，**不动** `nextRunAt`；0.104.0 起同时写下 `recoveredAt = now`（「恢复的时刻」，见「恢复后的对比」） | — | `Schedule`（更新后） | 404 `not_found` |
 | `GET /api/session-schedules/{id}/runs` | 最近 N 轮运行历史（0.99.0）；0.104.0 起每项还带 `verdict` / `baselineRuns` / `baselineOk`（恢复后第一次对比的结论与它的基线） | `?limit=1..200`（缺省 20） | `{count, items: ScheduleRun[]}` | 400 `bad_request`：`limit` 不是 1–200 的整数（`limit 必须是 1–200 的整数`）；404 `not_found` |
-| `GET /api/session-schedules/{id}/rescue` | **抢救建议**（0.103.0）：为什么被暂停、下一步改什么、草稿提示词。**只读**，不改任务、不恢复 | — | `{schedule, pausedReason, runs, diagnosis, suggestions, draftPrompt, alreadyHasClause}` | 404 `not_found`（未知 id） |
+| `GET /api/session-schedules/{id}/rescue` | **抢救建议**（0.103.0）：为什么被暂停、下一步改什么、草稿提示词。**只读**，不改任务、不恢复。0.105.0 起多带 `previousPrompts`（被替换掉的旧提示词，最新在前、最多 5 条、不含当前这一版） | — | `{schedule, pausedReason, runs, diagnosis, suggestions, draftPrompt, alreadyHasClause, previousPrompts}` | 404 `not_found`（未知 id） |
+| `GET /api/session-schedules/{id}/attempts` | **恢复尝试时间线**（0.105.0）：只含带 `verdict` 的行（= 每次恢复后的第一轮）+ 一句纯算出来的趋势建议。**只读** | `?limit=1..50`（缺省 10） | `{items: RecoveryAttempt[], trend: RecoveryTrend}` | 400 `bad_request`：`limit` 不是 1–50 的整数（`limit 必须是 1–50 的整数`）；404 `not_found` |
 
 `Schedule`（`SchedulePatch` 是同一形状去掉 `id` / `sessionId` / 时间戳，全部可选）：
 
@@ -4714,6 +4715,7 @@ this_ok × baseline_runs  <  baseline_ok  →  worse
 | `suggestions` | 每个停因一条，顺序跟着 `stopReasons`；`max_steps` 的数字来自 `settings.max_turn_steps`（`从 X 到 X+4`），设置读不到就只说动作、不给数字；**恒定最后一条**是 `把触发间隔调大（现在是 N 秒），连续跑空通常是触发太勤` |
 | `draftPrompt` | 只追加、不覆盖：原文末尾接 `\n\n收敛条件：…`。原文任一位置已含 `收敛条件` → `alreadyHasClause: true` 且 `draftPrompt` **原样返回**，不重复追加 |
 | `alreadyHasClause` | 原文是否已含 `收敛条件`；草稿写回任务（`PATCH prompt`）后再取就是 `true` |
+| `previousPrompts` | 0.105.0：被**替换掉**的旧提示词，`{prompt, replacedAt}`，最新在前、最多 5 条，**不含当前这一版**。没有历史是空数组（不是 `null`）；`A → B → A` 这种来回改会让某个旧版本与当前文案逐字相同，读侧显式过滤掉那些条目（否则「上一版」是个点回退也看不出变化的东西）。每任务库内最多留 20 条，读侧取 20 再截 5——先筛 5 可能只剩两条，白白丢掉更早的版本 |
 
 停因 → 建议的一句话对照：
 
@@ -4739,8 +4741,121 @@ this_ok × baseline_runs  <  baseline_ok  →  worse
 **未知 id → 404** `not_found`（`定时任务 {id} 不存在`），与单条接口同一句。404 排在读历史
 之前：不存在的任务没有「最近几轮」可诊断，回一份空诊断只会让客户端以为任务还在。
 
-**schema 从简**：openapi 里这个 op 的 200 只声明 `object`（字段说明在本页），因为它是给人读
-的诊断视图，逐字段 schema 会把「建议」这种自由文本硬塞进类型系统。
+**schema 从简**：0.103.0 时这个 op 的 200 只声明 `object`（字段说明留在这页），因为它是给人读
+的诊断视图，逐字段 schema 会把「建议」这种自由文本硬塞进类型系统。0.105.0 只把
+`previousPrompts` 的条目形状（`SchedulePrompt`）和「最多 5 条」写进 schema——它是客户端要
+逐条渲染、并且要回填到 `PATCH prompt` 的东西，形状必须能对账；其余字段仍然只在这页说明。
+
+## 提示词历史与恢复尝试时间线（0.105.0）
+
+0.104.0 能把「改完提示词恢复之后有没有变好」算成一个结论（`verdict`）。但用户拿到
+`worse` 之后的下一个问题，库里答不出来：
+
+> 那我改之前写的是什么呢？
+
+`session_schedules.prompt` 只有一个格子，`PATCH` 一落地上一版就永久消失了——「先回退
+上一版提示词再试」这句建议于是变成了一句空话。0.105.0 补两件东西：**旧文案**（迁移 v25）
+与**串成时间线的尝试**（读侧，不加列）。
+
+### 旧文案单独一张表（迁移 v25）
+
+```sql
+CREATE TABLE IF NOT EXISTS session_schedule_prompts (
+  id TEXT PRIMARY KEY,
+  schedule_id TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  replaced_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_schedule_prompts_by_schedule
+  ON session_schedule_prompts (schedule_id, replaced_at DESC);
+```
+
+- **只存被替换掉的那一版**。当前文案永远在 `session_schedules.prompt` 上，所以「历史里
+  不含当前提示词」是结构性的，不是过滤出来的（读侧仍然显式过滤一次，见下）。
+- `replaced_at` 是它**不再是当前提示词**的时刻，定长 UTC RFC3339——字典序即时间序。
+- 为什么不是给任务表加 `prev_prompt`、`prev_prompt_2`：回退要的是一**叠**版本，列数一旦
+  写死，想多留一版就得再来一次迁移。上限交给写侧剪枝（每任务 20 条）——上限是策略，不是
+  结构。
+- 没有外键，和 `session_schedule_runs` 同一个理由：`PRAGMA foreign_keys` 默认是关的，
+  忘了打开就等于没有约束，却让人以为有。清理由 `delete_session_schedule` 在**同一个事务**
+  里做（先删任务行，再删 runs 与 prompts）。
+
+写侧只在**文案真的变了**的时候写历史：`PATCH` 里的 `prompt` 若 `trim()` 后与当前文案相同，
+什么都不记。否则前端每点一次保存都会塞进一条读起来一模一样的「历史」，「上一版」立刻失去
+意义。插入与剪枝同一条 SQL 事务：
+
+```sql
+DELETE FROM session_schedule_prompts WHERE schedule_id = ?1 AND id NOT IN
+  (SELECT id FROM session_schedule_prompts WHERE schedule_id = ?1
+   ORDER BY replaced_at DESC, id DESC LIMIT 20);
+```
+
+读接口只有一个：`list_schedule_prompts(id, limit)`（`limit` clamp 1–20，`replaced_at` 降序、
+`id` 兜底），对外就是 `/rescue` 里的 `previousPrompts`——最多 5 条，面板摆得下的上限。
+
+### `/attempts`：把「恢复后的第一轮」串起来
+
+数据不用加列：`session_schedule_runs` 里 **`verdict IS NOT NULL`** 的行，正好就是「每一次
+恢复后的第一轮」（0.104.0 只在这一轮写结论）。所以时间线是一条过滤，不是一张新表。
+
+```text
+GET /api/session-schedules/{id}/attempts?limit=10
+```
+
+```json
+{
+  "items": [
+    {
+      "ranAt": "2026-12-05T02:12:00.000Z",
+      "verdict": "worse",
+      "baselineRuns": 3,
+      "baselineOk": 2,
+      "stopReason": "error",
+      "steps": 0,
+      "outcome": "failed"
+    },
+    {
+      "ranAt": "2026-12-05T02:04:00.000Z",
+      "verdict": "worse",
+      "baselineRuns": 2,
+      "baselineOk": 2,
+      "stopReason": "tools",
+      "steps": 3,
+      "outcome": "empty"
+    }
+  ],
+  "trend": {
+    "attempts": 2,
+    "improving": 0,
+    "regressing": 2,
+    "stuck": 0,
+    "latest": { "ranAt": "2026-12-05T02:12:00.000Z", "verdict": "worse", "…": "…" },
+    "advice": "连续两次更差：改的方向可能错了，先回退上一版提示词再试"
+  }
+}
+```
+
+- `items` 与 `trend` **同源**（同一张表、同一条过滤），按 `ranAt` 降序、`id` 兜底；`limit`
+  缺省 10、`clamp(1,50)`，显式值不是 1–50 的整数 → 400 `limit 必须是 1–50 的整数`，
+  **400 排在 404 之前**。`limit` 只决定 `items` 看到几条，不影响判读。
+- `trend` 是**纯计算**（`recovery_trend(id)` 读最近 20 条，不落库、不缓存）：`attempts` 是
+  窗口内条数，`improving` / `regressing` / `stuck` 是窗口内各结局的**累计数**，`latest` 是
+  最新那一条（没有尝试时 `null`）。
+- `advice` 的判断只看**最新两条**（时间倒序的 `[0]`、`[1]`）：
+  - 都不存在 → `""`；只有一条 → `""`（一条说明「改过一次」，谈不上趋势）；
+  - 两条都 `worse` → `连续两次更差：改的方向可能错了，先回退上一版提示词再试`；
+  - 最新一条 `better` → `""`；
+  - 其余（`same`、或 `better` 后面接坏）→ `改了两轮还是没变好：先看看最近那一轮停在哪个
+    原因，别再改提示词了`。
+- 没有任何恢复尝试是 **200 + 空 `items`**（`trend.latest = null`、`advice` 为空串），
+  未知 id 才是 404——空数组会被读成「任务还在，只是没恢复过」，404 说的是「任务没了」。
+
+**为什么 `advice` 只看最新两条，而不是「连续几次没变好」**：连续计数会把
+`better → worse → better` 判成「中间断了一次，所以没事」，可用户此刻手里的是最新那条
+`worse`；也会把 `same → same → same` 与 `worse → same` 混成同一个数字。判读要回答的是
+**「此刻该不该再改提示词」**，不是历史统计——所以计数照实累（`regressing` 数的是窗口内
+所有 `worse`），决定的只有最新两条。
+
 
 ## 技能库（Skills）
 
