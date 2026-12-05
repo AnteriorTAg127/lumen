@@ -4318,6 +4318,7 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 | `GET /api/session-schedules/{id}/runs` | 最近 N 轮运行历史（0.99.0）；0.104.0 起每项还带 `verdict` / `baselineRuns` / `baselineOk`（恢复后第一次对比的结论与它的基线） | `?limit=1..200`（缺省 20） | `{count, items: ScheduleRun[]}` | 400 `bad_request`：`limit` 不是 1–200 的整数（`limit 必须是 1–200 的整数`）；404 `not_found` |
 | `GET /api/session-schedules/{id}/rescue` | **抢救建议**（0.103.0）：为什么被暂停、下一步改什么、草稿提示词。**只读**，不改任务、不恢复。0.105.0 起多带 `previousPrompts`（被替换掉的旧提示词，最新在前、最多 5 条、不含当前这一版） | — | `{schedule, pausedReason, runs, diagnosis, suggestions, draftPrompt, alreadyHasClause, previousPrompts}` | 404 `not_found`（未知 id） |
 | `GET /api/session-schedules/{id}/attempts` | **恢复尝试时间线**（0.105.0）：只含带 `verdict` 的行（= 每次恢复后的第一轮）+ 一句纯算出来的趋势建议。0.106.0 起每项带 `promptIndex`（这次恢复用的是第几版提示词），并固定附带 `versions[]`（每一版提示词的战绩）。**只读** | `?limit=1..50`（缺省 10，只截 `items`） | `{items: RecoveryAttempt[], trend: RecoveryTrend, versions: PromptVersion[]}` | 400 `bad_request`：`limit` 不是 1–50 的整数（`limit 必须是 1–50 的整数`）；404 `not_found` |
+| `GET /api/session-schedules/insights` | **跨任务停因透视**（0.108.0）：按 `stopReason` 把所有任务在窗口内的轮次归堆，回答「另外几条任务是不是也卡在同一个地方」。**只读**，没有 `limit` | `?days=1..365`（缺省 30） | `{days, since, runs, tasks, byStopReason: StopReasonBucket[], advice: string[]}` | 400 `bad_request`：`days` 不是 1–365 的整数（`days 必须是 1–365 的整数`）；**没有 404**（这条路径没有 `id`） |
 
 `Schedule`（`SchedulePatch` 是同一形状去掉 `id` / `sessionId` / 时间戳，全部可选）：
 
@@ -4948,6 +4949,108 @@ GET /api/session-schedules/{id}/attempts?limit=10
 **「此刻该不该再改提示词」**，不是历史统计——所以计数照实累（`regressing` 数的是窗口内
 所有 `worse`），决定的只有最新两条。
 
+
+## 跨任务停因透视（0.108.0）
+
+前面几节都是**一条任务**的历史：`/runs` 说它跑过什么，`/attempts` 说我改提示词到底有没有
+用，`/rescue` 说它为什么被暂停。这条端点换一个问题：**「我另外几条任务是不是也在同一个
+地方反复失败」**。同一个地方反复撞，改的通常是环境或容量（步数上限、provider 鉴权、收敛
+条件），不是某一条任务的措辞——所以这里按**停因**聚合，而不是按时间排列。
+
+```
+GET /api/session-schedules/insights?days=30
+Authorization: Bearer <token>
+```
+
+响应：
+
+```json
+{
+  "days": 30,
+  "since": "2026-11-06T00:00:00Z",
+  "runs": 42,
+  "tasks": 5,
+  "byStopReason": [
+    { "reason": "max_steps", "label": "撞到步数上限", "runs": 12, "ok": 0, "empty": 0, "failed": 12,
+      "better": 1, "same": 3, "worse": 6, "advice": "这类停因多半是结构问题：先把 max_turn_steps 调高，再谈提示词" },
+    { "reason": "empty", "label": "没有产出", "runs": 9, "ok": 0, "empty": 9, "failed": 0,
+      "better": 1, "same": 1, "worse": 0, "advice": "" },
+    { "reason": null, "label": "没记录（0.100.0 之前）", "runs": 4, "ok": 3, "empty": 1, "failed": 0,
+      "better": 0, "same": 0, "worse": 0, "advice": "" }
+  ],
+  "advice": [
+    "「撞到步数上限」这类停因恢复后更容易变差：先停手，别在提示词上继续加字",
+    "近一半的轮次撞在步数上限：这是容量问题，不是措辞问题",
+    "空产出居多：提示词里缺「没有新内容就只回一句」的收敛条件"
+  ]
+}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `days` | 整数 | **实际生效**的窗口天数（`clamp(1,365)` 之后的值，不是调用方传的原值） |
+| `since` | string | 窗口起点的 UTC 时刻：`YYYY-MM-DDT00:00:00Z` |
+| `runs` | 整数 | 窗口内总轮数 = 各桶 `runs` 之和 |
+| `tasks` | 整数 | 窗口内有过轮次的任务数（`COUNT(DISTINCT schedule_id)`） |
+| `byStopReason` | 数组 | 按 `runs` 降序、`reason` 升序；**`reason: null` 的桶一定在**（见下） |
+| `advice` | `string[]` | 全局结论，0–3 条；没命中任何规则时是一条「没有明显集中的停因：继续按单条任务的时间线看」 |
+
+**时间窗**：`ran_at >= since` 的 UTC 当天零点起算，含当天，口径与 `/api/skills/usage` 一致
+（往前 `days - 1` 天那天起）。SQL 里比的是 `YYYY-MM-DD` 这个**日期前缀**而不是
+`…T00:00:00.000Z`：`ran_at` 是定长毫秒 RFC3339，`YYYY-MM-DD` 是它严格的前缀，前缀比较
+正好等于「这一天及以后」，而带上毫秒的边界串在字典序上比同一刻的另一写法小，会把恰好落在
+`00:00:00.000` 的那一轮漏掉。回执里的 `since` 才补成 `…T00:00:00Z` 给人看。
+
+**`days` 的 400**：空串 / 非数字 / 小数 / `0` / `366` / `-1` 一律 400，固定文案
+`days 必须是 1–365 的整数`，**不静默 clamp**——窗口会改变结论（30 天和 365 天看到的
+「主要停因」可以完全不同），悄悄改成 30 天等于替调用方回答了一个他没问的问题。这条路径
+没有 `id`，所以**不存在 404**。
+
+**每个桶的字段**：
+
+| 字段 | 说明 |
+| --- | --- |
+| `reason` | 库里的原始停因：`text` / `tools` / `max_steps` / `empty` / `canceled` / `error`，或 `null` |
+| `label` | 中文（与 `/rescue` 同一张表，实现是 `lumen_store::stop_reason_label`，0.108.0 从 api 侧挪进 store，避免第三份拷贝） |
+| `runs` / `ok` / `empty` / `failed` | 这一桶的轮数，以及按 `outcome` 拆开的三个计数 |
+| `better` / `same` / `worse` | **只统计 `verdict` 非空的行**（`verdict` 只写在「恢复后第一轮」） |
+| `advice` | 针对这一桶的一句话；**没有就空串**（不硬凑） |
+
+**为什么 NULL 桶必须出现**：`stop_reason IS NULL` 是 0.100.0 之前的行——那时候这张表
+根本没有这一列。它不是「未知标签」（那是脏数据），而是「数据比行为少」。把它丢掉会有两个
+后果：`runs` 会和「各桶之和」对不上（读的人会怀疑统计坏了），以及**那批历史会从视野里
+消失**——而它恰恰是最需要被看见的一段：界面必须显示出「少在哪」，否则读的人会以为那段
+时间真的没跑过。所以它固定存在、标签固定 `没记录（0.100.0 之前）`，排序时垫在所有具体
+停因之后（同轮数时 `Some < None`）。
+
+**为什么 `better/same/worse` 只算 `verdict` 非空的行**：绝大多数轮次 `verdict` 是 `NULL`
+（只在「恢复后第一轮」写），把它们当 `same` 会把「没比过」算成「比过而且一样」，
+`worse > better` 这类结论整个偏掉。不认识的 `verdict` 标签同样**不计数**：读侧不认识它，
+就不能替它宣称任何一种结局（`runs` 仍然算，总数不能因为读侧不认识就少算）。
+
+**顶部 `advice` 的四条规则**（按顺序，最多取 3 条，都不命中给兜底句）：
+
+1. 某停因 `worse > better` 且 `runs >= 3` → `「<label>」这类停因恢复后更容易变差：先停手，别在提示词上继续加字`；
+2. `max_steps` 占全部 `runs` 的 ≥ 40% → `近一半的轮次撞在步数上限：这是容量问题，不是措辞问题`；
+3. `empty`（outcome）占 ≥ 40% → `空产出居多：提示词里缺「没有新内容就只回一句」的收敛条件`；
+4. `failed` 占 ≥ 40% → `失败居多：先看错误文本与 provider 鉴权，别改提示词`。
+
+占比用整数比较（`part * 100 >= total * 40`），不引入浮点：结论要能被复述成「近一半」，
+小数点在两次复述之间会漂。3 轮是「一次比较 + 一次复现 + 一次反证」的下限，少于 3 轮
+不谈趋势。
+
+**桶级 `advice`** 优先级（同样要求该桶 `runs >= 3`，否则一律空串）：`max_steps` →（先调
+`max_turn_steps`，结构问题）；NULL 桶 →（先升级到 0.100.0 之后再按成因看）；`worse > better` →（回退上一版）；`failed ≥ 40%` →
+（看错误文本与鉴权）；`empty ≥ 40%` →（补收敛条件）；其余空串。
+
+**实现要点**：一条 SQL（`GROUP BY stop_reason, outcome, verdict`，外加一个
+`COUNT(DISTINCT schedule_id)` 子查询数任务），在 Rust 里归堆——**不是**「先列任务再逐任务
+查历史」的 N+1。聚合逻辑是纯函数 `aggregate_insights(days, since, tasks, &rows)`，单测直接
+喂行数据，不必起库。
+
+**空窗口**：没有任务、或窗口内一轮都没跑过 → 仍是 **200**，`runs: 0`、`tasks: 0`、
+`byStopReason: []`，`advice` 是一条兜底句。空窗口不是错误：它是「这段时间真的没跑」，
+必须和「接口坏了」分得开。
 
 ## 技能库（Skills）
 

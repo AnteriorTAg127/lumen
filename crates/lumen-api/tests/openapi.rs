@@ -83,10 +83,10 @@ async fn openapi_lists_every_route() {
     // `paths.len()` 是路径条数（一个路径可挂多个方法），对账看的是后者。
     assert_eq!(
         operation_count(paths),
-        252,
+        253,
         "openapi 的 method×path 条数与实际路由不一致（新增/删除端点后同步改这个数字）"
     );
-    assert_eq!(paths.len(), 204, "路径条数与实际路由去重后的路径数不一致");
+    assert_eq!(paths.len(), 205, "路径条数与实际路由去重后的路径数不一致");
 
     // 0.20.0 补登记的几条：插件页桥、冲突裁决、插件状态、出网探针。
     let documented = [
@@ -1092,5 +1092,77 @@ async fn openapi_documents_prompt_versions() {
     assert_eq!(
         line_properties["text"]["type"], "string",
         "text 是那一行的原文"
+    );
+}
+
+/// 0.108.0 的跨任务透视：路径存在、`days` 是唯一的查询参数、200/400 都在。
+///
+/// 这条端点特别容易被 `{id}` 吃掉（`insights` 长得就像个 id），所以除了计数，还要钉住
+/// 它自己的参数与响应引用——`$ref` 指错的时候计数照样对。
+#[tokio::test]
+async fn openapi_documents_schedule_insights() {
+    let document = fetch_document().await;
+    let paths = paths(&document);
+    let get = &paths["/api/session-schedules/insights"]["get"];
+    assert_eq!(get["summary"], "跨任务停因透视", "{get}");
+    let names: Vec<&str> = get["parameters"]
+        .as_array()
+        .expect("insights 至少有一个查询参数")
+        .iter()
+        .filter(|param| param["in"] == "query")
+        .map(|param| param["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["days"],
+        "本版只开 days，不开放 limit：{names:?}"
+    );
+    let days = &get["parameters"][0]["schema"];
+    assert_eq!(days["default"], 30);
+    assert_eq!(days["minimum"], 1);
+    assert_eq!(days["maximum"], 365);
+    assert_eq!(
+        get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ScheduleInsights"
+    );
+    assert!(get["responses"]["400"].is_object(), "{get}");
+    assert_eq!(get["responses"]["404"], Value::Null, "没有 id 就没有 404");
+
+    // 引用到的两个 schema 必须真的在 components 里，否则前端生成器会拿到空对象。
+    let schemas = &document["components"]["schemas"];
+    let insights = &schemas["ScheduleInsights"];
+    for field in ["days", "since", "runs", "tasks", "byStopReason", "advice"] {
+        assert!(
+            insights["properties"][field].is_object(),
+            "ScheduleInsights 缺字段 {field}：{insights}"
+        );
+    }
+    assert_eq!(
+        insights["properties"]["byStopReason"]["items"]["$ref"],
+        "#/components/schemas/StopReasonBucket"
+    );
+    let bucket = &schemas["StopReasonBucket"];
+    for field in [
+        "reason", "label", "runs", "ok", "empty", "failed", "better", "same", "worse", "advice",
+    ] {
+        assert!(
+            bucket["properties"][field].is_object(),
+            "StopReasonBucket 缺字段 {field}：{bucket}"
+        );
+    }
+    // `reason` 可为 null —— NULL 桶是本版的核心证据。类型只写 `"string"` 的话，生成器会
+    // 把它当必填字符串，前端拿 `null` 时要么崩要么自己撒谎。
+    let reason_type = &bucket["properties"]["reason"]["type"];
+    assert!(
+        reason_type
+            .as_array()
+            .is_some_and(|types| types.iter().any(|t| t == "null")),
+        "reason 必须声明 null：{reason_type}"
+    );
+    assert!(
+        bucket["properties"]["reason"]["enum"]
+            .as_array()
+            .is_some_and(|values| values.contains(&Value::Null)),
+        "enum 里没有 null 的话，NULL 桶在生成的类型里就没有位置"
     );
 }

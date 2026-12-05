@@ -1206,6 +1206,15 @@ pub fn routes() -> Vec<Route> {
         // 所以新资源落在 `/api/session-schedules`，与表名 `session_schedules` 一致。
         ("GET", "/api/session-schedules", "编排", "列出会话定时任务", false),
         ("POST", "/api/session-schedules", "编排", "新建会话定时任务", false),
+        // 0.108.0：跨任务停因透视。排在 `{id}` **之前**——它与 `{id}` 同形状
+        // （单段），清单顺序与路由注册顺序保持一致，读的人不必去猜哪个先生效。
+        (
+            "GET",
+            "/api/session-schedules/insights",
+            "编排",
+            "跨任务停因透视",
+            false,
+        ),
         ("GET", "/api/session-schedules/{id}", "编排", "读取会话定时任务", false),
         (
             "PATCH",
@@ -1778,6 +1787,64 @@ fn recovery_trend_schema() -> Value {
             }
         }
     })
+}
+
+/// 跨任务透视里的一个停因桶（0.108.0）。
+fn stop_reason_bucket_schema() -> Value {
+    json!({
+           "type": "object",
+           "required": ["reason", "label", "runs", "ok", "empty", "failed", "better", "same", "worse", "advice"],
+           "properties": {
+               "reason": {
+                   "type": ["string", "null"],
+                   "enum": ["text", "tools", "max_steps", "empty", "canceled", "error", null],
+    "description": "库里的原始停因标签。null 是 0.100.0 之前那些没记停因的行——不是「未知标签」，是那一列当时还不存在；这个桶一定会出现在 byStopReason 里（排最后），丢掉它会让 runs 与各桶之和对不上"
+               },
+               "label": {
+                   "type": "string",
+                   "description": "中文说法。reason=null 时固定为「没记录（0.100.0 之前）」"
+               },
+               "runs": { "type": "integer", "minimum": 1, "description": "这一桶在窗口内的轮数" },
+               "ok": { "type": "integer", "minimum": 0, "description": "其中 outcome=ok 的轮数" },
+               "empty": { "type": "integer", "minimum": 0, "description": "其中 outcome=empty 的轮数（没报错但没产出）" },
+               "failed": { "type": "integer", "minimum": 0, "description": "其中 outcome=failed 的轮数" },
+               "better": { "type": "integer", "minimum": 0, "description": "只统计 verdict 非空的行：verdict=better 的轮数" },
+               "same": { "type": "integer", "minimum": 0, "description": "只统计 verdict 非空的行：verdict=same 的轮数" },
+               "worse": { "type": "integer", "minimum": 0, "description": "只统计 verdict 非空的行：verdict=worse 的轮数" },
+               "advice": {
+                   "type": "string",
+    "description": "针对这一桶的一句话；没有针对性建议时是空串（不是「无建议」的另一种说法）。max_steps 桶建议先调 max_turn_steps；worse>better 建议回退上一版；failed 或 empty 占 40% 以上分别建议看错误文本 / 补收敛条件；NULL 桶建议先升级版本"
+               }
+           }
+       })
+}
+
+/// `GET /api/session-schedules/insights` 的回执（0.108.0）。
+fn schedule_insights_schema() -> Value {
+    json!({
+           "type": "object",
+           "required": ["days", "since", "runs", "tasks", "byStopReason", "advice"],
+           "properties": {
+               "days": { "type": "integer", "minimum": 1, "maximum": 365, "description": "实际生效的窗口天数（夹过之后的值）" },
+               "since": {
+                   "type": "string",
+    "description": "窗口起点的 UTC 时刻（YYYY-MM-DDT00:00:00Z）。窗口按 ran_at >= 这一天的零点算，含当天；口径与 /api/skills/usage 一致（往前 days-1 天那天起）"
+               },
+               "runs": { "type": "integer", "minimum": 0, "description": "窗口内总轮数（等于各桶 runs 之和）" },
+               "tasks": { "type": "integer", "minimum": 0, "description": "窗口内有过轮次的任务数（COUNT(DISTINCT schedule_id)）" },
+               "byStopReason": {
+                   "type": "array",
+                   "items": { "$ref": "#/components/schemas/StopReasonBucket" },
+                   "description": "按 runs 降序、reason 升序（同轮数时具体停因排在 NULL 桶之前）。NULL 桶一定在其中"
+               },
+               "advice": {
+                   "type": "array",
+                   "maxItems": 3,
+                   "items": { "type": "string" },
+    "description": "全局结论，0–3 条：某停因 worse>better 且 runs>=3 → 建议停手别加字；max_steps 占 >=40% → 容量问题；empty 占 >=40% → 缺收敛条件；failed 占 >=40% → 先看错误与鉴权；都没命中 → 一条「没有明显集中的停因：继续按单条任务的时间线看」"
+               }
+           }
+       })
 }
 
 /// 预设请求体 schema（POST 与 PATCH 共用；PATCH 靠“字段缺省即不改”实现局部更新）。
@@ -2396,6 +2463,44 @@ pub fn document() -> Value {
                     "description": "everySecs 越界（「everySecs 必须在 60 到 2592000 之间（秒）」）、\
                         name/prompt 为空或过长、sessionId 为空"
                 });
+            }
+            ("GET", "/api/session-schedules/insights") => {
+                query_parameters.push(json!({
+                    "name": "days",
+                    "in": "query",
+                    "required": false,
+                    "schema": { "type": "integer", "minimum": 1, "maximum": 365, "default": 30 },
+                    "description": "时间窗天数，缺省 30。显式值必须是 1–365 的整数，0 / 366 / -1 / abc / 小数 / 空串 → 400，\
+                        消息固定为「days 必须是 1–365 的整数」；越界不 clamp——窗口会改变结论，\
+                        悄悄改成 30 天等于替调用方回答了一个他没问的问题"
+                }));
+                op["responses"]["200"] = json!({
+                    "description": "{ days, since, runs, tasks, byStopReason: [StopReasonBucket…], advice: [string…] }（0.108.0）。\
+                        一条 SQL 的 GROUP BY stop_reason, outcome, verdict 聚合，在 Rust 里归堆，没有 N+1。\
+                        byStopReason 按 runs 降序、reason 升序（同轮数时具体停因排在 NULL 桶之前）；\
+                        reason 为 null 的那一桶**一定存在**：那是 0.100.0 之前的行（当时还没有 stop_reason 列），\
+                        标签固定「没记录（0.100.0 之前）」——把它丢掉会让 runs 与各桶之和对不上，\
+                        而「数据比行为少」正是读这份回执时最该知道的事。\
+                        better/same/worse 只统计 verdict 非空的行（verdict 只写在「恢复后第一轮」），\
+                        不认识的 verdict 标签不计数：读侧不认识它，就不能替它宣称任何一种结局。\
+                        顶层 advice 是 0–3 条全局结论；每桶的 advice 可以是空串（没有针对性建议就不硬凑）。\
+                        没有任务、或窗口内没跑过 → 仍是 200（runs: 0、tasks: 0、空数组 + 一句兜底建议）",
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/ScheduleInsights" }
+                        }
+                    }
+                });
+                op["responses"]["400"] = json!({
+                    "description": "days 不是 1–365 的整数（含 0 / 366 / -1 / abc / 小数 / 空串）；\
+                        文案固定为「days 必须是 1–365 的整数」"
+                });
+                // 这条路径没有 id：没有「不存在的资源」可查，默认那条 404「资源不存在」
+                // 在这里是假的可能性。文档多给一个错误码，客户端就会多写一条永远进不去的
+                // 分支——与冲突裁决那条同理。
+                if let Some(responses) = op["responses"].as_object_mut() {
+                    responses.remove("404");
+                }
             }
             ("GET", "/api/session-schedules/{id}") => {
                 op["responses"]["200"] = json!({
@@ -3377,6 +3482,8 @@ pub fn document() -> Value {
                 "PromptVersion": prompt_version_schema(),
                 "PromptDiffLine": prompt_diff_line_schema(),
                 "RecoveryTrend": recovery_trend_schema(),
+                "StopReasonBucket": stop_reason_bucket_schema(),
+                "ScheduleInsights": schedule_insights_schema(),
                 "AgentPreset": agent_preset_schema(),
                 "SkillSummary": skill_summary_schema(),
                 "DraftSummary": draft_summary_schema(),

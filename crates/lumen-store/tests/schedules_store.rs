@@ -12,8 +12,8 @@ use lumen_core::models::Session;
 use lumen_core::time;
 use lumen_core::Error;
 use lumen_store::{
-    NewScheduleRun, NewSessionSchedule, RunVerdict, ScheduleRunOutcome, SessionSchedulePatch,
-    Store, EMPTY_STREAK_WINDOW, SCHEDULE_RUNS_PER_TASK,
+    aggregate_insights, NewScheduleRun, NewSessionSchedule, RunVerdict, ScheduleRunOutcome,
+    SessionSchedulePatch, Store, EMPTY_STREAK_WINDOW, SCHEDULE_RUNS_PER_TASK,
 };
 
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
@@ -2887,4 +2887,208 @@ async fn diff_ignores_trailing_spaces() {
         version.prompt, "第一行   \n第二行",
         "prompt 原样保留：差异忽略空格，回退不忽略"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 0.108.0：跨任务停因透视的纯函数（不碰库）
+// ---------------------------------------------------------------------------
+
+/// 一行聚合结果：`(stop_reason, outcome, verdict, 轮数)`。
+///
+/// 这就是 `SELECT stop_reason, outcome, verdict, COUNT(*) … GROUP BY …` 的形状。
+/// 透视的判断全在 `aggregate_insights` 里，所以这些用例不需要起库、不需要造历史
+/// ——「排序 / NULL 桶 / verdict 只算非空 / 建议规则」都是纯粹的数据变换。
+fn agg(
+    reason: Option<&str>,
+    outcome: &str,
+    verdict: Option<&str>,
+    count: i64,
+) -> (Option<String>, String, Option<String>, i64) {
+    (
+        reason.map(str::to_owned),
+        outcome.to_owned(),
+        verdict.map(str::to_owned),
+        count,
+    )
+}
+
+/// 排序：`runs` 降序，同轮数按 `reason` 升序；NULL 桶排最后。
+#[test]
+fn insights_sort_by_runs_desc_then_reason_asc() {
+    let rows = [
+        agg(Some("error"), "failed", None, 3),
+        agg(None, "empty", None, 3),
+        agg(Some("text"), "ok", None, 3),
+        agg(Some("max_steps"), "failed", None, 9),
+    ];
+    let out = aggregate_insights(30, "2026-11-06T00:00:00Z", 4, &rows);
+    let reasons: Vec<Option<&str>> = out
+        .by_stop_reason
+        .iter()
+        .map(|bucket| bucket.reason.as_deref())
+        .collect();
+    assert_eq!(
+        reasons,
+        vec![Some("max_steps"), Some("error"), Some("text"), None],
+        "9 轮的在最前；同为 3 轮时 error < text（升序），NULL 桶垫底"
+    );
+    assert_eq!(out.runs, 18, "runs 是各桶之和");
+    assert_eq!(
+        out.tasks, 4,
+        "tasks 原样透传（SQL 里 COUNT(DISTINCT schedule_id)）"
+    );
+    assert_eq!(out.days, 30);
+    assert_eq!(out.since, "2026-11-06T00:00:00Z");
+}
+
+/// NULL 桶必须出现，而且标签写清「没记录（0.100.0 之前）」；它仍然计入总数。
+#[test]
+fn insights_keep_unrecorded_bucket() {
+    let rows = [
+        agg(None, "ok", None, 2),
+        agg(Some("max_steps"), "failed", None, 1),
+    ];
+    let out = aggregate_insights(7, "2026-12-01T00:00:00Z", 2, &rows);
+    let bucket = out
+        .by_stop_reason
+        .iter()
+        .find(|bucket| bucket.reason.is_none())
+        .expect("reason=null 的桶不能被丢掉");
+    assert_eq!(bucket.label, "没记录（0.100.0 之前）");
+    assert_eq!(bucket.runs, 2);
+    assert_eq!(bucket.ok, 2);
+    assert_eq!(out.runs, 3, "NULL 桶的轮数也算进总数");
+    // 2 轮 < 3 轮阈值：样本不够，不给针对性建议。
+    assert!(bucket.advice.is_empty());
+}
+
+/// `better/same/worse` 只统计 `verdict` 非空的行；不认识的 verdict 不计数。
+#[test]
+fn insights_verdict_counts_skip_null_rows() {
+    let rows = [
+        agg(Some("tools"), "empty", None, 10),
+        agg(Some("tools"), "ok", Some("better"), 2),
+        agg(Some("tools"), "empty", Some("same"), 1),
+        agg(Some("tools"), "empty", Some("worse"), 4),
+        agg(Some("tools"), "empty", Some("sideways"), 2),
+    ];
+    let out = aggregate_insights(30, "2026-11-06T00:00:00Z", 1, &rows);
+    let bucket = &out.by_stop_reason[0];
+    assert_eq!(bucket.runs, 19);
+    assert_eq!(bucket.better, 2);
+    assert_eq!(bucket.same, 1);
+    assert_eq!(bucket.worse, 4);
+    assert_eq!(
+        bucket.better + bucket.same + bucket.worse,
+        7,
+        "只有 verdict 非空且认识的 7 轮进了对比；10 轮 NULL 与 2 轮 sideways 都不算"
+    );
+    assert_eq!(
+        bucket.empty, 17,
+        "10 + 1 + 4 + 2：empty 是按 outcome 数的，与 verdict 无关"
+    );
+    assert_eq!(bucket.ok, 2);
+}
+
+/// 顶层四条规则各命中一次（用四个独立的窗口分别验证）。
+#[test]
+fn insights_global_advice_rules() {
+    // 规则 1：某停因 worse > better 且 runs >= 3。outcome 用 `ok` 是为了让这条
+    // 用例只命中规则 1——用 `empty` 会顺带把「空产出占 40%」也点着，断言就分不清
+    // 是哪条规则给的句子。
+    let rows = [agg(Some("tools"), "ok", Some("worse"), 3)];
+    let out = aggregate_insights(30, "2026-11-06T00:00:00Z", 1, &rows);
+    assert_eq!(out.advice.len(), 1, "{:?}", out.advice);
+    assert!(
+        out.advice[0].contains("「只调了工具」这类停因恢复后更容易变差"),
+        "{}",
+        out.advice[0]
+    );
+    assert!(
+        out.by_stop_reason[0].advice.contains("先回退上一版提示词"),
+        "桶级建议也要给：{}",
+        out.by_stop_reason[0].advice
+    );
+
+    // 规则 2：max_steps 占 >= 40%。
+    let rows = [
+        agg(Some("max_steps"), "empty", None, 4),
+        agg(Some("text"), "ok", None, 6),
+    ];
+    let out = aggregate_insights(30, "2026-11-06T00:00:00Z", 2, &rows);
+    assert!(
+        out.advice
+            .iter()
+            .any(|line| line.contains("这是容量问题，不是措辞问题")),
+        "{:?}",
+        out.advice
+    );
+    // 桶按轮数排序，`text` 有 6 轮排在前面，所以这里按 reason 找桶，不是取 [0]。
+    let max_steps = out
+        .by_stop_reason
+        .iter()
+        .find(|bucket| bucket.reason.as_deref() == Some("max_steps"))
+        .expect("max_steps 桶存在");
+    assert!(
+        max_steps.advice.contains("先把 max_turn_steps 调高"),
+        "{}",
+        max_steps.advice
+    );
+
+    // 规则 3：empty 占 >= 40%。
+    let rows = [
+        agg(Some("tools"), "empty", None, 5),
+        agg(Some("text"), "ok", None, 5),
+    ];
+    let out = aggregate_insights(30, "2026-11-06T00:00:00Z", 2, &rows);
+    assert!(
+        out.advice
+            .iter()
+            .any(|line| line.contains("空产出居多") && line.contains("收敛条件")),
+        "{:?}",
+        out.advice
+    );
+
+    // 规则 4：failed 占 >= 40%。
+    let rows = [
+        agg(Some("error"), "failed", None, 6),
+        agg(Some("text"), "ok", None, 4),
+    ];
+    let out = aggregate_insights(30, "2026-11-06T00:00:00Z", 2, &rows);
+    assert!(
+        out.advice
+            .iter()
+            .any(|line| line.contains("失败居多") && line.contains("provider 鉴权")),
+        "{:?}",
+        out.advice
+    );
+    assert!(out.advice.len() <= 3, "全局结论最多 3 条：{:?}", out.advice);
+}
+
+/// 都不命中：一条兜底建议，桶级建议也留空（不硬凑）。
+#[test]
+fn insights_advice_fallback_when_nothing_clustered() {
+    let rows = [
+        agg(Some("text"), "ok", None, 5),
+        agg(Some("tools"), "empty", None, 4),
+        agg(Some("error"), "failed", None, 3),
+    ];
+    let out = aggregate_insights(30, "2026-11-06T00:00:00Z", 3, &rows);
+    assert_eq!(
+        out.advice,
+        vec!["没有明显集中的停因：继续按单条任务的时间线看".to_string()]
+    );
+    // text 桶全是 ok、5 轮，但没有任何「像问题」的占比 → 空串，不是一句废话。
+    let text = out
+        .by_stop_reason
+        .iter()
+        .find(|bucket| bucket.reason.as_deref() == Some("text"))
+        .expect("text 桶存在");
+    assert!(text.advice.is_empty(), "{}", text.advice);
+
+    // 空窗口同理：不 panic、给兜底句。
+    let out = aggregate_insights(1, "2026-12-05T00:00:00Z", 0, &[]);
+    assert_eq!(out.runs, 0);
+    assert!(out.by_stop_reason.is_empty());
+    assert_eq!(out.advice.len(), 1);
 }

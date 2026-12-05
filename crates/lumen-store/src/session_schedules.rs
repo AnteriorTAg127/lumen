@@ -109,6 +109,12 @@ pub const RECOVERY_TREND_WINDOW: i64 = 20;
 /// 三处共用同一句：各自拼一句必然漂移，用户看到两种说法就会怀疑是哪边算错了。
 pub const ADVICE_REGRESSING: &str = "连续两次更差：改的方向可能错了，先回退上一版提示词再试";
 
+/// 整个窗口里没有明显集中的停因时的兜底结论（0.108.0）。
+///
+/// 它写的是「下一步该看什么」而不是「一切正常」：合计分散只说明没有**跨任务**的
+/// 共同成因，单条任务可能仍然卡得很死。
+pub const ADVICE_INSIGHTS_NONE: &str = "没有明显集中的停因：继续按单条任务的时间线看";
+
 /// 改了两轮仍没有变好时给出的建议（0.105.0）。
 pub const ADVICE_STUCK: &str = "改了两轮还是没变好：先看看最近那一轮停在哪个原因，别再改提示词了";
 
@@ -142,6 +148,55 @@ pub const PROMPT_DIFF_LINES_MAX: usize = 40;
 /// 了「哪几行变了」去吞掉进程的堆不值当。超过这个预算就退化成「中间那段全变了」，
 /// 并把 `truncated` 置真——它表达的正是「这份结果不完整」。
 const PROMPT_DIFF_CELLS_MAX: usize = 4_000_000;
+
+/// 跨任务透视的时间窗下限（0.108.0，`/insights?days=`）。
+pub const SCHEDULE_INSIGHTS_DAYS_MIN: i64 = 1;
+
+/// 跨任务透视的时间窗上限（0.108.0）：一年。再长的窗口只是把几年前的老行为
+/// 拖进来一起平均，得不出「这一阵子卡在哪」。
+pub const SCHEDULE_INSIGHTS_DAYS_MAX: i64 = 365;
+
+/// 不给 `days` 时看多少天（0.108.0）。和 `/api/skills/usage` 的默认窗口同一个量级。
+pub const SCHEDULE_INSIGHTS_DAYS_DEFAULT: i64 = 30;
+
+/// 停因 → 中文说法（0.108.0 从 api 侧挪进来）。
+///
+/// 这张表原先只长在 `crates/lumen-api/src/routes/schedule_rescue.rs` 里，纯粹为了
+/// 展示；0.108.0 的跨任务透视要按停因给 `label`，如果在 store 里再抄一份就是第三
+/// 份，所以搬到这里，api 侧的 `stop_reason_zh` 改成直接调 [`stop_reason_label`]。
+///
+/// `lumen-agent` 的调度器还有一张同内容的表（判定/记账用，不 `pub`）：那侧不能依赖
+/// store 的展示层，所以仍然是两份，但每次改文案只需同步两处而不是三处。
+pub fn stop_reason_label(reason: &str) -> &'static str {
+    match reason {
+        "text" => "正常回答",
+        "tools" => "只调了工具",
+        "max_steps" => "撞到步数上限",
+        "empty" => "没有产出",
+        "canceled" => "被取消",
+        "error" => "出错",
+        _ => "未知原因",
+    }
+}
+
+/// `stop_reason IS NULL` 那些轮次的标签（0.108.0）。
+///
+/// 刻意与「未知原因」分开、而且带上版本号：NULL 不是脏数据，是 0.100.0 之前那张
+/// 表根本没有这一列。一句「没记录（0.100.0 之前）」把「数据比行为少」这件事直接
+/// 摆在桶名里——把它并进别的桶就等于假装那批历史也是按成因记下来的。
+pub const STOP_REASON_UNRECORDED_LABEL: &str = "没记录（0.100.0 之前）";
+
+/// 一条停因「恢复后更容易变差」的最小样本量（0.108.0）。
+///
+/// 少于 3 轮就说「变差」是把一两轮的波动当趋势；3 轮是「一次比较 + 一次复现 +
+/// 一次反证」的下限。
+const INSIGHTS_REGRESS_MIN_RUNS: i64 = 3;
+
+/// 顶层结论用的占比阈值（百分比，0.108.0）：40%。
+///
+/// 整数比较写成 `part * 100 >= total * 40`，不做浮点：占比结论要能被复述成
+/// 「近一半」，小数点在两次复述之间会漂。
+const INSIGHTS_SHARE_PERCENT: i64 = 40;
 
 /// 所有读取共用的列序，和 [`row_to_session_schedule`] 一一对应。
 const COLUMNS: &str = "id, session_id, name, prompt, every_secs, enabled, \
@@ -667,6 +722,57 @@ pub struct RecoveryReport {
 struct PromptTimeline {
     versions: Vec<PromptVersion>,
     attempts: Vec<RecoveryAttempt>,
+}
+
+/// 一个停因桶：这一类停因在窗口内各结局的分布（0.108.0）。
+///
+/// 字段全部是**计数**，没有比率：比率由读的人按 `runs` 自己算，避免同一份数据
+/// 出现「占比 41%」与「占比 40%」两种写法。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopReasonBucket {
+    /// 库里的原始标签；`None` 是 0.100.0 之前那些没记停因的行。
+    ///
+    /// 序列化成 `null` 而不是空串：空串会被当成「一个叫空字符串的停因」，
+    /// 而 `null` 明确表示「这一列当时还不存在」。
+    pub reason: Option<String>,
+    /// 给人看的中文（NULL 桶是 [`STOP_REASON_UNRECORDED_LABEL`]）。
+    pub label: String,
+    pub runs: i64,
+    /// 这一桶里 `outcome = ok` 的轮数。
+    pub ok: i64,
+    /// 这一桶里 `outcome = empty` 的轮数（没报错，但没产出）。
+    pub empty: i64,
+    /// 这一桶里 `outcome = failed` 的轮数。
+    pub failed: i64,
+    /// 只统计 `verdict` 非空的轮次：`better` / `same` / `worse`。
+    pub better: i64,
+    pub same: i64,
+    pub worse: i64,
+    /// 针对这一桶的一句话；没有针对性建议时是空串（不是「无建议」的另一种说法）。
+    pub advice: String,
+}
+
+/// 跨任务停因透视的完整回执（0.108.0，`GET /api/session-schedules/insights`）。
+///
+/// 它回答的问题与单条任务的历史互补：那条任务自己的时间线说明「它怎么坏的」，
+/// 这里说明「有好几条任务都坏在同一个地方」——同一个地方反复失败，改的是环境或
+/// 容量（步数上限、鉴权、收敛条件），不是某一条的措辞。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleInsights {
+    /// 实际生效的窗口天数（夹到 1–365 之后的值，不是调用方传的原值）。
+    pub days: i64,
+    /// 窗口起点的 UTC 时刻（`YYYY-MM-DDT00:00:00Z`）。
+    pub since: String,
+    /// 窗口内的总轮数。
+    pub runs: i64,
+    /// 窗口内有过轮次的任务数（`COUNT(DISTINCT schedule_id)`）。
+    pub tasks: i64,
+    /// 按 `runs` 降序、`reason` 升序；NULL 桶（`reason: null`）**一定在**。
+    pub by_stop_reason: Vec<StopReasonBucket>,
+    /// 全局结论，0–3 条；没命中任何规则时是一条「没有明显集中的停因」。
+    pub advice: Vec<String>,
 }
 
 /// 在定长 RFC3339 上加秒。写 `next_run_at` 的唯一入口。
@@ -1934,6 +2040,68 @@ impl Store {
             versions: timeline.versions,
         }))
     }
+
+    /// 跨任务停因透视（0.108.0）：窗口内所有任务按 `stop_reason` 归堆。
+    ///
+    /// **一条 SQL**：一条 `GROUP BY stop_reason, outcome, verdict` 的聚合（外加
+    /// 一个 `COUNT(DISTINCT schedule_id)` 的子查询），全部计数在 Rust 里从行上累加。
+    /// 不做「先列任务、再逐任务查历史」——那是 N+1，而这里要的恰恰是**跨任务**的
+    /// 合计，逐任务查出来还得再合一遍，白读。
+    ///
+    /// 时间窗按 `ran_at >= since_day` 比字符串（`ran_at` 是定长 RFC3339，字典序
+    /// 等于时间序，与 `next_run_at` 同一条前提）。**比较串只到日**（`YYYY-MM-DD`），
+    /// 不是 `…T00:00:00.000Z`：后者在字典序上比同一刻的毫秒写法小，会把恰好落在
+    /// 00:00:00.000 的那一轮漏掉；而 `YYYY-MM-DD` 是 `YYYY-MM-DDT…` 的严格前缀，
+    /// 前缀比较正好就是「这一天及以后」，没有边界漏洞。回执里的 `since` 才补成
+    /// `…T00:00:00Z` 给人看。
+    ///
+    /// 窗口口径与 `/api/skills/usage` 一致（`skill_usage::since_day` 同款算法：`days - 1` 天前
+    /// 那天起算，含当天）。
+    pub async fn schedule_insights(&self, days: i64) -> Result<ScheduleInsights> {
+        let days = days.clamp(SCHEDULE_INSIGHTS_DAYS_MIN, SCHEDULE_INSIGHTS_DAYS_MAX);
+        // 与 `skill_usage::since_day` 同一口径：往前 `days - 1` 天的那一天（含当天）。
+        let day = (chrono::Utc::now().date_naive() - Duration::days(days - 1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let since = format!("{day}T00:00:00Z");
+        let rows = self
+            .call(move |conn| {
+                // CTE 被引两次（一次 GROUP BY、一次数任务数）是故意的：两处必须看
+                // 同一个窗口，否则 `tasks` 和 `runs` 会对不上。
+                let sql = "WITH windowed AS (\
+                             SELECT stop_reason, outcome, verdict, schedule_id \
+                             FROM session_schedule_runs WHERE ran_at >= ?1\
+                           ) \
+                           SELECT stop_reason AS stop_reason, outcome AS outcome, \
+                                  verdict AS verdict, COUNT(*) AS runs, \
+                                  (SELECT COUNT(DISTINCT schedule_id) FROM windowed) AS tasks \
+                           FROM windowed \
+                           GROUP BY stop_reason, outcome, verdict";
+                let mut stmt = conn.prepare(sql).map_err(db_err)?;
+                let mut out: Vec<(Option<String>, String, Option<String>, i64)> = Vec::new();
+                let mut tasks = 0i64;
+                let rows = stmt
+                    .query_map(params![day], |row| {
+                        Ok((
+                            row.get::<_, Option<String>>("stop_reason")?,
+                            row.get::<_, String>("outcome")?,
+                            row.get::<_, Option<String>>("verdict")?,
+                            row.get::<_, i64>("runs")?,
+                            row.get::<_, i64>("tasks")?,
+                        ))
+                    })
+                    .map_err(db_err)?;
+                for row in rows {
+                    let (reason, outcome, verdict, runs, row_tasks) = row.map_err(db_err)?;
+                    tasks = row_tasks;
+                    out.push((reason, outcome, verdict, runs));
+                }
+                Ok((tasks, out))
+            })
+            .await?;
+        let (tasks, rows) = rows;
+        Ok(aggregate_insights(days, &since, tasks, &rows))
+    }
 }
 
 /// 趋势判读的纯函数部分（0.105.0 起，0.106.0 多一条 advice 规则）。
@@ -1977,4 +2145,182 @@ fn trend_of(attempts: &[RecoveryAttempt], versions: &[PromptVersion]) -> Recover
         latest,
         advice,
     }
+}
+
+/// 跨任务透视的纯函数部分（0.108.0）：吃聚合行，吐回执。
+///
+/// 行是 `(stop_reason, outcome, verdict, 该组合的轮数)`——就是那条 `GROUP BY`
+/// 的原始形状。抽成纯函数是为了让「排序 / NULL 桶 / verdict 只算非空 / 建议规则」
+/// 这些判断能在单测里直接喂数据，不必起库、不必造历史。
+///
+/// 三件容易写错的事，在这里一次说清：
+///
+/// - **NULL 桶必须出现**：`stop_reason IS NULL` 是 0.100.0 之前的行。把它们丢掉，
+///   窗口内的 `runs` 就会和「各桶之和」对不上，而那批历史恰恰是最需要被看见的
+///   ——「数据比行为少」时，界面必须显示少在哪，否则读的人会以为那段时间真的
+///   没跑过。
+/// - **`better/same/worse` 只统计 `verdict` 非空的行**：`verdict` 只写在「恢复后
+///   第一轮」，绝大多数轮次是 `NULL`。把它当 `same` 会把「没比过」算成「比过而且
+///   一样」，让 `worse > better` 这类结论整个偏掉。不认识的标签也**不计数**：
+///   读侧不认识它，就不能替它宣称任何一种结局。
+/// - **排序 `runs` 降序、`reason` 升序，NULL 排最后**：`Option` 的默认序是
+///   `None < Some(_)`，直接用会让「没记录」那桶在同样多轮时排到最前面——它不该
+///   抢在最常见的具体停因之前。
+pub fn aggregate_insights(
+    days: i64,
+    since: &str,
+    tasks: i64,
+    rows: &[(Option<String>, String, Option<String>, i64)],
+) -> ScheduleInsights {
+    let mut buckets: Vec<StopReasonBucket> = Vec::new();
+    let mut total = 0i64;
+    for (reason, outcome, verdict, count) in rows {
+        // 负数行只可能是调用方喂错了；按 0 处理，不让它把总数带歪。
+        let count = (*count).max(0);
+        if count == 0 {
+            continue;
+        }
+        total += count;
+        let index = match buckets
+            .iter()
+            .position(|bucket| bucket.reason.as_deref() == reason.as_deref())
+        {
+            Some(index) => index,
+            None => {
+                buckets.push(StopReasonBucket {
+                    reason: reason.clone(),
+                    label: match reason.as_deref() {
+                        Some(reason) => stop_reason_label(reason).to_owned(),
+                        None => STOP_REASON_UNRECORDED_LABEL.to_owned(),
+                    },
+                    runs: 0,
+                    ok: 0,
+                    empty: 0,
+                    failed: 0,
+                    better: 0,
+                    same: 0,
+                    worse: 0,
+                    advice: String::new(),
+                });
+                buckets.len() - 1
+            }
+        };
+        let bucket = &mut buckets[index];
+        bucket.runs += count;
+        match outcome.as_str() {
+            "ok" => bucket.ok += count,
+            "empty" => bucket.empty += count,
+            "failed" => bucket.failed += count,
+            // 库里有 CHECK 约束，走到这里说明有人绕过了写侧；不认识的结局不并入
+            // 任何一种，`runs` 仍然是全量——总数不能因为读侧不认识就少算。
+            _ => {}
+        }
+        match verdict.as_deref() {
+            Some("better") => bucket.better += count,
+            Some("same") => bucket.same += count,
+            Some("worse") => bucket.worse += count,
+            // `None`：这一轮没有恢复对比；`Some(其它)`：不认识的标签。两者都不计。
+            _ => {}
+        }
+    }
+    for bucket in &mut buckets {
+        bucket.advice = bucket_advice(bucket);
+    }
+    buckets.sort_by(|a, b| {
+        b.runs
+            .cmp(&a.runs)
+            .then_with(|| match (&a.reason, &b.reason) {
+                (Some(a), Some(b)) => a.cmp(b),
+                // 同样多轮时，具体停因排在「没记录」前面。
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+    });
+    let advice = global_advice(total, &buckets);
+    ScheduleInsights {
+        days,
+        since: since.to_owned(),
+        runs: total,
+        tasks,
+        by_stop_reason: buckets,
+        advice,
+    }
+}
+
+/// 一个桶的针对性建议（0.108.0）：只给一句，没有就空串。
+///
+/// 优先级是「先看结构、再看证据、最后看措辞」：`max_steps` / `failed` 这类停因
+/// 改提示词根本无效，先说要改的地方；`worse` 多于 `better` 说明上一轮改错了方向，
+/// 该回退而不是继续加字；`empty` 才是提示词本身缺收敛条件的典型。
+fn bucket_advice(bucket: &StopReasonBucket) -> String {
+    if bucket.runs < INSIGHTS_REGRESS_MIN_RUNS {
+        // 样本太少：3 轮以下连「这类停因常见」都谈不上，更别说成因。
+        return String::new();
+    }
+    if bucket.reason.as_deref() == Some("max_steps") {
+        return "这类停因多半是结构问题：先把 max_turn_steps 调高，再谈提示词".to_owned();
+    }
+    if bucket.reason.is_none() {
+        return "这些轮次没记停因：先升级到 0.100.0 之后再按成因看，否则只能看个大概".to_owned();
+    }
+    if bucket.worse > bucket.better {
+        return "恢复后变差的比变好的多：先回退上一版提示词，别再往上加字".to_owned();
+    }
+    if share_at_least(bucket.failed, bucket.runs, INSIGHTS_SHARE_PERCENT) {
+        return "失败居多：先看错误文本与 provider 鉴权，别改提示词".to_owned();
+    }
+    if share_at_least(bucket.empty, bucket.runs, INSIGHTS_SHARE_PERCENT) {
+        return "空产出居多：提示词里缺「没有新内容就只回一句」的收敛条件".to_owned();
+    }
+    String::new()
+}
+
+/// 顶层全局结论（0.108.0）：0–3 条，按「越具体越先」排，都不命中给一句兜底。
+fn global_advice(total: i64, buckets: &[StopReasonBucket]) -> Vec<String> {
+    let mut advice: Vec<String> = Vec::new();
+    // 规则 1：某类停因恢复后更容易变差（桶已按 runs 降序，先命中的就是最值得
+    // 先说的那一类）。
+    for bucket in buckets {
+        if bucket.runs >= INSIGHTS_REGRESS_MIN_RUNS && bucket.worse > bucket.better {
+            advice.push(format!(
+                "「{}」这类停因恢复后更容易变差：先停手，别在提示词上继续加字",
+                bucket.label
+            ));
+        }
+    }
+    if total <= 0 {
+        return vec![ADVICE_INSIGHTS_NONE.to_owned()];
+    }
+    // 规则 2：步数上限占了近一半——容量问题。
+    let max_steps = buckets
+        .iter()
+        .find(|bucket| bucket.reason.as_deref() == Some("max_steps"))
+        .map_or(0, |bucket| bucket.runs);
+    if share_at_least(max_steps, total, INSIGHTS_SHARE_PERCENT) {
+        advice.push("近一半的轮次撞在步数上限：这是容量问题，不是措辞问题".to_owned());
+    }
+    // 规则 3：空产出占近一半——提示词缺收敛条件。
+    let empty: i64 = buckets.iter().map(|bucket| bucket.empty).sum();
+    if share_at_least(empty, total, INSIGHTS_SHARE_PERCENT) {
+        advice.push("空产出居多：提示词里缺「没有新内容就只回一句」的收敛条件".to_owned());
+    }
+    // 规则 4：失败占近一半——先看错误文本与鉴权。
+    let failed: i64 = buckets.iter().map(|bucket| bucket.failed).sum();
+    if share_at_least(failed, total, INSIGHTS_SHARE_PERCENT) {
+        advice.push("失败居多：先看错误文本与 provider 鉴权，别改提示词".to_owned());
+    }
+    if advice.is_empty() {
+        return vec![ADVICE_INSIGHTS_NONE.to_owned()];
+    }
+    // 0–3 条：规则 1 可能命中多个桶，超了从后面截（前面的桶轮数更多，更值得说）。
+    advice.truncate(3);
+    advice
+}
+
+/// `part / total` 是否至少 `percent` 百分比（整数比较，不引入浮点）。
+///
+/// `total <= 0` 一律为假：没有样本时不该有任何占比结论。
+fn share_at_least(part: i64, total: i64, percent: i64) -> bool {
+    total > 0 && part * 100 >= total * percent
 }

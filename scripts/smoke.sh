@@ -3889,5 +3889,51 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/doctor" | json 'next((c["level"] for c in
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$FAIL_ID"
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$OK_ID"
 
+# ---- 0.108.0：跨任务的「停因与恢复」透视 ----
+# 与前面每段都不同，这条端点没有 id：它问的是「我另外几条任务是不是也卡在同一个
+# 地方」。前面每一段收尾都删掉了自己的任务（历史随之清空），所以到这里 runs 表是
+# 空的，可以断言精确数字：max_steps ×2（都带 verdict=worse）+ empty ×1。
+say "跨任务停因透视（GET /insights）"
+IN_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"跨任务透视冒烟"}' | json 'd["id"]')
+IN_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
+  -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$IN_SID\",\"name\":\"冒烟·步数打满\",\"prompt\":\"把最新的构建日志摘成三行\",\"everySecs\":3600}" \
+  | json 'd["id"]')
+# 时间用「此刻往前几分钟」而不是写死的日期：insights 按最近 30 天聚合，写死的老日期
+# 会被窗口挡在外面，测出来只说明「什么都没统计到」。
+python3 - "$DATA_DIR" "$IN_ID" <<'INSEED'
+import datetime, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+now = datetime.datetime.utcnow()
+def at(minutes):
+    return (now - datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+rows = [
+    (at(3), "failed", "provider 502", 12, "max_steps", "worse"),
+    (at(2), "failed", "provider 502", 12, "max_steps", "worse"),
+    (at(1), "empty", None, 3, "empty", None),
+]
+conn.executemany(
+    "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,"
+    "stop_reason,verdict,baseline_runs,baseline_ok) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    [(f"srun_smoke_ins_{i}", sys.argv[2], r[0], r[1], None, r[2], r[3], r[4],
+      r[5], 4 if r[5] else None, 0 if r[5] else None) for i, r in enumerate(rows)],
+)
+conn.commit()
+INSEED
+
+IN_INSIGHT=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/insights")
+check "$(printf '%s' "$IN_INSIGHT" | json 'd["byStopReason"][0]["reason"] + ":" + str(d["byStopReason"][0]["runs"])')" \
+  "max_steps:2" "insights 按停因归堆：max_steps 2 轮排在 byStopReason[0]（runs 降序）"
+check "$(printf '%s' "$IN_INSIGHT" | json '"%d:%d:%d:%d" % (d["runs"], d["tasks"], d["days"], len(d["byStopReason"]))')" \
+  "3:1:30:2" "insights 计数：3 轮 / 1 条任务 / 缺省 30 天 / 两桶（max_steps、empty）"
+check "$(printf '%s' "$IN_INSIGHT" | json '0 < len(d["advice"]) <= 3 and any("步数上限" in a for a in d["advice"])')" \
+  "True" "insights 顶层 advice 非空（0–3 条）：近一半撞步数上限 → 容量问题，不是措辞问题"
+check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" \
+  "$BASE/session-schedules/insights?days=0")" \
+  "400" "insights?days=0 → 400（窗口参数不静默 clamp）"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$IN_ID"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$IN_SID"
+
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
 [[ "$FAIL" -eq 0 ]]

@@ -23,7 +23,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use lumen_store::{
     NewSessionSchedule, SessionSchedule, SessionSchedulePatch, RECOVERY_ATTEMPTS_DEFAULT,
-    RECOVERY_ATTEMPTS_LIMIT_MAX, SCHEDULE_RUNS_LIMIT_MAX,
+    RECOVERY_ATTEMPTS_LIMIT_MAX, SCHEDULE_INSIGHTS_DAYS_DEFAULT, SCHEDULE_INSIGHTS_DAYS_MAX,
+    SCHEDULE_INSIGHTS_DAYS_MIN, SCHEDULE_RUNS_LIMIT_MAX,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -44,6 +45,12 @@ pub fn router() -> Router<Arc<AppState>> {
             "/session-schedules",
             get(list_schedules).post(create_schedule),
         )
+        // 0.108.0：跨任务停因透视。**必须排在 `{id}` 之前**：`insights` 与
+        // `{id}` 是同一个形状（单段），matchit 虽然优先静态段，但把静态路由写在
+        // 参数路由后面是在赌实现细节；写在前面则读代码的人一眼看到「这里有两条
+        // 同形状的路由，静态那条先生效」。它没有 id、没有 `limit`：问的是「所有
+        // 任务合起来卡在哪」，不是「某一条怎么坏的」。
+        .route("/session-schedules/insights", get(schedule_insights))
         .route(
             "/session-schedules/{id}",
             get(get_schedule)
@@ -262,6 +269,61 @@ async fn list_attempts(
         "trend": report.trend,
         "versions": report.versions,
     })))
+}
+
+/// `GET /api/session-schedules/insights` 的查询串：只认 `days`。
+///
+/// 与 `limit` 一样收成字符串：`?days=abc` 交给 axum 的提取器会变成一段英文的
+/// 反序列化失败，文案和本接口的 400 对不上。**不开放 `limit`**：透视的排序与
+/// 条数由停因的种类决定（最多 7 类），翻页没有意义。
+#[derive(Debug, Default, Deserialize)]
+pub struct InsightsQuery {
+    #[serde(default)]
+    pub days: Option<String>,
+}
+
+/// `days` 的解析：缺省 30，显式值只接受 1–365 的整数。
+///
+/// 和 [`parse_runs_limit`] / [`parse_attempts_limit`] 同一个纪律：空串、非数字、
+/// 小数、`0`、`366`、`-1` 一律 400，不静默 clamp。窗口是个会改变结论的参数
+/// （30 天与 365 天看到的「主要停因」可以完全不同），悄悄改成 30 天等于替用户
+/// 回答了一个他没问的问题。
+fn parse_insights_days(text: Option<&str>) -> ApiResult<i64> {
+    match text {
+        None => Ok(SCHEDULE_INSIGHTS_DAYS_DEFAULT),
+        Some(text) => text
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|days| (SCHEDULE_INSIGHTS_DAYS_MIN..=SCHEDULE_INSIGHTS_DAYS_MAX).contains(days))
+            .ok_or_else(|| ApiError::bad_request("days 必须是 1–365 的整数")),
+    }
+}
+
+/// `GET /api/session-schedules/insights?days=30`：跨任务的停因透视（0.108.0）。
+///
+/// 返回 `{ days, since, runs, tasks, byStopReason: [ … ], advice: [ … ] }`。
+/// 与 `/runs`、`/attempts` 的差别不只是范围：那两条回答「**这个**任务跑过什么」，
+/// 这条回答「**我那几条**任务是不是都卡在同一个地方」——按停因聚合，而不是按时
+/// 间排列。
+///
+/// `byStopReason` 是**全量**的（不受任何参数截断），排序 `runs` 降序、`reason`
+/// 升序，NULL 桶（`reason: null`）排最后但**一定在**：`stop_reason IS NULL` 是
+/// 0.100.0 之前的行，丢掉它们会让 `runs` 与「各桶之和」对不上，而「数据比行为少」
+/// 恰恰是读这份回执时最该知道的事。
+///
+/// 没有任务、或窗口内一轮都没跑过：仍是 200，`runs: 0`、`tasks: 0`、空数组，
+/// `advice` 是一句「没有明显集中的停因」。空窗口不是错误——它是「这段时间真的
+/// 没跑」，和「接口坏了」必须能分开。
+async fn schedule_insights(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<InsightsQuery>,
+) -> ApiResult<Json<Value>> {
+    let days = parse_insights_days(query.days.as_deref())?;
+    let insights = state.store.schedule_insights(days).await.api()?;
+    // 直接整体序列化：`ScheduleInsights` 已经是 camelCase 的回执形状，在这里再
+    // 一句 `json!` 手抄一遍字段名，就是给「加了字段忘了抄」留门。
+    Ok(Json(json!(insights)))
 }
 
 /// `POST /api/session-schedules/{id}/run`：只置到期，不执行。

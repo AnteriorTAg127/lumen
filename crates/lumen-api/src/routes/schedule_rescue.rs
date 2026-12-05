@@ -63,20 +63,15 @@ const CONVERGENCE_CLAUSE: &str =
 
 /// 停因的中文说法。
 ///
-/// 与 `lumen_agent::scheduler::stop_reason_zh` 同表，改动时两处一起改；没有抽公共
-/// crate 是因为调度器那侧是常量函数（判定/记账用）、api 侧只用于展示，抽出去会让
-/// agent 依赖 api 的展示层（或者为一个 6 行映射新起一个 crate）。那边没 `pub`，
-/// 这里也就不去动它——本文件只读 `stop_reason` 字符串。
+/// 0.108.0 起实现搬到了 `lumen_store::stop_reason_label`：跨任务透视
+/// （`GET /api/session-schedules/insights`）也要给每个停因一个 `label`，而它是
+/// store 侧算的纯函数，如果再在 store 里抄一份就成了第三份。这里只留一个转发，
+/// 本文件的调用点与文案一个字都不变。
+///
+/// 与 `lumen_agent::scheduler::stop_reason_zh` 仍是同表，改动时两处一起改：那侧不能
+/// 依赖 store 的展示层（它在写侧判定/记账时就要用），所以两份表还在，但不再是三份。
 fn stop_reason_zh(stop_reason: &str) -> &'static str {
-    match stop_reason {
-        "text" => "正常回答",
-        "tools" => "只调了工具",
-        "max_steps" => "撞到步数上限",
-        "empty" => "没有产出",
-        "canceled" => "被取消",
-        "error" => "出错",
-        _ => "未知原因",
-    }
+    lumen_store::stop_reason_label(stop_reason)
 }
 
 pub fn router() -> Router<Arc<AppState>> {

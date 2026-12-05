@@ -933,3 +933,113 @@ async fn attempts_unknown_schedule_is_404() {
     assert_eq!(body["code"], "not_found");
     assert!(body.get("versions").is_none(), "404 不带半截回执：{body}");
 }
+
+// ---------------------------------------------------------------------------
+// 0.108.0：跨任务停因透视
+// ---------------------------------------------------------------------------
+
+/// `days` 的 400：文案固定、`code=bad_request`，而且**不看库**（没有 id 可查）。
+#[tokio::test]
+async fn insights_reject_bad_days() {
+    let (_dir, app, _store) = fixture().await;
+    for days in ["0", "366", "-1", "abc", "1.5", ""] {
+        let (status, body) = send(&app, "GET", &format!("{PATH}/insights?days={days}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "days={days:?}：{body}");
+        assert_eq!(body["error"], "days 必须是 1–365 的整数", "days={days:?}");
+        assert_eq!(body["code"], "bad_request", "days={days:?}");
+    }
+    // 缺省 30：不带参数必须是 200（`days` 不是必填项）。
+    let (status, body) = send(&app, "GET", &format!("{PATH}/insights"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["days"], 30);
+}
+
+/// 200 形状与计数：按停因归堆、NULL 桶在、verdict 只算非空行、跨任务合计。
+#[tokio::test]
+async fn insights_group_by_stop_reason() {
+    let (_dir, app, store) = fixture().await;
+    let session_a = seed_session(&app, "跨任务透视 A").await;
+    let alpha = seed_schedule(&app, &session_a, "任务 A").await;
+    let session_b = seed_session(&app, "跨任务透视 B").await;
+    let beta = seed_schedule(&app, &session_b, "任务 B").await;
+
+    // 时间必须落在窗口内：`insights` 按「最近 30 天」聚合，写死的老日期会被窗口
+    // 挡在外面，测试就变成「什么都没统计到」而不是「统计对了」。
+    let now = lumen_core::time::now_iso();
+    let rows: [(&str, ScheduleRunOutcome, Option<&str>, Option<RunVerdict>); 5] = [
+        // max_steps ×3，其中两条带 verdict=worse（恢复后更容易变差的典型）。
+        (
+            &alpha,
+            ScheduleRunOutcome::Failed,
+            Some("max_steps"),
+            Some(RunVerdict::Worse),
+        ),
+        (
+            &alpha,
+            ScheduleRunOutcome::Failed,
+            Some("max_steps"),
+            Some(RunVerdict::Worse),
+        ),
+        (&alpha, ScheduleRunOutcome::Empty, Some("max_steps"), None),
+        (&beta, ScheduleRunOutcome::Empty, Some("empty"), None),
+        // 0.100.0 之前的行：没有 stop_reason。它必须自成一杯 `reason: null`。
+        (&beta, ScheduleRunOutcome::Empty, None, None),
+    ];
+    for (schedule_id, outcome, stop_reason, verdict) in rows {
+        store
+            .record_session_schedule_run(
+                schedule_id,
+                &now,
+                outcome,
+                None,
+                None,
+                2,
+                stop_reason,
+                verdict,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+    }
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/insights"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["days"], 30);
+    assert_eq!(body["runs"], 5, "{body}");
+    assert_eq!(body["tasks"], 2, "{body}");
+    assert!(
+        body["since"].as_str().unwrap().ends_with("T00:00:00Z"),
+        "since 是窗口起点的 UTC 时刻：{}",
+        body["since"]
+    );
+
+    let buckets = body["byStopReason"]
+        .as_array()
+        .expect("byStopReason 是数组");
+    assert_eq!(buckets.len(), 3, "max_steps / empty / null 三桶：{body}");
+    assert_eq!(buckets[0]["reason"], "max_steps", "3 轮的在最前：{body}");
+    assert_eq!(buckets[0]["label"], "撞到步数上限");
+    assert_eq!(buckets[0]["runs"], 3);
+    assert_eq!(buckets[0]["failed"], 2);
+    assert_eq!(buckets[0]["empty"], 1);
+    assert_eq!(buckets[0]["better"], 0);
+    assert_eq!(buckets[0]["worse"], 2, "只有 2 条带 verdict 的算进对比");
+    assert!(buckets[0]["advice"]
+        .as_str()
+        .unwrap()
+        .contains("max_turn_steps"));
+
+    // NULL 桶：reason 是 JSON null，label 写明「没记录（0.100.0 之前）」。
+    let unrecorded = buckets
+        .iter()
+        .find(|bucket| bucket["reason"].is_null())
+        .expect("reason:null 的桶必须出现");
+    assert_eq!(unrecorded["label"], "没记录（0.100.0 之前）");
+    assert_eq!(unrecorded["runs"], 1);
+    assert_eq!(unrecorded["empty"], 1);
+
+    let advice = body["advice"].as_array().expect("advice 是数组");
+    assert!(!advice.is_empty(), "有集中的停因就必须给结论：{body}");
+    assert!(advice.len() <= 3, "{body}");
+}
