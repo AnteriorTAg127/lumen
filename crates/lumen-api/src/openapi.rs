@@ -1228,6 +1228,14 @@ pub fn routes() -> Vec<Route> {
             "手动置到期（不执行）",
             false,
         ),
+        // 0.102.0：恢复被自动暂停的任务（没有 `/pause`：暂停是调度器的判断）。
+        (
+            "POST",
+            "/api/session-schedules/{id}/resume",
+            "编排",
+            "恢复自动暂停的任务",
+            false,
+        ),
         // 0.99.0：运行历史。一个任务最多留 50 轮，读接口的 limit 允许 1–200。
         (
             "GET",
@@ -1389,7 +1397,7 @@ fn schedule_schema() -> Value {
         "required": [
             "id", "sessionId", "name", "prompt", "everySecs", "enabled",
             "lastRunAt", "nextRunAt", "lastError", "lastMessageId", "lastSummary",
-            "runs", "createdAt", "updatedAt"
+            "runs", "createdAt", "updatedAt", "pausedReason"
         ],
         "properties": {
             "id": { "type": "string", "description": "`sched_` + 32 个 hex 字符" },
@@ -1434,7 +1442,11 @@ fn schedule_schema() -> Value {
                 "description": "真正执行过的轮数；`/run` 只置到期，不增这个数"
             },
             "createdAt": { "type": "string", "description": "RFC3339 毫秒时间戳" },
-            "updatedAt": { "type": "string", "description": "RFC3339 毫秒时间戳；任何一次写都会刷新" }
+            "updatedAt": { "type": "string", "description": "RFC3339 毫秒时间戳；任何一次写都会刷新" },
+            "pausedReason": {
+                "type": ["string", "null"],
+                "description": "自动暂停的原因（0.102.0），例如「连续 5 轮没有产出」；                    只用于展示，不参与调度判定。用户手工停用 / 恢复后是 null——                    「我主动关的」与「系统替我关的」必须能区分。没有 /pause 路由：                    暂停是调度器的判断，人想停用 PATCH enabled=false"
+            }
         }
     })
 }
@@ -2194,6 +2206,21 @@ pub fn document() -> Value {
                 });
                 op["responses"]["400"] = json!({
                     "description": "任务已禁用：先启用再手动触发（置了 due 也不会被调度器领走）"
+                });
+            }
+            ("POST", "/api/session-schedules/{id}/resume") => {
+                op["responses"]["200"] = json!({
+                    "description": "恢复后的整行：enabled=true、pausedReason=null。\
+                        **不改 nextRunAt**——已经到点的任务会被下一轮 tick 立刻领走（这就是\
+                        「点开始马上跑一轮」），没到点则保持原节奏（恢复不是重置周期）",
+                    "content": {
+                        "application/json": {
+                            "schema": { "$ref": "#/components/schemas/Schedule" }
+                        }
+                    }
+                });
+                op["responses"]["404"] = json!({
+                    "description": "定时任务不存在（「定时任务 {id} 不存在」）"
                 });
             }
             ("GET", "/api/session-schedules/{id}/runs") => {

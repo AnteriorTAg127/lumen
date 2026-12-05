@@ -1440,3 +1440,233 @@ async fn empty_streak_skips_disabled() {
     assert_eq!(streaks.len(), 1, "{streaks:?}");
     assert_eq!(streaks[0].runs, 3);
 }
+
+// ---------------------------------------------------------------------------
+// 0.102.0：自动暂停与恢复（迁移 v23）
+// ---------------------------------------------------------------------------
+
+/// 自动暂停：`enabled` 变 false，原因原样落库。原因只是展示文案，store 不改写。
+#[tokio::test]
+async fn pause_sets_reason_and_disables() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "自动暂停").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "连续空转", 60))
+        .await
+        .unwrap();
+    assert!(schedule.paused_reason.is_none(), "新建任务没有暂停原因");
+
+    let paused = store
+        .pause_session_schedule(&schedule.id, "连续 5 轮没有产出")
+        .await
+        .unwrap();
+    assert!(!paused.enabled, "自动暂停必须同时停用");
+    assert_eq!(
+        paused.paused_reason.as_deref(),
+        Some("连续 5 轮没有产出"),
+        "原因原样落库，供 UI 解释「为什么停了」"
+    );
+    assert!(
+        paused.updated_at >= schedule.updated_at,
+        "写操作刷新 updated_at（毫秒精度，同一毫秒内可能相等）"
+    );
+
+    // 读回来是同一份事实（不是只在返回值里改了）。
+    let stored = store.get_session_schedule(&schedule.id).await.unwrap();
+    assert_eq!(stored, paused);
+    assert!(
+        store
+            .due_session_schedules(&time::now_iso(), 32)
+            .await
+            .unwrap()
+            .iter()
+            .all(|s| s.id != schedule.id),
+        "停用之后不会再被 tick 领走"
+    );
+
+    let missing = store
+        .pause_session_schedule("sched_missing", "无所谓")
+        .await
+        .unwrap_err();
+    assert!(matches!(missing, Error::NotFound(_)), "{missing:?}");
+}
+
+/// 恢复走一条路径：启用 + 清原因，**不动** `next_run_at`。
+#[tokio::test]
+async fn resume_clears_reason_and_enables() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "恢复").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "停完再开", 60))
+        .await
+        .unwrap();
+    let paused = store
+        .pause_session_schedule(&schedule.id, "连续 5 轮没有产出")
+        .await
+        .unwrap();
+
+    let resumed = store.resume_session_schedule(&schedule.id).await.unwrap();
+    assert!(resumed.enabled, "恢复必须重新启用");
+    assert!(
+        resumed.paused_reason.is_none(),
+        "恢复要清掉自动暂停的原因，否则 UI 会继续显示旧解释"
+    );
+    assert_eq!(
+        resumed.next_run_at, paused.next_run_at,
+        "恢复不改 next_run_at：到点就照常跑，没到点就保持原节奏"
+    );
+
+    let missing = store
+        .resume_session_schedule("sched_missing")
+        .await
+        .unwrap_err();
+    assert!(matches!(missing, Error::NotFound(_)), "{missing:?}");
+}
+
+/// 手工停用是「我主动关的」：不能留着上一次自动暂停的原因。
+#[tokio::test]
+async fn manual_disable_clears_paused_reason() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "手工停用").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "自己关掉", 60))
+        .await
+        .unwrap();
+    store
+        .pause_session_schedule(&schedule.id, "连续 5 轮没有产出")
+        .await
+        .unwrap();
+
+    let manual = store
+        .update_session_schedule(
+            &schedule.id,
+            SessionSchedulePatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!manual.enabled);
+    assert!(
+        manual.paused_reason.is_none(),
+        "PATCH enabled=false 是人工动作，要清掉系统的旧原因"
+    );
+
+    // 反向同理：手工重新启用也不该留着旧原因。
+    store
+        .pause_session_schedule(&schedule.id, "连续 5 轮没有产出")
+        .await
+        .unwrap();
+    let enabled = store
+        .update_session_schedule(
+            &schedule.id,
+            SessionSchedulePatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(enabled.enabled);
+    assert!(enabled.paused_reason.is_none());
+
+    // 没传 enabled 的 PATCH 不动这个字段（例如只改名）。
+    store
+        .pause_session_schedule(&schedule.id, "连续 5 轮没有产出")
+        .await
+        .unwrap();
+    let renamed = store
+        .update_session_schedule(
+            &schedule.id,
+            SessionSchedulePatch {
+                name: Some("只改名字".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        renamed.paused_reason.as_deref(),
+        Some("连续 5 轮没有产出"),
+        "只改 name / prompt 不应擦掉自动暂停的原因"
+    );
+}
+
+/// 从最新一条往前数，遇到 `ok` 就停：3 条非 ok、1 条 ok、再 2 条非 ok → 2。
+#[tokio::test]
+async fn consecutive_counts_until_ok() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "连续非 ok").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "数一数", 60))
+        .await
+        .unwrap();
+
+    // 时间递增写入：老的三条非 ok → ok → 新的两条非 ok。
+    for (at, outcome) in [
+        ("2026-03-01T00:01:00.000Z", ScheduleRunOutcome::Empty),
+        ("2026-03-01T00:02:00.000Z", ScheduleRunOutcome::Failed),
+        ("2026-03-01T00:03:00.000Z", ScheduleRunOutcome::Empty),
+        ("2026-03-01T00:04:00.000Z", ScheduleRunOutcome::Ok),
+        ("2026-03-01T00:05:00.000Z", ScheduleRunOutcome::Failed),
+        ("2026-03-01T00:06:00.000Z", ScheduleRunOutcome::Empty),
+    ] {
+        seed_run(&store, &schedule.id, at, outcome, None).await;
+    }
+
+    assert_eq!(
+        store.consecutive_non_ok_runs(&schedule.id).await.unwrap(),
+        2,
+        "最新两条非 ok 之后就遇到 ok：只数到 2"
+    );
+
+    // 补一条最新的 ok：连续非 ok 立刻归零。
+    seed_run(
+        &store,
+        &schedule.id,
+        "2026-03-01T00:07:00.000Z",
+        ScheduleRunOutcome::Ok,
+        None,
+    )
+    .await;
+    assert_eq!(
+        store.consecutive_non_ok_runs(&schedule.id).await.unwrap(),
+        0
+    );
+}
+
+/// 没有历史就是 0：新任务不该被当成「已经在空转」。
+#[tokio::test]
+async fn consecutive_is_zero_without_history() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "没有历史").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "刚建好", 60))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.consecutive_non_ok_runs(&schedule.id).await.unwrap(),
+        0,
+        "没有运行记录的任务连续非 ok 轮数是 0"
+    );
+
+    // 另一个任务的历史不影响这一条。
+    let other = store
+        .create_session_schedule(new_schedule(&session, "别人的历史", 60))
+        .await
+        .unwrap();
+    seed_run(
+        &store,
+        &other.id,
+        "2026-03-01T00:01:00.000Z",
+        ScheduleRunOutcome::Failed,
+        None,
+    )
+    .await;
+    assert_eq!(
+        store.consecutive_non_ok_runs(&schedule.id).await.unwrap(),
+        0,
+        "只数自己的运行历史"
+    );
+}

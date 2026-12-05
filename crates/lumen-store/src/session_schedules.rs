@@ -79,7 +79,7 @@ pub const EMPTY_STREAK_MIN_RUNS: i64 = 3;
 /// 所有读取共用的列序，和 [`row_to_session_schedule`] 一一对应。
 const COLUMNS: &str = "id, session_id, name, prompt, every_secs, enabled, \
                        last_run_at, next_run_at, last_error, last_message_id, last_summary, \
-                       runs, created_at, updated_at";
+                       runs, created_at, updated_at, paused_reason";
 
 /// 运行历史表的列序，和 [`row_to_schedule_run`] 一一对应。
 const RUN_COLUMNS: &str = "id, schedule_id, ran_at, outcome, message_id, error, steps, stop_reason";
@@ -108,6 +108,10 @@ pub struct SessionSchedule {
     pub runs: i64,
     pub created_at: String,
     pub updated_at: String,
+    /// 自动暂停的原因（0.102.0）。`None` 表示「没有被系统停过」——用户手工停用的
+    /// 任务也是 `None`：那条路径会把这个字段清空，与「系统替我关的」区分开。
+    /// 只用于展示，**不参与调度判定**：到期挑选只看 `enabled` 与 `next_run_at`。
+    pub paused_reason: Option<String>,
 }
 
 /// 创建入参。`next_run_at` 不在这里：它由 `every_secs` 推出来，调用方无从干预。
@@ -320,6 +324,7 @@ fn row_to_session_schedule(row: &Row<'_>) -> rusqlite::Result<SessionSchedule> {
         runs: row.get("runs")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
+        paused_reason: row.get("paused_reason")?,
     })
 }
 
@@ -400,6 +405,7 @@ impl Store {
             runs: 0,
             created_at: now.clone(),
             updated_at: now,
+            paused_reason: None,
         };
 
         let write = schedule.clone();
@@ -506,6 +512,10 @@ impl Store {
                 .ok_or_else(|| Error::not_found(format!("定时任务 {id} 不存在")))?;
 
             let every_changed = every_secs.is_some_and(|e| e != current.every_secs);
+            // 手工写 `enabled`（无论 true 还是 false）都等于「我自己决定了」，所以
+            // 顺手清掉自动暂停的原因：留着旧原因会让「我主动关的」被渲染成「系统替我关的」。
+            // 传了 `enabled` 却不清理，还会让恢复后的任务带着一条过期解释。
+            let enabled_written = patch.enabled.is_some();
             let enabled = patch.enabled.unwrap_or(current.enabled);
             let reenabled = !current.enabled && enabled;
             let every = every_secs.unwrap_or(current.every_secs);
@@ -522,11 +532,16 @@ impl Store {
                 enabled,
                 next_run_at,
                 updated_at: now.clone(),
+                paused_reason: if enabled_written {
+                    None
+                } else {
+                    current.paused_reason.clone()
+                },
                 ..current
             };
             tx.execute(
                 "UPDATE session_schedules SET name = ?2, prompt = ?3, every_secs = ?4, enabled = ?5, \
-                 next_run_at = ?6, updated_at = ?7 WHERE id = ?1",
+                 next_run_at = ?6, updated_at = ?7, paused_reason = ?8 WHERE id = ?1",
                 params![
                     id,
                     updated.name,
@@ -535,11 +550,118 @@ impl Store {
                     bool_to_i64(updated.enabled),
                     updated.next_run_at,
                     updated.updated_at,
+                    updated.paused_reason,
                 ],
             )
             .map_err(db_err)?;
             tx.commit().map_err(db_err)?;
             Ok(updated)
+        })
+        .await
+    }
+
+    /// 自动暂停：停用并把原因写进 `paused_reason`（0.102.0）。
+    ///
+    /// 调用方是调度器——它观察到连续几轮没有产出，替用户把任务停下来。原因**只用于
+    /// 展示**，不参与任何判定：到期挑选依旧只看 `enabled` 与 `next_run_at`，把文案
+    /// 塞进 WHERE 会让「换个说法」悄悄改变行为。
+    ///
+    /// 一条 `UPDATE` 搞定，`updated_at` 跟着刷新；id 不存在 → `not_found`，和
+    /// [`Self::update_session_schedule`] 的口径一致。重复暂停不报错（幂等）：
+    /// 调度器可能在一个 tick 里看到同一条任务两次，覆盖同一个原因是无害的。
+    pub async fn pause_session_schedule(&self, id: &str, reason: &str) -> Result<SessionSchedule> {
+        let id = id.to_owned();
+        let reason = reason.to_owned();
+        let now = time::now_iso();
+        self.call_mut(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let affected = tx
+                .execute(
+                    "UPDATE session_schedules SET enabled = 0, paused_reason = ?2, updated_at = ?3 \
+                     WHERE id = ?1",
+                    params![id, reason, now],
+                )
+                .map_err(db_err)?;
+            if affected == 0 {
+                return Err(Error::not_found(format!("定时任务 {id} 不存在")));
+            }
+            let updated = select_by_id(&tx, &id)?
+                .ok_or_else(|| Error::not_found(format!("定时任务 {id} 不存在")))?;
+            tx.commit().map_err(db_err)?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// 恢复：启用 + 清空 `paused_reason`（0.102.0）。
+    ///
+    /// 「用户点开始」与「自动暂停之后人工恢复」走**同一条路径**：两者要的结果完全
+    /// 相同（能再被 tick 领走、不再显示旧原因），分两条实现只会在其中一条上漏掉
+    /// 清原因。
+    ///
+    /// **不动 `next_run_at`**：恢复的含义是「让它继续按原来的节奏跑」，不是「立刻
+    /// 补跑」。如果 `next_run_at` 已经过去（自动暂停往往发生在一串失败之后），恢复
+    /// 后的下一个 tick 就会领走它——这正是用户点「开始」时期待的「马上跑一轮」；
+    /// 如果还没到点，就保持原节奏，不会因为点了一下按钮就重置周期。想在将来才生效
+    /// 的调用方可以随后 PATCH `enabled: true` 让 store 从 `now` 重算。
+    pub async fn resume_session_schedule(&self, id: &str) -> Result<SessionSchedule> {
+        let id = id.to_owned();
+        let now = time::now_iso();
+        self.call_mut(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let affected = tx
+                .execute(
+                    "UPDATE session_schedules SET enabled = 1, paused_reason = NULL, \
+                     updated_at = ?2 WHERE id = ?1",
+                    params![id, now],
+                )
+                .map_err(db_err)?;
+            if affected == 0 {
+                return Err(Error::not_found(format!("定时任务 {id} 不存在")));
+            }
+            let updated = select_by_id(&tx, &id)?
+                .ok_or_else(|| Error::not_found(format!("定时任务 {id} 不存在")))?;
+            tx.commit().map_err(db_err)?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    /// 这个任务最近**连续**多少轮不是 `ok`（0.102.0）。
+    ///
+    /// 从最新一条往前数（`ran_at DESC, id DESC`，与 [`Self::list_schedule_runs`]
+    /// 同序），遇到第一条 `ok` 就停，最多数 20 条。没有历史返回 0；20 条全不是
+    /// `ok` 就返回 20（调用方需要「够长了」的结论，不需要精确到第几轮）。
+    ///
+    /// 判定用 `outcome = 'ok'` 而不是 `is_ok()`：`empty` 在本函数的口径里算「没有
+    /// 产出」，驱动自动暂停的正是它。这与体检 `empty_streaks` 的窗口口径一致，
+    /// 但**不读那张视图**：暂停要看的是「从最新一条往回」，不是「最近 5 轮里有没有
+    /// ok」。20 条上限只防一个坏库把扫描拖长，不影响正常任务（连错 20 轮早该停了）。
+    pub async fn consecutive_non_ok_runs(&self, id: &str) -> Result<i64> {
+        let id = id.to_owned();
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT outcome FROM session_schedule_runs WHERE schedule_id = ?1 \
+                     ORDER BY ran_at DESC, id DESC LIMIT 20",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![id], |row| row.get::<_, String>(0))
+                .map_err(db_err)?;
+            let mut streak = 0i64;
+            for row in rows {
+                let outcome = row.map_err(db_err)?;
+                if outcome == "ok" {
+                    break;
+                }
+                streak += 1;
+            }
+            Ok(streak)
         })
         .await
     }

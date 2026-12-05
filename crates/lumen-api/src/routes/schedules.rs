@@ -52,6 +52,11 @@ pub fn router() -> Router<Arc<AppState>> {
         // 静态尾段写在 `{id}` 之后也不会被吃掉：matchit 按段数匹配，`{id}/run`
         // 和 `{id}` 是两个不同的形状。
         .route("/session-schedules/{id}/run", post(run_schedule))
+        // 0.102.0：恢复被自动暂停的任务。**没有 `/pause`**——暂停是调度器的判断
+        // （连续空产出），人想停就是 `PATCH enabled=false`（已有）。恢复则必须有
+        // 一条独立路径：它要同时做「启用」和「清掉自动暂停的原因」，让 PATCH 兼着做
+        // 会让「我关掉的」与「系统替我关的」两条语义在同一个字段上打架。
+        .route("/session-schedules/{id}/resume", post(resume_schedule))
         // 0.99.0：运行历史。读的是 `session_schedule_runs`（一行一轮），不是
         // `session_schedules` 上的汇总列——后者只有「最近一次」，说不清「最近 30
         // 轮里几次空产出」。
@@ -204,4 +209,17 @@ async fn run_schedule(
 ) -> ApiResult<Json<Value>> {
     let schedule = state.store.mark_session_schedule_due(&id).await.api()?;
     Ok(Json(json!({ "due": true, "schedule": schedule })))
+}
+
+/// `POST /api/session-schedules/{id}/resume`：恢复被自动暂停的任务（0.102.0）。
+///
+/// 与「用户点开始」同一条路径：`enabled = 1` + `paused_reason = NULL`，返回更新后的
+/// 整行。**不动 `nextRunAt`**：`nextRunAt` 已经过去（自动暂停多发生在一串失败之后）
+/// 就由下一轮 tick 立刻领走，没到点就保持原节奏——恢复不是「重置周期」。
+async fn resume_schedule(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<SessionSchedule>> {
+    let schedule = state.store.resume_session_schedule(&id).await.api()?;
+    Ok(Json(schedule))
 }

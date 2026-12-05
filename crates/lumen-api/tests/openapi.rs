@@ -83,10 +83,10 @@ async fn openapi_lists_every_route() {
     // `paths.len()` 是路径条数（一个路径可挂多个方法），对账看的是后者。
     assert_eq!(
         operation_count(paths),
-        249,
+        250,
         "openapi 的 method×path 条数与实际路由不一致（新增/删除端点后同步改这个数字）"
     );
-    assert_eq!(paths.len(), 201, "路径条数与实际路由去重后的路径数不一致");
+    assert_eq!(paths.len(), 202, "路径条数与实际路由去重后的路径数不一致");
 
     // 0.20.0 补登记的几条：插件页桥、冲突裁决、插件状态、出网探针。
     let documented = [
@@ -106,6 +106,8 @@ async fn openapi_lists_every_route() {
         ("/api/session-schedules/{id}", "patch"),
         ("/api/session-schedules/{id}", "delete"),
         ("/api/session-schedules/{id}/run", "post"),
+        // 0.102.0：恢复自动暂停的任务（没有 POST /pause：暂停是调度器的判断）。
+        ("/api/session-schedules/{id}/resume", "post"),
         // 0.99.0：运行历史（每任务留最新 50 轮；limit 1–200，越界 400）。
         ("/api/session-schedules/{id}/runs", "get"),
         // 0.70.0：套用前预览（只读，不落库）。
@@ -216,6 +218,40 @@ async fn openapi_documents_schedule_run_shape() {
     assert_eq!(
         properties["stopReason"]["type"].as_array().unwrap().len(),
         2
+    );
+}
+
+/// 0.102.0：`pausedReason` 是 Schedule 的可空字段，恢复端点声明 404。
+#[tokio::test]
+async fn openapi_documents_paused_reason_and_resume() {
+    let document = fetch_document().await;
+    let paths = paths(&document);
+    let schema = &document["components"]["schemas"]["Schedule"];
+    let properties = schema["properties"]
+        .as_object()
+        .expect("Schedule 必须有 properties");
+
+    let kind = properties["pausedReason"]["type"]
+        .as_array()
+        .expect("pausedReason 应是 [string, null]");
+    assert_eq!(kind[0], "string");
+    assert_eq!(kind[1], "null", "pausedReason 可空（没被自动暂停过）");
+    let required = schema["required"]
+        .as_array()
+        .expect("Schedule 必须有 required");
+    assert!(
+        required.iter().any(|key| key == "pausedReason"),
+        "pausedReason 必填（值可为 null）：缺键会让客户端分叉"
+    );
+
+    let resume = &paths["/api/session-schedules/{id}/resume"]["post"];
+    assert!(
+        resume["responses"]["404"].is_object(),
+        "resume 要声明 404（未知 id 不是幂等成功）"
+    );
+    assert!(
+        paths.get("/api/session-schedules/{id}/pause").is_none(),
+        "不应有 /pause 路由：暂停是调度器的判断"
     );
 }
 

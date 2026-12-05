@@ -339,3 +339,107 @@ async fn runs_expose_steps_and_stop_reason() {
     assert_eq!(items[2]["steps"], json!(4));
     assert_eq!(items[2]["stopReason"], json!("text"));
 }
+
+// ---------------------------------------------------------------------------
+// 0.102.0：自动暂停的原因与恢复端点
+// ---------------------------------------------------------------------------
+
+/// `pausedReason` 在列表 / 详情里都有；没被系统停过就是 `null`。
+#[tokio::test]
+async fn paused_reason_appears_in_list_and_detail() {
+    let (_dir, app, store) = fixture().await;
+    let session_id = seed_session(&app, "暂停原因").await;
+    let schedule_id = seed_schedule(&app, &session_id, "会空转的任务").await;
+
+    let (status, detail) = send(&app, "GET", &format!("{PATH}/{schedule_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        detail.get("pausedReason").is_some(),
+        "详情必须带 pausedReason 键（值可为 null）：{detail}"
+    );
+    assert_eq!(
+        detail["pausedReason"],
+        Value::Null,
+        "新建任务不是自动暂停的"
+    );
+
+    store
+        .pause_session_schedule(&schedule_id, "连续 5 轮没有产出")
+        .await
+        .unwrap();
+
+    let (_, listed) = send(&app, "GET", &format!("{PATH}?session={session_id}"), None).await;
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["items"][0]["enabled"], false);
+    assert_eq!(
+        listed["items"][0]["pausedReason"], "连续 5 轮没有产出",
+        "列表也要能解释「为什么停了」"
+    );
+}
+
+/// `POST …/resume`：启用 + 清原因，返回更新后的整行；不动 `nextRunAt`。
+#[tokio::test]
+async fn resume_enables_and_clears_paused_reason() {
+    let (_dir, app, store) = fixture().await;
+    let session_id = seed_session(&app, "恢复任务").await;
+    let schedule_id = seed_schedule(&app, &session_id, "暂停后恢复").await;
+    let paused = store
+        .pause_session_schedule(&schedule_id, "连续 5 轮没有产出")
+        .await
+        .unwrap();
+
+    let (status, resumed) = send(&app, "POST", &format!("{PATH}/{schedule_id}/resume"), None).await;
+    assert_eq!(status, StatusCode::OK, "恢复失败：{resumed}");
+    assert_eq!(resumed["enabled"], true, "恢复后 enabled=true");
+    assert_eq!(
+        resumed["pausedReason"],
+        Value::Null,
+        "恢复要清掉自动暂停的原因"
+    );
+    assert_eq!(
+        resumed["nextRunAt"], paused.next_run_at,
+        "恢复不改 nextRunAt：到点就照常跑，没到点就保持原节奏"
+    );
+
+    let (_, stored) = send(&app, "GET", &format!("{PATH}/{schedule_id}"), None).await;
+    assert_eq!(stored["enabled"], true);
+    assert_eq!(stored["pausedReason"], Value::Null);
+}
+
+/// 未知 id 的恢复 → 404，不是幂等的 200。
+#[tokio::test]
+async fn resume_unknown_schedule_is_404() {
+    let (_dir, app, _store) = fixture().await;
+    let missing = "sched_00000000000000000000000000000000";
+    let (status, body) = send(&app, "POST", &format!("{PATH}/{missing}/resume"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(
+        body["error"].as_str().unwrap_or_default().contains(missing),
+        "404 文案要带 id：{body}"
+    );
+}
+
+/// 没有 `/pause` 路由：暂停是调度器的判断，人想停用走 PATCH。
+#[tokio::test]
+async fn pause_route_does_not_exist() {
+    let (_dir, app, _store) = fixture().await;
+    let session_id = seed_session(&app, "没有暂停路由").await;
+    let schedule_id = seed_schedule(&app, &session_id, "只能停用").await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{PATH}/{schedule_id}/pause"))
+                .header("Authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "POST /pause 不应存在：人想停就是 PATCH enabled=false"
+    );
+}

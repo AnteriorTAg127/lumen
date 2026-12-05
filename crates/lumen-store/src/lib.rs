@@ -22,6 +22,7 @@ mod migrate_v2;
 mod migrate_v20;
 mod migrate_v21;
 mod migrate_v22;
+mod migrate_v23;
 mod migrate_v3;
 mod migrate_v4;
 mod migrate_v5;
