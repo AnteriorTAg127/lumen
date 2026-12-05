@@ -810,3 +810,73 @@
   .schedules-insights-bar { display: none; }
   .schedules-insights-mix { white-space: normal; }
 }
+
+/* ---------------------------------------------- 「该动手的是容量」（0.109.0） */
+/* 桶列表与全局建议之间的一块：把上面的百分比落回到**具体任务**上。
+   它是这张卡唯一的写入口——「提高一档」改的是全局 `max_turn_steps`，
+   所以任务名与数字按「行」排（点一行就跳到下面那一行），按钮单独垫底。 */
+.schedules-insights-targets {
+  display: grid; gap: 7px; margin-top: 13px; padding-top: 11px;
+  border-top: 1px solid var(--soft-line);
+}
+.schedules-insights-targets-title {
+  margin: 0; color: var(--text); font-size: 12.5px; font-weight: 620; letter-spacing: -.01em;
+}
+.schedules-insights-targets-note { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.55; }
+.schedules-insights-target-list { display: grid; gap: 4px; min-width: 0; }
+/* 整行可点：名字在左、数字在右。数字等宽——几条任务上下排着时，「2 轮」才对得齐。 */
+.schedules-insights-target {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  min-width: 0; min-height: 30px; padding: 5px 9px;
+  background: var(--field); border: 1px solid transparent; border-radius: 7px; cursor: pointer;
+  transition: border-color var(--ease), background var(--ease);
+}
+.schedules-insights-target:hover {
+  background: color-mix(in srgb, var(--accent) 6%, var(--field));
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+}
+.schedules-insights-target:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
+.schedules-insights-target-name {
+  min-width: 0; color: var(--text); font-size: 12.5px; font-weight: 560;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.schedules-insights-target-meta {
+  flex: none; color: var(--muted); font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+/* 底部一行：先写现在多少步（人得知道自己站在哪一档），按钮再把「提到哪一档」写全。 */
+.schedules-insights-raise { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.schedules-insights-raise-now { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.schedules-insights-raise-now b { color: var(--text); font-weight: 620; }
+.schedules-insights-raise-button { min-height: 30px; padding: 0 12px; font-size: 11.5px; }
+.schedules-insights-raise-button:disabled { opacity: .55; cursor: default; }
+/* 浮层里那行「现在 8 步 → 12 步」：等宽数字 + 稍大字号，两个数一眼对上。 */
+.schedules-raise-dialog .schedules-rescue-detail { font-variant-numeric: tabular-nums; }
+
+/* 名单点名后的落点：亮 1.5 秒。用动画而不是「加 class 再等 React 摘掉」——
+   连着点两条任务时动画会重新起跑，视觉上就是「又亮了一次」；`data-row-flash="1"`
+   与这个动画同生共死，e2e 断言哪一个都行。 */
+.schedules-row-flash { animation: schedules-row-flash 1.5s ease-out 1; }
+@keyframes schedules-row-flash {
+  0% {
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  100% { background: transparent; box-shadow: inset 3px 0 0 transparent; }
+}
+
+@media (max-width: 720px) {
+  /* 390 宽：名字与数字一行放不下 ⇒ 折两行（名字一行、数字靠左一行），按钮垫底 44px。
+     长任务名换行而不是溢出（`overflow-wrap: anywhere`）——这一条是「不许横向溢出」的兜底。 */
+  .schedules-insights-targets { gap: 8px; }
+  .schedules-insights-target {
+    flex-direction: column; align-items: flex-start; justify-content: center;
+    gap: 2px; min-height: 44px; padding: 7px 10px;
+  }
+  .schedules-insights-target-name { white-space: normal; overflow-wrap: anywhere; }
+  .schedules-insights-raise { align-items: stretch; gap: 8px; }
+  .schedules-insights-raise-now { white-space: normal; }
+  .schedules-insights-raise-button {
+    width: 100%; min-height: 44px;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+}

@@ -34,7 +34,7 @@ import { CalendarClock, ChevronRight, CircleAlert, CirclePause, Diff, History, L
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../../lib/api';
-import type { NewSessionSchedule, PromptVersion, RecoveryAttempt, RecoveryAttemptsPage, ScheduleInsights, ScheduleRescue, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleStopReason, Session, SessionSchedule, StopReasonBucket } from '../../lib/types';
+import type { InsightTarget, NewSessionSchedule, PromptVersion, RecoveryAttempt, RecoveryAttemptsPage, ScheduleInsights, ScheduleRescue, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleStopReason, Session, SessionSchedule, StopReasonBucket } from '../../lib/types';
 import './schedules.css';
 
 /**
@@ -98,6 +98,20 @@ const ATTEMPTS_LIMIT = 10;
  */
 const DIFF_LINE_LIMIT = 40;
 
+/**
+ * 「提高一档」的幅度与封顶（0.109.0）。
+ *
+ * 一档 4 步：8 → 12 是人能判断的一小步，一次翻倍会把「还撞不撞」这件事一次改过头。
+ * 32 是这张卡的天花板——再往上撞的多半不是步数，而是提示词没给收敛条件，
+ * 那时候该做的是拆任务，不是继续给预算（按钮到顶就变说法，不给「再加一档」）。
+ * 这两个数与后端收的范围（1–32）同一口径，别单独放大。
+ */
+const STEP_RAISE_BY = 4;
+const STEP_LIMIT_MAX = 32;
+
+/** 目标行的高亮时长：够人看一眼「哦是这一行」，又不至于让页面一直闪。 */
+const ROW_FLASH_MS = 1500;
+
 /** 行内时间线最多 8 个圆点：再多就把「最近几次在怎么变」压成一条噪音。 */
 const ATTEMPT_DOTS_MAX = 8;
 
@@ -157,6 +171,20 @@ function insightMixText(bucket: StopReasonBucket) {
     bucket.worse > 0 ? `更差 ${bucket.worse}` : '',
   ].filter(Boolean);
   if (verdicts.length > 0) parts.push(`恢复后 ${verdicts.join(' / ')}`);
+  return parts.join(' · ');
+}
+
+/**
+ * 「该动手」名单一行的小字：「N 轮 · 失败 X · 没产出 Y」，**为 0 的段不写**。
+ *
+ * 省掉 0 是为了让人一眼扫到真数字：名单上多半是「2 轮 · 没产出 2」这种形状，
+ * 后面跟一句「失败 0」只会把真正要看的数字埋掉。`N 轮` 永远写——它既是排序依据，
+ * 也是这条任务凭什么进名单的理由。
+ */
+function targetMixText(target: InsightTarget) {
+  const parts = [`${target.runs} 轮`];
+  if (target.failed > 0) parts.push(`失败 ${target.failed}`);
+  if (target.empty > 0) parts.push(`没产出 ${target.empty}`);
   return parts.join(' · ');
 }
 
@@ -305,6 +333,16 @@ type RescueState = {
   actionError?: string;
 };
 
+/**
+ * 「提高一档」浮层（0.109.0）的本地态。
+ *
+ * `next` 在**点开的那一刻**就定下来（`min(当前 + 4, 32)`）：浮层里的「现在 8 步 → 12 步」
+ * 与确认按钮写的是同一个数，不在这里再算一次——两处各算一遍，迟早有一处改动漏掉。
+ * `busy` / `error` 都留在这个快照里：写失败时浮层必须原地留着并显示原因，
+ * 静默关掉等于让人以为改成功了。
+ */
+type RaiseState = { next: number; busy?: boolean; error?: string };
+
 /** 从地址栏读初始档位：刷新后筛选不能丢，`?demo=1` 这类既有参数也不该被覆盖。 */
 const filterFromLocation = (): ScheduleFilter => {
   if (typeof window === 'undefined') return 'all';
@@ -365,6 +403,19 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   const [insightsDays, setInsightsDays] = useState<number>(INSIGHTS_DEFAULT_DAYS);
   const [insights, setInsights] = useState<ScheduleInsights | null>(null);
   const [insightsState, setInsightsState] = useState<{ loading: boolean; error: string }>({ loading: true, error: '' });
+  /**
+   * 全局步数上限（0.109.0）：`null` 是**没读到**，不是 0。
+   *
+   * 读不到（还在路上 / 请求失败）时那张卡的按钮整块不画，只留任务名单——「现在 0 步 → 4 步」
+   * 比没有按钮更糟：它把一个假现状摆在一个要动真配置的人面前。
+   */
+  const [steps, setSteps] = useState<number | null>(null);
+  const [stepsError, setStepsError] = useState('');
+  /** 「提高一档」浮层：`null` 就是关着（关掉后 busy/error 一起丢，不留隐藏数据）。 */
+  const [raise, setRaise] = useState<RaiseState | null>(null);
+  const raiseDialog = useRef<HTMLDivElement | null>(null);
+  /** 刚被名单点过的行：亮 1.5 秒（`data-row-flash="1"`），让「跳到哪一行」有个落点。 */
+  const [flashId, setFlashId] = useState('');
 
   const notify = useCallback((text: string) => { onNotice?.(text); }, [onNotice]);
 
@@ -480,6 +531,88 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
     });
     return () => { alive = false; };
   }, [insightsDays, reloadKey]);
+
+  /**
+   * 全局步数上限跟着列表一起拉（`reloadKey`）：它是**执行侧事实**，不是这张卡的统计，
+   * 所以单独一个请求、单独记错误——读不到只是少一个按钮，不该把透视卡或整页打成红字。
+   *
+   * 失败时 `steps` 留在 `null`（渲染层据此不画按钮），原因存下来只为排查；
+   * 绝不把 0 当兜底值往下传。
+   */
+  useEffect(() => {
+    let alive = true;
+    api.settings().then(next => {
+      if (!alive) return;
+      setSteps(next.maxTurnSteps);
+      setStepsError('');
+    }).catch(cause => {
+      if (!alive) return;
+      setSteps(null);
+      setStepsError(errorText(cause));
+    });
+    return () => { alive = false; };
+  }, [reloadKey]);
+
+  /**
+   * 浮层打开时把焦点移进去、Esc 关掉。
+   *
+   * 用 `setRaise(current => ...)` 读 busy 而不是把 `raise` 放进依赖：依赖里带 `raise`
+   * 会在每次 `busy` 翻转时重挂监听，焦点也跟着重设一遍。正在写（busy）时不关——
+   * 关掉就看不见结果了，那是「静默关闭」的另一种写法。
+   */
+  const raiseOpen = raise !== null;
+  useEffect(() => {
+    if (!raiseOpen) return;
+    const focusTimer = window.setTimeout(() => raiseDialog.current?.focus(), 0);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      setRaise(current => (current && !current.busy ? null : current));
+    };
+    document.addEventListener('keydown', onKey);
+    return () => { window.clearTimeout(focusTimer); document.removeEventListener('keydown', onKey); };
+  }, [raiseOpen]);
+
+  /** 打开「提高一档」：`next` 在这一刻定死（封顶 32），浮层正文与确认按钮都读它。 */
+  const openRaise = useCallback(() => {
+    if (steps === null) return;
+    setRaise({ next: Math.min(steps + STEP_RAISE_BY, STEP_LIMIT_MAX) });
+  }, [steps]);
+
+  /**
+   * 确认提高一档：写 `maxTurnSteps` → toast → **重拉 insights 与任务列表**。
+   *
+   * 为什么写完要重拉：上限是执行侧参数，改完之后那张卡的结论（撞上限还剩几轮）
+   * 与每条任务的时间线都可能变——留着旧数字比空窗更糟（结论过期等于说错话）。
+   * 失败不关浮层：错误留在原地，人还能重试或取消；静默关掉是最坏的一种「成功错觉」。
+   */
+  const confirmRaise = useCallback(async () => {
+    const pendingRaise = raise;
+    if (!pendingRaise || pendingRaise.busy) return;
+    setRaise({ ...pendingRaise, busy: true, error: '' });
+    try {
+      const saved = await api.updateSettings({ maxTurnSteps: pendingRaise.next });
+      setSteps(saved.maxTurnSteps);
+      setRaise(null);
+      notify(`步数上限已改为 ${saved.maxTurnSteps}`);
+      setReloadKey(key => key + 1);
+    } catch (cause) {
+      setRaise({ ...pendingRaise, busy: false, error: errorText(cause) });
+    }
+  }, [raise, notify]);
+
+  /**
+   * 名单点名：滚到下面那一行并亮 `ROW_FLASH_MS`。
+   *
+   * 高亮状态按 id 记（不是直接改 DOM）：列表随时会重拉，class 交给 React 重画才不会丢。
+   * 列表里没有这一行（任务刚被删 / 被筛选掉）时不报错——滚不动就只留下高亮状态。
+   */
+  const flashRow = useCallback((id: string) => {
+    const row = document.querySelector(`[data-schedule-row="${id}"]`);
+    if (row instanceof HTMLElement) row.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    setFlashId(id);
+    const timer = window.setTimeout(() => setFlashId(current => (current === id ? '' : current)), ROW_FLASH_MS);
+    timers.current.push(timer);
+  }, []);
 
   const titleOf = useMemo(() => {
     const map = new Map(sessions.map(session => [session.id, session.title || session.id]));
@@ -851,6 +984,7 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
    */
   const insightsRuns = insights?.runs ?? 0;
   const insightsBuckets = insights?.byStopReason ?? [];
+  const insightsTargets = insights?.targets ?? [];
   const insightsAdvice = insights?.advice ?? [];
   const insightsBlank = !insightsState.loading && !insightsState.error && insightsRuns === 0;
 
@@ -931,6 +1065,51 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                     </div>;
                   })}
                 </div>
+                {/* 「该动手的是容量，不是措辞」（0.109.0）：把上面那堆百分比落回到**具体任务**上。
+                    只在名单非空时渲染——空名单是正常结果（没有集中的容量问题），
+                    摆一块空表反而像坏了。这块**是这页唯一的写操作入口**：提高一档改的是
+                    全局 `max_turn_steps`，所以按钮前必须把当前值写出来，浮层里再说清生效边界。 */}
+                {insightsTargets.length > 0 && <div className="schedules-insights-targets" data-insights-targets>
+                  <p className="schedules-insights-targets-title">该动手的是容量，不是措辞</p>
+                  <p className="schedules-insights-targets-note">
+                    下面这几条近 {insightsDays} 天反复撞到步数上限，改提示词不会让它们变好
+                  </p>
+                  <div className="schedules-insights-target-list">
+                    {insightsTargets.map(target => <div
+                      key={target.scheduleId}
+                      className="schedules-insights-target"
+                      data-insights-target={target.scheduleId}
+                      // 用 div + role=button 而不是 button：整行是可点的「跳转 + 高亮」，
+                      // 但它旁边没有可提交的表单语义，做成真 button 反而要跟样式里的
+                      // `button` 默认态打架（这一页的按钮都带 `.button`）。
+                      role="button"
+                      tabIndex={0}
+                      title={`跳到「${target.name}」并亮一下那一行`}
+                      onClick={() => flashRow(target.scheduleId)}
+                      onKeyDown={event => {
+                        if (event.key !== 'Enter' && event.key !== ' ') return;
+                        event.preventDefault();
+                        flashRow(target.scheduleId);
+                      }}
+                    >
+                      <span className="schedules-insights-target-name">{target.name}</span>
+                      <span className="schedules-insights-target-meta">{targetMixText(target)}</span>
+                    </div>)}
+                  </div>
+                  {/* 读不到上限时**不画**这一行（连数字都不给）：拿 0 当兜底会把人引到「提到 4 步」。 */}
+                  {steps !== null && <div className="schedules-insights-raise">
+                    <span className="schedules-insights-raise-now">
+                      当前上限 <b data-insights-steps>{steps}</b> 步
+                    </span>
+                    <button
+                      type="button"
+                      className="button secondary schedules-insights-raise-button"
+                      data-insights-raise-steps=""
+                      disabled={steps >= STEP_LIMIT_MAX}
+                      onClick={openRaise}
+                    >{steps >= STEP_LIMIT_MAX ? `上限已是 ${STEP_LIMIT_MAX}` : `把上限提到 ${Math.min(steps + STEP_RAISE_BY, STEP_LIMIT_MAX)}`}</button>
+                  </div>}
+                </div>}
                 {insightsAdvice.length > 0 && <ul className="schedules-insights-advice-list" data-insights-advice>
                   {insightsAdvice.map(line => <li key={line}>{line}</li>)}
                 </ul>}
@@ -1070,11 +1249,15 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
             // 「回退上一版」只在**后端说在变差**时给：regressing 有票，或建议原文里明说了「回退」。
             // 判断依据放在后端（`advice` 是它给的结论），前端不另造一套「算不算变差」的标准。
             const canRollback = !!trend && (trend.regressing > 0 || (trend.advice ?? '').includes('回退'));
+            // 「该动手」名单点过来的那一行要亮一下（0.109.0）：`data-row-flash` 只活 1.5 秒，
+            // 与 8 秒的 `data-schedule-retried` 分开——一个是「我刚点了它」，一个是「它刚排上队」。
+            const flashing = flashId === item.id;
             return <li
-              className="schedules-row"
+              className={flashing ? 'schedules-row schedules-row-flash' : 'schedules-row'}
               key={item.id}
               data-schedule-card=""
               data-schedule-row={item.id}
+              data-row-flash={flashing ? '1' : undefined}
               data-enabled={item.enabled ? 'true' : 'false'}
               data-schedule-retried={retried[item.id] ? '1' : undefined}
             >
@@ -1621,6 +1804,58 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
             className="button secondary"
             data-schedule-rollback-cancel=""
             onClick={() => setRollback(null)}
+          >取消</button>
+        </footer>
+      </div>
+    </div>, document.body)}
+
+    {/* 「提高一档」浮层（0.109.0）：只做一件事——把**全局**单回合步数上限往上挪一档。
+        写的是所有会话的默认，所以正文必须先说清生效边界（下一轮生效、正在跑的那一轮不变），
+        再让人点确认：这是这一页唯一会影响「别的会话」的操作，含糊一句就会有人以为只改了这条任务。 */}
+    {raise && steps !== null && createPortal(<div className="schedules-rescue-overlay schedules-raise-overlay">
+      <div
+        className="schedules-rescue schedules-raise-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="schedule-raise-title"
+        data-raise-steps-dialog=""
+        tabIndex={-1}
+        ref={raiseDialog}
+      >
+        <header className="schedules-rescue-head">
+          <h2 id="schedule-raise-title">把单回合步数上限提高一档</h2>
+          <button
+            type="button"
+            className="schedules-rescue-close"
+            data-raise-steps-close=""
+            aria-label="关闭步数上限浮层"
+            title="关闭（Esc）"
+            onClick={() => { if (!raise.busy) setRaise(null); }}
+          ><X size={15} aria-hidden="true"/></button>
+        </header>
+
+        <div className="schedules-rescue-body">
+          {/* 一行就把「从几到几」说完：两个数字之间用箭头，别让人在两段小字里自己拼。 */}
+          <p className="schedules-rescue-detail" data-raise-steps-change="">{`现在 ${steps} 步 → ${raise.next} 步`}</p>
+          <p className="schedules-rescue-detail">所有会话的下一轮都生效；已经在跑的那一轮不变。</p>
+          {raise.error && <p className="schedules-rescue-error is-action" data-raise-steps-error="" role="alert">
+            {raise.error}
+          </p>}
+        </div>
+
+        <footer className="schedules-rescue-actions">
+          <button
+            type="button"
+            className="button primary"
+            data-raise-steps-confirm=""
+            disabled={raise.busy}
+            onClick={() => void confirmRaise()}
+          >{raise.busy ? '正在保存…' : `确认提到 ${raise.next} 步`}</button>
+          <button
+            type="button"
+            className="button secondary"
+            data-raise-steps-cancel=""
+            onClick={() => setRaise(null)}
           >取消</button>
         </footer>
       </div>

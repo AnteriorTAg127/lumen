@@ -10518,7 +10518,9 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         !!insights30 && !!card30
           && card30.title.includes('近 30 天') && card30.title.includes('跨任务透视')
           && card30.afterHero && card30.beforeForm && card30.beforeFilters
-          && card30.buttons.join(',') === '30,7,90'.split(',').sort().join(',')
+          // 0.109.0 起卡片里多了一颗 `[data-insights-raise-steps]`（映射成 'other'），
+          // 时间窗三档的断言只数「档位」，那颗按钮由下面「提高一档」那组单独验。
+          && card30.buttons.filter(value => value !== 'other').join(',') === '30,7,90'.split(',').sort().join(',')
           && card30.pressed === '30',
         card30
           ? card30.title + ' · 档位=' + card30.buttons.join(',') + ' · 按下=' + card30.pressed
@@ -10597,10 +10599,216 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           + ' · 之前=' + ((requestsBefore && requestsBefore.days) || []).join(',')
           + ' · 之后=' + ((requestsAfter && requestsAfter.days) || []).join(','));
 
-      add('只读：卡片里除了时间窗三档，没有任何操作按钮（结论归用户，动作在下面的任务行里）',
-        !!card30 && card30.buttons.join(',') === '30,7,90'.split(',').sort().join(',')
+      add('只读：卡片里除了时间窗三档与「提高一档」，没有别的操作按钮（结论归用户，其余动作在任务行里）',
+        !!card30 && card30.buttons.filter(value => value !== 'other').join(',') === '30,7,90'.split(',').sort().join(',')
+          && card30.buttons.filter(value => value === 'other').length === 1
           && card30.error === '',
         card30 ? '按钮=' + card30.buttons.join(',') + ' · 错误=' + (card30.error || '无') : '读不到卡片');
+
+      // —— 「该动手的是容量，不是措辞」（0.109.0）：透视卡在桶列表与全局建议之间多了一块名单，
+      // 把上面的百分比落回到**具体任务**上，并且只在这一块里给一个写操作（提高一档）。
+      // 演示数据里只有晨间摘要撞过两次 8 步上限；访谈摘要（另一条 max_steps 任务）是停用态，
+      // 按后端规则不进名单——所以「名单里没有它」也是一条证据，不是巧合。
+      const targets109 = () => evaluate(cdp, `(() => {
+        const block = document.querySelector('[data-insights-targets]');
+        if (!block) return null;
+        const following = (a, b) => !!(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
+        const rows = [...block.querySelectorAll('[data-insights-target]')].map(node => {
+          const nameNode = node.querySelector('.schedules-insights-target-name');
+          const metaNode = node.querySelector('.schedules-insights-target-meta');
+          const rect = node.getBoundingClientRect();
+          return {
+            id: String(node.getAttribute('data-insights-target') || ''),
+            name: nameNode ? (nameNode.textContent || '').trim() : '',
+            meta: metaNode ? (metaNode.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+            role: String(node.getAttribute('role') || ''),
+            tab: String(node.getAttribute('tabindex') || ''),
+            width: Math.round(rect.width),
+            right: Math.round(rect.right),
+            inside: rect.left >= 0 && rect.right <= window.innerWidth,
+          };
+        });
+        const raise = block.querySelector('[data-insights-raise-steps]');
+        const stepsNode = block.querySelector('[data-insights-steps]');
+        const rect = raise ? raise.getBoundingClientRect() : null;
+        const text = (block.querySelector('.schedules-insights-targets-title') || {}).textContent || '';
+        const note = (block.querySelector('.schedules-insights-targets-note') || {}).textContent || '';
+        return {
+          rows,
+          title: text.replace(/\\s+/g, ' ').trim(),
+          note: note.replace(/\\s+/g, ' ').trim(),
+          between: following([...document.querySelectorAll('.schedules-insights-bucket')].pop(), block)
+            && following(block, document.querySelector('[data-insights-advice]')),
+          steps: stepsNode ? Number((stepsNode.textContent || '').trim()) : null,
+          button: raise ? {
+            text: (raise.textContent || '').trim(),
+            disabled: !!raise.disabled,
+            height: rect ? Math.round(rect.height) : 0,
+            inside: rect ? (rect.top >= 0 && rect.bottom <= window.innerHeight
+              && rect.left >= 0 && rect.right <= window.innerWidth) : false,
+          } : null,
+          flash: [...document.querySelectorAll('[data-row-flash="1"]')]
+            .map(node => String(node.getAttribute('data-schedule-row') || '')),
+          scrollWidth: document.documentElement.scrollWidth,
+          inner: window.innerWidth,
+        };
+      })()`);
+      const targetsReady = await waitFor(`(() => !!document.querySelector('[data-insights-targets]'))()`, 4000);
+      const targetsBefore = await targets109();
+      add('透视卡多了 div[data-insights-targets]：标题「该动手的是容量，不是措辞」+ 小字「反复撞到步数上限」，夹在桶列表与全局建议之间，且至少 1 条任务',
+        !!targetsReady && !!targetsBefore && targetsBefore.rows.length >= 1
+          && targetsBefore.title === '该动手的是容量，不是措辞'
+          && targetsBefore.note.includes('反复撞到步数上限')
+          && targetsBefore.note.includes('改提示词不会让它们变好')
+          // 位置：先给分布（桶），再给该动手的任务（名单），最后给全局建议。
+          && targetsBefore.between,
+        targetsBefore
+          ? targetsBefore.rows.length + ' 条 · 标题=' + targetsBefore.title + ' · 位置=' + (targetsBefore.between ? '桶后/建议前' : '不对')
+            + ' · 小字=' + targetsBefore.note.slice(0, 60)
+          : '4 秒内没有 [data-insights-targets]');
+
+      // 点名 → 落到下面那一行：滚动 + 1.5 秒高亮（`data-row-flash="1"` 与 `.schedules-row-flash` 同生共死）。
+      // 高亮只活 1.5 秒，所以点完立刻按 1.5 秒窗口等，等到了再读 class——不能先 sleep 再读。
+      const tapTarget = await clickWithScript(cdp, `
+        const row = document.querySelector('[data-insights-target="sched_demo_digest"]');
+        if (!row) return { missing: '名单里没有晨间摘要那条' };
+        row.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = row.getBoundingClientRect();
+        const x = Math.round(rect.left + Math.min(rect.width - 12, 120));
+        const y = Math.round(rect.top + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === row || row.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const flashed109 = await waitFor(`(() => {
+        const node = document.querySelector('[data-schedule-row="sched_demo_digest"][data-row-flash="1"]');
+        if (!node) return null;
+        return { cls: String(node.className || ''), at: Date.now() };
+      })()`, 1500);
+      // 平滑滚动还没停，位置另测一次：断言只认「1.5 秒内亮起来」这件事，滚动落点进 detail。
+      await sleep(700);
+      const settled109 = await evaluate(cdp, `(() => {
+        const node = document.querySelector('[data-schedule-row="sched_demo_digest"]');
+        if (!node) return null;
+        const rect = node.getBoundingClientRect();
+        return { top: Math.round(rect.top), bottom: Math.round(rect.bottom), inner: window.innerHeight,
+          visible: rect.top < window.innerHeight && rect.bottom > 0 };
+      })()`);
+      add('点名单里那一行：1.5 秒内滚到下面同一条任务并高亮（data-row-flash="1" + .schedules-row-flash）',
+        !!tapTarget.ok && !!flashed109 && flashed109.cls.includes('schedules-row-flash'),
+        flashed109
+          ? 'class=' + flashed109.cls + ' · 滚动落点=' + (settled109 ? settled109.top + '~' + settled109.bottom + '/' + settled109.inner + (settled109.visible ? ' 在视口' : ' 不在视口') : '读不到')
+          : '1.5 秒内没亮 · 点=' + JSON.stringify(tapTarget.detail || tapTarget.spot || ''));
+
+      add('名单按规则来：只列启用中、≥2 轮、按轮数降序、最多 5 条；每行「名字」+「N 轮 · 失败 X · 没产出 Y」（为 0 的段不写）',
+        !!targetsBefore && targetsBefore.rows.length <= 5
+          && targetsBefore.rows.every(row => row.name.length > 0 && /^\d+ 轮( · 失败 \d+)?( · 没产出 \d+)?$/.test(row.meta))
+          && targetsBefore.rows.every(row => Number(row.meta.split(' ')[0]) >= 2)
+          && targetsBefore.rows.some(row => row.id === 'sched_demo_digest'
+            && row.name.includes('工作台晨间摘要') && row.meta === '2 轮 · 没产出 2')
+          // 停用的任务不进名单：访谈摘要也撞过两次上限，但它 `enabled: false`。
+          && !targetsBefore.rows.some(row => row.id === 'sched_demo_interview'),
+        targetsBefore
+          ? targetsBefore.rows.map(row => row.id + '=' + row.name + '｜' + row.meta).join(' ; ')
+          : '读不到名单');
+
+      add('每条是一个可点的整行（role=button + tabindex=0），且在卡片宽度内不溢出',
+        !!targetsBefore && targetsBefore.rows.every(row => row.role === 'button' && row.tab === '0'
+          && row.width > 0 && row.inside),
+        targetsBefore ? targetsBefore.rows.map(row => row.id + '：role=' + row.role + '/tab=' + row.tab + '/w=' + row.width).join(' ; ') : '读不到名单');
+
+      // 32 那一档（按钮 disabled + 文案「上限已是 32」）在演示里**不单独造态**：
+      // mock 的 `settings.maxTurnSteps` 被 `DEMO_MAX_TURN_STEPS = 8` 钉住（这一组要断言「提到 12」），
+      // 而它只能通过这颗按钮往上加；为了造 32 得连点三次，三次的中间态会把上面「提到 12」的断言踩掉。
+      // 分支由渲染层 `steps >= STEP_LIMIT_MAX` 一个三元统一保证（tsc 会检查），这里只留说明。
+      add('按钮文案带目标值：「把上限提到 12」（演示上限 8），旁边先写「当前上限 8 步」且按钮可点',
+        !!targetsBefore && targetsBefore.steps === 8 && !!targetsBefore.button
+          && targetsBefore.button.text.includes('把上限提到 12') && !targetsBefore.button.disabled,
+        targetsBefore
+          ? 'steps=' + targetsBefore.steps + ' · 按钮=' + (targetsBefore.button ? targetsBefore.button.text + (targetsBefore.button.disabled ? '(禁用)' : '') : '无')
+          : '读不到按钮');
+
+      // ?demo=1 首屏会自动跑一轮演示对话，它请求审批 → 全局 ApprovalDialog 会在某个时刻盖上整页
+      // （「提高一档」这两颗按钮都在卡片与浮层里，正好会被挡住）。照 `clickResume` 的老办法：被挡就按页面
+      // 正常路径按 Esc 关掉再点一次——时序造成的假红不是我们想断言的。
+      const clickThroughOverlay = async script => {
+        let click = await clickWithScript(cdp, script);
+        if (!click.ok && /modal-overlay/.test(String(click.detail || ''))) {
+          await dismiss();
+          await sleep(120);
+          click = await clickWithScript(cdp, script);
+        }
+        return click;
+      };
+      const tapRaise = await clickThroughOverlay(`
+        const button = document.querySelector('[data-insights-raise-steps]');
+        if (!button) return { missing: '没有提高一档按钮' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.left + rect.width / 2);
+        const y = Math.round(rect.top + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const dialog109 = await waitFor(`(() => {
+        const box = document.querySelector('[data-raise-steps-dialog]');
+        if (!box) return null;
+        const text = (box.textContent || '').replace(/\\s+/g, ' ').trim();
+        const change = box.querySelector('[data-raise-steps-change]');
+        const confirm = box.querySelector('[data-raise-steps-confirm]');
+        return {
+          text,
+          change: change ? (change.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          role: String(box.getAttribute('role') || ''),
+          confirm: confirm ? (confirm.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+        };
+      })()`, 4000);
+      add('点按钮：浮层写「现在 8 步 → 12 步」，并说清影响面（所有会话的下一轮都生效；在跑的那一轮不变）',
+        !!tapRaise.ok && !!dialog109 && dialog109.role === 'dialog'
+          && dialog109.change === '现在 8 步 → 12 步'
+          && dialog109.text.includes('所有会话的下一轮都生效')
+          && dialog109.text.includes('已经在跑的那一轮不变'),
+        dialog109 ? dialog109.change + ' · 影响=' + (dialog109.text.includes('所有会话的下一轮都生效') ? '有' : '缺') : '4 秒内没有浮层');
+
+      const tapConfirm = await clickThroughOverlay(`
+        const button = document.querySelector('[data-raise-steps-confirm]');
+        if (!button) return { missing: '浮层里没有确认按钮' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.left + rect.width / 2);
+        const y = Math.round(rect.top + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const raised109 = await waitFor(`(() => {
+        const toast = [...document.querySelectorAll('.toast')]
+          .map(node => (node.textContent || '').replace(/\\s+/g, ' ').trim()).join(' | ');
+        const button = document.querySelector('[data-insights-raise-steps]');
+        const stepsNode = document.querySelector('[data-insights-steps]');
+        const value = {
+          toast,
+          open: !!document.querySelector('[data-raise-steps-dialog]'),
+          button: button ? (button.textContent || '').trim() : '',
+          disabled: button ? !!button.disabled : null,
+          steps: stepsNode ? Number((stepsNode.textContent || '').trim()) : null,
+        };
+        return value.toast.includes('步数上限已改为 12') && !value.open
+          && value.button.includes('把上限提到 16') && value.steps === 12 ? value : null;
+      })()`, 6000);
+      add('确认：toast「步数上限已改为 12」、浮层关掉，按钮跟着变成「把上限提到 16」（settings 真被 patch、insights 与列表一起重拉）',
+        !!tapConfirm.ok && !!raised109,
+        raised109
+          ? 'toast=' + raised109.toast.slice(0, 60) + ' · 按钮=' + raised109.button + ' · steps=' + raised109.steps
+          : '6 秒内没看到 12 / 16 的组合（可能在保存或没重拉）');
+
+      const afterRaise109 = await targets109();
+      add('改完重拉：名单还在、当前上限是 12、页面没有横向溢出（重拉没把这块画坏）',
+        !!afterRaise109 && afterRaise109.rows.length >= 1 && afterRaise109.steps === 12
+          && afterRaise109.rows.some(row => row.id === 'sched_demo_digest')
+          && afterRaise109.scrollWidth <= afterRaise109.inner + 2,
+        afterRaise109
+          ? 'rows=' + afterRaise109.rows.map(row => row.id).join(',') + ' · steps=' + afterRaise109.steps
+            + ' · scrollWidth=' + afterRaise109.scrollWidth + '/' + afterRaise109.inner
+          : '重拉后读不到名单');
 
       await dismiss();
       const beforeResume = await interviewState();
@@ -11427,23 +11635,26 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           state: toggle.getAttribute('data-state'),
           more: !!panel.querySelector('[data-schedule-runs-more]') };
       })()`, 6000);
-      add('点开后出现 [data-schedule-runs]，li 数 = min(count, 10)（demo 是 6 条）',
-        !!runsOpen && runsOpen.count === 6 && runsOpen.items === Math.min(runsOpen.count, 10) && runsOpen.items === 6,
+      // 0.109.0 起是 8 条：晨间摘要为了给「该动手」名单凑够 ≥2 轮，往前补了两轮撞上限的历史。
+      add('点开后出现 [data-schedule-runs]，li 数 = min(count, 10)（demo 是 8 条）',
+        !!runsOpen && runsOpen.count === 8 && runsOpen.items === Math.min(runsOpen.count, 10) && runsOpen.items === 8,
         runsOpen ? 'items=' + runsOpen.items + ' · count=' + runsOpen.count : '6 秒内没展开');
-      add('按钮上补出条数「运行历史 6」，aria-expanded=true / data-state=open',
-        !!runsOpen && /运行历史 6$/.test(runsOpen.label) && runsOpen.expanded === 'true' && runsOpen.state === 'open',
+      add('按钮上补出条数「运行历史 8」，aria-expanded=true / data-state=open',
+        !!runsOpen && /运行历史 8$/.test(runsOpen.label) && runsOpen.expanded === 'true' && runsOpen.state === 'open',
         runsOpen ? runsOpen.label + ' · aria-expanded=' + runsOpen.expanded + ' · state=' + runsOpen.state : '没展开');
 
       const runsDetail = await runsState('sched_demo_digest');
-      add('三种结局的 chip 文案：成功 4 / 空产出 1 / 失败 1（顺序 ok,ok,empty,ok,failed,ok）',
+      // 8 轮的顺序固定为 ok,ok,empty,ok,failed,ok,empty,empty：前六条与 0.108.0 一模一样，
+      // 两条撞上限（空产出）补在队尾——这样 texts[0] / 第一个 empty 的下标都不动。
+      add('三种结局的 chip 文案：成功 4 / 空产出 3 / 失败 1（顺序 ok,ok,empty,ok,failed,ok,empty,empty）',
         !!runsDetail
           && runsDetail.chips.filter(text => text === '成功').length === 4
-          && runsDetail.chips.filter(text => text === '空产出').length === 1
+          && runsDetail.chips.filter(text => text === '空产出').length === 3
           && runsDetail.chips.filter(text => text === '失败').length === 1
-          && runsDetail.outcomes.join(',') === 'ok,ok,empty,ok,failed,ok',
+          && runsDetail.outcomes.join(',') === 'ok,ok,empty,ok,failed,ok,empty,empty',
         runsDetail ? runsDetail.outcomes.join(',') + ' · ' + runsDetail.chips.join(',') : '读不到列表');
       add('每行时间都是「MM-DD HH:mm」',
-        !!runsDetail && runsDetail.times.length === 6
+        !!runsDetail && runsDetail.times.length === 8
           && runsDetail.times.every(text => /^\d{2}-\d{2} \d{2}:\d{2}$/.test(text)),
         runsDetail ? runsDetail.times.join(' / ') : '读不到时间');
       // 0.100.0：每行在结局 chip 后面补「跑了几步、停在哪」。旧数据没有 stopReason 时退化成「N 步」，
@@ -11575,7 +11786,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       })()`);
       add('再点一次收起：运行历史块整个卸载（DOM 里查不到 [data-schedule-runs]），条数仍留在按钮上',
         !!runsClosed && runsClosed.expanded === 'false' && runsClosed.state === 'closed'
-          && /运行历史 6$/.test(runsClosed.label),
+          && /运行历史 8$/.test(runsClosed.label),
         runsClosed
           ? 'label=' + runsClosed.label + ' · aria-expanded=' + runsClosed.expanded
           : '5 秒内没收起 · click=' + (closeClick.ok ? 'ok' : closeClick.detail) + ' · ' + JSON.stringify(closeDiagnostic));
@@ -11608,8 +11819,8 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           weekly: weekly.querySelectorAll('[data-schedule-run]').length,
           weeklyEmpty: !!weekly.querySelector('[data-schedule-runs-empty]') };
       })()`, 6000);
-      add('两行同时展开互不影响：晨间摘要 6 条、周报仍是「还没有跑过」',
-        !!bothOpen && bothOpen.digest === 6 && bothOpen.weekly === 0 && bothOpen.weeklyEmpty === true,
+      add('两行同时展开互不影响：晨间摘要 8 条、周报仍是「还没有跑过」',
+        !!bothOpen && bothOpen.digest === 8 && bothOpen.weekly === 0 && bothOpen.weeklyEmpty === true,
         bothOpen
           ? 'digest=' + bothOpen.digest + ' · weekly=' + bothOpen.weekly
           : '6 秒内没都展开 · reopen=' + (reopen.ok ? 'ok/' + reopen.attempts : reopen.detail));
@@ -12402,7 +12613,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         !!narrowOpen && narrowOpen.link === true, narrowOpen ? 'link=' + narrowOpen.link : '没有展开态');
 
       // 运行历史（0.99.0）：390 宽下展开也得排得下——时间与 chip 允许换行，但不许把页面顶宽。
-      // 晨间摘要那行有 6 轮演示记录（4 成功 / 1 空产出 / 1 失败），是唯一有内容的行。
+      // 晨间摘要那行有 8 轮演示记录（4 成功 / 3 空产出 / 1 失败），是唯一有内容的行。
       await dismiss();
       const runsClick = await clickWithScript(cdp, `
         const button = document.querySelector('[data-schedule-row="sched_demo_digest"] [data-schedule-runs-toggle]');
@@ -12441,11 +12652,12 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           inner: window.innerWidth,
         };
       })()`, 7000);
-      add('窄屏展开后有 6 条运行记录，时间是「MM-DD HH:mm」、三种结局 chip 都在',
-        !!narrowRuns && narrowRuns.items === 6
+      // 0.109.0 起 8 条（多了两轮撞上限的空产出）：条数与 chip 计数跟着改，其余断言不动。
+      add('窄屏展开后有 8 条运行记录，时间是「MM-DD HH:mm」、三种结局 chip 都在',
+        !!narrowRuns && narrowRuns.items === 8
           && narrowRuns.times.every(text => /^\d{2}-\d{2} \d{2}:\d{2}$/.test(text))
           && narrowRuns.chips.filter(text => text === '成功').length === 4
-          && narrowRuns.chips.filter(text => text === '空产出').length === 1
+          && narrowRuns.chips.filter(text => text === '空产出').length === 3
           && narrowRuns.chips.filter(text => text === '失败').length === 1,
         narrowRuns
           ? 'items=' + narrowRuns.items + ' · ' + narrowRuns.times.join(' / ') + ' · ' + narrowRuns.chips.join(',')
@@ -12458,7 +12670,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           : '读不到几何');
       // 0.100.0：元信息（N 步 · 停因）在 390 宽下允许换行，但不许把任何一行顶出视口。
       add('窄屏：每行元信息都在视口内，不横向溢出（scrollWidth <= innerWidth + 2）',
-        !!narrowRuns && narrowRuns.shapes.length === 6
+        !!narrowRuns && narrowRuns.shapes.length === 8
           && narrowRuns.shapes.every(shape => !!shape && shape.right <= narrowRuns.inner + 2)
           && narrowRuns.scroll <= narrowRuns.inner + 2,
         narrowRuns
@@ -12670,6 +12882,63 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         narrowInsights
           ? 'bars=' + narrowInsights.bars + ' · hidden=' + narrowInsights.hidden
           : '读不到比例条');
+
+      // ---------- 0.109.0：「该动手的是容量」名单在 390 宽下也得站得住 ----------
+      // 名字与数字折两行（名字在上、数字在下），「提高一档」按钮垫底撑 44px。只认两条硬线：
+      // 每一行都在视口内、页面一个像素都不横向溢出——长任务名换行而不是把页面顶宽。
+      const narrowTargets = await evaluate(cdp, `(() => {
+        const block = document.querySelector('[data-insights-targets]');
+        if (!block) return null;
+        block.scrollIntoView({ block: 'start', inline: 'nearest' });
+        const rows = [...block.querySelectorAll('[data-insights-target]')].map(node => {
+          const name = node.querySelector('.schedules-insights-target-name');
+          const meta = node.querySelector('.schedules-insights-target-meta');
+          const rect = node.getBoundingClientRect();
+          return {
+            id: String(node.getAttribute('data-insights-target') || ''),
+            height: Math.round(rect.height),
+            left: Math.round(rect.left),
+            right: Math.round(rect.right),
+            inside: rect.left >= -1 && rect.right <= window.innerWidth + 2,
+            stacked: !!(name && meta
+              && Math.round(meta.getBoundingClientRect().top) >= Math.round(name.getBoundingClientRect().bottom) - 2),
+          };
+        });
+        const button = block.querySelector('[data-insights-raise-steps]');
+        const rect = button ? button.getBoundingClientRect() : null;
+        return {
+          rows,
+          button: button ? {
+            text: (button.textContent || '').trim(),
+            height: Math.round(rect.height),
+            width: Math.round(rect.width),
+            right: Math.round(rect.right),
+            inside: rect.top >= -1 && rect.bottom <= window.innerHeight + 2
+              && rect.left >= -1 && rect.right <= window.innerWidth + 2,
+          } : null,
+          blockWidth: Math.round(block.getBoundingClientRect().width),
+          spilled: rows.filter(row => row.right > window.innerWidth + 2).length,
+          scroll: document.documentElement.scrollWidth,
+          inner: window.innerWidth,
+        };
+      })()`);
+      add('窄屏：名单每行折成两行（名字在上、数字在下）、都在视口内，页面与每行都不横向溢出',
+        !!narrowTargets && narrowTargets.rows.length >= 1
+          && narrowTargets.rows.every(row => row.stacked && row.inside)
+          && narrowTargets.spilled === 0
+          && narrowTargets.scroll <= narrowTargets.inner + 2,
+        narrowTargets
+          ? narrowTargets.rows.map(row => row.id + '：两排=' + row.stacked + ' · ' + row.left + '~' + row.right + '/' + narrowTargets.inner)
+              .join(' ; ') + ' · 页面=' + narrowTargets.scroll + '/' + narrowTargets.inner
+          : '没有 [data-insights-targets]');
+      add('窄屏：「把上限提到 12」按钮高 ≥44px、在视口内、撑满一块宽度',
+        !!narrowTargets && !!narrowTargets.button && narrowTargets.button.height >= 44
+          && narrowTargets.button.inside === true
+          && narrowTargets.button.width >= narrowTargets.blockWidth - 4,
+        narrowTargets && narrowTargets.button
+          ? 'h=' + narrowTargets.button.height + ' · w=' + narrowTargets.button.width + '/' + narrowTargets.blockWidth
+            + ' · 文案=' + narrowTargets.button.text
+          : '读不到提高一档按钮');
       return checks;
     },
   },

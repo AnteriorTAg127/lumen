@@ -2,7 +2,20 @@ import { ApiError } from './api';
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, ScheduleInsights, StopReasonBucket, RecoveryAttempt, RecoveryAttemptsPage, RecoveryTrend, PromptVersion, PromptDiffLine, SchedulePrompt, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, ScheduleInsights, InsightTarget, StopReasonBucket, RecoveryAttempt, RecoveryAttemptsPage, RecoveryTrend, PromptVersion, PromptDiffLine, SchedulePrompt, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+
+/**
+ * 演示库的全局步数上限（0.109.0）：**钉在 8 步**。
+ *
+ * `initialSettings` 里是 12（0.96 时代的老默认），但透视卡那块「提高一档」需要一个真台阶：
+ * 8 → 12 正好一档，按钮文案、浮层里的「现在 8 步 → 12 步」与 e2e 断言都按这个数写。
+ * 只在演示库（`?demo=1`）覆盖；真后端那一路读 `/api/settings`，不经过这里。
+ * 每次载入都钉一次——演示态刷新即回种子，验「提高一档」的人不必先手清 localStorage。
+ */
+const DEMO_MAX_TURN_STEPS = 8;
+if (db.settings.maxTurnSteps !== DEMO_MAX_TURN_STEPS) {
+  db.settings = { ...db.settings, maxTurnSteps: DEMO_MAX_TURN_STEPS };
+}
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -1596,13 +1609,21 @@ const demoRun = (
 });
 
 /**
- * 晨间摘要的 6 轮历史：**4 成功 / 1 空产出 / 1 失败**，三种结局都出现在列表里。
+ * 晨间摘要的 8 轮历史：**4 成功 / 3 空产出 / 1 失败**，三种结局都出现在列表里。
  *
  * 步数与停因按「像真的」铺：成功的两条 2/3 步正常回答，空产出那条 1 步只调了工具
  *（跑完了但没落文本），失败那条 0 步报错。0.100.0 之后那几轮都补了 `text`，不留下 `未知` 占位；
- * 最老的一轮（`run_demo_digest_1`）**故意留 `null`**：它代表 0.100.0 之前跑出来的历史，
+ * 最老的那一轮（`run_demo_digest_1`）**故意留 `null`**：它代表 0.100.0 之前跑出来的历史，
  * 那时还没有 `stopReason` 这个字段——跨任务透视里它必须单独成一桶（「没记录」），
  * 少算一轮比多显示一行更糟。
+ *
+ * 0.109.0 起再往前补两轮 `max_steps`（`run_demo_digest_cap1` 6 步 / `run_demo_digest_cap2`
+ * 8 步，都是空产出）：透视卡的「该动手的是容量」名单要有**启用中**的任务可指，而演示里
+ * 唯一真撞上限的访谈摘要是系统按停的（`enabled: false`），按后端规则不进名单。这两轮
+ * 属于同一条任务、同一种停因，不是编出来的跨任务数据——`scheduleInsightsMock` 的
+ * `targets` 就是从这些行现算的。
+ * 放在队尾（更早的分钟数）是为了不动上面六轮的顺序证据：列表仍按 `ranAt` 倒序，
+ * 头六条与 0.108.0 一模一样（`run_demo_digest_6` 依然是「最新那一轮」）。
  *
  * 只有一条成功带 `messageId`（其余几轮「跑成功但没落库」，界面上不该出现「看这条」），
  * 失败那条带真实错误文案——界面的两行截断与 `title` 全文都靠它验。
@@ -1633,6 +1654,10 @@ const digestRuns = (): RecoveryRunSeed[] => [
       + '行上只露两行，想看完整的话把鼠标放上去。',
   }),
   demoRun('run_demo_digest_1', 85, 'ok', 3, null),
+  // 0.109.0：更早的两次撞上限。结局是 `empty`（跑完了、没落文本），`failed = 0`——
+  // 透视卡的名单正好用它们验「0 的那一段不写」。
+  demoRun('run_demo_digest_cap2', 100, 'empty', 8, 'max_steps'),
+  demoRun('run_demo_digest_cap1', 115, 'empty', 6, 'max_steps'),
 ];
 
 /**
@@ -2127,6 +2152,13 @@ const INSIGHTS_UNTAGGED_LABEL = '没记录停因（0.100.0 之前的历史）';
 const INSIGHTS_REASON_ORDER: (ScheduleStopReason | null)[] = ['text', 'max_steps', 'tools', 'empty', 'error', 'canceled', null];
 
 /**
+ * 「该动手」名单的门槛与上限（0.109.0，与后端同值）：撞到上限 **2 轮**才算反复，
+ * 名单最多 **5 条**——再多就不是「该动手的几条」，而是一份任务清单了。
+ */
+const INSIGHT_TARGET_MIN_RUNS = 2;
+const INSIGHT_TARGET_MAX = 5;
+
+/**
  * 每种停因「该改提示词还是改执行参数」。这张卡只想说后半句，所以提示词治得好的那几种给 `null`：
  * 只调工具、没产出、被取消都是提示词能拉住的事，不需要额外一句说明。
  */
@@ -2193,6 +2225,35 @@ const scheduleInsightsMock = (days = 30): ScheduleInsights => {
     advice.push('这段时间的定时任务都在提示词能治的范围里：失败与空产出都能靠改提示词收敛。');
   }
 
+  /**
+   * 「该动手」名单（0.109.0）：与后端 `aggregate_insight_targets` 同一口径——
+   * ① 只收 `max_steps`（唯一「改容量就能解决、与措辞无关」的停因）；
+   * ② 窗口内该停因至少 `INSIGHT_TARGET_MIN_RUNS`（2）轮，1 次算偶发；
+   * ③ 只看启用中的任务（已自动暂停的不在名单里，改它也没意义）；
+   * ④ 轮数降序、名字升序、id 升序，最多 `INSIGHT_TARGET_MAX`（5）条。
+   * 空数组是正常结果：没有集中的容量问题，界面就不画这块。
+   */
+  const targets: InsightTarget[] = [];
+  for (const schedule of sessionSchedules) {
+    if (!schedule.enabled) continue;
+    const capacityRuns = scheduleRunsOf(schedule.id)
+      .filter(run => Date.parse(run.ranAt) >= since && run.stopReason === 'max_steps');
+    if (capacityRuns.length < INSIGHT_TARGET_MIN_RUNS) continue;
+    targets.push({
+      scheduleId: schedule.id,
+      name: schedule.name,
+      runs: capacityRuns.length,
+      failed: capacityRuns.filter(run => run.outcome === 'failed').length,
+      empty: capacityRuns.filter(run => run.outcome === 'empty').length,
+      lastLabel: rescueStopLabel.max_steps,
+      enabled: schedule.enabled,
+    });
+  }
+  targets.sort((left, right) => right.runs - left.runs
+    || left.name.localeCompare(right.name)
+    || left.scheduleId.localeCompare(right.scheduleId));
+  targets.splice(INSIGHT_TARGET_MAX);
+
   if (typeof window !== 'undefined') {
     const store = window as { __lumenInsightsDays?: number[] };
     (store.__lumenInsightsDays ??= []).push(span);
@@ -2204,6 +2265,7 @@ const scheduleInsightsMock = (days = 30): ScheduleInsights => {
     runs,
     tasks: tasks.size,
     byStopReason,
+    targets,
     advice,
   } satisfies ScheduleInsights);
 };

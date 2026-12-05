@@ -2245,6 +2245,32 @@ export interface StopReasonBucket {
 }
 
 /**
+ * 透视卡里「该动手」的一条任务（`byStopReason` 旁边那块名单的一项，0.109.0）。
+ *
+ * 0.108.0 只说了「撞到步数上限占 41%」，读的人没法动手；这里把百分比落回到具体任务上：
+ * 哪几条任务贡献了这些轮次、里面几轮失败、几轮没产出、现在还开没开。
+ *
+ * 只有 `max_steps` 一种停因会进名单（它是唯一「改容量就能解决、与措辞无关」的停因），
+ * 所以 `lastLabel` 目前恒为「撞到步数上限」——仍由后端按行上的停因现算，将来放宽筛选不会说谎。
+ * 名单为空是正常结果（没有集中的容量问题），不是错误。
+ */
+export interface InsightTarget {
+  scheduleId: string;
+  /** 任务名（界面原样显示，点它跳到下面那一行）。 */
+  name: string;
+  /** 这条任务在窗口内「撞到步数上限」的轮数（只数这些轮，不是它的全部轮次）。 */
+  runs: number;
+  /** 其中 `outcome === failed` 的轮数。 */
+  failed: number;
+  /** 其中 `outcome === empty` 的轮数（没报错，但没产出）。 */
+  empty: number;
+  /** 该停因最后一次出现时的停因标签（中文，用作行内副文案）。 */
+  lastLabel: string;
+  /** 是否仍启用；已停用的任务不进名单（后端已筛过，这里留着让人看清为什么没动）。 */
+  enabled: boolean;
+}
+
+/**
  * `GET /api/session-schedules/insights?days=30`：跨任务的透视。
  *
  * 回答的是**页面级**的问题——「我这些定时任务整体在哪儿失败、哪些失败是改提示词治不好的」，
@@ -2262,6 +2288,11 @@ export interface ScheduleInsights {
   tasks: number;
   /** 按停因分好的桶，轮次多的在前。 */
   byStopReason: StopReasonBucket[];
+  /**
+   * 该动手的具体任务（0.109.0）：只看 `max_steps`、只看启用中的任务、窗口内至少 2 轮，
+   * 轮数降序、最多 5 条。空数组是正常结果——界面就不画这块名单。
+   */
+  targets: InsightTarget[];
   /** 全局结论（可能为空数组，界面空则不渲染这块）。 */
   advice: string[];
 }
