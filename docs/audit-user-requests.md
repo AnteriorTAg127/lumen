@@ -3,8 +3,8 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.108.0-s85`，`cargo test --workspace` 1161 passed、release smoke 671 项、
-release e2e 1105 项（66 组）、openapi 253 ops / 205 paths，Linux release 51,377,336 B。
+版本基线：`v0.109.0-t86`，`cargo test --workspace` 1169 passed、release smoke 674 项、
+release e2e 1115 项（66 组）、openapi 253 ops / 205 paths，Linux release 51,459,640 B。
 （0.92.0 时的基线是 1012 / 595 / 869；0.96.0 时是 1048 / 621 / 996。）
 
 ## 一、初始目标（m00001）
@@ -1438,3 +1438,16 @@ release 50,967,352 B；7787 = 0.104.0；openapi **251 ops / 203 paths**。
 **数字**：tests **1161**（1149 → +12：store 5 / api 2 / cli 4 + 1 格式）、smoke **671**（667 → +4）、e2e **1105 @ 66 组**（1095 → +10），clippy/fmt/tsc/build 全绿；release 51,377,336 B；7787 = 0.108.0；openapi **253 ops / 205 paths**。
 
 **一处刻意的重复**：停因中文映射现在两份（`lumen-store` 的 `stop_reason_label` 是唯一展示源，`lumen-agent/src/scheduler.rs` 的 `stop_reason_zh` 用于写侧判定——agent 不能反过来依赖 store 的展示层）。API 层原有的第三份已删，`schedule_rescue.rs` 只剩一行转发；注释写明「改动时两处一起改」，比悄悄三份一致更难腐坏。
+
+## 0.109.0 的复核（`v0.109.0-t86`）
+
+**这版补的是「然后呢」**：0.108.0 证明了「好几条任务都撞在步数上限」，但用户仍然要自己去翻是哪几条。这版把透视反查到任务粒度：`targets` 只挑 `max_steps`、窗口内 ≥2 轮、仍启用的任务，按轮数降序最多 5 条；页面点名可跳转高亮，底部一颗按钮把 `max_turn_steps` 提高一档（+4、封顶 32），确认浮层写明「所有会话的下一轮都生效；已经在跑的那一轮不变」。
+
+**三个刻意的边界**：
+- **只反查 `max_steps`**：它是唯一「改容量就能解决、与措辞无关」的停因。`empty`/`error`/`null` 指向提示词、provider 或历史缺记录，列名单只会诱导用户逐条改错东西。
+- **名单门槛 ≥2 轮，桶级建议门槛 ≥3 轮**：前者是「这条任务值得动手」，后者是「这个停因值得注意」，本来就不是同一个判断；用同一个阈值会让「偶发一次」混进待办。
+- **CLI 只报告、不改设置**：步数上限是全局设置，一次只读查询顺手替用户拍板，比没有这个功能更坏。改由页面按钮或 `lumen settings set` 显式执行。
+
+**数字**：tests **1169**（1161 → +8：store 4 / api 2 / cli 2）、smoke **674**（671 → +3）、e2e **1115 @ 66 组**（1105 → +10），clippy/fmt/tsc/build 全绿；release 51,459,640 B；7787 = 0.109.0；openapi **253 ops / 205 paths**（无新路径）。
+
+**一个实现细节**：`targets` 来自第二条带同一 `since` 的聚合 SQL（`JOIN session_schedules`、SQL 内就筛掉 `max_steps` 与 `enabled = 0`），不是拿到 insights 之后再逐条查——否则页面打开一次要发 N+1 条。
