@@ -918,3 +918,195 @@ async fn ok_resets_the_streak() {
     assert!(after.enabled, "成功一次就把连续计数打断，任务不该停");
     assert_eq!(after.paused_reason, None, "没有暂停，就没有原因");
 }
+
+// ── 恢复之后第一轮到底有没有变好（0.104.0）────────────────────────────────
+//
+// 判定发生在 `run_one` 里、写历史之前：比较对象是「恢复之前那几轮」。四个用例都走
+// 同一条路——先塞基线历史、`resume_session_schedule` 打上 `recovered_at`、再跑一轮
+// （或让它失败），最后读回最新那条历史看 `verdict` / `baseline_runs` / `baseline_ok`。
+//
+// 调 `run_one` 而不是 `run_due`：`recovered_at` 是「这一轮要不要对比」的开关，而
+// `run_due` 会不会领走这条任务取决于 `next_run_at`，那是另一个被测点。
+
+/// 造基线并恢复：`days` 里每个元素就是那一轮塞进去的结局，日期 2020-01-0N。
+///
+/// 2020 年这批 `ran_at` 一定早于 `recovered_at`（恢复那一刻是「现在」），所以「恢复
+/// 之前的行」在测试里是确定的，不用等时钟走。
+async fn seed_baseline_and_resume(
+    host: &TestHost,
+    id: &str,
+    outcomes: &[ScheduleRunOutcome],
+) -> lumen_store::SessionSchedule {
+    for (index, outcome) in outcomes.iter().enumerate() {
+        let day = index as u32 + 1;
+        seed_run(host, id, day, *outcome).await;
+    }
+    host.store
+        .resume_session_schedule(id)
+        .await
+        .expect("恢复任务（写 recovered_at）")
+}
+
+#[tokio::test]
+async fn verdict_better_when_first_run_after_recovery_has_text() {
+    let (host, session) = host("恢复后终于有产出").await;
+    let id = add_schedule(&host, &session, "改完提示词再跑").await;
+    // 恢复之前 5 轮全空转——用户正是因为这个才停下来改提示词。
+    let recovered = seed_baseline_and_resume(
+        &host,
+        &id,
+        &[
+            ScheduleRunOutcome::Empty,
+            ScheduleRunOutcome::Empty,
+            ScheduleRunOutcome::Empty,
+            ScheduleRunOutcome::Empty,
+            ScheduleRunOutcome::Empty,
+        ],
+    )
+    .await;
+    assert!(
+        recovered.recovered_at.is_some(),
+        "前提：恢复会打上 recovered_at"
+    );
+
+    scheduler::run_one(&host, &recovered)
+        .await
+        .expect("这一轮跑了");
+
+    let runs = host.store.list_schedule_runs(&id, 10).await.expect("历史");
+    let latest = &runs[0];
+    assert_eq!(
+        latest.outcome,
+        ScheduleRunOutcome::Ok,
+        "Mock 提供商这一轮有文本产出"
+    );
+    assert_eq!(
+        latest.verdict.as_deref(),
+        Some("better"),
+        "恢复后第一次就产出 → better，实际: {latest:#?}"
+    );
+    assert_eq!(
+        latest.baseline_runs,
+        Some(5),
+        "基线最多 5 条，恢复前刚好 5 条空转"
+    );
+    assert_eq!(latest.baseline_ok, Some(0), "基线里一条 ok 都没有");
+
+    // 「只标一次」：写在历史里之后 `recovered_at` 就该被清掉，第二轮回到「没有对比」。
+    let after = host.store.get_session_schedule(&id).await.expect("任务");
+    assert_eq!(
+        after.recovered_at, None,
+        "恢复后第一轮跑完，recovered_at 就该清空"
+    );
+}
+
+#[tokio::test]
+async fn verdict_same_when_baseline_never_produced() {
+    let (host, session) = silent_host("改了还是不说话").await;
+    let id = add_schedule(&host, &session, "五轮空转后恢复").await;
+    let recovered = seed_baseline_and_resume(
+        &host,
+        &id,
+        &[
+            ScheduleRunOutcome::Empty,
+            ScheduleRunOutcome::Empty,
+            ScheduleRunOutcome::Empty,
+            ScheduleRunOutcome::Empty,
+            ScheduleRunOutcome::Empty,
+        ],
+    )
+    .await;
+
+    scheduler::run_one(&host, &recovered)
+        .await
+        .expect("这一轮跑了");
+
+    let runs = host.store.list_schedule_runs(&id, 10).await.expect("历史");
+    let latest = &runs[0];
+    assert_eq!(
+        latest.outcome,
+        ScheduleRunOutcome::Empty,
+        "假端点只回空 content"
+    );
+    assert_eq!(
+        latest.verdict.as_deref(),
+        Some("same"),
+        "之前产不出、现在还是产不出 → same，实际: {latest:#?}"
+    );
+    assert_eq!(latest.baseline_runs, Some(5));
+    assert_eq!(
+        latest.baseline_ok,
+        Some(0),
+        "基线 5 条全 empty，一条 ok 都没有"
+    );
+}
+
+#[tokio::test]
+async fn verdict_worse_when_baseline_had_ok() {
+    let (host, session) = host("改了反而不行").await;
+    // 换成必然连不上的端口：这一轮会以 `failed` 收尾。
+    host.store
+        .upsert_provider(provider(
+            "prov_dead",
+            "连不上的提供商",
+            ProviderKind::OpenAi,
+            "http://127.0.0.1:1/v1",
+        ))
+        .await
+        .expect("provider");
+    let mut broken = host.store.get_session(&session.id).await.expect("会话");
+    broken.provider_id = Some("prov_dead".into());
+    host.store.update_session(broken).await.expect("改会话");
+
+    let id = add_schedule(&host, &session, "恢复后第一次就失败").await;
+    // 恢复之前它是能说话的（1 条 ok 夹在 4 条空转里），改完反而连不上了。
+    let recovered = seed_baseline_and_resume(
+        &host,
+        &id,
+        &[
+            ScheduleRunOutcome::Ok,
+            ScheduleRunOutcome::Empty,
+            ScheduleRunOutcome::Empty,
+            ScheduleRunOutcome::Empty,
+            ScheduleRunOutcome::Empty,
+        ],
+    )
+    .await;
+
+    // 失败的一轮在 `run_one` 的返回值和历史里都是 `failed`，这里只关心历史。
+    let _ = scheduler::run_one(&host, &recovered).await;
+
+    let runs = host.store.list_schedule_runs(&id, 10).await.expect("历史");
+    let latest = &runs[0];
+    assert_eq!(latest.outcome, ScheduleRunOutcome::Failed);
+    assert_eq!(
+        latest.verdict.as_deref(),
+        Some("worse"),
+        "恢复前能产出、恢复后不能 → worse（最要紧的一条），实际: {latest:#?}"
+    );
+    assert_eq!(latest.baseline_runs, Some(5));
+    assert_eq!(latest.baseline_ok, Some(1), "5 条基线里只有 1 条 ok");
+}
+
+#[tokio::test]
+async fn no_verdict_on_ordinary_run() {
+    let (host, session) = host("普通轮不做对比").await;
+    let id = add_schedule(&host, &session, "从没被恢复过").await;
+    // 有历史、有产出，就是没有 `recovered_at`：没有「改动时刻」，就谈不上「比改动前」。
+    seed_run(&host, &id, 1, ScheduleRunOutcome::Empty).await;
+    seed_run(&host, &id, 2, ScheduleRunOutcome::Ok).await;
+
+    let schedule = host.store.get_session_schedule(&id).await.expect("任务");
+    assert_eq!(schedule.recovered_at, None, "前提：这不是恢复后的第一轮");
+
+    scheduler::run_one(&host, &schedule)
+        .await
+        .expect("这一轮跑了");
+
+    let runs = host.store.list_schedule_runs(&id, 10).await.expect("历史");
+    let latest = &runs[0];
+    assert_eq!(latest.outcome, ScheduleRunOutcome::Ok);
+    assert_eq!(latest.verdict, None, "寻常一轮不写结论，实际: {latest:#?}");
+    assert_eq!(latest.baseline_runs, None, "不对比就没有基线条数");
+    assert_eq!(latest.baseline_ok, None, "不对比就没有基线 ok 数");
+}

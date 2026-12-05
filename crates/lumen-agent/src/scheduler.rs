@@ -20,6 +20,10 @@
 //! - **连续没产出就自己停下**（[`AUTO_PAUSE_AFTER`]）。历史与聚合都写完之后数一次
 //!   [`Store::consecutive_non_ok_runs`]：连着 5 轮不是 `ok` 就把任务停用并写清原因。
 //!   暂停失败只 `warn!`——止损是旁支，不该把一轮真跑完的回合变成失败。
+//! - **恢复后的第一轮要跟恢复前比一次**（0.104.0，[`recovery_verdict`]）。用户点了
+//!   「恢复」之后最想知道的是「改了提示词到底有没有用」，而这个答案只有跑完一轮才知道。
+//!   于是这一轮在写历史**之前**取恢复之前的最近 5 轮当基线，判出 `better` / `same` /
+//!   `worse` 并连同基线条数一起落库；判定失败（读库错）只 `warn!`，绝不把这一轮变成失败。
 //!
 //! 先跑后记的代价写清楚：进程若在回合中途被杀，这一条仍是「到期」状态，下一 tick
 //! （15 秒后）会立刻重跑一次——用户会看到同一个提示词进了两次对话。反过来「先标记
@@ -41,7 +45,7 @@ use lumen_core::events::ChatEvent;
 use lumen_core::models::Role;
 use lumen_core::{time, Error, Result};
 use lumen_store::{
-    NewScheduleRun, ScheduleRunOutcome, SessionSchedule, SessionSchedulePatch, Store,
+    RunVerdict, ScheduleRun, ScheduleRunOutcome, SessionSchedule, SessionSchedulePatch, Store,
 };
 use tokio::sync::mpsc;
 
@@ -394,6 +398,97 @@ fn stop_reason_zh(stop_reason: &str) -> &'static str {
     }
 }
 
+/// 恢复之后第一轮最多拿几条「恢复之前」的历史当基线（0.104.0）。
+///
+/// 5 与 [`AUTO_PAUSE_AFTER`] 同数不是巧合：把任务按停的正是最近这几轮，用户点「恢复」
+/// 之前心里想的也是「刚才那几次」。再往前翻，比的是两个提示词版本的行为，混在一起反而
+/// 看不出「这次改的到底有没有用」。
+const VERDICT_BASELINE_RUNS: usize = 5;
+
+/// 筛基线时先读多少条历史。
+///
+/// 读 20 再筛，是为了「恢复之后又跑了几轮」的情形：那时最新几条的 `ran_at` 已经晚于
+/// `recovered_at`，先读 5 条可能会被这几轮自己挤满，一条恢复前的都剩不下。20 是
+/// [`Store::consecutive_non_ok_runs`] 同一个口径，也够覆盖「恢复后跑过十几轮」的排障场景。
+const VERDICT_SCAN_LIMIT: i64 = 20;
+
+/// 「恢复之后到底有没有变好」的判定（0.104.0）：把这一轮与恢复之前的基线比一次。
+///
+/// 三条按顺序短路，规则写死在这里：
+///
+/// - 本轮 `Ok` → `Better`，**不看基线**。恢复任务是因为它停了；改完提示词之后终于有了
+///   产出，这就是「变好」的全部含义。基线 0 条（历史被清过、或刚一恢复就跑）与基线全
+///   `ok`（暂停另有原因）都不改变这个结论——把一次成功判成「没变化」，只会让用户以为
+///   自己的修改白做了；
+/// - 本轮不是 `Ok`、基线里一条 `ok` 都没有 → `Same`。之前就产不出东西，现在还是产不出，
+///   提示词没改对（或者干脆没改）；
+/// - 本轮不是 `Ok`、基线里有 `ok` → `Worse`。**这条最要紧**：恢复前它能说话，改了之后
+///   反而不能了，问题极可能就出在这次改动上，得让人立刻看见。
+///
+/// 写成纯函数是为了把三条分支直接钉住：真造出三种基线要跑好几轮真实回合，而判据本身
+/// 只与「这一轮的结局」和「基线里几条 ok」有关。
+fn judge_verdict(outcome: ScheduleRunOutcome, baseline_ok: i64) -> RunVerdict {
+    if outcome == ScheduleRunOutcome::Ok {
+        RunVerdict::Better
+    } else if baseline_ok == 0 {
+        RunVerdict::Same
+    } else {
+        RunVerdict::Worse
+    }
+}
+
+/// 算这一轮的 verdict 与基线，返回 `(verdict, baseline_runs, baseline_ok)`。
+///
+/// 调用点是**写历史之前**：这一轮自己的行还没进库，所以「恢复之前的行」不会被自己污染。
+///
+/// 三条路径：
+/// - 没有 `recovered_at`（普通轮）：`(None, 0, 0)`，一次库都不读；
+/// - 有：读最近 [`VERDICT_SCAN_LIMIT`] 条，只留 `ran_at < recovered_at` 的行，取最新
+///   [`VERDICT_BASELINE_RUNS`] 条（`list_schedule_runs` 最新在前，所以这 5 条正是「紧挨着
+///   恢复那一下的几轮」）；
+/// - 读库失败：`(None, 0, 0)` 并 `warn!`。对比是**附加值**，不是这一轮的结论：读不到基线
+///   只能说「这次比不了」，不能让一轮已经跑完的回合跟着失败（那会让用户在界面上看到
+///   「模型挂了」，而真相只是一次读库抖动）。
+async fn recovery_verdict<H: ScheduleHost + ?Sized>(
+    state: &Arc<H>,
+    schedule: &SessionSchedule,
+    outcome: ScheduleRunOutcome,
+) -> (Option<RunVerdict>, i64, i64) {
+    let Some(recovered_at) = schedule.recovered_at.as_deref() else {
+        return (None, 0, 0);
+    };
+    let runs = match state
+        .store()
+        .list_schedule_runs(&schedule.id, VERDICT_SCAN_LIMIT)
+        .await
+    {
+        Ok(runs) => runs,
+        Err(err) => {
+            tracing::warn!(
+                schedule = %schedule.id,
+                error = %err,
+                "读取恢复前的运行历史失败，本轮不判定 verdict"
+            );
+            return (None, 0, 0);
+        }
+    };
+    let baseline: Vec<&ScheduleRun> = runs
+        .iter()
+        .filter(|run| run.ran_at.as_str() < recovered_at)
+        .take(VERDICT_BASELINE_RUNS)
+        .collect();
+    let baseline_runs = baseline.len() as i64;
+    let baseline_ok = baseline
+        .iter()
+        .filter(|run| run.outcome == ScheduleRunOutcome::Ok)
+        .count() as i64;
+    (
+        Some(judge_verdict(outcome, baseline_ok)),
+        baseline_runs,
+        baseline_ok,
+    )
+}
+
 /// 跑一轮 tick：取到期任务、逐个执行，返回**成功**条数。
 ///
 /// 不 spawn 循环、不 sleep，所以可以单测：调用方决定「什么时候算一轮」。
@@ -459,14 +554,22 @@ pub async fn run_due<H: ScheduleHost + ?Sized>(state: &Arc<H>) -> usize {
 /// 顺序（**先跑后记**，见模块注释）：
 /// 1. 读会话；已删除 → 写一条 `failed` 历史、记 `last_error` 并停用，返回错误；
 /// 2. 登记回合 → 跑完 `AgentService::run_turn` → 收尾登记；
-/// 3. 按这一轮的真实结局写一条历史（`ok` / `empty` / `failed`，见
-///    [`ScheduleRunOutcome`]）；**写失败只 `warn!`**，不影响这一轮的成败；
-/// 4. 成功走 `record_session_schedule_result(id, started_at, next, None, message_id,
-///    summary)`，把「这一轮说了什么」记到任务行上；失败走
+/// 3. 先算「恢复后第一轮有没有变好」（[`recovery_verdict`]），再按这一轮的真实结局写
+///    一条历史（`ok` / `empty` / `failed`，见 [`ScheduleRunOutcome`]），连同
+///    `verdict` / `baseline_runs` / `baseline_ok` 一起走
+///    `record_session_schedule_run`。**写失败只 `warn!`**，不影响这一轮的成败；
+/// 4. 再写任务行上的聚合：成功走 `record_session_schedule_result(id, started_at, next,
+///    None, message_id, summary)`，把「这一轮说了什么」记下来；失败走
 ///    `mark_session_schedule_run(id, started_at, next, Some(err))`，**不清上次的产出**
 ///    （store 侧 `COALESCE` 保留旧值）。拿不到助手消息时 `message_id` / `summary`
 ///    传 `None`，同样保留旧值。**失败不自动停用**——网络抖动、模型抽风都不该让用户的
 ///    任务悄无声息地死掉；只有「会话没了」这种不可恢复的情形才停用。
+///
+/// 第 3、4 步是两张表：`session_schedule_runs` 一行一轮，`session_schedules` 只有一行。
+/// 0.104.0 之后 store 侧把「历史」单独开成 `record_session_schedule_run`（它才是带
+/// `verdict` 的那个入口），`record_session_schedule_result` / `mark_session_schedule_run`
+/// 只管聚合。所以失败轮**不必**为了带上 verdict 改走别处：verdict 在第 3 步已经无条件
+/// 跟着历史行落库了，"恢复后第一轮就 failed" 一样会被标成 `Worse` / `Same`。
 ///
 /// 下一跳从**收尾时刻**起算：60 秒的任务真跑了 90 秒，从开始时刻起算会立刻又到期，
 /// 变成背靠背连跑。代价是「每 60 秒」在慢回合下退化为「上一轮结束 60 秒后」，
@@ -483,21 +586,34 @@ pub async fn run_one<H: ScheduleHost + ?Sized>(
         Err(err) if err.code() == "not_found" => {
             let reason = "会话已删除";
             let next = advance(&started_at, schedule.every_secs)?;
+            // 「恢复之后第一轮就发现会话没了」也是一种结局：照样跟恢复前的基线比一次。
+            // 会话被删不是模型的问题，但用户看到 `worse` 至少能确认「这次恢复没救回来」，
+            // 而不是以为任务还在正常跑。
+            let (verdict, baseline_runs, baseline_ok) =
+                recovery_verdict(state, schedule, ScheduleRunOutcome::Failed).await;
             // 和收尾处同一个顺序：先历史、后聚合。这一轮也确实算跑过（`runs` 会 +1），
             // 历史里就该有一条 `failed`，否则「runs=1 但历史为空」对不上账。
+            //
+            // 0.104.0 起历史统一走 `record_session_schedule_run`：它比老的
+            // `record_schedule_run` 多三个尾参数（`verdict` / `baseline_runs` /
+            // `baseline_ok`）。老签名没有这个位置，而「恢复后第一轮就失败」恰恰是最
+            // 该被标成 `Worse` 的一种结局——要带上判定，就只能走新入口。
             if let Err(err) = state
                 .store()
-                .record_schedule_run(NewScheduleRun {
-                    schedule_id: &schedule.id,
-                    ran_at: &started_at,
-                    outcome: ScheduleRunOutcome::Failed,
-                    message_id: None,
-                    error: Some(reason),
+                .record_session_schedule_run(
+                    &schedule.id,
+                    &started_at,
+                    ScheduleRunOutcome::Failed,
+                    None,
+                    Some(reason),
                     // 一轮都没开始跑：0 步，停因就是「失败」。这一条不能省——它和正常收尾
                     // 写的是同一张表，缺列会让人以为「这一轮没记步数」而不是「它没跑」。
-                    steps: 0,
-                    stop_reason: Some("error"),
-                })
+                    0,
+                    Some("error"),
+                    verdict,
+                    baseline_runs,
+                    baseline_ok,
+                )
                 .await
             {
                 tracing::warn!(
@@ -610,19 +726,46 @@ pub async fn run_one<H: ScheduleHost + ?Sized>(
     }
 
     // 写历史**不能影响主流程**：历史是旁证，回合本身的结果才是这一轮的成败。这里
-    // 无论 `record_schedule_run` 出什么问题都只 `warn!`，绝不把「记录失败」上升成
+    // 无论 `record_session_schedule_run` 出什么问题都只 `warn!`，绝不把「记录失败」上升成
     // 「任务失败」——否则一次库抖动就会让用户以为提示词挂了。
+    //
+    // 0.104.0 起这一行还带「恢复后第一轮有没有变好」。判定必须在**写历史之前**算完：
+    // 这一轮自己的行一旦落库，就会被当成基线的一部分，「比恢复前」变成「比自己」。
+    // 只有 `recovered_at` 非空的那一轮才有结论；store 侧写这一行时会顺手把它清成
+    // `NULL`，所以第二轮回落到普通的「没有对比」。
+    //
+    // 历史与聚合是两张表、两个入口：`record_session_schedule_run` 只写
+    // `session_schedule_runs`（一行一轮，唯一带 `verdict` 的地方），
+    // `record_session_schedule_result` / `mark_session_schedule_run` 只写
+    // `session_schedules`（一行一任务）。这里显式把算好的结论传下去而不是留 `None`，
+    // 是因为判定口径在调度器这边：`Ok` 一律算 `Better`（见 [`judge_verdict`]），而
+    // store 在 `None` 时的兜底是另一把尺子（`ok` 占比，基线全 `ok` 时会把一次成功
+    // 判成 `Same`）。给了结论，结论就以这里为准。
+    let (verdict, baseline_runs, baseline_ok) = recovery_verdict(state, schedule, outcome).await;
+    if let Some(verdict) = verdict {
+        tracing::info!(
+            schedule = %schedule.id,
+            outcome = %outcome,
+            verdict = %verdict,
+            baseline_runs = baseline_runs,
+            baseline_ok = baseline_ok,
+            "恢复后的第一轮：与恢复前的基线比过了"
+        );
+    }
     if let Err(err) = state
         .store()
-        .record_schedule_run(NewScheduleRun {
-            schedule_id: &schedule.id,
-            ran_at: &started_at,
+        .record_session_schedule_run(
+            &schedule.id,
+            &started_at,
             outcome,
-            message_id: history_message_id,
-            error: history_error.as_deref(),
+            history_message_id,
+            history_error.as_deref(),
             steps,
-            stop_reason: Some(stop_reason),
-        })
+            Some(stop_reason),
+            verdict,
+            baseline_runs,
+            baseline_ok,
+        )
         .await
     {
         tracing::warn!(
@@ -633,7 +776,8 @@ pub async fn run_one<H: ScheduleHost + ?Sized>(
         );
     }
 
-    // 4) 再写聚合结果。
+    // 4) 再写聚合结果。verdict 不在这里：聚合表 `session_schedules` 没有这三列，
+    //    结论已经随上面那条历史行落库，再写一遍只会多一处不一致的来源。
     let written = match error_text.as_deref() {
         // 失败：只记错误，**不动**上一次的产出。`COALESCE` 会让 `last_message_id` /
         // `last_summary` 保持原值——「上次跑出来什么 + 这次为什么失败」比「只有错误」有用。
@@ -762,7 +906,38 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{stop_reason, stop_reason_zh};
+    use super::{judge_verdict, stop_reason, stop_reason_zh};
+    use lumen_store::{RunVerdict, ScheduleRunOutcome};
+
+    /// 恢复后首轮的三条判定分支（0.104.0）。
+    ///
+    /// 判据只与「这一轮的结局」和「基线里几条 `ok`」有关，与真实回合发生了什么无关，
+    /// 所以纯函数单测比造三种真实基线更直接；行为层面（基线怎么数、什么时候清开关）
+    /// 由 `tests/scheduler.rs` 那四条覆盖。
+    #[test]
+    fn verdict_rules_are_fixed() {
+        // 有产出就是变好，**不看基线**：基线全 ok 也一样。
+        assert_eq!(judge_verdict(ScheduleRunOutcome::Ok, 0), RunVerdict::Better);
+        assert_eq!(judge_verdict(ScheduleRunOutcome::Ok, 5), RunVerdict::Better);
+        // 一直产不出：之前没有 ok，现在还是没有。
+        assert_eq!(
+            judge_verdict(ScheduleRunOutcome::Empty, 0),
+            RunVerdict::Same
+        );
+        assert_eq!(
+            judge_verdict(ScheduleRunOutcome::Failed, 0),
+            RunVerdict::Same
+        );
+        // 之前能产、改了之后不能：最要紧的一条。
+        assert_eq!(
+            judge_verdict(ScheduleRunOutcome::Empty, 1),
+            RunVerdict::Worse
+        );
+        assert_eq!(
+            judge_verdict(ScheduleRunOutcome::Failed, 5),
+            RunVerdict::Worse
+        );
+    }
 
     /// 停因的中文话术（只出现在自动暂停的 `paused_reason` 里）也是用户会读到的句子，
     /// 六个取值一个都不能漏、也不能串。
