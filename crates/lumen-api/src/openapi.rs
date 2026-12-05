@@ -1853,7 +1853,7 @@ fn insight_target_schema() -> Value {
 fn schedule_insights_schema() -> Value {
     json!({
            "type": "object",
-           "required": ["days", "since", "runs", "tasks", "byStopReason", "targets", "advice"],
+           "required": ["days", "since", "runs", "tasks", "byStopReason", "targets", "advice", "capacity"],
            "properties": {
                "days": { "type": "integer", "minimum": 1, "maximum": 365, "description": "实际生效的窗口天数（夹过之后的值）" },
                "since": {
@@ -1878,9 +1878,49 @@ fn schedule_insights_schema() -> Value {
                    "maxItems": 3,
                    "items": { "type": "string" },
     "description": "全局结论，0–3 条：某停因 worse>better 且 runs>=3 → 建议停手别加字；max_steps 占 >=40% → 容量问题；empty 占 >=40% → 缺收敛条件；failed 占 >=40% → 先看错误与鉴权；都没命中 → 一条「没有明显集中的停因：继续按单条任务的时间线看」"
+               },
+               "capacity": {
+                   "type": ["object", "null"],
+                   "description": "「提高步数上限之后到底有没有用」（0.110.0）。null 表示从未记录过容量变更——那是「还没动手」，与「动了没管用」是两件事，不能混成一个值",
+                   "required": ["changedAt", "field", "fromValue", "toValue", "runs", "stillMaxSteps", "verdict"],
+                   "properties": {
+                       "changedAt": { "type": "string", "description": "最近一次容量变更的 UTC 时刻（RFC3339 毫秒），也是「变更前 / 变更后」的分界线" },
+                       "field": { "type": "string", "description": "被改的容量字段；目前只有 maxTurnSteps" },
+                       "fromValue": { "type": ["integer", "null"], "description": "改之前的值。null = 当时库里还没有这个值（首次显式设置）" },
+                       "toValue": { "type": "integer", "description": "改之后的值" },
+                       "runs": { "type": "integer", "minimum": 0, "description": "变更之后、**变更前曾撞过 max_steps 的那批任务**的轮数总数。不限时间窗口：这个问题的主语是一次具体的改动，不是「最近 30 天」" },
+                       "stillMaxSteps": { "type": "integer", "minimum": 0, "description": "上述轮次中仍然以 max_steps 结束的条数" },
+                       "verdict": {
+                           "type": "string",
+                           "enum": ["pending", "worked", "no-effect"],
+                           "description": "三态：pending = 变更后还没有这类任务的轮次（不知道，不是没用）；worked = 那批任务一轮都没再撞线；no-effect = 仍然撞线（至少一轮 max_steps）"
+                       }
+                   }
                }
            }
        })
+}
+
+/// `ScheduleInsights.capacity` 的独立 schema（0.110.0；组件区引用它）。
+fn capacity_followup_schema() -> Value {
+    json!({
+        "type": ["object", "null"],
+        "description": "「提高步数上限之后到底有没有用」。null 表示从未记录过容量变更；判定只看变更前撞过 max_steps 的那批任务——把没撞过线的任务算进来，worked 会被稀释成必然",
+        "required": ["changedAt", "field", "fromValue", "toValue", "runs", "stillMaxSteps", "verdict"],
+        "properties": {
+            "changedAt": { "type": "string", "description": "最近一次容量变更的 UTC 时刻（RFC3339 毫秒），也是「变更前 / 变更后」的分界线" },
+            "field": { "type": "string", "description": "被改的容量字段；目前只有 maxTurnSteps" },
+            "fromValue": { "type": ["integer", "null"], "description": "改之前的值。null = 当时库里还没有这个值（首次显式设置）" },
+            "toValue": { "type": "integer", "description": "改之后的值" },
+            "runs": { "type": "integer", "minimum": 0, "description": "变更之后、变更前曾撞过 max_steps 的那批任务的轮数总数（不限窗口）" },
+            "stillMaxSteps": { "type": "integer", "minimum": 0, "description": "上述轮次中仍然以 max_steps 结束的条数" },
+            "verdict": {
+                "type": "string",
+                "enum": ["pending", "worked", "no-effect"],
+                "description": "三态：pending = 变更后还没有这类任务的轮次（不知道，不是没用）；worked = 那批任务一轮都没再撞线；no-effect = 仍然撞线"
+            }
+        }
+    })
 }
 
 /// 预设请求体 schema（POST 与 PATCH 共用；PATCH 靠“字段缺省即不改”实现局部更新）。
@@ -3524,6 +3564,7 @@ pub fn document() -> Value {
                 "StopReasonBucket": stop_reason_bucket_schema(),
                 "InsightTarget": insight_target_schema(),
                 "ScheduleInsights": schedule_insights_schema(),
+        "CapacityFollowup": capacity_followup_schema(),
                 "AgentPreset": agent_preset_schema(),
                 "SkillSummary": skill_summary_schema(),
                 "DraftSummary": draft_summary_schema(),

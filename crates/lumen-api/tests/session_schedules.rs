@@ -19,6 +19,7 @@ use std::sync::Arc;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::Router;
+use chrono::{Duration, SecondsFormat, Utc};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -1138,4 +1139,134 @@ async fn insights_targets_list_max_steps_tasks() {
     assert_eq!(second["scheduleId"], beta);
     assert_eq!(second["runs"], 2);
     assert!(second["runs"].as_i64().unwrap() <= first["runs"].as_i64().unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// 0.110.0：`capacity`（改完步数上限之后到底有没有用）
+// ---------------------------------------------------------------------------
+
+/// 从没记录过容量变更时，`capacity` 是显式的 `null`（键在、值为 null）。
+///
+/// 不能省掉这个键：前端 `insights.capacity === null` 与「字段不存在」是两件事，
+/// 后者会让人以为是旧服务端。
+#[tokio::test]
+async fn insights_capacity_is_null_without_changes() {
+    let (_dir, app, _store) = fixture().await;
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/insights"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let capacity = body
+        .get("capacity")
+        .unwrap_or_else(|| panic!("capacity 键必须存在（没有记录时是 null）：{body}"));
+    assert!(capacity.is_null(), "没有变更记录 → null：{capacity}");
+}
+
+/// `PATCH /api/settings` 提高上限之后，`capacity` 跟着出现，并给出三态结论。
+///
+/// 走的是真 HTTP PATCH：这条用例同时验证「设置接口会做记录」这件旁路写入，而不
+/// 只是验证 store 的读数。
+#[tokio::test]
+async fn insights_capacity_follows_settings_patch() {
+    let (_dir, app, store) = fixture().await;
+    let session = seed_session(&app, "容量后续").await;
+    let schedule = seed_schedule(&app, &session, "老是撞上限").await;
+
+    // 变更**之前**撞过一次：这条任务因此算「原本撞线」的样本。
+    let before = (Utc::now() - Duration::seconds(60)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    store
+        .record_session_schedule_run(
+            &schedule,
+            &before,
+            ScheduleRunOutcome::Failed,
+            None,
+            None,
+            12,
+            Some("max_steps"),
+            None,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+
+    // 默认 12 → 20：这一步必须落下一条容量改动。
+    let (status, settings) = send(
+        &app,
+        "PATCH",
+        "/api/settings",
+        Some(json!({ "maxTurnSteps": 20 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{settings}");
+    assert_eq!(settings["maxTurnSteps"], 20);
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/insights"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let capacity = body["capacity"].clone();
+    assert!(!capacity.is_null(), "改过就要有 capacity：{body}");
+    assert_eq!(capacity["field"], "maxTurnSteps");
+    assert_eq!(capacity["fromValue"], 12, "改之前是默认的 12");
+    assert_eq!(capacity["toValue"], 20);
+    assert_eq!(
+        capacity["verdict"], "pending",
+        "变更之后还没有轮次 → pending（不知道，不是没用）：{body}"
+    );
+    assert_eq!(capacity["runs"], 0);
+    assert_eq!(capacity["stillMaxSteps"], 0);
+    assert!(
+        capacity["changedAt"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z')),
+        "changedAt 是 UTC RFC3339：{body}"
+    );
+
+    // 变更之后又撞了一次：上限调高了也没解决 → no-effect。
+    let after = (Utc::now() + Duration::seconds(60)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    store
+        .record_session_schedule_run(
+            &schedule,
+            &after,
+            ScheduleRunOutcome::Failed,
+            None,
+            None,
+            20,
+            Some("max_steps"),
+            None,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/insights"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let capacity = &body["capacity"];
+    assert_eq!(capacity["runs"], 1, "只数变更之后的那一轮：{body}");
+    assert_eq!(capacity["stillMaxSteps"], 1);
+    assert_eq!(capacity["verdict"], "no-effect", "{body}");
+
+    // 再跑一轮成功：`runs` 增加、`stillMaxSteps` 不增，仍然 no-effect（一次没撞
+    // 不能洗白上一次）。
+    let later = (Utc::now() + Duration::seconds(120)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    store
+        .record_session_schedule_run(
+            &schedule,
+            &later,
+            ScheduleRunOutcome::Ok,
+            Some("msg_capacity_ok"),
+            None,
+            8,
+            Some("text"),
+            None,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/insights"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["capacity"]["runs"], 2, "{body}");
+    assert_eq!(body["capacity"]["stillMaxSteps"], 1, "{body}");
+    assert_eq!(body["capacity"]["verdict"], "no-effect", "{body}");
 }

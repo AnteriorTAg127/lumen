@@ -1933,3 +1933,131 @@ InsightTarget { scheduleId, name, runs, failed, empty, lastLabel, enabled }
 ```
 
 两处克制：**名单门槛 ≥2 轮、桶级建议门槛 ≥3 轮**——前者是「这条任务值得动手」，后者是「这个停因值得注意」，两个判断本来就不是一件事；CLI **只报告事实**，不在只读查询里替用户改设置——提高上限是全局设置，动作留给 `lumen settings set` 或页面那颗按钮。
+
+## 改容量之后有没有用（0.110.0）
+
+0.109.0 把「该动手」落到了具体任务上，还给了个「提高一档」的按钮。按钮点完就没有下文了：
+上限从 12 调到 20，第二天没人知道这步是不是白做的。0.110.0 补上这句追问，答案在
+`ScheduleInsights.capacity`（`CapacityFollowup`）。
+
+### 先得把「改过」这件事记下来
+
+新增一张表（v26）：
+
+```sql
+CREATE TABLE IF NOT EXISTS capacity_changes (
+  id TEXT PRIMARY KEY,
+  field TEXT NOT NULL,            -- 目前只有 'maxTurnSteps'
+  from_value INTEGER,
+  to_value INTEGER NOT NULL,
+  at TEXT NOT NULL                -- RFC3339 UTC（定长毫秒）
+);
+```
+
+`PATCH /api/settings` 里 `maxTurnSteps` 的**值真的变了**才写一行；值没变（界面每次保存都会
+带着它一起提交）不写。写失败只 `tracing::warn!`，**设置照常保存成功**——记录是旁路，
+让它把设置拖失败，用户看到的是「改不了上限」这种假故障。写发生在存盘**之后**：先记后存的
+话，存盘失败会留下一条「从 12 改到 20」而库里还是 12 的记录，之后所有判定都错。
+
+**为什么不塞进 settings**：`settings` 存的是「现在是什么」，一次覆盖就把「原来是 12」抹掉了；
+而被问的是「什么时候、从几改成几」。历史不能被下一次修改覆盖——否则第二次调高会盖掉第一次
+的证据，用户永远只能看到最近一次，看不到「上一次调高白调了」。宽表（`settings_history`）也
+不行：每条设置改动都落一行，噪声大到没人看，而真正被当成「改动」来追问的只有容量这一个。
+
+### 只看「变更前撞过线」的那批任务
+
+```
+条 1：hit_before = 变更前（ran_at < changedAt）出现过 max_steps 的那些 schedule_id
+条 2：runs = 这批任务在变更之后（ran_at > changedAt）的轮次总数
+      stillMaxSteps = 其中 stop_reason = 'max_steps' 的条数
+```
+
+**为什么不是全部任务**：改的是全局上限，但只有原本撞在 `max_steps` 上的任务能验证这个假设。
+把从没撞过线的任务算进来，`worked` 会被稀释成必然——它们本来就不会撞，几轮 `ok` 是白送的，
+于是任何一次修改都会「有效」。这也是为什么「只看变更前撞过线的任务」不是优化，而是判定能否
+成立的前提。
+
+**为什么不受 `days` 限制**：透视的窗口回答「最近这段时间卡在哪」，而这里的主语是**一次具体
+的改动**。夹进 30 天窗口，一次 40 天前的改动会突然变成 `pending`（窗口里正好没有那批任务的
+轮次），读的人会以为记录丢了。
+
+### 三态：pending / worked / no-effect
+
+| `verdict` | 条件 | 读法 |
+| --- | --- | --- |
+| `pending` | `runs == 0` | 变更之后这批任务还没跑过。**是「不知道」，不是「没用」**——刚改完就来看，本来就不该有数据 |
+| `worked` | `runs > 0` 且 `stillMaxSteps == 0` | 原本撞线的那批任务一轮都没再撞线 |
+| `no-effect` | `runs > 0` 且 `stillMaxSteps > 0` | 仍然撞线。至少一轮 `max_steps` 就足以说明上限还不是瓶颈；有一轮成功不能洗白 |
+
+没有变更记录时 `capacity` 是**显式的 `null`**（键在、值为 null）：那是「还没动手」，与
+「动了没管用」是两件事，页面上的下一步完全不同。字段、判定与「为什么这么算」在同目录的
+`API.md` 里各有一份表格——这份文档只讲口径，接口形状看那边。
+
+实现与测试：表在 `crates/lumen-store/src/migrate_v26.rs`，读写在
+`record_capacity_change` / `last_capacity_change`，判定在 store 内部的 `capacity_followup`
+（**唯一一份**，页面不重算）。store 侧 5 条单测覆盖「记录与读取 / pending / worked /
+no-effect / 忽略从没撞过线的任务」，api 侧 2 条覆盖「没有记录时是 null」与「PATCH 之后
+跟着出现并给出 no-effect」，`scripts/smoke.sh` 用真进程把这四种情形各跑一遍。
+
+## 页面上的回访（0.110.0）
+
+名单说的是「**该动手**」，但人真正想知道的是「上次动手**到底有没有用**」。0.109.0 之后，透视卡在
+名单与全局建议之间多了一块 `div[data-insights-capacity]`，读 `ScheduleInsights.capacity`
+（`CapacityFollowup`）：
+
+```
+changedAt: string; field: string; fromValue: number | null; toValue: number;
+runs: number; stillMaxSteps: number; verdict: 'pending' | 'worked' | 'no-effect'
+```
+
+**判定口径只有一份，在后端**：只看「变更前撞过步数上限」的那批任务在变更之后的轮次——
+`runs === 0` ⇒ `pending`；`stillMaxSteps === 0` ⇒ `worked`；其余 ⇒ `no-effect`。
+界面不重算：多一份实现就多一种吵法，页面只负责把三个数说成人话。
+
+### 三态文案
+
+| `data-capacity-verdict` | 判定句 | 小字（`8 步 → 12 步 · MM-DD HH:mm`） | 追加 |
+| --- | --- | --- | --- |
+| `pending` | 改完还没跑过：等这几条任务下一轮再说 | 同左 | 无（`p[data-capacity-advice]` 不渲染） |
+| `worked` | 提高上限之后没再撞过（N 轮） | 同左 | 一句「这批任务的容量问题解决了」 |
+| `no-effect` | 提高上限之后仍然撞了 M 次（共 N 轮） | 同左 | `p[data-capacity-advice]`：问题多半不在步数：看这几条任务最近用掉那么多步在干什么——是不是工具调用没收敛 |
+
+三种形态都带 `title`（块与判定 `span` 都挂）写明口径：「判定口径：只看变更前撞过上限的那批任务，
+在变更之后又跑了多少轮」；小字的 `title` 是 `changedAt` 原始 ISO。
+
+### pending 是刚改完的正确状态
+
+真实后端在**保存设置的那一刻**就写一条变更记录（`runs = 0`），所以确认「把上限提到 12」之后卡片
+立刻变成 `pending`，这是对的——那一刻一条轮次都还没跑，说「没用」是编的，说「好了」也是编的。
+mock 同一套语义：`updateSettings` 里只要 `maxTurnSteps` 变了，就把演示记录改写成
+`{ runs: 0, stillMaxSteps: 0, fromValue: 旧值, toValue: 新值, changedAt: now }`；
+演示默认落 `no-effect`（8 步提到 12 步之后，变更前撞过上限的那批任务又跑了 3 轮、其中 1 轮仍在撞）。
+这条记录**不落 localStorage**：刷新回到默认那条，`db.settings` 的持久化是另一件事。
+
+### 时间与窄屏
+
+小字恒为 `MM-DD HH:mm`（本地时区，手工拼接 `pad(getMonth()+1)`/`getDate()`/`getHours()`/`getMinutes()`，
+不吃 `toLocaleString` 的默认格式——那个随浏览器/系统 locale 变，同一份数据在不同机器上截的图都对不上）。
+
+≤720px：块内三段（判定 / 变更 / 建议）竖排、`white-space: normal` + `overflow-wrap: anywhere`，
+长句换行、整页不横向溢出。
+
+### e2e（`schedules` +7、`schedules-narrow` +2）
+
+`schedules`：块存在且夹在名单与建议之间、默认 `no-effect`、「仍然撞了 M 次（共 N 轮）」的数字
+= `stillMaxSteps`/`runs`（1/3）、`p[data-capacity-advice]` 含「工具调用没收敛」、`title` 含
+「只看变更前撞过上限」+ 小字 `8 步 → 12 步 · MM-DD HH:mm` 与 ISO `title`；确认「提到 12」之后
+判定变 `pending`、句子里有「还没跑过」、advice 撤掉、小字仍是 `8 步 → 12 步`。
+
+`schedules-narrow`：块在视口内且整页无横向溢出（逐段量 `p` 的 `scrollWidth` / `clientWidth`）、
+三段纵向排列且 `white-space: normal`。
+
+## 命令行：回访那一行（0.110.0）
+
+`lumen schedule insights` 在名单之后、结论之前多一行回访：
+
+```
+上次把步数上限从 8 步 改成 12 步（12-05 11:42 UTC）之后的回访：仍然撞了 1 次（共 3 轮）：问题多半不在步数，去看这几条任务的工具调用为什么没收敛
+```
+
+三种体：`pending` 写「还没跑过，等这几条任务下一轮再说」；`worked` 写「没再撞过上限（N 轮）」；`no-effect` 如上，直接给出下一步该看什么。时间只取 `MM-DD HH:mm`（UTC）——命令行里读这一行的人关心的是「是不是我上次调的那次」，完整时间戳留给 `--json`。

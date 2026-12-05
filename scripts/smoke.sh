@@ -3957,5 +3957,78 @@ for id in "$IN_ID_A" "$IN_ID_B" "$IN_ID_C"; do
 done
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$IN_SID"
 
+# ---- 0.110.0：改完步数上限，到底有没有用 ----
+# 上一段收尾把任务连同历史一起删了，所以这里 runs 表又是空的，可以断言精确数字。
+# 「没有变更记录 → capacity 为 null」只能放在最前：这个脚本只有一个实例，PATCH 一次
+# 之后就没有「从没改过」的状态可看了。
+say "步数上限的后续（GET /insights 的 capacity）"
+CAP_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"容量后续冒烟"}' | json 'd["id"]')
+CAP_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
+  -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$CAP_SID\",\"name\":\"冒烟·原本打满步数\",\"prompt\":\"把仓库里所有测试逐个读一遍\",\"everySecs\":3600}" \
+  | json 'd["id"]')
+check "$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/insights" | json 'd["capacity"] is None')" \
+  "True" "没改过容量 → capacity 为 null（不是 pending）"
+
+# 变更**之前**撞过一次上限：这条任务因此进入「原本撞线」的样本集合。
+python3 - "$DATA_DIR" "$CAP_ID" <<'CAPBEFORE'
+import datetime, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+at = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+conn.execute(
+    "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,"
+    "stop_reason,verdict,baseline_runs,baseline_ok) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    ("srun_smoke_cap_before", sys.argv[2], at, "failed", None, "超过 12 步", 12, "max_steps",
+     None, None, None),
+)
+conn.commit()
+CAPBEFORE
+check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' \
+  -d '{"maxTurnSteps":24}' | json 'd["maxTurnSteps"]')" \
+  "24" "PATCH /api/settings 把步数上限从 12 提到 24"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/insights" \
+  | json '"%s:%s:%s:%d" % (d["capacity"]["verdict"], d["capacity"]["field"], d["capacity"]["fromValue"], d["capacity"]["toValue"])')" \
+  "pending:maxTurnSteps:12:24" "改完还没跑过 → capacity.verdict == pending（不知道，不是没用）"
+check "$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/insights" | json 'd["capacity"]["runs"]')" \
+  "0" "pending 的 runs 是 0：变更之后还没有轮次"
+
+# 变更**之后**又撞了一次：调高了也没解决。
+python3 - "$DATA_DIR" "$CAP_ID" <<'CAPHIT'
+import datetime, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+at = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+conn.execute(
+    "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,"
+    "stop_reason,verdict,baseline_runs,baseline_ok) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    ("srun_smoke_cap_hit", sys.argv[2], at, "failed", None, "超过 24 步", 24, "max_steps",
+     None, None, None),
+)
+conn.commit()
+CAPHIT
+CAP_INSIGHT=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/insights")
+check "$(printf '%s' "$CAP_INSIGHT" | json '"%s:%d:%d" % (d["capacity"]["verdict"], d["capacity"]["runs"], d["capacity"]["stillMaxSteps"])')" \
+  "no-effect:1:1" "变更后又撞线 → no-effect；runs=1、stillMaxSteps=1"
+
+# 再造一条成功轮：`runs` 增加，`stillMaxSteps` 不动，结论仍是 no-effect
+# （一次没撞不能洗白上一次）。
+python3 - "$DATA_DIR" "$CAP_ID" <<'CAPOK'
+import datetime, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+at = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=3)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+conn.execute(
+    "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,"
+    "stop_reason,verdict,baseline_runs,baseline_ok) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    ("srun_smoke_cap_ok", sys.argv[2], at, "ok", "msg_smoke_cap_ok", None, 8, "text",
+     None, None, None),
+)
+conn.commit()
+CAPOK
+check "$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/insights" \
+  | json '"%s:%d:%d" % (d["capacity"]["verdict"], d["capacity"]["runs"], d["capacity"]["stillMaxSteps"])')" \
+  "no-effect:2:1" "多一轮成功 → runs 增加到 2，stillMaxSteps 仍是 1（结论不因此变好）"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$CAP_ID"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$CAP_SID"
+
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 
 [[ "$FAIL" -eq 0 ]]

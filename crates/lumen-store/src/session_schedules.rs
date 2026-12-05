@@ -26,7 +26,7 @@
 //! 这条前提由 write 侧的 `shift` 统一保证——**任何写 `next_run_at` 的路径都必须
 //! 经过它**，否则比较就不可靠了。
 
-use chrono::{Duration, SecondsFormat};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use lumen_core::ids;
 use lumen_core::{time, Error, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -158,6 +158,27 @@ pub const SCHEDULE_INSIGHTS_DAYS_MAX: i64 = 365;
 
 /// 不给 `days` 时看多少天（0.108.0）。和 `/api/skills/usage` 的默认窗口同一个量级。
 pub const SCHEDULE_INSIGHTS_DAYS_DEFAULT: i64 = 30;
+
+/// 容量变更记录里 `field` 目前唯一的取值（0.110.0）。
+///
+/// 用的是设置项的名字（`AppSettings.maxTurnSteps` 的驼峰写法），不是列名也不是
+/// 中文：这条值会被写进库、被文档引用、被测试断言，三处必须一模一样。
+pub const CAPACITY_FIELD_MAX_TURN_STEPS: &str = "maxTurnSteps";
+
+/// 改完容量以后：还没有任何一轮落在变更之后（0.110.0）。
+///
+/// 三态里的「不知道」，不是「没用」。改完上限立刻去看，本来就不该有数据——把
+/// 它算成 `no-effect` 会让每次刚改完的人都以为白改了。
+pub const CAPACITY_VERDICT_PENDING: &str = "pending";
+
+/// 改完容量以后，原本撞线的那批任务一轮都没再撞线（0.110.0）。
+pub const CAPACITY_VERDICT_WORKED: &str = "worked";
+
+/// 改完容量以后，原本撞线的那批任务仍然撞线（0.110.0）。
+///
+/// 有至少一轮、且其中仍有 `max_steps`。注意它只说「上限还不是瓶颈」这件事没被
+/// 证伪——不保证别的原因（提示词、工具）就没事。
+pub const CAPACITY_VERDICT_NO_EFFECT: &str = "no-effect";
 
 /// 停因 → 中文说法（0.108.0 从 api 侧挪进来）。
 ///
@@ -828,6 +849,55 @@ pub struct ScheduleInsights {
     pub targets: Vec<InsightTarget>,
     /// 全局结论，0–3 条；没命中任何规则时是一条「没有明显集中的停因」。
     pub advice: Vec<String>,
+    /// 「提高上限之后到底有没有用」（0.110.0）。
+    ///
+    /// `None` 表示**从来没有记录过容量变更**——不是「改了但看不出效果」。两者
+    /// 必须分开：前者是「还没动手」，后者是「动了没管用」，页面上的下一步完全
+    /// 不同。判定规则见 [`capacity_followup`]。
+    pub capacity: Option<CapacityFollowup>,
+}
+
+/// 一次容量改动的记录（0.110.0）。
+///
+/// 它不是设置的快照，而是**改动本身**：`from_value` 是改之前的值（首次显式设置
+/// 时可以是 `None`），`to_value` 是改之后的值，`at` 是这件事发生的时刻。`settings`
+/// 表只能回答「现在是几」，回答不了「什么时候、从几改成几」——历史不能被下一次
+/// 修改覆盖，所以它必须有自己的表（见 `crate::migrate_v26`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapacityChange {
+    /// `cchg_` + 32 位十六进制，与既有 id 同一套生成方式。
+    pub id: String,
+    /// 哪个容量被改了；当前只有 [`CAPACITY_FIELD_MAX_TURN_STEPS`]。
+    pub field: String,
+    /// 改之前的值。`None` = 当时库里还没有这个值（首次显式设置）。
+    pub from_value: Option<i64>,
+    pub to_value: i64,
+    /// 改动时刻（UTC，毫秒精度）。
+    pub at: DateTime<Utc>,
+}
+
+/// 「提高上限之后到底有没有用」的回执（0.110.0）。
+///
+/// 判定**只看变更前撞过线的那批任务**：改的是全局上限，但只有原本撞在
+/// `max_steps` 上的任务能验证这个假设。把从没撞过线的任务算进来，`worked` 会
+/// 被稀释成必然——它们本来就不会撞线，少数几轮自然是 `ok`，于是任何一次修改
+/// 都会「有效」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapacityFollowup {
+    /// 最近一次容量变更的时刻，也是「变更前 / 变更后」的分界线。
+    pub changed_at: DateTime<Utc>,
+    pub field: String,
+    pub from_value: Option<i64>,
+    pub to_value: i64,
+    /// 变更之后、那批曾撞线任务的轮数总数（不限窗口，见 [`capacity_followup`]）。
+    pub runs: i64,
+    /// 其中仍然 `stop_reason = 'max_steps'` 的轮数。
+    pub still_max_steps: i64,
+    /// [`CAPACITY_VERDICT_PENDING`] / [`CAPACITY_VERDICT_WORKED`] /
+    /// [`CAPACITY_VERDICT_NO_EFFECT`] 三值之一。
+    pub verdict: String,
 }
 
 /// 在定长 RFC3339 上加秒。写 `next_run_at` 的唯一入口。
@@ -2184,14 +2254,176 @@ impl Store {
                 for row in target_rows {
                     targets.push(row.map_err(db_err)?);
                 }
-                Ok((tasks, out, targets))
+                // 第三条：容量变更的后续（0.110.0）。它**不带窗口**，理由见
+                // [`capacity_followup`]。
+                let capacity = capacity_followup(conn)?;
+                Ok((tasks, out, targets, capacity))
             })
             .await?;
-        let (tasks, rows, target_rows) = rows;
+        let (tasks, rows, target_rows, capacity) = rows;
         let mut insights = aggregate_insights(days, &since, tasks, &rows);
         insights.targets = aggregate_insight_targets(&target_rows);
+        insights.capacity = capacity;
         Ok(insights)
     }
+
+    /// 记下一次容量改动（0.110.0）。
+    ///
+    /// 写入是**旁路**：调用方（`PATCH /api/settings`）在设置已经存盘之后才调它，
+    /// 失败只打日志，不让「设置保存失败」这种假故障冒出来。这条纪律写在调用侧，
+    /// 这里就只管写——一个「记不了就当没改」的写接口，最后会让设置和记录对不上，
+    /// 那比没有记录更难查。
+    ///
+    /// `id` 用 `ids::prefixed("cchg")`：与 `sched_` / `srun_` 同一套，`cchg_` + 32
+    /// 位十六进制。`at` 取当前时刻并落成定长毫秒 UTC 串——后续「这轮在改动之后吗」
+    /// 全靠字符串比较，格式必须与 `ran_at` 完全一致。
+    pub async fn record_capacity_change(
+        &self,
+        field: &str,
+        from_value: Option<i64>,
+        to_value: i64,
+    ) -> Result<CapacityChange> {
+        let field = field.trim().to_owned();
+        if field.is_empty() {
+            return Err(Error::bad_request("field 不能为空"));
+        }
+        let at_raw = time::now_iso();
+        let at = time::parse_iso(&at_raw)
+            .ok_or_else(|| Error::internal(format!("当前时间无法解析: {at_raw}")))?;
+        let change = CapacityChange {
+            id: ids::prefixed("cchg"),
+            field,
+            from_value,
+            to_value,
+            at,
+        };
+        let row = change.clone();
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO capacity_changes (id, field, from_value, to_value, at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![row.id, row.field, row.from_value, row.to_value, at_raw],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await?;
+        Ok(change)
+    }
+
+    /// 某个字段最近一次容量改动（0.110.0）。没有记录返回 `None`。
+    ///
+    /// 排序是 `at DESC, rowid DESC`：同一毫秒内两次改动（脚本连点、或者先降后
+    /// 升）靠插入顺序决出先后。**特意不用 `id DESC`**：id 是 UUID v4，同毫秒时
+    /// 按它排等于随机挑一条，测试会间歇性失败，判定则会退回上一次改动的
+    /// `to_value`。`rowid` 在普通表上单调递增，恰好就是「谁后写」这件事本身。
+    pub async fn last_capacity_change(&self, field: &str) -> Result<Option<CapacityChange>> {
+        let field = field.to_owned();
+        self.call(move |conn| last_capacity_change_conn(conn, &field))
+            .await
+    }
+}
+
+/// 读一条容量变更行，`None` 表示这个字段还没有任何记录。
+///
+/// 时间戳在行外解析：`Row::get` 的闭包只能吐 `rusqlite::Error`，而把「库里的
+/// 时间串坏了」表达成 SQL 类型错误会误导排查——它其实是数据问题，不是列类型问题。
+fn row_to_capacity_change(
+    row: &Row<'_>,
+) -> rusqlite::Result<(String, String, Option<i64>, i64, String)> {
+    Ok((
+        row.get("id")?,
+        row.get("field")?,
+        row.get("from_value")?,
+        row.get("to_value")?,
+        row.get("at")?,
+    ))
+}
+
+fn last_capacity_change_conn(conn: &Connection, field: &str) -> Result<Option<CapacityChange>> {
+    let raw = conn
+        .query_row(
+            "SELECT id, field, from_value, to_value, at FROM capacity_changes \
+             WHERE field = ?1 ORDER BY at DESC, rowid DESC LIMIT 1",
+            params![field],
+            row_to_capacity_change,
+        )
+        .optional()
+        .map_err(db_err)?;
+    let Some((id, field, from_value, to_value, at)) = raw else {
+        return Ok(None);
+    };
+    let at = time::parse_iso(&at)
+        .ok_or_else(|| Error::internal(format!("capacity_changes.at 无法解析: {at}")))?;
+    Ok(Some(CapacityChange {
+        id,
+        field,
+        from_value,
+        to_value,
+        at,
+    }))
+}
+
+/// 「提高上限之后到底有没有用」的判定（0.110.0）。
+///
+/// 三步：
+///
+/// 1. 取 [`CAPACITY_FIELD_MAX_TURN_STEPS`] 最近一次改动。没有记录 → `None`。
+/// 2. 找**变更前撞过线**的任务：`stop_reason = 'max_steps' AND ran_at < 变更时刻`。
+///    只有它们能验证这个假设——改的是全局上限，但没撞过线的任务本来就不会撞，
+///    算进来等于给「有效」塞进一批必然成功的样本。
+/// 3. 数这批任务在**变更之后**的轮次，以及其中仍然撞线的轮数。三态：
+///    `runs == 0` → [`CAPACITY_VERDICT_PENDING`]（还没有证据，不是「没用」）；
+///    `still_max_steps == 0` → [`CAPACITY_VERDICT_WORKED`]；否则
+///    [`CAPACITY_VERDICT_NO_EFFECT`]（一次没撞是运气，再一次撞线才证伪）。
+///
+/// **为什么不限时间窗**：透视的 `days` 是「最近这段时间卡在哪」的窗口，而这个
+/// 问题的主语是一次具体的改动。若把它夹进 30 天窗口，一次 40 天前的改动会突然
+/// 变成 `pending`（窗口里正好没有那批任务的轮次），读的人会以为记录丢了。窗口
+/// 内的口径已经由 `byStopReason` / `targets` 回答，这里不重复。
+///
+/// 时间比较用字符串：`at` 与 `ran_at` 都是定长毫秒 UTC（`…T…:…:….mmmZ`），字典序
+/// 即时间序，与 `next_run_at`、`since` 同一条前提。`<` / `>` 严格不等：恰好同一
+/// 毫秒的轮次既不算「变更前」也不算「变更后」，宁可少算一轮，也不把因果顺序搞反。
+fn capacity_followup(conn: &Connection) -> Result<Option<CapacityFollowup>> {
+    let Some(change) = last_capacity_change_conn(conn, CAPACITY_FIELD_MAX_TURN_STEPS)? else {
+        return Ok(None);
+    };
+    let changed_at = change.at.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let sql = "WITH hit_before AS (\
+                 SELECT DISTINCT schedule_id FROM session_schedule_runs \
+                 WHERE stop_reason = 'max_steps' AND ran_at < ?1\
+               ) \
+               SELECT COUNT(*) AS runs, \
+                      COALESCE(SUM(CASE WHEN r.stop_reason = 'max_steps' THEN 1 ELSE 0 END), 0) \
+                        AS still_max_steps \
+               FROM session_schedule_runs r \
+               JOIN hit_before h ON h.schedule_id = r.schedule_id \
+               WHERE r.ran_at > ?1";
+    let (runs, still_max_steps) = conn
+        .query_row(sql, params![changed_at], |row| {
+            Ok((
+                row.get::<_, i64>("runs")?,
+                row.get::<_, i64>("still_max_steps")?,
+            ))
+        })
+        .map_err(db_err)?;
+    let verdict = if runs == 0 {
+        CAPACITY_VERDICT_PENDING
+    } else if still_max_steps == 0 {
+        CAPACITY_VERDICT_WORKED
+    } else {
+        CAPACITY_VERDICT_NO_EFFECT
+    };
+    Ok(Some(CapacityFollowup {
+        changed_at: change.at,
+        field: change.field,
+        from_value: change.from_value,
+        to_value: change.to_value,
+        runs,
+        still_max_steps,
+        verdict: verdict.to_owned(),
+    }))
 }
 
 /// 趋势判读的纯函数部分（0.105.0 起，0.106.0 多一条 advice 规则）。
@@ -2339,6 +2571,9 @@ pub fn aggregate_insights(
         // 塞个占位，调用方（`schedule_insights`）一定会覆盖它。
         targets: Vec::new(),
         advice,
+        // 与 `targets` 同理：容量后续要读表（`capacity_changes`），不是这份聚合
+        // 行能算出来的，由 `schedule_insights` 覆盖。
+        capacity: None,
     }
 }
 

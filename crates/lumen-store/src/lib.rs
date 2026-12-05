@@ -25,6 +25,7 @@ mod migrate_v22;
 mod migrate_v23;
 mod migrate_v24;
 mod migrate_v25;
+mod migrate_v26;
 mod migrate_v3;
 mod migrate_v4;
 mod migrate_v5;
@@ -94,17 +95,19 @@ pub use presets::{
 };
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use session_schedules::{
-    aggregate_insight_targets, aggregate_insights, stop_reason_label, EmptyStreak, InsightTarget,
-    InsightTargetRow, NewScheduleRun, NewSessionSchedule, RecoveryAttempt, RecoveryTrend,
-    RunVerdict, ScheduleInsights, SchedulePrompt, ScheduleRun, ScheduleRunOutcome, SessionSchedule,
-    SessionSchedulePatch, StopReasonBucket, ADVICE_INSIGHTS_NONE, ADVICE_REGRESSING, ADVICE_STUCK,
-    EMPTY_STREAK_MIN_RUNS, EMPTY_STREAK_WINDOW, INSIGHT_TARGET_MAX, INSIGHT_TARGET_MIN_RUNS,
-    RECOVERY_ATTEMPTS_DEFAULT, RECOVERY_ATTEMPTS_LIMIT_MAX, RECOVERY_TREND_WINDOW,
-    SCHEDULE_DUE_LIMIT_MAX, SCHEDULE_EVERY_SECS_MAX, SCHEDULE_EVERY_SECS_MIN,
-    SCHEDULE_FAILING_LIMIT_MAX, SCHEDULE_INSIGHTS_DAYS_DEFAULT, SCHEDULE_INSIGHTS_DAYS_MAX,
-    SCHEDULE_INSIGHTS_DAYS_MIN, SCHEDULE_NAME_MAX_CHARS, SCHEDULE_PROMPTS_LIMIT_MAX,
-    SCHEDULE_PROMPTS_PER_TASK, SCHEDULE_PROMPT_MAX_CHARS, SCHEDULE_RUNS_LIMIT_MAX,
-    SCHEDULE_RUNS_PER_TASK, STOP_REASON_UNRECORDED_LABEL,
+    aggregate_insight_targets, aggregate_insights, stop_reason_label, CapacityChange,
+    CapacityFollowup, EmptyStreak, InsightTarget, InsightTargetRow, NewScheduleRun,
+    NewSessionSchedule, RecoveryAttempt, RecoveryTrend, RunVerdict, ScheduleInsights,
+    SchedulePrompt, ScheduleRun, ScheduleRunOutcome, SessionSchedule, SessionSchedulePatch,
+    StopReasonBucket, ADVICE_INSIGHTS_NONE, ADVICE_REGRESSING, ADVICE_STUCK,
+    CAPACITY_FIELD_MAX_TURN_STEPS, CAPACITY_VERDICT_NO_EFFECT, CAPACITY_VERDICT_PENDING,
+    CAPACITY_VERDICT_WORKED, EMPTY_STREAK_MIN_RUNS, EMPTY_STREAK_WINDOW, INSIGHT_TARGET_MAX,
+    INSIGHT_TARGET_MIN_RUNS, RECOVERY_ATTEMPTS_DEFAULT, RECOVERY_ATTEMPTS_LIMIT_MAX,
+    RECOVERY_TREND_WINDOW, SCHEDULE_DUE_LIMIT_MAX, SCHEDULE_EVERY_SECS_MAX,
+    SCHEDULE_EVERY_SECS_MIN, SCHEDULE_FAILING_LIMIT_MAX, SCHEDULE_INSIGHTS_DAYS_DEFAULT,
+    SCHEDULE_INSIGHTS_DAYS_MAX, SCHEDULE_INSIGHTS_DAYS_MIN, SCHEDULE_NAME_MAX_CHARS,
+    SCHEDULE_PROMPTS_LIMIT_MAX, SCHEDULE_PROMPTS_PER_TASK, SCHEDULE_PROMPT_MAX_CHARS,
+    SCHEDULE_RUNS_LIMIT_MAX, SCHEDULE_RUNS_PER_TASK, STOP_REASON_UNRECORDED_LABEL,
 };
 pub use sessions::{auto_title, SessionFilter, SessionRefs};
 pub use skill_index::{shared_index, tokenize, IndexStats, SearchOutcome, SkillIndex, SkillMatch};

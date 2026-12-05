@@ -1209,4 +1209,65 @@ async fn openapi_documents_schedule_insights() {
             .is_some_and(|values| values.contains(&Value::Null)),
         "enum 里没有 null 的话，NULL 桶在生成的类型里就没有位置"
     );
+
+    // 0.110.0：`capacity` —— 键必填、值可为 null、verdict 是三值枚举。
+    //
+    // 「必填 + 可为 null」是这一版最关键的一点：没有变更记录时**键要在**、值是
+    // null。生成器若把它当可选字段，前端就分不清「没记录」与「旧服务端」。
+    assert!(
+        insights["required"].as_array().is_some_and(|fields| fields
+            .iter()
+            .any(|field| field.as_str() == Some("capacity"))),
+        "capacity 必须在 required 里：{insights}"
+    );
+    let capacity = &insights["properties"]["capacity"];
+    assert!(
+        capacity["type"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|kind| kind == "null")),
+        "capacity 必须声明 null：{capacity}"
+    );
+    for field in [
+        "changedAt",
+        "field",
+        "fromValue",
+        "toValue",
+        "runs",
+        "stillMaxSteps",
+        "verdict",
+    ] {
+        assert!(
+            capacity["properties"][field].is_object(),
+            "capacity 缺字段 {field}：{capacity}"
+        );
+        assert!(
+            capacity["required"].as_array().is_some_and(|fields| fields
+                .iter()
+                .any(|required| required.as_str() == Some(field))),
+            "capacity.{field} 必须必填：{capacity}"
+        );
+    }
+    let verdict_enum: Vec<&str> = capacity["properties"]["verdict"]["enum"]
+        .as_array()
+        .expect("verdict 必须有 enum")
+        .iter()
+        .map(|value| value.as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        verdict_enum,
+        vec!["pending", "worked", "no-effect"],
+        "三态缺一不可（顺序即文档顺序）：{verdict_enum:?}"
+    );
+    // 独立组件：前端生成器按名字引用它，缺了就拿到空对象。
+    let followup = &schemas["CapacityFollowup"];
+    assert_eq!(
+        followup["properties"]["verdict"]["enum"], capacity["properties"]["verdict"]["enum"],
+        "组件与内联 schema 的枚举必须一致：{followup}"
+    );
+    assert!(
+        followup["properties"]["fromValue"]["type"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|kind| kind == "null")),
+        "fromValue 可为 null（首次设置没有旧值）：{followup}"
+    );
 }

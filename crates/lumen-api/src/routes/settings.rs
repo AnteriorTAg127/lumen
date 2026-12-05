@@ -8,6 +8,7 @@ use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use lumen_core::models::{AppSettings, AutoUpgrade};
+use lumen_store::CAPACITY_FIELD_MAX_TURN_STEPS;
 use serde_json::Value;
 
 use crate::error::{ApiError, ApiResult, IntoApi};
@@ -126,6 +127,33 @@ async fn patch_settings(
     next.plugins.auto_upgrade.channel = next.plugins.auto_upgrade.normalized_channel().to_string();
 
     state.store.save_app_settings(next.clone()).await.api()?;
+    // 容量改动记进 `capacity_changes`（0.110.0），让「提高上限之后到底有没有用」
+    // 之后能被回答。三条纪律：
+    //
+    // 1. **写在存盘之后**：先记后存的话，存盘失败会留下一条「从 12 改到 20」而库
+    //    里其实还是 12 的记录，之后的判定全错；万一记录失败，最坏也只是少一次
+    //    证据，不会多一条假的。
+    // 2. **失败只告警**：记录是旁路。让它把设置保存拖失败，用户看到的是「改不了
+    //    上限」——一个假故障，比缺一条记录糟得多。
+    // 3. **只在真的变了才记**：PATCH 是深合并，界面上每次保存都会带着 `maxTurnSteps`
+    //    一起提交，值没变的那种提交不该制造「改动」。
+    if next.max_turn_steps != current.max_turn_steps {
+        let from = i64::from(current.max_turn_steps);
+        let to = i64::from(next.max_turn_steps);
+        if let Err(err) = state
+            .store
+            .record_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS, Some(from), to)
+            .await
+        {
+            tracing::warn!(
+                field = CAPACITY_FIELD_MAX_TURN_STEPS,
+                from,
+                to,
+                %err,
+                "容量改动没能记下来（设置已保存，仅缺一条证据）"
+            );
+        }
+    }
     // 代理是全局出网设置，存完立刻生效（不必重启服务）。
     lumen_llm::net::configure(&next.network);
     Ok(Json(next))

@@ -2026,7 +2026,7 @@ CLI 等价：`lumen plugin page list <id>` / `lumen plugin page export <id> <nam
 | `network` | object | 否 | 跟随环境变量 | 出网代理：`{proxy,noProxy,connectTimeoutSecs}`。`proxy` 留空跟随环境变量、`direct`/`none` 强制直连、其余必须是 `http(s)://` 或 `socks5(h)://`；地址非法返回 400。保存后立即重建客户端，无需重启 |
 | `timeAwareness` / `showReasoning` | boolean | 否 | true | 时间感知与展示推理 |
 | `timezone` | string | 否 | `Asia/Shanghai` | 时区 |
-| `maxTurnSteps` | 无符号整数 | 否 | 12 | 回合步数设置 |
+| `maxTurnSteps` | 无符号整数 | 否 | 12 | 回合步数设置。**值真的变了**时，服务端会额外往 `capacity_changes` 记一行（字段名、旧值、新值、时刻），供 `/api/session-schedules/insights` 的 `capacity` 回答「调高之后到底有没有用」；值没变的 PATCH 不记账。记账是**旁路**：写失败只打一条 `warn`，设置照常保存成功——缺一条证据不该让人以为设置没生效 |
 | `workspaceRoot` | string / null | 否 | null | 工作区根设置 |
 | `theme` / `language` | string | 否 | `dark` / `zh-CN` | 外观与语言 |
 | `telemetry` | boolean | 否 | false | 遥测设置 |
@@ -4318,7 +4318,7 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 | `GET /api/session-schedules/{id}/runs` | 最近 N 轮运行历史（0.99.0）；0.104.0 起每项还带 `verdict` / `baselineRuns` / `baselineOk`（恢复后第一次对比的结论与它的基线） | `?limit=1..200`（缺省 20） | `{count, items: ScheduleRun[]}` | 400 `bad_request`：`limit` 不是 1–200 的整数（`limit 必须是 1–200 的整数`）；404 `not_found` |
 | `GET /api/session-schedules/{id}/rescue` | **抢救建议**（0.103.0）：为什么被暂停、下一步改什么、草稿提示词。**只读**，不改任务、不恢复。0.105.0 起多带 `previousPrompts`（被替换掉的旧提示词，最新在前、最多 5 条、不含当前这一版） | — | `{schedule, pausedReason, runs, diagnosis, suggestions, draftPrompt, alreadyHasClause, previousPrompts}` | 404 `not_found`（未知 id） |
 | `GET /api/session-schedules/{id}/attempts` | **恢复尝试时间线**（0.105.0）：只含带 `verdict` 的行（= 每次恢复后的第一轮）+ 一句纯算出来的趋势建议。0.106.0 起每项带 `promptIndex`（这次恢复用的是第几版提示词），并固定附带 `versions[]`（每一版提示词的战绩）。**只读** | `?limit=1..50`（缺省 10，只截 `items`） | `{items: RecoveryAttempt[], trend: RecoveryTrend, versions: PromptVersion[]}` | 400 `bad_request`：`limit` 不是 1–50 的整数（`limit 必须是 1–50 的整数`）；404 `not_found` |
-| `GET /api/session-schedules/insights` | **跨任务停因透视**（0.108.0）：按 `stopReason` 把所有任务在窗口内的轮次归堆，回答「另外几条任务是不是也卡在同一个地方」。**只读**，没有 `limit` | `?days=1..365`（缺省 30） | `{days, since, runs, tasks, byStopReason: StopReasonBucket[], targets: InsightTarget[], advice: string[]}` | 400 `bad_request`：`days` 不是 1–365 的整数（`days 必须是 1–365 的整数`）；**没有 404**（这条路径没有 `id`） |
+| `GET /api/session-schedules/insights` | **跨任务停因透视**（0.108.0）：按 `stopReason` 把所有任务在窗口内的轮次归堆，回答「另外几条任务是不是也卡在同一个地方」。**只读**，没有 `limit` | `?days=1..365`（缺省 30） | `{days, since, runs, tasks, byStopReason: StopReasonBucket[], targets: InsightTarget[], advice: string[], capacity: CapacityFollowup | null}` | 400 `bad_request`：`days` 不是 1–365 的整数（`days 必须是 1–365 的整数`）；**没有 404**（这条路径没有 `id`） |
 
 `Schedule`（`SchedulePatch` 是同一形状去掉 `id` / `sessionId` / 时间戳，全部可选）：
 
@@ -4988,7 +4988,16 @@ Authorization: Bearer <token>
     "「撞到步数上限」这类停因恢复后更容易变差：先停手，别在提示词上继续加字",
     "近一半的轮次撞在步数上限：这是容量问题，不是措辞问题",
     "空产出居多：提示词里缺「没有新内容就只回一句」的收敛条件"
-  ]
+  ],
+  "capacity": {
+    "changedAt": "2026-12-05T02:10:41.318Z",
+    "field": "maxTurnSteps",
+    "fromValue": 12,
+    "toValue": 20,
+    "runs": 5,
+    "stillMaxSteps": 0,
+    "verdict": "worked"
+  }
 }
 ```
 
@@ -5001,6 +5010,7 @@ Authorization: Bearer <token>
 | `byStopReason` | 数组 | 按 `runs` 降序、`reason` 升序；**`reason: null` 的桶一定在**（见下） |
 | `targets` | `InsightTarget[]` | **0.109.0**：该动手的具体任务。只针对 `max_steps`、只含启用中的任务，按该停因轮数降序、名字升序，最多 5 条；**空数组是正常结果**（见下） |
 | `advice` | `string[]` | 全局结论，0–3 条；没命中任何规则时是一条「没有明显集中的停因：继续按单条任务的时间线看」 |
+| `capacity` | `CapacityFollowup` / null | **0.110.0**：「提高步数上限之后到底有没有用」。`null` = **从未记录过容量变更**（还没动手），与「改了没管用」是两件事（见下） |
 
 **`targets`：把百分比落回到具体任务（0.109.0）**。`byStopReason` 只说「撞到步数上限占
 41%」，读的人没法动手；`targets` 回答「是哪几条」。每项：
@@ -5023,6 +5033,43 @@ Authorization: Bearer <token>
 4. 按该停因轮数**降序**、名字**升序**，最多 **5** 条（`INSIGHT_TARGET_MAX`）。
 
 `targets: []` 是正常结果——没有集中的容量问题，不是错误，也不是「统计失败」。
+
+**`capacity`：改完到底有没有用（0.110.0）**。`targets` 只说了「该调 `maxTurnSteps`」，
+调完就没有下文了——用户改完 12 → 20，第二天仍不知道这步是不是白做的。`capacity` 回答这个
+后续问题。每项：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `changedAt` | string | 最近一次容量变更的 UTC 时刻（RFC3339 毫秒），也是「变更前 / 变更后」的分界线 |
+| `field` | string | 被改的容量字段；目前只有 `maxTurnSteps` |
+| `fromValue` | 整数 / null | 改之前的值；`null` = 当时库里还没有这个值（首次显式设置） |
+| `toValue` | 整数 | 改之后的值 |
+| `runs` | 整数 | 变更之后、**变更前曾撞过 `max_steps` 的那批任务**的轮数总数 |
+| `stillMaxSteps` | 整数 | 上述轮次里仍以 `max_steps` 结束的条数 |
+| `verdict` | string | `pending` / `worked` / `no-effect` 三值之一（见下） |
+
+`verdict` 三态，判定规则写死在这里（实现是 store 的 `capacity_followup`）：
+
+| 值 | 条件 | 读法 |
+| --- | --- | --- |
+| `pending` | `runs == 0` | 变更之后这批任务还没跑过。**是「不知道」，不是「没用」**——刚改完就来看，本来就不该有数据 |
+| `worked` | `runs > 0` 且 `stillMaxSteps == 0` | 原本撞线的那批任务一轮都没再撞线 |
+| `no-effect` | `runs > 0` 且 `stillMaxSteps > 0` | 仍然撞线；至少一轮 `max_steps` 就足以说明上限还不是瓶颈 |
+
+**为什么只数「变更前撞过线」的任务**：改的是全局上限，但只有原本撞在 `max_steps` 上的任务
+能验证这个假设。把从没撞过线的任务算进来，`worked` 会被稀释成必然——它们本来就不会撞，几
+轮 `ok` 是白送的，于是任何一次修改都会「有效」。取这批任务用的是
+`stop_reason = 'max_steps' AND ran_at < changedAt`，只数它们在 `ran_at > changedAt` 的轮次。
+
+**`capacity` 不受 `days` 约束**：`days` 是「最近这段时间卡在哪」的窗口，而这里的主语是
+**一次具体的改动**。夹进 30 天窗口的话，一次 40 天前的改动会突然变成 `pending`（窗口里
+正好没有那批任务的轮次），读的人会以为记录丢了。
+
+**记录从哪来**：`PATCH /api/settings` 里 `maxTurnSteps` 的**值真的变了**才写一行
+`capacity_changes`（相当于 `(field, fromValue, toValue, at)`）；值没变的 PATCH 不写。
+写失败只打 `warn`，设置照常保存——记录是旁路。**为什么单独一张表而不是塞进 settings**：
+`settings` 存的是「现在是什么」，一次覆盖就把「原来是 12」抹掉了；而被问的是「什么时候、
+从几改成几」，历史不能被下一次修改覆盖（第二次调高会盖掉第一次的证据）。
 
 **时间窗**：`ran_at >= since` 的 UTC 当天零点起算，含当天，口径与 `/api/skills/usage` 一致
 （往前 `days - 1` 天那天起）。SQL 里比的是 `YYYY-MM-DD` 这个**日期前缀**而不是

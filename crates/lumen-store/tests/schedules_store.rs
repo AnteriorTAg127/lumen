@@ -7,14 +7,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use lumen_core::models::Session;
 use lumen_core::time;
 use lumen_core::Error;
 use lumen_store::{
     aggregate_insight_targets, aggregate_insights, NewScheduleRun, NewSessionSchedule, RunVerdict,
-    ScheduleRunOutcome, SessionSchedulePatch, Store, EMPTY_STREAK_WINDOW, INSIGHT_TARGET_MAX,
-    SCHEDULE_RUNS_PER_TASK,
+    ScheduleRunOutcome, SessionSchedulePatch, Store, CAPACITY_FIELD_MAX_TURN_STEPS,
+    CAPACITY_VERDICT_NO_EFFECT, CAPACITY_VERDICT_PENDING, CAPACITY_VERDICT_WORKED,
+    EMPTY_STREAK_WINDOW, INSIGHT_TARGET_MAX, SCHEDULE_RUNS_PER_TASK,
 };
 
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
@@ -3193,5 +3194,328 @@ fn insight_targets_sorted_and_truncated() {
         names,
         vec!["A·5 轮", "C·4 轮", "D·3 轮", "B·2 轮", "B·2 轮"],
         "同轮数按名字升序、同名再按 id 升序（s_2 在 s_5 前）：{names:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 0.110.0：容量改动记录与「提高上限之后到底有没有用」
+// ---------------------------------------------------------------------------
+
+/// 定长毫秒 UTC，与库里 `at` / `ran_at` 的写法完全一致（字符串比较的前提）。
+fn iso(when: DateTime<Utc>) -> String {
+    when.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// 在 `ran_at` 记一轮，简化 `record_session_schedule_run` 的十个参数。
+/// （名字带 `capacity` 前缀：本文件里已有一个造轮次的 `seed_run`。）
+async fn seed_capacity_run(
+    store: &Store,
+    schedule_id: &str,
+    ran_at: &str,
+    outcome: ScheduleRunOutcome,
+    stop_reason: Option<&str>,
+) {
+    store
+        .record_session_schedule_run(
+            schedule_id,
+            ran_at,
+            outcome,
+            None,
+            None,
+            12,
+            stop_reason,
+            None,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+}
+
+/// 记录与读取：id 形状、`from_value` 可空、同一毫秒取后写的那条、按 field 隔离。
+#[tokio::test]
+async fn record_and_read_last_capacity_change() {
+    let (_dir, store) = temp_db();
+    assert!(
+        store
+            .last_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS)
+            .await
+            .unwrap()
+            .is_none(),
+        "空库没有任何容量改动"
+    );
+    assert!(
+        store
+            .schedule_insights(30)
+            .await
+            .unwrap()
+            .capacity
+            .is_none(),
+        "没有变更记录 → capacity 为 None（不是 pending）"
+    );
+
+    let before = Utc::now();
+    let first = store
+        .record_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS, None, 14)
+        .await
+        .unwrap();
+    assert!(first.id.starts_with("cchg_"), "{}", first.id);
+    assert_eq!(
+        first.id.len(),
+        "cchg_".len() + 32,
+        "cchg_ + 32 位十六进制（与 sched_ / srun_ 同一套）：{}",
+        first.id
+    );
+    assert_eq!(first.field, CAPACITY_FIELD_MAX_TURN_STEPS);
+    assert_eq!(first.from_value, None, "首次显式设置没有旧值");
+    assert_eq!(first.to_value, 14);
+    assert!(
+        first.at >= before - chrono::Duration::seconds(1)
+            && first.at <= Utc::now() + chrono::Duration::seconds(1),
+        "at 应落在这次调用的时刻附近，实际 {}",
+        first.at
+    );
+
+    // 紧接着再改一次：很可能落在同一毫秒里，读回来必须是后写的那条（rowid 兜底）。
+    let second = store
+        .record_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS, Some(14), 20)
+        .await
+        .unwrap();
+    let last = store
+        .last_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS)
+        .await
+        .unwrap()
+        .expect("有记录");
+    assert_eq!(last, second, "同一毫秒内也要拿后写的那条");
+    assert_eq!(last.from_value, Some(14));
+    assert_eq!(last.to_value, 20);
+
+    // 别的字段互不干扰：`field` 是读侧唯一的筛选条件。
+    let other = store
+        .record_capacity_change("maxTurnStepsV2", Some(1), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .last_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS)
+            .await
+            .unwrap()
+            .unwrap(),
+        second,
+        "别的字段的改动不该顶掉 maxTurnSteps 的最近一次"
+    );
+    assert_eq!(
+        store
+            .last_capacity_change("maxTurnStepsV2")
+            .await
+            .unwrap()
+            .unwrap(),
+        other
+    );
+}
+
+/// 变更之后那批任务还没跑过 → `pending`（不知道，不是「没用」）。
+#[tokio::test]
+async fn capacity_followup_pending_without_runs() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "容量后续").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "老是撞上限", 60))
+        .await
+        .unwrap();
+
+    let change = store
+        .record_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS, Some(12), 20)
+        .await
+        .unwrap();
+    // 变更**之前**撞过一次：这条任务因此进入「原本撞线」的集合。
+    seed_capacity_run(
+        &store,
+        &schedule.id,
+        &iso(change.at - chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+
+    let insights = store.schedule_insights(30).await.unwrap();
+    assert!(
+        insights.runs >= 1,
+        "那一轮在窗口里，因此全局轮数不为 0：{}",
+        insights.runs
+    );
+    let capacity = insights.capacity.expect("有变更记录就有 capacity");
+    assert_eq!(capacity.verdict, CAPACITY_VERDICT_PENDING);
+    assert_eq!(capacity.runs, 0, "变更之后还没有轮次");
+    assert_eq!(capacity.still_max_steps, 0);
+    assert_eq!(capacity.changed_at, change.at);
+    assert_eq!(capacity.field, CAPACITY_FIELD_MAX_TURN_STEPS);
+    assert_eq!(capacity.from_value, Some(12));
+    assert_eq!(capacity.to_value, 20);
+}
+
+/// 变更之后那批任务不再撞线 → `worked`。
+#[tokio::test]
+async fn capacity_followup_worked_when_no_more_max_steps() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "容量后续").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "提高上限后跑通了", 60))
+        .await
+        .unwrap();
+
+    let change = store
+        .record_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS, Some(12), 20)
+        .await
+        .unwrap();
+    seed_capacity_run(
+        &store,
+        &schedule.id,
+        &iso(change.at - chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    seed_capacity_run(
+        &store,
+        &schedule.id,
+        &iso(change.at + chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Ok,
+        Some("text"),
+    )
+    .await;
+
+    let capacity = store
+        .schedule_insights(30)
+        .await
+        .unwrap()
+        .capacity
+        .expect("有变更记录");
+    assert_eq!(capacity.runs, 1, "只数变更后的那一轮");
+    assert_eq!(capacity.still_max_steps, 0);
+    assert_eq!(
+        capacity.verdict, CAPACITY_VERDICT_WORKED,
+        "不再撞线就是有效"
+    );
+}
+
+/// 变更之后仍然撞线 → `no-effect`（至少一轮，不因为有一轮成功就洗白）。
+#[tokio::test]
+async fn capacity_followup_no_effect_when_still_hitting() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "容量后续").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "调高了还是撞", 60))
+        .await
+        .unwrap();
+
+    let change = store
+        .record_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS, Some(12), 20)
+        .await
+        .unwrap();
+    seed_capacity_run(
+        &store,
+        &schedule.id,
+        &iso(change.at - chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    // 一轮成功、一轮又撞线：`still_max_steps` 只要非 0 就不能算好。
+    seed_capacity_run(
+        &store,
+        &schedule.id,
+        &iso(change.at + chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Ok,
+        Some("text"),
+    )
+    .await;
+    seed_capacity_run(
+        &store,
+        &schedule.id,
+        &iso(change.at + chrono::Duration::seconds(120)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+
+    let capacity = store
+        .schedule_insights(30)
+        .await
+        .unwrap()
+        .capacity
+        .expect("有变更记录");
+    assert_eq!(capacity.runs, 2);
+    assert_eq!(capacity.still_max_steps, 1);
+    assert_eq!(capacity.verdict, CAPACITY_VERDICT_NO_EFFECT);
+}
+
+/// 只数「变更前曾经撞线」的任务：从没撞过线的那条，变更后撞了也不算。
+///
+/// 这是「不把 `worked` 稀释成必然」的正面验证：若把 B 也算进来，`still_max_steps`
+/// 会变成 2，结论从 `worked` 变成 `no-effect`——而 B 从来没撞过线，它的新一轮说明
+/// 不了这次改动有没有用。
+#[tokio::test]
+async fn capacity_ignores_tasks_that_never_hit_max_steps() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "容量后续").await;
+    let a = store
+        .create_session_schedule(new_schedule(&session, "A·原本撞线", 60))
+        .await
+        .unwrap();
+    let b = store
+        .create_session_schedule(new_schedule(&session, "B·从没撞线", 60))
+        .await
+        .unwrap();
+
+    let change = store
+        .record_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS, Some(12), 20)
+        .await
+        .unwrap();
+    let before = iso(change.at - chrono::Duration::seconds(60));
+    seed_capacity_run(
+        &store,
+        &a.id,
+        &before,
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    // B 在变更前只成功过。
+    seed_capacity_run(&store, &b.id, &before, ScheduleRunOutcome::Ok, Some("text")).await;
+
+    let after = iso(change.at + chrono::Duration::seconds(60));
+    seed_capacity_run(&store, &a.id, &after, ScheduleRunOutcome::Ok, Some("text")).await;
+    seed_capacity_run(
+        &store,
+        &b.id,
+        &after,
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    seed_capacity_run(
+        &store,
+        &b.id,
+        &iso(change.at + chrono::Duration::seconds(120)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+
+    let capacity = store
+        .schedule_insights(30)
+        .await
+        .unwrap()
+        .capacity
+        .expect("有变更记录");
+    assert_eq!(capacity.runs, 1, "只数 A（变更前撞过线）的轮次");
+    assert_eq!(
+        capacity.still_max_steps, 0,
+        "B 的那两轮 max_steps 不属于这个问题的样本"
+    );
+    assert_eq!(
+        capacity.verdict, CAPACITY_VERDICT_WORKED,
+        "A 不再撞线 → worked；把 B 算进来才会被稀释成 no-effect"
     );
 }
