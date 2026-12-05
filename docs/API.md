@@ -4980,9 +4980,9 @@ Authorization: Bearer <token>
   ],
   "targets": [
     { "scheduleId": "ss_7f3a", "name": "每日构建摘要", "runs": 8, "failed": 5, "empty": 3,
-      "lastLabel": "撞到步数上限", "enabled": true },
+      "lastLabel": "撞到步数上限", "enabled": true, "lastMessageId": "msg_9c1e04" },
     { "scheduleId": "ss_91c2", "name": "依赖升级巡检", "runs": 4, "failed": 4, "empty": 0,
-      "lastLabel": "撞到步数上限", "enabled": true }
+      "lastLabel": "撞到步数上限", "enabled": true, "lastMessageId": "msg_7ab205" }
   ],
   "advice": [
     "「撞到步数上限」这类停因恢复后更容易变差：先停手，别在提示词上继续加字",
@@ -4992,11 +4992,13 @@ Authorization: Bearer <token>
   "capacity": {
     "changedAt": "2026-12-05T02:10:41.318Z",
     "field": "maxTurnSteps",
-    "fromValue": 12,
-    "toValue": 20,
+    "fromValue": 20,
+    "toValue": 30,
     "runs": 5,
-    "stillMaxSteps": 0,
-    "verdict": "worked"
+    "stillMaxSteps": 3,
+    "verdict": "no-effect",
+    "noEffectStreak": 2,
+    "advice": "连续两次调高上限都没用（12 → 20，再 20 → 30）：步数不是瓶颈，去看这几条任务的工具调用为什么没收敛"
   }
 }
 ```
@@ -5023,6 +5025,7 @@ Authorization: Bearer <token>
 | `failed` / `empty` | 整数 | 其中 `outcome = failed` / `empty` 的轮数 |
 | `lastLabel` | string | 该停因最后一次出现时的中文标签；当前恒为「撞到步数上限」 |
 | `enabled` | boolean | 是否仍启用（名单只含 `true`，字段保留供前端直接渲染） |
+| `lastMessageId` | string / null | **0.111.0**：窗口内**最近一轮** `max_steps` 的 `message_id`。界面靠它给出「去看那一轮」的入口；`null` = 那几轮都没记 id（旧数据），不是「没有轮次」 |
 
 选择规则（实现见 `aggregate_insight_targets`，也是文档里写死的契约）：
 
@@ -5047,6 +5050,8 @@ Authorization: Bearer <token>
 | `runs` | 整数 | 变更之后、**变更前曾撞过 `max_steps` 的那批任务**的轮数总数 |
 | `stillMaxSteps` | 整数 | 上述轮次里仍以 `max_steps` 结束的条数 |
 | `verdict` | string | `pending` / `worked` / `no-effect` 三值之一（见下） |
+| `noEffectStreak` | 整数 | **0.111.0**：从最近一次往旧数，连续几次容量改动的结论是 `no-effect`。中间夹一次 `worked` 或 `pending` 就断（见下） |
+| `advice` | string / null | **0.111.0**：只在 `noEffectStreak >= 2` 时有值；否则是 `null` 而不是空串（「还没到这个份上」与「有话说但内容为空」是两件事） |
 
 `verdict` 三态，判定规则写死在这里（实现是 store 的 `capacity_followup`）：
 
@@ -5060,6 +5065,37 @@ Authorization: Bearer <token>
 能验证这个假设。把从没撞过线的任务算进来，`worked` 会被稀释成必然——它们本来就不会撞，几
 轮 `ok` 是白送的，于是任何一次修改都会「有效」。取这批任务用的是
 `stop_reason = 'max_steps' AND ran_at < changedAt`，只数它们在 `ran_at > changedAt` 的轮次。
+
+**回访窗口的上界是「下一次改动」（0.111.0）**。上面这套判定不只给最近一次改动算，还要给
+历史每一次改动算（`noEffectStreak` 就是这么数出来的）。历史改动 `c_i` 的窗口是
+`[c_i.at, c_{i+1}.at)`，只有最新那次才以 `now` 收口：
+
+- **上界取 `now` 会把「第一次没用」误判成「用了之后有效」**。假设 12 → 20 白改了，
+  一天后又改成 20 → 30 才有用；如果两次都用 `now` 收口，第一次的窗口会把第二次之后的
+  那些「不再撞线」的轮次也算进去，于是 `c_1` 从 `no-effect` 变成 `worked`。连续两次都没用
+  这件事就永远显示不出来——每次后面的成功都会倒回去给前一次平反。
+- 窗口被下一次改动截断之后，每次改动只为自己那段区间负责，读数才和「当时那步是不是白做
+  的」对得上。
+- 顺带把未来时间戳挡在外面：`ran_at` 落在 `now` 之后的行（时钟偏了、脚本写错了）不属于
+  任何窗口，不会被当成证据。
+
+**`noEffectStreak` 与 `advice`（0.111.0）**。`verdict` 只说「最近这次有没有用」，但真的
+该问的是「是不是已经连着白改好几次了」。规则：
+
+- 从最近一次改动往旧数，**窗口内结论是 `no-effect` 就 +1**，遇到 `worked` 或 `pending`
+  立即停。`pending` 也断：没跑过既不能证明有用，也不能证明没用，把它续成「又失败了一次」
+  等于无中生有。
+- 最多回看最近 **20** 次容量改动（`CAPACITY_STREAK_SCAN`）。每条改动一次聚合查询，上限
+  20 次，开销与任务数无关——不按任务展开，所以 `insights` 里那 N 条任务不会乘进来。
+- `advice` 只在 `noEffectStreak >= 2` 时出现，文案里带**那两次**改动的 `N → M`
+  （`连续两次调高上限都没用（12 → 20，再 20 → 30）：步数不是瓶颈，去看这几条任务的工具
+  调用为什么没收敛`）。带数字是为了能复核：只写结论，读的人不知道该回退哪一次。
+- 一次 `no-effect` 说明不了什么（临时加了个大任务、碰上长文件都会撞线），所以 `streak = 1`
+  时 `advice` 是 `null`。
+
+**历史与当前共用一套判定**：三态规则只实现一次（store 的私有 `capacity_verdict`），
+`capacity_followup`（最近一次）与 streak（每一次）都调它。两份规则一定会漂，漂了就会出现
+「`verdict` 说 `worked`、`noEffectStreak` 却把同一次也算成 `no-effect`」这种自相矛盾的回执。
 
 **`capacity` 不受 `days` 约束**：`days` 是「最近这段时间卡在哪」的窗口，而这里的主语是
 **一次具体的改动**。夹进 30 天窗口的话，一次 40 天前的改动会突然变成 `pending`（窗口里

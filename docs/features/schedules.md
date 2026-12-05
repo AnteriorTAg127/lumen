@@ -1995,9 +1995,10 @@ CREATE TABLE IF NOT EXISTS capacity_changes (
 
 实现与测试：表在 `crates/lumen-store/src/migrate_v26.rs`，读写在
 `record_capacity_change` / `last_capacity_change`，判定在 store 内部的 `capacity_followup`
-（**唯一一份**，页面不重算）。store 侧 5 条单测覆盖「记录与读取 / pending / worked /
-no-effect / 忽略从没撞过线的任务」，api 侧 2 条覆盖「没有记录时是 null」与「PATCH 之后
-跟着出现并给出 no-effect」，`scripts/smoke.sh` 用真进程把这四种情形各跑一遍。
+（**唯一一份**，页面不重算）。0.110.0 时 store 侧 5 条单测覆盖「记录与读取 / pending /
+worked / no-effect / 忽略从没撞过线的任务」，api 侧 2 条覆盖「没有记录时是 null」与
+「PATCH 之后跟着出现并给出 no-effect」，`scripts/smoke.sh` 用真进程把这四种情形各跑一遍。
+0.111.0 又给连续计数加了 6 条 store 单测、2 条 api 用例、3 项冒烟（见后面那两节）。
 
 ## 页面上的回访（0.110.0）
 
@@ -2061,3 +2062,147 @@ mock 同一套语义：`updateSettings` 里只要 `maxTurnSteps` 变了，就把
 ```
 
 三种体：`pending` 写「还没跑过，等这几条任务下一轮再说」；`worked` 写「没再撞过上限（N 轮）」；`no-effect` 如上，直接给出下一步该看什么。时间只取 `MM-DD HH:mm`（UTC）——命令行里读这一行的人关心的是「是不是我上次调的那次」，完整时间戳留给 `--json`。
+
+## 连续两次没用之后（0.111.0）
+
+0.110.0 的回访只说「最近这次有没有用」。可人手上还有个「再提一档」的按钮：提一次没用，
+再提一次，还是撞。这一步开始承认**步数不是瓶颈**——但只有当它是「连续」白改时才算数。
+
+### streak 怎么数
+
+`CapacityFollowup.noEffectStreak` 从**最近一次**改动往旧数：每条改动在自己的窗口里判一次
+三态，结论是 `no-effect` 就 +1，遇到 `worked` 或 `pending` 立刻停。
+
+为什么 `pending` 也断：没跑过既不能证明有用，也不能证明没用。把它续成「又失败了一次」是
+无中生有，会把一次刚改完、还没跑的状态直接推成「两次白改」。
+
+回看上限是最近 20 次改动（`CAPACITY_STREAK_SCAN`）。每条改动一次聚合查询，最多 20 次，
+**与任务数无关**——不按任务展开，所以 `insights` 里那 N 条任务不会乘进来。`advice` 只在
+`noEffectStreak >= 2` 时给值，文案里带那两次改动的 `N → M`：
+
+```
+连续两次调高上限都没用（12 → 20，再 20 → 30）：步数不是瓶颈，去看这几条任务的工具调用为什么没收敛
+```
+
+带数字是为了能复核：只写「步数不是瓶颈」，读的人不知道该回退哪一次、还是干脆别再动。
+
+### 为什么窗口上界是「下一次改动」而不是 now
+
+历史改动 `c_i` 的回访窗口是 `[c_i.at, c_{i+1}.at)`，只有最新那次以 `now` 收口。
+
+这是这一节最容易写错的地方，值得展开：假设 12 → 20 白改了，一天后又改成 20 → 30 才有用。
+如果两次都用 `now` 收口，第一次的窗口会把第二次之后的那些「不再撞线」的轮次也算进去，于是
+`c_1` 从 `no-effect` 翻成 `worked`——「连改两次都没用」这件事就永远显示不出来，每次后面的
+成功都会倒回去给前一次平反。窗口被下一次改动截断之后，每次改动只为自己那段区间负责，读数
+才和「当时那一步是不是白做的」对得上。
+
+顺带的好处：`ran_at` 落在 `now` 之后的行（时钟偏了、脚本写错了）不属于任何窗口，不会被当
+成证据。代价是测试与冒烟不能再用「未来时间戳」造数据——真跑的时候只能等过几毫秒再写
+「变更之后」的轮次，`scripts/smoke.sh` 里就是这么做的。
+
+### 判定只有一份
+
+三态规则只实现一次：store 的私有 `capacity_verdict(conn, changed_at, until)`。
+`capacity_followup`（最近一次）和 streak（每一次）都调它，谁也不许另写一套。两份规则一定
+会漂，漂了就会出现「`verdict` 说 `worked`、`noEffectStreak` 却把同一次算成 `no-effect`」这种
+自相矛盾的回执——而这一节的全部价值就是让人相信「连续两次没用」这个数。
+
+### `lastMessageId`：从「这条任务」到「那一轮」
+
+光说「步数不是瓶颈」还是句空话，人得看见那一轮到底把步花在哪。`InsightTarget` 因此多一个
+`lastMessageId`：该任务在窗口内**最近一条** `stop_reason = 'max_steps'` 的运行的
+`message_id`。界面拿它拼 `/?session=…&message=…`，点进去就是会话里最上面那条撞线的助手
+消息。
+
+- 取**最近**一条，不是最早一条：要看的是「现在还在撞的那一轮」，不是半年前第一次撞的那轮。
+- 只认 `max_steps` 的轮次：成功那轮没有「步花在哪」的问题，拿它当入口会把人带到一条看不出
+  毛病的对话。
+- 没有就返回 `null`（旧数据没记 `message_id`），不拿别的轮次顶替——这正是「按钮点了没反应
+  比没有按钮更糟」那条：null 时界面不渲染链接。
+
+实现与测试：仓库 SQL 在 `schedule_insights` 的 `targets` 那条聚合里加一列相关子查询
+（`ORDER BY ran_at DESC, rowid DESC LIMIT 1`）；store 侧 6 条单测覆盖「单次为 1 / 连续两次为
+2 且给 advice / 中间夹 worked 断 / 中间夹 pending 断 / 三次为 3 / advice 只在 ≥2 出现」，
+api 侧 2 条覆盖「两次 no-effect 之后 advice 不为 null」与「`targets[].lastMessageId` 指向
+那一轮」；`scripts/smoke.sh` 用真进程断言 `noEffectStreak >= 2`、`advice` 含「步数不是
+瓶颈」、`lastMessageId` 等于那轮的 id，以及只调一次时 `advice` 为 null。
+
+## 连续两次没用之后（0.111.0，页面侧）
+
+0.110.0 的回访只说到「多半不在步数」，可人手上还有个「提高一档」的按钮——再提一次，还是撞。
+所以从 0.111.0 起，**连续两次**调高上限都没用之后，透视卡不再劝，直接说「步数不是瓶颈」，
+并在名单那一行给一个「看那一轮」的出口：跳到那轮对话，看它把步数花在哪些工具上。
+
+判定仍然只有一份，在后端：`CapacityFollowup` 多了两个字段——
+
+```
+noEffectStreak: number;      // 必填：连续几次调高都没用（<2 时界面不出声）
+advice: string | null;       // 连续 ≥2 才有值：后端写好的那句结论
+```
+
+`InsightTarget` 多一个 `lastMessageId: string | null`（窗口内最近一条「撞到步数上限那轮」的 assistant 消息 id）。
+
+### 结论段：`p[data-capacity-streak]`
+
+`noEffectStreak >= 2` 时，`div[data-insights-capacity]` 里多出**第一个**孩子
+`p.schedules-insights-capacity-streak`（`data-capacity-streak="<N>"`），压在三态判定之上，
+不挤占 `[data-capacity-verdict]` 那三句：
+
+- 文本 = 后端 `advice` **原样**；只有 `advice` 为 `null` 时前端才兜底拼「连续 N 次调高都没用」。
+  为什么不在前端另写一套判断：阈值、连续的定义、窗口都归后端，两边各写一次就迟早各说一套。
+- 样子是琥珀底 + `CircleAlert`：底色 `color-mix(in srgb, var(--accent-third) 14%, transparent)`，
+  边框 30%、文字 44%——这块不是错误（红色会让人以为任务坏了），是「你调错了方向」。
+- 块的 `title`：连续两次调高步数上限都没起作用：这一轮的问题不在步数上。
+
+`pending` 是刚改完、一轮都还没跑：`streak = 0`、`advice = null`，段整条不渲染。
+mock 与真后端同一套语义——`updateSettings` 里只要 `maxTurnSteps` 变了，就把演示记录连同
+`noEffectStreak: 0`、`advice: null` 一起改写。
+
+### 出口：`a[data-target-open-run]`
+
+名单里那一行右侧（`.schedules-insights-target-side`，数字旁边）多一个「看那一轮」：
+
+```
+href="/?session=<sessionId>&message=<lastMessageId>"   target="_blank" rel="noopener"
+title="打开那一轮对话，看它把步数花在哪些工具上"
+```
+
+- `sessionId` 不在 `InsightTarget` 里：从本页已有的任务列表（`items`）按 `scheduleId` 查。
+  查不到、或者 `lastMessageId` 为 `null`，**不渲染**这个链接——按钮点了没反应比没有按钮更糟，
+  死链比没有链接更糟。
+- 链接形如 `/?session=…&message=…`，跟 0.110.0 运行记录里的跳转同一个形状：`App.tsx` 按
+  `pathname` 路由，chat 是兜底路由，chat 页的 `?message=` 锚点已经能定位到那条消息。
+- 点击 `stopPropagation`：整行是「跳到任务行并亮一下」（`flashRow`），而点「看那一轮」是要**跳走**，
+  不是滚回本页；行上的 `onKeyDown` 也补了 `event.target !== event.currentTarget`，
+  键盘在链接上按回车不会顺手把行点亮。
+- 演示：`sched_demo_digest` 的 `lastMessageId` 指向 `msg_demo_digest_run`（`mock.ts` 里
+  `DIGEST_RUN_MESSAGE`，welcome 会话里那条真的 assistant 消息）；其余任务没有链接。
+
+### 窄屏（≤720px）
+
+`.schedules-insights-target-side` 换行排（`flex-wrap: wrap`），名字一行、数字与链接一行；
+链接 `min-height: 44px` + `inline-flex` 居中，是手指能点准的尺寸；streak 段
+`white-space: normal` + `overflow-wrap: anywhere`，长句折成两三行也不横向溢出。
+
+### e2e（`schedules` +7、`schedules-narrow` +2）
+
+`schedules`：`[data-capacity-streak]` 是回访块第一个孩子、`data-capacity-streak="2"`、琥珀底 + 图标、
+文本含「步数不是瓶颈」「连续 2 次」「把步花在哪些工具上」；链接 `href` 匹配
+`^/?session=…&message=…`（本次实测 `/?session=welcome&message=msg_demo_digest_run`）、
+`target=_blank`、`rel` 含 `noopener`、`title` 含「把步数花在哪些工具上」、落在行内不撑爆卡片；
+真点一次：`scrollY` 变化 <4px、URL 不变、也没有多亮一行；`lastMessageId` 为 null 那侧不渲染链接
+（名单只有晨间摘要一条带链接，未撞线的任务行一条都没有）；确认「把上限提到 12」之后
+`[data-capacity-streak]` 整条消失、块回到 `pending`。
+
+`schedules-narrow`（390 宽）：streak 段在视口内、`white-space: normal` 折 ≥2 行、段内与整页零横向溢出；
+链接高 ≥44px、在视口内、在名字下一行与数字同一行、不越出卡片。
+
+## 命令行：连续两次没用（0.111.0）
+
+```
+上次把步数上限从 24 步 改成 32 步（12-05 13:20 UTC）之后的回访：仍然撞了 1 次（共 1 轮）：问题多半不在步数，去看这几条任务的工具调用为什么没收敛
+  ↳ 连续两次调高上限都没用（12 → 24，再 24 → 32）：步数不是瓶颈，去看这几条任务的工具调用为什么没收敛
+  提高 max_turn_steps（页面透视卡上可直接提到下一档）
+```
+
+`advice` 由后端给；后端没给但 `noEffectStreak >= 2` 时自己拼一句同样意思的，避免「有结论却不显示」。一次没用不劝退——那几轮可能恰好都难；两次都不动，才是方向本身错了。

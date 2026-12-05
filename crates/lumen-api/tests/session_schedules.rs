@@ -90,6 +90,16 @@ async fn send(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (St
     (status, value)
 }
 
+/// 让真实时钟前进几毫秒。
+///
+/// 0.111.0 起 `capacity` 的回访窗口上界是「下一次改动」（最新一次是 `now`），
+/// 未来时间戳不再属于任何窗口。而这些用例走的是真 HTTP + 真时钟：`PATCH` 写入
+/// 的 `changedAt` 就是此刻，所以「变更之后」的轮次只能靠真的等一会儿才能落在
+/// `changedAt` 与 `now` 之间。5ms 足够压过毫秒精度，又不至于拖慢用例。
+async fn sleep_ms(ms: u64) {
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
 async fn seed_session(app: &Router, title: &str) -> String {
     let (status, session) = send(
         app,
@@ -1221,7 +1231,11 @@ async fn insights_capacity_follows_settings_patch() {
     );
 
     // 变更之后又撞了一次：上限调高了也没解决 → no-effect。
-    let after = (Utc::now() + Duration::seconds(60)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    //
+    // 0.111.0 起窗口上界是 `now`（或下一次改动），未来时间戳不属于任何窗口，所以
+    // 这里必须真的等过一毫秒，让 `ran_at` 落在 `changedAt` 与 `now` 之间。
+    sleep_ms(5).await;
+    let after = lumen_core::time::now_iso();
     store
         .record_session_schedule_run(
             &schedule,
@@ -1247,7 +1261,8 @@ async fn insights_capacity_follows_settings_patch() {
 
     // 再跑一轮成功：`runs` 增加、`stillMaxSteps` 不增，仍然 no-effect（一次没撞
     // 不能洗白上一次）。
-    let later = (Utc::now() + Duration::seconds(120)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    sleep_ms(5).await;
+    let later = lumen_core::time::now_iso();
     store
         .record_session_schedule_run(
             &schedule,
@@ -1269,4 +1284,131 @@ async fn insights_capacity_follows_settings_patch() {
     assert_eq!(body["capacity"]["runs"], 2, "{body}");
     assert_eq!(body["capacity"]["stillMaxSteps"], 1, "{body}");
     assert_eq!(body["capacity"]["verdict"], "no-effect", "{body}");
+}
+
+// ---------------------------------------------------------------------------
+// 0.111.0：连续两次调高都没用 → 承认「步数不是瓶颈」；targets 带上那一轮的 id
+// ---------------------------------------------------------------------------
+
+/// 两次 `PATCH /api/settings` 之后都仍然撞线 → `capacity.advice` 不再为 null。
+///
+/// 「两次」不是数「改了几次」而是数「连续几次没用」：中间若有一轮没再撞线，这句
+/// 话就不该出现。所以这里每次改动之后都真的跑一轮撞线的任务。
+#[tokio::test]
+async fn insights_capacity_advice_after_two_no_effects() {
+    let (_dir, app, store) = fixture().await;
+    let session = seed_session(&app, "容量连续").await;
+    let schedule = seed_schedule(&app, &session, "连改两次还是撞").await;
+    let before = (Utc::now() - Duration::seconds(60)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    store
+        .record_session_schedule_run(
+            &schedule,
+            &before,
+            ScheduleRunOutcome::Failed,
+            None,
+            None,
+            12,
+            Some("max_steps"),
+            None,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+
+    for (steps, from) in [(20, 12), (30, 20)] {
+        let (status, settings) = send(
+            &app,
+            "PATCH",
+            "/api/settings",
+            Some(json!({ "maxTurnSteps": steps })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{settings}");
+        assert_eq!(settings["maxTurnSteps"], steps, "{settings}");
+        // 改动之后跑一轮：仍然撞线 → 这次改动 no-effect。
+        sleep_ms(5).await;
+        let ran_at = lumen_core::time::now_iso();
+        store
+            .record_session_schedule_run(
+                &schedule,
+                &ran_at,
+                ScheduleRunOutcome::Failed,
+                None,
+                None,
+                steps,
+                Some("max_steps"),
+                None,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+        let (status, body) = send(&app, "GET", &format!("{PATH}/insights"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["capacity"]["fromValue"], from,
+            "第 {steps} 次改动的旧值：{body}"
+        );
+        assert_eq!(body["capacity"]["verdict"], "no-effect", "{body}");
+    }
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/insights"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let capacity = &body["capacity"];
+    assert_eq!(capacity["noEffectStreak"], 2, "两次连续没用：{body}");
+    let advice = capacity["advice"].as_str().expect("两次之后必须给建议");
+    assert!(advice.contains("步数不是瓶颈"), "{advice}");
+    assert!(advice.contains("12 → 20"), "第一次改动要写进括号：{advice}");
+    assert!(advice.contains("20 → 30"), "第二次改动要写进括号：{advice}");
+}
+
+/// `targets[].lastMessageId` 指向窗口内最近一轮 `max_steps` 的消息。
+///
+/// 这是「点进去看那一轮」的入口：界面拿这个 id 打开会话里最上面那条撞线的助手
+/// 消息。所以它必须是**那几轮里最新的一条**，不是最早的一条，也不能是别的轮次。
+#[tokio::test]
+async fn insights_targets_carry_last_max_steps_message_id() {
+    let (_dir, app, store) = fixture().await;
+    let session = seed_session(&app, "容量任务").await;
+    let schedule = seed_schedule(&app, &session, "撞线上限").await;
+    let now = Utc::now();
+    let rows = [
+        ("msg_cap_old", now - Duration::seconds(120)),
+        ("msg_cap_new", now - Duration::seconds(60)),
+        ("msg_cap_ok", now - Duration::seconds(30)),
+    ];
+    for (message_id, at) in rows {
+        let ran_at = at.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let stop_reason = if message_id == "msg_cap_ok" {
+            "text"
+        } else {
+            "max_steps"
+        };
+        store
+            .record_session_schedule_run(
+                &schedule,
+                &ran_at,
+                ScheduleRunOutcome::Failed,
+                Some(message_id),
+                None,
+                12,
+                Some(stop_reason),
+                None,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+    }
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/insights"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let targets = body["targets"].as_array().expect("targets 必须是数组");
+    assert_eq!(targets.len(), 1, "只有一条任务撞过线：{body}");
+    assert_eq!(
+        targets[0]["lastMessageId"], "msg_cap_new",
+        "取最近一条 max_steps 轮，而不是更早那条、也不是成功那轮：{body}"
+    );
+    assert_eq!(targets[0]["runs"], 2, "{body}");
 }

@@ -180,6 +180,13 @@ pub const CAPACITY_VERDICT_WORKED: &str = "worked";
 /// 证伪——不保证别的原因（提示词、工具）就没事。
 pub const CAPACITY_VERDICT_NO_EFFECT: &str = "no-effect";
 
+/// 判定「连续几次改动都没用」时最多回看多少条改动记录（0.111.0）。
+///
+/// 这个数不是为了省事，而是为了避免把一次请求变成 N 次聚合：每条改动都要在
+/// 自己的窗口里数一遍轮次，20 条就是 20 次查询的上限。再往前的改动早就被后来
+/// 的改动盖住了——读的人关心的是「刚才这两三次」，不是半年前的某个下午。
+const CAPACITY_STREAK_SCAN: usize = 20;
+
 /// 停因 → 中文说法（0.108.0 从 api 侧挪进来）。
 ///
 /// 这张表原先只长在 `crates/lumen-api/src/routes/schedule_rescue.rs` 里，纯粹为了
@@ -815,14 +822,37 @@ pub struct InsightTarget {
     pub last_label: String,
     /// 是否仍启用。禁用的任务不该进「该动手」名单。
     pub enabled: bool,
+    /// 窗口内**最近一条** `stop_reason = 'max_steps'` 那轮的 `message_id`（0.111.0）。
+    ///
+    /// `targets` 只说「该动手的是这几条」，点不进去：读的人还得自己去翻这条任务的
+    /// 时间线，才找得到「就是那一轮跑到一半撞墙」。这里直接把那一轮的消息 id 给出
+    /// 来，界面就能给出「去看那一轮」的入口——**入口指向的必须是撞线的那一轮**，
+    /// 不是最后一条消息（最后一条可能是后来的成功轮，看了等于什么也没看到）。
+    ///
+    /// `None` = 窗口内那几轮都没记 `message_id`（0.100.0 之前的行、或者调度器没拿到
+    /// 消息 id）。缺失就是缺失，不拿别的轮次顶替。
+    pub last_message_id: Option<String>,
 }
 
 /// [`aggregate_insight_targets`] 吃的一行：一条任务在某个停因、某个结局上的轮数。
 ///
 /// 形状就是第二条 `GROUP BY schedule_id, stop_reason, outcome` 的原始结果：
-/// `(schedule_id, name, enabled, stop_reason, outcome, runs)`。抽成类型别名而不是
-/// 又一个结构体，是为了让纯函数单测能像 `aggregate_insights` 那样直接喂元组。
-pub type InsightTargetRow = (String, String, bool, Option<String>, String, i64);
+/// `(schedule_id, name, enabled, stop_reason, outcome, runs, last_message_id)`。
+/// 抽成类型别名而不是又一个结构体，是为了让纯函数单测能像 `aggregate_insights`
+/// 那样直接喂元组。
+///
+/// 最后一列（0.111.0）是那条标量子查询带出来的「窗口内最近一条 `max_steps` 轮的
+/// 消息 id」：同一任务的每一行都带同一个值，纯函数只需在第一次见到该任务时收下
+/// 它——同一任务的多行不可能给出不同的 `last_message_id`。
+pub type InsightTargetRow = (
+    String,
+    String,
+    bool,
+    Option<String>,
+    String,
+    i64,
+    Option<String>,
+);
 
 /// 跨任务停因透视的完整回执（0.108.0，`GET /api/session-schedules/insights`）。
 ///
@@ -898,6 +928,17 @@ pub struct CapacityFollowup {
     /// [`CAPACITY_VERDICT_PENDING`] / [`CAPACITY_VERDICT_WORKED`] /
     /// [`CAPACITY_VERDICT_NO_EFFECT`] 三值之一。
     pub verdict: String,
+    /// 从最近一次往旧数，连续多少次改动的回访结论是 `no-effect`（0.111.0）。
+    ///
+    /// 中间夹一次 `worked` 或 `pending` 就断：`pending` 是「还没跑」，它既不能
+    /// 证明上限有用、也不能证明没用，拿它续上 streak 等于把「不知道」当成
+    /// 「又失败了一次」。没有记录时是 0。
+    pub no_effect_streak: i64,
+    /// 连续两次（及以上）`no-effect` 之后给的一句话（0.111.0）；其余情况是 `None`。
+    ///
+    /// 第一次没用说明不了什么——长文件、临时的大任务都会让一轮撞线。第二次还是
+    /// 没用，才能把假设从「上限不够」改成「步数不是瓶颈」。
+    pub advice: Option<String>,
 }
 
 /// 在定长 RFC3339 上加秒。写 `next_run_at` 的唯一入口。
@@ -2230,7 +2271,13 @@ impl Store {
                 // 直接证明「empty 桶 5 轮也不进名单」，而不是信 SQL。
                 let target_sql = "SELECT r.schedule_id AS schedule_id, s.name AS name, \
                                          s.enabled AS enabled, r.stop_reason AS stop_reason, \
-                                         r.outcome AS outcome, COUNT(*) AS runs \
+                                         r.outcome AS outcome, COUNT(*) AS runs, \
+                                         (SELECT r2.message_id FROM session_schedule_runs r2 \
+                                           WHERE r2.schedule_id = r.schedule_id \
+                                             AND r2.stop_reason = 'max_steps' \
+                                             AND r2.ran_at >= ?1 \
+                                           ORDER BY r2.ran_at DESC, r2.rowid DESC \
+                                           LIMIT 1) AS last_message_id \
                                   FROM session_schedule_runs r \
                                   JOIN session_schedules s ON s.id = r.schedule_id \
                                   WHERE r.ran_at >= ?1 AND r.stop_reason = 'max_steps' \
@@ -2248,6 +2295,7 @@ impl Store {
                             row.get::<_, Option<String>>("stop_reason")?,
                             row.get::<_, String>("outcome")?,
                             row.get::<_, i64>("runs")?,
+                            row.get::<_, Option<String>>("last_message_id")?,
                         ))
                     })
                     .map_err(db_err)?;
@@ -2385,11 +2433,61 @@ fn last_capacity_change_conn(conn: &Connection, field: &str) -> Result<Option<Ca
 /// 时间比较用字符串：`at` 与 `ran_at` 都是定长毫秒 UTC（`…T…:…:….mmmZ`），字典序
 /// 即时间序，与 `next_run_at`、`since` 同一条前提。`<` / `>` 严格不等：恰好同一
 /// 毫秒的轮次既不算「变更前」也不算「变更后」，宁可少算一轮，也不把因果顺序搞反。
+///
+/// **0.111.0 起多了两件事**：`no_effect_streak`（连续几次没用）与 `advice`（连
+/// 两次没用之后的那句话）。它们由 [`capacity_history`] 一次扫完，本函数只负责把
+/// 最近一次改动的读数搬进回执；判定规则只有 [`capacity_verdict`] 一份。
 fn capacity_followup(conn: &Connection) -> Result<Option<CapacityFollowup>> {
     let Some(change) = last_capacity_change_conn(conn, CAPACITY_FIELD_MAX_TURN_STEPS)? else {
         return Ok(None);
     };
-    let changed_at = change.at.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let history = capacity_history(conn, &time::now_iso())?;
+    Ok(Some(CapacityFollowup {
+        changed_at: change.at,
+        field: change.field,
+        from_value: change.from_value,
+        to_value: change.to_value,
+        runs: history.latest_runs,
+        still_max_steps: history.latest_still_max_steps,
+        verdict: history.latest_verdict.to_owned(),
+        no_effect_streak: history.no_effect_streak,
+        advice: history.advice,
+    }))
+}
+
+/// 最近几次改动一起判完之后的结果（0.111.0）。
+///
+/// `latest_*` 是最近一次改动的窗口读数（也就是 [`CapacityFollowup`] 的老三样），
+/// 其余两项是「连续几次没用」。合成一个结构是为了让 [`capacity_history`] 只扫一遍
+/// 表：最近一次改动的窗口判定就是 streak 的第一环，分开算等于同一个窗口数两次。
+struct CapacityHistory {
+    latest_runs: i64,
+    latest_still_max_steps: i64,
+    latest_verdict: &'static str,
+    no_effect_streak: i64,
+    advice: Option<String>,
+}
+
+/// 一次容量改动在它自己的窗口里「到底有没有用」（0.110.0，0.111.0 抽出窗口上界）。
+///
+/// 窗口是 `[changed_at, until)`：下界是这次改动，上界是**下一次改动**（最近一次
+/// 用 `now`）。这不是随手取的范围——
+///
+/// - 上界取 `now`：后面几次改动的效果会被算进上一次，于是「第一次调高 12 → 20
+///   没用、第二次 20 → 30 才有用」会被读成「12 → 20 有效」，而它明明没用。窗口
+///   被下一次改动截断之后，每一次改动只为自己那段区间负责。
+/// - 上界取 `now` 也让「还没跑」成为可判定的 `pending`，而不是把未来的轮次（时钟
+///   偏了、脚本写错了）算成证据。
+///
+/// 「变更前撞过线」的集合在窗口下界之前算：`ran_at < changed_at`。三态规则写在
+/// 这里，[`capacity_followup`]（最近一次）和 streak（每一次）都只调它——两份规则
+/// 迟早会漂，一份漂了就会得到「最近一次说 worked、streak 却说它 no-effect」这种
+/// 自相矛盾的回执。
+fn capacity_verdict(
+    conn: &Connection,
+    changed_at: &str,
+    until: &str,
+) -> Result<(i64, i64, &'static str)> {
     let sql = "WITH hit_before AS (\
                  SELECT DISTINCT schedule_id FROM session_schedule_runs \
                  WHERE stop_reason = 'max_steps' AND ran_at < ?1\
@@ -2399,9 +2497,9 @@ fn capacity_followup(conn: &Connection) -> Result<Option<CapacityFollowup>> {
                         AS still_max_steps \
                FROM session_schedule_runs r \
                JOIN hit_before h ON h.schedule_id = r.schedule_id \
-               WHERE r.ran_at > ?1";
+               WHERE r.ran_at > ?1 AND r.ran_at < ?2";
     let (runs, still_max_steps) = conn
-        .query_row(sql, params![changed_at], |row| {
+        .query_row(sql, params![changed_at, until], |row| {
             Ok((
                 row.get::<_, i64>("runs")?,
                 row.get::<_, i64>("still_max_steps")?,
@@ -2415,15 +2513,94 @@ fn capacity_followup(conn: &Connection) -> Result<Option<CapacityFollowup>> {
     } else {
         CAPACITY_VERDICT_NO_EFFECT
     };
-    Ok(Some(CapacityFollowup {
-        changed_at: change.at,
-        field: change.field,
-        from_value: change.from_value,
-        to_value: change.to_value,
-        runs,
-        still_max_steps,
-        verdict: verdict.to_owned(),
-    }))
+    Ok((runs, still_max_steps, verdict))
+}
+
+/// 最近 [`CAPACITY_STREAK_SCAN`] 条改动的回访结论，以及「连续几次没用」（0.111.0）。
+///
+/// 从最新往回数：每一条都用 [`capacity_verdict`] 在自己的窗口里判一次，遇到不是
+/// `no-effect` 的就停。`pending`（还没跑）与 `worked`（跑通了）都算断点——不把
+/// 「不知道」续成「又失败了一次」，也不把「有用」当没看见。
+///
+/// 每条改动一次聚合查询，最多 `CAPACITY_STREAK_SCAN` 次；不按任务展开，所以开销与
+/// 任务数无关（`insights` 每次请求的 N 个任务不会乘进来）。
+fn capacity_history(conn: &Connection, now: &str) -> Result<CapacityHistory> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT from_value, to_value, at FROM capacity_changes \
+             WHERE field = ?1 ORDER BY at DESC, rowid DESC LIMIT ?2",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(
+            params![CAPACITY_FIELD_MAX_TURN_STEPS, CAPACITY_STREAK_SCAN as i64],
+            |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .map_err(db_err)?;
+    let mut changes: Vec<(Option<i64>, i64, String)> = Vec::new();
+    for row in rows {
+        changes.push(row.map_err(db_err)?);
+    }
+
+    let mut no_effect_streak = 0i64;
+    let mut latest = (0i64, 0i64, CAPACITY_VERDICT_PENDING);
+    for (index, (_, _, at)) in changes.iter().enumerate() {
+        // 上界是「下一条更晚的改动」而不是 now：把后面几次改动的效果算进上一次，
+        // 就会把「第一次没用」误判成「用了之后有效」。最新那条没有更晚的改动，
+        // 才用 now 封口。
+        let until = match index {
+            0 => now.to_owned(),
+            _ => changes[index - 1].2.clone(),
+        };
+        let (runs, still_max_steps, verdict) = capacity_verdict(conn, at, &until)?;
+        if index == 0 {
+            latest = (runs, still_max_steps, verdict);
+        }
+        if verdict != CAPACITY_VERDICT_NO_EFFECT {
+            break;
+        }
+        no_effect_streak += 1;
+    }
+    let advice = if no_effect_streak >= 2 {
+        Some(capacity_streak_advice(&changes[1], &changes[0]))
+    } else {
+        None
+    };
+    Ok(CapacityHistory {
+        latest_runs: latest.0,
+        latest_still_max_steps: latest.1,
+        latest_verdict: latest.2,
+        no_effect_streak,
+        advice,
+    })
+}
+
+/// 连续两次 `no-effect` 之后的那句话（0.111.0）。
+///
+/// 写死两处 `N → M` 是有意的：只给一句「步数不是瓶颈」，读的人会问「哪两次」；
+/// 把两次改动都摆在括号里，这句话才能被复核。`from_value` 缺失（首次显式设置）
+/// 时写「默认」，不编一个不存在的旧值。
+fn capacity_streak_advice(
+    older: &(Option<i64>, i64, String),
+    newer: &(Option<i64>, i64, String),
+) -> String {
+    fn arrow(from: Option<i64>, to: i64) -> String {
+        match from {
+            Some(from) => format!("{from} → {to}"),
+            None => format!("默认 → {to}"),
+        }
+    }
+    format!(
+        "连续两次调高上限都没用（{}，再 {}）：步数不是瓶颈，去看这几条任务的工具调用为什么没收敛",
+        arrow(older.0, older.1),
+        arrow(newer.0, newer.1)
+    )
 }
 
 /// 趋势判读的纯函数部分（0.105.0 起，0.106.0 多一条 advice 规则）。
@@ -2592,7 +2769,7 @@ pub fn aggregate_insights(
 /// 返回空 `Vec` 是正常结果（没有集中的容量问题），不是错误。
 pub fn aggregate_insight_targets(rows: &[InsightTargetRow]) -> Vec<InsightTarget> {
     let mut targets: Vec<InsightTarget> = Vec::new();
-    for (schedule_id, name, enabled, reason, outcome, count) in rows {
+    for (schedule_id, name, enabled, reason, outcome, count, last_message_id) in rows {
         // 规则 1：只收 `max_steps`。SQL 已经筛过，这里再筛一遍——纯函数的筛选规则
         // 必须能被单测直接证明，而不是「信那条 SQL 写对了」。
         if reason.as_deref() != Some("max_steps") {
@@ -2623,6 +2800,9 @@ pub fn aggregate_insight_targets(rows: &[InsightTargetRow]) -> Vec<InsightTarget
                     // reason 现算是为了将来放宽筛选时标签不会说谎。
                     last_label: stop_reason_label(reason.as_deref().unwrap_or_default()).to_owned(),
                     enabled: *enabled,
+                    // 同一任务的多行带同一个值（标量子查询按 schedule_id 相关），
+                    // 所以「第一次见到时收下」就是最终答案；后面再见到不必覆盖。
+                    last_message_id: last_message_id.clone(),
                 });
                 targets.len() - 1
             }

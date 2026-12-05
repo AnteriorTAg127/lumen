@@ -1823,7 +1823,16 @@ fn stop_reason_bucket_schema() -> Value {
 fn insight_target_schema() -> Value {
     json!({
         "type": "object",
-        "required": ["scheduleId", "name", "runs", "failed", "empty", "lastLabel", "enabled"],
+        "required": [
+            "scheduleId",
+            "name",
+            "runs",
+            "failed",
+            "empty",
+            "lastLabel",
+            "enabled",
+            "lastMessageId"
+        ],
         "properties": {
             "scheduleId": {
                 "type": "string",
@@ -1844,6 +1853,10 @@ fn insight_target_schema() -> Value {
             "enabled": {
                 "type": "boolean",
                 "description": "是否仍启用。名单只含 enabled=true 的任务，所以这里恒为 true；字段仍返回，供前端直接渲染开关而不必再查一次"
+            },
+            "lastMessageId": {
+                "type": ["string", "null"],
+                "description": "窗口内最近一轮 max_steps 的 message_id（0.111.0）：界面靠它给出「去看那一轮」的入口，点进去就是会话里最上面那条撞线的助手消息。null = 那几轮都没记 id（旧数据），不是「没有轮次」"
             }
         }
     })
@@ -1882,7 +1895,7 @@ fn schedule_insights_schema() -> Value {
                "capacity": {
                    "type": ["object", "null"],
                    "description": "「提高步数上限之后到底有没有用」（0.110.0）。null 表示从未记录过容量变更——那是「还没动手」，与「动了没管用」是两件事，不能混成一个值",
-                   "required": ["changedAt", "field", "fromValue", "toValue", "runs", "stillMaxSteps", "verdict"],
+                   "required": ["changedAt", "field", "fromValue", "toValue", "runs", "stillMaxSteps", "verdict", "noEffectStreak", "advice"],
                    "properties": {
                        "changedAt": { "type": "string", "description": "最近一次容量变更的 UTC 时刻（RFC3339 毫秒），也是「变更前 / 变更后」的分界线" },
                        "field": { "type": "string", "description": "被改的容量字段；目前只有 maxTurnSteps" },
@@ -1894,6 +1907,15 @@ fn schedule_insights_schema() -> Value {
                            "type": "string",
                            "enum": ["pending", "worked", "no-effect"],
                            "description": "三态：pending = 变更后还没有这类任务的轮次（不知道，不是没用）；worked = 那批任务一轮都没再撞线；no-effect = 仍然撞线（至少一轮 max_steps）"
+                       },
+                       "noEffectStreak": {
+                           "type": "integer",
+                           "minimum": 0,
+                           "description": "连续几次容量改动的结论是 no-effect（0.111.0）。从最近一次往旧数，中间夹一次 worked 或 pending 就断；每条改动只看自己的窗口 [本次改动, 下一次改动)，最新一次到 now 为止"
+                       },
+                       "advice": {
+                           "type": ["string", "null"],
+                           "description": "只在 noEffectStreak>=2 时有值：连续两次调高上限都没用，就该承认「步数不是瓶颈」，去看这几条任务的工具调用为什么没收敛。括号里给出那两次改动的 N → M，便于复核是哪两次"
                        }
                    }
                }
@@ -1906,7 +1928,7 @@ fn capacity_followup_schema() -> Value {
     json!({
         "type": ["object", "null"],
         "description": "「提高步数上限之后到底有没有用」。null 表示从未记录过容量变更；判定只看变更前撞过 max_steps 的那批任务——把没撞过线的任务算进来，worked 会被稀释成必然",
-        "required": ["changedAt", "field", "fromValue", "toValue", "runs", "stillMaxSteps", "verdict"],
+        "required": ["changedAt", "field", "fromValue", "toValue", "runs", "stillMaxSteps", "verdict", "noEffectStreak", "advice"],
         "properties": {
             "changedAt": { "type": "string", "description": "最近一次容量变更的 UTC 时刻（RFC3339 毫秒），也是「变更前 / 变更后」的分界线" },
             "field": { "type": "string", "description": "被改的容量字段；目前只有 maxTurnSteps" },
@@ -1918,6 +1940,15 @@ fn capacity_followup_schema() -> Value {
                 "type": "string",
                 "enum": ["pending", "worked", "no-effect"],
                 "description": "三态：pending = 变更后还没有这类任务的轮次（不知道，不是没用）；worked = 那批任务一轮都没再撞线；no-effect = 仍然撞线"
+            },
+            "noEffectStreak": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "连续几次容量改动的结论是 no-effect（0.111.0）：从最近一次往旧数，遇到 worked 或 pending 就断。窗口上界是「下一次改动」而不是 now——把后面几次的效果算进上一次，就会把「第一次没用」误判成「用了之后有效」"
+            },
+            "advice": {
+                "type": ["string", "null"],
+                "description": "只在 noEffectStreak>=2 时有值：连续两次调高上限都没用，步数就不是瓶颈。文案里带那两次改动的 N → M"
             }
         }
     })

@@ -1169,6 +1169,7 @@ async fn openapi_documents_schedule_insights() {
         "empty",
         "lastLabel",
         "enabled",
+        "lastMessageId",
     ] {
         assert!(
             target["properties"][field].is_object(),
@@ -1184,6 +1185,16 @@ async fn openapi_documents_schedule_insights() {
     assert_eq!(
         target["properties"]["enabled"]["type"], "boolean",
         "enabled 是布尔，不是 0/1：{target}"
+    );
+    // 0.111.0：`lastMessageId` 必填但可为 null —— 旧数据里那几轮没记 id 是正常的，
+    // 声明成纯 `string` 会让生成器在前端拿到 null 时崩，或者逼后端编一个假 id。
+    assert!(
+        target["properties"]["lastMessageId"]["type"]
+            .as_array()
+            .is_some_and(|types| {
+                types.iter().any(|kind| kind == "string") && types.iter().any(|kind| kind == "null")
+            }),
+        "lastMessageId 是 [string, null]：{target}"
     );
     let bucket = &schemas["StopReasonBucket"];
     for field in [
@@ -1235,6 +1246,8 @@ async fn openapi_documents_schedule_insights() {
         "runs",
         "stillMaxSteps",
         "verdict",
+        "noEffectStreak",
+        "advice",
     ] {
         assert!(
             capacity["properties"][field].is_object(),
@@ -1269,5 +1282,31 @@ async fn openapi_documents_schedule_insights() {
             .as_array()
             .is_some_and(|types| types.iter().any(|kind| kind == "null")),
         "fromValue 可为 null（首次设置没有旧值）：{followup}"
+    );
+    // 0.111.0：组件区也要有这两个字段——生成器按 `CapacityFollowup` 名字取 schema，
+    // 只补内联那份会让前端拿到缺字段的类型，界面就读不到 advice。
+    for field in ["noEffectStreak", "advice"] {
+        assert!(
+            followup["properties"][field].is_object(),
+            "CapacityFollowup 缺字段 {field}：{followup}"
+        );
+        assert!(
+            followup["required"].as_array().is_some_and(|fields| fields
+                .iter()
+                .any(|required| required.as_str() == Some(field))),
+            "CapacityFollowup.{field} 必须必填：{followup}"
+        );
+    }
+    assert_eq!(
+        followup["properties"]["noEffectStreak"]["type"], "integer",
+        "noEffectStreak 是整数：{followup}"
+    );
+    assert!(
+        followup["properties"]["advice"]["type"]
+            .as_array()
+            .is_some_and(|types| {
+                types.iter().any(|kind| kind == "string") && types.iter().any(|kind| kind == "null")
+            }),
+        "advice 是 [string, null]：{followup}"
     );
 }

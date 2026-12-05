@@ -3994,10 +3994,15 @@ check "$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/insights" | json 'd["ca
   "0" "pending 的 runs 是 0：变更之后还没有轮次"
 
 # 变更**之后**又撞了一次：调高了也没解决。
+#
+# 0.111.0 起回访窗口的上界是「下一次改动」（最新一次是 now），未来的时间戳不再
+# 属于任何窗口。所以这里等过几十毫秒再写「现在」的轮次——让 ran_at 落在
+# changedAt 与 now 之间，而不是把时间戳推到将来。
+sleep 0.1
 python3 - "$DATA_DIR" "$CAP_ID" <<'CAPHIT'
 import datetime, sqlite3, sys
 conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
-at = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 conn.execute(
     "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,"
     "stop_reason,verdict,baseline_runs,baseline_ok) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -4012,10 +4017,11 @@ check "$(printf '%s' "$CAP_INSIGHT" | json '"%s:%d:%d" % (d["capacity"]["verdict
 
 # 再造一条成功轮：`runs` 增加，`stillMaxSteps` 不动，结论仍是 no-effect
 # （一次没撞不能洗白上一次）。
+sleep 0.1
 python3 - "$DATA_DIR" "$CAP_ID" <<'CAPOK'
 import datetime, sqlite3, sys
 conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
-at = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=3)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 conn.execute(
     "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,"
     "stop_reason,verdict,baseline_runs,baseline_ok) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -4027,6 +4033,38 @@ CAPOK
 check "$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/insights" \
   | json '"%s:%d:%d" % (d["capacity"]["verdict"], d["capacity"]["runs"], d["capacity"]["stillMaxSteps"])')" \
   "no-effect:2:1" "多一轮成功 → runs 增加到 2，stillMaxSteps 仍是 1（结论不因此变好）"
+
+# ---- 0.111.0：连续两次调高都没用之后，承认「步数不是瓶颈」 ----
+# 只改过一次时不能下这个结论：一次撞线可能是临时加了个大任务。
+check "$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/insights" \
+  | json '"%d:%s" % (d["capacity"]["noEffectStreak"], d["capacity"]["advice"])')" \
+  "1:None" "只调高一次 → noEffectStreak=1 且 advice 为 null（一次说明不了什么）"
+
+# 第二次调高：24 → 32，然后仍然撞线。
+check "$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/settings" -H 'content-type: application/json' \
+  -d '{"maxTurnSteps":32}' | json 'd["maxTurnSteps"]')" \
+  "32" "再 PATCH 一次：步数上限 24 → 32"
+sleep 0.1
+python3 - "$DATA_DIR" "$CAP_ID" <<'CAPSTREAK'
+import datetime, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+conn.execute(
+    "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,"
+    "stop_reason,verdict,baseline_runs,baseline_ok) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    ("srun_smoke_cap_streak", sys.argv[2], at, "failed", "msg_smoke_cap_streak", "超过 32 步", 32,
+     "max_steps", None, None, None),
+)
+conn.commit()
+CAPSTREAK
+CAP_STREAK=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/insights")
+check "$(printf '%s' "$CAP_STREAK" | json 'd["capacity"]["noEffectStreak"]')" \
+  "2" "两次调高都没用 → noEffectStreak=2"
+check "$(printf '%s' "$CAP_STREAK" | json '"步数不是瓶颈" in (d["capacity"]["advice"] or "")')" \
+  "True" "advice 说「步数不是瓶颈」，并带那两次改动（12 → 24，再 24 → 32）"
+check "$(printf '%s' "$CAP_STREAK" | json '"%s|%s" % (d["targets"][0]["scheduleId"], d["targets"][0]["lastMessageId"])')" \
+  "$CAP_ID|msg_smoke_cap_streak" "targets[0].lastMessageId 指向最近那轮 max_steps 的消息（可直接点进去）"
+
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$CAP_ID"
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$CAP_SID"
 

@@ -3099,10 +3099,13 @@ fn insights_advice_fallback_when_nothing_clustered() {
 // 0.109.0：`targets`（只反查 max_steps、只列启用中的任务）的纯函数
 // ---------------------------------------------------------------------------
 
-/// 一行任务级聚合：`(schedule_id, name, enabled, stop_reason, outcome, 轮数)`。
+/// 一行任务级聚合：`(schedule_id, name, enabled, stop_reason, outcome, 轮数, message_id)`。
 ///
 /// 这就是第二条 `GROUP BY schedule_id, stop_reason, outcome` 的形状。四条选择规则
 /// 全在 `aggregate_insight_targets` 里，所以这些用例同样不起库。
+///
+/// 最后一列（0.111.0）是「窗口内最近一轮 `max_steps` 的 message id」。绝大多数
+/// 用例不关心它，`trow` 就传 `None`；要断言它的用例走 `trow_msg`。
 fn trow(
     schedule_id: &str,
     name: &str,
@@ -3111,6 +3114,18 @@ fn trow(
     outcome: &str,
     count: i64,
 ) -> lumen_store::InsightTargetRow {
+    trow_msg(schedule_id, name, enabled, reason, outcome, count, None)
+}
+
+fn trow_msg(
+    schedule_id: &str,
+    name: &str,
+    enabled: bool,
+    reason: Option<&str>,
+    outcome: &str,
+    count: i64,
+    message_id: Option<&str>,
+) -> lumen_store::InsightTargetRow {
     (
         schedule_id.to_owned(),
         name.to_owned(),
@@ -3118,6 +3133,7 @@ fn trow(
         reason.map(str::to_owned),
         outcome.to_owned(),
         count,
+        message_id.map(str::to_owned),
     )
 }
 
@@ -3232,6 +3248,40 @@ async fn seed_capacity_run(
         .unwrap();
 }
 
+/// 一行任务的「撞线历史」+ 一次容量改动，构成一次回访。
+///
+/// 0.111.0 起回访窗口的上界是「下一次改动」（最新一次是 `now`），而
+/// `record_capacity_change` 只会写当前时刻——用它造不出「两次改动之间夹着轮次」
+/// 的历史。所以这里绕过写接口自己定 `at`；读侧走的仍是完整路径
+/// （`schedule_insights` → `capacity_followup` → `capacity_history`）。
+fn seed_capacity_change_at(
+    store: &Store,
+    when: DateTime<Utc>,
+    from: Option<i64>,
+    to: i64,
+) -> DateTime<Utc> {
+    static NEXT_CHANGE: AtomicU64 = AtomicU64::new(0);
+    let when = at(&iso(when));
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    conn.execute(
+        "INSERT INTO capacity_changes (id, field, from_value, to_value, at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            format!(
+                "cchg_test_{}_{}",
+                std::process::id(),
+                NEXT_CHANGE.fetch_add(1, Ordering::Relaxed)
+            ),
+            CAPACITY_FIELD_MAX_TURN_STEPS,
+            from,
+            to,
+            iso(when)
+        ],
+    )
+    .unwrap();
+    when
+}
+
 /// 记录与读取：id 形状、`from_value` 可空、同一毫秒取后写的那条、按 field 隔离。
 #[tokio::test]
 async fn record_and_read_last_capacity_change() {
@@ -3324,15 +3374,19 @@ async fn capacity_followup_pending_without_runs() {
         .await
         .unwrap();
 
-    let change = store
-        .record_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS, Some(12), 20)
-        .await
-        .unwrap();
+    // 改动落在 10 分钟前：0.111.0 起窗口上界是 now，「变更之后」的轮次必须真的
+    // 在过去——未来时间戳不属于任何窗口（见 `capacity_verdict`）。
+    let changed_at = seed_capacity_change_at(
+        &store,
+        Utc::now() - chrono::Duration::minutes(10),
+        Some(12),
+        20,
+    );
     // 变更**之前**撞过一次：这条任务因此进入「原本撞线」的集合。
     seed_capacity_run(
         &store,
         &schedule.id,
-        &iso(change.at - chrono::Duration::seconds(60)),
+        &iso(changed_at - chrono::Duration::seconds(60)),
         ScheduleRunOutcome::Failed,
         Some("max_steps"),
     )
@@ -3348,7 +3402,7 @@ async fn capacity_followup_pending_without_runs() {
     assert_eq!(capacity.verdict, CAPACITY_VERDICT_PENDING);
     assert_eq!(capacity.runs, 0, "变更之后还没有轮次");
     assert_eq!(capacity.still_max_steps, 0);
-    assert_eq!(capacity.changed_at, change.at);
+    assert_eq!(capacity.changed_at, changed_at);
     assert_eq!(capacity.field, CAPACITY_FIELD_MAX_TURN_STEPS);
     assert_eq!(capacity.from_value, Some(12));
     assert_eq!(capacity.to_value, 20);
@@ -3364,14 +3418,18 @@ async fn capacity_followup_worked_when_no_more_max_steps() {
         .await
         .unwrap();
 
-    let change = store
-        .record_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS, Some(12), 20)
-        .await
-        .unwrap();
+    // 改动落在 10 分钟前：0.111.0 起窗口上界是 now，「变更之后」的轮次必须真的
+    // 在过去——未来时间戳不属于任何窗口（见 `capacity_verdict`）。
+    let changed_at = seed_capacity_change_at(
+        &store,
+        Utc::now() - chrono::Duration::minutes(10),
+        Some(12),
+        20,
+    );
     seed_capacity_run(
         &store,
         &schedule.id,
-        &iso(change.at - chrono::Duration::seconds(60)),
+        &iso(changed_at - chrono::Duration::seconds(60)),
         ScheduleRunOutcome::Failed,
         Some("max_steps"),
     )
@@ -3379,7 +3437,7 @@ async fn capacity_followup_worked_when_no_more_max_steps() {
     seed_capacity_run(
         &store,
         &schedule.id,
-        &iso(change.at + chrono::Duration::seconds(60)),
+        &iso(changed_at + chrono::Duration::seconds(60)),
         ScheduleRunOutcome::Ok,
         Some("text"),
     )
@@ -3409,14 +3467,18 @@ async fn capacity_followup_no_effect_when_still_hitting() {
         .await
         .unwrap();
 
-    let change = store
-        .record_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS, Some(12), 20)
-        .await
-        .unwrap();
+    // 改动落在 10 分钟前：0.111.0 起窗口上界是 now，「变更之后」的轮次必须真的
+    // 在过去——未来时间戳不属于任何窗口（见 `capacity_verdict`）。
+    let changed_at = seed_capacity_change_at(
+        &store,
+        Utc::now() - chrono::Duration::minutes(10),
+        Some(12),
+        20,
+    );
     seed_capacity_run(
         &store,
         &schedule.id,
-        &iso(change.at - chrono::Duration::seconds(60)),
+        &iso(changed_at - chrono::Duration::seconds(60)),
         ScheduleRunOutcome::Failed,
         Some("max_steps"),
     )
@@ -3425,7 +3487,7 @@ async fn capacity_followup_no_effect_when_still_hitting() {
     seed_capacity_run(
         &store,
         &schedule.id,
-        &iso(change.at + chrono::Duration::seconds(60)),
+        &iso(changed_at + chrono::Duration::seconds(60)),
         ScheduleRunOutcome::Ok,
         Some("text"),
     )
@@ -3433,7 +3495,7 @@ async fn capacity_followup_no_effect_when_still_hitting() {
     seed_capacity_run(
         &store,
         &schedule.id,
-        &iso(change.at + chrono::Duration::seconds(120)),
+        &iso(changed_at + chrono::Duration::seconds(120)),
         ScheduleRunOutcome::Failed,
         Some("max_steps"),
     )
@@ -3468,11 +3530,15 @@ async fn capacity_ignores_tasks_that_never_hit_max_steps() {
         .await
         .unwrap();
 
-    let change = store
-        .record_capacity_change(CAPACITY_FIELD_MAX_TURN_STEPS, Some(12), 20)
-        .await
-        .unwrap();
-    let before = iso(change.at - chrono::Duration::seconds(60));
+    // 改动落在 10 分钟前：0.111.0 起窗口上界是 now，「变更之后」的轮次必须真的
+    // 在过去——未来时间戳不属于任何窗口（见 `capacity_verdict`）。
+    let changed_at = seed_capacity_change_at(
+        &store,
+        Utc::now() - chrono::Duration::minutes(10),
+        Some(12),
+        20,
+    );
+    let before = iso(changed_at - chrono::Duration::seconds(60));
     seed_capacity_run(
         &store,
         &a.id,
@@ -3484,7 +3550,7 @@ async fn capacity_ignores_tasks_that_never_hit_max_steps() {
     // B 在变更前只成功过。
     seed_capacity_run(&store, &b.id, &before, ScheduleRunOutcome::Ok, Some("text")).await;
 
-    let after = iso(change.at + chrono::Duration::seconds(60));
+    let after = iso(changed_at + chrono::Duration::seconds(60));
     seed_capacity_run(&store, &a.id, &after, ScheduleRunOutcome::Ok, Some("text")).await;
     seed_capacity_run(
         &store,
@@ -3497,7 +3563,7 @@ async fn capacity_ignores_tasks_that_never_hit_max_steps() {
     seed_capacity_run(
         &store,
         &b.id,
-        &iso(change.at + chrono::Duration::seconds(120)),
+        &iso(changed_at + chrono::Duration::seconds(120)),
         ScheduleRunOutcome::Failed,
         Some("max_steps"),
     )
@@ -3518,4 +3584,322 @@ async fn capacity_ignores_tasks_that_never_hit_max_steps() {
         capacity.verdict, CAPACITY_VERDICT_WORKED,
         "A 不再撞线 → worked；把 B 算进来才会被稀释成 no-effect"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 0.111.0：连续两次调高都没用之后，承认「步数不是瓶颈」
+// ---------------------------------------------------------------------------
+
+/// 一条任务 + 它的 id。容量用例只关心「原本撞线的那批任务」，所以统一的摆放是：
+/// 每次改动之前撞一次（进样本集合），改动之后按用例决定撞不撞。
+async fn seed_capacity_task(store: &Store, name: &str) -> String {
+    let session = seed_session(store, "容量连续").await;
+    store
+        .create_session_schedule(new_schedule(&session, name, 60))
+        .await
+        .unwrap()
+        .id
+}
+
+/// 第一次调高就没用 → `no_effect_streak == 1`，还没有建议。
+///
+/// 1 次说明不了什么：长文件、临时加了个大任务，都会让一轮撞线。
+#[tokio::test]
+async fn capacity_streak_is_one_after_single_no_effect() {
+    let (_dir, store) = temp_db();
+    let id = seed_capacity_task(&store, "调高还是撞").await;
+    let base = seed_capacity_change_at(
+        &store,
+        Utc::now() - chrono::Duration::minutes(30),
+        Some(12),
+        20,
+    );
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(base - chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(base + chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+
+    let capacity = store
+        .schedule_insights(30)
+        .await
+        .unwrap()
+        .capacity
+        .expect("有改动记录");
+    assert_eq!(capacity.verdict, CAPACITY_VERDICT_NO_EFFECT);
+    assert_eq!(capacity.runs, 1);
+    assert_eq!(capacity.still_max_steps, 1);
+    assert_eq!(capacity.no_effect_streak, 1, "只调过一次 → streak 为 1");
+    assert_eq!(capacity.advice, None, "一次没用还不足以改口");
+}
+
+/// 连续两次都 `no-effect` → streak 2，并且给出「步数不是瓶颈」那句话。
+///
+/// 括号里必须是**那两次**改动（12 → 20，再 20 → 30）：只写「步数不是瓶颈」，
+/// 读的人没法复核是哪两次白改了。
+#[tokio::test]
+async fn capacity_streak_is_two_and_advice_after_two_no_effects() {
+    let (_dir, store) = temp_db();
+    let id = seed_capacity_task(&store, "连改两次还是撞").await;
+    let base = Utc::now() - chrono::Duration::minutes(40);
+    let first = seed_capacity_change_at(&store, base, Some(12), 20);
+    let second =
+        seed_capacity_change_at(&store, base + chrono::Duration::seconds(600), Some(20), 30);
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(first - chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(first + chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(second + chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+
+    let capacity = store
+        .schedule_insights(30)
+        .await
+        .unwrap()
+        .capacity
+        .expect("有改动记录");
+    assert_eq!(capacity.no_effect_streak, 2, "两次连续没用");
+    assert_eq!(capacity.runs, 1, "最近一次的窗口只数第二次改动之后的轮次");
+    let advice = capacity.advice.expect("连续两次没用就该给一句话");
+    assert!(advice.contains("步数不是瓶颈"), "{advice}");
+    assert!(advice.contains("12 → 20"), "第一次改动要写进括号：{advice}");
+    assert!(advice.contains("20 → 30"), "第二次改动要写进括号：{advice}");
+}
+
+/// 中间夹一次 `worked` → streak 在它那里断掉，只数最近那次 `no-effect`。
+#[tokio::test]
+async fn capacity_streak_breaks_on_worked() {
+    let (_dir, store) = temp_db();
+    let id = seed_capacity_task(&store, "中间有一轮跑通").await;
+    let base = Utc::now() - chrono::Duration::minutes(40);
+    let first = seed_capacity_change_at(&store, base, Some(12), 20);
+    let second =
+        seed_capacity_change_at(&store, base + chrono::Duration::seconds(600), Some(20), 30);
+    let third =
+        seed_capacity_change_at(&store, base + chrono::Duration::seconds(1200), Some(30), 40);
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(first - chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    // 第一次：还是撞线 → no-effect
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(first + chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    // 第二次：跑通了 → worked，streak 在这里断
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(second + chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Ok,
+        Some("text"),
+    )
+    .await;
+    // 第三次：又撞线 → no-effect，但前面那次有效，所以只算 1 次
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(third + chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+
+    let capacity = store
+        .schedule_insights(30)
+        .await
+        .unwrap()
+        .capacity
+        .expect("有改动记录");
+    assert_eq!(
+        capacity.no_effect_streak, 1,
+        "worked 之后重新计数：{capacity:?}"
+    );
+    assert_eq!(capacity.advice, None, "断过就不该说「连续两次」");
+    assert_eq!(
+        capacity.verdict, CAPACITY_VERDICT_NO_EFFECT,
+        "最近一次仍然没用"
+    );
+}
+
+/// 中间夹一次 `pending` → 同样断掉：没跑过既不能证明有用，也不能证明没用。
+#[tokio::test]
+async fn capacity_streak_breaks_on_pending() {
+    let (_dir, store) = temp_db();
+    let id = seed_capacity_task(&store, "中间还没跑").await;
+    let base = Utc::now() - chrono::Duration::minutes(40);
+    let first = seed_capacity_change_at(&store, base, Some(12), 20);
+    // 第二次改动只为把第一次的窗口封在 `[first, second)`；它自己那条窗口
+    // `[second, third)` 里一条轮次都没有，所以是 pending。
+    let _second =
+        seed_capacity_change_at(&store, base + chrono::Duration::seconds(600), Some(20), 30);
+    let third =
+        seed_capacity_change_at(&store, base + chrono::Duration::seconds(1200), Some(30), 40);
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(first - chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(first + chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    // 第二次改动的窗口 [second, third) 里一条轮次都没有 → pending
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(third + chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+
+    let capacity = store
+        .schedule_insights(30)
+        .await
+        .unwrap()
+        .capacity
+        .expect("有改动记录");
+    assert_eq!(
+        capacity.no_effect_streak, 1,
+        "pending 也断：不能把「不知道」续成「又失败了一次」：{capacity:?}"
+    );
+    assert_eq!(capacity.advice, None);
+}
+
+/// 三次连续 `no-effect` → streak 3（不回绕、不截到 2）。
+#[tokio::test]
+async fn capacity_streak_counts_three_in_a_row() {
+    let (_dir, store) = temp_db();
+    let id = seed_capacity_task(&store, "连改三次还是撞").await;
+    let base = Utc::now() - chrono::Duration::minutes(40);
+    let first = seed_capacity_change_at(&store, base, Some(12), 20);
+    let second =
+        seed_capacity_change_at(&store, base + chrono::Duration::seconds(600), Some(20), 30);
+    let third =
+        seed_capacity_change_at(&store, base + chrono::Duration::seconds(1200), Some(30), 40);
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(first - chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    for at in [first, second, third] {
+        seed_capacity_run(
+            &store,
+            &id,
+            &iso(at + chrono::Duration::seconds(60)),
+            ScheduleRunOutcome::Failed,
+            Some("max_steps"),
+        )
+        .await;
+    }
+
+    let capacity = store
+        .schedule_insights(30)
+        .await
+        .unwrap()
+        .capacity
+        .expect("有改动记录");
+    assert_eq!(capacity.no_effect_streak, 3, "{capacity:?}");
+    assert!(capacity.advice.is_some(), "≥2 就该给建议");
+}
+
+/// `advice` 只在 `no_effect_streak >= 2` 时有值：一次没用 → `None`；之后一次
+/// `worked` 把 streak 打回 0 → 仍然是 `None`。
+#[tokio::test]
+async fn capacity_advice_only_from_two_no_effects() {
+    let (_dir, store) = temp_db();
+    let id = seed_capacity_task(&store, "一次没用再一次跑通").await;
+    let base = Utc::now() - chrono::Duration::minutes(40);
+    let first = seed_capacity_change_at(&store, base, Some(12), 20);
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(first - chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(first + chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Failed,
+        Some("max_steps"),
+    )
+    .await;
+    let capacity = store
+        .schedule_insights(30)
+        .await
+        .unwrap()
+        .capacity
+        .expect("有改动记录");
+    assert_eq!(capacity.no_effect_streak, 1);
+    assert_eq!(capacity.advice, None, "streak == 1 → 不给建议");
+
+    let second =
+        seed_capacity_change_at(&store, base + chrono::Duration::seconds(600), Some(20), 30);
+    seed_capacity_run(
+        &store,
+        &id,
+        &iso(second + chrono::Duration::seconds(60)),
+        ScheduleRunOutcome::Ok,
+        Some("text"),
+    )
+    .await;
+    let capacity = store
+        .schedule_insights(30)
+        .await
+        .unwrap()
+        .capacity
+        .expect("有改动记录");
+    assert_eq!(capacity.no_effect_streak, 0, "最新一次有效 → streak 归零");
+    assert_eq!(capacity.advice, None, "streak < 2 → 不给建议");
 }
