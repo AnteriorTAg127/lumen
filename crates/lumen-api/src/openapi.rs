@@ -1406,7 +1406,7 @@ fn schedule_schema() -> Value {
         "required": [
             "id", "sessionId", "name", "prompt", "everySecs", "enabled",
             "lastRunAt", "nextRunAt", "lastError", "lastMessageId", "lastSummary",
-            "runs", "createdAt", "updatedAt", "pausedReason"
+            "runs", "createdAt", "updatedAt", "pausedReason", "recoveredAt"
         ],
         "properties": {
             "id": { "type": "string", "description": "`sched_` + 32 个 hex 字符" },
@@ -1455,6 +1455,10 @@ fn schedule_schema() -> Value {
             "pausedReason": {
                 "type": ["string", "null"],
                 "description": "自动暂停的原因（0.102.0），例如「连续 5 轮没有产出」；                    只用于展示，不参与调度判定。用户手工停用 / 恢复后是 null——                    「我主动关的」与「系统替我关的」必须能区分。没有 /pause 路由：                    暂停是调度器的判断，人想停用 PATCH enabled=false"
+            },
+            "recoveredAt": {
+                "type": ["string", "null"],
+                "description": "「恢复的时刻」（0.104.0，RFC3339 毫秒）。POST …/resume 写 now，                   恢复后的**第一轮运行记下来之后**清回 null——它不是审计字段，而是一个开关：                   非 null 表示「下一次运行才是对比的对象」。所以它回答的是「我刚改完提示词、                   点了恢复，下一轮到底比之前好还是差」；看 ScheduleRun.verdict 拿结论。                   **不影响 nextRunAt**：恢复不是重置周期。从没恢复过是 null"
             }
         }
     })
@@ -1505,7 +1509,8 @@ fn schedule_run_schema() -> Value {
     json!({
         "type": "object",
         "required": [
-            "id", "scheduleId", "ranAt", "outcome", "messageId", "error", "steps", "stopReason"
+            "id", "scheduleId", "ranAt", "outcome", "messageId", "error", "steps", "stopReason",
+            "verdict", "baselineRuns", "baselineOk"
         ],
         "properties": {
             "id": { "type": "string", "description": "`srun_` + 32 个 hex 字符" },
@@ -1539,6 +1544,20 @@ fn schedule_run_schema() -> Value {
                     max_steps（撞上步数上限）/ empty（没有可展示产出）/ canceled（被取消）/ error（报错）。\
                     写入侧（调度器）保证取值集合，库列没有 CHECK——它是诊断标签，不是状态机，\
                     将来多一个取值不该要一次迁移。旧行与老调用方是 null"
+            },
+            "verdict": {
+                "type": ["string", "null"],
+                "description": "恢复后第一轮的对比结论（0.104.0）：better / same / worse。                    **只写在「有 recoveredAt 的那一轮」**，之后的轮次一律 null——不做长期对比，                   长期对比要有个地方记住基线，会让「值不值得跑」随历史漂移。                   边界：恢复后第一轮就是 failed 时 verdict 照样写（worse 或 same），否则用户会以为                    「没有对比 = 没改好也没改坏」；读侧不认枚举，遇到不认识的标签原样带出来"
+            },
+            "baselineRuns": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "这一轮拿来对比的基线：恢复**之前**该任务跑过多少轮（0.104.0）。                   没有对比时是 null（0 是合法的基线：恢复前一轮都没跑过）。不含这一轮自己"
+            },
+            "baselineOk": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "基线里有多少轮 ok（0.104.0）。与 verdict 一起存是因为「better」单独出现                   没法复核：三轮回两轮 ok 与三轮回零轮，同一个 better 的分量完全不同"
             }
         }
     })
@@ -2219,9 +2238,13 @@ pub fn document() -> Value {
             }
             ("POST", "/api/session-schedules/{id}/resume") => {
                 op["responses"]["200"] = json!({
-                    "description": "恢复后的整行：enabled=true、pausedReason=null。\
+                    "description": "恢复后的整行：enabled=true、pausedReason=null、\
+                        recoveredAt=now（0.104.0，「恢复的时刻」）。\
                         **不改 nextRunAt**——已经到点的任务会被下一轮 tick 立刻领走（这就是\
-                        「点开始马上跑一轮」），没到点则保持原节奏（恢复不是重置周期）",
+                        「点开始马上跑一轮」），没到点则保持原节奏（恢复不是重置周期）。\
+                        两个字段分工不同：nextRunAt 说「下次什么时候跑」，recoveredAt 说\
+                        「改动发生在什么时候」——后者是「恢复后第一轮要不要做对比」的开关，\
+                        该轮记完之后自己清回 null",
                     "content": {
                         "application/json": {
                             "schema": { "$ref": "#/components/schemas/Schedule" }
@@ -2245,7 +2268,10 @@ pub fn document() -> Value {
                 op["responses"]["200"] = json!({
                     "description": "{ count, items: [ScheduleRun…] }，按 ranAt 降序、id 兜底（最新在前）。\
                         count 是**本次返回的条数**，不是历史总数：每任务只留最新 50 轮（0.99.0），\
-                        报「总数」会让人以为能翻页",
+                        报「总数」会让人以为能翻页。\
+                        0.104.0 起每项还带 verdict / baselineRuns / baselineOk：这三列只在\
+                        「恢复后第一轮」有值，其余轮次（含所有旧行）是 null——读法上「最近一条\
+                        带 verdict 的历史」就是「改动生效后的那一轮」，不需要客户端自己找分界点",
                     "content": {
                         "application/json": {
                             "schema": {

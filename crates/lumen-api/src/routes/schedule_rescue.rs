@@ -334,6 +334,11 @@ mod tests {
             error: None,
             steps: 1,
             stop_reason: stop_reason.map(str::to_string),
+            // 0.104.0（迁移 v24）的三列：抢救视图不读它们（对比只回答「恢复后有没有变好」，
+            // 与「为什么停了」是两件事），这里只是把结构体补齐。
+            verdict: None,
+            baseline_runs: None,
+            baseline_ok: None,
         }
     }
 

@@ -3602,6 +3602,106 @@ curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$RS_ID"
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$RS_CALM_ID"
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$RS_SID"
 
+# ---- 0.104.0：改完提示词恢复之后，到底有没有变好 ----
+# 一句话的验收：历史里读得到 verdict / baselineRuns / baselineOk（三列）；`resume` 留下
+# 「恢复的时刻」recoveredAt；恢复后的**第一轮**把它清回 null，并且自己带上 verdict。
+# 恢复前的历史用直接写库造（HTTP 没有写历史的入口），恢复后那一轮交给真 tick——
+# 只有真跑一轮，「开关只用一次」才被证明。
+say "定时任务恢复后的对比（recoveredAt / verdict）"
+RV_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"恢复对比冒烟"}' | json 'd["id"]')
+RV_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
+  -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$RV_SID\",\"name\":\"冒烟·恢复后有没有变好\",\"prompt\":\"把今天的进度整理成三条\",\"everySecs\":60}" \
+  | json 'd["id"]')
+
+# 1) 一条「改动之前」的历史：verdict=better、baseline_runs=5、baseline_ok=0，三项都要读得到。
+#    写库而不是走 HTTP：历史没有写入口（`/run` 只置到期），这也是迁移 v24 加的三列。
+RV_SEEDED=$(python3 - "$DATA_DIR" "$RV_ID" <<'RVSEED'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+conn.execute(
+    "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,"
+    "stop_reason,verdict,baseline_runs,baseline_ok) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    ("srun_smoke_rv_seed", sys.argv[2], "2020-06-01T00:00:00.000Z", "empty", None, None, 2,
+     "tools", "better", 5, 0),
+)
+conn.commit()
+print("inserted")
+RVSEED
+)
+[[ "$RV_SEEDED" == "inserted" ]] || { echo "写历史失败：$RV_SEEDED" >&2; exit 1; }
+RV_RUNS=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$RV_ID/runs")
+check "$(printf '%s' "$RV_RUNS" | json \
+  'str(d["items"][0]["verdict"]) + ":" + str(d["items"][0]["baselineRuns"]) + ":" + str(d["items"][0]["baselineOk"])')" \
+  "better:5:0" \
+  "GET /session-schedules/{id}/runs：verdict / baselineRuns / baselineOk 三列都读得到（迁移 v24）"
+
+# 2) 恢复要留下「恢复的时刻」：这是把历史分成「改动前 / 改动后」的唯一分界点。
+RV_RESUMED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules/$RV_ID/resume")
+check "$(printf '%s' "$RV_RESUMED" | json 'str(bool(d["recoveredAt"])) + ":" + str(d["enabled"])')" \
+  "True:True" "POST …/resume → recoveredAt 非空（恢复的时刻落库），enabled=true"
+
+# 3) 恢复后的第一轮：recoveredAt 清回 null，最新一条历史带 verdict 和它的基线。
+#    基线是「插入前已有的行」= 那 1 条 empty、0 轮 ok；这一轮 ok → better（1×1 > 0）。
+#    不等 60 秒：把 next_run_at 拨到过去，剩下交给后台 tick。
+python3 - "$DATA_DIR" "$RV_ID" <<'RVDUE'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+conn.execute(
+    "UPDATE session_schedules SET next_run_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+    (sys.argv[2],),
+)
+conn.commit()
+RVDUE
+RV_STATE=""
+for _ in $(seq 1 60); do
+  RV_STATE=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$RV_ID")
+  [[ "$(printf '%s' "$RV_STATE" | json 'str(d["runs"])')" == "1" ]] && break
+  sleep 0.5
+done
+RV_RUNS2=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$RV_ID/runs?limit=1")
+RV_AFTER=$(printf '%s' "$RV_STATE" | json 'str(d["recoveredAt"] is None) + ":" + str(d["runs"])')
+RV_LATEST=$(printf '%s' "$RV_RUNS2" | json \
+  'str(d["items"][0]["verdict"]) + ":" + str(d["items"][0]["baselineRuns"]) + ":" + str(d["items"][0]["baselineOk"])')
+check "$RV_AFTER:$RV_LATEST" "True:1:better:1:0" \
+  "恢复后第一轮：recoveredAt 回到 null，最新历史 verdict=better 且 baseline=1/0（对比只做一次）"
+
+# 4) 恢复正常产出后的那一轮：verdict / outcome / stopReason 落在**同一条**历史行里。
+#    判定是调度器在写历史之前算的（基线 1 条 empty、0 轮 ok；这一轮 ok → better），
+#    三个字段对得上才叫「判定真的落库了」，而不是事后在页面上贴的标签。
+RV_SHAPE=$(printf '%s' "$RV_RUNS2" | json \
+  'str(d["items"][0]["verdict"]) + ":" + str(d["items"][0]["outcome"]) + ":" + str(d["items"][0]["stopReason"])')
+check "$RV_SHAPE" "better:ok:text" \
+  "恢复正常产出的那一轮历史：verdict=better / outcome=ok / stopReason=text 同一条行"
+
+# 5) 对比只做一次：再跑一轮是普通轮（recoveredAt 已是 null），三列该一起回到 null。
+#    「没比过」与「比出来是 same」必须分得开，否则 every 轮都在跟一个越来越长的历史比。
+python3 - "$DATA_DIR" "$RV_ID" <<'RVDUE2'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+conn.execute(
+    "UPDATE session_schedules SET next_run_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+    (sys.argv[2],),
+)
+conn.commit()
+RVDUE2
+RV_STATE2=""
+for _ in $(seq 1 60); do
+  RV_STATE2=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$RV_ID")
+  [[ "$(printf '%s' "$RV_STATE2" | json 'str(d["runs"])')" == "2" ]] && break
+  sleep 0.5
+done
+RV_ORDINARY=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$RV_ID/runs?limit=1" | json \
+  'str(d["items"][0]["verdict"]) + ":" + str(d["items"][0]["baselineRuns"]) + ":" + str(d["items"][0]["baselineOk"]) + ":" + str(d["items"][0]["outcome"])')
+check "$(printf '%s' "$RV_STATE2" | json 'str(d["runs"])')" "2" \
+  "再跑一轮：历史照写（runs 1 → 2），对比不因为多跑一轮而消失"
+check "$RV_ORDINARY" "None:None:None:ok" \
+  "普通轮（没有 recoveredAt）：verdict / baselineRuns / baselineOk 全 null，这一轮照样是 ok"
+
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$RV_ID"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$RV_SID"
+
 # ---- 0.96.0：定时任务一直在失败，体检与 CLI 都一眼看见 ----
 # 不真造一次失败（provider 在这一轮里是 mock，造不出 401）：直接改库写 last_error，
 # 这正是「上一次 tick 失败、用户还没修」的状态。另一条健康的任务用来证明 --failing 会过滤。

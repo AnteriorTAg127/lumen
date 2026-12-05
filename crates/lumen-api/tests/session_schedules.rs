@@ -9,6 +9,9 @@
 //!
 //! 历史行没有 HTTP 写入口——只有调度器会写（`record_schedule_run`），`/run` 只置
 //! 到期。所以这里的 fixture 额外把 `Store` 交出来，测试直接往库里种历史。
+//!
+//! 0.104.0：历史多了 `verdict` / `baselineRuns` / `baselineOk`（恢复后的第一次对比），
+//! 任务多了 `recoveredAt`（恢复的时刻）。三列只在「恢复后第一轮」有值，其余是 `null`。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -442,4 +445,135 @@ async fn pause_route_does_not_exist() {
         StatusCode::NOT_FOUND,
         "POST /pause 不应存在：人想停就是 PATCH enabled=false"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 0.104.0（迁移 v24）：改完提示词恢复之后，到底有没有变好
+// ---------------------------------------------------------------------------
+
+/// 历史里的三列要真的到得了客户端：`verdict` / `baselineRuns` / `baselineOk`。
+///
+/// 走完整链路：种 2 条基线 → POST …/resume 留下恢复时刻 → 再记一轮 `ok`
+/// （手动触发、CLI、调度器都是这条写入路径，都不带 verdict）→ store 自己算出
+/// `better` 并把基线 2/1 一起落库 → GET 出来。
+#[tokio::test]
+async fn runs_expose_verdict_fields() {
+    let (_dir, app, store) = fixture().await;
+    let session_id = seed_session(&app, "恢复后的结论").await;
+    let schedule_id = seed_schedule(&app, &session_id, "改完提示词看看").await;
+
+    // 恢复之前跑过两轮：一轮 ok、一轮 empty。这就是基线。
+    for (ran_at, outcome) in [
+        ("2026-03-01T00:00:00.000Z", ScheduleRunOutcome::Ok),
+        ("2026-03-01T00:01:00.000Z", ScheduleRunOutcome::Empty),
+    ] {
+        store
+            .record_schedule_run(NewScheduleRun {
+                schedule_id: &schedule_id,
+                ran_at,
+                outcome,
+                message_id: None,
+                error: None,
+                steps: 1,
+                stop_reason: Some("text"),
+            })
+            .await
+            .unwrap();
+    }
+
+    let (status, resumed) = send(&app, "POST", &format!("{PATH}/{schedule_id}/resume"), None).await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert!(
+        resumed["recoveredAt"].is_string(),
+        "resume 要把 recoveredAt 写成 now：{resumed}"
+    );
+
+    // 恢复后的第一轮。调度器写历史时不带 verdict，结论由 store 算。
+    store
+        .record_schedule_run(NewScheduleRun {
+            schedule_id: &schedule_id,
+            ran_at: "2026-03-01T00:02:00.000Z",
+            outcome: ScheduleRunOutcome::Ok,
+            message_id: Some("msg_after_resume"),
+            error: None,
+            steps: 2,
+            stop_reason: Some("text"),
+        })
+        .await
+        .unwrap();
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/{schedule_id}/runs"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().expect("items 是数组");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["ranAt"], json!("2026-03-01T00:02:00.000Z"));
+
+    assert_eq!(items[0]["verdict"], json!("better"), "{:?}", items[0]);
+    assert_eq!(items[0]["baselineRuns"], json!(2), "基线轮数要能读出来");
+    assert_eq!(items[0]["baselineOk"], json!(1), "基线里的 ok 数要能读出来");
+
+    // 基线那两轮不带结论：三列恒在，值为 null——「不在对比范围内」不是「比平了」。
+    for item in &items[1..] {
+        for key in ["verdict", "baselineRuns", "baselineOk"] {
+            assert!(
+                item.get(key).is_some(),
+                "{key} 键必须恒在（可为 null）：{item}"
+            );
+            assert!(item[key].is_null(), "旧轮次的 {key} 应为 null：{item}");
+        }
+    }
+
+    // 恢复时刻被这一轮用掉了：开关关掉，下一轮不会再被标一次。
+    let (status, schedule) = send(&app, "GET", &format!("{PATH}/{schedule_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{schedule}");
+    assert!(
+        schedule["recoveredAt"].is_null(),
+        "恢复后第一轮记完，recoveredAt 应回到 null：{schedule}"
+    );
+}
+
+/// `recoveredAt` 在详情 / 列表里都有；没恢复过是 `null`，恢复后是那个时刻。
+#[tokio::test]
+async fn schedule_exposes_recovered_at() {
+    let (_dir, app, _store) = fixture().await;
+    let session_id = seed_session(&app, "恢复时刻对外").await;
+    let schedule_id = seed_schedule(&app, &session_id, "看得到恢复时刻").await;
+
+    let (status, before) = send(&app, "GET", &format!("{PATH}/{schedule_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert!(
+        before.get("recoveredAt").is_some(),
+        "recoveredAt 必须是显式键（缺键会让客户端分叉）：{before}"
+    );
+    assert!(before["recoveredAt"].is_null(), "没恢复过是 null：{before}");
+
+    let (status, resumed) = send(&app, "POST", &format!("{PATH}/{schedule_id}/resume"), None).await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    let stamped = resumed["recoveredAt"]
+        .as_str()
+        .expect("恢复后 recoveredAt 必须是字符串")
+        .to_string();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&stamped).is_ok(),
+        "recoveredAt 应是 RFC3339，实际 {stamped}"
+    );
+    assert_eq!(
+        resumed["nextRunAt"], before["nextRunAt"],
+        "恢复不改 nextRunAt（恢复不是重置周期）"
+    );
+
+    // 列表与详情都要带同一个值：客户端靠它判断「这个任务刚被恢复过」。
+    let (status, detail) = send(&app, "GET", &format!("{PATH}/{schedule_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["recoveredAt"], json!(stamped));
+
+    let (status, list) = send(&app, "GET", &format!("{PATH}?session={session_id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let row = list["items"]
+        .as_array()
+        .expect("列表是 {items, count}")
+        .iter()
+        .find(|row| row["id"] == json!(schedule_id))
+        .expect("列表里应有这条任务");
+    assert_eq!(row["recoveredAt"], json!(stamped));
 }

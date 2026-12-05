@@ -221,9 +221,25 @@ async fn openapi_documents_schedule_run_shape() {
         properties["stopReason"]["type"].as_array().unwrap().len(),
         2
     );
+
+    // 0.104.0：恢复后第一轮的对比结论与它凭以对比的基线，三列都是「可空但键恒在」。
+    for key in ["verdict", "baselineRuns", "baselineOk"] {
+        let types = properties[key]["type"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{key} 应是 [t, null]：{schema}"));
+        assert_eq!(types.len(), 2, "{key} 必须同时允许 null：{schema}");
+        assert_eq!(types[1], "null", "{key} 的可空一半是 null");
+        assert!(
+            required.iter().any(|item| item == key),
+            "{key} 必填（值可为 null）：只有恢复后第一轮才有值，但这不等于「键可能不在」"
+        );
+    }
 }
 
 /// 0.102.0：`pausedReason` 是 Schedule 的可空字段，恢复端点声明 404。
+///
+/// 0.104.0：`recoveredAt` 是同一种形状（可空 + 必填键），恢复端点必须说明它写下了
+/// 「恢复的时刻」——不写这一条，前端会以为恢复只改了 enabled。
 #[tokio::test]
 async fn openapi_documents_paused_reason_and_resume() {
     let document = fetch_document().await;
@@ -246,10 +262,30 @@ async fn openapi_documents_paused_reason_and_resume() {
         "pausedReason 必填（值可为 null）：缺键会让客户端分叉"
     );
 
+    let recovered = properties["recoveredAt"]["type"]
+        .as_array()
+        .expect("recoveredAt 应是 [string, null]");
+    assert_eq!(recovered[0], "string");
+    assert_eq!(
+        recovered[1], "null",
+        "recoveredAt 可空（还没恢复过 / 对比已经做完了）"
+    );
+    assert!(
+        required.iter().any(|key| key == "recoveredAt"),
+        "recoveredAt 必填（值可为 null）：缺键会让客户端分叉"
+    );
+
     let resume = &paths["/api/session-schedules/{id}/resume"]["post"];
     assert!(
         resume["responses"]["404"].is_object(),
         "resume 要声明 404（未知 id 不是幂等成功）"
+    );
+    assert!(
+        resume["responses"]["200"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("recoveredAt"),
+        "resume 的 200 说明里要提到 recoveredAt（0.104.0 的行为变化）"
     );
     assert!(
         paths.get("/api/session-schedules/{id}/pause").is_none(),
