@@ -2803,6 +2803,48 @@ for ES_ID in "$ES_A" "$ES_B" "$ES_C"; do
 done
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$ES_SID"
 
+# 连续 5 轮没产出就自己停（0.102.0）：和上面的体检是两件事——体检只报一行，这里直接
+# 把任务停用。也不真等 5 个 tick：先插 4 条 outcome='empty'，再让调度器跑一轮，
+# 那一轮只要不是 ok 就凑够 5 轮。为了让这一轮**确定**不是 ok，把会话的 provider 指到
+# 一个不存在的 id 上：回合在 `validate_initial` 就返回「没有可用的模型」，不起网络、
+# 不重试、不受真实上游影响（这一轮结局是 failed，停因是 error，也顺带验证了停因中文化）。
+say "定时任务连续没产出自动暂停"
+AP_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"自动暂停冒烟"}' | json 'd["id"]')
+AP_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$AP_SID\",\"name\":\"冒烟·自动暂停\",\"prompt\":\"把进展摘成三行\",\"everySecs\":3600}" \
+  | json 'd["id"]')
+python3 - "$DATA_DIR" "$AP_ID" "$AP_SID" <<'APSEED'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+base = conn.execute("SELECT COUNT(*) FROM session_schedule_runs").fetchone()[0]
+conn.executemany(
+    "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,stop_reason)"
+    " VALUES(?,?,?,?,?,?,?,?)",
+    [
+        (f"srun_smoke_ap_{base + i}", sys.argv[2],
+         f"2026-01-01T00:0{i + 1}:00.000Z", "empty", None, None, 3, "tools")
+        for i in range(4)
+    ],
+)
+conn.execute("UPDATE sessions SET provider_id = 'prov_missing' WHERE id = ?", (sys.argv[3],))
+conn.commit()
+APSEED
+# 只置到期、不在请求里跑：真正的执行由 15 秒一轮的 tick 干，那也是线上唯一会暂停的时机。
+curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules/$AP_ID/run" >/dev/null
+AP_STATE=""
+for _ in $(seq 1 60); do
+  AP_STATE=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$AP_ID")
+  [[ "$(printf '%s' "$AP_STATE" | json 'str(d["enabled"])')" == "False" ]] && break
+  sleep 0.5
+done
+check "$(printf '%s' "$AP_STATE" | json 'str(d["enabled"]) + ":" + str("连续 5 轮" in (d["pausedReason"] or "")) + ":" + str("最近一次停在出错" in (d["pausedReason"] or "")) + ":" + str(d["runs"])')" \
+  "False:True:True:1" "第 5 轮没产出后任务自己停下：enabled=false、pausedReason 写明「连续 5 轮」与停因，聚合仍照常记了 runs=1"
+check "$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules/$AP_ID/resume" | json 'str(d["enabled"]) + ":" + str(d["pausedReason"])')" \
+  "True:None" "POST /resume 之后 enabled 回到 true、pausedReason 清空（恢复路径就是这一个按钮）"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$AP_ID"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$AP_SID"
+
 # 监视模式：--watch 只打印变化。跑两轮（间隔取到下限 5 秒），首轮整表 + 一行说明，
 # 第二轮要么「无变化」一行、要么变化行——两种都算过，重点是「不再刷整表」。
 say "体检监视模式"
@@ -3417,6 +3459,74 @@ check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" -X DELETE "$BASE/se
 # `{count:0,items:[]}` 会被误读成「任务还在，只是最近没跑过」。
 check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/session-schedules/$HIST_ID/runs")" \
   "404" "删任务后再查运行历史 → 404（不是空数组）"
+
+# ---- 0.102.0：自动暂停与恢复（pausedReason + POST /resume）----
+# 调度器判定「连续几轮没有产出」后会把任务停掉并写原因；这里直接写库造出那一刻的
+# 状态（2 条 empty + enabled=0 + 原因），再验证 HTTP 侧的两件事：resume 能把它叫醒、
+# 人工 PATCH enabled=false 不会留着旧原因。**没有 /pause 路由**：暂停是调度器的判断，
+# 人想停就是停用（PATCH）。
+say "定时任务自动暂停与恢复"
+AP_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"自动暂停冒烟"}' | json 'd["id"]')
+AP_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$AP_SID\",\"name\":\"冒烟·自动暂停\",\"prompt\":\"看一眼构建队列\",\"everySecs\":3600}" \
+  | json 'd["id"]')
+AP_BEFORE=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$AP_ID" | json 'd["nextRunAt"]')
+AP_PAUSED_STATE=$(python3 - "$DATA_DIR" "$AP_ID" <<'APPAUSE'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+base = conn.execute("SELECT COUNT(*) FROM session_schedule_runs").fetchone()[0]
+conn.executemany(
+    "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,stop_reason)"
+    " VALUES(?,?,?,?,?,?,?,?)",
+    [(f"srun_smoke_ap_{base + i}", sys.argv[2], f"2026-02-01T00:0{i + 1}:00.000Z",
+      "empty", None, None, 2, "tools") for i in range(2)],
+)
+conn.execute(
+    "UPDATE session_schedules SET enabled = 0, paused_reason = ? WHERE id = ?",
+    ("连续 5 轮没有产出", sys.argv[2]),
+)
+conn.commit()
+row = conn.execute(
+    "SELECT enabled, paused_reason FROM session_schedules WHERE id = ?", (sys.argv[2],)
+).fetchone()
+runs = conn.execute(
+    "SELECT COUNT(*) FROM session_schedule_runs WHERE schedule_id = ? AND outcome = 'empty'",
+    (sys.argv[2],),
+).fetchone()[0]
+print(f"{runs}:{row[0]}:{row[1]}")
+APPAUSE
+)
+check "$AP_PAUSED_STATE" "2:0:连续 5 轮没有产出" \
+  "2 条 empty + enabled=0 + 原因落库（调度器自动暂停后的状态）"
+
+AP_RESUMED=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules/$AP_ID/resume")
+check "$(printf '%s' "$AP_RESUMED" | json 'str(d["enabled"]) + ":" + str(d["pausedReason"])')" \
+  "True:None" "POST …/resume → enabled=true、pausedReason=null（原因被清掉）"
+check "$(printf '%s' "$AP_RESUMED" | json 'd["nextRunAt"]')" "$AP_BEFORE" \
+  "恢复不改 nextRunAt（到点就照常跑，没到点保持原节奏）"
+
+check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" \
+  -X POST "$BASE/session-schedules/sched_00000000000000000000000000000000/resume")" \
+  "404" "未知 id 的 resume → 404（不是幂等成功）"
+
+# 人工停用是「我主动关的」：必须清掉上一次自动暂停的原因，而不是留着旧解释。
+python3 - "$DATA_DIR" "$AP_ID" <<'APREASON'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+conn.execute(
+    "UPDATE session_schedules SET paused_reason = ? WHERE id = ?",
+    ("连续 5 轮没有产出", sys.argv[2]),
+)
+conn.commit()
+APREASON
+AP_MANUAL=$(curl -fsS "${AUTH[@]}" -X PATCH "$BASE/session-schedules/$AP_ID" \
+  -H 'content-type: application/json' -d '{"enabled":false}')
+check "$(printf '%s' "$AP_MANUAL" | json 'str(d["enabled"]) + ":" + str(d["pausedReason"])')" \
+  "False:None" "手工 PATCH enabled=false 后 pausedReason 为 null（不是留着旧原因）"
+
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$AP_ID"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$AP_SID"
 
 # ---- 0.96.0：定时任务一直在失败，体检与 CLI 都一眼看见 ----
 # 不真造一次失败（provider 在这一轮里是 mock，造不出 401）：直接改库写 last_error，

@@ -10269,9 +10269,12 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       // 本页时间口径：今天只给 HH:mm，跨天补 MM-DD（临近午夜时 3600 秒的种子必然跨天）。
       add('「下次」排成 HH:mm（跨天补 MM-DD，不是空白也不是 ISO 串）',
         info.length === 3 && info.every(row => /^(\\d{2}-\\d{2} )?\\d{2}:\\d{2}$/.test(row.next)), info.map(row => row.next).join('/'));
-      add('状态 chip 两条启用、一条禁用',
-        info.filter(row => row.chip === '启用').length === 2 && info.filter(row => row.chip === '禁用').length === 1,
-        info.map(row => row.chip).join('/'));
+      // 0.102.0 三态：人开的 / 人按停的 / **系统按停的**。第三条不复用「禁用」——那是人按的。
+      add('状态 chip 一启用、一禁用、一「已自动暂停」',
+        info.filter(row => row.chip === '启用').length === 1
+          && info.filter(row => row.chip === '禁用').length === 1
+          && info.filter(row => row.chip === '已自动暂停').length === 1,
+        info.map(row => row.id.replace('sched_demo_', '') + '=' + row.chip).join('/'));
       const broken = info.find(row => row.id === 'sched_demo_interview');
       add('lastError 行在名称下方给红字（原样显示）',
         !!broken && /mock 流/.test(broken.error), broken ? broken.error.slice(0, 70) : '没有错误行');
@@ -10280,6 +10283,21 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('「上次 / 次数」两件都有（HH:mm 或跨天 MM-DD HH:mm · N 次）',
         info.every(row => /^(\\d{2}-\\d{2} )?\\d{2}:\\d{2} · \\d+ 次$/.test(row.last)), info.map(row => row.last).join(' / '));
       add('空态此刻不该出现', !document.querySelector('[data-schedules-empty]'));
+
+      // 自动暂停（0.102.0）：种子里的访谈行是调度器连续 5 轮没产出后自己按停的。
+      const pausedRow = rows.find(node => node.getAttribute('data-schedule-row') === 'sched_demo_interview');
+      const pausedBlock = pausedRow && pausedRow.querySelector('[data-schedule-paused]');
+      const pausedText = clean(pausedBlock);
+      const pausedTitle = pausedBlock ? String(pausedBlock.getAttribute('title') || '') : '';
+      add('自动暂停行：状态写「已自动暂停」，行下有 [data-schedule-paused] 且文本含「连续 5 轮」',
+        !!pausedBlock && pausedText.includes('连续 5 轮') && pausedTitle === pausedText,
+        pausedBlock ? 'chip=' + clean(pausedRow.querySelector('.schedules-chip')) + ' · ' + pausedText.slice(0, 46) : '缺原因块');
+      const resumeButton = pausedRow && pausedRow.querySelector('[data-schedule-resume]');
+      add('自动暂停行有 [data-schedule-resume]「恢复运行」，且没有「启用」按钮',
+        !!resumeButton && clean(resumeButton) === '恢复运行'
+          && !pausedRow.querySelector('[data-schedule-toggle]')
+          && ![...pausedRow.querySelectorAll('button')].some(node => clean(node) === '启用'),
+        pausedRow ? 'resume=' + clean(resumeButton) + ' · toggle=' + (pausedRow.querySelector('[data-schedule-toggle]') ? '仍在' : '没有') : '缺暂停行');
 
       // 失败筛选（0.96.0）：两个档位 + 实时计数，失败行按钮叫「重试」。
       const filters = [...document.querySelectorAll('[data-schedules-filter]')];
@@ -10295,8 +10313,10 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           && !!failingButton && failingButton.getAttribute('aria-pressed') === 'false',
         [allButton, failingButton].map(node => node ? node.getAttribute('aria-pressed') : '缺').join('/'));
       add('「全部 3」与三行任务同数', !!allButton && clean(allButton) === '全部 3', clean(allButton));
-      add('「一直在失败 1」只算 lastError + enabled',
-        !!failingButton && clean(failingButton) === '一直在失败 1', clean(failingButton));
+      // 口径没动（lastError 非空 且 enabled）：自动暂停的访谈行 enabled=false，所以这一档是 0。
+      // 「被系统按停」不是「正在失败」——那一行有自己的原因块和「恢复运行」，混进失败档反而看不见。
+      add('「一直在失败 0」：自动暂停的行不算在失败里（口径仍是 lastError + enabled）',
+        !!failingButton && clean(failingButton) === '一直在失败 0', clean(failingButton));
       const retryRow = rows.find(node => node.getAttribute('data-schedule-row') === 'sched_demo_interview');
       const okRow = rows.find(node => node.getAttribute('data-schedule-row') === 'sched_demo_digest');
       add('失败行按钮文案是「重试」，正常行仍是「立即执行」',
@@ -10385,6 +10405,102 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         }
         return false;
       };
+
+      // —— 自动暂停 / 恢复运行（0.102.0）：种子里的访谈行是调度器「连续 5 轮没产出」后自己按停的
+      // （enabled=false + pausedReason），人能做的是「恢复运行」，不是「启用」（那是人按停的入口）。
+      // 演示模式里那个自动跑的回合会在某个时刻弹出「工具执行审批」浮层（它不是本页的东西，
+      // 但会盖住整页）。挡住按钮就按页面上的正常路径关掉它再点一次——不让时序把断言打成假红。
+      const clickResume = async () => {
+        const tap = () => clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-resume]');
+        if (!button) return { missing: '没有 [data-schedule-resume]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+        let click = await tap();
+        if (!click.ok && /modal-overlay/.test(String(click.detail || ''))) {
+          await dismiss();
+          click = await tap();
+        }
+        return click;
+      };
+      // 行内快照：状态 chip 的文案与 data-schedule-state、原因块在不在、「停用」按钮回没回来、toast 里有什么。
+      const interviewState = () => evaluate(cdp, `(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        if (!row) return null;
+        const chip = row.querySelector('.schedules-chip');
+        const block = row.querySelector('[data-schedule-paused]');
+        const toggle = row.querySelector('[data-schedule-toggle]');
+        const resume = row.querySelector('[data-schedule-resume]');
+        return {
+          chip: chip ? (chip.textContent || '').trim() : '',
+          state: chip ? String(chip.getAttribute('data-schedule-state') || '') : '',
+          paused: !!block,
+          text: block ? (block.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          toggle: toggle ? (toggle.textContent || '').trim() : '',
+          resume: resume ? (resume.textContent || '').trim() : '',
+          toast: [...document.querySelectorAll('.toast')].map(node => (node.textContent || '').replace(/\\s+/g, ' ').trim()).join(' | '),
+        };
+      })()`);
+
+      await dismiss();
+      const beforeResume = await interviewState();
+      add('种子里的访谈行：状态「已自动暂停」+ 原因块两行截断（title 是全文），操作列没有「停用」',
+        !!beforeResume && beforeResume.chip === '已自动暂停' && beforeResume.paused
+          && beforeResume.text.includes('连续 5 轮') && !beforeResume.toggle && beforeResume.resume === '恢复运行',
+        beforeResume ? beforeResume.chip + ' · ' + beforeResume.text.slice(0, 40) + ' · toggle=' + (beforeResume.toggle || '无') : '读不到访谈行');
+
+      const resumeClick = await clickResume();
+      const resumed = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        if (!row) return null;
+        const chip = row.querySelector('.schedules-chip');
+        if (!chip || (chip.textContent || '').trim() !== '启用') return null;
+        return true;
+      })()`, 6000);
+      const afterResume = await interviewState();
+      add('点「恢复运行」（真鼠标命中）：状态回到「启用」、行下原因块消失',
+        resumeClick.ok && !!resumed && !!afterResume && afterResume.state === 'on' && !afterResume.paused
+          && !afterResume.text,
+        !resumeClick.ok ? resumeClick.detail : (afterResume ? 'chip=' + afterResume.chip + ' · paused=' + (afterResume.paused ? '还在' : '没了') : '6 秒内没恢复'));
+      add('恢复后「停用」按钮回来，toast 说清「已恢复…下一轮 tick 就会跑，先确认提示词已改」',
+        !!afterResume && afterResume.toggle === '停用' && !afterResume.resume
+          && /已恢复「访谈摘要回灌」：下一轮 tick 就会跑，先确认提示词已改/.test(afterResume.toast),
+        afterResume ? 'toggle=' + (afterResume.toggle || '无') + ' · toast=' + afterResume.toast : '没有恢复态');
+
+      // 演示模式的内存态：刷新即回种子（mock.ts 的 scheduleSeeds() 在模块加载时重建三条）。
+      // 所以这里**不**断言「刷新后仍是启用」——那不是演示模式的既定行为，而是会红得没道理的断言。
+      // 断言的是「resume 只活在当前会话里、没被写进种子」：刷新后那一行重新是种子的「已自动暂停」，
+      // 原因块与文案都回来了。跨刷新的持久化不是这一页的事（真后端由 resume 端点保证）。
+      await cdp.send('Page.reload', { ignoreCache: true }).catch(() => {});
+      await waitForDom(cdp);
+      await dismiss();
+      const reloaded = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const block = row && row.querySelector('[data-schedule-paused]');
+        return block && (block.textContent || '').includes('连续 5 轮');
+      })()`, 8000);
+      const reloadedState = await interviewState();
+      add('刷新回到种子：resume 不跨刷新（重新显示「已自动暂停」+ 原因块，带 pausedReason 的种子还在）',
+        !!reloaded && !!reloadedState && reloadedState.chip === '已自动暂停' && reloadedState.paused,
+        reloadedState ? 'chip=' + reloadedState.chip + ' · ' + reloadedState.text.slice(0, 32) : '刷新后读不到种子');
+
+      // 后面的失败筛选 / 重试 / 启停流程按「访谈行是启用 + 带 lastError」的原形状跑：刷新后再恢复一次。
+      await dismiss();
+      const again = await clickResume();
+      const againDone = again.ok ? await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const chip = row && row.querySelector('.schedules-chip');
+        return !!chip && (chip.textContent || '').trim() === '启用' && !row.querySelector('[data-schedule-paused]');
+      })()`, 6000) : null;
+      if (!againDone) {
+        add('刷新后再恢复一次（后续流程依赖启用态）', false, again.detail || '6 秒内没恢复');
+        return checks;
+      }
 
       // —— 最近结果（0.97.0）：真鼠标点正文展开/收起；跳转入口只在有 lastMessageId 时出现。
       const resultState = async id => evaluate(cdp, `(() => {
@@ -10675,19 +10791,46 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       await dismiss();
       // 整页刷新会把前面注入的 window.confirm 垫片一起冲掉，后面删空流程还要点「删除」，重新装回来。
       await evaluate(cdp, '(() => { window.confirm = () => true; return true; })()');
+      // 0.102.0：整页重载 = 演示库重新播种，访谈行回来时又是「已自动暂停」。而「一直在失败」的
+      // 口径是 `lastError` 非空 **且** `enabled`——暂停行不算在内，所以失败档此刻是空的。
+      // 两条规则叠在一起不是 bug：这一段要验的是「档位跟着地址栏恢复」，所以先确认档位还在，
+      // 再按页面上的正常路径把访谈行恢复回来（切「全部」→ 点「恢复运行」→ 切回失败档），
+      // 后面的重试流程才有的点。
       const persisted = await waitFor(`(() => {
-        const rows = [...document.querySelectorAll('[data-schedule-row]')];
         const button = document.querySelector('[data-schedules-filter="failing"]');
-        if (rows.length !== 1 || !button || button.getAttribute('aria-pressed') !== 'true') return null;
+        if (!button || button.getAttribute('aria-pressed') !== 'true') return null;
         return {
-          id: rows[0].getAttribute('data-schedule-row'),
+          rows: document.querySelectorAll('[data-schedule-row]').length,
           search: location.search,
-          retried: rows[0].getAttribute('data-schedule-retried'),
+          empty: Boolean(document.querySelector('[data-schedules-empty]')),
         };
       })()`, 9000);
-      add('刷新后筛选仍在：仍只有失败行、按钮仍高亮',
-        !!persisted && persisted.id === 'sched_demo_interview' && /filter=failing/.test(persisted.search),
-        persisted ? persisted.id + ' · ' + persisted.search : '9 秒内没恢复筛选');
+      add('刷新后档位仍跟着地址栏：filter=failing 还在、按钮仍高亮（此刻失败档为空：暂停行不算失败）',
+        !!persisted && /filter=failing/.test(persisted.search) && persisted.rows === 0,
+        persisted ? 'rows=' + persisted.rows + ' · ' + persisted.search : '9 秒内没恢复档位');
+
+      await clickFilter('[data-schedules-filter="all"]');
+      const resumeTapAfterReload = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-resume]');
+        if (!button) return { missing: '刷新后访谈行没有 [data-schedule-resume]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const reopened = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const chip = row && row.querySelector('.schedules-chip');
+        return !!chip && (chip.textContent || '').trim() === '启用' && !row.querySelector('[data-schedule-paused]');
+      })()`, 6000);
+      const refiltered = await clickFilter('[data-schedules-filter="failing"]');
+      add('刷新回种子后真鼠标点「恢复运行」能把它开回来，失败行重新出现（后续重试流程的点）',
+        resumeTapAfterReload.ok && !!reopened && refiltered.ok && !!persisted,
+        resumeTapAfterReload.ok
+          ? (reopened ? '已恢复' : '6 秒内没恢复') + ' · 失败档点击=' + (refiltered.ok ? 'ok' : refiltered.detail)
+          : (persisted ? resumeTapAfterReload.detail : '档位就没恢复'));
 
       const beforeRetry = await evaluate(cdp, `(() => {
         const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
@@ -11271,6 +11414,60 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         }
         return false;
       };
+
+      // —— 自动暂停（0.102.0）：390 宽下原因块不许横向溢出，恢复按钮得是手指能点准的尺寸
+      // （44px 是这块屏上的可点下限；桌面端的行内按钮是 30px，那是鼠标尺寸）。
+      await dismiss();
+      const pausedShot = await evaluate(cdp, `(() => {
+        const card = document.querySelector('[data-schedule-row="${target}"]');
+        const block = card && card.querySelector('[data-schedule-paused]');
+        const text = block && block.querySelector('.schedules-paused-text');
+        const button = card && card.querySelector('[data-schedule-resume]');
+        if (!block || !button) return null;
+        const blockRect = block.getBoundingClientRect();
+        const buttonRect = button.getBoundingClientRect();
+        return {
+          chip: ((card.querySelector('.schedules-chip') || {}).textContent || '').trim(),
+          visible: blockRect.height > 0 && blockRect.width > 0
+            && blockRect.left >= -1 && blockRect.right <= window.innerWidth + 2,
+          left: Math.round(blockRect.left), right: Math.round(blockRect.right),
+          width: Math.round(blockRect.width),
+          clamp: text ? getComputedStyle(text).webkitLineClamp : '',
+          overflow: document.documentElement.scrollWidth - window.innerWidth,
+          inside: buttonRect.height > 0 && buttonRect.left >= -1 && buttonRect.right <= window.innerWidth + 2,
+        };
+      })()`);
+      add('窄屏：原因块在视口内、两行截断，整页没有横向溢出',
+        !!pausedShot && pausedShot.visible && pausedShot.clamp === '2' && pausedShot.overflow <= 2,
+        pausedShot
+          ? 'left=' + pausedShot.left + '→' + pausedShot.right + ' · 宽=' + pausedShot.width + ' · clamp=' + pausedShot.clamp
+            + ' · 溢出=' + pausedShot.overflow + ' · chip=' + pausedShot.chip
+          : '第一张卡片没有原因块');
+      const resumeTap = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="${target}"] [data-schedule-resume]');
+        if (!button) return { missing: '卡片里没有 [data-schedule-resume]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, width: Math.round(rect.width), height: Math.round(rect.height),
+          inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const resumedNarrow = await waitFor(`(() => {
+        const card = document.querySelector('[data-schedule-row="${target}"]');
+        const chip = card && card.querySelector('.schedules-chip');
+        const enabled = !!chip && (chip.textContent || '').trim() === '启用' && !card.querySelector('[data-schedule-paused]');
+        return enabled ? '启用' : null;
+      })()`);
+      // clickWithScript 只会把坐标脚本的返回值挂在 `spot` 上（外面是 { ok, detail, spot }）。
+      const tapBox = (resumeTap.spot || {});
+      add('窄屏：恢复按钮在视口内、宽高 ≥ 44px，真鼠标点完状态变「启用」（原因块一起消失）',
+        resumeTap.ok && tapBox.width >= 44 && tapBox.height >= 44 && !!pausedShot && pausedShot.inside
+          && resumedNarrow === '启用',
+        resumeTap.ok
+          ? tapBox.width + '×' + tapBox.height + ' · ' + (resumedNarrow ? '已恢复' : '7 秒内没恢复')
+          : resumeTap.detail);
 
       await dismiss();
       const toggled = await clickWithScript(cdp, `
