@@ -3,8 +3,8 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.106.0-q83`，`cargo test --workspace` 1144 passed、release smoke 664 项、
-release e2e 1086 项（66 组）、openapi 252 ops / 204 paths，Linux release 51,120,440 B。
+版本基线：`v0.107.0-r84`，`cargo test --workspace` 1149 passed、release smoke 667 项、
+release e2e 1095 项（66 组）、openapi 252 ops / 204 paths，Linux release 51,171,768 B。
 （0.92.0 时的基线是 1012 / 595 / 869；0.96.0 时是 1048 / 621 / 996。）
 
 ## 一、初始目标（m00001）
@@ -1413,3 +1413,15 @@ release 50,967,352 B；7787 = 0.104.0；openapi **251 ops / 203 paths**。
 **数字**：tests **1144**（1137 → +7：store 4 / api 2 / openapi 1）、smoke **664**（660 → +4）、e2e **1086 @ 66 组**（1077 → +9），clippy/fmt/tsc/build 全绿；release 51,120,440 B；7787 = 0.106.0；openapi **252 ops / 204 paths**（只多字段，不加端点）。
 
 **子代理报的三件真事**：①`recovery_trend` 最初从裸的 `recovery_attempts` 算，`trend.latest.promptIndex` 恒为 null，被 api 测试当场抓住 → 改由私有 `prompt_timeline()` 一次产出「升序历史 + 回填版本号的尝试 + 全量 versions」，`latest` 与 `items[0]` 结构性同源；②演示数据从 2 轮恢复变 3 轮后，「最近 3 轮」把救急浮层顶过一屏，窄屏下操作按钮掉到视口外（tops 795/846/897）——`grid-template-rows: minmax(0,1fr)` 定高、正文自己滚，按钮贴底；③改前端后 e2e 仍渲染旧 UI：`rust-embed` 是编译期内嵌，跑 e2e 时用 `LUMEN_WEB_DIR="$PWD/web/dist"` 指到磁盘上的新产物即可，不必重编 Rust。
+
+## 0.107.0 的复核（`v0.107.0-r84`）
+
+**这版解决什么**：0.106.0 能看出「哪一版赢过」，但用户仍然要自己把两版读一遍才知道 v3 到底多写了哪一句。这版给每一版算**相对上一版**的差异行。
+
+**口径**：行级 LCS，`trim_end` 后比较（尾随空格不制造噪音）、`prompt` 原样保留（差异忽略空格，回退不忽略）；只回变化行、`removed` 全部排在 `added` 前——差异是「先拿走旧句、再放进新句」这一个动作的记录，交错时用户必须先读 `kind` 才知道哪行是新的；40 行截断（`PROMPT_DIFF_LINES_MAX`），截断顺着这个顺序切尾巴，所以 `diffTruncated=true` 通常意味着「加的那些被截掉了」。`previous` 为空直接空数组：最早那版没有上一版，编成「全是你新加的」会让人以为前面删过一整版。
+
+**LCS 的退化保护**：`PROMPT_DIFF_CELLS_MAX = 4_000_000`，两边行数相乘超限就不建表、退化成「整段替换」——`n*m` 在 `i32` 上会溢出，`saturating_mul` 挡住的是 panic 而不是慢。
+
+**数字**：tests **1149**（1144 → +5：store 4 / api 1 + openapi 断言）、smoke **667**（664 → +3）、e2e **1095 @ 66 组**（1086 → +9），clippy/fmt/tsc/build 全绿；release 51,171,768 B；7787 = 0.107.0；openapi **252 ops / 204 paths**。
+
+**演示与 UI 的两个细节**：mock 里的 diff 是**真算的**（同一套 LCS 规则），不是硬编码几行——否则演示会跟真实数据说法不一致；v1 显示「没有上一版可对比」（`data-version-diff-none="first"`），只有「有上一版但没改」才写「与上一版相同」——把前者说成后者，用户会以为第一版是复制的。
