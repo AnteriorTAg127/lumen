@@ -577,10 +577,12 @@ fn record_prompt_history(
         params![ids::prefixed("sprompt"), schedule_id, prompt, replaced_at],
     )
     .map_err(db_err)?;
+    // 排序用 rowid 兜底：同一毫秒内改两次时 replaced_at 相同（Windows 时钟粒度 15 ms
+    // 更常见），此时 id 是随机 hex、排序没有语义，按插入序才能让「最新在前」成立。
     conn.execute(
         "DELETE FROM session_schedule_prompts WHERE schedule_id = ?1 AND id NOT IN \
          (SELECT id FROM session_schedule_prompts WHERE schedule_id = ?1 \
-          ORDER BY replaced_at DESC, id DESC LIMIT ?2)",
+          ORDER BY replaced_at DESC, rowid DESC LIMIT ?2)",
         params![schedule_id, SCHEDULE_PROMPTS_PER_TASK],
     )
     .map_err(db_err)?;
@@ -1395,7 +1397,7 @@ impl Store {
             let mut stmt = conn
                 .prepare(
                     "SELECT prompt, replaced_at FROM session_schedule_prompts \
-                     WHERE schedule_id = ?1 ORDER BY replaced_at DESC, id DESC LIMIT ?2",
+                     WHERE schedule_id = ?1 ORDER BY replaced_at DESC, rowid DESC LIMIT ?2",
                 )
                 .map_err(db_err)?;
             let rows = stmt
