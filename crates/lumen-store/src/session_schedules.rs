@@ -198,6 +198,20 @@ const INSIGHTS_REGRESS_MIN_RUNS: i64 = 3;
 /// 「近一半」，小数点在两次复述之间会漂。
 const INSIGHTS_SHARE_PERCENT: i64 = 40;
 
+/// 一条任务要进「该动手」名单，至少得在同一停因（`max_steps`）上撞几次（0.109.0）。
+///
+/// 2 次才算「反复」：1 次是偶发（长文件、临时加了个大任务），把它列进名单等于让
+/// 用户去调一个没坏的东西。与顶层建议的 3 轮阈值不同是有意的——建议是「这一类
+/// 停因值得注意」，名单是「这条任务值得动手」，后者门槛可以低一档。
+pub const INSIGHT_TARGET_MIN_RUNS: i64 = 2;
+
+/// `targets` 最多列几条（0.109.0）：5 条。
+///
+/// 名单是「现在该动手的」，不是「全量清单」。超过 5 条说明问题普遍到了环境层，
+/// 再多列也只会让用户从第一行读不到最后一行；完整分布看 `byStopReason` 与单条
+/// 任务的时间线。
+pub const INSIGHT_TARGET_MAX: usize = 5;
+
 /// 所有读取共用的列序，和 [`row_to_session_schedule`] 一一对应。
 const COLUMNS: &str = "id, session_id, name, prompt, every_secs, enabled, \
                        last_run_at, next_run_at, last_error, last_message_id, last_summary, \
@@ -753,6 +767,42 @@ pub struct StopReasonBucket {
     pub advice: String,
 }
 
+/// 跨任务透视里的一条「该动手」任务（0.109.0）。
+///
+/// 0.108.0 只说了「撞到步数上限占 41%」，读的人没法动手；这里把百分比落回到具体
+/// 任务上：哪几条任务贡献了这些轮次、里面几轮失败、几轮没产出、现在还开没开。
+///
+/// **只针对 `max_steps` 一种停因**（选择规则见 [`aggregate_insight_targets`]）：
+/// 它是唯一「改容量就能解决、与措辞无关」的停因。`empty` / `error` / NULL 桶指向
+/// 提示词或环境，列出任务名单只会诱导用户去改错东西。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsightTarget {
+    pub schedule_id: String,
+    pub name: String,
+    /// 这条任务在窗口内「该停因」（即 `max_steps`）的轮数（只数这些轮）。
+    pub runs: i64,
+    /// 其中 `outcome = failed` 的轮数。
+    pub failed: i64,
+    /// 其中 `outcome = empty` 的轮数（没报错，但没产出）。
+    pub empty: i64,
+    /// 这条任务在该停因最后一次出现时的停因标签（中文，用于页面副文案）。
+    ///
+    /// 当前只收 `max_steps` 一种停因，所以它恒等于 [`stop_reason_label`] 的结果；
+    /// 仍然从行上的 `stop_reason` 现算而不是写死字符串——将来若放宽筛选，标签跟着
+    /// 行变，而不是悄悄对所有任务都说「撞到步数上限」。
+    pub last_label: String,
+    /// 是否仍启用。禁用的任务不该进「该动手」名单。
+    pub enabled: bool,
+}
+
+/// [`aggregate_insight_targets`] 吃的一行：一条任务在某个停因、某个结局上的轮数。
+///
+/// 形状就是第二条 `GROUP BY schedule_id, stop_reason, outcome` 的原始结果：
+/// `(schedule_id, name, enabled, stop_reason, outcome, runs)`。抽成类型别名而不是
+/// 又一个结构体，是为了让纯函数单测能像 `aggregate_insights` 那样直接喂元组。
+pub type InsightTargetRow = (String, String, bool, Option<String>, String, i64);
+
 /// 跨任务停因透视的完整回执（0.108.0，`GET /api/session-schedules/insights`）。
 ///
 /// 它回答的问题与单条任务的历史互补：那条任务自己的时间线说明「它怎么坏的」，
@@ -771,6 +821,11 @@ pub struct ScheduleInsights {
     pub tasks: i64,
     /// 按 `runs` 降序、`reason` 升序；NULL 桶（`reason: null`）**一定在**。
     pub by_stop_reason: Vec<StopReasonBucket>,
+    /// 该动手的具体任务（0.109.0）：只看 `max_steps`、只看启用中的任务，
+    /// 按该停因轮数降序、名字升序，最多 [`INSIGHT_TARGET_MAX`] 条。
+    ///
+    /// 空数组是正常结果（没有集中的容量问题），不是错误。
+    pub targets: Vec<InsightTarget>,
     /// 全局结论，0–3 条；没命中任何规则时是一条「没有明显集中的停因」。
     pub advice: Vec<String>,
 }
@@ -2043,8 +2098,12 @@ impl Store {
 
     /// 跨任务停因透视（0.108.0）：窗口内所有任务按 `stop_reason` 归堆。
     ///
-    /// **一条 SQL**：一条 `GROUP BY stop_reason, outcome, verdict` 的聚合（外加
-    /// 一个 `COUNT(DISTINCT schedule_id)` 的子查询），全部计数在 Rust 里从行上累加。
+    /// **常数条 SQL（0.109.0 起是两条）**：第一条 `GROUP BY stop_reason, outcome,
+    /// verdict` 的聚合（外加一个 `COUNT(DISTINCT schedule_id)` 的子查询）给桶；第二条
+    /// 同样带窗口、`JOIN session_schedules` 的 `GROUP BY schedule_id, stop_reason,
+    /// outcome` 给 `targets`。两条都用同一个 `?1`（`since` 的日期前缀），不会出现
+    /// 「桶按 30 天、名单按 29 天」的对不上。
+    ///
     /// 不做「先列任务、再逐任务查历史」——那是 N+1，而这里要的恰恰是**跨任务**的
     /// 合计，逐任务查出来还得再合一遍，白读。
     ///
@@ -2096,11 +2155,42 @@ impl Store {
                     tasks = row_tasks;
                     out.push((reason, outcome, verdict, runs));
                 }
-                Ok((tasks, out))
+                // 第二条：同样带窗口的任务级聚合，给 `targets`。在 SQL 里就把
+                // `max_steps` 与 `enabled = 1` 筛掉，纯函数里再筛一遍是为了单测能
+                // 直接证明「empty 桶 5 轮也不进名单」，而不是信 SQL。
+                let target_sql = "SELECT r.schedule_id AS schedule_id, s.name AS name, \
+                                         s.enabled AS enabled, r.stop_reason AS stop_reason, \
+                                         r.outcome AS outcome, COUNT(*) AS runs \
+                                  FROM session_schedule_runs r \
+                                  JOIN session_schedules s ON s.id = r.schedule_id \
+                                  WHERE r.ran_at >= ?1 AND r.stop_reason = 'max_steps' \
+                                    AND s.enabled = 1 \
+                                  GROUP BY r.schedule_id, s.name, s.enabled, \
+                                           r.stop_reason, r.outcome";
+                let mut target_stmt = conn.prepare(target_sql).map_err(db_err)?;
+                let mut targets: Vec<InsightTargetRow> = Vec::new();
+                let target_rows = target_stmt
+                    .query_map(params![day], |row| {
+                        Ok((
+                            row.get::<_, String>("schedule_id")?,
+                            row.get::<_, String>("name")?,
+                            row.get::<_, i64>("enabled")? != 0,
+                            row.get::<_, Option<String>>("stop_reason")?,
+                            row.get::<_, String>("outcome")?,
+                            row.get::<_, i64>("runs")?,
+                        ))
+                    })
+                    .map_err(db_err)?;
+                for row in target_rows {
+                    targets.push(row.map_err(db_err)?);
+                }
+                Ok((tasks, out, targets))
             })
             .await?;
-        let (tasks, rows) = rows;
-        Ok(aggregate_insights(days, &since, tasks, &rows))
+        let (tasks, rows, target_rows) = rows;
+        let mut insights = aggregate_insights(days, &since, tasks, &rows);
+        insights.targets = aggregate_insight_targets(&target_rows);
+        Ok(insights)
     }
 }
 
@@ -2244,8 +2334,84 @@ pub fn aggregate_insights(
         runs: total,
         tasks,
         by_stop_reason: buckets,
+        // `targets` 由第二条 SQL 的聚合单独算（[`aggregate_insight_targets`]）：
+        // 它要 JOIN 任务表拿 name/enabled，形状与本函数的行不同。这里留空而不是
+        // 塞个占位，调用方（`schedule_insights`）一定会覆盖它。
+        targets: Vec::new(),
         advice,
     }
+}
+
+/// `targets` 的纯函数部分（0.109.0）：吃任务级聚合行，吐「该动手」名单。
+///
+/// 行的形状见 [`InsightTargetRow`]（`GROUP BY schedule_id, stop_reason, outcome`）。
+/// 判断全在这里，单测不必起库。四条选择规则（也是文档里写的那四条）：
+///
+/// 1. **只收 `max_steps`**：它是唯一「改容量就能解决、与措辞无关」的停因。
+///    `empty` / `error` / NULL 指向提示词或环境，列名单只会诱导用户去改错东西。
+/// 2. **该停因轮数 ≥ [`INSIGHT_TARGET_MIN_RUNS`]（2）**：1 次是偶发，2 次才算反复。
+/// 3. **只看 `enabled` 的任务**：已停用的任务不在「该动手」里（改它也没意义）。
+/// 4. **轮数降序、名字升序，最多 [`INSIGHT_TARGET_MAX`] 条**；同轮数同名时再按
+///    `schedule_id` 升序，保证输出稳定（排序结果不该取决于 SQL 的返回顺序）。
+///
+/// 返回空 `Vec` 是正常结果（没有集中的容量问题），不是错误。
+pub fn aggregate_insight_targets(rows: &[InsightTargetRow]) -> Vec<InsightTarget> {
+    let mut targets: Vec<InsightTarget> = Vec::new();
+    for (schedule_id, name, enabled, reason, outcome, count) in rows {
+        // 规则 1：只收 `max_steps`。SQL 已经筛过，这里再筛一遍——纯函数的筛选规则
+        // 必须能被单测直接证明，而不是「信那条 SQL 写对了」。
+        if reason.as_deref() != Some("max_steps") {
+            continue;
+        }
+        // 规则 3：停用的任务不进名单。
+        if !*enabled {
+            continue;
+        }
+        // 负数/零行只可能是调用方喂错了；按 0 处理，不让它混进名单。
+        let count = (*count).max(0);
+        if count == 0 {
+            continue;
+        }
+        let index = match targets
+            .iter()
+            .position(|target| target.schedule_id == *schedule_id)
+        {
+            Some(index) => index,
+            None => {
+                targets.push(InsightTarget {
+                    schedule_id: schedule_id.clone(),
+                    name: name.clone(),
+                    runs: 0,
+                    failed: 0,
+                    empty: 0,
+                    // 只收 max_steps，所以这里恒为「撞到步数上限」；从行上的
+                    // reason 现算是为了将来放宽筛选时标签不会说谎。
+                    last_label: stop_reason_label(reason.as_deref().unwrap_or_default()).to_owned(),
+                    enabled: *enabled,
+                });
+                targets.len() - 1
+            }
+        };
+        let target = &mut targets[index];
+        target.runs += count;
+        match outcome.as_str() {
+            "failed" => target.failed += count,
+            "empty" => target.empty += count,
+            // 其它结局（ok 等）：`runs` 照算，两个细分计数不加。
+            _ => {}
+        }
+    }
+    // 规则 2：少于 2 轮的不算「反复」。
+    targets.retain(|target| target.runs >= INSIGHT_TARGET_MIN_RUNS);
+    // 规则 4：轮数降序、名字升序（同轮数同名再看 id，保证稳定）。
+    targets.sort_by(|a, b| {
+        b.runs
+            .cmp(&a.runs)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.schedule_id.cmp(&b.schedule_id))
+    });
+    targets.truncate(INSIGHT_TARGET_MAX);
+    targets
 }
 
 /// 一个桶的针对性建议（0.108.0）：只给一句，没有就空串。

@@ -1043,3 +1043,99 @@ async fn insights_group_by_stop_reason() {
     assert!(!advice.is_empty(), "有集中的停因就必须给结论：{body}");
     assert!(advice.len() <= 3, "{body}");
 }
+
+// ---------------------------------------------------------------------------
+// 0.109.0：targets（只反查 max_steps 的具体任务）
+// ---------------------------------------------------------------------------
+
+/// 没有容量型停因时：`targets` 是空数组（不是 null、不是缺字段）。
+#[tokio::test]
+async fn insights_targets_empty_without_capacity_runs() {
+    let (_dir, app, store) = fixture().await;
+    let session = seed_session(&app, "没有容量问题").await;
+    let schedule = seed_schedule(&app, &session, "只空产出").await;
+    let now = lumen_core::time::now_iso();
+    // 3 轮 empty：这是提示词/收敛条件问题，不该进「该动手」名单。
+    for _ in 0..3 {
+        store
+            .record_session_schedule_run(
+                &schedule,
+                &now,
+                ScheduleRunOutcome::Empty,
+                None,
+                None,
+                3,
+                Some("empty"),
+                None,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+    }
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/insights"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let targets = body["targets"]
+        .as_array()
+        .expect("targets 必须是数组：{body}");
+    assert!(targets.is_empty(), "empty 桶不进名单：{body}");
+}
+
+/// 有容量型停因时：形状对（camelCase 全字段）、至少 2 轮、按轮数降序。
+#[tokio::test]
+async fn insights_targets_list_max_steps_tasks() {
+    let (_dir, app, store) = fixture().await;
+    let session_a = seed_session(&app, "容量任务 A").await;
+    let alpha = seed_schedule(&app, &session_a, "任务 A").await;
+    let session_b = seed_session(&app, "容量任务 B").await;
+    let beta = seed_schedule(&app, &session_b, "任务 B").await;
+    let now = lumen_core::time::now_iso();
+    let rows: [(&str, ScheduleRunOutcome, &str); 5] = [
+        (&alpha, ScheduleRunOutcome::Failed, "max_steps"),
+        (&alpha, ScheduleRunOutcome::Failed, "max_steps"),
+        (&alpha, ScheduleRunOutcome::Empty, "max_steps"),
+        (&beta, ScheduleRunOutcome::Failed, "max_steps"),
+        (&beta, ScheduleRunOutcome::Empty, "max_steps"),
+    ];
+    for (schedule_id, outcome, stop_reason) in rows {
+        store
+            .record_session_schedule_run(
+                schedule_id,
+                &now,
+                outcome,
+                None,
+                None,
+                12,
+                Some(stop_reason),
+                None,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+    }
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/insights"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let targets = body["targets"].as_array().expect("targets 必须是数组");
+    assert_eq!(targets.len(), 2, "两条任务都撞过 max_steps：{body}");
+
+    let first = &targets[0];
+    assert_eq!(first["scheduleId"], alpha, "轮数多的在前：{body}");
+    assert_eq!(first["name"], "任务 A");
+    assert_eq!(first["runs"], 3);
+    assert_eq!(first["failed"], 2);
+    assert_eq!(first["empty"], 1);
+    assert_eq!(first["lastLabel"], "撞到步数上限");
+    assert_eq!(first["enabled"], true);
+    assert!(
+        first["runs"].as_i64().unwrap() >= 2,
+        "名单里的任务至少撞过 2 轮：{body}"
+    );
+
+    let second = &targets[1];
+    assert_eq!(second["scheduleId"], beta);
+    assert_eq!(second["runs"], 2);
+    assert!(second["runs"].as_i64().unwrap() <= first["runs"].as_i64().unwrap());
+}

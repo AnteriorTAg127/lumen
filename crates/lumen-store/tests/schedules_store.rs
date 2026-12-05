@@ -12,8 +12,9 @@ use lumen_core::models::Session;
 use lumen_core::time;
 use lumen_core::Error;
 use lumen_store::{
-    aggregate_insights, NewScheduleRun, NewSessionSchedule, RunVerdict, ScheduleRunOutcome,
-    SessionSchedulePatch, Store, EMPTY_STREAK_WINDOW, SCHEDULE_RUNS_PER_TASK,
+    aggregate_insight_targets, aggregate_insights, NewScheduleRun, NewSessionSchedule, RunVerdict,
+    ScheduleRunOutcome, SessionSchedulePatch, Store, EMPTY_STREAK_WINDOW, INSIGHT_TARGET_MAX,
+    SCHEDULE_RUNS_PER_TASK,
 };
 
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
@@ -3091,4 +3092,106 @@ fn insights_advice_fallback_when_nothing_clustered() {
     assert_eq!(out.runs, 0);
     assert!(out.by_stop_reason.is_empty());
     assert_eq!(out.advice.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 0.109.0：`targets`（只反查 max_steps、只列启用中的任务）的纯函数
+// ---------------------------------------------------------------------------
+
+/// 一行任务级聚合：`(schedule_id, name, enabled, stop_reason, outcome, 轮数)`。
+///
+/// 这就是第二条 `GROUP BY schedule_id, stop_reason, outcome` 的形状。四条选择规则
+/// 全在 `aggregate_insight_targets` 里，所以这些用例同样不起库。
+fn trow(
+    schedule_id: &str,
+    name: &str,
+    enabled: bool,
+    reason: Option<&str>,
+    outcome: &str,
+    count: i64,
+) -> lumen_store::InsightTargetRow {
+    (
+        schedule_id.to_owned(),
+        name.to_owned(),
+        enabled,
+        reason.map(str::to_owned),
+        outcome.to_owned(),
+        count,
+    )
+}
+
+/// 规则 1：只收 `max_steps`。`empty` 桶哪怕 5 轮也不进名单。
+#[test]
+fn insight_targets_only_max_steps() {
+    let rows = [
+        trow("s_a", "步数任务", true, Some("max_steps"), "failed", 2),
+        trow("s_b", "空产出任务", true, Some("empty"), "empty", 5),
+        trow("s_c", "出错任务", true, Some("error"), "failed", 4),
+        trow("s_d", "没记录任务", true, None, "empty", 3),
+        trow("s_e", "正常任务", true, Some("text"), "ok", 6),
+    ];
+    let targets = aggregate_insight_targets(&rows);
+    assert_eq!(targets.len(), 1, "{targets:?}");
+    assert_eq!(targets[0].schedule_id, "s_a");
+    assert_eq!(targets[0].last_label, "撞到步数上限");
+    assert_eq!(targets[0].failed, 2);
+    assert_eq!(targets[0].empty, 0);
+}
+
+/// 规则 2：同一任务该停因 `< 2` 轮不产生 target（1 次是偶发）。
+#[test]
+fn insight_targets_skip_single_occurrence() {
+    let rows = [
+        trow("s_a", "偶发撞限", true, Some("max_steps"), "failed", 1),
+        trow("s_b", "反复撞限", true, Some("max_steps"), "failed", 1),
+        trow("s_b", "反复撞限", true, Some("max_steps"), "empty", 1),
+    ];
+    let targets = aggregate_insight_targets(&rows);
+    assert_eq!(targets.len(), 1, "只有累计 2 轮的 s_b 进名单：{targets:?}");
+    assert_eq!(targets[0].schedule_id, "s_b");
+    assert_eq!(targets[0].runs, 2);
+    assert_eq!(targets[0].failed, 1);
+    assert_eq!(targets[0].empty, 1);
+}
+
+/// 规则 3：禁用的任务被排除，哪怕它撞了很多次。
+#[test]
+fn insight_targets_exclude_disabled() {
+    let rows = [
+        trow("s_a", "已停用", false, Some("max_steps"), "failed", 9),
+        trow("s_b", "启用中", true, Some("max_steps"), "failed", 2),
+    ];
+    let targets = aggregate_insight_targets(&rows);
+    assert_eq!(targets.len(), 1, "{targets:?}");
+    assert_eq!(targets[0].schedule_id, "s_b");
+    assert!(targets[0].enabled);
+}
+
+/// 规则 4：轮数降序、名字升序，最多 `INSIGHT_TARGET_MAX` 条。
+#[test]
+fn insight_targets_sorted_and_truncated() {
+    // 7 条都 ≥2 轮；`s_5`/`s_6` 与 `s_2` 同为 2 轮，按名字升序（同名再看 id）。
+    let rows = [
+        trow("s_1", "A·5 轮", true, Some("max_steps"), "failed", 5),
+        trow("s_2", "B·2 轮", true, Some("max_steps"), "empty", 2),
+        trow("s_3", "C·4 轮", true, Some("max_steps"), "failed", 4),
+        trow("s_4", "D·3 轮", true, Some("max_steps"), "failed", 3),
+        trow("s_5", "B·2 轮", true, Some("max_steps"), "failed", 2),
+        trow("s_6", "E·2 轮", true, Some("max_steps"), "failed", 2),
+        trow("s_7", "F·2 轮", true, Some("max_steps"), "failed", 2),
+    ];
+    let targets = aggregate_insight_targets(&rows);
+    assert_eq!(
+        targets.len(),
+        INSIGHT_TARGET_MAX,
+        "最多 {INSIGHT_TARGET_MAX} 条：{targets:?}"
+    );
+    let runs: Vec<i64> = targets.iter().map(|target| target.runs).collect();
+    assert_eq!(runs, vec![5, 4, 3, 2, 2], "轮数降序：{runs:?}");
+    let names: Vec<&str> = targets.iter().map(|target| target.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["A·5 轮", "C·4 轮", "D·3 轮", "B·2 轮", "B·2 轮"],
+        "同轮数按名字升序、同名再按 id 升序（s_2 在 s_5 前）：{names:?}"
+    );
 }

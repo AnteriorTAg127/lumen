@@ -4318,7 +4318,7 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 | `GET /api/session-schedules/{id}/runs` | 最近 N 轮运行历史（0.99.0）；0.104.0 起每项还带 `verdict` / `baselineRuns` / `baselineOk`（恢复后第一次对比的结论与它的基线） | `?limit=1..200`（缺省 20） | `{count, items: ScheduleRun[]}` | 400 `bad_request`：`limit` 不是 1–200 的整数（`limit 必须是 1–200 的整数`）；404 `not_found` |
 | `GET /api/session-schedules/{id}/rescue` | **抢救建议**（0.103.0）：为什么被暂停、下一步改什么、草稿提示词。**只读**，不改任务、不恢复。0.105.0 起多带 `previousPrompts`（被替换掉的旧提示词，最新在前、最多 5 条、不含当前这一版） | — | `{schedule, pausedReason, runs, diagnosis, suggestions, draftPrompt, alreadyHasClause, previousPrompts}` | 404 `not_found`（未知 id） |
 | `GET /api/session-schedules/{id}/attempts` | **恢复尝试时间线**（0.105.0）：只含带 `verdict` 的行（= 每次恢复后的第一轮）+ 一句纯算出来的趋势建议。0.106.0 起每项带 `promptIndex`（这次恢复用的是第几版提示词），并固定附带 `versions[]`（每一版提示词的战绩）。**只读** | `?limit=1..50`（缺省 10，只截 `items`） | `{items: RecoveryAttempt[], trend: RecoveryTrend, versions: PromptVersion[]}` | 400 `bad_request`：`limit` 不是 1–50 的整数（`limit 必须是 1–50 的整数`）；404 `not_found` |
-| `GET /api/session-schedules/insights` | **跨任务停因透视**（0.108.0）：按 `stopReason` 把所有任务在窗口内的轮次归堆，回答「另外几条任务是不是也卡在同一个地方」。**只读**，没有 `limit` | `?days=1..365`（缺省 30） | `{days, since, runs, tasks, byStopReason: StopReasonBucket[], advice: string[]}` | 400 `bad_request`：`days` 不是 1–365 的整数（`days 必须是 1–365 的整数`）；**没有 404**（这条路径没有 `id`） |
+| `GET /api/session-schedules/insights` | **跨任务停因透视**（0.108.0）：按 `stopReason` 把所有任务在窗口内的轮次归堆，回答「另外几条任务是不是也卡在同一个地方」。**只读**，没有 `limit` | `?days=1..365`（缺省 30） | `{days, since, runs, tasks, byStopReason: StopReasonBucket[], targets: InsightTarget[], advice: string[]}` | 400 `bad_request`：`days` 不是 1–365 的整数（`days 必须是 1–365 的整数`）；**没有 404**（这条路径没有 `id`） |
 
 `Schedule`（`SchedulePatch` 是同一形状去掉 `id` / `sessionId` / 时间戳，全部可选）：
 
@@ -4978,6 +4978,12 @@ Authorization: Bearer <token>
     { "reason": null, "label": "没记录（0.100.0 之前）", "runs": 4, "ok": 3, "empty": 1, "failed": 0,
       "better": 0, "same": 0, "worse": 0, "advice": "" }
   ],
+  "targets": [
+    { "scheduleId": "ss_7f3a", "name": "每日构建摘要", "runs": 8, "failed": 5, "empty": 3,
+      "lastLabel": "撞到步数上限", "enabled": true },
+    { "scheduleId": "ss_91c2", "name": "依赖升级巡检", "runs": 4, "failed": 4, "empty": 0,
+      "lastLabel": "撞到步数上限", "enabled": true }
+  ],
   "advice": [
     "「撞到步数上限」这类停因恢复后更容易变差：先停手，别在提示词上继续加字",
     "近一半的轮次撞在步数上限：这是容量问题，不是措辞问题",
@@ -4993,7 +4999,30 @@ Authorization: Bearer <token>
 | `runs` | 整数 | 窗口内总轮数 = 各桶 `runs` 之和 |
 | `tasks` | 整数 | 窗口内有过轮次的任务数（`COUNT(DISTINCT schedule_id)`） |
 | `byStopReason` | 数组 | 按 `runs` 降序、`reason` 升序；**`reason: null` 的桶一定在**（见下） |
+| `targets` | `InsightTarget[]` | **0.109.0**：该动手的具体任务。只针对 `max_steps`、只含启用中的任务，按该停因轮数降序、名字升序，最多 5 条；**空数组是正常结果**（见下） |
 | `advice` | `string[]` | 全局结论，0–3 条；没命中任何规则时是一条「没有明显集中的停因：继续按单条任务的时间线看」 |
+
+**`targets`：把百分比落回到具体任务（0.109.0）**。`byStopReason` 只说「撞到步数上限占
+41%」，读的人没法动手；`targets` 回答「是哪几条」。每项：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `scheduleId` | string | 任务 id，可直接拼 `/api/session-schedules/{id}` 看它的时间线 |
+| `name` | string | 任务名 |
+| `runs` | 整数 | 这条任务在窗口内 **`max_steps`** 的轮数（只数这些轮），至少 2 |
+| `failed` / `empty` | 整数 | 其中 `outcome = failed` / `empty` 的轮数 |
+| `lastLabel` | string | 该停因最后一次出现时的中文标签；当前恒为「撞到步数上限」 |
+| `enabled` | boolean | 是否仍启用（名单只含 `true`，字段保留供前端直接渲染） |
+
+选择规则（实现见 `aggregate_insight_targets`，也是文档里写死的契约）：
+
+1. **只针对 `max_steps`**。它是唯一「改容量就能解决、与措辞无关」的停因；`empty` /
+   `error` / `null` 指向提示词或环境，列名单只会诱导用户去改错东西。
+2. 窗口内该停因轮数 **≥ 2**（`INSIGHT_TARGET_MIN_RUNS`）：一次是偶发，两次才算「反复」。
+3. **只看 `enabled = 1` 的任务**：已停用的任务不在「该动手」名单里。
+4. 按该停因轮数**降序**、名字**升序**，最多 **5** 条（`INSIGHT_TARGET_MAX`）。
+
+`targets: []` 是正常结果——没有集中的容量问题，不是错误，也不是「统计失败」。
 
 **时间窗**：`ran_at >= since` 的 UTC 当天零点起算，含当天，口径与 `/api/skills/usage` 一致
 （往前 `days - 1` 天那天起）。SQL 里比的是 `YYYY-MM-DD` 这个**日期前缀**而不是
@@ -5043,13 +5072,16 @@ Authorization: Bearer <token>
 `max_turn_steps`，结构问题）；NULL 桶 →（先升级到 0.100.0 之后再按成因看）；`worse > better` →（回退上一版）；`failed ≥ 40%` →
 （看错误文本与鉴权）；`empty ≥ 40%` →（补收敛条件）；其余空串。
 
-**实现要点**：一条 SQL（`GROUP BY stop_reason, outcome, verdict`，外加一个
-`COUNT(DISTINCT schedule_id)` 子查询数任务），在 Rust 里归堆——**不是**「先列任务再逐任务
-查历史」的 N+1。聚合逻辑是纯函数 `aggregate_insights(days, since, tasks, &rows)`，单测直接
-喂行数据，不必起库。
+**实现要点**：常数条 SQL（0.109.0 起两条，同一窗口 `since`）。第一条
+`GROUP BY stop_reason, outcome, verdict`（外加一个 `COUNT(DISTINCT schedule_id)` 子查询数
+任务）给桶；第二条 `JOIN session_schedules` 后 `GROUP BY schedule_id, stop_reason, outcome`
+给 `targets`，并在 SQL 里就筛掉 `stop_reason != 'max_steps'` 与 `enabled != 1`。两条都在
+Rust 里归堆——**不是**「先列任务再逐任务查历史」的 N+1。聚合逻辑是纯函数
+`aggregate_insights(days, since, tasks, &rows)` 与 `aggregate_insight_targets(&rows)`，单测
+直接喂行数据，不必起库。
 
 **空窗口**：没有任务、或窗口内一轮都没跑过 → 仍是 **200**，`runs: 0`、`tasks: 0`、
-`byStopReason: []`，`advice` 是一条兜底句。空窗口不是错误：它是「这段时间真的没跑」，
+`byStopReason: []`、`targets: []`，`advice` 是一条兜底句。空窗口不是错误：它是「这段时间真的没跑」，
 必须和「接口坏了」分得开。
 
 ## 技能库（Skills）

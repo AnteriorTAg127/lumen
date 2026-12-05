@@ -1819,11 +1819,41 @@ fn stop_reason_bucket_schema() -> Value {
        })
 }
 
+/// 跨任务透视里的一条「该动手」任务（0.109.0）。
+fn insight_target_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["scheduleId", "name", "runs", "failed", "empty", "lastLabel", "enabled"],
+        "properties": {
+            "scheduleId": {
+                "type": "string",
+                "description": "任务 id，可直接拼 /api/session-schedules/{id} 去看它的时间线"
+            },
+            "name": { "type": "string", "description": "任务名（用户起的名，不是 id）" },
+            "runs": {
+                "type": "integer",
+                "minimum": 2,
+                "description": "这条任务在窗口内该停因（max_steps）的轮数，只数这些轮；至少 2 轮才会出现"
+            },
+            "failed": { "type": "integer", "minimum": 0, "description": "其中 outcome=failed 的轮数" },
+            "empty": { "type": "integer", "minimum": 0, "description": "其中 outcome=empty 的轮数（没报错但没产出）" },
+            "lastLabel": {
+                "type": "string",
+                "description": "这条任务在该停因最后一次出现时的中文标签；当前只收 max_steps，所以恒为「撞到步数上限」"
+            },
+            "enabled": {
+                "type": "boolean",
+                "description": "是否仍启用。名单只含 enabled=true 的任务，所以这里恒为 true；字段仍返回，供前端直接渲染开关而不必再查一次"
+            }
+        }
+    })
+}
+
 /// `GET /api/session-schedules/insights` 的回执（0.108.0）。
 fn schedule_insights_schema() -> Value {
     json!({
            "type": "object",
-           "required": ["days", "since", "runs", "tasks", "byStopReason", "advice"],
+           "required": ["days", "since", "runs", "tasks", "byStopReason", "targets", "advice"],
            "properties": {
                "days": { "type": "integer", "minimum": 1, "maximum": 365, "description": "实际生效的窗口天数（夹过之后的值）" },
                "since": {
@@ -1836,6 +1866,12 @@ fn schedule_insights_schema() -> Value {
                    "type": "array",
                    "items": { "$ref": "#/components/schemas/StopReasonBucket" },
                    "description": "按 runs 降序、reason 升序（同轮数时具体停因排在 NULL 桶之前）。NULL 桶一定在其中"
+               },
+               "targets": {
+                   "type": "array",
+                   "maxItems": 5,
+                   "items": { "$ref": "#/components/schemas/InsightTarget" },
+    "description": "该动手的具体任务（0.109.0）：只针对 max_steps（唯一「改容量就能解决、与措辞无关」的停因），只含 enabled 的任务，按该停因轮数降序、名字升序，最多 5 条。空数组是正常结果（没有集中的容量问题），不是错误"
                },
                "advice": {
                    "type": "array",
@@ -2475,14 +2511,17 @@ pub fn document() -> Value {
                         悄悄改成 30 天等于替调用方回答了一个他没问的问题"
                 }));
                 op["responses"]["200"] = json!({
-                    "description": "{ days, since, runs, tasks, byStopReason: [StopReasonBucket…], advice: [string…] }（0.108.0）。\
-                        一条 SQL 的 GROUP BY stop_reason, outcome, verdict 聚合，在 Rust 里归堆，没有 N+1。\
+                    "description": "{ days, since, runs, tasks, byStopReason: [StopReasonBucket…], targets: [InsightTarget…], advice: [string…] }（0.108.0 / targets 0.109.0）。\
+                        两条 SQL（同一窗口）：GROUP BY stop_reason, outcome, verdict 归桶；\
+                        再 JOIN 任务表按 schedule_id, stop_reason, outcome 聚合出 targets，都没有 N+1。\
                         byStopReason 按 runs 降序、reason 升序（同轮数时具体停因排在 NULL 桶之前）；\
                         reason 为 null 的那一桶**一定存在**：那是 0.100.0 之前的行（当时还没有 stop_reason 列），\
                         标签固定「没记录（0.100.0 之前）」——把它丢掉会让 runs 与各桶之和对不上，\
                         而「数据比行为少」正是读这份回执时最该知道的事。\
                         better/same/worse 只统计 verdict 非空的行（verdict 只写在「恢复后第一轮」），\
                         不认识的 verdict 标签不计数：读侧不认识它，就不能替它宣称任何一种结局。\
+                        targets 只针对 max_steps（唯一「改容量就能解决、与措辞无关」的停因）、只含 enabled 的任务，\
+                        按该停因轮数降序、名字升序，最多 5 条；空数组是正常结果，不是错误。\
                         顶层 advice 是 0–3 条全局结论；每桶的 advice 可以是空串（没有针对性建议就不硬凑）。\
                         没有任务、或窗口内没跑过 → 仍是 200（runs: 0、tasks: 0、空数组 + 一句兜底建议）",
                     "content": {
@@ -3483,6 +3522,7 @@ pub fn document() -> Value {
                 "PromptDiffLine": prompt_diff_line_schema(),
                 "RecoveryTrend": recovery_trend_schema(),
                 "StopReasonBucket": stop_reason_bucket_schema(),
+                "InsightTarget": insight_target_schema(),
                 "ScheduleInsights": schedule_insights_schema(),
                 "AgentPreset": agent_preset_schema(),
                 "SkillSummary": skill_summary_schema(),

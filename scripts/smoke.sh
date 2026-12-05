@@ -3896,43 +3896,65 @@ curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$OK_ID"
 say "跨任务停因透视（GET /insights）"
 IN_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
   -d '{"title":"跨任务透视冒烟"}' | json 'd["id"]')
-IN_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
+IN_ID_A=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
   -H 'content-type: application/json' \
-  -d "{\"sessionId\":\"$IN_SID\",\"name\":\"冒烟·步数打满\",\"prompt\":\"把最新的构建日志摘成三行\",\"everySecs\":3600}" \
+  -d "{\"sessionId\":\"$IN_SID\",\"name\":\"冒烟·步数打满 A\",\"prompt\":\"把最新的构建日志摘成三行\",\"everySecs\":3600}" \
+  | json 'd["id"]')
+IN_ID_B=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
+  -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$IN_SID\",\"name\":\"冒烟·步数打满 B\",\"prompt\":\"把最新的构建日志摘成五行\",\"everySecs\":3600}" \
+  | json 'd["id"]')
+IN_ID_C=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" \
+  -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$IN_SID\",\"name\":\"冒烟·空产出\",\"prompt\":\"看看有没有新内容\",\"everySecs\":3600}" \
   | json 'd["id"]')
 # 时间用「此刻往前几分钟」而不是写死的日期：insights 按最近 30 天聚合，写死的老日期
 # 会被窗口挡在外面，测出来只说明「什么都没统计到」。
-python3 - "$DATA_DIR" "$IN_ID" <<'INSEED'
+# 0.109.0 的 targets：两条任务各 2 轮 max_steps（进名单、同轮数按名字升序），
+# 一条任务 3 轮 empty（不进名单——empty 指向提示词，不是容量）。
+python3 - "$DATA_DIR" "$IN_ID_A" "$IN_ID_B" "$IN_ID_C" <<'INSEED'
 import datetime, sqlite3, sys
 conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
 now = datetime.datetime.utcnow()
 def at(minutes):
     return (now - datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 rows = [
-    (at(3), "failed", "provider 502", 12, "max_steps", "worse"),
-    (at(2), "failed", "provider 502", 12, "max_steps", "worse"),
-    (at(1), "empty", None, 3, "empty", None),
+    (sys.argv[2], at(6), "failed", "provider 502", 12, "max_steps", None),
+    (sys.argv[2], at(5), "failed", "provider 502", 12, "max_steps", None),
+    (sys.argv[3], at(4), "empty", None, 12, "max_steps", None),
+    (sys.argv[3], at(3), "empty", None, 12, "max_steps", None),
+    (sys.argv[4], at(2), "empty", None, 3, "empty", None),
+    (sys.argv[4], at(1), "empty", None, 3, "empty", None),
+    (sys.argv[4], at(0), "empty", None, 3, "empty", None),
 ]
 conn.executemany(
     "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,"
     "stop_reason,verdict,baseline_runs,baseline_ok) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-    [(f"srun_smoke_ins_{i}", sys.argv[2], r[0], r[1], None, r[2], r[3], r[4],
-      r[5], 4 if r[5] else None, 0 if r[5] else None) for i, r in enumerate(rows)],
+    [(f"srun_smoke_ins_{i}", r[0], r[1], r[2], None, r[3], r[4], r[5],
+      r[6], 4 if r[6] else None, 0 if r[6] else None) for i, r in enumerate(rows)],
 )
 conn.commit()
 INSEED
 
 IN_INSIGHT=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/insights")
 check "$(printf '%s' "$IN_INSIGHT" | json 'd["byStopReason"][0]["reason"] + ":" + str(d["byStopReason"][0]["runs"])')" \
-  "max_steps:2" "insights 按停因归堆：max_steps 2 轮排在 byStopReason[0]（runs 降序）"
+  "max_steps:4" "insights 按停因归堆：max_steps 4 轮排在 byStopReason[0]（runs 降序）"
 check "$(printf '%s' "$IN_INSIGHT" | json '"%d:%d:%d:%d" % (d["runs"], d["tasks"], d["days"], len(d["byStopReason"]))')" \
-  "3:1:30:2" "insights 计数：3 轮 / 1 条任务 / 缺省 30 天 / 两桶（max_steps、empty）"
+  "7:3:30:2" "insights 计数：7 轮 / 3 条任务 / 缺省 30 天 / 两桶（max_steps、empty）"
 check "$(printf '%s' "$IN_INSIGHT" | json '0 < len(d["advice"]) <= 3 and any("步数上限" in a for a in d["advice"])')" \
   "True" "insights 顶层 advice 非空（0–3 条）：近一半撞步数上限 → 容量问题，不是措辞问题"
+check "$(printf '%s' "$IN_INSIGHT" | json 'len(d["targets"])')" \
+  "2" "insights.targets 只列反复撞 max_steps 的任务：两条"
+check "$(printf '%s' "$IN_INSIGHT" | json '",".join(t["name"] for t in d["targets"])')" \
+  "冒烟·步数打满 A,冒烟·步数打满 B" "insights.targets 顺序：轮数降序、同轮数按名字升序"
+check "$(printf '%s' "$IN_INSIGHT" | json '"冒烟·空产出" not in [t["name"] for t in d["targets"]]')" \
+  "True" "insights.targets 不含 empty 停因的任务（那是提示词问题，不是容量问题）"
 check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" \
   "$BASE/session-schedules/insights?days=0")" \
   "400" "insights?days=0 → 400（窗口参数不静默 clamp）"
-curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$IN_ID"
+for id in "$IN_ID_A" "$IN_ID_B" "$IN_ID_C"; do
+  curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$id"
+done
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$IN_SID"
 
 printf '\n\033[1m通过 %d 项，失败 %d 项\033[0m（日志：%s/server.log）\n' "$PASS" "$FAIL" "$DATA_DIR" 

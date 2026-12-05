@@ -1131,15 +1131,59 @@ async fn openapi_documents_schedule_insights() {
     // 引用到的两个 schema 必须真的在 components 里，否则前端生成器会拿到空对象。
     let schemas = &document["components"]["schemas"];
     let insights = &schemas["ScheduleInsights"];
-    for field in ["days", "since", "runs", "tasks", "byStopReason", "advice"] {
+    for field in [
+        "days",
+        "since",
+        "runs",
+        "tasks",
+        "byStopReason",
+        "targets",
+        "advice",
+    ] {
         assert!(
             insights["properties"][field].is_object(),
             "ScheduleInsights 缺字段 {field}：{insights}"
         );
     }
+    assert!(
+        insights["required"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|field| field.as_str() == Some("targets"))),
+        "targets 必须是 required：{insights}"
+    );
     assert_eq!(
         insights["properties"]["byStopReason"]["items"]["$ref"],
         "#/components/schemas/StopReasonBucket"
+    );
+    // 0.109.0：targets 引用 InsightTarget，字段全必填、enabled 是 boolean。
+    assert_eq!(
+        insights["properties"]["targets"]["items"]["$ref"],
+        "#/components/schemas/InsightTarget"
+    );
+    let target = &schemas["InsightTarget"];
+    for field in [
+        "scheduleId",
+        "name",
+        "runs",
+        "failed",
+        "empty",
+        "lastLabel",
+        "enabled",
+    ] {
+        assert!(
+            target["properties"][field].is_object(),
+            "InsightTarget 缺字段 {field}：{target}"
+        );
+        assert!(
+            target["required"].as_array().is_some_and(|fields| fields
+                .iter()
+                .any(|required| required.as_str() == Some(field))),
+            "InsightTarget.{field} 必须必填：{target}"
+        );
+    }
+    assert_eq!(
+        target["properties"]["enabled"]["type"], "boolean",
+        "enabled 是布尔，不是 0/1：{target}"
     );
     let bucket = &schemas["StopReasonBucket"];
     for field in [
