@@ -1662,12 +1662,16 @@ fn recovery_attempt_schema() -> Value {
 ///
 /// 四个计数是**全量**恢复尝试按版本归堆的结果，不随 `/attempts?limit=` 变——这是它
 /// 与 `items` 的区别：`items` 是这一页看见的时间线，`versions` 是这一版到底赢过几次。
+///
+/// 0.107.0 多两个字段：`diff`（相对上一版的行级差异，只含变化行）与 `diffTruncated`
+/// （是否被 40 行上限截断）。两者都**必填**：`diff` 的「空」是有意义的事实（最早那一版
+/// 没有上一版、或这一版与上一版逐行相同），做成可选会让人分不清「没变」与「没实现」。
 fn prompt_version_schema() -> Value {
     json!({
         "type": "object",
         "required": [
             "index", "preview", "prompt", "since", "replacedAt",
-            "attempts", "better", "same", "worse"
+            "attempts", "better", "same", "worse", "diff", "diffTruncated"
         ],
         "properties": {
             "index": {
@@ -1698,7 +1702,43 @@ fn prompt_version_schema() -> Value {
             },
             "better": { "type": "integer", "minimum": 0, "description": "其中 verdict=better 的次数" },
             "same": { "type": "integer", "minimum": 0, "description": "其中 verdict=same（及任何非 better/worse 标签）的次数" },
-            "worse": { "type": "integer", "minimum": 0, "description": "其中 verdict=worse 的次数" }
+            "worse": { "type": "integer", "minimum": 0, "description": "其中 verdict=worse 的次数" },
+            "diff": {
+                "type": "array",
+                "maxItems": 40,
+                "items": { "$ref": "#/components/schemas/PromptDiffLine" },
+                "description": "这一版相对**上一版**的行级差异：只含变化行（相同行不出现），顺序固定为先 removed 再 added，最多 40 条。\
+                    行按 \\n 切、保留空行，比较前每行 trimEnd（纯尾随空格不算改动）。\
+                    最早那一版恒为空数组——它没有「上一版」，编一段「全是你新加的」会让人以为前面还删过一整版"
+            },
+            "diffTruncated": {
+                "type": "boolean",
+                "description": "diff 是否被截断：true 表示变化的行超过 40 条，这里只给了前 40 条（先 removals 后 additions 里被截掉的是尾部）。\
+                    false 且 diff 为空 = 这一版与上一版逐行相同"
+            }
+        }
+    })
+}
+
+/// 一行提示词差异（对外 schema 名 `PromptDiffLine`，0.107.0）。
+///
+/// `kind` 只有两个取值、`text` 是那一行的原文（已 trimEnd）。不给 `context` 行：差异行
+/// 回答的是「改了哪几句」，把没动的上下文也塞回来，用户就得自己在几十行里找带 +/-
+/// 的那几行。
+fn prompt_diff_line_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["kind", "text"],
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": ["added", "removed"],
+                "description": "added = 这一版新加的一行；removed = 这一版删掉的一行（上一版有、这一版没有）"
+            },
+            "text": {
+                "type": "string",
+                "description": "那一行的原文（trimEnd 之后；行内空白原样保留）"
+            }
         }
     })
 }
@@ -2542,7 +2582,9 @@ pub fn document() -> Value {
                         其余 → 建议先看停因、别再改提示词；当前那版 2 次以上都没变好但某版曾经变好过 → 建议回到第 N 版）。\
                         因为 trend.latest 与 items[0] 都是「最新一条」，两者恒等——limit 传 1 也够拿到完整判读。\
                         versions 由旧到新、最后一版即当前 prompt，**不受 limit 影响**（版本数最多 21：20 行历史 + 当前），\
-                        每版的 attempts/better/same/worse 是**全量**统计——不随翻页变，这是它与 items 的口径区别",
+                        每版的 attempts/better/same/worse 是**全量**统计——不随翻页变，这是它与 items 的口径区别；\
+                        每版另带 diff / diffTruncated（0.107.0）：相对上一版的行级差异，只含变化行、\
+                        先 removed 后 added、最多 40 条（超了置 diffTruncated=true），最早那一版恒为空数组",
                     "content": {
                         "application/json": {
                             "schema": {
@@ -3333,6 +3375,7 @@ pub fn document() -> Value {
                 "SchedulePrompt": schedule_prompt_schema(),
                 "RecoveryAttempt": recovery_attempt_schema(),
                 "PromptVersion": prompt_version_schema(),
+                "PromptDiffLine": prompt_diff_line_schema(),
                 "RecoveryTrend": recovery_trend_schema(),
                 "AgentPreset": agent_preset_schema(),
                 "SkillSummary": skill_summary_schema(),

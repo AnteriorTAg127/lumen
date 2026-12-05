@@ -2737,3 +2737,154 @@ async fn advice_points_back_to_version_that_worked() {
         "没有可回的版本，还是「先看停因」"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 0.107.0：每一版相对上一版改了哪几句（`PromptVersion.diff`）
+// ---------------------------------------------------------------------------
+
+/// 改一句、加一行、删一行：只给变化行，且**先删后加**。
+///
+/// 断言直接比序列化结果（`kind` / `text` / 顺序一把抓）：前端与冒烟读到的就是这
+/// 三个东西，比对 Rust 结构体更接近契约。没动的「第二行」不许出现——差异行回答的
+/// 是「改了哪几句」，不是把整段文案再抄一遍。
+#[tokio::test]
+async fn diff_reports_added_and_removed_lines() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "差异行").await;
+    let mut schedule = new_schedule(&session, "改一句加一行删一行", 60);
+    schedule.prompt = "第一行\n第二行\n要删掉的一行".to_owned();
+    let schedule = store.create_session_schedule(schedule).await.unwrap();
+
+    change_prompt(&store, &schedule.id, "第一行改过\n第二行\n新加的一行").await;
+
+    let report = store
+        .recovery_report(&schedule.id, 10)
+        .await
+        .unwrap()
+        .expect("任务存在");
+    assert_eq!(report.versions.len(), 2, "一版历史 + 当前一版");
+    assert_eq!(
+        serde_json::to_value(&report.versions[1].diff).expect("diff 可序列化"),
+        serde_json::json!([
+            { "kind": "removed", "text": "第一行" },
+            { "kind": "removed", "text": "要删掉的一行" },
+            { "kind": "added", "text": "第一行改过" },
+            { "kind": "added", "text": "新加的一行" },
+        ]),
+        "只给变化行；「第二行」没动就不出现；删的排在加的前面"
+    );
+    assert!(
+        !report.versions[1].diff_truncated,
+        "四条远不到 40，不该说被截断"
+    );
+}
+
+/// 最早那一版没有「上一版」→ 空 diff 且 `diffTruncated = false`。
+///
+/// 不编一段「全是新加的」：那会让人以为前面还删过一整版。只有一版时整张表就是这一行，
+/// 界面靠 `diff.is_empty()` 决定「这是第一版，没什么可比的」。
+#[tokio::test]
+async fn diff_is_empty_for_first_version() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "首版无差异").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "从没改过", 60))
+        .await
+        .unwrap();
+
+    let first = store
+        .recovery_report(&schedule.id, 10)
+        .await
+        .unwrap()
+        .expect("任务存在");
+    assert_eq!(first.versions.len(), 1);
+    assert!(first.versions[0].diff.is_empty(), "没有上一版就不该有 diff");
+    assert!(!first.versions[0].diff_truncated);
+
+    // 改一次之后，最早那版照样是空：它没有上一版这件事不随历史变长而改变。
+    change_prompt(&store, &schedule.id, "第二版：只看失败用例").await;
+    let report = store
+        .recovery_report(&schedule.id, 10)
+        .await
+        .unwrap()
+        .expect("任务存在");
+    assert!(
+        report.versions[0].diff.is_empty(),
+        "{:?}",
+        report.versions[0]
+    );
+    assert_eq!(
+        serde_json::to_value(&report.versions[1].diff).expect("diff 可序列化"),
+        serde_json::json!([
+            { "kind": "removed", "text": "从没改过：看看有没有新进展" },
+            { "kind": "added", "text": "第二版：只看失败用例" },
+        ]),
+        "单行文案整句换掉：一条删、一条加"
+    );
+}
+
+/// 60 行全变 → 120 条变化行，截到 40 条并置 `diffTruncated`。
+#[tokio::test]
+async fn diff_truncates_at_40_lines() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "差异截断").await;
+    let before: Vec<String> = (0..60).map(|i| format!("旧行 {i:02}")).collect();
+    let after: Vec<String> = (0..60).map(|i| format!("新行 {i:02}")).collect();
+    let mut schedule = new_schedule(&session, "整段重写", 60);
+    schedule.prompt = before.join("\n");
+    let schedule = store.create_session_schedule(schedule).await.unwrap();
+
+    change_prompt(&store, &schedule.id, &after.join("\n")).await;
+
+    let report = store
+        .recovery_report(&schedule.id, 10)
+        .await
+        .unwrap()
+        .expect("任务存在");
+    let version = &report.versions[1];
+    assert_eq!(
+        version.diff.len(),
+        40,
+        "60 删 + 60 加 = 120 条变化行，只给 40 条（PROMPT_DIFF_LINES_MAX）"
+    );
+    assert!(version.diff_truncated, "截了就要说截了");
+    let diff = serde_json::to_value(&version.diff).expect("diff 可序列化");
+    let lines = diff.as_array().expect("diff 是数组");
+    assert_eq!(lines[0]["text"], "旧行 00", "从变化的第一条开始给");
+    assert_eq!(lines[39]["text"], "旧行 39", "截断切掉的是尾部");
+    assert!(
+        lines.iter().all(|line| line["kind"] == "removed"),
+        "先删后加：前 40 条全是删，加的那些被截掉了"
+    );
+}
+
+/// 行尾多几个空格不算改稿：比较前每行 `trim_end`。
+///
+/// 但 `prompt` 原样保留——回退要能逐字退回，只是「差异」不把尾随空格当回事。
+#[tokio::test]
+async fn diff_ignores_trailing_spaces() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "尾随空格").await;
+    let mut schedule = new_schedule(&session, "尾随空格不算改", 60);
+    schedule.prompt = "第一行\n第二行".to_owned();
+    let schedule = store.create_session_schedule(schedule).await.unwrap();
+
+    change_prompt(&store, &schedule.id, "第一行   \n第二行").await;
+
+    let report = store
+        .recovery_report(&schedule.id, 10)
+        .await
+        .unwrap()
+        .expect("任务存在");
+    let version = &report.versions[1];
+    assert!(
+        version.diff.is_empty(),
+        "只有尾随空格不同 → 没有变化行：{:?}",
+        version.diff
+    );
+    assert!(!version.diff_truncated);
+    assert_eq!(
+        version.prompt, "第一行   \n第二行",
+        "prompt 原样保留：差异忽略空格，回退不忽略"
+    );
+}

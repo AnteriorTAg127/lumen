@@ -1026,6 +1026,8 @@ async fn openapi_documents_prompt_versions() {
         "better",
         "same",
         "worse",
+        "diff",
+        "diffTruncated",
     ] {
         assert!(
             version_properties.contains_key(key),
@@ -1045,5 +1047,50 @@ async fn openapi_documents_prompt_versions() {
         version_properties["replacedAt"]["type"],
         serde_json::json!(["string", "null"]),
         "当前那一版没有 replacedAt"
+    );
+
+    // 0.107.0：`diff` 是「相对上一版」的行级差异，`diffTruncated` 说明它是否被截断。
+    assert_eq!(
+        version_properties["diff"]["type"], "array",
+        "diff 是变化行数组"
+    );
+    assert_eq!(
+        version_properties["diff"]["maxItems"], 40,
+        "diff 上限 40 条（PROMPT_DIFF_LINES_MAX），超了由 diffTruncated 说明"
+    );
+    assert_eq!(
+        version_properties["diff"]["items"]["$ref"], "#/components/schemas/PromptDiffLine",
+        "diff 的元素要有名字可引用"
+    );
+    assert_eq!(
+        version_properties["diffTruncated"]["type"], "boolean",
+        "diffTruncated 恒为布尔（不是可空）"
+    );
+
+    let line = &document["components"]["schemas"]["PromptDiffLine"];
+    let line_properties = line["properties"]
+        .as_object()
+        .expect("PromptDiffLine 要有 properties");
+    let line_required = line["required"]
+        .as_array()
+        .expect("PromptDiffLine.required");
+    for key in ["kind", "text"] {
+        assert!(
+            line_properties.contains_key(key),
+            "PromptDiffLine 缺字段 {key}"
+        );
+        assert!(
+            line_required.iter().any(|entry| entry == key),
+            "PromptDiffLine.required 缺 {key}"
+        );
+    }
+    assert_eq!(
+        line_properties["kind"]["enum"],
+        serde_json::json!(["added", "removed"]),
+        "kind 只有两个取值：added / removed"
+    );
+    assert_eq!(
+        line_properties["text"]["type"], "string",
+        "text 是那一行的原文"
     );
 }

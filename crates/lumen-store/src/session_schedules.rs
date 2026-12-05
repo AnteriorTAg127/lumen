@@ -128,6 +128,21 @@ pub fn advice_backtrack(index: i64) -> String {
 /// 提示词预览按字符截断的长度（0.106.0）。
 const PROMPT_PREVIEW_CHARS: usize = 60;
 
+/// 一版提示词最多给多少条差异行（0.107.0）。
+///
+/// 40 是「一屏读完」的量级：差异行回答的是「这一版相对上一版动了哪几句」，不是
+/// 补丁文件——真要逐行比对，该去看两版的 `prompt` 全文。超过 40 行说明这次是重写
+/// 而不是微调，此时前 40 行已经够回答「还是不是同一段话」，多给只会把响应撑长。
+pub const PROMPT_DIFF_LINES_MAX: usize = 40;
+
+/// LCS 表的格子上限（`上一版行数 × 这一版行数`，0.107.0）。
+///
+/// 文案本身有 [`SCHEDULE_PROMPT_MAX_CHARS`] 的 8000 字上限，正常一版几十行，表小到
+/// 不值一提；但「一行一个字」的极端文案能凑出 8000×8000 = 6400 万格（256MB），为
+/// 了「哪几行变了」去吞掉进程的堆不值当。超过这个预算就退化成「中间那段全变了」，
+/// 并把 `truncated` 置真——它表达的正是「这份结果不完整」。
+const PROMPT_DIFF_CELLS_MAX: usize = 4_000_000;
+
 /// 所有读取共用的列序，和 [`row_to_session_schedule`] 一一对应。
 const COLUMNS: &str = "id, session_id, name, prompt, every_secs, enabled, \
                        last_run_at, next_run_at, last_error, last_message_id, last_summary, \
@@ -467,6 +482,125 @@ pub struct RecoveryTrend {
     pub advice: String,
 }
 
+/// 一行差异的方向（0.107.0）。序列化成 `added` / `removed`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PromptDiffKind {
+    /// 这一版**新加**的一行（上一版没有）。
+    Added,
+    /// 这一版**删掉**的一行（上一版有、这一版没有）。
+    Removed,
+}
+
+/// 一行差异（0.107.0）：方向 + 那一行的原文。
+///
+/// `text` 是 `trim_end` 之后的行：尾随空格不参与比较（见 [`prompt_diff`]），所以也不
+/// 出现在输出里——把「行尾多了两个空格」当成一次改稿，是最典型的噪音。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptDiffLine {
+    pub kind: PromptDiffKind,
+    pub text: String,
+}
+
+/// 行级 LCS 差异（0.107.0）。**纯函数**：不碰库、不碰时间，只吃两段文案。
+///
+/// 只返回**变化**的行（`Removed` / `Added`），相同的行丢掉：调用方要回答的是「这一版
+/// 相对上一版改了哪几句」，把没动的上下文也塞回来，用户就得自己在几十行里找带 `+`/`-`
+/// 的那几行。输出顺序固定为**先 `Removed` 再 `Added`**。
+///
+/// 三条边界：
+///
+/// - 两版完全相同 → `(空, false)`。没有变化就不该造出「有 diff」的错觉。
+/// - `previous` 为空 → `(空, false)`。**没有「上一版」就不该编一个 diff 出来**：最早
+///   那一版要么显示「这是第一版」，要么什么都不显示，但不能显示成「加了 N 行」——那会
+///   让人以为之前有一版被整段删掉了。
+/// - 超过 [`PROMPT_DIFF_LINES_MAX`] 行 → 截断到前 40 行并置 `truncated = true`。
+///
+/// 行按 `\n` 切、**保留空行**：空行是排版，删掉一整段之间的空行也是改动。比较前每行
+/// `trim_end`，纯尾随空格的差异不算改动。算法是经典 LCS（`before.len() × after.len()`
+/// 的 `u32` 表），相同的前后缀先切掉——它们一定在某个最长公共子序列里，切掉不改变
+/// 结果，只让表小两圈。
+pub fn prompt_diff(previous: &str, current: &str) -> (Vec<PromptDiffLine>, bool) {
+    if previous.is_empty() || previous == current {
+        return (Vec::new(), false);
+    }
+    let before: Vec<&str> = previous.split('\n').map(str::trim_end).collect();
+    let after: Vec<&str> = current.split('\n').map(str::trim_end).collect();
+    let head = before
+        .iter()
+        .zip(after.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let tail = before[head..]
+        .iter()
+        .rev()
+        .zip(after[head..].iter().rev())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let before = &before[head..before.len() - tail];
+    let after = &after[head..after.len() - tail];
+
+    let mut removed: Vec<&str> = Vec::new();
+    let mut added: Vec<&str> = Vec::new();
+    if before.len().saturating_mul(after.len()) > PROMPT_DIFF_CELLS_MAX {
+        removed.extend_from_slice(before);
+        added.extend_from_slice(after);
+    } else {
+        let mut table = vec![vec![0u32; after.len() + 1]; before.len() + 1];
+        for (row, line) in before.iter().enumerate().rev() {
+            for (col, other) in after.iter().enumerate().rev() {
+                table[row][col] = if line == other {
+                    table[row + 1][col + 1] + 1
+                } else {
+                    table[row + 1][col].max(table[row][col + 1])
+                };
+            }
+        }
+        let (mut row, mut col) = (0usize, 0usize);
+        while row < before.len() && col < after.len() {
+            if before[row] == after[col] {
+                row += 1;
+                col += 1;
+            } else if table[row + 1][col] >= table[row][col + 1] {
+                // 两边一样长时先删：删的行要排在加的行前面，回溯也得朝这个方向选。
+                removed.push(before[row]);
+                row += 1;
+            } else {
+                added.push(after[col]);
+                col += 1;
+            }
+        }
+        removed.extend_from_slice(&before[row..]);
+        added.extend_from_slice(&after[col..]);
+    }
+
+    let total = removed.len() + added.len();
+    let truncated = total > PROMPT_DIFF_LINES_MAX;
+    let mut lines: Vec<PromptDiffLine> = Vec::with_capacity(total.min(PROMPT_DIFF_LINES_MAX));
+    // 先删后加：读的人先看「拿掉了什么」，再看「换上了什么」。顺序反了会把一次重写
+    // 读成「先冒出一堆新句子，旧句子过了一会儿才消失」——而这两件事是同一件事。
+    for text in removed {
+        if lines.len() == PROMPT_DIFF_LINES_MAX {
+            break;
+        }
+        lines.push(PromptDiffLine {
+            kind: PromptDiffKind::Removed,
+            text: text.to_owned(),
+        });
+    }
+    for text in added {
+        if lines.len() == PROMPT_DIFF_LINES_MAX {
+            break;
+        }
+        lines.push(PromptDiffLine {
+            kind: PromptDiffKind::Added,
+            text: text.to_owned(),
+        });
+    }
+    (lines, truncated)
+}
+
 /// 某一版提示词的战绩（0.106.0）。
 ///
 /// 一版提示词的**任期**由两个时刻夹出来：从 `since` 起生效，到 `replaced_at` 被换掉。
@@ -496,6 +630,17 @@ pub struct PromptVersion {
     pub better: i64,
     pub same: i64,
     pub worse: i64,
+    /// 相对**上一版**的行级差异（0.107.0，见 [`prompt_diff`]）：只含变化行，先删后加。
+    ///
+    /// 最早那一版恒为空数组——它没有「上一版」，给一段「全是你新加的」会让人以为
+    /// 前面还删过一整版。要判断「这一版改了什么」，看它自己的 `diff` 就够，不必回头
+    /// 去比 `versions[i-1].prompt`。
+    pub diff: Vec<PromptDiffLine>,
+    /// `diff` 是否被截断（0.107.0）：真表示「变化的行比 40 行多，这里只给了前 40 条」。
+    ///
+    /// 单独一个布尔而不是把「还有多少条」也算出来：界面只需要显示一句「改动较多，只
+    /// 显示前 40 行」，多余计数没人看，还得多算一遍。
+    pub diff_truncated: bool,
 }
 
 /// `/attempts` 的完整回执（0.106.0）：时间线 + 趋势 + 每个版本的战绩。
@@ -618,6 +763,10 @@ fn prompt_index_at(rows: &[SchedulePrompt], at: &str) -> i64 {
 /// 第 i 版的任期是 `[rows[i-1].replaced_at, rows[i].replaced_at)`：`since` 取前一行的
 /// 替换时刻，`replaced_at` 取自己那一行。当前那一版的 `since` 是最后一行的替换时刻，
 /// `replaced_at` 为空。
+///
+/// 0.107.0 起每版还带 `diff`：第 i 版相对第 i-1 版的行级差异（[`prompt_diff`] 算，
+/// 最早那一版恒为空）。差异就地算、不落库——它是两段文案的函数，存下来只会多一个
+/// 会跟 `prompt` 对不上的副本。
 fn build_prompt_versions(
     rows: &[SchedulePrompt],
     current: &str,
@@ -637,6 +786,9 @@ fn build_prompt_versions(
             better: 0,
             same: 0,
             worse: 0,
+            // 差异行留到全部版本都摆好之后再填：它要看「上一版」的 prompt。
+            diff: Vec::new(),
+            diff_truncated: false,
         });
     }
     versions.push(PromptVersion {
@@ -649,7 +801,19 @@ fn build_prompt_versions(
         better: 0,
         same: 0,
         worse: 0,
+        diff: Vec::new(),
+        diff_truncated: false,
     });
+    // 差异行：第 i 版相对第 i-1 版算；最早那一版没有「上一版」，保持空 + false。
+    // 放在归堆计数之前，顺序无关，但先说「这一版改了什么」再接「拿它跑了几次」，
+    // 读起来正是「为什么改 → 改完有没有用」。
+    for position in 1..versions.len() {
+        let previous = versions[position - 1].prompt.clone();
+        let current = versions[position].prompt.clone();
+        let (diff, diff_truncated) = prompt_diff(&previous, &current);
+        versions[position].diff = diff;
+        versions[position].diff_truncated = diff_truncated;
+    }
     for attempt in attempts {
         let index = prompt_index_at(rows, &attempt.ran_at);
         // 越界只可能来自「历史行读得比尝试少」这种退化路径，跳过而不是 panic。

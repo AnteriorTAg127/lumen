@@ -3817,11 +3817,25 @@ check "$(printf '%s' "$PV_ATT" | json '":".join(str(x["promptIndex"]) for x in d
   "2:2:1:0" \
   "items[] 各带 promptIndex：最新两条是当前版 2，中间那条 1，最早那条 0（最新在前）"
 check "$(printf '%s' "$PV_ATT" | json 'json.dumps([d["versions"][0][k] for k in ("index","preview","since","attempts","better","same","worse")], ensure_ascii=False) + "|" + str(len(d["versions"][0])) + "|" + str(isinstance(d["versions"][0]["replacedAt"], str)) + "|" + str(d["versions"][2]["replacedAt"] is None)')" \
-  '[0, "第一版：把进度整理成三条", null, 1, 1, 0, 0]|9|True|True' \
+  '[0, "第一版：把进度整理成三条", null, 1, 1, 0, 0]|11|True|True' \
   "versions[0]：键恒在（since 为 null=不知道起点）、战绩 1 次就变好；当前版 replacedAt 是 null"
 check "$(printf '%s' "$PV_ATT" | json 'str(d["trend"]["advice"]) + "|" + str(d["versions"][2]["attempts"])')" \
   "这一版改了 2 轮都没变好，但第 1 版曾经变好过：先回到那一版，再换个角度重写|2" \
   "当前版 2 轮没变好、但第 1 版变好过 → advice 指回第 1 版（不是「别再改提示词了」）"
+
+# 0.107.0：每版自带「相对上一版改了哪几句」。整句换掉就是一条 removed + 一条 added，
+# 且删的排在加的前面（界面上红色行在绿色行上面）；相同行不许出现——差异行只回答
+# 「改了哪几句」，把没动的上下文抄回来还得人自己找。
+check "$(printf '%s' "$PV_ATT" | json 'json.dumps(d["versions"][1]["diff"], ensure_ascii=False)')" \
+  '[{"kind": "removed", "text": "第一版：把进度整理成三条"}, {"kind": "added", "text": "第二版：只看失败用例"}]' \
+  "versions[1].diff：一条 removed（上一版的原文）+ 一条 added，先删后加"
+# 最早那一版没有「上一版」：编一段「全是新加的」会让人以为前面还删过一整版。
+check "$(printf '%s' "$PV_ATT" | json 'str(len(d["versions"][0]["diff"])) + ":" + str(d["versions"][0]["diffTruncated"])')" \
+  "0:False" \
+  "versions[0].diff 是空数组、diffTruncated=false：没有上一版就不编差异"
+check "$(printf '%s' "$PV_ATT" | json 'str("diffTruncated" in d["versions"][1]) + ":" + str(isinstance(d["versions"][1]["diffTruncated"], bool)) + ":" + str(len(d["versions"][2]["diff"]))')" \
+  "True:True:2" \
+  "diffTruncated 是恒在的布尔键；当前版相对第二版也是 2 条变化行（整句换掉）"
 
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$PV_ID"
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$PV_SID"

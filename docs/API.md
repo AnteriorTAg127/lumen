@@ -4848,7 +4848,9 @@ GET /api/session-schedules/{id}/attempts?limit=10
       "attempts": 1,
       "better": 1,
       "same": 0,
-      "worse": 0
+      "worse": 0,
+      "diff": [],
+      "diffTruncated": false
     },
     {
       "index": 1,
@@ -4859,7 +4861,12 @@ GET /api/session-schedules/{id}/attempts?limit=10
       "attempts": 0,
       "better": 0,
       "same": 0,
-      "worse": 0
+      "worse": 0,
+      "diff": [
+        { "kind": "removed", "text": "把昨天的构建结论整理成三行" },
+        { "kind": "added", "text": "把昨天的构建结论整理成三行，失败的用例单独列" }
+      ],
+      "diffTruncated": false
     },
     {
       "index": 2,
@@ -4870,7 +4877,12 @@ GET /api/session-schedules/{id}/attempts?limit=10
       "attempts": 2,
       "better": 0,
       "same": 0,
-      "worse": 2
+      "worse": 2,
+      "diff": [
+        { "kind": "removed", "text": "把昨天的构建结论整理成三行，失败的用例单独列" },
+        { "kind": "added", "text": "把昨天的构建结论整理成三行，失败的用例单独列并给复现命令" }
+      ],
+      "diffTruncated": false
     }
   ]
 }
@@ -4886,6 +4898,8 @@ GET /api/session-schedules/{id}/attempts?limit=10
 | `since` | string \| null | 这版从什么时候开始生效；**最早那一版是 `null`**（不知道它之前是什么） |
 | `replacedAt` | string \| null | 这版什么时候被换掉；**当前那版是 `null`** |
 | `attempts` / `better` / `same` / `worse` | 整数 | 这一版的战绩：落在它身上的恢复尝试条数与各结局条数 |
+| `diff` | `[{ "kind": "added" \| "removed", "text": string }]` | 这一版**相对上一版**的行级差异：只含变化行（`removed` = 上一版有、这版没有；`added` = 这版新增），顺序固定**先 `removed` 后 `added`**，最多 **40** 条。行按 `\n` 切、保留空行，比较前每行 `trimEnd`（纯尾随空格不算改动）。**最早那一版恒为 `[]`**——它没有「上一版」，编一段「全是新加的」会让人以为前面还删过一整版 |
+| `diffTruncated` | 布尔 | `diff` 是否被截断：`true` 表示变化的行超过 40 条，只给了前 40 条（截掉的是尾部，即靠后的 `added`）。`false` 且 `diff` 为空 = 与上一版逐行相同 |
 
 **版本归属怎么算**（`promptIndex` 的来历）：历史每行的含义是「`prompt` 这版在 `replaced_at`
 被换成了下一版」。所以一次发生在 `R` 的恢复，用的是**历史里第一行 `replaced_at > R` 的

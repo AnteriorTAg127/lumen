@@ -1502,3 +1502,127 @@ ops/paths 计数不变（252 / 204）：没有新端点，只有既有响应多�
   `versions` 长度 3 且索引 `0/1/2`、`items` 4 条的 `promptIndex` 是 `2:2:1:0`、
   `versions[0]` 的九个键与「1 次 1 好」对它、当前版两轮没变好而第 1 版赢过 → `advice`
   指回第 1 版。
+
+## 每版提示词改了哪几句（0.107.0）
+
+0.106.0 的版本表回答了「第几版、赢没赢过」，但没回答**改了什么**。回退浮层里并排放着
+两版全文，人得自己一行行扫；改过四版以后，扫一遍才知道哪一版值得回去。0.107.0 让每一版
+自带一份「相对上一版」的行级差异，界面就能直接在版本行下面标红删掉的那句、标绿新加的那句。
+
+### 接口
+
+```text
+PromptVersion = { …, diff: PromptDiffLine[], diffTruncated: boolean }
+PromptDiffLine = { kind: "added" | "removed", text: string }
+```
+
+`/attempts` 的 200 形状没有新端点：`versions[]` 的每一项多两个**必填**字段
+（`diff`、`diffTruncated`），openapi 组件新增 `PromptDiffLine`（`kind` / `text` 都必填，
+`kind` 是 `["added","removed"]` 的枚举），`diff` 声明 `maxItems: 40` 且元素 `$ref` 到它。
+ops/paths 计数不变（252 / 204）。
+
+### 差异行的口径（行级 LCS、只给变化、先删后加、40 行截断）
+
+实现是一个纯函数 `prompt_diff(previous, current) -> (Vec<PromptDiffLine>, bool)`，只吃两个
+字符串、不碰库，所以能被单测直接钉住：
+
+- **行级**：两版都按 `\n` 切行，**空行保留**（空行也是用户写的：删掉一个空行就是一次改动）。
+  比较前每行 `trim_end()`——行尾多几个空格不算改稿，否则编辑器自动格式化一下，整版就全变红。
+  但 `prompt` 本身**原样保留**：差异忽略尾随空格，回退不忽略。
+- **只给变化**：经典 LCS（最长公共子序列）对齐两版，输出里**只有** `removed` / `added`，
+  相同行一条都不出现。差异行回答的是「改了哪几句」，把没动的上下文也抄回来，用户还得自己
+  在几十行里找带 `+` / `-` 的那几行。
+- **先删后加**：顺序固定——同一段被重写时，`removed` 全部排在 `added` 前面。理由不是审美：
+  差异是「这一版相对上一版」的动作记录，先拿走旧的、再放进新的；界面上红色行因此永远在
+  绿色行上面，长段重写时读起来是「原来这段没了 → 换成了这段」，而不是两段颜色交错、
+  要看 `kind` 才知道哪行是新的。LCS 回溯时也在同分处优先走「删」，保证这个顺序稳定。
+- **40 行截断**：变化行超过 `PROMPT_DIFF_LINES_MAX = 40` 就只给前 40 条，并置
+  `diffTruncated = true`。截掉的总是**尾部**——即靠后的 `added`（因为先删后加，40 条以内
+  通常还停在 `removed` 段）。一整版被重写完是 60 删 + 60 加 = 120 条，全塞进响应既没人读，
+  也把「这一版改了很多」这件事说糊了：`diffTruncated` 一个布尔就把剩下的信息交代完。
+- **最早那一版恒为 `[]`**：它没有「上一版」。硬编一段「全是你新加的」等于凭空造出一整版
+  历史，读的人会以为前面真的删除过一整版文案。所以空 previous 直接返回 `(vec![], false)`，
+  与「逐行相同」的返回形状一致，但语义靠 `index == 0`（`since == null`）区分。
+- 退化保护：行数乘积超过 `PROMPT_DIFF_CELLS_MAX`（4e6 格）时不建表，退化成「中间整段
+  删 + 整段加」并置 `diffTruncated`——这一段代码路径要求两版都接近 8000 字上限才可能触发，
+  是给「O(n·m) 别把进程吃掉」兜底的，不是正常路径。
+
+### 后端：差异在哪儿算
+
+`build_prompt_versions` 先照 0.106.0 的老样子把 `since` / `replacedAt` / `preview` 摆好，
+再补一趟：`for position in 1..versions.len()` 取 `versions[position-1].prompt` 与
+`versions[position].prompt` 算 `prompt_diff`，写进后一版的 `diff` / `diffTruncated`。
+第 0 版留空。位置下标就是版本号，所以「上一版」不需要再查一次库——版本表本来就是全量、
+连续的，中间不会缺版。
+
+### 测试与冒烟（0.107.0）
+
+- 存储层四条（`crates/lumen-store/tests/schedules_store.rs`）：`diff_reports_added_and_removed_lines`
+  （改一句 + 加一行 + 删一行 → 序列化后正好 `[removed 第一行, removed 要删掉的一行,
+  added 第一行改过, added 新加的一行]`，没动的「第二行」不出现）、`diff_is_empty_for_first_version`
+  （只有一版时 `[]`；改一次后最早那版仍是 `[]`）、`diff_truncates_at_40_lines`（60 行全变 →
+  120 条变化行截到 40、`diffTruncated = true`、前 40 条全是 `removed`）、
+  `diff_ignores_trailing_spaces`（只有行尾空格不同 → `[]`，而 `prompt` 原样带空格）。
+- 接口一条（`crates/lumen-api/tests/session_schedules.rs`）：`attempts_expose_version_diff`
+  （改一次后 `versions[0].diff == []`、`versions[1].diff` 首条 `removed` 且等于上一版原文、
+  末条 `added`、`diffTruncated` 是 `false`）。
+- 文档形状：`openapi_documents_prompt_versions` 补 `diff` / `diffTruncated` 必填、
+  `diff.items.$ref` 指向 `PromptDiffLine`、`maxItems: 40`、`kind` 枚举两值。
+- 冒烟三条（`scripts/smoke.sh` 的 0.106.0 段尾部）：改一次提示词后 `versions[1].diff` 正好是
+  「一条 `removed` + 一条 `added`」（先删后加）、`versions[0].diff` 是空数组且
+  `diffTruncated = false`、`diffTruncated` 键在且是布尔。同段里 `len(versions[0])` 的断言从
+  9 改成 11（多了这两个字段）。
+
+### 前端：版本行上的「看改了什么」
+
+前端**不自己算差异**：`diff` / `diffTruncated` 是 `/attempts` 给的（见上一节的 40 行截断与
+「最早那版恒为 `[]`」），页面只负责画和滚。理由很实际——两边切行口径一旦不一致，用户在页面上
+看到的「改了什么」就和接口、和回退浮层里的全文对不上；而且长提示词在浏览器里做 LCS 会把列表卡住。
+
+锚点与文案（都在 `[data-schedule-versions]` 里、每版一行的尾部）：
+
+- `diff.length > 0` 的行尾给 `button[data-version-diff-toggle]`「看改了什么」，`aria-expanded`
+  跟着展开态走，`aria-controls` 指向它展开的那块。按钮文字**不切换**（收起也还叫「看改了什么」）：
+  状态交给 `aria-expanded` 和按钮底色，文字一变，读屏和 e2e 都得重新认一遍这个按钮。
+- `diff.length === 0` 时**不渲染按钮**（点开一片空白比不给按钮更糟），改成一个
+  `.schedules-version-same` 小字。这里的「空」有两种，必须分开说：
+  - `index === 0` ⇒ `data-version-diff-none="first"`，「没有上一版可对比」；
+  - 其余（多半是回退到某一版、写回去和上一版逐字相同）⇒ `data-version-diff-none="same"`，
+    「与上一版相同」。
+  把前者说成后者是撒谎：最早那一版不是「没改」，是**没有可比的对象**。
+- 展开后紧跟一行版本行下面挂 `div[data-version-diff="<index>"]`（整块 `grid-column: 1/-1`）：
+  - 每条 `div[data-diff-line="added|removed"]`，左侧 `+` / `−`（`aria-hidden`，颜色区分方向），
+    右侧原始行文本，等宽字体（`--mono`）、`line-height: 1.55`；
+  - `overflow-wrap: anywhere`：提示词里常有长 URL，不断行就会把卡片顶出横向滚动条；
+  - `max-height: 200px` + `overflow: auto`：一版改几十行也别把列表拉长；窄屏收到 160px。
+- `diffTruncated` 为真时尾行给 `p[data-version-diff-truncated]`「只显示前 40 行变化」——
+  「被截断了」这件事必须说出来，否则读者会以为这一版就改了这 40 行。
+
+展开态按**版本号**记（`Set<number>`），并且钉住它属于哪条任务（`openDiffs.schedule`）：
+`第 2 版`只是某一行的下标，换条任务后同号的第 2 版不是同一段文字，不钉主人，下一条任务就会
+莫名其妙地展开着一段没点过的差异。另外按 `visible` 的 id 集合做了一把清空（`visibleKey`）：
+换筛选、新建/删除任务之后这一批行换了，展开态一起清；只是运行时间变了导致换顺序则不清。
+
+### 窄屏（0.107.0）
+
+≤720px 时「看改了什么」和「回到这一版」一样垫底：`grid-column: 1/-1`、`width: 100%`、
+`min-height: 44px`（这块屏上按钮是手指点的）。差异块自身的 `max-height` 收到 160px，
+行照旧 `overflow-wrap: anywhere`——390 宽一行只放得下十几个字，靠断行而不是靠横向滚动。
+
+### 测试（0.107.0 前端）
+
+- e2e `schedules` 组 +7：v2/v3 有按钮、v1 没有且带 `data-version-diff-none="first"`（文案是
+  「没有上一版可对比」）/ 点 v2 → `[data-version-diff="1"]` 出现、`added` ≥1、前缀 `+`、
+  文本含演示里新加的「失败的用例单独列」/ 差异块等宽字体 + `anywhere` + `max-height: 200px` +
+  `overflow-y: auto` / 再点一次 → 元素消失且 `aria-expanded=false` / v3 同时有 `added` 与
+  `removed`（removed 是 v2 那行、added 是「…并给复现命令。」）/ **条件断言**：有
+  `[data-version-diff-truncated]` 就断言文案是「只显示前 40 行变化」，没有也算过（演示三版都
+  不到 40 行，硬造一版 40 行以上会把「版本块 3 行」那条顶掉）/ 切档换掉整批行再切回来 →
+  展开态清空。
+- e2e `schedules-narrow` 组 +2：展开后 diff 块与每一行 `scrollWidth <= clientWidth + 2`、
+  页面不溢出 / 按钮高 ≥44 且命中自己。
+- 演示数据（`web/src/lib/mock.ts`）：`promptVersionsOf` **现算**行级 diff（`diffLinesOf`，
+  行级 LCS、比较前 `trim_end`、同分优先删、只留变化行、40 行截断），最早那版给 `[]`；
+  `interviewRuns` 的三版提示词因此是「一句 → 补一行『失败的用例单独列。』→
+  那行改成『失败的用例单独列，并给复现命令。』」，即 v2 一条 `added`、v3 一条 `added` +
+  一条 `removed`。

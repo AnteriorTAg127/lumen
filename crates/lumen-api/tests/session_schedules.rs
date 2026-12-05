@@ -853,6 +853,72 @@ async fn attempts_expose_prompt_versions() {
     assert_eq!(body["trend"]["latest"]["promptIndex"], json!(2));
 }
 
+/// 每版都带「相对上一版改了哪几句」（0.107.0）。
+///
+/// 走 HTTP 看的是**对外形状**：`diff[].kind` 是小写 `removed` / `added`、`diffTruncated`
+/// 是布尔、最早那版是 `[]`。文案整句换掉的场景下顺序固定为「先删后加」，所以首条
+/// `removed`、末条 `added`——这条顺序就是界面上红色行排在绿色行前面的依据。
+#[tokio::test]
+async fn attempts_expose_version_diff() {
+    let (_dir, app, _store) = fixture().await;
+    let session = seed_session(&app, "版本差异").await;
+    let id = seed_schedule(&app, &session, "改一次看差异").await;
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first_prompt = body["prompt"].as_str().expect("首版文案").to_string();
+
+    let (status, body) = send(
+        &app,
+        "PATCH",
+        &format!("{PATH}/{id}"),
+        Some(json!({ "prompt": "第二版：只看失败用例" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/{id}/attempts"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let versions = body["versions"].as_array().expect("versions 是数组");
+    assert_eq!(versions.len(), 2, "一版历史 + 当前一版：{body}");
+
+    assert_eq!(
+        versions[0]["diff"],
+        json!([]),
+        "最早那版没有上一版，diff 必须是空数组：{}",
+        versions[0]
+    );
+    assert_eq!(versions[0]["diffTruncated"], json!(false));
+
+    let diff = versions[1]["diff"].as_array().expect("diff 是数组");
+    assert!(!diff.is_empty(), "改过文案就该有差异行：{body}");
+    assert!(
+        diff.iter().any(|line| line["kind"] == json!("added")),
+        "换了句子至少要有一条 added：{diff:?}"
+    );
+    assert!(
+        diff.iter().any(|line| line["kind"] == json!("removed")),
+        "上一版那句要作为 removed 出现：{diff:?}"
+    );
+    assert_eq!(
+        diff.first().expect("非空")["kind"],
+        json!("removed"),
+        "先删后加：界面上红色行在前"
+    );
+    assert_eq!(diff.last().expect("非空")["kind"], json!("added"));
+    assert_eq!(
+        diff[0]["text"],
+        json!(first_prompt),
+        "删掉的那行就是上一版的原文"
+    );
+    assert_eq!(diff[1]["text"], json!("第二版：只看失败用例"));
+    assert_eq!(
+        versions[1]["diffTruncated"],
+        json!(false),
+        "两条变化远不到 40，不该说被截断"
+    );
+}
+
 /// 未知 id 的 `/attempts` 是 404（不是空报告）：空报告会被读成「从没改过提示词」。
 ///
 /// `limit` 的 400 排在它前面，见 `attempts_limit_validation_before_404`。
