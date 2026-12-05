@@ -3,8 +3,8 @@
 这份表是「你说过的每一条 → 现在的状态 → 证据」的清单。状态只有三种：
 **已交付**（有代码 + 有测试/实测）、**部分**（主链路在，缺口写明）、**未做**（并说明为什么）。
 
-版本基线：`v0.105.0-p82`，`cargo test --workspace` 1137 passed、release smoke 660 项、
-release e2e 1077 项（66 组）、openapi 252 ops / 204 paths，Linux release 51,084,856 B。
+版本基线：`v0.106.0-q83`，`cargo test --workspace` 1144 passed、release smoke 664 项、
+release e2e 1086 项（66 组）、openapi 252 ops / 204 paths，Linux release 51,120,440 B。
 （0.92.0 时的基线是 1012 / 595 / 869；0.96.0 时是 1048 / 621 / 996。）
 
 ## 一、初始目标（m00001）
@@ -1399,3 +1399,17 @@ release 50,967,352 B；7787 = 0.104.0；openapi **251 ops / 203 paths**。
 **顺手修掉的真错**：`scripts/e2e-web.mjs` 的 `[data-schedule-run]` 同时挂在「执行/重试」按钮和记录行上，旧断言把它当记录、且「没展开就点开」的守卫永远为真——面板从未真正打开过，只是因为旧数据只有 1 条恰好蒙对。改成 `li[data-schedule-run]` 并与按钮条数交叉断言。
 
 **仍然没做的两条**（`docs/features/known-gaps.md`）：Windows 真机跑测（`scripts/verify-windows.ps1` 已备 16 项，缺一台机器）、NFS/CIFS 上 `flock` 的真实互斥性。两者都不是代码问题，是「没有那台机器/那块盘」。
+
+## 0.106.0 的复核（`v0.106.0-q83`）
+
+**这版解决什么**：0.105.0 能看出「每次恢复的结果」，但所有行都按时间排——用户看到一串 `worse`，不知道**自己当时改的是哪一句**，也不知道**哪一版真的赢过**。这版把「提示词版本」与「结果」并排放。
+
+**归属算法**：提示词历史每一行是「被换掉的那一版」+ 替换时刻，所以一次恢复尝试用的版本是「第一个 `replaced_at > ran_at` 的那一版」；都晚于它就说明它用的是当前版。编号 0 起（界面显示 v1），页面上「最新一次用的那版」有竖条标出来。
+
+**战绩口径 —— 明细可截，战绩不截**：`limit` 是翻页参数，说的是「这次想看几条」，不是「一共发生过几次」。若每版战绩只统计 `items` 里剩下那几条，同一条任务在 `limit=1 / 10 / 50` 下会给出三套不同战绩，等于把分页当成事实。所以 `recovery_report` 读两次：`limit` 只截 `items`（明细），`versions[].attempts/better/same/worse` 与 `trend` 都按各自窗口的全量算。
+
+**advice 第 4 条**：当前这一版跑了 ≥2 次、`better == 0`，而历史上有某一版 `better >= 1` → 「这一版改了 2 轮都没变好，但第 N 版曾经变好过：先回到那一版，再换个角度重写」。这条只在「有更好的过去」时出现；否则沿用「先看停因」那句——没有可回退的目标时教人回退是空话。
+
+**数字**：tests **1144**（1137 → +7：store 4 / api 2 / openapi 1）、smoke **664**（660 → +4）、e2e **1086 @ 66 组**（1077 → +9），clippy/fmt/tsc/build 全绿；release 51,120,440 B；7787 = 0.106.0；openapi **252 ops / 204 paths**（只多字段，不加端点）。
+
+**子代理报的三件真事**：①`recovery_trend` 最初从裸的 `recovery_attempts` 算，`trend.latest.promptIndex` 恒为 null，被 api 测试当场抓住 → 改由私有 `prompt_timeline()` 一次产出「升序历史 + 回填版本号的尝试 + 全量 versions」，`latest` 与 `items[0]` 结构性同源；②演示数据从 2 轮恢复变 3 轮后，「最近 3 轮」把救急浮层顶过一屏，窄屏下操作按钮掉到视口外（tops 795/846/897）——`grid-template-rows: minmax(0,1fr)` 定高、正文自己滚，按钮贴底；③改前端后 e2e 仍渲染旧 UI：`rust-embed` 是编译期内嵌，跑 e2e 时用 `LUMEN_WEB_DIR="$PWD/web/dist"` 指到磁盘上的新产物即可，不必重编 Rust。
