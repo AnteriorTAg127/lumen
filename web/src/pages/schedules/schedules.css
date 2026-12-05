@@ -852,6 +852,30 @@
 /* 浮层里那行「现在 8 步 → 12 步」：等宽数字 + 稍大字号，两个数一眼对上。 */
 .schedules-raise-dialog .schedules-rescue-detail { font-variant-numeric: tabular-nums; }
 
+/* ---------------------------------------------- 提高上限之后的回访（0.110.0） */
+/* 名单（「该动手的是容量」）与全局建议之间的一块：回答「上次动手到底有没有用」。
+   三态共用同一套骨架（判定一句 / 变更小字 / 建议一句，竖着排），颜色只是辅助——
+   文字本身把话说完（`pending` 不写成「没用」，`worked` 才说「解决了」），
+   所以色弱或截图里只剩灰阶时也读得懂。 */
+.schedules-insights-capacity {
+  display: grid; gap: 3px; margin-top: 13px; padding-top: 11px;
+  border-top: 1px solid var(--soft-line); min-width: 0;
+}
+.schedules-insights-capacity-line { margin: 0; font-size: 12.5px; line-height: 1.55; }
+.schedules-insights-capacity-verdict { font-weight: 580; }
+/* 刚改完：中性灰——这一刻还没有结论，用绿/红都会替用户下判断。 */
+.schedules-insights-capacity-pending { color: var(--muted); }
+.schedules-insights-capacity-worked { color: color-mix(in srgb, var(--green) 72%, var(--text)); }
+.schedules-insights-capacity-no-effect { color: color-mix(in srgb, var(--danger) 58%, var(--text)); }
+/* 变更小字：`8 步 → 12 步 · 11-28 09:12`。等宽数字，几块并排时两个数对得齐。 */
+.schedules-insights-capacity-meta {
+  margin: 0; color: var(--dim); font-size: 11.5px; line-height: 1.5; font-variant-numeric: tabular-nums;
+}
+.schedules-insights-capacity-note { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.55; }
+.schedules-insights-capacity-advice {
+  margin: 2px 0 0; color: color-mix(in srgb, var(--accent) 34%, var(--text)); font-size: 12px; line-height: 1.55;
+}
+
 /* 名单点名后的落点：亮 1.5 秒。用动画而不是「加 class 再等 React 摘掉」——
    连着点两条任务时动画会重新起跑，视觉上就是「又亮了一次」；`data-row-flash="1"`
    与这个动画同生共死，e2e 断言哪一个都行。 */
@@ -879,4 +903,16 @@
     width: 100%; min-height: 44px;
     display: inline-flex; align-items: center; justify-content: center;
   }
+  /* 390 宽：三段（判定 / 变更小字 / 建议）各自占满一行、竖着排。全部 `white-space: normal`
+     + `overflow-wrap: anywhere`——中文长句和 `8 步 → 12 步 · 11-28 09:12` 都在这行里折，
+     宁可多两行也不许横向溢出（这一条是窄屏 e2e 的兜底）。 */
+  .schedules-insights-capacity { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .schedules-insights-capacity-line,
+  .schedules-insights-capacity-meta,
+  .schedules-insights-capacity-note,
+  .schedules-insights-capacity-advice {
+    white-space: normal; overflow-wrap: anywhere; word-break: normal;
+  }
+  .schedules-insights-capacity-verdict { display: block; }
+  .schedules-insights-capacity-meta { font-size: 11px; }
 }

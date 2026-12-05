@@ -987,6 +987,30 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   const insightsTargets = insights?.targets ?? [];
   const insightsAdvice = insights?.advice ?? [];
   const insightsBlank = !insightsState.loading && !insightsState.error && insightsRuns === 0;
+  /**
+   * 上一次「提高上限」的回访（0.110.0）：`null` = 没有可回看的变更，那一块整个不画。
+   *
+   * `verdict` 是后端算好的，这里**不重算**：口径（只看变更前撞过上限的那批任务在变更之后
+   * 的轮次）多一份实现就多一种吵架方式。界面只负责把三个数（变更前后、轮次、还撞几次）
+   * 说成人话。
+   */
+  const insightsCapacity = insights?.capacity ?? null;
+  /** 小字：`8 步 → 12 步 · 11-28 09:12`。旧记录没有 `fromValue` 时只写「→ 12 步」，不编一个 0。 */
+  const capacityMeta = insightsCapacity
+    ? `${insightsCapacity.fromValue === null ? '—' : insightsCapacity.fromValue} 步 → ${insightsCapacity.toValue} 步`
+      + ` · ${formatRunTime(insightsCapacity.changedAt)}`
+    : '';
+  /**
+   * 判定口径的说明，挂在 `title` 上（三种形态共用一句）。
+   *
+   * 时间用 `formatRunTime` 的手工拼接而不是 `toLocaleString` 的默认格式：后者随浏览器 /
+   * 系统 locale 变（`2026/12/5 19:02`、`12/5/26, 7:02 PM`…），同一份数据在不同机器上
+   * 截的图都对不上。原始 ISO 原样留在 `title` 里，要跟服务端对时间轴时看那个。
+   */
+  const capacityTitle = insightsCapacity
+    ? `判定口径：只看变更前撞过上限的那批任务，在变更之后又跑了多少轮；`
+      + `变更发生在 ${insightsCapacity.changedAt}`
+    : '';
 
   return <section className="schedules-page" data-schedules-page>
     <div className="page-inner schedules-inner">
@@ -1109,6 +1133,44 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                       onClick={openRaise}
                     >{steps >= STEP_LIMIT_MAX ? `上限已是 ${STEP_LIMIT_MAX}` : `把上限提到 ${Math.min(steps + STEP_RAISE_BY, STEP_LIMIT_MAX)}`}</button>
                   </div>}
+                </div>}
+                {/* 上一次「提高上限」到底有没有用（0.110.0）：名单说的是「该动手」，
+                    这块说的是「上次动手之后发生了没有」。三态各一句，数字全部来自服务端
+                    （`runs` / `stillMaxSteps`），界面不自己推结论——`pending` 是刚改完的
+                    正确状态（那一刻还没跑过），不能写成「没解决问题」，也不能写成「好了」。
+                    `capacity` 为空就整块不画：没有变更记录时摆一块「暂无」是纯噪音。 */}
+                {insightsCapacity && <div
+                  className="schedules-insights-capacity"
+                  data-insights-capacity={insightsCapacity.verdict}
+                  title={capacityTitle}
+                >
+                  <p className="schedules-insights-capacity-line">
+                    {insightsCapacity.verdict === 'pending' && <span
+                      className="schedules-insights-capacity-verdict schedules-insights-capacity-pending"
+                      data-capacity-verdict="pending"
+                      title={capacityTitle}
+                    >改完还没跑过：等这几条任务下一轮再说</span>}
+                    {insightsCapacity.verdict === 'worked' && <span
+                      className="schedules-insights-capacity-verdict schedules-insights-capacity-worked"
+                      data-capacity-verdict="worked"
+                      title={capacityTitle}
+                    >提高上限之后没再撞过（{insightsCapacity.runs} 轮）</span>}
+                    {insightsCapacity.verdict === 'no-effect' && <span
+                      className="schedules-insights-capacity-verdict schedules-insights-capacity-no-effect"
+                      data-capacity-verdict="no-effect"
+                      title={capacityTitle}
+                    >提高上限之后仍然撞了 {insightsCapacity.stillMaxSteps} 次（共 {insightsCapacity.runs} 轮）</span>}
+                  </p>
+                  <p className="schedules-insights-capacity-meta" title={insightsCapacity.changedAt}>{capacityMeta}</p>
+                  {insightsCapacity.verdict === 'worked' && <p className="schedules-insights-capacity-note">
+                    这批任务的容量问题解决了
+                  </p>}
+                  {/* 结论归用户，所以这里不下命令，只把话头递过去：还在撞上限时，
+                      「步数不够」已经不是最可能的诊断了，得看那几步花在哪儿。 */}
+                  {insightsCapacity.verdict === 'no-effect' && <p
+                    className="schedules-insights-capacity-advice"
+                    data-capacity-advice
+                  >问题多半不在步数：看这几条任务最近用掉那么多步在干什么——是不是工具调用没收敛</p>}
                 </div>}
                 {insightsAdvice.length > 0 && <ul className="schedules-insights-advice-list" data-insights-advice>
                   {insightsAdvice.map(line => <li key={line}>{line}</li>)}

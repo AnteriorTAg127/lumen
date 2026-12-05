@@ -2,7 +2,7 @@ import { ApiError } from './api';
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, ScheduleInsights, InsightTarget, StopReasonBucket, RecoveryAttempt, RecoveryAttemptsPage, RecoveryTrend, PromptVersion, PromptDiffLine, SchedulePrompt, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, ScheduleInsights, InsightTarget, CapacityVerdict, StopReasonBucket, RecoveryAttempt, RecoveryAttemptsPage, RecoveryTrend, PromptVersion, PromptDiffLine, SchedulePrompt, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /**
  * 演示库的全局步数上限（0.109.0）：**钉在 8 步**。
@@ -2170,6 +2170,40 @@ const insightsAdviceOf = (reason: ScheduleStopReason | null): string | null => {
 };
 
 /**
+ * 变更回访的演示态（0.110.0）：**一条记录**，和种子里的运行历史分开存。
+ *
+ * 演进顺序就是真实用户那一步：8 步时晨间摘要撞了两次上限（种子里的 `run_demo_digest_cap2`
+ * 8 步 / `cap1` 6 步），人把上限提到 12；变更之后那批任务又跑了 3 轮，其中 1 轮**仍然**撞了
+ * 上限 ⇒ `no-effect`。这 3 轮不往种子运行历史里补：补了会把「8 条历史」和名单的「2 轮」
+ * 一起改掉，而回访记录本来就是后端在保存设置那一刻单独写的一条，不是从轮次表里反推的。
+ *
+ * 三态由 `capacityVerdictOf` 从同一组数字推（口径与后端一致，界面不重算）：
+ * `runs === 0` ⇒ `pending`；`stillMaxSteps === 0` ⇒ `worked`；否则 `no-effect`。
+ * 演示默认落 `no-effect`；`confirmRaise` 走 `updateSettings` 之后这份记录被改写成
+ * `pending`（真实后端也正是「保存设置的那一刻写一条」，刚改完本来就还没跑过）。
+ * 这条记录只在内存里（刷新回到默认那条 no-effect），跟 `db.settings` 的持久化是两件事。
+ */
+type CapacityState = {
+  changedAt: string;
+  fromValue: number | null;
+  toValue: number;
+  runs: number;
+  stillMaxSteps: number;
+};
+
+const capacityVerdictOf = (state: CapacityState): CapacityVerdict =>
+  (state.runs === 0 ? 'pending' : state.stillMaxSteps === 0 ? 'worked' : 'no-effect');
+
+/** 演示默认：8 → 12 之后又跑了 3 轮，其中 1 轮还在撞上限（worked 只是把 stillMaxSteps 置 0）。 */
+let capacityFollowup: CapacityState = {
+  changedAt: new Date(Date.now() - 90 * 60_000).toISOString(),
+  fromValue: DEMO_MAX_TURN_STEPS,
+  toValue: 12,
+  runs: 3,
+  stillMaxSteps: 1,
+};
+
+/**
  * `GET /api/session-schedules/insights?days=30` 的演示版：**按种子里的运行历史现算**，
  * 不另存一份统计——换一行种子，这张卡跟着换。
  *
@@ -2266,6 +2300,15 @@ const scheduleInsightsMock = (days = 30): ScheduleInsights => {
     tasks: tasks.size,
     byStopReason,
     targets,
+    capacity: {
+      changedAt: capacityFollowup.changedAt,
+      field: 'max_turn_steps',
+      fromValue: capacityFollowup.fromValue,
+      toValue: capacityFollowup.toValue,
+      runs: capacityFollowup.runs,
+      stillMaxSteps: capacityFollowup.stillMaxSteps,
+      verdict: capacityVerdictOf(capacityFollowup),
+    },
     advice,
   } satisfies ScheduleInsights);
 };
@@ -2718,6 +2761,19 @@ export const mock = {
   settings: () => clone(db.settings),
   updateSettings: (input: Partial<AppSettings>) => {
     const patch = clone(input);
+    // 0.110.0：改 `max_turn_steps` 就是一次容量变更——真后端在保存设置的这一刻写一条回访记录
+    //（`changedAt` = 现在，`runs/stillMaxSteps` = 0），所以演示里也在这儿把记录改写，
+    // 刚改完必然是 `pending`：谁也没跑过，这时候给 worked 就是编结论。
+    const nextSteps = patch.maxTurnSteps;
+    if (typeof nextSteps === 'number' && nextSteps !== db.settings.maxTurnSteps) {
+      capacityFollowup = {
+        changedAt: new Date().toISOString(),
+        fromValue: db.settings.maxTurnSteps,
+        toValue: nextSteps,
+        runs: 0,
+        stillMaxSteps: 0,
+      };
+    }
     // 与后端一致：plugins 是深合并，只改 marketRepos 时别把信任公钥冲掉。
     db.settings = {
       ...db.settings,

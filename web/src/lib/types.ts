@@ -2270,6 +2270,39 @@ export interface InsightTarget {
   enabled: boolean;
 }
 
+/* ---------------------------------------------- 提高上限之后的回访（0.110.0） */
+/**
+ * 一次「容量变更」的回访结论（`ScheduleInsights.capacity`）。
+ *
+ * 0.109.0 的透视卡只能说「该动手的是容量」，说不出**上一次动手到底有没有用**。后端在保存
+ * `max_turn_steps` 的那一刻写一条变更记录，之后只回看**变更前撞过步数上限**的那批任务
+ * 在变更之后的轮次：
+ *
+ * - `runs === 0` ⇒ `pending`：改完还没跑过，任何结论都是编的（刚改完的默认态就是这个）；
+ * - `stillMaxSteps === 0` ⇒ `worked`：那批任务再没撞过上限；
+ * - 其余 ⇒ `no-effect`：还在撞，问题多半不在步数。
+ *
+ * `fromValue === null` 表示变更前没有可读的上限（旧记录），界面别把它写成 0 步。
+ */
+export type CapacityVerdict = 'pending' | 'worked' | 'no-effect';
+
+export interface CapacityFollowup {
+  /** 那次变更发生的时间（UTC ISO）：`runs` 只数它之后的轮次。 */
+  changedAt: IsoUtc;
+  /** 改了哪个字段（目前只有 `max_turn_steps`，后端按列名给）。 */
+  field: string;
+  /** 变更前的值；旧记录可能没有。 */
+  fromValue: number | null;
+  /** 变更后的值。 */
+  toValue: number;
+  /** 那批任务在变更之后一共跑了几轮。 */
+  runs: number;
+  /** 其中**仍然**撞到步数上限的轮数。 */
+  stillMaxSteps: number;
+  /** 后端算好的结论——界面不重算（口径只该有一份）。 */
+  verdict: CapacityVerdict;
+}
+
 /**
  * `GET /api/session-schedules/insights?days=30`：跨任务的透视。
  *
@@ -2293,6 +2326,11 @@ export interface ScheduleInsights {
    * 轮数降序、最多 5 条。空数组是正常结果——界面就不画这块名单。
    */
   targets: InsightTarget[];
+  /**
+   * 上一次「提高步数上限」的回访（0.110.0）：`null` = 没有可回看的变更（没改过 / 记录读不到），
+   * 界面就不画那一块。有值时按 `verdict` 三态说一句「有没有用」。
+   */
+  capacity: CapacityFollowup | null;
   /** 全局结论（可能为空数组，界面空则不渲染这块）。 */
   advice: string[];
 }

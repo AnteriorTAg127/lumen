@@ -10653,6 +10653,34 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           inner: window.innerWidth,
         };
       })()`);
+      // 回访块（0.110.0）：读一次全部需要的面——判定态、那句结论、变更小字（含 ISO title）、
+      // advice、以及「夹在名单与建议之间」这个位置。位置用现成的 `following` 判，和名单那条同口径。
+      const capacity109 = () => evaluate(cdp, `(() => {
+        const block = document.querySelector('[data-insights-capacity]');
+        if (!block) return null;
+        const verdictNode = block.querySelector('[data-capacity-verdict]');
+        const meta = block.querySelector('.schedules-insights-capacity-meta');
+        const pick = node => node ? (node.textContent || '').replace(/\\s+/g, ' ').trim() : null;
+        // 位置判据在每次 evaluate 里自带一份（注入脚本不共享作用域），和名单那条同一个写法。
+        const following = (a, b) => !!(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
+        const rect = block.getBoundingClientRect();
+        return {
+          verdict: String(block.getAttribute('data-insights-capacity') || ''),
+          spanVerdict: verdictNode ? String(verdictNode.getAttribute('data-capacity-verdict') || '') : null,
+          line: pick(block.querySelector('.schedules-insights-capacity-line')),
+          meta: pick(meta),
+          metaTitle: meta ? String(meta.getAttribute('title') || '') : '',
+          title: String(block.getAttribute('title') || ''),
+          advice: pick(block.querySelector('[data-capacity-advice]')),
+          between: following(document.querySelector('[data-insights-targets]'), block)
+            && following(block, document.querySelector('[data-insights-advice]')),
+          top: Math.round(rect.top), bottom: Math.round(rect.bottom),
+          left: Math.round(rect.left), right: Math.round(rect.right),
+          scrollWidth: document.documentElement.scrollWidth,
+          inner: window.innerWidth,
+        };
+      })()`);
+
       const targetsReady = await waitFor(`(() => !!document.querySelector('[data-insights-targets]'))()`, 4000);
       const targetsBefore = await targets109();
       add('透视卡多了 div[data-insights-targets]：标题「该动手的是容量，不是措辞」+ 小字「反复撞到步数上限」，夹在桶列表与全局建议之间，且至少 1 条任务',
@@ -10726,6 +10754,44 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         targetsBefore
           ? 'steps=' + targetsBefore.steps + ' · 按钮=' + (targetsBefore.button ? targetsBefore.button.text + (targetsBefore.button.disabled ? '(禁用)' : '') : '无')
           : '读不到按钮');
+
+      // —— 回访块（0.110.0）：回答「上次提高上限到底有没有用」。演示默认 `no-effect`——
+      // 8 步提到 12 步之后，变更前就撞过上限的那批任务又跑了 3 轮、其中 1 轮仍在撞。
+      // 这一段必须跑在 `tapRaise` 之前：确认之后 mock 会把这条记录改写成 `pending`（真后端也是
+      // 保存设置那一刻写一条），后面的断言要的就是那个「刚改完、还没跑过」的状态。
+      const capacityReady = await waitFor(`(() => !!document.querySelector('[data-insights-capacity]'))()`, 4000);
+      const capacityBefore = await capacity109();
+      add('透视卡多了 div[data-insights-capacity]：夹在名单与全局建议之间，演示默认 data-capacity-verdict="no-effect"',
+        !!capacityReady && !!capacityBefore && capacityBefore.verdict === 'no-effect'
+          && capacityBefore.spanVerdict === 'no-effect' && capacityBefore.between,
+        capacityBefore
+          ? 'verdict=' + capacityBefore.verdict + '/' + capacityBefore.spanVerdict
+            + ' · 位置=' + (capacityBefore.between ? '名单后/建议前' : '不对')
+          : '4 秒内没有 [data-insights-capacity]');
+
+      // 数字来自服务端（`stillMaxSteps` / `runs`），界面不自己推：演示里 3 轮里还撞 1 轮。
+      const stillHit = (capacityBefore && capacityBefore.line ? capacityBefore.line : '').match(/仍然撞了 (\d+) 次（共 (\d+) 轮）/);
+      add('判定句说「仍然撞了 M 次（共 N 轮）」：M/N 就是 stillMaxSteps/runs（1/3），「仍然撞了」与「共」都在',
+        !!stillHit && stillHit[1] === '1' && stillHit[2] === '3'
+          && capacityBefore.line.includes('仍然撞了') && capacityBefore.line.includes('共'),
+        capacityBefore ? '判定句=' + capacityBefore.line : '读不到判定句');
+
+      add('no-effect 带 p[data-capacity-advice]：把话头递给「工具调用没收敛」，而不是「再提一档」',
+        !!capacityBefore && !!capacityBefore.advice
+          && capacityBefore.advice.includes('问题多半不在步数')
+          && capacityBefore.advice.includes('工具调用没收敛')
+          && !capacityBefore.advice.includes('再提'),
+        capacityBefore ? 'advice=' + (capacityBefore.advice || '无') : '读不到 advice');
+
+      add('title 写明判定口径；小字是「8 步 → 12 步 · MM-DD HH:mm」（自己拼的，不吃 locale），原始 ISO 在 title 里',
+        !!capacityBefore
+          && capacityBefore.title.includes('只看变更前撞过上限')
+          && /^8 步 → 12 步 · \d{2}-\d{2} \d{2}:\d{2}$/.test(capacityBefore.meta || '')
+          && /^\d{4}-\d{2}-\d{2}T/.test(capacityBefore.metaTitle),
+        capacityBefore
+          ? 'title=' + capacityBefore.title.slice(0, 56) + ' · 小字=' + capacityBefore.meta
+            + ' · ISO=' + capacityBefore.metaTitle.slice(0, 19)
+          : '读不到');
 
       // ?demo=1 首屏会自动跑一轮演示对话，它请求审批 → 全局 ApprovalDialog 会在某个时刻盖上整页
       // （「提高一档」这两颗按钮都在卡片与浮层里，正好会被挡住）。照 `clickResume` 的老办法：被挡就按页面
@@ -10809,6 +10875,31 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           ? 'rows=' + afterRaise109.rows.map(row => row.id).join(',') + ' · steps=' + afterRaise109.steps
             + ' · scrollWidth=' + afterRaise109.scrollWidth + '/' + afterRaise109.inner
           : '重拉后读不到名单');
+
+      // 保存 `max_turn_steps` 的那一刻后端就写一条变更记录（`runs = 0`）⇒ 刚改完必然是 `pending`：
+      // 这时候说「没用」是编的，说「好了」也是编的。真后端与 mock 同一套语义，断言就钉在这里。
+      const capacityAfter = await capacity109();
+      add('确认之后回访变 pending：data-capacity-verdict="pending"，结论句换成「改完还没跑过 · 等下一轮」',
+        !!capacityAfter && capacityAfter.verdict === 'pending' && capacityAfter.spanVerdict === 'pending'
+          && (capacityAfter.line || '').includes('改完还没跑过') && (capacityAfter.line || '').includes('下一轮'),
+        capacityAfter
+          ? 'verdict=' + capacityAfter.verdict + ' · 判定句=' + capacityAfter.line
+          : '改完读不到 [data-insights-capacity]');
+
+      add('刚改完不再给 advice、也不再说「仍然撞了」：结论要等那几条任务真的跑过一轮才说得出口',
+        !!capacityAfter && capacityAfter.advice === null
+          && !(capacityAfter.line || '').includes('仍然撞了')
+          && capacityAfter.title.includes('只看变更前撞过上限'),
+        capacityAfter
+          ? 'advice=' + (capacityAfter.advice || '无') + ' · 口径还在 title=' + capacityAfter.title.includes('只看变更前撞过上限')
+          : '读不到回访块');
+
+      add('pending 的小字还是「8 步 → 12 步」（fromValue 取的是改之前那个值），ISO 原样留在 title',
+        !!capacityAfter && /^8 步 → 12 步 · \d{2}-\d{2} \d{2}:\d{2}$/.test(capacityAfter.meta || '')
+          && /^\d{4}-\d{2}-\d{2}T/.test(capacityAfter.metaTitle),
+        capacityAfter
+          ? '小字=' + capacityAfter.meta + ' · ISO=' + capacityAfter.metaTitle.slice(0, 19)
+          : '读不到');
 
       await dismiss();
       const beforeResume = await interviewState();
@@ -12400,6 +12491,67 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         }
         return false;
       };
+
+      // —— 回访块（0.110.0）在 390 宽下：三段（判定 / 变更小字 / 建议）竖排、全部换行、不横向溢出。
+      // 这一段必须先跑：`pausedShot` 是按卡片位置量的，这里滚到页顶/卡片把视口挪走了，
+      // 后面那段自己会 `scrollIntoView`，互不影响。滚动是平滑的，量之前得等一下。
+      const capacityNarrowReady = await waitFor(`(() => !!document.querySelector('[data-insights-capacity]'))()`, 4000);
+      await evaluate(cdp, `(() => {
+        const block = document.querySelector('[data-insights-capacity]');
+        if (block) block.scrollIntoView({ block: 'center', inline: 'nearest' });
+        return true;
+      })()`);
+      await sleep(500);
+      const narrowCapacity = await evaluate(cdp, `(() => {
+        const block = document.querySelector('[data-insights-capacity]');
+        if (!block) return null;
+        const line = block.querySelector('[data-capacity-verdict]');
+        const meta = block.querySelector('.schedules-insights-capacity-meta');
+        const advice = block.querySelector('[data-capacity-advice]');
+        const r = node => (node ? node.getBoundingClientRect() : null);
+        const blockRect = block.getBoundingClientRect();
+        const lineRect = r(line);
+        const metaRect = r(meta);
+        const adviceRect = r(advice);
+        const style = node => (node ? getComputedStyle(node) : null);
+        return {
+          verdict: String(block.getAttribute('data-insights-capacity') || ''),
+          line: (line ? line.textContent || '' : '').replace(/\\s+/g, ' ').trim(),
+          width: Math.round(blockRect.width),
+          left: Math.round(blockRect.left),
+          right: Math.round(blockRect.right),
+          inView: blockRect.height > 0 && blockRect.top >= -1 && blockRect.bottom <= window.innerHeight + 1
+            && blockRect.left >= -1 && blockRect.right <= window.innerWidth + 1,
+          // 三段各自一行：前一段的底 ≤ 后一段的顶（竖排），且都没有被压成同一行。
+          order: !!lineRect && !!metaRect && !!adviceRect
+            && lineRect.bottom <= metaRect.top + 2 && metaRect.bottom <= adviceRect.top + 2,
+          heights: [lineRect, metaRect, adviceRect].map(rect => (rect ? Math.round(rect.height) : 0)),
+          whites: [line, meta, advice].map(node => (style(node) ? style(node).whiteSpace : '')),
+          // 逐段量块级容器（span 是 inline，scrollWidth 恒等 ⇒ 量不出溢出）：段落自己有没有被撑破。
+          overflows: [...block.querySelectorAll('p')].map(node => node.scrollWidth - node.clientWidth),
+          overflow: document.documentElement.scrollWidth - window.innerWidth,
+          inner: window.innerWidth,
+        };
+      })()`);
+      add('窄屏：回访块整个在视口内、没有横向溢出（三段各自都在卡片宽度里）',
+        !!capacityNarrowReady && !!narrowCapacity && narrowCapacity.verdict === 'no-effect'
+          && narrowCapacity.inView && narrowCapacity.overflow <= 2
+          && narrowCapacity.overflows.every(value => value <= 1),
+        narrowCapacity
+          ? 'verdict=' + narrowCapacity.verdict + ' · left=' + narrowCapacity.left + '→' + narrowCapacity.right
+            + '/' + narrowCapacity.inner + ' · 溢出=' + narrowCapacity.overflow
+            + ' · 段内溢出=' + narrowCapacity.overflows.join(',')
+          : '4 秒内没有 [data-insights-capacity]');
+
+      add('窄屏：三段文字竖排（判定 / 变更小字 / 建议自上而下各占一行，长句换行而不截断）',
+        !!narrowCapacity && narrowCapacity.order
+          && narrowCapacity.whites.every(value => value === 'normal')
+          && narrowCapacity.heights.every(height => height > 0)
+          && narrowCapacity.line.includes('仍然撞了'),
+        narrowCapacity
+          ? '高=' + narrowCapacity.heights.join('/') + ' · white-space=' + narrowCapacity.whites.join('/')
+            + ' · 判定=' + narrowCapacity.line.slice(0, 28)
+          : '读不到回访块');
 
       // —— 自动暂停（0.102.0）：390 宽下原因块不许横向溢出，恢复按钮得是手指能点准的尺寸
       // （44px 是这块屏上的可点下限；桌面端的行内按钮是 30px，那是鼠标尺寸）。
