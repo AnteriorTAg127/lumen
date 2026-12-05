@@ -2042,6 +2042,38 @@ export interface RecoveryAttempt {
   stopReason: string | null;
   steps: number;
   outcome: string;
+  /**
+   * 这一轮用的是第几版提示词（`versions` 的下标，0 起）。
+   *
+   * `null` / 缺省 = 服务端不知道（0.105.0 之前的历史、或者这一轮不是恢复触发的）——
+   * 界面上就不补「第 N 版」这句话，绝不猜一个数字出来。
+   */
+  promptIndex?: number | null;
+}
+
+/**
+ * 一版提示词在恢复这条路上的战绩（同一次 `attempts` 响应的 `versions` 的一项）。
+ *
+ * 与 `RecoveryTrend` 的四个计数不同，这里是**按版本**切的：`index` 0 起、由旧到新，
+ * 最后一版的提示词就是此刻正在用的那一版（`replacedAt === null`）。
+ * `versions` 一定覆盖**全部**版本，不受 `limit` 影响——时间线只画最近几颗圆点，
+ * 但「我到底试过几版、哪一版真的变好过」是整条链路的问题，截断就没意义了。
+ *
+ * `preview` 是服务端截好的一行预览（界面不再自己切，中英文混排切出来两边不一样）；
+ * `prompt` 是全文，只给「回到这一版」那一次回退用。
+ */
+export interface PromptVersion {
+  index: number;
+  preview: string;
+  prompt: string;
+  /** 这一版从什么时候开始被用（第一版可能没有，服务端给 `null`）。 */
+  since: IsoUtc | null;
+  /** 被下一版换掉的时间；正在用的那一版是 `null`。 */
+  replacedAt: IsoUtc | null;
+  attempts: number;
+  better: number;
+  same: number;
+  worse: number;
 }
 
 /**
@@ -2070,6 +2102,13 @@ export interface RecoveryTrend {
 export interface RecoveryAttemptsPage {
   items: RecoveryAttempt[];
   trend: RecoveryTrend;
+  /**
+   * 这个任务用过的**全部**提示词版本（0 起、由旧到新，最后一版是当前提示词）。
+   *
+   * 只有一版的任务（从没改过提示词）也照样给一条，界面据此决定画不画版本块：
+   * `versions.length >= 2` 才画——一版的任务没有「哪一版变好过」可看。
+   */
+  versions: PromptVersion[];
 }
 
 /**

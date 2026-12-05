@@ -22,12 +22,19 @@
  * 圆点由旧到新、最多 8 个，`title` 写清「跟恢复前几轮比」；趋势说在变差时右侧给
  * 「回退上一版提示词」——`rescue.previousPrompts[0]` 是上一版，确认后仍然是两次既有调用
  * （`PATCH` 写回旧提示词 + `POST …/resume` 恢复），任一步失败就停在原地并说清卡在哪一步。
+ *
+ * 0.106.0：时间线下面再挂一张**版本表**（`versions` 字段）。圆点答「哪几次变好了」，
+ * 版本表答「当时用的是第几版、哪一版真的赢过」：一行一版，`v1` 起（`index` 是后端口径）、
+ * 中间预览、右侧战绩，变好过的行标绿、最新一次恢复用的那版左侧一条竖条。
+ * 变好过且不是当前版的行尾给「回到这一版」——它复用 0.105.0 那个回退浮层，但旧提示词取
+ * **这一版的 `prompt`**，不再走 `rescue().previousPrompts[0]`：用户点的就是「第几版」，
+ * 回退成「上一版」是另一件事。只有一版的任务整块不渲染（`versionRows` 为空）。
  */
 import { CalendarClock, ChevronRight, CircleAlert, CirclePause, History, LifeBuoy, Play, Plus, Power, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../../lib/api';
-import type { NewSessionSchedule, RecoveryAttempt, RecoveryAttemptsPage, ScheduleRescue, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleStopReason, Session, SessionSchedule } from '../../lib/types';
+import type { NewSessionSchedule, PromptVersion, RecoveryAttempt, RecoveryAttemptsPage, ScheduleRescue, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleStopReason, Session, SessionSchedule } from '../../lib/types';
 import './schedules.css';
 
 /**
@@ -135,17 +142,32 @@ function attemptDots(items: RecoveryAttempt[]) {
 }
 
 /**
+ * 一版提示词在界面上的称呼：0 起是后端口径，用户看到的是 **v1**。
+ *
+ * 抽成函数只为一件事：`v1` 和「第 1 版」出现在两个地方（版本行的标签、圆点的 `title`），
+ * 差一位的话「圆点上写的第 3 版」和「版本行里的 v3」就指向两版了。
+ */
+const versionLabel = (index: number) => `v${index + 1}`;
+const versionOrdinal = (index: number) => `第 ${index + 1} 版`;
+
+/**
  * 一个圆点的 `title`：「12-05 09:12 · 更好了 · 和恢复前 5 轮比（0 轮正常）」。
  *
  * 与运行历史里那个 verdict chip 的 `title` 措辞**有意不同**：那边是「恢复后这一轮」的
  * 一段话，这里是同一件事压成一行（时间 → 结论 → 依据），鼠标扫过也就看完了。
  * `baselineRuns === 0` 时说「没有可比的基线」，不写「和恢复前 0 轮比」。
+ *
+ * 0.106.0 起末尾补一句「第 N 版提示词」（只有服务端知道的那几轮才补）：
+ * 时间线要能回答「这一颗圆点当时用的是哪一版」，而这正是版本块存在的理由。
+ * `promptIndex` 缺省 / `null` ⇒ 一个字都不加，绝不猜。
  */
 function attemptTitle(attempt: RecoveryAttempt) {
   const compare = attempt.baselineRuns > 0
     ? `和恢复前 ${attempt.baselineRuns} 轮比${attempt.baselineOk >= 0 ? `（${attempt.baselineOk} 轮正常）` : ''}`
     : '没有可比的基线';
-  return `${formatRunTime(attempt.ranAt)} · ${VERDICT_LABEL[attempt.verdict]} · ${compare}`;
+  const index = typeof attempt.promptIndex === 'number' ? attempt.promptIndex : null;
+  const version = index === null ? '' : ` · ${versionOrdinal(index)}提示词`;
+  return `${formatRunTime(attempt.ranAt)} · ${VERDICT_LABEL[attempt.verdict]} · ${compare}${version}`;
 }
 
 /**
@@ -205,8 +227,19 @@ type AttemptsState = { page?: RecoveryAttemptsPage };
  * 「回退上一版」浮层的本地态。只在拿到 `previousPrompts[0]` 之后才存在，
  * 所以没有 `loading`：取不到就走 toast（`没有更早的提示词可回退`），不弹一个空对话框。
  * `prompt` 是**旧提示词的全文**，`pre` 里原样显示（最多 240px 高可滚）。
+ *
+ * 0.106.0 起同一个浮层还服务版本块里那颗「回到这一版」：`label` 是浮层标题与 toast 里的
+ * 那半句（默认「上一版提示词」，指定版本时是「第 1 版提示词」）。`prompt` 从版本行直接拿，
+ * 不再走 `previousPrompts[0]`——那个永远是「上一版」，回退到第 1 版时会拿错。
  */
-type RollbackState = { id: string; name: string; prompt: string; busy?: boolean; error?: string };
+type RollbackState = {
+  id: string;
+  name: string;
+  prompt: string;
+  label?: string;
+  busy?: boolean;
+  error?: string;
+};
 
 /**
  * 筛选档位。`failing` 的口径与后端体检一致：`lastError` 非空**且** `enabled`——
@@ -622,6 +655,25 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   };
 
   /**
+   * 点版本行里的「回到这一版」：**不再请求 `/rescue`**。
+   *
+   * 版本行自己就带着那一版的全文（`PromptVersion.prompt`），而 `previousPrompts[0]`
+   * 永远是「上一版」——回退到 v1 时拿它会把 v2 的提示词写进去，回退按钮就骗了人。
+   * 所以这条路径只是把同一个浮层打开、`prompt` 换成那一版，后面的确认/取消/错误提示
+   * 与「回退上一版」完全共用（`confirmRollback` / `closeRollback`）。
+   */
+  const openVersionRollback = (item: SessionSchedule, version: PromptVersion) => {
+    if (busy[item.id]) return;
+    if (!version.prompt.trim()) { notify('这一版没有可回退的提示词全文'); return; }
+    setRollback({
+      id: item.id,
+      name: item.name,
+      prompt: version.prompt,
+      label: `${versionOrdinal(version.index)}提示词`,
+    });
+  };
+
+  /**
    * 确认回退：`PATCH` 写回旧提示词 → `POST …/resume` 恢复 → 刷新列表。
    *
    * 两步分开、失败就停（与救急浮层的「用这份提示词恢复」同一套路数）：
@@ -632,7 +684,8 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
    */
   const confirmRollback = async () => {
     if (!rollback || rollback.busy) return;
-    const { id, name, prompt } = rollback;
+    const { id, name, prompt, label } = rollback;
+    const target = label ?? '上一版提示词';
     setRollback(current => (current ? { ...current, busy: true, error: '' } : current));
     try {
       await api.patchSessionSchedule(id, { prompt });
@@ -653,7 +706,7 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
       return;
     }
     setRollback(null);
-    notify(`已回退到上一版提示词并恢复「${name}」：下一轮会给出新的对比`);
+    notify(`已回退到${target}并恢复「${name}」：下一轮会给出新的对比`);
     setReloadKey(key => key + 1);
   };
 
@@ -825,6 +878,16 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
             const attemptPage = attempts[item.id]?.page;
             const trend = attemptPage?.trend;
             const timeline = trend && trend.attempts >= 2 ? attemptDots(attemptPage.items) : null;
+            // 版本块（0.106.0）：从没改过提示词的任务只有一版，「哪一版变好过」无从谈起，
+            // 所以 `versions.length >= 2` 才画——它挂在时间线里，摘要那种只有 1 次恢复的行
+            //（`timeline === null`）本来就整块不渲染。
+            const versions = attemptPage?.versions ?? [];
+            const versionRows = timeline && versions.length >= 2 ? versions : [];
+            // 「现在用的是第几版」= **最新一次尝试**用的那一版（不是版本链的最后一版）：
+            // 回退过之后两者就不一样了，用户问的是「我刚才跑的那次用的第几版」。
+            const latestIndex = trend?.latest && typeof trend.latest.promptIndex === 'number'
+              ? trend.latest.promptIndex
+              : null;
             // 「回退上一版」只在**后端说在变差**时给：regressing 有票，或建议原文里明说了「回退」。
             // 判断依据放在后端（`advice` 是它给的结论），前端不另造一套「算不算变差」的标准。
             const canRollback = !!trend && (trend.regressing > 0 || (trend.advice ?? '').includes('回退'));
@@ -1017,6 +1080,54 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                   data-schedule-advice=""
                   data-advice-tone={trend.regressing > 0 ? 'bad' : 'warn'}
                 >{trend.advice}</p>}
+                {/* 提示词版本（0.106.0）：圆点说「哪几次变好了」，这块说「用的是哪一版」。
+                    一版的任务不画（`versionRows` 为空）；只读——唯一的动作是「回到这一版」，
+                    它复用上面那个回退浮层，`prompt` 取这一版的全文。 */}
+                {versionRows.length > 0 && <div
+                  className="schedules-versions"
+                  data-schedule-versions=""
+                  data-schedule-versions-count={versionRows.length}
+                  aria-label={`「${item.name}」用过的提示词版本（由旧到新）`}
+                >
+                  {versionRows.map(version => {
+                    // 用户不该看到 v0：下标 0 起是后端口径，界面上从 v1 数。
+                    const current = latestIndex === version.index;
+                    const good = version.better > 0;
+                    // 「回到这一版」只给**真的变好过、且不是我现在用的那版**：
+                    // 回到当前版是空操作，回到从没赢过的版是把已知的坑再踩一遍。
+                    const back = good && !current;
+                    const tally = version.attempts === 0
+                      ? '没用它跑过'
+                      : `${version.attempts} 次 · ${version.better} 好`
+                        + `${version.same > 0 ? ` ${version.same} 一样` : ''} ${version.worse} 差`;
+                    return <div
+                      className="schedules-version"
+                      key={version.index}
+                      data-schedule-version={version.index}
+                      data-schedule-version-good={good ? '1' : undefined}
+                      data-schedule-version-current={current ? '1' : undefined}
+                      data-schedule-version-unused={version.attempts === 0 ? '1' : undefined}
+                      title={current ? `${versionLabel(version.index)} · 最新一次恢复用的就是这一版` : undefined}
+                    >
+                      <span className="schedules-version-tag">{versionLabel(version.index)}</span>
+                      <span
+                        className="schedules-version-preview"
+                        title={version.prompt}
+                      >{version.preview}</span>
+                      <span className="schedules-version-tally">{tally}</span>
+                      {back && <button
+                        type="button"
+                        className="schedules-version-back"
+                        data-schedule-version-back=""
+                        onClick={() => openVersionRollback(item, version)}
+                        title={`把提示词换成${versionOrdinal(version.index)}，然后恢复运行`}
+                      >
+                        <RotateCcw size={12} aria-hidden="true"/>
+                        回到这一版
+                      </button>}
+                    </div>;
+                  })}
+                </div>}
               </div>}
               {/* 展开区整块跨列；收起时这里什么都不渲染（不是 display:none，那会留着数据）。 */}
               {runsOpen && <div
@@ -1242,7 +1353,7 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
         ref={rollbackDialog}
       >
         <header className="schedules-rescue-head">
-          <h2 id="schedule-rollback-title">回退上一版提示词：{rollback.name}</h2>
+          <h2 id="schedule-rollback-title">回退{rollback.label ?? '上一版提示词'}：{rollback.name}</h2>
           <button
             type="button"
             className="schedules-rescue-close"
@@ -1254,8 +1365,11 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
 
         <div className="schedules-rescue-body">
           <p className="schedules-rescue-detail">
-            这是更早的那一版提示词（全文）。确认后先把它写回这条任务，再恢复运行——两步分开，
-            哪一步卡住都会说清楚。
+            {/* 指定版本那条路（「回到这一版」）与「上一版」共用这个浮层，正文跟着 `label` 换一句：
+                「上一版」说更早，「第 1 版」就不能再说「更早」。 */}
+            {rollback.label
+              ? `这是${rollback.label}的全文（不是上一版）。确认后先把它写回这条任务，再恢复运行——两步分开，哪一步卡住都会说清楚。`
+              : '这是更早的那一版提示词（全文）。确认后先把它写回这条任务，再恢复运行——两步分开，哪一步卡住都会说清楚。'}
           </p>
           {/* 全文原样给，不截断、不折叠：确认前必须能读完；`pre` 最多 240px 高，超出就滚。 */}
           <pre className="schedules-rollback-prompt" data-schedule-rollback-prompt="">{rollback.prompt}</pre>

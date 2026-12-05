@@ -565,6 +565,13 @@
 .schedules-rollback-dialog .schedules-rescue-detail { margin: 0; }
 
 @media (max-width: 720px) {
+  /* 浮层格子必须**定高**：`place-items: stretch` 只拉伸格子里的项，格子自己还会按内容长高。
+     0.106.0 的演示数据把「最近几轮」从 2 轮变成 3 轮，正文一过一屏，操作区就被顶出屏幕
+     （底下的按钮看不见也点不到）。这里把唯一的格子定成 1fr，正文自己滚、按钮永远贴着底部。 */
+  .schedules-rescue-overlay { grid-template-rows: minmax(0, 1fr); }
+  /* 回退浮层内容短，别跟着拉满一屏：按内容高，上限是格子高度。 */
+  .schedules-rollback-dialog { height: auto; max-height: 100%; align-self: start; }
+
   /* 圆点一行不换行也不溢出（最多 8 个 × 14px 在 390px 上绰绰有余），
      回退按钮退到下一行并撑到 44px：拇指点得中比挤在一行重要。 */
   .schedules-attempts-main { gap: 4px 7px; }
@@ -572,4 +579,79 @@
   .schedules-attempts-fill { display: none; }
   .schedules-rollback { min-height: 44px; padding: 0 12px; justify-content: center; }
   .schedules-rollback-prompt { max-height: 200px; }
+}
+
+/* ============================================================
+   提示词版本（0.106.0）：一行一版，说清「用的是哪一版、哪一版变好过」
+   ------------------------------------------------------------
+   挂在时间线里、紧跟在「圆点 + 建议」下面：圆点回答「哪几次恢复变好了」，
+   这块回答「当时用的是第几版」，两句话拼起来才叫复盘。
+   一版的任务（从没改过提示词）整块不渲染，见 SchedulesPage 的 `versionRows`。
+   每行是一个 `div` 而不是 `ol/li`：时间线那句「圆点不换行」的断言按 `ol` 取，
+   别让这块把它的语义抢走。
+   ============================================================ */
+.schedules-versions {
+  display: grid; gap: 2px; margin-top: 2px;
+  padding-top: 6px; border-top: 1px dotted var(--soft-line);
+}
+/* v号 | 预览（吃掉剩下的宽度）| 战绩 |（可选）回到这一版 */
+.schedules-version {
+  position: relative; display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto;
+  align-items: center; gap: 8px; min-width: 0;
+  padding: 3px 8px 3px 9px; border-radius: 7px;
+}
+/* 当前版：左侧一条竖条 + 淡底，一眼看出「我现在用的是第几版」。 */
+.schedules-version[data-schedule-version-current="1"] {
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+.schedules-version[data-schedule-version-current="1"]::before {
+  content: ""; position: absolute; left: 0; top: 2px; bottom: 2px; width: 2px;
+  border-radius: 2px; background: var(--accent);
+}
+.schedules-version-tag {
+  color: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums;
+  letter-spacing: .02em; white-space: nowrap;
+}
+.schedules-version[data-schedule-version-current="1"] .schedules-version-tag { color: var(--accent); }
+/* 预览：一行截断，全文挂在 `title` 上——这里只负责「是哪一版」，读全文去浮层。 */
+.schedules-version-preview {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text); font-size: 11.5px; line-height: 1.5;
+}
+.schedules-version-tally {
+  color: var(--dim); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+/* 变好过的那一版用绿色：这块存在的意义就是「哪一版真的变好过」。 */
+.schedules-version[data-schedule-version-good="1"] .schedules-version-tag,
+.schedules-version[data-schedule-version-good="1"] .schedules-version-tally {
+  color: color-mix(in srgb, var(--green) 72%, var(--text));
+}
+.schedules-version[data-schedule-version-good="1"] .schedules-version-preview {
+  color: color-mix(in srgb, var(--green) 45%, var(--text));
+}
+/* 从没用它跑过：整行灰掉——「0 好 0 差」是没成绩，不是成绩不好。 */
+.schedules-version[data-schedule-version-unused="1"] { opacity: .6; }
+.schedules-version-back {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border: 1px solid color-mix(in srgb, var(--green) 40%, var(--line));
+  border-radius: 999px; background: color-mix(in srgb, var(--green) 8%, var(--surface));
+  color: var(--text); font-size: 11px; cursor: pointer; white-space: nowrap;
+  transition: border-color 120ms var(--ease), background-color 120ms var(--ease);
+}
+.schedules-version-back:hover { border-color: color-mix(in srgb, var(--green) 68%, var(--line)); }
+.schedules-version-back:focus-visible { outline: 2px solid color-mix(in srgb, var(--green) 55%, transparent); outline-offset: 1px; }
+
+@media (max-width: 720px) {
+  /* 390 宽：一行放不下「v号 + 预览 + 战绩 + 按钮」，于是折成三排——
+     预览单独一行照旧截断（不横向溢出），按钮垫底撑到 44px（拇指点得中）。 */
+  .schedules-version {
+    grid-template-columns: 22px minmax(0, 1fr);
+    row-gap: 3px; padding: 5px 8px 5px 9px;
+  }
+  .schedules-version-preview { grid-column: 2; }
+  .schedules-version-tally { grid-column: 2; }
+  .schedules-version-back {
+    grid-column: 1 / -1; width: 100%; min-height: 44px;
+    justify-content: center; margin-top: 2px;
+  }
 }

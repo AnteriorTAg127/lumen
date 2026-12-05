@@ -11352,10 +11352,10 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           tone: shape ? String(shape.getAttribute('data-run-shape') || '') : '',
         };
       })()`, 6000);
-      // 0.105.0 起访谈行有**两次**恢复后记录（一次 worse 一次 worse），这里断言的是最新那一条，
-      // 所以条数是 2 而不是 1。
+      // 0.106.0 起访谈行有**三次**恢复后记录（各用一版提示词：better / same / worse），
+      // 这里断言的是最新那一条，所以条数是 3。
       add('访谈那条演示里看得到 max_steps：「8 步 · 撞到步数上限」且 title 指向调高步数上限',
-        !!interviewMax && interviewMax.items === 2
+        !!interviewMax && interviewMax.items === 3
           && interviewMax.text.includes('撞到步数上限')
           && interviewMax.shape === '8 步 · 撞到步数上限'
           && interviewMax.tone === 'max_steps' && interviewMax.title.length > 0,
@@ -11471,8 +11471,8 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
             + ' · digest=' + (closeDigest.ok ? 'ok' : closeDigest.detail) + ' · weekly=' + (closeWeekly.ok ? 'ok' : closeWeekly.detail));
 
       // ---------- 0.105.0：恢复过几次、每次结果如何（运行历史之外的第三条事实） ----------
-      // 访谈行演示里有两次「恢复后」的记录（都是 worse），所以时间线要露出来；
-      // 晨间摘要只有一次恢复，凑不出趋势，整块不该出现。
+      // 访谈行演示里有三次「恢复后」的记录（0.106.0 起各用一版提示词，结论 better/same/worse），
+      // 所以时间线要露出来；晨间摘要只有一次恢复，凑不出趋势，整块不该出现。
       const timeline = await waitFor(`(() => {
         const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
         const box = row && row.querySelector('[data-schedule-attempts]');
@@ -11498,8 +11498,8 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           wrap: style.gridColumnStart === '1' ? getComputedStyle(box.querySelector('ol')).flexWrap : '',
         };
       })()`, 8000);
-      add('访谈行有 [data-schedule-attempts]：两次恢复 ⇒ 至少两个圆点（data-attempt-verdict）',
-        !!timeline && timeline.count === 2 && timeline.dots >= 2,
+      add('访谈行有 [data-schedule-attempts]：三次恢复 ⇒ 三个圆点（data-attempt-verdict）',
+        !!timeline && timeline.count === 3 && timeline.dots === 3,
         timeline ? 'count=' + timeline.count + ' · dots=' + timeline.dots + ' · ' + timeline.verdicts.join(',') : '8 秒内没出现时间线');
       add('圆点由旧到新排列：最后一个（最新）是 data-attempt-verdict="worse"，title 写「和恢复前 5 轮比（0 轮正常）」',
         !!timeline && timeline.verdicts.length >= 2
@@ -11507,7 +11507,7 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           && /\d{2}-\d{2} \d{2}:\d{2} · 更差了 · 和恢复前 5 轮比（0 轮正常）/.test(timeline.titles[timeline.titles.length - 1] || ''),
         timeline ? JSON.stringify(timeline.titles) : '没有圆点');
       add('建议是后端原话：含「更差」，并且按 regressing 用红色（data-advice-tone="bad"）',
-        !!timeline && timeline.advice.includes('更差') && timeline.adviceTone === 'bad' && timeline.regressing === 2,
+        !!timeline && timeline.advice.includes('更差') && timeline.adviceTone === 'bad' && timeline.regressing === 1,
         timeline ? 'tone=' + timeline.adviceTone + ' · regressing=' + timeline.regressing + ' · ' + timeline.advice.slice(0, 48) : '没有建议');
       add('时间线整块跨列（grid-column 1/-1）、圆点一行不换行，且给了「回退上一版提示词」按钮',
         !!timeline && timeline.column === '1/-1' && timeline.wrap === 'nowrap'
@@ -11523,6 +11523,112 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       add('晨间摘要只有一次恢复 ⇒ 没有 [data-schedule-attempts]（整页只有访谈那一条时间线）',
         !!noTimeline && noTimeline.digest === false && noTimeline.total === 1,
         noTimeline ? 'digest=' + noTimeline.digest + ' · total=' + noTimeline.total : '读不到');
+
+      // ---------- 0.106.0：哪一版提示词真的变好过（版本块） ----------
+      // 访谈行换过三版提示词，三次恢复各用一版（v1 better / v2 same / v3 worse），
+      // 所以版本块要露出来、且 v1 那一行是绿的并带一颗「回到这一版」。
+      await dismiss();
+      const versionsShot = await evaluate(cdp, `(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const box = row && row.querySelector('[data-schedule-versions]');
+        if (!row || !box) return null;
+        const pick = (node, selector) => node.querySelector(selector);
+        const text = node => (node ? (node.textContent || '') : '').replace(/\\s+/g, ' ').trim();
+        const rows = [...box.querySelectorAll('[data-schedule-version]')];
+        const cells = rows.map(node => {
+          const preview = pick(node, '.schedules-version-preview');
+          return {
+            index: String(node.getAttribute('data-schedule-version')),
+            good: node.getAttribute('data-schedule-version-good') === '1',
+            current: node.getAttribute('data-schedule-version-current') === '1',
+            unused: node.getAttribute('data-schedule-version-unused') === '1',
+            tag: text(pick(node, '.schedules-version-tag')),
+            tally: text(pick(node, '.schedules-version-tally')),
+            preview: text(preview),
+            full: preview ? String(preview.getAttribute('title') || '') : '',
+            back: !!pick(node, '[data-schedule-version-back]'),
+          };
+        });
+        return {
+          rows: rows.length,
+          cells,
+          digest: !!document.querySelector('[data-schedule-row="sched_demo_digest"] [data-schedule-versions]'),
+          total: document.querySelectorAll('[data-schedule-versions]').length,
+        };
+      })()`);
+      add('访谈行的 [data-schedule-versions] 有 3 行（v1/v2/v3，用户看不到 v0），v1 因为变好过带 data-schedule-version-good="1"',
+        !!versionsShot && versionsShot.rows === 3
+          && versionsShot.cells.map(cell => cell.tag).join(',') === 'v1,v2,v3'
+          && versionsShot.cells.map(cell => cell.index).join(',') === '0,1,2'
+          && versionsShot.cells[0].good === true
+          && versionsShot.cells[1].good === false && versionsShot.cells[2].good === false
+          && /1 次 · 1 好/.test(versionsShot.cells[0].tally),
+        versionsShot
+          ? versionsShot.cells.map(cell => cell.tag + '(' + cell.index + ')=good:' + cell.good + ' ' + cell.tally).join(' / ')
+          : '访谈行没有 [data-schedule-versions]');
+      add('最新一次恢复用的那一版带 data-schedule-version-current="1"（只有一行带，且是 v3）',
+        !!versionsShot && versionsShot.cells.length === 3
+          && versionsShot.cells.filter(cell => cell.current).length === 1
+          && versionsShot.cells[2].current === true,
+        versionsShot
+          ? 'current=' + versionsShot.cells.filter(cell => cell.current).map(cell => cell.tag).join(',')
+          : '读不到版本行');
+      add('晨间摘要只有一次恢复 ⇒ 没有 [data-schedule-versions]（整页只有访谈那一个版本块）',
+        !!versionsShot && versionsShot.digest === false && versionsShot.total === 1,
+        versionsShot ? 'digest=' + versionsShot.digest + ' · total=' + versionsShot.total : '读不到');
+      add('圆点的 title 补了版本号：由旧到新依次是「第 1 / 2 / 3 版提示词」',
+        !!timeline && timeline.titles.length === 3
+          && timeline.titles[0].includes('第 1 版提示词')
+          && timeline.titles[1].includes('第 2 版提示词')
+          && timeline.titles[2].includes('第 3 版提示词'),
+        timeline ? JSON.stringify(timeline.titles) : '没有圆点');
+      add('「回到这一版」只给变好过、且不是当前版的 v1（v2 没赢过、v3 就是当前版，都不给）',
+        !!versionsShot && versionsShot.cells.length === 3
+          && versionsShot.cells[0].back === true
+          && versionsShot.cells[1].back === false && versionsShot.cells[2].back === false,
+        versionsShot ? versionsShot.cells.map(cell => cell.tag + '=' + (cell.back ? '有' : '无')).join(' / ') : '读不到版本行');
+
+      // 点它：浮层里的 `pre` 必须是**这一版**的全文，不是 rescue.previousPrompts[0]（那永远是上一版）。
+      const versionBackClick = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-version="0"] [data-schedule-version-back]');
+        if (!button) return { missing: 'v1 行没有 [data-schedule-version-back]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const versionBackDialog = await waitFor(`(() => {
+        const box = document.querySelector('[data-schedule-rollback-dialog]');
+        if (!box) return null;
+        const pre = box.querySelector('[data-schedule-rollback-prompt]');
+        const cancel = box.querySelector('[data-schedule-rollback-cancel]');
+        return { prompt: pre ? (pre.textContent || '') : '', cancel: !!cancel };
+      })()`, 6000);
+      const wantV1 = versionsShot ? versionsShot.cells[0].full : '';
+      const wantV2 = versionsShot ? versionsShot.cells[1].full : '';
+      add('点「回到这一版」→ 浮层 pre 是 **v1 的提示词全文**（不是上一版 v2 的那段）',
+        !!versionBackClick.ok && !!versionBackDialog && !!wantV1 && wantV1.length > 10
+          && versionBackDialog.prompt === wantV1 && (!!wantV2 ? versionBackDialog.prompt !== wantV2 : true),
+        versionBackDialog
+          ? 'pre=' + versionBackDialog.prompt.length + ' 字 · 与 v1 一致=' + (versionBackDialog.prompt === wantV1)
+            + ' · 与 v2 相同=' + (versionBackDialog.prompt === wantV2)
+          : '6 秒内没弹出浮层 · ' + (versionBackClick.ok ? 'ok' : versionBackClick.detail));
+      const versionBackCancel = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-rollback-cancel]');
+        if (!button) return { missing: '浮层没有取消按钮' };
+        button.scrollIntoView({ block: 'center' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const versionBackClosed = await waitFor(`(() => document.querySelector('[data-schedule-rollback-dialog]') === null)()`, 4000);
+      add('「回到这一版」的取消真的关掉浮层（DOM 里查不到 [data-schedule-rollback-dialog]）',
+        !!versionBackCancel.ok && !!versionBackClosed,
+        versionBackCancel.ok ? (versionBackClosed ? '已关闭' : '4 秒内没关') : versionBackCancel.detail);
 
       // 回退：取 rescue.previousPrompts[0] → 确认浮层 → PATCH + resume。
       const openRollback = async () => clickWithScript(cdp, `
@@ -12095,6 +12201,57 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           ? 'h=' + narrowTimeline.height + ' · w=' + narrowTimeline.width + ' · inside=' + narrowTimeline.inside
             + ' · 摘要时间线=' + !narrowDigestTimeline
           : '没有回退按钮');
+
+      // ---------- 0.106.0：版本块在 390 宽下也得排得下 ----------
+      // 一行放不下「v号 + 预览 + 战绩 + 按钮」，于是折成三排：预览截断、按钮垫底撑 44px。
+      // 断言只认两条硬线——行内不横向溢出、按钮够大能点中。
+      const narrowVersions = await evaluate(cdp, `(() => {
+        const card = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const box = card && card.querySelector('[data-schedule-versions]');
+        if (!box) return null;
+        const rows = [...box.querySelectorAll('[data-schedule-version]')];
+        const button = box.querySelector('[data-schedule-version-back]');
+        if (!button) return { rows: rows.length, missing: 'v1 行没有 [data-schedule-version-back]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return {
+          rows: rows.length,
+          scrolls: rows.map(node => node.scrollWidth),
+          clients: rows.map(node => node.clientWidth),
+          ellipsis: rows.map(node => {
+            const preview = node.querySelector('.schedules-version-preview');
+            return preview ? getComputedStyle(preview).textOverflow : '';
+          }),
+          rowRights: rows.map(node => Math.round(node.getBoundingClientRect().right)),
+          cardRight: Math.round(card.getBoundingClientRect().right),
+          height: Math.round(rect.height),
+          width: Math.round(rect.width),
+          inside: !!hit && (hit === button || button.contains(hit)),
+          scroll: document.documentElement.scrollWidth,
+          inner: window.innerWidth,
+        };
+      })()`);
+      const versionsFit = !!narrowVersions && narrowVersions.rows === 3
+        && narrowVersions.scrolls.every((width, index) => width <= narrowVersions.clients[index] + 2)
+        && narrowVersions.rowRights.every(right => right <= narrowVersions.cardRight + 2)
+        && narrowVersions.scroll <= narrowVersions.inner + 2;
+      add('窄屏：版本块 3 行，每行 scrollWidth <= clientWidth + 2（预览省略号截断、不横向溢出）',
+        versionsFit,
+        narrowVersions
+          ? 'rows=' + narrowVersions.rows
+            + ' · scrollWidth/clientWidth=' + narrowVersions.scrolls.map((width, index) => width + '/' + narrowVersions.clients[index]).join(' ')
+            + ' · overflow=' + narrowVersions.ellipsis.join(',')
+            + ' · page=' + narrowVersions.scroll + '/' + narrowVersions.inner
+          : '访谈卡没有版本块');
+      add('窄屏：版本行里的「回到这一版」≥44px 高且命中自己',
+        !!narrowVersions && narrowVersions.height >= 44 && narrowVersions.inside === true,
+        narrowVersions
+          ? (narrowVersions.missing
+            ?? ('h=' + narrowVersions.height + ' · w=' + narrowVersions.width + ' · inside=' + narrowVersions.inside))
+          : '读不到版本块');
       return checks;
     },
   },

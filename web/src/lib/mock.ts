@@ -2,7 +2,7 @@ import { ApiError } from './api';
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, RecoveryAttempt, RecoveryAttemptsPage, RecoveryTrend, SchedulePrompt, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, RecoveryAttempt, RecoveryAttemptsPage, RecoveryTrend, PromptVersion, SchedulePrompt, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -1569,14 +1569,21 @@ const DIGEST_RUN_MESSAGE = 'msg_demo_digest_run';
  * `steps` / `stopReason` 是 0.100.0 的新字段：演示数据必须把这六种停因里最值得解释的几种
  * 都铺出来，界面才不会只在真实失败里才看得到「停在哪」。
  */
+/**
+ * 恢复相关的种子行多带一个 `promptIndex`（0.106.0）：它是「这一轮用的是第几版提示词」，
+ * 只活在演示数据里——真后端的 `ScheduleRun` 不带这个字段，`attempts` 响应才带。
+ * 所以这里用局部交叉类型，不去污染 `ScheduleRun`。
+ */
+type RecoveryRunSeed = ScheduleRun & { promptIndex?: number | null };
+
 const demoRun = (
   id: string,
   minutes: number,
   outcome: ScheduleRunOutcome,
   steps: number,
   stopReason: ScheduleRun['stopReason'],
-  extra: Partial<ScheduleRun> = {},
-): ScheduleRun => ({
+  extra: Partial<RecoveryRunSeed> = {},
+): RecoveryRunSeed => ({
   id,
   scheduleId: 'sched_demo_digest',
   ranAt: new Date(Date.now() - minutes * 60_000).toISOString(),
@@ -1600,12 +1607,15 @@ const demoRun = (
  * 这一轮 2 步给出正常回答 ⇒ 变好了。其余 5 条**都不带** `verdict`（服务端只给恢复后第一轮标），
  * 界面上「没有就不渲染」这条口径就靠同一张列表里的第二行验。
  */
-const digestRuns = (): ScheduleRun[] => [
+const digestRuns = (): RecoveryRunSeed[] => [
   demoRun('run_demo_digest_6', 10, 'ok', 2, 'text', {
     messageId: DIGEST_RUN_MESSAGE,
     verdict: 'better',
     baselineRuns: 5,
     baselineOk: 0,
+    // 这一轮用的是当前这版（这个任务只改过一次提示词 ⇒ 版本下标 1），
+    // 不过它只有 1 次恢复、不够时间线门槛，版本块在界面上不渲染——留着是为了数据自洽。
+    promptIndex: 1,
   }),
   demoRun('run_demo_digest_5', 25, 'ok', 3, 'text'),
   demoRun('run_demo_digest_4', 40, 'empty', 1, 'tools'),
@@ -1621,7 +1631,7 @@ const digestRuns = (): ScheduleRun[] => [
 ];
 
 /**
- * 访谈摘要回灌的 2 轮历史：**两次恢复后都没变好**（8 步 / 6 步，都撞到步数上限、都没产出）。
+ * 访谈摘要回灌的 3 轮历史：**三次恢复，三种结论各一次**（better / same / worse）。
  *
  * 六种停因里 `max_steps` 最需要解释——它不是失败，但必须有人去调 `max_turn_steps`
  * 或改提示词。只把它留在类型里、演示里看不到，等于没做这个功能。
@@ -1629,24 +1639,37 @@ const digestRuns = (): ScheduleRun[] => [
  * 最新那一条同时是那行「已自动暂停」的证据：原因块里的「最近一次停在撞到步数上限」
  * 指的就是这里的 8 步 `max_steps`。
  *
- * 两条都带 `verdict: 'worse'`：这个任务被恢复过两次，恢复前都是 5 轮基线
- *（第一次 0 轮正常、第二次 1 轮正常），恢复后还是撞上限 ⇒ 一次比一次更差。
- * 行内「恢复后的结果」时间线正是靠这两条才够门槛（`trend.attempts >= 2`）露出来，
- * 趋势是 regressing、建议里带「回退」，于是「回退上一版提示词」按钮在演示里可见。
- * 和晨间摘要那条唯一一次 `better`（不够门槛、不出时间线）分处两个任务，两种形态都能断言。
+ * 0.106.0 起每一轮多带一个 `promptIndex`（0/1/2）：这个任务换过三版提示词，
+ * 三次恢复正好各用一版——第一版（0）+ 0 轮正常基线 ⇒ `better`，
+ * 第二版（1）+ 1 轮正常基线 ⇒ `same`，第三版（2）+ 0 轮正常 ⇒ 又是 `worse`。
+ * 时间线上「圆点 → 第几版」的对应、版本块的战绩（v1 一胜、v2 平、v3 一负）、
+ * 以及 v1 行那颗「回到这一版」按钮，全都只靠这三条数字；改这里等于改整块演示。
+ *
+ * 最新一条仍是 `worse`（趋势 regressing、建议里带「回退」），
+ * 所以「回退上一版提示词」那颗按钮在演示里依然可见。和晨间摘要那条唯一一次 `better`
+ *（不够门槛、不出时间线）分处两个任务，两种形态都能断言。
  */
-const interviewRuns = (): ScheduleRun[] => [
-  demoRun('run_demo_interview_2', 30, 'empty', 8, 'max_steps', {
+const interviewRuns = (): RecoveryRunSeed[] => [
+  demoRun('run_demo_interview_3', 30, 'empty', 8, 'max_steps', {
     scheduleId: 'sched_demo_interview',
     verdict: 'worse',
     baselineRuns: 5,
     baselineOk: 0,
+    promptIndex: 2,
   }),
-  demoRun('run_demo_interview_1', 95, 'empty', 6, 'max_steps', {
+  demoRun('run_demo_interview_2', 95, 'empty', 6, 'max_steps', {
     scheduleId: 'sched_demo_interview',
-    verdict: 'worse',
+    verdict: 'same',
     baselineRuns: 5,
     baselineOk: 1,
+    promptIndex: 1,
+  }),
+  demoRun('run_demo_interview_1', 180, 'ok', 4, 'text', {
+    scheduleId: 'sched_demo_interview',
+    verdict: 'better',
+    baselineRuns: 5,
+    baselineOk: 0,
+    promptIndex: 0,
   }),
 ];
 
@@ -1680,6 +1703,54 @@ const promptHistory: Record<string, SchedulePrompt[]> = {
       replacedAt: new Date(Date.now() - 5 * 86_400_000).toISOString(),
     },
   ],
+};
+
+/** 版本预览按一行切：真后端切好给 `preview`，演示这边照同一套口径自己切一段。 */
+// 和后端同一个口径：首行压平空白后按字符截到 60，多出的补「…」（`preview_version_schema` 里写着 60）。
+const VERSION_PREVIEW_MAX = 60;
+const previewOf = (prompt: string) => {
+  const oneLine = prompt.replace(/\s+/g, ' ').trim();
+  const chars = [...oneLine];
+  return chars.length > VERSION_PREVIEW_MAX ? `${chars.slice(0, VERSION_PREVIEW_MAX).join('')}…` : oneLine;
+};
+
+/**
+ * 一个任务**用过的全部提示词版本**，由旧到新，最后一版就是当前 `prompt`。
+ *
+ * 只有一份真相：`promptHistory`（已换掉的那几版，倒序）+ 当前 `prompt`。0.106.0 的
+ * `attempts.versions` 就是从这里派生的，所以 `patchSessionSchedule` 往 `promptHistory`
+ * 队首插一条之后，版本列表自己就多出一版——不用再维护第二份历史（两份迟早会漂）。
+ *
+ * 访谈摘要正好三版：v1 是最早那版长提示词、v2 是「每条一行」那版、v3 是当前这版；
+ * 三次恢复各用一版（`promptIndex` 0/1/2），版本块的战绩因此是一胜一平一负。
+ * `since` 用「上一版被换掉的时间」倒推，第一版没有更早的记录 ⇒ `null`。
+ */
+const promptVersionsOf = (id: string): PromptVersion[] => {
+  const schedule = requireSchedule(id);
+  const history = promptHistory[id] ?? [];
+  const rows: { prompt: string; since: string | null; replacedAt: string | null }[] = [
+    ...[...history].reverse().map((entry, index, list) => ({
+      prompt: entry.prompt,
+      since: index === 0 ? null : list[index - 1].replacedAt,
+      replacedAt: entry.replacedAt,
+    })),
+    {
+      prompt: schedule.prompt,
+      since: history[0]?.replacedAt ?? null,
+      replacedAt: null,
+    },
+  ];
+  return rows.map((row, index) => ({
+    index,
+    preview: previewOf(row.prompt),
+    prompt: row.prompt,
+    since: row.since,
+    replacedAt: row.replacedAt,
+    attempts: 0,
+    better: 0,
+    same: 0,
+    worse: 0,
+  }));
 };
 
 /**
@@ -1743,6 +1814,8 @@ const scheduleAttemptsMock = (id: string, limit = 10): RecoveryAttemptsPage => {
       stopReason: run.stopReason ?? null,
       steps: run.steps,
       outcome: run.outcome,
+      // 缺就留 `null`：界面据此不补「第 N 版」（猜一个数字比不写更糟）。
+      promptIndex: run.promptIndex ?? null,
     }));
   const size = Math.min(Math.max(Math.trunc(limit) || 10, 1), 200);
   const trend: Omit<RecoveryTrend, 'advice'> = {
@@ -1752,7 +1825,21 @@ const scheduleAttemptsMock = (id: string, limit = 10): RecoveryAttemptsPage => {
     stuck: attempts.filter(attempt => attempt.verdict === 'same').length,
     latest: attempts[0] ?? null,
   };
-  return clone({ items: attempts.slice(0, size), trend: { ...trend, advice: scheduleAdvice(trend) } });
+  // 版本战绩按 `promptIndex` 现算：`versions` 覆盖**全部**版本（不受 `limit` 影响），
+  // 越界的下标直接丢掉（服务端换了版本链而历史还留着旧编号时，界面不该凭空多出一行）。
+  const versions = promptVersionsOf(id);
+  for (const attempt of attempts) {
+    const index = attempt.promptIndex;
+    if (typeof index !== 'number' || !versions[index]) continue;
+    const row = versions[index];
+    row.attempts += 1;
+    row[attempt.verdict] += 1;
+  }
+  return clone({
+    items: attempts.slice(0, size),
+    trend: { ...trend, advice: scheduleAdvice(trend) },
+    versions,
+  });
 };
 
 /** 与后端 store 同一套校验（`SCHEDULE_*` 常量），演示模式报错文案也照抄。 */
