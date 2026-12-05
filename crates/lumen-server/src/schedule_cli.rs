@@ -326,6 +326,13 @@ fn insights_text(report: &ScheduleInsights) -> String {
             out.push_str(&format!("    ⇒ {}\n", bucket.advice));
         }
     }
+    if !report.targets.is_empty() {
+        out.push_str("\n该动手的是容量，不是措辞——这几条反复撞到步数上限：\n");
+        for target in &report.targets {
+            out.push_str(&format!("· {}\n", target_line(target)));
+        }
+        out.push_str("  提高 max_turn_steps（页面透视卡上可直接提到下一档）\n");
+    }
     if !report.advice.is_empty() {
         out.push_str("\n结论：\n");
         for line in &report.advice {
@@ -333,6 +340,32 @@ fn insights_text(report: &ScheduleInsights) -> String {
         }
     }
     out
+}
+
+/// 一条「该动手」的任务：名字 + 轮数 + 非零的结局段 + 状态。
+///
+/// 不在名单里写「建议改成 12 步」：步数上限是全局设置，CLI 只报告事实，
+/// 改动留给 `lumen settings set`（或页面上的那一颗按钮），别让一次只读查询
+/// 顺手替用户做了决定。
+fn target_line(target: &lumen_store::InsightTarget) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if target.failed > 0 {
+        parts.push(format!("失败 {}", target.failed));
+    }
+    if target.empty > 0 {
+        parts.push(format!("没产出 {}", target.empty));
+    }
+    let mix = if parts.is_empty() {
+        "结局未记录".to_string()
+    } else {
+        parts.join(" · ")
+    };
+    let state = if target.enabled {
+        "启用中"
+    } else {
+        "已停用"
+    };
+    format!("{}  {} 轮 · {}（{}）", target.name, target.runs, mix, state)
 }
 
 fn bucket_line(bucket: &StopReasonBucket) -> String {
@@ -664,6 +697,7 @@ mod tests {
             runs: 0,
             tasks: 0,
             by_stop_reason: Vec::new(),
+            targets: Vec::new(),
             advice: Vec::new(),
         };
         let text = insights_text(&report);
@@ -680,6 +714,50 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("结论："), "{text}");
+    }
+
+    #[test]
+    fn target_line_names_the_task_and_skips_zero_segments() {
+        let target = lumen_store::InsightTarget {
+            schedule_id: "sched_1".into(),
+            name: "每日构建摘要".into(),
+            runs: 2,
+            failed: 2,
+            empty: 0,
+            last_label: "撞到步数上限".into(),
+            enabled: true,
+        };
+        let line = target_line(&target);
+        assert!(line.contains("每日构建摘要"), "{line}");
+        assert!(line.contains("2 轮 · 失败 2"), "{line}");
+        assert!(!line.contains("没产出 0"), "{line}");
+        assert!(line.contains("启用中"), "{line}");
+    }
+
+    #[test]
+    fn insights_text_lists_targets_before_advice() {
+        let report = ScheduleInsights {
+            days: 30,
+            since: "2026-11-06T00:00:00Z".into(),
+            runs: 4,
+            tasks: 1,
+            by_stop_reason: Vec::new(),
+            targets: vec![lumen_store::InsightTarget {
+                schedule_id: "sched_1".into(),
+                name: "每日构建摘要".into(),
+                runs: 2,
+                failed: 2,
+                empty: 0,
+                last_label: "撞到步数上限".into(),
+                enabled: true,
+            }],
+            advice: vec!["近一半的轮次撞在步数上限".into()],
+        };
+        let text = insights_text(&report);
+        let targets_at = text.find("该动手的是容量").expect("应有名单");
+        let advice_at = text.find("结论：").expect("应有结论");
+        assert!(targets_at < advice_at, "名单要在结论之前：{text}");
+        assert!(text.contains("提高 max_turn_steps"), "{text}");
     }
 
     #[test]
