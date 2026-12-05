@@ -2,7 +2,7 @@ import { ApiError } from './api';
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, RecoveryAttempt, RecoveryAttemptsPage, RecoveryTrend, PromptVersion, PromptDiffLine, SchedulePrompt, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, ScheduleInsights, StopReasonBucket, RecoveryAttempt, RecoveryAttemptsPage, RecoveryTrend, PromptVersion, PromptDiffLine, SchedulePrompt, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -1599,7 +1599,10 @@ const demoRun = (
  * 晨间摘要的 6 轮历史：**4 成功 / 1 空产出 / 1 失败**，三种结局都出现在列表里。
  *
  * 步数与停因按「像真的」铺：成功的两条 2/3 步正常回答，空产出那条 1 步只调了工具
- *（跑完了但没落文本），失败那条 0 步报错。其余成功也补 `text`，不留下 `未知` 占位。
+ *（跑完了但没落文本），失败那条 0 步报错。0.100.0 之后那几轮都补了 `text`，不留下 `未知` 占位；
+ * 最老的一轮（`run_demo_digest_1`）**故意留 `null`**：它代表 0.100.0 之前跑出来的历史，
+ * 那时还没有 `stopReason` 这个字段——跨任务透视里它必须单独成一桶（「没记录」），
+ * 少算一轮比多显示一行更糟。
  *
  * 只有一条成功带 `messageId`（其余几轮「跑成功但没落库」，界面上不该出现「看这条」），
  * 失败那条带真实错误文案——界面的两行截断与 `title` 全文都靠它验。
@@ -1629,7 +1632,7 @@ const digestRuns = (): RecoveryRunSeed[] => [
       + '这一轮被记成 failed，任务本身没停，下一轮照常排期；错误全文留在 title 里，'
       + '行上只露两行，想看完整的话把鼠标放上去。',
   }),
-  demoRun('run_demo_digest_1', 85, 'ok', 3, 'text'),
+  demoRun('run_demo_digest_1', 85, 'ok', 3, null),
 ];
 
 /**
@@ -2101,6 +2104,108 @@ const scheduleRescueMock = (id: string): ScheduleRescue => {
     alreadyHasClause,
     previousPrompts,
   } satisfies ScheduleRescue);
+};
+
+/* ------------------------------------------------------------ 跨任务透视（0.108.0，演示） */
+/** 演示里的窗口天数：与页面上的三档一致；其余值夹进 1–90（后端同样把越界值夹回来）。 */
+const insightsDaysOf = (days: number): number => {
+  const span = Number.isFinite(days) ? Math.trunc(days) : 30;
+  return Math.min(Math.max(span || 30, 1), 90);
+};
+
+/** 一条任务在演示库里的运行历史（没有历史的种子任务回空数组，与 `runs` 字段无关）。 */
+const scheduleRunsOf = (id: string): ScheduleRun[] =>
+  id === 'sched_demo_digest' ? digestRuns() : id === 'sched_demo_interview' ? interviewRuns() : [];
+
+/**
+ * 没记录停因的那一桶：`reason` 是 `null`，即 0.100.0 之前跑出来的轮次（那时候还没有
+ * `stopReason` 这个字段）。它必须看得见——「9 轮里有 1 轮没记录」和「只有 8 轮」是两个事实。
+ */
+const INSIGHTS_UNTAGGED_LABEL = '没记录停因（0.100.0 之前的历史）';
+
+/** 桶的稳定次序：轮次多的在前，同轮次按这个顺序排（不靠 Map 的插入序，e2e 才好断言）。 */
+const INSIGHTS_REASON_ORDER: (ScheduleStopReason | null)[] = ['text', 'max_steps', 'tools', 'empty', 'error', 'canceled', null];
+
+/**
+ * 每种停因「该改提示词还是改执行参数」。这张卡只想说后半句，所以提示词治得好的那几种给 `null`：
+ * 只调工具、没产出、被取消都是提示词能拉住的事，不需要额外一句说明。
+ */
+const insightsAdviceOf = (reason: ScheduleStopReason | null): string | null => {
+  if (reason === 'max_steps') return '步数上限是执行侧参数，改提示词治不好：先把 `max_turn_steps` 调到 16，还撞就把任务拆成两条。';
+  if (reason === 'error') return '超时、参数这类错误改提示词也治不好：先看错误原文，再决定要不要重跑。';
+  if (reason === null) return '这些轮次没有停因记录，只能从结局看：它们不参与「该改哪里」的判断，也不算失败。';
+  return null;
+};
+
+/**
+ * `GET /api/session-schedules/insights?days=30` 的演示版：**按种子里的运行历史现算**，
+ * 不另存一份统计——换一行种子，这张卡跟着换。
+ *
+ * 归堆口径与后端一致：按 `stopReason` 分组，`null`（0.100.0 之前的历史）单独一桶；
+ * `outcome` 数成功/空产出/失败，带 `verdict` 的轮再数「恢复后 更好/一样/更差」。
+ * `ranAt < since` 的行不算——演示的行都在两小时内，三档数字一样是**对的**（窗口没切掉东西）。
+ *
+ * 演示模式（`?demo=1`）没有网络请求，要验「切了档真的重新取了一次」只能由这里留痕：
+ * 每次请求的 `days` 追加进 `window.__lumenInsightsDays`（与 0.87.0 的
+ * `window.__lumenThinSuppressed` 同一个套路：只给 e2e 读，页面不读它）。
+ */
+const scheduleInsightsMock = (days = 30): ScheduleInsights => {
+  const span = insightsDaysOf(days);
+  const since = Date.now() - span * 86_400_000;
+  const buckets = new Map<ScheduleStopReason | null, StopReasonBucket>();
+  const tasks = new Set<string>();
+  let runs = 0;
+  for (const schedule of sessionSchedules) {
+    for (const run of scheduleRunsOf(schedule.id)) {
+      if (Date.parse(run.ranAt) < since) continue;
+      const reason = run.stopReason ?? null;
+      const bucket = buckets.get(reason) ?? {
+        reason,
+        label: reason ? rescueStopLabel[reason] : INSIGHTS_UNTAGGED_LABEL,
+        runs: 0, ok: 0, empty: 0, failed: 0, better: 0, same: 0, worse: 0,
+        advice: insightsAdviceOf(reason),
+      };
+      bucket.runs += 1;
+      bucket[run.outcome] += 1;
+      if (run.verdict) bucket[run.verdict] += 1;
+      buckets.set(reason, bucket);
+      tasks.add(schedule.id);
+      runs += 1;
+    }
+  }
+  const rank = (reason: ScheduleStopReason | null) => {
+    const at = INSIGHTS_REASON_ORDER.indexOf(reason);
+    return at < 0 ? INSIGHTS_REASON_ORDER.length : at;
+  };
+  const byStopReason = [...buckets.values()]
+    .sort((left, right) => right.runs - left.runs || rank(left.reason) - rank(right.reason));
+
+  // 全局结论也只从桶里推：更差多于更好的那几堆，就是「改提示词治不好」的那几堆。
+  const regressing = byStopReason.filter(bucket => bucket.worse > bucket.better);
+  const advice: string[] = [];
+  if (regressing.length > 0) {
+    advice.push(`${regressing.map(bucket => bucket.label).join('、')}：恢复后更差的比变好的多——改提示词没有把这类救回来，先动执行参数或把任务拆小。`);
+  }
+  if (byStopReason.some(bucket => bucket.reason === null)) {
+    advice.push('有轮次没留下停因记录（0.100.0 之前的历史），它们不进上面的判断。');
+  }
+  if (advice.length === 0) {
+    advice.push('这段时间的定时任务都在提示词能治的范围里：失败与空产出都能靠改提示词收敛。');
+  }
+
+  if (typeof window !== 'undefined') {
+    const store = window as { __lumenInsightsDays?: number[] };
+    (store.__lumenInsightsDays ??= []).push(span);
+  }
+
+  return clone({
+    days: span,
+    since: new Date(since).toISOString(),
+    runs,
+    tasks: tasks.size,
+    byStopReason,
+    advice,
+  } satisfies ScheduleInsights);
 };
 
 export const mock = {
@@ -3246,4 +3351,6 @@ export const mock = {
   scheduleRunsMock,
   /** 救急包：按这一行自己的暂停原因与运行历史现算（任务不存在照旧 404）。 */
   scheduleRescueMock,
+  /** 跨任务透视：把演示库里每条任务的运行历史按停因归堆（现算，不存第二份统计）。 */
+  scheduleInsightsMock,
 };

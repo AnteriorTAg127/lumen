@@ -17,7 +17,7 @@ import type { PluginBundle, PluginImportReport,
   SkillIndexStats, SkillListResult, SkillSaveInput, SkillSaveResult, SkillSearchResult, SkillToggleResult,
   SkillUsageOptions, SkillUsageSummary,
   SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRunsPage, ScheduleRescue,
-  RecoveryAttemptsPage,
+  RecoveryAttemptsPage, ScheduleInsights,
   StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
 } from './types';
@@ -869,10 +869,23 @@ export const api = {
   // ------------------------------------------------------------ 会话定时任务
   // 路径是 `/session-schedules` 不是 `/schedules`：后者是 0.94.0 的编排计划
   //（rootSessionId + workflowId + cron），两条资源在 axum 里不能共用一个路径。
-  // 五个方法都走 `via(live, demo)`，所以 `?demo=1` 不会去打真接口。
+  // 这些方法都走 `via(live, demo)`，所以 `?demo=1` 不会去打真接口。
   sessionSchedules: (session?: string) => via(
     () => get<{ items: SessionSchedule[]; count: number }>(`/session-schedules${query({ session })}`),
     () => mock.sessionSchedules(session),
+  ),
+  /**
+   * 跨任务透视（0.108.0）：把一段时间里**所有**任务的运行按停因归堆。
+   *
+   * 与 `scheduleAttempts` 是两个问题：那个是「这一条任务恢复过几次、每次变好没有」，
+   * 这个是「我这些任务整体死在哪儿」——页顶那张卡只读它，一个操作都不带
+   *（结论归用户，动作仍然留在下面的任务行里）。
+   * `days` 只有三档（7/30/90），后端会把越界值夹回 1–90 并在响应里回真实窗口
+   *（`days`/`since`），所以界面显示服务端那份，不拿本地期望值冒充。
+   */
+  scheduleInsights: (days = 30) => via(
+    () => get<ScheduleInsights>(`/session-schedules/insights${query({ days })}`),
+    () => mock.scheduleInsightsMock(days),
   ),
   createSessionSchedule: (input: NewSessionSchedule) => via(
     () => post<SessionSchedule>('/session-schedules', input),

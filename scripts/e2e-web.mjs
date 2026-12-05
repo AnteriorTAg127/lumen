@@ -10447,6 +10447,161 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         };
       })()`);
 
+      // —— 跨任务透视卡（0.108.0）：页头下面、新建表单上面的一张**只读**卡，
+      // 回答「我这些定时任务整体失败在哪儿、哪些失败是改提示词治不好的」。它在上面、动作在下面，
+      // 所以先把这张卡验完，再动下面的任务行。
+      //
+      // **空态（runs === 0）这条故意不验**：要造出来得把演示库那批运行记录临时置零，
+      // 而这张卡读的就是同一份记录——置零会连带把后面「6 条历史 / 时间线 / 版本块」的前提一起改掉。
+      // 空态的代价大于它守的东西，`data-insights-empty` 那条分支由渲染逻辑自己保证。
+      const readInsights = () => evaluate(cdp, `(() => {
+        const card = document.querySelector('[data-schedules-insights]');
+        if (!card) return null;
+        const text = selector => {
+          const node = card.querySelector(selector);
+          return node ? (node.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+        };
+        const num = selector => {
+          const node = card.querySelector(selector);
+          const value = node ? Number((node.textContent || '').trim()) : NaN;
+          return Number.isFinite(value) ? value : -1;
+        };
+        const pressed = card.querySelector('[data-insights-days][aria-pressed="true"]');
+        const following = (a, b) => !!(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
+        const buckets = [...card.querySelectorAll('[data-insights-bucket]')].map(node => {
+          const runsNode = node.querySelector('.schedules-insights-runs');
+          return {
+            key: String(node.getAttribute('data-insights-bucket') || ''),
+            regressing: String(node.getAttribute('data-insights-regressing') || ''),
+            label: ((node.querySelector('.schedules-insights-label') || {}).textContent || '').trim(),
+            runs: Number(String((runsNode || {}).textContent || '').replace(/[^0-9]/g, '')) || 0,
+            mix: ((node.querySelector('.schedules-insights-mix') || {}).textContent || '').replace(/\\s+/g, ' ').trim(),
+            advice: ((node.querySelector('.schedules-insights-advice') || {}).textContent || '').trim(),
+            bars: [...node.querySelectorAll('[data-insights-bar]')].length,
+          };
+        });
+        const rect = card.getBoundingClientRect();
+        return {
+          title: text('.schedules-insights-title'),
+          days: String(card.getAttribute('data-insights-days') || ''),
+          pressed: pressed ? String(pressed.getAttribute('data-insights-days') || '') : '',
+          runs: num('[data-insights-runs]'),
+          tasks: num('[data-insights-tasks]'),
+          since: text('.schedules-insights-since'),
+          buckets,
+          advice: [...card.querySelectorAll('[data-insights-advice] li')].map(node => (node.textContent || '').trim()),
+          buttons: [...card.querySelectorAll('button')].map(node => String(node.getAttribute('data-insights-days') || 'other')).sort(),
+          afterHero: following(document.querySelector('.schedules-hero'), card),
+          beforeForm: following(card, document.querySelector('[data-schedule-create]')),
+          beforeFilters: following(card, document.querySelector('.schedules-filters')),
+          blank: text('[data-insights-empty]'),
+          error: text('.schedules-insights-error'),
+          width: Math.round(rect.width),
+          inner: window.innerWidth,
+        };
+      })()`);
+      const insightsRequests = () => evaluate(cdp, `(() => ({
+        entries: performance.getEntriesByType('resource')
+          .map(entry => String(entry.name || ''))
+          .filter(name => name.includes('/session-schedules/insights')),
+        days: Array.isArray(window.__lumenInsightsDays) ? window.__lumenInsightsDays.slice() : null,
+      }))()`);
+
+      const insights30 = await waitFor(`(() => {
+        const card = document.querySelector('[data-schedules-insights]');
+        if (!card) return null;
+        const runs = card.querySelector('[data-insights-runs]');
+        return runs && Number((runs.textContent || '').trim()) > 0 ? true : null;
+      })()`, 8000);
+      const card30 = await readInsights();
+      add('跨任务透视卡在页头下面、新建表单上面：标题「近 30 天 · 跨任务透视」，右上三档时间窗',
+        !!insights30 && !!card30
+          && card30.title.includes('近 30 天') && card30.title.includes('跨任务透视')
+          && card30.afterHero && card30.beforeForm && card30.beforeFilters
+          && card30.buttons.join(',') === '30,7,90'.split(',').sort().join(',')
+          && card30.pressed === '30',
+        card30
+          ? card30.title + ' · 档位=' + card30.buttons.join(',') + ' · 按下=' + card30.pressed
+            + ' · 位置=' + (card30.afterHero ? 'hero后' : '不在hero后') + '/' + (card30.beforeFilters ? '筛选前' : '不在筛选前')
+          : '8 秒内没有 [data-schedules-insights]');
+
+      const bucketsSum = card30 ? card30.buckets.reduce((sum, bucket) => sum + bucket.runs, 0) : -1;
+      add('数字行：总轮次 > 0、涉及任务 2 条，且每个停因桶的轮次加起来正好是总数',
+        !!card30 && card30.runs > 0 && card30.tasks === 2 && bucketsSum === card30.runs,
+        card30
+          ? 'runs=' + card30.runs + ' · tasks=' + card30.tasks + ' · 桶合计=' + bucketsSum + ' · 桶=' + card30.buckets.length
+          : '读不到数字行');
+
+      const tools30 = (card30 ? card30.buckets : []).find(bucket => bucket.key === 'tools');
+      const steps30 = (card30 ? card30.buckets : []).find(bucket => bucket.key === 'max_steps');
+      add('每个桶一行：label + 轮次 + 结果小字（正常/没产出常驻；失败与「恢复后」四项为 0 就省略）',
+        !!card30 && card30.buckets.length >= 5
+          && card30.buckets.every(bucket => bucket.label.length > 0 && bucket.runs > 0)
+          && card30.buckets.every(bucket => bucket.mix.includes('正常 ') && bucket.mix.includes('没产出 '))
+          && !!tools30 && !tools30.mix.includes('恢复后') && !tools30.mix.includes('失败')
+          && !!steps30 && steps30.mix.includes('恢复后') && steps30.mix.includes('更差'),
+        card30
+          ? card30.buckets.map(bucket => bucket.key + '：' + bucket.mix).join(' | ')
+          : '读不到桶');
+
+      const regressing30 = (card30 ? card30.buckets : []).filter(bucket => bucket.regressing === '1');
+      add('「恢复后更差」多于变好的那堆带 data-insights-regressing="1"（该行左侧 3px 琥珀竖条，颜色只给这个信号）',
+        !!card30 && regressing30.length >= 1
+          && regressing30[0].mix.includes('更差') && !regressing30[0].mix.includes('更好'),
+        card30
+          ? 'regressing=' + regressing30.map(bucket => bucket.key).join(',') + ' · ' + (regressing30[0] || {}).mix
+          : '读不到 regressing 桶');
+
+      add('全局建议 ul[data-insights-advice] 至少 1 条，且每条文本非空',
+        !!card30 && card30.advice.length >= 1 && card30.advice.every(line => line.length > 0),
+        card30 ? card30.advice.length + ' 条：' + card30.advice.join(' | ').slice(0, 120) : '没有建议列表');
+
+      // 0.100.0 之前的历史没有 `stopReason`，后端把它归成 `reason: null` 的一桶——
+      // 演示数据里 digest 最老那一轮就是这种（mock.ts 里 `run_demo_digest_1` 故意留 null），
+      // 所以这条断言是硬的：少显示一桶 = 少算一轮，结论就跟着错。
+      const untagged30 = (card30 ? card30.buckets : []).find(bucket => bucket.key === 'none');
+      add('reason 为 null 的那一桶也在：key="none"、label 含「没记录」（历史轮次不能被静默丢掉）',
+        !!untagged30 && untagged30.label.includes('没记录') && untagged30.runs > 0,
+        untagged30 ? untagged30.label + ' · ' + untagged30.runs + ' 轮' : '演示里没有 null 桶（不该发生）');
+
+      // 切档：点「7 天」必须真的重新请求一次。演示模式（`?demo=1`）**一个接口都不打**，
+      // `performance.getEntriesByType('resource')` 里不会出现 `insights?days=7`——
+      // 所以两条路都认：真接口跑起来看 resource timing，演示模式下看 mock 侧记的请求天数
+      //（`window.__lumenInsightsDays`，0.108.0 的诊断钩子，和 0.98.0 的 `__lumenThinSuppressed` 同一套路）。
+      const requestsBefore = await insightsRequests();
+      const tap7 = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedules-insights] [data-insights-days="7"]');
+        if (!button) return { missing: '没有「7 天」档位' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const card7 = await waitFor(`(() => {
+        const card = document.querySelector('[data-schedules-insights]');
+        if (!card || card.getAttribute('data-insights-days') !== '7') return null;
+        const title = card.querySelector('.schedules-insights-title');
+        const runs = card.querySelector('[data-insights-runs]');
+        const value = runs ? Number((runs.textContent || '').trim()) : -1;
+        return { title: title ? (title.textContent || '').replace(/\\s+/g, ' ').trim() : '', runs: value };
+      })()`, 5000);
+      const requestsAfter = await insightsRequests();
+      const askedReal = (requestsAfter ? requestsAfter.entries : []).some(name => name.includes('insights') && name.includes('days=7'));
+      const askedMock = !!(requestsAfter && Array.isArray(requestsAfter.days) && requestsAfter.days.includes(7));
+      add('切到 7 天：真的重新请求了一次（演示模式看 mock 留痕 / 真接口看 resource timing），标题跟着变成「近 7 天」',
+        !!tap7.ok && !!card7 && card7.title.includes('近 7 天') && card7.runs > 0 && (askedReal || askedMock),
+        (card7 ? card7.title + ' · runs=' + card7.runs : '5 秒内标题没变')
+          + ' · 请求=' + (askedReal ? 'resource(insights?days=7)' : askedMock ? 'mock(7)' : '没有')
+          + ' · 之前=' + ((requestsBefore && requestsBefore.days) || []).join(',')
+          + ' · 之后=' + ((requestsAfter && requestsAfter.days) || []).join(','));
+
+      add('只读：卡片里除了时间窗三档，没有任何操作按钮（结论归用户，动作在下面的任务行里）',
+        !!card30 && card30.buttons.join(',') === '30,7,90'.split(',').sort().join(',')
+          && card30.error === '',
+        card30 ? '按钮=' + card30.buttons.join(',') + ' · 错误=' + (card30.error || '无') : '读不到卡片');
+
       await dismiss();
       const beforeResume = await interviewState();
       add('种子里的访谈行：状态「已自动暂停」+ 原因块两行截断（title 是全文），操作列没有「停用」',
@@ -12471,6 +12626,50 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         narrowDiff
           ? 'h=' + narrowDiff.height + ' · w=' + narrowDiff.width + ' · inside=' + (narrowDiffOpen.spot || {}).inside
           : '读不到按钮尺寸');
+
+      // ---------- 0.108.0：跨任务透视卡在 390 宽下也得站得住 ----------
+      // 这一宽上桶行折成两排（label + 轮次在上、结果小字在下），三段比例条整条不画：
+      // 5px 的小条在这个宽度上读不出比例，留着只会挤掉小字。只认两条硬线——
+      // 卡片不出视口、页面一个像素都不横向溢出。
+      await dismiss();
+      const narrowInsights = await evaluate(cdp, `(() => {
+        const card = document.querySelector('[data-schedules-insights]');
+        if (!card) return null;
+        card.scrollIntoView({ block: 'start', inline: 'nearest' });
+        const rect = card.getBoundingClientRect();
+        const buckets = [...card.querySelectorAll('[data-insights-bucket]')];
+        const bars = [...card.querySelectorAll('[data-insights-bar]')];
+        return {
+          visible: rect.height > 0 && rect.width > 0 && rect.left >= -1 && rect.right <= window.innerWidth + 2,
+          left: Math.round(rect.left), right: Math.round(rect.right), width: Math.round(rect.width),
+          buckets: buckets.length,
+          bars: bars.length,
+          hidden: bars.length > 0 && bars.every(bar => getComputedStyle(bar.parentElement).display === 'none'),
+          // 两排：结果小字整行都落在 label 行的下边（不是同一排，也没被压到上面）。
+          stacked: buckets.every(node => {
+            const head = node.querySelector('.schedules-insights-bucket-head');
+            const mix = node.querySelector('.schedules-insights-mix');
+            if (!head || !mix) return false;
+            return Math.round(mix.getBoundingClientRect().top) >= Math.round(head.getBoundingClientRect().bottom) - 2;
+          }),
+          spilled: buckets.filter(node => Math.round(node.getBoundingClientRect().right) > window.innerWidth + 2).length,
+          scroll: document.documentElement.scrollWidth, inner: window.innerWidth,
+        };
+      })()`);
+      add('窄屏：透视卡整张在视口内、桶行折成两排（结果小字在 label 行下面）、页面不横向溢出',
+        !!narrowInsights && narrowInsights.visible && narrowInsights.buckets >= 2
+          && narrowInsights.stacked && narrowInsights.spilled === 0
+          && narrowInsights.scroll <= narrowInsights.inner + 2,
+        narrowInsights
+          ? 'w=' + narrowInsights.width + ' · right=' + narrowInsights.right + '/' + narrowInsights.inner
+            + ' · 桶=' + narrowInsights.buckets + ' · 越界桶=' + narrowInsights.spilled
+            + ' · 两排=' + narrowInsights.stacked + ' · 页面=' + narrowInsights.scroll + '/' + narrowInsights.inner
+          : '没有 [data-schedules-insights]');
+      add('窄屏：三段比例条整条 display:none（这个宽度上不画比例，让位给结果小字）',
+        !!narrowInsights && narrowInsights.bars >= 3 && narrowInsights.hidden === true,
+        narrowInsights
+          ? 'bars=' + narrowInsights.bars + ' · hidden=' + narrowInsights.hidden
+          : '读不到比例条');
       return checks;
     },
   },

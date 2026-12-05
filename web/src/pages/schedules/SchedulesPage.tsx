@@ -34,7 +34,7 @@ import { CalendarClock, ChevronRight, CircleAlert, CirclePause, Diff, History, L
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../../lib/api';
-import type { NewSessionSchedule, PromptVersion, RecoveryAttempt, RecoveryAttemptsPage, ScheduleRescue, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleStopReason, Session, SessionSchedule } from '../../lib/types';
+import type { NewSessionSchedule, PromptVersion, RecoveryAttempt, RecoveryAttemptsPage, ScheduleInsights, ScheduleRescue, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleStopReason, Session, SessionSchedule, StopReasonBucket } from '../../lib/types';
 import './schedules.css';
 
 /**
@@ -134,6 +134,31 @@ const VERDICT_LABEL: Record<ScheduleRunVerdict, string> = {
   same: '还是一样',
   worse: '更差了',
 };
+
+/**
+ * 跨任务透视的三档时间窗（0.108.0）。**只活在组件状态里**：切档不写 URL、不落 localStorage——
+ * 它不是「页面在哪」，而是「这次我想看多长」；刷新回 30 天是对的，带参数分享反而会串味。
+ */
+const INSIGHTS_DAYS = [7, 30, 90] as const;
+const INSIGHTS_DEFAULT_DAYS = 30;
+
+/**
+ * 一个桶的结果小字：「正常 N · 没产出 N」常驻，「失败 / 恢复后 更好 / 一样 / 更差」四项为 0 就不写。
+ *
+ * 为什么不一律写全：0 是默认态，五个 0 会把真正有信号的数字（更差 3）淹掉——
+ * 这张卡是给人扫的，不是给机器对齐的。
+ */
+function insightMixText(bucket: StopReasonBucket) {
+  const parts = [`正常 ${bucket.ok}`, `没产出 ${bucket.empty}`];
+  if (bucket.failed > 0) parts.push(`失败 ${bucket.failed}`);
+  const verdicts = [
+    bucket.better > 0 ? `更好 ${bucket.better}` : '',
+    bucket.same > 0 ? `一样 ${bucket.same}` : '',
+    bucket.worse > 0 ? `更差 ${bucket.worse}` : '',
+  ].filter(Boolean);
+  if (verdicts.length > 0) parts.push(`恢复后 ${verdicts.join(' / ')}`);
+  return parts.join(' · ');
+}
 
 /**
  * 时间线的取点口径：**由旧到新**排好，只留最近 8 个，更早的那些交给末尾一个「…」。
@@ -330,6 +355,16 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   const [openDiffs, setOpenDiffs] = useState<{ schedule: string; versions: Set<number> }>({ schedule: '', versions: new Set() });
   const rollbackDialog = useRef<HTMLDivElement | null>(null);
   const timers = useRef<number[]>([]);
+  /**
+   * 跨任务透视（0.108.0）：窗口天数 + 那份汇总。
+   *
+   * 三档只活在本地，切档重新请求（不缓存旧数字：结论过期比没有更糟）；
+   * `insightsState` 与列表的错误分开——这张卡读不到只是少一段结论，
+   * 不该把整页打成红字（列表读不到才是致命的，见下面的主 effect）。
+   */
+  const [insightsDays, setInsightsDays] = useState<number>(INSIGHTS_DEFAULT_DAYS);
+  const [insights, setInsights] = useState<ScheduleInsights | null>(null);
+  const [insightsState, setInsightsState] = useState<{ loading: boolean; error: string }>({ loading: true, error: '' });
 
   const notify = useCallback((text: string) => { onNotice?.(text); }, [onNotice]);
 
@@ -424,6 +459,27 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
     }).finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
   }, [reloadKey, loadAttempts]);
+
+  /**
+   * 跨任务透视跟着档位走：**切档就重新请求**，不拿旧窗口的数字顶着（那是两个问题）。
+   *
+   * 与列表分开请求、也分开记错误：这张卡是「结论」，列表是「事实」——结论读不到就说读不到，
+   * 别把下面的任务行一起打成红字。`reloadKey` 一起跟：恢复/重试/删除之后，
+   * 结论必须跟着事实变（读的是同一批运行记录，不快照）。
+   */
+  useEffect(() => {
+    let alive = true;
+    setInsightsState({ loading: true, error: '' });
+    api.scheduleInsights(insightsDays).then(page => {
+      if (!alive) return;
+      setInsights(page);
+      setInsightsState({ loading: false, error: '' });
+    }).catch(cause => {
+      if (!alive) return;
+      setInsightsState({ loading: false, error: errorText(cause) });
+    });
+    return () => { alive = false; };
+  }, [insightsDays, reloadKey]);
 
   const titleOf = useMemo(() => {
     const map = new Map(sessions.map(session => [session.id, session.title || session.id]));
@@ -789,6 +845,15 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
     setOpenDiffs(current => (current.schedule === '' && current.versions.size === 0 ? current : { schedule: '', versions: new Set() }));
   }, [visibleKey]);
 
+  /**
+   * 透视卡的三种形态各管各的：读不到 → 一句红字（不当整页错误）；`runs === 0` → 空态
+   *（不画空表：一张全是 0 的统计只会让人怀疑自己看错）；其余才有桶可铺。
+   */
+  const insightsRuns = insights?.runs ?? 0;
+  const insightsBuckets = insights?.byStopReason ?? [];
+  const insightsAdvice = insights?.advice ?? [];
+  const insightsBlank = !insightsState.loading && !insightsState.error && insightsRuns === 0;
+
   return <section className="schedules-page" data-schedules-page>
     <div className="page-inner schedules-inner">
       <header className="schedules-hero">
@@ -798,6 +863,80 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
           <p>按固定间隔，把一段提示词送进指定会话；服务端每分钟检查，最多同时跑两条。</p>
         </div>
       </header>
+
+      {/*
+        跨任务透视（0.108.0）：放在页头和新建表单之间——先给结论（这些任务整体死在哪），
+        再给动作（下面的每一行）。**只读**：这张卡一个操作都不带，结论归用户，
+        恢复 / 重试 / 改提示词那些动作仍然留在任务行里，免得同一句话有两处入口。
+      */}
+      <section
+        className="schedules-insights"
+        data-schedules-insights
+        data-insights-days={insightsDays}
+        aria-busy={insightsState.loading ? 'true' : 'false'}
+      >
+        <header className="schedules-insights-head">
+          <h2 className="schedules-insights-title">
+            <History size={14} aria-hidden="true"/>
+            近 {insightsDays} 天 · 跨任务透视
+          </h2>
+          <div className="schedules-insights-window" role="group" aria-label="透视时间窗">
+            {INSIGHTS_DAYS.map(span => (
+              <button
+                key={span}
+                type="button"
+                className="schedules-insights-day"
+                data-insights-days={span}
+                aria-pressed={insightsDays === span}
+                onClick={() => setInsightsDays(span)}
+              >{span} 天</button>
+            ))}
+          </div>
+        </header>
+
+        {insightsState.error
+          ? <p className="schedules-insights-error">读不到透视数据：{insightsState.error}</p>
+          : insightsBlank
+            ? <p className="schedules-insights-blank" data-insights-empty>这段时间没有定时任务跑过</p>
+            : insights === null
+              ? <p className="schedules-insights-loading">正在汇总…</p>
+              : <>
+                <div className="schedules-insights-totals">
+                  <p className="schedules-insights-total"><b data-insights-runs>{insights.runs}</b><span>轮次</span></p>
+                  <p className="schedules-insights-total"><b data-insights-tasks>{insights.tasks}</b><span>条任务跑过</span></p>
+                  <p className="schedules-insights-since">窗口自 {formatTime(insights.since)} 起</p>
+                </div>
+                <div className="schedules-insights-buckets">
+                  {insightsBuckets.map(bucket => {
+                    // 「恢复后更差」是这张卡唯一的颜色：它等于「改提示词治不好」，
+                    // 其他桶（包括 max_steps）一视同仁，不上色。
+                    const regressing = bucket.worse > bucket.better;
+                    return <div
+                      key={bucket.reason ?? 'none'}
+                      className="schedules-insights-bucket"
+                      data-insights-bucket={bucket.reason ?? 'none'}
+                      data-insights-regressing={regressing ? '1' : undefined}
+                    >
+                      <div className="schedules-insights-bucket-head">
+                        <span className="schedules-insights-label">{bucket.label}</span>
+                        <span className="schedules-insights-runs"><b>{bucket.runs}</b> 轮</span>
+                      </div>
+                      <div className="schedules-insights-bar" aria-hidden="true">
+                        <i className="schedules-insights-bar-ok" data-insights-bar="ok" style={{ flexGrow: bucket.ok, flexBasis: 0 }}/>
+                        <i className="schedules-insights-bar-empty" data-insights-bar="empty" style={{ flexGrow: bucket.empty, flexBasis: 0 }}/>
+                        <i className="schedules-insights-bar-failed" data-insights-bar="failed" style={{ flexGrow: bucket.failed, flexBasis: 0 }}/>
+                      </div>
+                      <p className="schedules-insights-mix">{insightMixText(bucket)}</p>
+                      {bucket.advice && <p className="schedules-insights-advice">{bucket.advice}</p>}
+                    </div>;
+                  })}
+                </div>
+                {insightsAdvice.length > 0 && <ul className="schedules-insights-advice-list" data-insights-advice>
+                  {insightsAdvice.map(line => <li key={line}>{line}</li>)}
+                </ul>}
+              </>
+        }
+      </section>
 
       <form className="schedules-create" data-schedule-create onSubmit={submit}>
         <label className="field schedules-field-session">会话

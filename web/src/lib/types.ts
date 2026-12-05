@@ -2212,3 +2212,56 @@ export interface ScheduleRescue {
    */
   previousPrompts?: SchedulePrompt[];
 }
+
+/* ------------------------------------------------------------------ 跨任务透视（0.108.0） */
+/**
+ * 一个停因桶（`GET /api/session-schedules/insights` 的 `byStopReason` 一项）。
+ *
+ * 与 `ScheduleRescueStopReason` 的区别：那个是**一条任务**最近几轮的停因分布（只数次数），
+ * 这个是**全部任务**这段时间的一个停因堆——除了次数，还带着这堆里三种结局各几轮、
+ * 恢复后更好/一样/更差各几轮，好让页顶那张卡说清「整体死在哪」。
+ *
+ * `reason === null` 是 0.100.0 之前的轮次：那时还没有 `stopReason` 这个字段，
+ * 后端把它们单独归一堆并给一句人话 `label`（界面上必须显示，不能静默丢掉——
+ * 「9 轮里有 1 轮没记录」和「只有 8 轮」是两个事实）。
+ * `advice` 是**这堆该怎么办**的一句话，治得好（改提示词就能改）的堆给 `null`，
+ * 界面按「没有就不渲染」处理。
+ */
+export interface StopReasonBucket {
+  reason: ScheduleStopReason | null;
+  /** 停因的人话（`reason === null` 时是「没记录」那类的说明），由后端给，界面原样显示。 */
+  label: string;
+  /** 落进这一堆的轮次数（= `ok + empty + failed`）。 */
+  runs: number;
+  ok: number;
+  empty: number;
+  failed: number;
+  /** 这一堆里「恢复后」带 verdict 的那几轮：`better + same + worse <= runs`。 */
+  better: number;
+  same: number;
+  worse: number;
+  /** 这堆该怎么办；`null` = 没有额外建议（多半是「改提示词就能治」的那类）。 */
+  advice: string | null;
+}
+
+/**
+ * `GET /api/session-schedules/insights?days=30`：跨任务的透视。
+ *
+ * 回答的是**页面级**的问题——「我这些定时任务整体在哪儿失败、哪些失败是改提示词治不好的」，
+ * 与 `scheduleAttempts`（一条任务的恢复战绩）互补：这里只给结论，动作仍然留在下面的任务行里。
+ * `runs === 0` 表示这段时间一条任务都没跑过，界面给空态而不是一张空表。
+ */
+export interface ScheduleInsights {
+  /** 实际生效的窗口天数（后端会把越界的 `days` 夹回来，界面显示它而不是本地那个期望值）。 */
+  days: number;
+  /** 窗口起点（UTC ISO）：`ranAt < since` 的轮次不算在内。 */
+  since: IsoUtc;
+  /** 窗口内的总轮次。 */
+  runs: number;
+  /** 窗口内真正跑过的任务数（不是任务总数：没跑过的任务不进这张卡）。 */
+  tasks: number;
+  /** 按停因分好的桶，轮次多的在前。 */
+  byStopReason: StopReasonBucket[];
+  /** 全局结论（可能为空数组，界面空则不渲染这块）。 */
+  advice: string[];
+}

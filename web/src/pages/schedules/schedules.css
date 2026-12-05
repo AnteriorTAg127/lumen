@@ -721,3 +721,92 @@
   /* 展开后块更矮一点：390 宽一行本来就只能放十几个字，200px 已经能看三屏了。 */
   .schedules-versions .schedules-version-diff { max-height: 160px; }
 }
+
+/* ---------------------------------------------------------------- 跨任务透视（0.108.0） */
+/* 页头下面、新建表单上面的一张只读卡：先给结论（这些任务整体死在哪，哪些失败改提示词治不好），
+   再给动作（下面的任务行）。没有按钮——时间窗那三档是「看哪一段」，不是对任务做什么。 */
+.schedules-insights {
+  margin-bottom: 18px; padding: 13px 16px 15px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow);
+}
+.schedules-insights-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+/* 标题和页头 h1 差两级：它是「这张卡在说什么」，不是页面标题。 */
+.schedules-insights-title {
+  display: inline-flex; align-items: center; gap: 7px; margin: 0;
+  font-size: 13.5px; font-weight: 620; letter-spacing: -.01em; color: var(--text);
+}
+.schedules-insights-title svg { color: var(--accent); flex: none; }
+.schedules-insights-window { display: inline-flex; gap: 4px; }
+.schedules-insights-day {
+  min-height: 26px; padding: 0 10px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--field); color: var(--muted); font: inherit; font-size: 11.5px; font-weight: 560;
+  cursor: pointer; white-space: nowrap; transition: color var(--ease), border-color var(--ease), background var(--ease);
+}
+.schedules-insights-day:hover { color: var(--text); border-color: color-mix(in srgb, var(--accent) 26%, var(--line)); }
+.schedules-insights-day[aria-pressed="true"] {
+  color: var(--accent); border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+}
+.schedules-insights-day:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px; }
+
+.schedules-insights-totals { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; margin: 11px 0 0; }
+.schedules-insights-total { display: inline-flex; align-items: baseline; gap: 5px; margin: 0; }
+/* 数字比正文大一号：这张卡第一个要读的就是「一共跑了多少」；等宽数字免得切换档位时跳动。 */
+.schedules-insights-total b { font-size: 20px; font-weight: 660; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.schedules-insights-total span { color: var(--muted); font-size: 11.5px; }
+.schedules-insights-since { margin: 0 0 0 auto; color: var(--dim); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+
+.schedules-insights-buckets { display: grid; gap: 7px; margin: 12px 0 0; }
+/* 一行一桶：第一行 label + 轮次，第二行比例条，第三行结果小字（advice 有就再垫一行）。 */
+.schedules-insights-bucket { display: grid; gap: 4px; padding: 7px 0 7px 10px; border-radius: 8px; min-width: 0; }
+/* 唯一的颜色留给「恢复后更差」：3px 琥珀竖条 = 这堆改提示词治不好，别再熬夜改措辞了。 */
+.schedules-insights-bucket[data-insights-regressing="1"] {
+  border-left: 3px solid var(--accent-third); background: color-mix(in srgb, var(--accent-third) 5%, transparent);
+}
+.schedules-insights-bucket-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0;
+}
+.schedules-insights-label { min-width: 0; font-size: 12.5px; font-weight: 560; color: var(--body); overflow-wrap: anywhere; }
+.schedules-insights-runs { color: var(--dim); font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.schedules-insights-runs b { color: var(--text); font-weight: 600; }
+/* 比例条：三段 flex 宽度（`flex-grow` 就是轮次数），加起来正好铺满——不用 canvas，
+   也不需要为每种停因准备一份配色：ok/empty/failed 三色是固定的。 */
+.schedules-insights-bar {
+  display: flex; gap: 1px; height: 5px; border-radius: 999px; overflow: hidden;
+  background: color-mix(in srgb, var(--line) 66%, transparent);
+}
+.schedules-insights-bar i { display: block; min-width: 0; flex-basis: 0; }
+.schedules-insights-bar-ok { background: color-mix(in srgb, var(--green) 68%, transparent); }
+.schedules-insights-bar-empty { background: color-mix(in srgb, var(--dim) 52%, transparent); }
+.schedules-insights-bar-failed { background: color-mix(in srgb, var(--danger) 72%, transparent); }
+.schedules-insights-mix {
+  margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.5; font-variant-numeric: tabular-nums;
+}
+/* 建议只在「这堆该怎么办」说得清的时候出现（治得好的桶后端给 null，这里就不渲染）。 */
+.schedules-insights-advice {
+  margin: 0; color: color-mix(in srgb, var(--accent) 34%, var(--text)); font-size: 12px; line-height: 1.55;
+}
+.schedules-insights-advice-list {
+  display: grid; gap: 4px; margin: 13px 0 0; padding: 10px 0 0 18px;
+  border-top: 1px solid var(--soft-line); color: var(--body); font-size: 12px; line-height: 1.6;
+}
+.schedules-insights-advice-list li { margin: 0; }
+.schedules-insights-blank,
+.schedules-insights-loading,
+.schedules-insights-error { margin: 11px 0 0; font-size: 12.5px; line-height: 1.6; }
+.schedules-insights-blank { color: var(--muted); }
+.schedules-insights-loading { color: var(--dim); }
+.schedules-insights-error { color: var(--danger); }
+
+@media (max-width: 720px) {
+  /* 390 宽：桶行折成两排（label+轮次 / 结果小字），比例条直接不画——
+     5px 的三段条在这个宽度上只剩几十像素，读不出比例，反而多占一行。 */
+  .schedules-insights { padding: 12px 13px 13px; }
+  .schedules-insights-head { align-items: flex-start; gap: 8px; }
+  .schedules-insights-since { flex-basis: 100%; margin: 0; }
+  .schedules-insights-bucket { padding: 6px 0 6px 8px; }
+  .schedules-insights-bar { display: none; }
+  .schedules-insights-mix { white-space: normal; }
+}
