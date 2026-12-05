@@ -1244,6 +1244,15 @@ pub fn routes() -> Vec<Route> {
             "读取运行历史",
             false,
         ),
+        // 0.103.0：抢救建议（为什么被暂停 / 下一步改什么 / 草稿提示词）。只读：
+        // 不恢复任务、不改库，恢复仍然只有 POST …/resume。
+        (
+            "GET",
+            "/api/session-schedules/{id}/rescue",
+            "编排",
+            "诊断自动暂停的任务并给出建议",
+            false,
+        ),
         ("POST", "/api/teams/roots", "编排", "创建根会话", false),
         ("GET", "/api/teams/runs", "编排", "列出运行", false),
         ("POST", "/api/teams/runs", "编排", "创建运行", false),
@@ -2260,6 +2269,26 @@ pub fn document() -> Value {
                 op["responses"]["404"] = json!({
                     "description": "定时任务不存在（「定时任务 {id} 不存在」）。删掉的任务再查历史是 404，\
                         不是空数组——空数组会被误读成「任务还在，只是最近没跑过」"
+                });
+            }
+            ("GET", "/api/session-schedules/{id}/rescue") => {
+                op["responses"]["200"] = json!({
+                    "description": "{ schedule, pausedReason, runs, diagnosis, suggestions, draftPrompt, alreadyHasClause }（0.103.0）。\
+                        只读：不恢复任务、不改库、不调用模型。runs 固定取最近 5 条（最新在前），\
+                        每项只带 ranAt / outcome / steps / stopReason / summary / error —— summary 恒为 null，\
+                        历史表里没有逐轮摘要（lastSummary 只在任务行上保留最近一次）。\
+                        diagnosis.stopReasons 按停因分组计数，count 降序、同 count 按 label 升序；\
+                        outcome=failed 的轮次优先归入 reason=error/label=出错，stopReason 为 NULL 时不算「没记录停因」。\
+                        pausedReason 为 null（没被暂停）时仍是 200：headline 写「这个任务没有被自动暂停」、\
+                        suggestions 只剩「把触发间隔调大」一条、draftPrompt 原样返回",
+                    "content": {
+                        "application/json": {
+                            "schema": { "type": "object" }
+                        }
+                    }
+                });
+                op["responses"]["404"] = json!({
+                    "description": "定时任务不存在（「定时任务 {id} 不存在」）"
                 });
             }
             _ => {}

@@ -23,6 +23,7 @@ pub mod plugins;
 pub mod presets;
 pub mod providers;
 pub mod remote;
+pub mod schedule_rescue;
 pub mod schedules;
 pub mod search;
 pub mod sessions;
@@ -53,6 +54,7 @@ pub fn protected_router() -> Router<Arc<AppState>> {
         .merge(providers::router())
         .merge(personas::router())
         .merge(presets::router())
+        .merge(schedule_rescue::router())
         .merge(schedules::router())
         .merge(sessions::router())
         .merge(chat::router())
