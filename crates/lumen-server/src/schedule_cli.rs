@@ -28,8 +28,10 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 use lumen_core::config::AppConfig;
 use lumen_store::{
-    NewSessionSchedule, ScheduleRun, ScheduleRunOutcome, SessionSchedule, Store,
-    SCHEDULE_EVERY_SECS_MAX, SCHEDULE_EVERY_SECS_MIN, SCHEDULE_RUNS_LIMIT_MAX,
+    NewSessionSchedule, ScheduleInsights, ScheduleRun, ScheduleRunOutcome, SessionSchedule,
+    StopReasonBucket, Store, SCHEDULE_EVERY_SECS_MAX, SCHEDULE_EVERY_SECS_MIN,
+    SCHEDULE_INSIGHTS_DAYS_DEFAULT, SCHEDULE_INSIGHTS_DAYS_MAX, SCHEDULE_INSIGHTS_DAYS_MIN,
+    SCHEDULE_RUNS_LIMIT_MAX,
 };
 
 /// 用法错误的退出码：与 clap 自己的参数错误一致（2 = 命令行用错了）。
@@ -66,6 +68,8 @@ pub enum ScheduleAction {
     Run(RunArgs),
     /// 看最近几轮运行历史：结局、步数、停因、摘要/错误（`--json` 打机器可读的一份）
     Runs(RunsArgs),
+    /// 跨任务透视：这段时间各停因分别坏了多少轮、恢复后有没有变好（`--json` 同源）
+    Insights(InsightsArgs),
 }
 
 #[derive(Debug, Args)]
@@ -130,6 +134,16 @@ pub struct RunsArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct InsightsArgs {
+    /// 回看多少天（1–365，缺省 30）
+    #[arg(long, value_name = "N")]
+    pub days: Option<i64>,
+    /// 输出 JSON（字段与 `GET /api/session-schedules/insights` 一致）
+    #[arg(long)]
+    pub json: bool,
+}
+
 pub fn run(args: ScheduleCli, data_dir: Option<PathBuf>) -> i32 {
     // 参数错误在调用 store 之前就挡住：store 读历史时会静默 clamp，CLI 这边必须退 2，
     // 否则脚本没法区分「我写错了」与「库坏了」。文案与退出码同 `lumen skill usage --limit`。
@@ -137,6 +151,15 @@ pub fn run(args: ScheduleCli, data_dir: Option<PathBuf>) -> i32 {
         if let Some(limit) = runs.limit {
             if !(1..=SCHEDULE_RUNS_LIMIT_MAX as usize).contains(&limit) {
                 eprintln!("--limit 必须是 1–200 的整数（收到：{limit}）");
+                return EXIT_USAGE;
+            }
+        }
+    }
+    if let ScheduleAction::Insights(insights) = &args.action {
+        if let Some(days) = insights.days {
+            if !(SCHEDULE_INSIGHTS_DAYS_MIN..=SCHEDULE_INSIGHTS_DAYS_MAX).contains(&days) {
+                // 与 HTTP 的 400 同一句话：两个入口说不一样的话，用户会以为规则不同。
+                eprintln!("--days 必须是 1–365 的整数（收到：{days}）");
                 return EXIT_USAGE;
             }
         }
@@ -268,7 +291,93 @@ fn run_inner(action: &ScheduleAction, data_dir: Option<PathBuf>) -> lumen_core::
             println!("{}", runs_footer(items.len(), limit));
             Ok(0)
         }
+        ScheduleAction::Insights(insights) => {
+            let days = insights.days.unwrap_or(SCHEDULE_INSIGHTS_DAYS_DEFAULT);
+            let report = runtime.block_on(store.schedule_insights(days))?;
+            if insights.json {
+                print_json(&report)?;
+                return Ok(0);
+            }
+            print!("{}", insights_text(&report));
+            Ok(0)
+        }
     }
+}
+
+/// 人读格式：头行 → 每个停因桶一行（结果分布写成「正常 X · 没产出 Y · 失败 Z」，
+/// 为 0 的段不写）→ 桶级建议缩进 → 全局结论。
+///
+/// 为什么 0 的段不写：一屏里有五六个桶，全写出来满眼都是 `0`，真正非零的那一段
+/// 反而要数着读。总数在头行，读者需要时能自己加起来。
+fn insights_text(report: &ScheduleInsights) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "近 {} 天（{} 起）：{} 轮 · {} 条任务\n",
+        report.days, report.since, report.runs, report.tasks
+    ));
+    if report.runs == 0 {
+        out.push_str("这段时间没有定时任务跑过\n");
+        return out;
+    }
+    for bucket in &report.by_stop_reason {
+        out.push_str(&bucket_line(bucket));
+        out.push('\n');
+        if !bucket.advice.is_empty() {
+            out.push_str(&format!("    ⇒ {}\n", bucket.advice));
+        }
+    }
+    if !report.advice.is_empty() {
+        out.push_str("\n结论：\n");
+        for line in &report.advice {
+            out.push_str(&format!("· {line}\n"));
+        }
+    }
+    out
+}
+
+fn bucket_line(bucket: &StopReasonBucket) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if bucket.ok > 0 {
+        parts.push(format!("正常 {}", bucket.ok));
+    }
+    if bucket.empty > 0 {
+        parts.push(format!("没产出 {}", bucket.empty));
+    }
+    if bucket.failed > 0 {
+        parts.push(format!("失败 {}", bucket.failed));
+    }
+    let mix = if parts.is_empty() {
+        // 结构上不可能：每个桶至少有一轮，那一轮必有结局。留着是为了别在坏了
+        // 的库上打出「（无）」这种看着像正常空态的东西。
+        "结局未知".to_string()
+    } else {
+        parts.join(" · ")
+    };
+    let verdict = recovery_mix(bucket);
+    let tail = if verdict.is_empty() {
+        String::new()
+    } else {
+        format!("  恢复后 {verdict}")
+    };
+    format!(
+        "{:<18} {:>4} 轮  {}{}",
+        bucket.label, bucket.runs, mix, tail
+    )
+}
+
+/// 「更好 2 / 一样 1 / 更差 3」——只有非零项；一次对比都没有时是空串。
+fn recovery_mix(bucket: &StopReasonBucket) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if bucket.better > 0 {
+        parts.push(format!("更好 {}", bucket.better));
+    }
+    if bucket.same > 0 {
+        parts.push(format!("一样 {}", bucket.same));
+    }
+    if bucket.worse > 0 {
+        parts.push(format!("更差 {}", bucket.worse));
+    }
+    parts.join(" / ")
 }
 
 /// 人读格式：`<id>  <name>  每 N 分钟  <enabled|disabled>  下次 <RFC3339>`。
@@ -499,6 +608,86 @@ mod tests {
             created_at: "2026-12-04T01:00:00.000Z".into(),
             updated_at: "2026-12-04T01:00:00.000Z".into(),
         }
+    }
+
+    fn bucket(
+        reason: Option<&str>,
+        runs: i64,
+        ok: i64,
+        empty: i64,
+        failed: i64,
+    ) -> StopReasonBucket {
+        StopReasonBucket {
+            reason: reason.map(|r| r.to_string()),
+            label: "撞到步数上限".into(),
+            runs,
+            ok,
+            empty,
+            failed,
+            better: 1,
+            same: 0,
+            worse: 2,
+            advice: "先把 max_turn_steps 调高".into(),
+        }
+    }
+
+    #[test]
+    fn insights_days_out_of_range_exits_2() {
+        for days in [0, 366, -1] {
+            let code = run(
+                ScheduleCli {
+                    action: ScheduleAction::Insights(InsightsArgs {
+                        days: Some(days),
+                        json: false,
+                    }),
+                },
+                None,
+            );
+            assert_eq!(code, EXIT_USAGE, "--days {days} 应退 2");
+        }
+    }
+
+    #[test]
+    fn bucket_line_skips_zero_segments_and_appends_verdicts() {
+        let line = bucket_line(&bucket(Some("max_steps"), 12, 0, 0, 12));
+        assert!(line.contains("12 轮"), "{line}");
+        assert!(line.contains("失败 12"), "{line}");
+        assert!(!line.contains("正常 0"), "0 的段不该写：{line}");
+        assert!(line.contains("恢复后 更好 1 / 更差 2"), "{line}");
+    }
+
+    #[test]
+    fn insights_text_lists_advice_and_the_null_window() {
+        let report = ScheduleInsights {
+            days: 30,
+            since: "2026-11-06T00:00:00Z".into(),
+            runs: 0,
+            tasks: 0,
+            by_stop_reason: Vec::new(),
+            advice: Vec::new(),
+        };
+        let text = insights_text(&report);
+        assert!(text.contains("这段时间没有定时任务跑过"), "{text}");
+        let report = ScheduleInsights {
+            runs: 12,
+            tasks: 2,
+            advice: vec!["近一半的轮次撞在步数上限".into()],
+            ..report
+        };
+        let text = insights_text(&report);
+        assert!(
+            text.contains("近 30 天（2026-11-06T00:00:00Z 起）：12 轮 · 2 条任务"),
+            "{text}"
+        );
+        assert!(text.contains("结论："), "{text}");
+    }
+
+    #[test]
+    fn recovery_mix_is_empty_without_comparisons() {
+        let mut b = bucket(Some("empty"), 3, 3, 0, 0);
+        b.better = 0;
+        b.worse = 0;
+        assert_eq!(recovery_mix(&b), "");
     }
 
     #[test]
