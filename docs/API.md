@@ -4314,6 +4314,7 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 | `PATCH /api/session-schedules/{id}` | 局部更新（只传要改的字段） | `{name?, prompt?, everySecs?, enabled?}` | `Schedule` | 400 `bad_request`；404 `not_found` |
 | `DELETE /api/session-schedules/{id}` | 删除 | — | **204**（无响应体） | 404 `not_found` |
 | `POST /api/session-schedules/{id}/run` | **只置到期**，不同步执行 | — | `{due: true, schedule}` | 400 `bad_request`：任务已禁用；404 `not_found` |
+| `POST /api/session-schedules/{id}/resume` | 恢复被**自动暂停**的任务（0.102.0）：`enabled = true` + 清空 `pausedReason`，**不动** `nextRunAt` | — | `Schedule`（更新后） | 404 `not_found` |
 | `GET /api/session-schedules/{id}/runs` | 最近 N 轮运行历史（0.99.0） | `?limit=1..200`（缺省 20） | `{count, items: ScheduleRun[]}` | 400 `bad_request`：`limit` 不是 1–200 的整数（`limit 必须是 1–200 的整数`）；404 `not_found` |
 
 `Schedule`（`SchedulePatch` 是同一形状去掉 `id` / `sessionId` / 时间戳，全部可选）：
@@ -4325,7 +4326,8 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 | `name` | string | POST 是 | — | 去首尾空白后 1..=80 字符；空 → `name 不能为空` |
 | `prompt` | string | POST 是 | — | 去首尾空白后 1..=8000 字符；空 → `prompt 不能为空` |
 | `everySecs` | 整数 | POST 是 | — | **60..=2592000**（1 分钟 .. 30 天），越界 400 `everySecs 必须在 60 到 2592000 之间（秒）`，不裁剪 |
-| `enabled` | boolean | 否 | `true` | 禁用中的任务不会被领走，也不能手动置到期 |
+| `enabled` | boolean | 否 | `true` | 禁用中的任务不会被领走，也不能手动置到期。手工 PATCH `enabled`（true 或 false）会清空 `pausedReason`——「我主动关的」与「系统替我关的」必须能区分 |
+| `pausedReason` | string \| null | — | null | 自动暂停的原因（0.102.0），例如 `连续 5 轮没有产出`；**只用于展示**，不参与调度判定。只由调度器经 `pause_session_schedule` 写入，手工 PATCH / `resume` 后是 `null` |
 | `nextRunAt` | string | — | `now + everySecs` | RFC3339 毫秒；只在「改 `everySecs`」或「`enabled` false→true」时从 now 重算 |
 | `lastRunAt` | string \| null | — | null | 最近一次**真正执行**的时刻 |
 | `lastError` | string \| null | — | null | 最近一轮的失败摘要；成功一轮清回 null |
@@ -4358,8 +4360,31 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 | `prompt` 超 8000 字符 | `bad_request` | `prompt 最多 8000 个字符（当前 N 个）` |
 | `sessionId` 为空 | `bad_request` | `sessionId 不能为空` |
 | `sessionId` 指向的会话不存在 | `not_found` | `会话 <id> 不存在` |
-| `id` 不存在（GET/PATCH/DELETE/run） | `not_found` | `定时任务 <id> 不存在` |
+| `id` 不存在（GET/PATCH/DELETE/run/resume） | `not_found` | `定时任务 <id> 不存在` |
 | 对禁用任务 `POST …/run` | `bad_request` | `定时任务「<name>」已禁用，先启用再手动触发` |
+
+## 自动暂停与恢复（0.102.0）
+
+连续几轮没有产出时，调度器会替用户把任务停下来：迁移 v23 给 `session_schedules` 加了
+`paused_reason TEXT`，`pause_session_schedule(id, reason)` 一条 `UPDATE` 同时写
+`enabled = 0` 与原因。**没有 `POST …/pause` 路由**：暂停是调度器的判断（人想停就是「停用」，
+走已有的 PATCH），把它做成公共端点只会让「手滑暂停」和「系统保护」混在同一个动作里。
+
+```sql
+-- 自动暂停
+UPDATE session_schedules SET enabled = 0, paused_reason = ?2, updated_at = ?3 WHERE id = ?1;
+-- 恢复（人工点「开始」与自动暂停后恢复是同一条路径）
+UPDATE session_schedules SET enabled = 1, paused_reason = NULL, updated_at = ?2 WHERE id = ?1;
+```
+
+`POST /api/session-schedules/{id}/resume` 返回更新后的整行，未知 id → 404。它**不改
+`nextRunAt`**：自动暂停往往发生在一串失败之后，`nextRunAt` 早已过去，恢复后的下一个 tick
+就会领走它——这正是用户点「开始」时期待的「马上跑一轮」；还没到点则保持原节奏，点一下按钮
+不会重置周期。
+
+`pausedReason` 只有两种来源：调度器写入（展示原因），以及任何一次人工写 `enabled` / `resume`
+把它清回 `null`。列表、详情与 openapi 的 `Schedule` 都带这个键（可空），客户端按 `=== null`
+判断「不是系统停的」。
 
 ## 最近一次结果
 
@@ -4395,6 +4420,7 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
   "lastMessageId": "msg_0123456789abcdef0123456789abcdef",
   "lastSummary": "昨天的构建结论：3 个队列全绿",
   "runs": 42,
+  "pausedReason": null,
   "createdAt": "2026-12-01T01:00:00.000Z",
   "updatedAt": "2026-12-05T01:00:00.000Z"
 }

@@ -771,3 +771,130 @@ steps, stopReason, messageId, error}]}`，与 `GET /api/session-schedules/{id}/r
 - `max_steps` → 调大设置的 `max_turn_steps`，或者把任务拆小；
 - `tools` → 在提示词里要求先给结论、再调工具；
 - `error` → 不算空产出，那是失败，先按 `schedules.failing` 修。
+
+### 自动暂停与恢复
+
+体检报告「连续空产出」之后，调度器**替用户把任务停下来**：迁移 v23（0.102.0）给
+`session_schedules` 加了 `paused_reason TEXT`，`Store::pause_session_schedule(id, reason)`
+一条 `UPDATE` 同时写 `enabled = 0` 与原因，`Store::consecutive_non_ok_runs(id)` 回答
+「从最新一条往前连续多少轮不是 `ok`」（遇到 `ok` 就停，最多 20 条，没有历史是 0）。
+
+四件事值得写清楚：
+
+- **原因写库，只用于展示。** `paused_reason` 不进任何 `WHERE`：到期挑选仍然只看
+  `enabled = 1 AND next_run_at <= now`。如果把措辞塞进判定，换个说法就会悄悄改变行为，
+  而它本来只是给用户的一句解释（「连续 5 轮没有产出」）。
+- **「系统停的」和「我停的」必须能区分。** 任何一次人工写 `enabled`（PATCH 的
+  `enabled: true` 或 `false`）都会把 `paused_reason` 清成 `NULL`；`resume_session_schedule`
+  也一样。用户主动关掉的任务不该在页面上挂着一条「系统替你关的」旧原因。
+- **恢复是同一条路径。** `POST /api/session-schedules/{id}/resume`、页面上的「开始」按钮、
+  以及自动暂停之后的人工恢复，走的都是 `resume_session_schedule`：`enabled = 1` +
+  `paused_reason = NULL`。没有第二套逻辑，也就没有「某一条忘了清原因」的可能。恢复**不改
+  `next_run_at`**：自动暂停多发生在一串失败之后，那个时刻通常已经过去，恢复后的下一个
+  tick 就会领走它（点「开始」马上跑一轮）；还没到点则保持原节奏，点一下按钮不重置周期。
+- **没有 `POST …/pause` 路由。** 暂停是调度器的判断（它看过运行历史，知道「连续几轮」），
+  不是客户端的动作。人想停就是「停用」，走已有的 `PATCH enabled=false`——把暂停也做成公共
+  端点，会让「手滑点了暂停」和「系统保护性暂停」在库里长得一模一样，恢复时无从解释。
+
+调度器侧的触发阈值与冷却由 `lumen-agent` 决定（它消费 `empty_streaks` /
+`consecutive_non_ok_runs`，再调 `pause_session_schedule`）；store 不猜阈值，只提供这三个
+动词与一条 `paused_reason` 列。
+
+### 连续 5 轮没产出就自己停
+
+上一节讲的是库里的三个动词；这一节讲调度器什么时候扣扳机。`lumen-agent` 的
+`AUTO_PAUSE_AFTER = 5`：一轮跑完、历史与聚合都写完之后，如果这一轮的 `outcome` 不是
+`ok`，就数一次 `consecutive_non_ok_runs`，到 5 就
+`pause_session_schedule(id, reason)`，原因写成一句人话：
+
+```
+连续 5 轮没有产出（最近一次停在只调了工具），已自动暂停；改好提示词或调高步数上限后在页面上点「恢复」
+```
+
+括号里的停因来自一个小函数，把历史行里的英文标签翻成中文：`text` → 正常回答、
+`tools` → 只调了工具、`max_steps` → 撞到步数上限、`empty` → 没有产出、`canceled` →
+被取消、`error` → 出错。标签本身（库里的 `stop_reason` 列）保持英文不动：它是给 SQL、
+`--json` 和页面判断用的稳定标识，本地化的只是这句话。
+
+**为什么是 5。** 数值与体检的 `EMPTY_STREAK_WINDOW` 一致，读者不用记两个数。一轮空转
+可能只是这次模型抽风、或者任务恰好赶上没有新进展的一天；连着一整个工作周（5 天，或 5 个
+周期）都是空的，提示词就该改了。更小会把偶然当趋势，停了用户的活；更大则是在明知不会好
+的情况下继续烧 token。
+
+**为什么与体检各自定义。** 体检那 5 是**提醒**：报一行 `schedules.empty-streak`，等人来
+看，不动任务。这里的 5 是**止损**：直接把任务关掉，不再花钱。两者的误判代价完全不对称
+（多报一行 vs. 少跑一天），松紧本来就该分开调——把体检窗口放宽到 7 轮和把止损线收紧到
+3 轮是两件独立的事。共用一个常量意味着改一个必然顺带改另一个，所以
+`AUTO_PAUSE_AFTER` 在 `lumen-agent` 里单独定义，注释里写明了「别合并」。
+
+**为什么这一轮仍然返回成功。** `run_one` 返回的是**这一轮**的结局，不是「任务还开着吗」。
+跑完了、没产出，是 `Empty`（成功的一种）；被自动暂停是止损的副作用，发生在回合之后。
+把它改成 `Err` 会让 `run_due` 记一条「执行失败」、`ran` 不计数，用户在页面上看到「模型
+挂了」，而真相是系统按设计停了一个不改就不会好的任务。同理，暂停失败（写库抖动）只
+`warn!`：一轮真跑完的回合不该因为一次 `UPDATE` 失败变成失败；任务还开着，下一轮到了线
+会再试一次暂停——暂停是幂等的。
+
+**位置在写历史之后、写聚合之后。** 写历史之后：`consecutive_non_ok_runs` 数的是库里的行，
+这一轮自己那条必须先落库，否则永远差一轮（4 条之后再跑一轮仍数出 4，止损线悄悄变成 6 轮）。
+写聚合之后：这一轮的结果先记完，再顺手做个决定。数不出来（`consecutive_non_ok_runs`
+返回 `Err`）按 0 处理——读一次库抖了就停任务，等于「因为读不到证据所以判它有罪」。
+
+**恢复路径。** 停用的任务不会被 `due_session_schedules` 领走（到期挑选只看
+`enabled = 1 AND next_run_at <= now`），所以不需要额外判断「已暂停就别跑」。恢复就是
+`POST /api/session-schedules/{id}/resume`，或页面任务行上的「开始」：`enabled = 1`、
+`paused_reason = NULL`，并且**不改 `next_run_at`**——点一下按钮不重置周期，那个时刻通常
+已经过去，恢复后的下一个 tick 就会领走它。
+
+**怎么自己验一遍。** `lumen schedule runs <id>` 看最近几轮停在哪儿；`lumen doctor` 看
+`schedules.empty-streak` 有没有把它列出来；想再试一次就改完提示词（或调大
+`max_turn_steps`）点恢复。两个入口看的是同一份历史，只是一个报、一个停。
+
+## 页面上的自动暂停
+
+调度器把任务按停之后（见上一节），列表里那一行必须一眼能看出「不是人按的」，并且给出一条
+恢复的路。三处改动，都在 `web/src/pages/schedules/SchedulesPage.tsx`：
+
+**1. 状态列是第三态，不复用「禁用」。** `禁用` 是灰的：人按的，没人管也行。被系统按停的行
+写 `已自动暂停`，颜色走琥珀 `var(--warn, #d08a3a)`（`.schedules-chip.is-paused`），并且带
+`data-schedule-state="paused"`，测试直接按这个属性选，不靠中文文案。判定只有一行：
+`!!item.pausedReason?.trim()`——`undefined` 和空串都是「不是系统按的」，旧数据和手按的停用
+天然落在这个分支里。
+
+**2. 行下补一条原因块**（`div.schedules-paused[data-schedule-paused]`）：图标
+（`CirclePause`）+ 原因全文，`-webkit-line-clamp: 2` 两行截断，`title` 始终是全文——和行内
+红字、运行历史里的错误同一套口径。它跨满整行（`grid-column: 1 / -1`），读的顺序是
+「状态 → 为什么」。**原因块与红字可以同时存在**：红字说「最近那次执行出错了」，原因块说
+「连续几轮没产出，止损了」，两件事都得看得见。
+
+**3. 操作列把「启用」换成「恢复运行」**（`button[data-schedule-resume]`）。系统按停的行
+没有「启用/停用」这对按钮：它已经停了，「启用」这个动作在语义上是给手按的停用准备的。恢复
+走 `api.resumeSchedule(id)` → `POST /api/session-schedules/{id}/resume`，一次调用把
+`enabled: true` 与 `pausedReason: null` 一起写下（两个字段由同一个端点保证一致，前端不自己
+拼 `PATCH`）。成功后 toast 是 `已恢复「<name>」：下一轮 tick 就会跑，先确认提示词已改`——
+恢复只是把任务放回队列，提示词没改的话下一轮还是空产出，这句话必须由按钮说出来。失败时
+**不动这一行**（原因块留着，人能再点一次），错误就地显示在行下（`[data-schedule-resume-error]`），
+不靠会飘走的 toast。
+
+**为什么恢复不改 `next_run_at`。** 与后端同一口径：自动暂停多发生在一串失败之后，那个时刻
+通常已经过去，恢复后的下一轮 tick 就会领走它；还没到点则保持原节奏，点一下按钮不重置周期。
+
+**窄屏（≤720px）。** 原因块靠 `min-width: 0` + `overflow-wrap: anywhere` 断行（一长句中文靠
+flex 收缩是收不住的）；「恢复运行」给 `min-height: 44px; min-width: 44px`——行内按钮平时是
+30px，那是鼠标尺寸，手指要 44。
+
+**演示数据**（`?demo=1`，`web/src/lib/mock.ts` 的 `scheduleSeeds()`）：`sched_demo_interview`
+就是被系统按停的那条——`enabled: false` + `pausedReason = "连续 5 轮没有产出（最近一次停在
+撞到步数上限），已自动暂停；改好提示词或调高步数上限后在页面上点「恢复」"`，`nextRunAt`
+保持原节奏（暂停不动排期，和后端一致），运行历史里唯一那轮 `8 步 · 撞到步数上限` 正是原因
+括号里指的那次。另外两条
+种子不动：`sched_demo_digest` 人开着，`sched_demo_weekly` 人按停（没有 `pausedReason`），
+三条刚好覆盖三种形态。演示库的写路径都只在内存里——**刷新即回种子**，所以页面刷新后那一行
+又变回「已自动暂停」，这不是 bug，是 `?demo=1` 的既定行为。
+
+**e2e**（`--only schedules,schedules-narrow`）：`schedules` 组 +5——状态是「已自动暂停」且
+原因块含「连续 5 轮」（`title` 等于全文）、有 `[data-schedule-resume]` 而没有「启用」按钮、
+真鼠标点恢复后 chip 回「启用」且原因块消失、「停用」按钮回来且 toast 含「已恢复」、刷新回到
+种子（`resume` 不跨刷新，断言的是「重新显示种子的已自动暂停」，不断言持久化）；
+`schedules-narrow` 组 +2——390 宽下原因块在视口内且两行截断、整页无横向溢出；恢复按钮在
+视口内、宽高 ≥ 44px，真鼠标点完变「启用」。`「一直在失败」` 的计数口径没动（`lastError`
+非空 **且** `enabled`），所以自动暂停的行不计入失败档——它有自己的一行提示。

@@ -493,6 +493,7 @@ mod tests {
             last_error: None,
             last_message_id: None,
             last_summary: None,
+            paused_reason: None,
             runs: 0,
             created_at: "2026-12-04T01:00:00.000Z".into(),
             updated_at: "2026-12-04T01:00:00.000Z".into(),
