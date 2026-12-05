@@ -16,7 +16,7 @@ import type { PluginBundle, PluginImportReport,
   DraftBucket, DraftPurgeReport,
   SkillIndexStats, SkillListResult, SkillSaveInput, SkillSaveResult, SkillSearchResult, SkillToggleResult,
   SkillUsageOptions, SkillUsageSummary,
-  SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRunsPage,
+  SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRunsPage, ScheduleRescue,
   StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
 } from './types';
@@ -911,6 +911,18 @@ export const api = {
   scheduleRuns: (id: string, limit = 20) => via(
     () => get<ScheduleRunsPage>(`/session-schedules/${segment(id)}/runs${query({ limit })}`),
     () => mock.scheduleRunsMock(id, limit),
+  ),
+  /**
+   * 「为什么被暂停」的救急包：最近几轮 + 停因分布 + 可以试的办法 + 一份改好的提示词草稿。
+   *
+   * 只读：`apply` 那条路是调用方自己发 `PATCH …/{id}`（改提示词）再发 `POST …/{id}/resume`，
+   * 与页面上的两个既有动词同一口径，不在这里合成一个「救急并恢复」的新端点。
+   * 未暂停的任务同样 200（`diagnosis.headline` 会说「这个任务没有被自动暂停」）；
+   * 任务不存在是 404（`ApiError.status`），不是空诊断。
+   */
+  scheduleRescue: (id: string) => via(
+    () => get<ScheduleRescue>(`/session-schedules/${segment(id)}/rescue`),
+    () => mock.scheduleRescueMock(id),
   ),
 };
 

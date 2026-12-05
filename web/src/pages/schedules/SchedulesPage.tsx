@@ -11,11 +11,18 @@
  * 和人按的「停用」是两件事，所以状态文案分开写（「已自动暂停」vs「禁用」）、行下补一条
  * 原因块、操作列把「启用」换成「恢复运行」（走 `POST …/resume`，把原因一起清掉）。
  * 原因块与红字可以同时存在：止损说的是「一直没产出」，红字说的是「最近那次出错」。
+ *
+ * 0.103.0：「恢复运行」只把人送回队里，没解释也没改提示词——同一条任务往往下一轮又停在同一处。
+ * 所以暂停行多一个「看看怎么办」：一个只读的救急浮层（`GET …/{id}/rescue`），说清停因分布、
+ * 最近 5 轮，并给一份**可编辑**的提示词草稿。「用这份提示词恢复」是两次既有调用拼起来的
+ * （`PATCH …/{id}` 改提示词 + `POST …/{id}/resume` 恢复），不是新端点：第一步失败就停，
+ * 第二步失败则保住第一步的结果并**留住草稿**——丢掉草稿等于让人重写一遍。
  */
-import { CalendarClock, ChevronRight, CircleAlert, CirclePause, History, Play, Plus, Power, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
+import { CalendarClock, ChevronRight, CircleAlert, CirclePause, History, LifeBuoy, Play, Plus, Power, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { api } from '../../lib/api';
-import type { NewSessionSchedule, ScheduleRun, ScheduleRunOutcome, ScheduleStopReason, Session, SessionSchedule } from '../../lib/types';
+import type { NewSessionSchedule, ScheduleRescue, ScheduleRun, ScheduleRunOutcome, ScheduleStopReason, Session, SessionSchedule } from '../../lib/types';
 import './schedules.css';
 
 /**
@@ -119,6 +126,32 @@ type ScheduleFilter = 'all' | 'failing';
 
 const isFailing = (item: SessionSchedule) => !!item.lastError && item.enabled;
 
+/**
+ * 救急浮层里「最近几轮」的上限：与后端一致（最多 5 条）。
+ * 再多就不是救急而是排查报告，人只想知道「刚才那几轮死在哪」。
+ */
+const RESCUE_RUNS_LIMIT = 5;
+
+/** 草稿末尾那句「收敛条件」的前缀：判断「已经写过」和后端 `alreadyHasClause` 同一条口径。 */
+const RESCUE_CLAUSE_PREFIX = '收敛条件：';
+
+/**
+ * 救急浮层的本地态。一次只开一条，所以不用按 id 存（与 `runHistory` 那种「每行一份」不同）。
+ *
+ * `draft` 与 `data.draftPrompt` 分开：`data` 是服务端给的快照（重试时整个换掉），
+ * `draft` 是人的编辑中态——恢复失败时草稿必须原地留着，所以它不能跟着快照走。
+ */
+type RescueState = {
+  id: string;
+  name: string;
+  loading: boolean;
+  loadError?: string;
+  data?: ScheduleRescue;
+  draft: string;
+  busy?: boolean;
+  actionError?: string;
+};
+
 /** 从地址栏读初始档位：刷新后筛选不能丢，`?demo=1` 这类既有参数也不该被覆盖。 */
 const filterFromLocation = (): ScheduleFilter => {
   if (typeof window === 'undefined') return 'all';
@@ -138,6 +171,11 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   const [busy, setBusy] = useState<Record<string, true>>({});
   /** 每行的「恢复运行」失败原因：失败时行保持原样（仍显示已自动暂停），错误留在行下。 */
   const [resumeError, setResumeError] = useState<Record<string, string>>({});
+  /** 救急浮层：`null` 就是关着（浮层关掉后连快照一起丢，不留隐藏数据）。 */
+  const [rescue, setRescue] = useState<RescueState | null>(null);
+  /** 打开浮层的那个按钮：关掉时焦点要还给它（Esc / 「取消」之后不该掉回页面顶部）。 */
+  const rescueTrigger = useRef<HTMLElement | null>(null);
+  const rescueDialog = useRef<HTMLDivElement | null>(null);
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState('');
   const [sessionId, setSessionId] = useState('');
@@ -320,6 +358,129 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
       setBusy(current => { const copy = { ...current }; delete copy[item.id]; return copy; });
     }
   };
+
+  /* ------------------------------------------------------------- 救急浮层 */
+  /**
+   * 关浮层。`restoreFocus` 默认 true：Esc、关闭钮、「取消」都走它，焦点回到「看看怎么办」上——
+   * 键盘用户按掉一层，不应该被扔回页面顶部重新找位置。
+   * 恢复成功那一路传 false：那个按钮随着行变成「启用」已经卸载，聚焦它会静默失败。
+   */
+  const closeRescue = useCallback((restoreFocus = true) => {
+    setRescue(null);
+    if (restoreFocus) rescueTrigger.current?.focus();
+  }, []);
+
+  /**
+   * 取救急包。打开与「重试」共用：先立骨架（`loading`）再取，重试会把草稿按服务端重新算一份
+   * ——人还没改过草稿时才允许重试（草稿一旦改过，重试按钮就不该出现，见 JSX）。
+   */
+  const loadRescue = useCallback(async (item: SessionSchedule) => {
+    setRescue({ id: item.id, name: item.name, loading: true, draft: item.prompt });
+    try {
+      const data = await api.scheduleRescue(item.id);
+      setRescue(current => (current && current.id === item.id
+        ? { ...current, loading: false, data, draft: data.draftPrompt }
+        : current));
+    } catch (cause) {
+      setRescue(current => (current && current.id === item.id
+        ? { ...current, loading: false, loadError: errorText(cause) }
+        : current));
+    }
+  }, []);
+
+  const openRescue = (item: SessionSchedule, trigger: HTMLElement | null) => {
+    rescueTrigger.current = trigger;
+    void loadRescue(item);
+  };
+
+  /** 草稿是本地态：每敲一个字都不落库，落库只发生在「用这份提示词恢复」那一下。 */
+  const editDraft = (value: string) => {
+    setRescue(current => (current ? { ...current, draft: value, actionError: '' } : current));
+  };
+
+  /** 恢复成功后统一收尾：更新这一行、清掉行下的错误、关浮层。 */
+  const finishRescue = (id: string, next: SessionSchedule, text: string) => {
+    setItems(current => sortSchedules(current.map(row => row.id === id ? next : row)));
+    setResumeError(current => { const copy = { ...current }; delete copy[id]; return copy; });
+    notify(text);
+    closeRescue(false);
+  };
+
+  /**
+   * 只恢复：与行上的「恢复运行」同一个动词（同一条文案），只是从浮层里按——
+   * 人已经看过诊断，决定「提示词先不改，先把它放回队列」。
+   */
+  const rescueOnly = async () => {
+    if (!rescue || rescue.busy) return;
+    const { id } = rescue;
+    setRescue(current => (current ? { ...current, busy: true, actionError: '' } : current));
+    try {
+      const next = await api.resumeSchedule(id);
+      finishRescue(id, next, `已恢复「${next.name}」：下一轮 tick 就会跑，先确认提示词已改`);
+    } catch (cause) {
+      setRescue(current => (current ? { ...current, busy: false, actionError: `恢复失败：${errorText(cause)}` } : current));
+    }
+  };
+
+  /**
+   * 用草稿恢复 = 两次调用：先 `PATCH …/{id}` 改提示词，再 `POST …/{id}/resume` 恢复。
+   *
+   * 分成两次是为了让失败可解释：第一步失败说明**提示词没改成**，这一行不该被动，
+   * 直接停（恢复一个没改过的提示词，下一轮只会停在同一处）；第二步失败说明提示词已经落库，
+   * 那就把第一半的结果留住、草稿留在输入框里、错误显示在浮层里——重来一次不用重写。
+   * 顺序也不能反：先恢复再 PATCH，中间那一刻任务会带着旧提示词被 tick 领走。
+   */
+  const rescueApply = async () => {
+    if (!rescue || rescue.busy || !rescue.data) return;
+    const { id, draft } = rescue;
+    const prompt = draft.trim();
+    if (!prompt) {
+      setRescue(current => (current ? { ...current, actionError: '草稿是空的：提示词要送进会话，不能一个字都不写。' } : current));
+      return;
+    }
+    setRescue(current => (current ? { ...current, busy: true, actionError: '' } : current));
+    try {
+      const patched = await api.patchSessionSchedule(id, { prompt });
+      setItems(current => sortSchedules(current.map(row => row.id === id ? patched : row)));
+    } catch (cause) {
+      setRescue(current => (current ? { ...current, busy: false, actionError: `提示词没改成，这一行没有动：${errorText(cause)}` } : current));
+      return;
+    }
+    try {
+      const next = await api.resumeSchedule(id);
+      finishRescue(id, next, `已恢复「${next.name}」，提示词已更新`);
+    } catch (cause) {
+      setRescue(current => (current ? {
+        ...current,
+        busy: false,
+        // 说清「哪一半成功了」：提示词已保存，别让人以为白写了；草稿一个字都不丢。
+        actionError: `提示词已保存，但恢复失败：${errorText(cause)}。草稿没有丢，再按一次「只恢复」即可。`,
+      } : current));
+    }
+  };
+
+  /** 浮层打开时把焦点送进对话框（Tab 从这里开始走，不会先摸到背后的列表）。 */
+  const rescueId = rescue?.id ?? '';
+  useEffect(() => {
+    if (!rescueId) return;
+    rescueDialog.current?.focus();
+  }, [rescueId]);
+
+  /**
+   * Esc 关浮层。挂在 `document` 上而不是对话框上：焦点可能停在 textarea 里，
+   * 气泡到 body 之前不能被别的处理器先吃掉。`stopPropagation` 是为了只关这一层。
+   */
+  const rescueOpen = rescue !== null;
+  useEffect(() => {
+    if (!rescueOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.stopPropagation();
+      closeRescue();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [rescueOpen, closeRescue]);
 
   const remove = async (item: SessionSchedule) => {
     // 二次确认就用浏览器自带的：这一页没有自己的弹窗系统，为此造一个不值。
@@ -552,14 +713,25 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                   ? <RefreshCw size={13} aria-hidden="true"/>
                   : <Play size={13} aria-hidden="true"/>} {retry ? '重试' : '立即执行'}</button>
                 {/* 系统按停的行没有「启用/停用」：已经停了，人能做的是「恢复运行」（连带清原因）。 */}
-                {paused ? <button
-                  type="button"
-                  className="button secondary schedules-action is-resume"
-                  data-schedule-resume=""
-                  disabled={running}
-                  title="清掉「已自动暂停」并放回队列：下一轮 tick 就会跑（先确认提示词已改）"
-                  onClick={() => void resume(item)}
-                ><RotateCcw size={13} aria-hidden="true"/> 恢复运行</button> : <button
+                {paused ? <>
+                  <button
+                    type="button"
+                    className="button secondary schedules-action is-resume"
+                    data-schedule-resume=""
+                    disabled={running}
+                    title="清掉「已自动暂停」并放回队列：下一轮 tick 就会跑（先确认提示词已改）"
+                    onClick={() => void resume(item)}
+                  ><RotateCcw size={13} aria-hidden="true"/> 恢复运行</button>
+                  {/* 只解释、不改东西：为什么被停、最近几轮停在哪，附一份可改的草稿。
+                      排在「恢复运行」旁边而不是替掉它——想直接恢复的人不用多点一层。 */}
+                  <button
+                    type="button"
+                    className="button secondary schedules-action is-rescue"
+                    data-schedule-rescue=""
+                    title="看它为什么被自动暂停：停因分布、最近 5 轮，还有一份改好的提示词草稿"
+                    onClick={event => openRescue(item, event.currentTarget)}
+                  ><LifeBuoy size={13} aria-hidden="true"/> 看看怎么办</button>
+                </> : <button
                   type="button"
                   className="button secondary schedules-action"
                   data-schedule-toggle=""
@@ -648,5 +820,145 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
         </ol>
       </div>}
     </div>
+
+    {/* 救急浮层走 portal：`position: fixed` 一旦遇上祖先的 `transform`（页面入场动画就是）
+        就会变成相对那个祖先定位，浮层会跟着列表滚走。挂到 body 上最省事，也顺手躲开了
+        列表的 `overflow` 裁剪。 */}
+    {rescue && createPortal(<div className="schedules-rescue-overlay">
+      <div
+        className="schedules-rescue"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="schedule-rescue-title"
+        data-schedule-rescue-dialog=""
+        tabIndex={-1}
+        ref={rescueDialog}
+      >
+        <header className="schedules-rescue-head">
+          <h2 id="schedule-rescue-title">救急：{rescue.name}</h2>
+          <button
+            type="button"
+            className="schedules-rescue-close"
+            data-rescue-close=""
+            aria-label="关闭救急浮层"
+            title="关闭（Esc）"
+            onClick={() => closeRescue()}
+          ><X size={15} aria-hidden="true"/></button>
+        </header>
+
+        <div className="schedules-rescue-body">
+          {rescue.loading && <div className="schedules-rescue-loading" data-rescue-loading="" role="status">
+            <RefreshCw size={13} aria-hidden="true"/> 正在读最近的运行记录…
+          </div>}
+
+          {!rescue.loading && rescue.loadError && <div className="schedules-rescue-error" data-rescue-error="" role="alert">
+            <span>读取救急信息失败：{rescue.loadError}</span>
+            <button
+              type="button"
+              className="schedules-runs-retry"
+              data-rescue-retry=""
+              onClick={() => { const row = items.find(entry => entry.id === rescue.id); if (row) void loadRescue(row); }}
+            >重试</button>
+          </div>}
+
+          {rescue.data && (() => {
+            const data = rescue.data;
+            const shownRuns = data.runs.slice(0, RESCUE_RUNS_LIMIT);
+            // 人可能手动删掉那行「收敛条件」：说一句，别等他恢复完才发现草稿里没有它。
+            const clauseMissing = !data.alreadyHasClause && !rescue.draft.includes(RESCUE_CLAUSE_PREFIX);
+            return <>
+              <p className="schedules-rescue-headline" data-rescue-headline="">{data.diagnosis.headline}</p>
+              <p className="schedules-rescue-detail" data-rescue-detail="">{data.diagnosis.detail}</p>
+
+              {data.diagnosis.stopReasons.length > 0 && <section className="schedules-rescue-block">
+                <h3>停在哪儿</h3>
+                <ul className="schedules-rescue-reasons" data-rescue-reasons="">
+                  {data.diagnosis.stopReasons.map(entry => <li key={entry.reason} data-rescue-reason={entry.reason}>
+                    <span className="schedules-rescue-reason-label">{entry.label}</span>
+                    <span className="schedules-rescue-reason-count"> × {entry.count}</span>
+                  </li>)}
+                </ul>
+              </section>}
+
+              <section className="schedules-rescue-block">
+                <h3>最近 {shownRuns.length} 轮</h3>
+                {shownRuns.length === 0
+                  ? <p className="schedules-rescue-note" data-rescue-runs-empty="">还没有跑过：没有可对照的记录。</p>
+                  : <ol className="schedules-rescue-runs" data-rescue-runs="">
+                    {shownRuns.map((run, index) => <li key={`${run.ranAt}-${index}`} data-rescue-run={run.outcome}>
+                      <span className="schedules-rescue-run-time">{formatRunTime(run.ranAt)}</span>
+                      <span className="schedules-rescue-run-chip" data-run-outcome={run.outcome}>{RUN_LABEL[run.outcome]}</span>
+                      <span className="schedules-rescue-run-shape">
+                        {run.stopReason ? `${run.steps} 步 · ${STOP_REASON_TEXT[run.stopReason]}` : `${run.steps} 步`}
+                      </span>
+                      {/* 失败看错误、跑成了看摘要；两者都没有就留一个「—」，不用空行假装有内容。 */}
+                      <span
+                        className="schedules-rescue-run-note"
+                        title={run.error || run.summary || ''}
+                      >{run.error || run.summary || '—'}</span>
+                    </li>)}
+                  </ol>}
+              </section>
+
+              {data.suggestions.length > 0 && <section className="schedules-rescue-block">
+                <h3>可以试试</h3>
+                {/* 纯文本渲染：建议里会出现反引号（`max_turn_steps`），那是给人看的写法，
+                    渲染成 Markdown 会把一句话拆成代码块 + 段落。 */}
+                <ul className="schedules-rescue-suggestions" data-rescue-suggestions="">
+                  {data.suggestions.map((text, index) => <li key={index}>{text}</li>)}
+                </ul>
+              </section>}
+
+              <label className="field schedules-rescue-draft-field">
+                <span className="schedules-rescue-draft-title">提示词草稿</span>
+                {data.alreadyHasClause && <span className="schedules-rescue-clause" data-rescue-clause-note="">
+                  已有收敛条件，草稿未再追加
+                </span>}
+                <textarea
+                  aria-label="提示词草稿"
+                  data-rescue-draft=""
+                  rows={6}
+                  value={rescue.draft}
+                  spellCheck={false}
+                  onChange={event => editDraft(event.target.value)}
+                />
+                {clauseMissing && <span className="schedules-rescue-clause is-warn" data-rescue-clause-missing="">
+                  草稿里已经没有「收敛条件」了：恢复后下一轮可能还停在同一处。
+                </span>}
+              </label>
+            </>;
+          })()}
+
+          {rescue.actionError && <p className="schedules-rescue-error is-action" data-rescue-error="" role="alert">
+            {rescue.actionError}
+          </p>}
+        </div>
+
+        <footer className="schedules-rescue-actions">
+          <button
+            type="button"
+            className="button primary"
+            data-rescue-apply=""
+            disabled={rescue.busy || !rescue.data}
+            title="先改提示词，再恢复：下一轮才不会停在同一处"
+            onClick={() => void rescueApply()}
+          ><LifeBuoy size={13} aria-hidden="true"/> 用这份提示词恢复</button>
+          <button
+            type="button"
+            className="button secondary"
+            data-rescue-only=""
+            disabled={rescue.busy || !rescue.data}
+            title="不动提示词，只把它放回队列"
+            onClick={() => void rescueOnly()}
+          ><RotateCcw size={13} aria-hidden="true"/> 只恢复</button>
+          <button
+            type="button"
+            className="button secondary"
+            data-rescue-cancel=""
+            onClick={() => closeRescue()}
+          >取消</button>
+        </footer>
+      </div>
+    </div>, document.body)}
   </section>;
 }

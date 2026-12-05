@@ -2,7 +2,7 @@ import { ApiError } from './api';
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunsPage, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -1666,8 +1666,167 @@ const sortedSchedules = (items: SessionSchedule[]) =>
   [...items].sort((left, right) => left.nextRunAt.localeCompare(right.nextRunAt) || left.id.localeCompare(right.id));
 const requireSchedule = (id: string) => {
   const schedule = sessionSchedules.find(item => item.id === id);
-  if (!schedule) throw new Error(`定时任务 ${id} 不存在`);
+  // 与后端同一口径：任务不存在是 404（`ApiError`），不是空列表 / 空诊断——调用方靠状态码区分
+  // 「这条任务没了」和「这条任务跑过 0 轮」。
+  if (!schedule) throw new ApiError(404, `定时任务 ${id} 不存在`);
   return schedule;
+};
+
+/* ------------------------------------------------------------ 救急（演示） */
+/**
+ * 停因的中文标签。**只在这份演示数据里用**：界面那份在 `SchedulesPage.tsx` 的
+ * `STOP_REASON_TEXT`，后端会在 `diagnosis.stopReasons[].label` 里直接给中文，
+ * 所以这表只服务 demo，不进共享模块。
+ */
+const rescueStopLabel: Record<ScheduleStopReason, string> = {
+  text: '正常回答',
+  tools: '只调了工具',
+  max_steps: '撞到步数上限',
+  empty: '没产出',
+  canceled: '被取消',
+  error: '出错',
+};
+
+/** 草稿追加的那一行的前缀：原提示词里已经有它就不再追加（`alreadyHasClause`）。 */
+const RESCUE_CLAUSE = '收敛条件：';
+
+/**
+ * 每种停因的「怎么办」：**纯文本、允许带反引号**（界面原样显示，不渲染 Markdown——
+ * 建议是给人看的句子，渲染成 Markdown 反而会把 `max_turn_steps` 变成一个代码块、
+ * 把一句整话拆成几段）。
+ */
+const rescueSuggestions: Record<ScheduleStopReason, string[]> = {
+  max_steps: [
+    '把 `max_turn_steps` 调高到 16 再跑一轮：撞上限说明它在细节里打转，不是坏了。',
+    '在提示词里先要结论再要细节——「先用三句话给出主题，再补证据」，别让它一路翻原始记录。',
+    '如果调高步数还是撞上限，把这条任务拆成两条：一条只提炼主题，一条只写摘要。',
+  ],
+  tools: [
+    '提示词里明确「先写一段结论，再调工具」：只调工具不落文本，等于这一轮白跑。',
+    '让它在工具调用之后补一句总结，否则下一轮拿着空结果继续跑。',
+  ],
+  empty: [
+    '在提示词里点明必须输出什么：「至少给出三条主题，每条一句话」。',
+    '检查目标会话是不是被别的任务灌满了：上下文太挤，结论也会被挤成空白。',
+    '确认提示词没有反问句——定时任务没有人回它，问句只会换来沉默。',
+  ],
+  error: [
+    '先看最近一轮的错误原文：提供商超时和参数错误要改的地方不一样。',
+    '把提示词缩短一半再跑一轮，长提示词更容易撞上上游的输入长度限制。',
+  ],
+  canceled: [
+    '这一轮是被取消的，不是失败：先确认是不是有人手动停了它，再决定要不要恢复。',
+    '如果反复被取消，把它挪到负载低的时段（间隔拉长到一小时以上）。',
+  ],
+  text: [
+    '最近几轮是正常回答：如果还想要更稳定的产出，可以在提示词里固定输出格式。',
+  ],
+};
+
+/** 每种停因在草稿末尾追加的那句「收敛条件」：一句能直接粘进提示词的话。 */
+const rescueClause: Record<ScheduleStopReason, string> = {
+  max_steps: '先用三步给出结论，再补细节；第六步前必须给出最终回答，不要再翻原始记录。',
+  tools: '先写一段结论文本，再调工具；调完工具必须补一句总结。',
+  empty: '必须输出一段至少三条的结论，只调工具或只写空白都算没完成。',
+  error: '出错就先写清哪一步失败，再重试一次；两次都失败就直接给出已有结论。',
+  canceled: '每一轮都要落一段结论，跑不完就先给已经拿到的部分。',
+  text: '输出固定成「三条主题 + 每条一句证据」，不要加开场白。',
+};
+
+/** 一轮记录归到哪个停因：旧数据没有 `stopReason` 时按结局兜底，别让分布里出现空洞。 */
+const rescueReasonOf = (run: ScheduleRun): ScheduleStopReason =>
+  run.stopReason ?? (run.outcome === 'failed' ? 'error' : run.outcome === 'empty' ? 'empty' : 'text');
+
+/** 停因分布：次数多的在前，同次数按停因名排（顺序稳定，e2e 才能断言）。 */
+const rescueStopReasons = (runs: ScheduleRun[]) => {
+  const counts = new Map<ScheduleStopReason, number>();
+  for (const run of runs) {
+    const reason = rescueReasonOf(run);
+    counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([reason, count]) => ({ reason, label: rescueStopLabel[reason], count }))
+    .sort((left, right) => right.count - left.count || left.reason.localeCompare(right.reason));
+};
+
+/**
+ * `GET /api/session-schedules/{id}/rescue` 的演示版。
+ *
+ * **按这一行自己的历史现算，不写死一段文案**：没有历史就没有诊断（headline 说
+ * 「这个任务没有被自动暂停」）；有历史就按最常见的停因拼 headline、suggestions 与草稿末尾那句
+ * 「收敛条件」——换了种子数据，这里给出的建议跟着换。
+ *
+ * 与后端对齐的三点：任务不存在抛 `ApiError(404)`；未暂停也正常返回（headline 换一句）；
+ * `runs` 只给最近 5 轮（`ranAt` 倒序），每轮补一个 `summary`（只有最新那轮拿得到，
+ * 因为演示库只存了 `lastSummary`）。
+ */
+const scheduleRescueMock = (id: string): ScheduleRescue => {
+  const schedule = requireSchedule(id);
+  const pausedReason = (schedule.pausedReason ?? '').trim();
+  const paused = pausedReason.length > 0;
+  const all = id === 'sched_demo_digest' ? digestRuns() : id === 'sched_demo_interview' ? interviewRuns() : [];
+  const latest = all.slice(0, 5);
+  const runs: ScheduleRescueRun[] = latest.map((run, index) => ({
+    ranAt: run.ranAt,
+    outcome: run.outcome,
+    steps: run.steps,
+    stopReason: run.stopReason ?? null,
+    error: run.error ?? null,
+    // 只有最新那轮能拿到摘要：演示库只有 `lastSummary`，更早的几轮没有落库文本。
+    summary: index === 0 ? ((schedule.lastSummary ?? '').trim() || null) : null,
+  }));
+
+  const reasons = rescueStopReasons(latest);
+  const top = reasons[0];
+  const prompt = schedule.prompt.trim();
+  const alreadyHasClause = prompt.includes(RESCUE_CLAUSE);
+
+  if (!top) {
+    // 没有历史：不编造诊断。停因分布为空，草稿就是原提示词（除非它自己已经带了收敛条件）。
+    return clone({
+      schedule,
+      pausedReason: pausedReason || null,
+      runs: [],
+      diagnosis: {
+        headline: '这个任务没有被自动暂停',
+        detail: paused
+          ? `暂停原因原文：${pausedReason}。但最近没有可读的执行记录，停因分布要等跑过一轮之后才有。`
+          : '没有暂停记录，也没有可用的运行记录：跑过一轮之后，这里才会给出停因分布与建议。',
+        stopReasons: [],
+      },
+      suggestions: [],
+      draftPrompt: prompt,
+      alreadyHasClause,
+    } satisfies ScheduleRescue);
+  }
+
+  const label = top.label;
+  const headline = paused
+    ? `最近 ${latest.length} 轮里有 ${top.count} 轮停在「${label}」，调度器已自动暂停`
+    : `任务还开着，但最近 ${latest.length} 轮里有 ${top.count} 轮停在「${label}」`;
+  const detail = paused
+    ? `暂停原因原文：${pausedReason}。下面按最近 ${latest.length} 轮的停因分布拆开看，改完提示词再恢复，下一轮才不会又停在同一处。`
+    : `这条任务没有被自动暂停；下面按最近 ${latest.length} 轮的停因分布给出建议，可以先按草稿改一轮试试。`;
+  const suggestions = [...rescueSuggestions[top.reason]];
+  if (latest.length > 1 && reasons.length > 1) {
+    suggestions.push(`另外 ${latest.length - top.count} 轮的停因不是「${label}」，改提示词时把那条也带上。`);
+  }
+  const clause = `${RESCUE_CLAUSE}${rescueClause[top.reason]}`;
+
+  return clone({
+    schedule,
+    pausedReason: pausedReason || null,
+    runs,
+    diagnosis: {
+      headline,
+      detail,
+      stopReasons: reasons,
+    },
+    suggestions,
+    // 已经带了就不重复追加：提示词里两行「收敛条件」只会互相打脸。
+    draftPrompt: alreadyHasClause ? prompt : `${prompt}\n\n${clause}`,
+    alreadyHasClause,
+  } satisfies ScheduleRescue);
 };
 
 export const mock = {
@@ -2799,4 +2958,6 @@ export const mock = {
   },
   /** 运行历史：只有晨间摘要那 6 轮，其余任务空数组（任务不存在照旧 404）。 */
   scheduleRunsMock,
+  /** 救急包：按这一行自己的暂停原因与运行历史现算（任务不存在照旧 404）。 */
+  scheduleRescueMock,
 };

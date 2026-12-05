@@ -1993,3 +1993,58 @@ export interface ScheduleRunsPage {
   count: number;
   items: ScheduleRun[];
 }
+
+/**
+ * 救急里的一条运行记录。
+ *
+ * 与 `ScheduleRun` 同一形状，差别只有两处，都是为了「只读一屏就说清发生了什么」：
+ * - 不带 `id` / `scheduleId`：救急已经挂在某个任务上了，一屏里不需要每行再自报家门
+ *   （后端这一屏省略了它们，所以这两个字段在这里是可选的）；
+ * - 多一个 `summary`：这一轮真正落进会话的结论摘要（服务端已截断），失败或空产出时为 `null`。
+ */
+export interface ScheduleRescueRun extends Omit<ScheduleRun, 'id' | 'scheduleId'> {
+  id?: string;
+  scheduleId?: string;
+  summary?: string | null;
+}
+
+/** 停因分布的一项：`reason` 是机器值，`label` 是人话，`count` 是这几轮里出现几次。 */
+export interface ScheduleRescueStopReason {
+  reason: ScheduleStopReason;
+  label: string;
+  count: number;
+}
+
+/**
+ * 诊断：`headline` 一句话说结论，`detail` 补上下文，`stopReasons` 是这几轮的停因分布。
+ *
+ * 三者都不为空——救急浮层的第一屏就靠它们，缺一项会让「为什么停了」说不完整。
+ * 没有暂停、也没有历史时 `headline` 就是「这个任务没有被自动暂停」，`stopReasons` 为空数组。
+ */
+export interface ScheduleRescueDiagnosis {
+  headline: string;
+  detail: string;
+  stopReasons: ScheduleRescueStopReason[];
+}
+
+/**
+ * `GET /api/session-schedules/{id}/rescue`：一条被自动暂停的任务的「救急包」。
+ *
+ * 只读快照：改提示词与恢复是两个既有动词（`PATCH …/{id}` 与 `POST …/{id}/resume`），
+ * 这里不给它们开新入口，免得「救急」变成第三条写路径。
+ * 未暂停的任务也返回 200（`headline` 会说「这个任务没有被自动暂停」）；任务不存在是 404。
+ */
+export interface ScheduleRescue {
+  schedule: SessionSchedule;
+  /** 自动暂停的原因原文；没有暂停记录时为 `null`。 */
+  pausedReason?: string | null;
+  /** 最近几轮（最多 5 条，按 `ranAt` 倒序）。 */
+  runs: ScheduleRescueRun[];
+  diagnosis: ScheduleRescueDiagnosis;
+  /** 可以试的办法，纯文本（可能带反引号，界面原样显示，不渲染 Markdown）。 */
+  suggestions: string[];
+  /** 可编辑的提示词草稿：原提示词 +（必要时）一行「收敛条件：…」。 */
+  draftPrompt: string;
+  /** 原提示词里已经有「收敛条件：」，所以草稿没有再加——界面要说出来，别让人以为漏了。 */
+  alreadyHasClause: boolean;
+}

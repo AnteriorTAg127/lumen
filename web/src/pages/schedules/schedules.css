@@ -343,3 +343,133 @@
   .schedules-action.is-resume { min-height: 44px; min-width: 44px; }
   .schedules-paused { padding: 6px 8px; gap: 5px; }
 }
+
+/* ---------------------------------------------------------------- 救急浮层 */
+/* 次要按钮：比「恢复运行」灰一档。它是「先搞清为什么」，不是正事本身——
+   四颗按钮里如果它也亮着，人反而看不出该点哪颗。 */
+.schedules-action.is-rescue {
+  color: var(--dim);
+  border-color: color-mix(in srgb, var(--line), transparent 10%);
+  background: color-mix(in srgb, var(--field) 55%, var(--surface));
+}
+.schedules-action.is-rescue:hover:not(:disabled) {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+  background: color-mix(in srgb, var(--field) 85%, var(--surface));
+}
+
+/* 浮层底：盖住整页（`--veil` 与审批弹窗同一块遮罩），并在这里统一兜住横向溢出——
+   诊断文案、错误原文、建议里都可能有一长串没有空格的英文标识符。 */
+.schedules-rescue-overlay {
+  position: fixed; inset: 0; z-index: 40; display: grid; place-items: center;
+  padding: 20px; background: var(--veil); overflow-wrap: anywhere;
+}
+/* 三段式：头 / 可滚的正文 / 固定的操作区。正文自己滚，按钮永远在手边。 */
+.schedules-rescue {
+  width: min(100%, 680px); max-height: min(86dvh, 780px); min-width: 0;
+  display: flex; flex-direction: column;
+  background: color-mix(in srgb, var(--surface), transparent 2%);
+  border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: var(--shadow); animation: appear 180ms ease both;
+}
+/* 对话框本身接住焦点（`tabIndex={-1}`），不需要再画一圈 outline。 */
+.schedules-rescue:focus-visible { outline: none; }
+.schedules-rescue-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 12px 14px 10px; border-bottom: 1px solid var(--soft-line);
+}
+.schedules-rescue-head h2 { margin: 0; min-width: 0; font-size: 15px; overflow-wrap: anywhere; }
+.schedules-rescue-close {
+  flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: 8px;
+  background: transparent; color: var(--dim); cursor: pointer;
+}
+.schedules-rescue-close:hover { color: var(--text); background: var(--field); border-color: var(--line); }
+.schedules-rescue-body {
+  flex: 1 1 auto; min-height: 0; min-width: 0;
+  overflow-y: auto; overflow-x: hidden; padding: 12px 14px;
+}
+.schedules-rescue-headline { margin: 0 0 3px; color: var(--text); font-size: 13.5px; font-weight: 600; line-height: 1.5; }
+.schedules-rescue-detail { margin: 0 0 12px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.schedules-rescue-block { margin: 0 0 12px; min-width: 0; }
+.schedules-rescue-block h3 {
+  margin: 0 0 5px; color: var(--dim); font-size: 11px; font-weight: 600; letter-spacing: .04em;
+}
+/* 停因分布走 chips：一条一行会把「原来都停在同一个地方」这件事拆散。 */
+.schedules-rescue-reasons {
+  display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none;
+}
+.schedules-rescue-reasons li {
+  display: inline-flex; align-items: baseline; padding: 2px 8px; border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--warn, #d08a3a) 28%, var(--line));
+  background: color-mix(in srgb, var(--warn, #d08a3a) 8%, var(--surface));
+  color: var(--warn, #d08a3a); font-size: 11.5px;
+}
+.schedules-rescue-reason-count { font-variant-numeric: tabular-nums; }
+/* 最近几轮：四段一行，最后一段（摘要 / 错误）吃掉剩余宽度并单行截断。 */
+.schedules-rescue-runs { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.schedules-rescue-runs li {
+  display: grid; grid-template-columns: auto auto auto minmax(0, 1fr);
+  align-items: baseline; gap: 7px; min-width: 0; padding: 4px 0;
+  border-bottom: 1px dashed var(--soft-line); font-size: 11.5px;
+}
+.schedules-rescue-runs li:last-child { border-bottom: 0; }
+.schedules-rescue-run-time { color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.schedules-rescue-run-chip { color: var(--muted); white-space: nowrap; }
+.schedules-rescue-run-chip[data-run-outcome="ok"] { color: var(--green); }
+.schedules-rescue-run-chip[data-run-outcome="failed"] { color: var(--danger); }
+.schedules-rescue-run-shape { color: var(--muted); white-space: nowrap; }
+.schedules-rescue-run-note { min-width: 0; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.schedules-rescue-note { margin: 0; color: var(--dim); font-size: 11.5px; }
+/* 建议是纯文本列表：反引号、星号原样显示（这里不渲染 Markdown）。 */
+.schedules-rescue-suggestions {
+  display: grid; gap: 4px; margin: 0; padding-left: 16px;
+  color: var(--body); font-size: 12px; line-height: 1.55;
+}
+.schedules-rescue-suggestions li { min-width: 0; overflow-wrap: anywhere; }
+.schedules-rescue-draft-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.schedules-rescue-draft-title { color: var(--dim); font-size: 11px; letter-spacing: .04em; }
+.schedules-rescue-draft-field textarea {
+  width: 100%; min-height: 132px; padding: 8px 10px; resize: vertical;
+  border: 1px solid var(--line); border-radius: 9px; background: var(--field); color: var(--text);
+  font-family: var(--mono); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere;
+}
+.schedules-rescue-draft-field textarea:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: 1px; }
+.schedules-rescue-clause { color: var(--dim); font-size: 11px; line-height: 1.5; }
+/* 人把「收敛条件」那行删了：提醒一句，不拦着他（草稿本来就是他的）。 */
+.schedules-rescue-clause.is-warn { color: var(--warn, #d08a3a); }
+.schedules-rescue-loading {
+  display: flex; align-items: center; gap: 6px; padding: 18px 0; color: var(--muted); font-size: 12px;
+}
+/* 本页自带一个转圈：全局没有 `spin`，为此去动 global.css 不值。 */
+@keyframes schedules-rescue-spin { to { transform: rotate(360deg); } }
+.schedules-rescue-loading svg { animation: schedules-rescue-spin 900ms linear infinite; }
+.schedules-rescue-error {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  margin: 0 0 10px; color: var(--danger); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere;
+}
+.schedules-rescue-error.is-action {
+  margin: 8px 0 0; padding: 6px 9px; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--line));
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface));
+}
+.schedules-rescue-actions {
+  display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px;
+  padding: 10px 14px 12px; border-top: 1px solid var(--soft-line);
+}
+.schedules-rescue-actions .button { min-height: 32px; }
+
+@media (max-width: 720px) {
+  /* `inset: 8px` 就是「占满宽度」的口径：屏幕边缘留 8px，其余全给内容。 */
+  .schedules-rescue-overlay { inset: 8px; padding: 0; place-items: stretch; }
+  .schedules-rescue { width: 100%; max-width: none; height: 100%; max-height: none; border-radius: 12px; }
+  .schedules-rescue-head { padding: 11px 12px 9px; }
+  .schedules-rescue-body { padding: 11px 12px; }
+  /* 一轮四段在 390px 上放不下：时间/结局/形状一行，摘要另起一行整行截断。 */
+  .schedules-rescue-runs li { grid-template-columns: auto auto minmax(0, 1fr); }
+  .schedules-rescue-run-shape { white-space: normal; }
+  .schedules-rescue-run-note { grid-column: 1 / -1; }
+  /* 三颗按钮纵向堆叠，各自 ≥44px：拇指点得中比挤成一行重要。 */
+  .schedules-rescue-actions { flex-direction: column; align-items: stretch; gap: 7px; padding: 10px 12px 12px; }
+  .schedules-rescue-actions .button { width: 100%; min-height: 44px; justify-content: center; }
+}
