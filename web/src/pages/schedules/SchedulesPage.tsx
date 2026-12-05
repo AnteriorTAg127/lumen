@@ -30,7 +30,7 @@
  * **这一版的 `prompt`**，不再走 `rescue().previousPrompts[0]`：用户点的就是「第几版」，
  * 回退成「上一版」是另一件事。只有一版的任务整块不渲染（`versionRows` 为空）。
  */
-import { CalendarClock, ChevronRight, CircleAlert, CirclePause, History, LifeBuoy, Play, Plus, Power, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react';
+import { CalendarClock, ChevronRight, CircleAlert, CirclePause, Diff, History, LifeBuoy, Play, Plus, Power, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../../lib/api';
@@ -92,6 +92,11 @@ const RUNS_LIMIT = 10;
 
 /** 恢复结论一页 10 条：`trend` 的计数是全量，这里只截圆点要画的那几条。 */
 const ATTEMPTS_LIMIT = 10;
+/**
+ * 一版差异最多画多少行（0.107.0）。和后端同一个口径：超了就在尾行说
+ * 「只显示前 40 行变化」——一版重写整段提示词时行数可能上百，全画会把列表撑成文档。
+ */
+const DIFF_LINE_LIMIT = 40;
 
 /** 行内时间线最多 8 个圆点：再多就把「最近几次在怎么变」压成一条噪音。 */
 const ATTEMPT_DOTS_MAX = 8;
@@ -315,6 +320,14 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   const [attempts, setAttempts] = useState<Record<string, AttemptsState>>({});
   /** 「回退上一版提示词」浮层：`null` 就是关着（关掉后连旧提示词一起丢）。 */
   const [rollback, setRollback] = useState<RollbackState | null>(null);
+  /**
+   * 版本差异的展开态（0.107.0）：**按版本号**记（`Set<number>`），另外钉住它属于哪条任务。
+   *
+   * 钉主人不是为了稳妥，是因为「第 2 版」只是某一行的下标：换了任务之后同号的第 2 版
+   * 根本不是同一段文字，不钉主人，下一条任务就会莫名其妙地展开着一段它没点过的差异。
+   * `schedule === ''` 表示当前没有任何展开的差异块。
+   */
+  const [openDiffs, setOpenDiffs] = useState<{ schedule: string; versions: Set<number> }>({ schedule: '', versions: new Set() });
   const rollbackDialog = useRef<HTMLDivElement | null>(null);
   const timers = useRef<number[]>([]);
 
@@ -674,6 +687,21 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   };
 
   /**
+   * 「看改了什么」/ 再点一次收起（0.107.0）。
+   *
+   * 带上 `item.id`：第一次点在**另一条任务**的版本行上时先把旧的清空，不把上一条任务
+   * 留下的展开态搬过来；同一条任务里则可以同时开着好几版（对照着看更有用）。
+   */
+  const toggleVersionDiff = (id: string, index: number) => {
+    setOpenDiffs(current => {
+      if (current.schedule !== id) return { schedule: id, versions: new Set([index]) };
+      const versions = new Set(current.versions);
+      if (versions.has(index)) versions.delete(index); else versions.add(index);
+      return { schedule: id, versions };
+    });
+  };
+
+  /**
    * 确认回退：`PATCH` 写回旧提示词 → `POST …/resume` 恢复 → 刷新列表。
    *
    * 两步分开、失败就停（与救急浮层的「用这份提示词恢复」同一套路数）：
@@ -748,6 +776,18 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   const failingCount = items.filter(isFailing).length;
   const visible = filter === 'failing' ? items.filter(isFailing) : items;
   const noFailing = !loading && !loadError && items.length > 0 && filter === 'failing' && failingCount === 0;
+  /**
+   * 展开态跟着「当前这一批行」走（0.107.0）：换筛选、新建/删掉任务之后同一批行换了，
+   * 就该把展开的差异收掉——版本号是**每行自己的下标**，留着会让另一条任务的同号版本
+   * 莫名其妙地展开。比的是 id 的**集合**：只是运行时间变了导致换顺序，不算换了一批。
+   */
+  const visibleKey = useMemo(() => visible.map(item => item.id).sort().join(','), [visible]);
+  const lastVisibleKey = useRef(visibleKey);
+  useEffect(() => {
+    if (lastVisibleKey.current === visibleKey) return;
+    lastVisibleKey.current = visibleKey;
+    setOpenDiffs(current => (current.schedule === '' && current.versions.size === 0 ? current : { schedule: '', versions: new Set() }));
+  }, [visibleKey]);
 
   return <section className="schedules-page" data-schedules-page>
     <div className="page-inner schedules-inner">
@@ -1100,6 +1140,12 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                       ? '没用它跑过'
                       : `${version.attempts} 次 · ${version.better} 好`
                         + `${version.same > 0 ? ` ${version.same} 一样` : ''} ${version.worse} 差`;
+                    // 差异（0.107.0）：`diff` 空有两种，别用一句话糊过去——
+                    // `index === 0` 是「没有上一版可对比」（最早那版），
+                    // 否则才是「与上一版相同」（回退出来的那版多半就是这种）。
+                    const first = version.index === 0;
+                    const diff = Array.isArray(version.diff) ? version.diff : [];
+                    const diffOpen = openDiffs.schedule === item.id && openDiffs.versions.has(version.index);
                     return <div
                       className="schedules-version"
                       key={version.index}
@@ -1115,6 +1161,30 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                         title={version.prompt}
                       >{version.preview}</span>
                       <span className="schedules-version-tally">{tally}</span>
+                      {first
+                        ? <span
+                          className="schedules-version-same"
+                          data-version-diff-none="first"
+                          title="这是最早的一版：它没有上一版可以对比"
+                        >没有上一版可对比</span>
+                        : diff.length === 0
+                          ? <span
+                            className="schedules-version-same"
+                            data-version-diff-none="same"
+                            title="这一版和上一版的文字一模一样（多半是回退到某一版写回去的）"
+                          >与上一版相同</span>
+                          : <button
+                            type="button"
+                            className="schedules-version-diff-toggle"
+                            data-version-diff-toggle=""
+                            aria-expanded={diffOpen}
+                            aria-controls={`schedule-version-diff-${item.id}-${version.index}`}
+                            onClick={() => toggleVersionDiff(item.id, version.index)}
+                            title={`看${versionLabel(version.index)}相对${versionOrdinal(version.index - 1)}改了哪几句`}
+                          >
+                            <Diff size={12} aria-hidden="true"/>
+                            看改了什么
+                          </button>}
                       {back && <button
                         type="button"
                         className="schedules-version-back"
@@ -1125,6 +1195,27 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                         <RotateCcw size={12} aria-hidden="true"/>
                         回到这一版
                       </button>}
+                      {/* 差异正文：一行一条，`+`/`−` 在前。整块跨列挂在版本行下面，
+                          最多 200px 就自己滚——提示词里常有长 URL，靠 `anywhere` 在格子里断掉。 */}
+                      {diffOpen && <div
+                        className="schedules-version-diff"
+                        id={`schedule-version-diff-${item.id}-${version.index}`}
+                        data-version-diff={version.index}
+                        role="group"
+                        aria-label={`${versionLabel(version.index)} 相对${versionOrdinal(version.index - 1)}的改动`}
+                      >
+                        {diff.map((line, lineIndex) => <div
+                          className="schedules-version-diff-line"
+                          key={`${line.kind}-${lineIndex}`}
+                          data-diff-line={line.kind}
+                        >
+                          <span className="schedules-version-diff-sign" aria-hidden="true">{line.kind === 'added' ? '+' : '−'}</span>
+                          <span className="schedules-version-diff-text">{line.text}</span>
+                        </div>)}
+                        {version.diffTruncated && <p className="schedules-version-diff-truncated" data-version-diff-truncated="">
+                          只显示前 {DIFF_LINE_LIMIT} 行变化
+                        </p>}
+                      </div>}
                     </div>;
                   })}
                 </div>}

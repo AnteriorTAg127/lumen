@@ -11588,6 +11588,168 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           && versionsShot.cells[1].back === false && versionsShot.cells[2].back === false,
         versionsShot ? versionsShot.cells.map(cell => cell.tag + '=' + (cell.back ? '有' : '无')).join(' / ') : '读不到版本行');
 
+      // ---------- 0.107.0：版本块里能展开看「这一版相对上一版改了哪几句」 ----------
+      // 差异是 mock 现算的（promptVersionsOf → diffLinesOf，行级 LCS），不是硬编码：
+      // 演示的三版是「一句 → 补一行『失败的用例单独列。』→ 那行改成『失败的用例单独列，并给复现命令。』」，
+      // 所以 v2 恰好一条 added、v3 一条 added + 一条 removed，v1 没有「上一版」⇒ 不给按钮。
+      await dismiss();
+      const diffFacts = await evaluate(cdp, `(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        if (!row) return null;
+        const cells = [...row.querySelectorAll('[data-schedule-version]')];
+        const toggleOf = node => node.querySelector('[data-version-diff-toggle]');
+        const noneOf = node => node.querySelector('[data-version-diff-none]');
+        return {
+          rows: cells.length,
+          toggles: cells.map(node => !!toggleOf(node)),
+          toggleText: cells.map(node => (toggleOf(node) ? (toggleOf(node).textContent || '').trim() : '')),
+          nones: cells.map(node => (noneOf(node) ? String(noneOf(node).getAttribute('data-version-diff-none')) : '')),
+          noneText: cells.map(node => (noneOf(node) ? (noneOf(node).textContent || '').trim() : '')),
+        };
+      })()`);
+      add('v2/v3 行有「看改了什么」按钮；v1 没有按钮，而是 data-version-diff-none="first"（它没有上一版，不是「与上一版相同」）',
+        !!diffFacts && diffFacts.rows === 3
+          && diffFacts.toggles[0] === false && diffFacts.toggles[1] === true && diffFacts.toggles[2] === true
+          && diffFacts.toggleText[1] === '看改了什么'
+          && diffFacts.nones[0] === 'first' && diffFacts.nones[1] === '' && diffFacts.nones[2] === '',
+        diffFacts
+          ? 'rows=' + diffFacts.rows + ' · 按钮=' + diffFacts.toggles.join(',') + ' · none=' + diffFacts.nones.join(',')
+            + ' · v1 文案=' + diffFacts.noneText[0]
+          : '访谈行没有版本块');
+
+      const diffToggle = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-version="1"] [data-version-diff-toggle]');
+        if (!button) return { missing: 'v2 行没有 [data-version-diff-toggle]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const v2Diff = await waitFor(`(() => {
+        const box = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-version-diff="1"]');
+        if (!box) return null;
+        const lines = [...box.querySelectorAll('[data-diff-line]')];
+        const text = box.querySelector('.schedules-version-diff-text');
+        const style = getComputedStyle(box);
+        const toggle = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-version="1"] [data-version-diff-toggle]');
+        return {
+          lines: lines.length,
+          kinds: lines.map(node => String(node.getAttribute('data-diff-line'))),
+          signs: lines.map(node => ((node.querySelector('.schedules-version-diff-sign') || {}).textContent || '').trim()),
+          texts: lines.map(node => ((node.querySelector('.schedules-version-diff-text') || {}).textContent || '')),
+          family: style.fontFamily,
+          maxHeight: parseInt(style.maxHeight, 10) || 0,
+          overflowY: style.overflowY,
+          wrap: text ? getComputedStyle(text).overflowWrap : '',
+          expanded: toggle ? toggle.getAttribute('aria-expanded') : 'no-button',
+        };
+      })()`, 6000);
+      add('点 v2 的「看改了什么」→ [data-version-diff="1"] 出现，added 至少 1 条、前缀 +，文本就是演示里新加的「失败的用例单独列」',
+        !!diffToggle.ok && !!v2Diff && v2Diff.lines >= 1
+          && v2Diff.kinds.every(kind => kind === 'added')
+          && v2Diff.texts.some(text => text.includes('失败的用例单独列'))
+          && v2Diff.signs.every(sign => sign === '+')
+          && v2Diff.expanded === 'true',
+        v2Diff
+          ? 'lines=' + v2Diff.lines + ' · ' + v2Diff.kinds.join(',') + ' · 前缀=' + v2Diff.signs.join('')
+            + ' · ' + JSON.stringify(v2Diff.texts) + ' · aria-expanded=' + v2Diff.expanded
+          : '6 秒内没展开 · ' + (diffToggle.ok ? 'ok' : diffToggle.detail));
+      add('差异块等宽字体、超长行 overflow-wrap:anywhere、最多 200px 就自己滚',
+        !!v2Diff && /mono/i.test(v2Diff.family) && v2Diff.wrap === 'anywhere'
+          && v2Diff.maxHeight === 200 && v2Diff.overflowY === 'auto',
+        v2Diff
+          ? 'font=' + v2Diff.family + ' · wrap=' + v2Diff.wrap + ' · max-height=' + v2Diff.maxHeight + 'px · overflow-y=' + v2Diff.overflowY
+          : '没有展开态');
+
+      const diffToggleAgain = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-version="1"] [data-version-diff-toggle]');
+        if (!button) return { missing: 'v2 行没有 [data-version-diff-toggle]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      await waitFor(`(() => !document.querySelector('[data-schedule-row="sched_demo_interview"] [data-version-diff="1"]'))()`, 6000);
+      const v2Collapsed = await evaluate(cdp, `(() => {
+        const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-version="1"] [data-version-diff-toggle]');
+        return {
+          gone: !document.querySelector('[data-schedule-row="sched_demo_interview"] [data-version-diff="1"]'),
+          expanded: button ? button.getAttribute('aria-expanded') : 'no-button',
+        };
+      })()`);
+      add('再点一次收起：[data-version-diff="1"] 从 DOM 消失，按钮 aria-expanded 回到 false',
+        !!diffToggleAgain.ok && !!v2Collapsed && v2Collapsed.gone === true && v2Collapsed.expanded === 'false',
+        v2Collapsed ? 'gone=' + v2Collapsed.gone + ' · aria-expanded=' + v2Collapsed.expanded : '读不到');
+
+      const v3Toggle = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-version="2"] [data-version-diff-toggle]');
+        if (!button) return { missing: 'v3 行没有 [data-version-diff-toggle]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const v3Diff = await waitFor(`(() => {
+        const box = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-version-diff="2"]');
+        if (!box) return null;
+        const lines = [...box.querySelectorAll('[data-diff-line]')];
+        const truncated = box.querySelector('[data-version-diff-truncated]');
+        return {
+          kinds: lines.map(node => String(node.getAttribute('data-diff-line'))),
+          signs: lines.map(node => ((node.querySelector('.schedules-version-diff-sign') || {}).textContent || '').trim()),
+          texts: lines.map(node => ((node.querySelector('.schedules-version-diff-text') || {}).textContent || '')),
+          truncated: !!truncated,
+          truncatedText: truncated ? (truncated.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+        };
+      })()`, 6000);
+      add('v3 的差异同时有 added 与 removed：removed 是 v2 那行、added 是「失败的用例单独列，并给复现命令。」',
+        !!v3Toggle.ok && !!v3Diff
+          && v3Diff.kinds.includes('added') && v3Diff.kinds.includes('removed')
+          && v3Diff.texts.some(text => text.includes('每条一行，失败的用例单独列。'))
+          && v3Diff.texts.some(text => text.includes('并给复现命令'))
+          && v3Diff.signs.includes('+') && v3Diff.signs.includes('−'),
+        v3Diff
+          ? v3Diff.kinds.join(',') + ' · 前缀=' + v3Diff.signs.join('') + ' · ' + JSON.stringify(v3Diff.texts)
+          : '6 秒内没展开 · ' + (v3Toggle.ok ? 'ok' : v3Toggle.detail));
+      // 截断尾行是**条件断言**：演示里三版都不到 40 行，本来就不该有这一行；
+      // 真造一版「改了 40 行以上」的演示会把上面那条「版本块 3 行」顶掉，不值。
+      // 所以没有这一行也过，真有就必须说清楚是「只显示前 40 行变化」。
+      add('差异被截断时尾行说「只显示前 40 行变化」（演示三版都没到 40 行 ⇒ 条件断言，没有这行也算过）',
+        !v3Diff || v3Diff.truncated === false || v3Diff.truncatedText === '只显示前 40 行变化',
+        v3Diff ? (v3Diff.truncated ? 'truncated=「' + v3Diff.truncatedText + '」' : '未截断，没有尾行（演示三版都不到 40 行）') : '没有展开态');
+
+      // 展开态跟着「哪一批行」走：版本号是每行自己的下标，换了一批行（这里靠切档把另外两条收掉）
+      // 就得清空，否则下一条任务的同号版本会莫名其妙展开着。演示里只有访谈一条任务有版本块，
+      // 所以拿档位换整批行来验同一条清空逻辑（换任务走的是同一个 `visibleKey` effect）。
+      const diffSwitchOut = await clickFilter('[data-schedules-filter="failing"]');
+      const diffSwitched = await waitFor(`(() => {
+        if (document.querySelectorAll('[data-schedule-row]').length !== 1) return null;
+        return document.querySelectorAll('[data-version-diff]').length === 0;
+      })()`, 6000);
+      const diffSwitchBack = await clickFilter('[data-schedules-filter="all"]');
+      const diffAfterSwitch = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        if (!row || document.querySelectorAll('[data-schedule-row]').length !== 3) return null;
+        return {
+          versions: row.querySelectorAll('[data-schedule-version]').length,
+          diffs: row.querySelectorAll('[data-version-diff]').length,
+          expanded: [...row.querySelectorAll('[data-version-diff-toggle]')].map(node => node.getAttribute('aria-expanded')).join(','),
+        };
+      })()`, 6000);
+      add('切档换掉整批行再切回来：展开态已清空（[data-version-diff] 一个不剩、aria-expanded 全是 false）',
+        !!diffSwitchOut.ok && diffSwitched === true && !!diffSwitchBack.ok
+          && !!diffAfterSwitch && diffAfterSwitch.versions === 3
+          && diffAfterSwitch.diffs === 0 && diffAfterSwitch.expanded === 'false,false',
+        diffAfterSwitch
+          ? 'versions=' + diffAfterSwitch.versions + ' · diff 块=' + diffAfterSwitch.diffs + ' · aria-expanded=' + diffAfterSwitch.expanded
+          : '切回「全部」后没等到 3 行');
+
       // 点它：浮层里的 `pre` 必须是**这一版**的全文，不是 rescue.previousPrompts[0]（那永远是上一版）。
       const versionBackClick = await clickWithScript(cdp, `
         const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-version="0"] [data-schedule-version-back]');
@@ -12252,6 +12414,63 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           ? (narrowVersions.missing
             ?? ('h=' + narrowVersions.height + ' · w=' + narrowVersions.width + ' · inside=' + narrowVersions.inside))
           : '读不到版本块');
+      // ---------- 0.107.0：窄屏展开「看改了什么」也不能把页面顶宽 ----------
+      // 提示词里常有长 URL（diff 行按 anywhere 断行），390 宽下这块最容易漏——只认两条硬线：
+      // 一个像素都不横向溢出、按钮是手指点得中的 44px。
+      await dismiss();
+      const narrowDiffOpen = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-version="1"] [data-version-diff-toggle]');
+        if (!button) return { missing: 'v2 行没有 [data-version-diff-toggle]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const narrowDiff = await waitFor(`(() => {
+        const card = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const box = card && card.querySelector('[data-version-diff="1"]');
+        if (!box) return null;
+        const lines = [...box.querySelectorAll('[data-diff-line]')];
+        const toggle = card.querySelector('[data-schedule-version="1"] [data-version-diff-toggle]');
+        const rect = toggle ? toggle.getBoundingClientRect() : null;
+        return {
+          lines: lines.length,
+          scroll: box.scrollWidth, client: box.clientWidth,
+          lineScrolls: lines.map(node => node.scrollWidth),
+          lineClients: lines.map(node => node.clientWidth),
+          wraps: lines.map(node => {
+            const text = node.querySelector('.schedules-version-diff-text');
+            return text ? getComputedStyle(text).overflowWrap : '';
+          }),
+          height: rect ? Math.round(rect.height) : 0,
+          width: rect ? Math.round(rect.width) : 0,
+          right: Math.round(box.getBoundingClientRect().right),
+          cardRight: Math.round(card.getBoundingClientRect().right),
+          page: document.documentElement.scrollWidth, inner: window.innerWidth,
+        };
+      })()`, 6000);
+      add('窄屏：展开差异后不横向溢出（diff 块与每一行 scrollWidth <= clientWidth + 2，页面也不溢出）',
+        !!narrowDiffOpen.ok && !!narrowDiff && narrowDiff.lines >= 1
+          && narrowDiff.scroll <= narrowDiff.client + 2
+          && narrowDiff.lineClients.every(width => width > 10)
+          && narrowDiff.lineScrolls.every((width, index) => width <= narrowDiff.lineClients[index] + 2)
+          && narrowDiff.wraps.every(wrap => wrap === 'anywhere')
+          && narrowDiff.right <= narrowDiff.cardRight + 2
+          && narrowDiff.page <= narrowDiff.inner + 2,
+        narrowDiff
+          ? 'lines=' + narrowDiff.lines + ' · 块=' + narrowDiff.scroll + '/' + narrowDiff.client
+            + ' · 行=' + narrowDiff.lineScrolls.map((width, index) => width + '/' + narrowDiff.lineClients[index]).join(' ')
+            + ' · wrap=' + narrowDiff.wraps.join(',') + ' · right=' + narrowDiff.right + '/' + narrowDiff.cardRight
+            + ' · 页面=' + narrowDiff.page + '/' + narrowDiff.inner
+          : '6 秒内没展开 · ' + (narrowDiffOpen.ok ? 'ok' : narrowDiffOpen.detail));
+      add('窄屏：「看改了什么」按钮 ≥44px 高、撑满版本行宽度、命中自己',
+        !!narrowDiffOpen.ok && !!narrowDiff && narrowDiff.height >= 44
+          && (narrowDiffOpen.spot || {}).inside === true && narrowDiff.width >= 200,
+        narrowDiff
+          ? 'h=' + narrowDiff.height + ' · w=' + narrowDiff.width + ' · inside=' + (narrowDiffOpen.spot || {}).inside
+          : '读不到按钮尺寸');
       return checks;
     },
   },

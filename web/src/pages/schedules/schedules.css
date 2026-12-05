@@ -594,9 +594,9 @@
   display: grid; gap: 2px; margin-top: 2px;
   padding-top: 6px; border-top: 1px dotted var(--soft-line);
 }
-/* v号 | 预览（吃掉剩下的宽度）| 战绩 |（可选）回到这一版 */
+/* v号 | 预览（吃掉剩下的宽度）| 战绩 |（可选）看改了什么 / 与上一版相同 |（可选）回到这一版 */
 .schedules-version {
-  position: relative; display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto;
+  position: relative; display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto auto;
   align-items: center; gap: 8px; min-width: 0;
   padding: 3px 8px 3px 9px; border-radius: 7px;
 }
@@ -641,6 +641,64 @@
 .schedules-version-back:hover { border-color: color-mix(in srgb, var(--green) 68%, var(--line)); }
 .schedules-version-back:focus-visible { outline: 2px solid color-mix(in srgb, var(--green) 55%, transparent); outline-offset: 1px; }
 
+/* ------------------------------------------------------------
+   版本差异（0.107.0）：「看改了什么」展开后，一行一条 +/-。
+   差异由后端算好（`PromptVersion.diff`），这里只负责画和滚。
+   没有改动就**不给按钮**——点开一片空白比不给按钮更糟；
+   「没有上一版」和「与上一版相同」用两种小字分开说（`data-version-diff-none`），
+   合成一句就是把「最早那版」说成了「你什么都没改」。
+   ============================================================ */
+.schedules-version-diff-toggle {
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); color: var(--text); font-size: 11px; cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 120ms var(--ease), background-color 120ms var(--ease);
+}
+.schedules-version-diff-toggle:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.schedules-version-diff-toggle:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
+/* 展开时按钮自身也变样：知道「这块是点出来的」，才知道再点一次能收回去。 */
+.schedules-version-diff-toggle[aria-expanded="true"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+/* 「没有上一版可对比」/「与上一版相同」：和按钮同一格的一行小字。 */
+.schedules-version-same {
+  color: var(--dim); font-size: 11px; white-space: nowrap;
+}
+/* 差异块：整行跨列挂在版本行下面。最多 200px 就自己滚——一版改几十行也别把列表拉长。 */
+.schedules-versions .schedules-version-diff {
+  grid-column: 1 / -1;
+  display: grid; gap: 1px; margin: 3px 0 1px;
+  max-height: 200px; overflow: auto; overscroll-behavior: contain;
+  padding: 5px 8px; border: 1px solid var(--line); border-radius: 7px;
+  background: var(--field);
+  font-family: var(--mono); font-size: 11.5px; line-height: 1.55;
+}
+.schedules-version-diff-line {
+  display: grid; grid-template-columns: 10px minmax(0, 1fr); gap: 4px; min-width: 0;
+}
+.schedules-version-diff-sign { text-align: center; user-select: none; color: var(--dim); }
+.schedules-version-diff-line[data-diff-line="added"] .schedules-version-diff-sign {
+  color: color-mix(in srgb, var(--green) 78%, var(--text));
+}
+.schedules-version-diff-line[data-diff-line="removed"] .schedules-version-diff-sign {
+  color: color-mix(in srgb, var(--danger) 78%, var(--text));
+}
+/* 提示词里常有长 URL：一行必须在格子内断掉（`anywhere`），不能把卡片顶出横向滚动条。 */
+.schedules-version-diff-text {
+  min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.schedules-version-diff-line[data-diff-line="added"] .schedules-version-diff-text {
+  color: color-mix(in srgb, var(--green) 26%, var(--text));
+}
+.schedules-version-diff-line[data-diff-line="removed"] .schedules-version-diff-text {
+  color: color-mix(in srgb, var(--danger) 30%, var(--text));
+}
+.schedules-version-diff-truncated {
+  margin: 2px 0 0; color: var(--dim); font-size: 11px; line-height: 1.5;
+}
+
 @media (max-width: 720px) {
   /* 390 宽：一行放不下「v号 + 预览 + 战绩 + 按钮」，于是折成三排——
      预览单独一行照旧截断（不横向溢出），按钮垫底撑到 44px（拇指点得中）。 */
@@ -654,4 +712,12 @@
     grid-column: 1 / -1; width: 100%; min-height: 44px;
     justify-content: center; margin-top: 2px;
   }
+  /* 「看改了什么」同样垫底、同样 44px：这块屏上按钮是手指点的，不是鼠标点的。 */
+  .schedules-version-diff-toggle {
+    grid-column: 1 / -1; width: 100%; min-height: 44px;
+    justify-content: center; margin-top: 2px;
+  }
+  .schedules-version-same { grid-column: 2; white-space: normal; }
+  /* 展开后块更矮一点：390 宽一行本来就只能放十几个字，200px 已经能看三屏了。 */
+  .schedules-versions .schedules-version-diff { max-height: 160px; }
 }

@@ -2,7 +2,7 @@ import { ApiError } from './api';
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, RecoveryAttempt, RecoveryAttemptsPage, RecoveryTrend, PromptVersion, SchedulePrompt, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, RecoveryAttempt, RecoveryAttemptsPage, RecoveryTrend, PromptVersion, PromptDiffLine, SchedulePrompt, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -1521,7 +1521,9 @@ const scheduleSeeds = (): SessionSchedule[] => {
     },
     {
       id: 'sched_demo_interview', sessionId: 'research', name: '访谈摘要回灌',
-      prompt: '把最近一轮访谈记录里的阻力点提炼成三条主题。',
+      // 当前是 v3：v2 里那行「失败的用例单独列。」被改成下面这句（0.107.0 的演示差异里
+      // 因此有一条 removed + 一条 added）。按行写，别并成一行——行级 diff 只看整行。
+      prompt: '把最近一轮访谈记录里的阻力点提炼成三条主题。\n失败的用例单独列，并给复现命令。',
       // 系统按停：`enabled` 是 false，但排期没停——`resumeSchedule` **不改** `next_run_at`
       // （和后端同一口径），所以这里仍留着一个未来的 `nextRunAt`：恢复后它按原节奏被领走。
       // 演示数据不把它造成「已经过期」，是假库的取舍：过期行会永远排在列表最前，
@@ -1676,9 +1678,9 @@ const interviewRuns = (): RecoveryRunSeed[] => [
 /**
  * 每行「更早的几版提示词」，按换掉的时间**倒序**（`[0]` 就是上一版）。
  *
- * 演示库只给访谈摘要铺两版：一版是「加上收敛条件」之前的原文，一版是更早的长版本。
- * 两版都**不等于**当前 `prompt`——后端同样会把和当前一样的那条滤掉（回退到和现在一样的
- * 版本是空操作，弹一个「确认回退」的浮层只会让人以为坏了）。晨间摘要只留一版，
+ * 演示库只给访谈摘要铺两版（更早的长版本 + 「每条一行」那版），加上当前 `prompt`
+ * 正好三版；两版都**不等于**当前 `prompt`——后端同样会把和当前一样的那条滤掉（回退到
+ * 和现在一样的版本是空操作，弹一个「确认回退」的浮层只会让人以为坏了）。晨间摘要只留一版，
  * 用来验「回退只取 `[0]`」与「没有 `[0]` 就走 toast」两条分支里的第一条。
  *
  * 写路径也会往里记：`patchSessionSchedule` 改提示词时把**旧的那一版**插到队首，
@@ -1686,14 +1688,18 @@ const interviewRuns = (): RecoveryRunSeed[] => [
  * 和真后端同一套语义（演示模式刷新即回种子，这份历史也只活在当前页面）。
  */
 const promptHistory: Record<string, SchedulePrompt[]> = {
+  // 两版已换掉的提示词，由新到旧 ⇒ 版本链是 v1 → v2 → 当前的 v3。
+  // 三版刻意写成「一次只动一点」，好让「看改了什么」真有东西可看：
+  //   v1 只有一句；v2 补一行「失败的用例单独列」（一条 added）；
+  //   v3 把那行改成「失败的用例单独列，并给复现命令。」（一条 removed + 一条 added）。
+  // 提示词是按行写的，演示数据也按行写——行内改字会让「改成哪几句」读不出来。
   sched_demo_interview: [
     {
-      prompt: '把最近一轮访谈记录里的阻力点提炼成三条主题，每条一行。',
+      prompt: '把最近一轮访谈记录里的阻力点提炼成三条主题。\n每条一行，失败的用例单独列。',
       replacedAt: new Date(Date.now() - 26 * 3_600_000).toISOString(),
     },
     {
-      prompt: '把最近一轮访谈记录里的阻力点提炼成三条主题，并在最后补一句「下一步先做哪一条」。'
-        + '访谈原文很长，可以先只读最近 30 分钟的部分；如果信息不够就直接说不够，不要编。',
+      prompt: '把最近一轮访谈记录里的阻力点提炼成三条主题。',
       replacedAt: new Date(Date.now() - 3 * 86_400_000).toISOString(),
     },
   ],
@@ -1715,6 +1721,53 @@ const previewOf = (prompt: string) => {
 };
 
 /**
+ * 一版差异最多给多少行（0.107.0）。和后端同一个口径：超过就只给前 40 行、
+ * 把 `diffTruncated` 置真，让界面说「只显示前 40 行变化」而不是假装改得少。
+ */
+const DIFF_LINE_LIMIT = 40;
+
+/**
+ * 两版提示词的**行级**差异（0.107.0）。
+ *
+ * 真算，不硬编码：先用最长公共子序列（LCS）把两版的行对齐，再从左上往右下走一遍，
+ * 对不上的那一步看「丢 a 的这行 / 丢 b 的这行」哪边还能留下更长的公共子序列，
+ * 相等时先记 `removed`（读起来是「先去掉旧句、再补新句」）。走完把剩下的一侧收尾。
+ *
+ * 只做行级不做字符级：提示词是按行写的，行内改一个字整行进出反而更难读；
+ * 也给不出「改了哪几句」这个粒度。演示这边必须和后端同口径，否则页面上看到的
+ * 「改了什么」在真后端接上之后会变样。
+ */
+const diffLinesOf = (before: string, after: string): { diff: PromptDiffLine[]; truncated: boolean } => {
+  const a = before.split('\n');
+  const b = after.split('\n');
+  // 比较用 trim_end 后的行（和真后端同一口径）：编辑器自动去掉行尾空格不算改稿，
+  // 但 diff 里给出的 `text` 是**原行**——差异忽略尾随空格，回退不忽略。
+  const aKeys = a.map(line => line.trimEnd());
+  const bKeys = b.map(line => line.trimEnd());
+  const n = a.length;
+  const m = b.length;
+  // dp[i][j] = a[i..] 与 b[j..] 的 LCS 长度，从右下往左上填。
+  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      dp[i][j] = aKeys[i] === bKeys[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const lines: PromptDiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (aKeys[i] === bKeys[j]) { i += 1; j += 1; continue; }  // 一样的行不算改动，直接跳过
+    // 同分处优先走「删」：一段被重写时，红色行永远排在绿色行上面，读起来是「先拿走旧的、再放进新的」。
+    if (dp[i + 1][j] >= dp[i][j + 1]) { lines.push({ kind: 'removed', text: a[i] }); i += 1; }
+    else { lines.push({ kind: 'added', text: b[j] }); j += 1; }
+  }
+  while (i < n) { lines.push({ kind: 'removed', text: a[i] }); i += 1; }
+  while (j < m) { lines.push({ kind: 'added', text: b[j] }); j += 1; }
+  return { diff: lines.slice(0, DIFF_LINE_LIMIT), truncated: lines.length > DIFF_LINE_LIMIT };
+};
+
+/**
  * 一个任务**用过的全部提示词版本**，由旧到新，最后一版就是当前 `prompt`。
  *
  * 只有一份真相：`promptHistory`（已换掉的那几版，倒序）+ 当前 `prompt`。0.106.0 的
@@ -1724,6 +1777,10 @@ const previewOf = (prompt: string) => {
  * 访谈摘要正好三版：v1 是最早那版长提示词、v2 是「每条一行」那版、v3 是当前这版；
  * 三次恢复各用一版（`promptIndex` 0/1/2），版本块的战绩因此是一胜一平一负。
  * `since` 用「上一版被换掉的时间」倒推，第一版没有更早的记录 ⇒ `null`。
+ *
+ * 0.107.0 起每版还带 `diff`/`diffTruncated`：拿它和它**前一版**的全文现算（见 `diffLinesOf`），
+ * 不是手写的。所以往 `promptHistory` 里加一版、或者改一句种子提示词，页面上「改了什么」
+ * 自己就跟着变——这正是要验的那条链路。
  */
 const promptVersionsOf = (id: string): PromptVersion[] => {
   const schedule = requireSchedule(id);
@@ -1740,17 +1797,24 @@ const promptVersionsOf = (id: string): PromptVersion[] => {
       replacedAt: null,
     },
   ];
-  return rows.map((row, index) => ({
-    index,
-    preview: previewOf(row.prompt),
-    prompt: row.prompt,
-    since: row.since,
-    replacedAt: row.replacedAt,
-    attempts: 0,
-    better: 0,
-    same: 0,
-    worse: 0,
-  }));
+  return rows.map((row, index) => {
+    // 最早那一版没有「上一版」：空数组 + diffTruncated=false。界面靠 `index === 0`
+    // 把它和「与上一版相同」分开说——这两件事在数据上都是空 diff，在话上完全不是。
+    const compared = index === 0 ? { diff: [] as PromptDiffLine[], truncated: false } : diffLinesOf(rows[index - 1].prompt, row.prompt);
+    return {
+      index,
+      preview: previewOf(row.prompt),
+      prompt: row.prompt,
+      since: row.since,
+      replacedAt: row.replacedAt,
+      attempts: 0,
+      better: 0,
+      same: 0,
+      worse: 0,
+      diff: compared.diff,
+      diffTruncated: compared.truncated,
+    };
+  });
 };
 
 /**

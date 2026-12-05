@@ -2062,6 +2062,19 @@ export interface RecoveryAttempt {
  * `preview` 是服务端截好的一行预览（界面不再自己切，中英文混排切出来两边不一样）；
  * `prompt` 是全文，只给「回到这一版」那一次回退用。
  */
+/**
+ * 两版提示词之间的一行差异（0.107.0）。
+ *
+ * 由服务端算好：`added` = 这一版新加的行，`removed` = 上一版还有、这一版没了的行。
+ * 前端不自己拿两版全文做 diff——两边切行口径不一致时，用户会在页面上看到一段
+ * 和别处对不上的「改动」，而且长提示词在浏览器里算会把列表卡住。
+ */
+export interface PromptDiffLine {
+  kind: 'added' | 'removed';
+  /** 原始行内容（已按行切好，不含行尾换行符）。前端只负责画和滚，不再截断。 */
+  text: string;
+}
+
 export interface PromptVersion {
   index: number;
   preview: string;
@@ -2074,6 +2087,21 @@ export interface PromptVersion {
   better: number;
   same: number;
   worse: number;
+  /**
+   * 这一版相对**上一版**的行级改动（0.107.0）。
+   *
+   * 空数组有两种来源，界面必须分得清：最早那一版没有「上一版」（`index === 0`），
+   * 以及这一版和上一版的文字一模一样（多半是「回退到某一版」写回去的）。
+   * 前者说「没有上一版可对比」，后者说「与上一版相同」——把前者说成后者是撒谎。
+   */
+  diff: PromptDiffLine[];
+  /**
+   * `diff` 被服务端截断过（只给前 40 行变化）。
+   *
+   * 一版重写整段提示词时行数可能上百，全给会把这个列表撑成一篇文档；
+   * 截断后界面要在尾行说清楚「只显示前 40 行变化」，不能让人以为就改了这些。
+   */
+  diffTruncated: boolean;
 }
 
 /**
