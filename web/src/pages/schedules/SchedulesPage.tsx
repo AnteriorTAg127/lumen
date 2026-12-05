@@ -17,12 +17,17 @@
  * 最近 5 轮，并给一份**可编辑**的提示词草稿。「用这份提示词恢复」是两次既有调用拼起来的
  * （`PATCH …/{id}` 改提示词 + `POST …/{id}/resume` 恢复），不是新端点：第一步失败就停，
  * 第二步失败则保住第一步的结果并**留住草稿**——丢掉草稿等于让人重写一遍。
+ *
+ * 0.105.0：「恢复过几次、每次结果如何」单独成一条行内时间线（`GET …/{id}/attempts`）。
+ * 圆点由旧到新、最多 8 个，`title` 写清「跟恢复前几轮比」；趋势说在变差时右侧给
+ * 「回退上一版提示词」——`rescue.previousPrompts[0]` 是上一版，确认后仍然是两次既有调用
+ * （`PATCH` 写回旧提示词 + `POST …/resume` 恢复），任一步失败就停在原地并说清卡在哪一步。
  */
 import { CalendarClock, ChevronRight, CircleAlert, CirclePause, History, LifeBuoy, Play, Plus, Power, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../../lib/api';
-import type { NewSessionSchedule, ScheduleRescue, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleStopReason, Session, SessionSchedule } from '../../lib/types';
+import type { NewSessionSchedule, RecoveryAttempt, RecoveryAttemptsPage, ScheduleRescue, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleStopReason, Session, SessionSchedule } from '../../lib/types';
 import './schedules.css';
 
 /**
@@ -78,6 +83,12 @@ const PENDING_MS = 8000;
 /** 运行历史一屏 10 条：再多也没人看，只会把一行撑成一页。 */
 const RUNS_LIMIT = 10;
 
+/** 恢复结论一页 10 条：`trend` 的计数是全量，这里只截圆点要画的那几条。 */
+const ATTEMPTS_LIMIT = 10;
+
+/** 行内时间线最多 8 个圆点：再多就把「最近几次在怎么变」压成一条噪音。 */
+const ATTEMPT_DOTS_MAX = 8;
+
 /** 结局的界面文案。三种结局各自有话说：成功 / 空产出（跑完了但没东西）/ 失败。 */
 const RUN_LABEL: Record<ScheduleRunOutcome, string> = { ok: '成功', empty: '空产出', failed: '失败' };
 
@@ -111,6 +122,31 @@ const VERDICT_LABEL: Record<ScheduleRunVerdict, string> = {
   same: '还是一样',
   worse: '更差了',
 };
+
+/**
+ * 时间线的取点口径：**由旧到新**排好，只留最近 8 个，更早的那些交给末尾一个「…」。
+ *
+ * 排序在客户端做，是因为 `attempts.items` 与 `runs` 同一口径（`ranAt` 倒序，最新在前）：
+ * 后端给事实的顺序，界面负责「从左到右由旧到新」这个读法。
+ */
+function attemptDots(items: RecoveryAttempt[]) {
+  const ordered = [...items].sort((left, right) => left.ranAt.localeCompare(right.ranAt));
+  return { shown: ordered.slice(-ATTEMPT_DOTS_MAX), hidden: Math.max(ordered.length - ATTEMPT_DOTS_MAX, 0) };
+}
+
+/**
+ * 一个圆点的 `title`：「12-05 09:12 · 更好了 · 和恢复前 5 轮比（0 轮正常）」。
+ *
+ * 与运行历史里那个 verdict chip 的 `title` 措辞**有意不同**：那边是「恢复后这一轮」的
+ * 一段话，这里是同一件事压成一行（时间 → 结论 → 依据），鼠标扫过也就看完了。
+ * `baselineRuns === 0` 时说「没有可比的基线」，不写「和恢复前 0 轮比」。
+ */
+function attemptTitle(attempt: RecoveryAttempt) {
+  const compare = attempt.baselineRuns > 0
+    ? `和恢复前 ${attempt.baselineRuns} 轮比${attempt.baselineOk >= 0 ? `（${attempt.baselineOk} 轮正常）` : ''}`
+    : '没有可比的基线';
+  return `${formatRunTime(attempt.ranAt)} · ${VERDICT_LABEL[attempt.verdict]} · ${compare}`;
+}
 
 /**
  * 恢复后第一次运行的对比结论；其余行一律 `null`（不渲染任何东西）。
@@ -157,6 +193,20 @@ function formatRunTime(value: string) {
  * `count` 是**总数**、`items` 只是这一页，两者不等时列表尾巴要自己说差多少。
  */
 type RunsState = { count?: number; items?: ScheduleRun[]; loading?: boolean; error?: string };
+
+/**
+ * 一行的恢复结论。**没有 `error` 字段**：拉不到就当作「这条任务没有恢复记录」，
+ * 整块时间线不出现——它是行上的补充说明，不值得为它挂一条红字把列表弄乱。
+ * 真有服务端问题，旁边的运行历史与救急浮层会把错误说出来。
+ */
+type AttemptsState = { page?: RecoveryAttemptsPage };
+
+/**
+ * 「回退上一版」浮层的本地态。只在拿到 `previousPrompts[0]` 之后才存在，
+ * 所以没有 `loading`：取不到就走 toast（`没有更早的提示词可回退`），不弹一个空对话框。
+ * `prompt` 是**旧提示词的全文**，`pre` 里原样显示（最多 240px 高可滚）。
+ */
+type RollbackState = { id: string; name: string; prompt: string; busy?: boolean; error?: string };
 
 /**
  * 筛选档位。`failing` 的口径与后端体检一致：`lastError` 非空**且** `enabled`——
@@ -228,9 +278,33 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   /** 运行历史的展开态与数据（收起时数据跟着卸载，见 `toggleRuns`）。 */
   const [openRuns, setOpenRuns] = useState<Record<string, true>>({});
   const [runHistory, setRunHistory] = useState<Record<string, RunsState>>({});
+  /** 每行的恢复结论（时间线）：随列表一起拉，按 id 存，拉不到就是没有。 */
+  const [attempts, setAttempts] = useState<Record<string, AttemptsState>>({});
+  /** 「回退上一版提示词」浮层：`null` 就是关着（关掉后连旧提示词一起丢）。 */
+  const [rollback, setRollback] = useState<RollbackState | null>(null);
+  const rollbackDialog = useRef<HTMLDivElement | null>(null);
   const timers = useRef<number[]>([]);
 
   const notify = useCallback((text: string) => { onNotice?.(text); }, [onNotice]);
+
+  /**
+   * 把所有行的恢复结论一次性拉回来。
+   *
+   * 为什么不按行懒加载（像运行历史那样）：时间线是**行首的结论**，要一眼看见「这条恢复过
+   * 几次、在变差」才有意义；点开才去取，等于把最重要的判断藏进一次点击里。所以它跟列表
+   * 一起并发拉，`allSettled` 保证一条失败不影响别的行。
+   *
+   * 失败静默：没有时间线比挂一条红字更符合「补充说明」的身份（见 `AttemptsState`）。
+   */
+  const loadAttempts = useCallback(async (rows: SessionSchedule[]) => {
+    if (!rows.length) { setAttempts({}); return; }
+    const settled = await Promise.allSettled(rows.map(row => api.scheduleAttempts(row.id, ATTEMPTS_LIMIT)));
+    const next: Record<string, AttemptsState> = {};
+    settled.forEach((result, index) => {
+      if (result.status === 'fulfilled') next[rows[index].id] = { page: result.value };
+    });
+    setAttempts(next);
+  }, []);
 
   const toggleResult = useCallback((id: string) => {
     setOpenResults(current => {
@@ -282,6 +356,8 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   useEffect(() => {
     let alive = true;
     setLoading(true);
+    // 时间线是列表的派生事实：换一批行就先清掉旧的，免得刷新后还挂着上一批的圆点。
+    setAttempts({});
     Promise.allSettled([api.sessions(), api.sessionSchedules()]).then(([sessionResult, scheduleResult]) => {
       if (!alive) return;
       if (sessionResult.status === 'fulfilled') {
@@ -290,15 +366,18 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
         setSessionId(current => current || rows[0]?.id || '');
       } else setSessions([]);
       if (scheduleResult.status === 'fulfilled') {
-        setItems(sortSchedules(scheduleResult.value.items));
+        const rows = sortSchedules(scheduleResult.value.items);
+        setItems(rows);
         setLoadError('');
+        // 时间线跟着列表一起拉（并发、互不影响），失败静默见 `loadAttempts`。
+        if (alive) void loadAttempts(rows);
       } else {
         // 会话表读不到不算致命（下拉会空着并提示），但任务列表读不到必须让人看见。
         setLoadError(errorText(scheduleResult.reason));
       }
     }).finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [reloadKey]);
+  }, [reloadKey, loadAttempts]);
 
   const titleOf = useMemo(() => {
     const map = new Map(sessions.map(session => [session.id, session.title || session.id]));
@@ -522,6 +601,82 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
     return () => document.removeEventListener('keydown', onKey);
   }, [rescueOpen, closeRescue]);
 
+  /* ------------------------------------------------- 回退上一版提示词 */
+  /**
+   * 点「回退上一版提示词」：**先取再确认**。
+   *
+   * `rescue.previousPrompts` 只有这一刻才需要，平时不占内存；它同时也是「有没有更早的版本」
+   * 的唯一事实来源——空数组就走 toast 并停下，不弹一个空浮层（让人对着一片空白点「确认」最糟）。
+   * `previousPrompts[0]` 是上一版：后端按换掉的时间倒序给，并已滤掉与当前相同的那条。
+   */
+  const openRollback = async (item: SessionSchedule) => {
+    if (busy[item.id]) return;
+    try {
+      const data = await api.scheduleRescue(item.id);
+      const previous = (data.previousPrompts ?? [])[0];
+      if (!previous) { notify('没有更早的提示词可回退'); return; }
+      setRollback({ id: item.id, name: item.name, prompt: previous.prompt });
+    } catch (cause) {
+      notify(`读取上一版提示词失败：${errorText(cause)}`);
+    }
+  };
+
+  /**
+   * 确认回退：`PATCH` 写回旧提示词 → `POST …/resume` 恢复 → 刷新列表。
+   *
+   * 两步分开、失败就停（与救急浮层的「用这份提示词恢复」同一套路数）：
+   * - 第一步失败 = 提示词没改成，这一行完全没动，错误留在浮层里，改天再点；
+   * - 第二步失败 = 提示词已经回退，**必须说清**（否则人会以为白回退了），
+   *   并给出下一步：「再点一次「恢复运行」即可」——不用重来一遍回退。
+   * 成功后刷新列表：下一轮 tick 会写新的 verdict，时间线要跟着服务端走。
+   */
+  const confirmRollback = async () => {
+    if (!rollback || rollback.busy) return;
+    const { id, name, prompt } = rollback;
+    setRollback(current => (current ? { ...current, busy: true, error: '' } : current));
+    try {
+      await api.patchSessionSchedule(id, { prompt });
+    } catch (cause) {
+      setRollback(current => (current
+        ? { ...current, busy: false, error: `提示词没改成，这一行没有动：${errorText(cause)}` }
+        : current));
+      return;
+    }
+    try {
+      await api.resumeSchedule(id);
+    } catch (cause) {
+      setRollback(current => (current ? {
+        ...current,
+        busy: false,
+        error: `提示词已回退，但恢复失败：${errorText(cause)}。再点一次「恢复运行」即可。`,
+      } : current));
+      return;
+    }
+    setRollback(null);
+    notify(`已回退到上一版提示词并恢复「${name}」：下一轮会给出新的对比`);
+    setReloadKey(key => key + 1);
+  };
+
+  /**
+   * 浮层打开时把焦点送进去；Esc 关掉。与救急浮层同一套（挂在 `document` 上而不是对话框上：
+   * 焦点可能停在按钮里，气泡到 body 之前不能被别的处理器先吃掉）。
+   */
+  const rollbackOpen = rollback !== null;
+  useEffect(() => {
+    if (!rollbackOpen) return;
+    rollbackDialog.current?.focus();
+  }, [rollbackOpen]);
+  useEffect(() => {
+    if (!rollbackOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.stopPropagation();
+      setRollback(null);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [rollbackOpen]);
+
   const remove = async (item: SessionSchedule) => {
     // 二次确认就用浏览器自带的：这一页没有自己的弹窗系统，为此造一个不值。
     if (!window.confirm(`删除定时任务「${item.name}」？删除后这个会话不会再被它叫醒。`)) return;
@@ -665,6 +820,14 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
             const runRows = history?.items ?? [];
             // count 是总数、items 只是最近一页：差出来的那些必须写出来，不能悄悄吞掉。
             const olderRuns = runsTotal === undefined ? 0 : Math.max(runsTotal - runRows.length, 0);
+            // 恢复时间线：只有 `trend.attempts >= 2` 才画——恢复过一次谈不上趋势，
+            // 圆点只有一个、建议也只是复述那一次，属于噪声。拉不到（失败静默）同样不画。
+            const attemptPage = attempts[item.id]?.page;
+            const trend = attemptPage?.trend;
+            const timeline = trend && trend.attempts >= 2 ? attemptDots(attemptPage.items) : null;
+            // 「回退上一版」只在**后端说在变差**时给：regressing 有票，或建议原文里明说了「回退」。
+            // 判断依据放在后端（`advice` 是它给的结论），前端不另造一套「算不算变差」的标准。
+            const canRollback = !!trend && (trend.regressing > 0 || (trend.advice ?? '').includes('回退'));
             return <li
               className="schedules-row"
               key={item.id}
@@ -812,6 +975,49 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
               {resumeError[item.id] && <p className="schedules-resume-error" data-schedule-resume-error="" role="alert">
                 恢复失败：{resumeError[item.id]}
               </p>}
+              {/* 恢复后的结果：由旧到新一排圆点（最多 8 个，更多在末尾用一个「…」交代），
+                  外加后端给的那一句建议——**原样显示**，前端不再拼一句（两处口径会漂）。
+                  整块跨列，和原因块/展开区同一套排版。 */}
+              {trend && timeline && <div
+                className="schedules-attempts"
+                data-schedule-attempts=""
+                data-schedule-attempts-count={trend.attempts}
+                data-attempts-regressing={trend.regressing}
+              >
+                <div className="schedules-attempts-main">
+                  <span className="schedules-attempts-head">恢复后的结果</span>
+                  <ol className="schedules-attempts-dots" aria-label={`「${item.name}」恢复后的结果（由旧到新）`}>
+                    {timeline.shown.map(attempt => <li key={attempt.ranAt}>
+                      <i
+                        className="schedules-attempt-dot"
+                        data-attempt-verdict={attempt.verdict}
+                        data-attempt-at={attempt.ranAt}
+                        title={attemptTitle(attempt)}
+                        role="img"
+                        aria-label={attemptTitle(attempt)}
+                      />
+                    </li>)}
+                    {/* 超过 8 个只画最近 8 个：更早的那些压成一个「…」，别把一行撑成两行。 */}
+                    {timeline.hidden > 0 && <li className="schedules-attempts-gap" aria-hidden="true" title={`还有 ${timeline.hidden} 次更早的恢复没有画出来`}>…</li>}
+                  </ol>
+                  <span className="schedules-attempts-fill" />
+                  {canRollback && <button
+                    type="button"
+                    className="schedules-rollback"
+                    data-schedule-rollback=""
+                    onClick={() => void openRollback(item)}
+                    title="把提示词换回上一版，然后恢复运行"
+                  >
+                    <RotateCcw size={12} aria-hidden="true"/>
+                    回退上一版提示词
+                  </button>}
+                </div>
+                {trend.advice.trim() && <p
+                  className="schedules-advice"
+                  data-schedule-advice=""
+                  data-advice-tone={trend.regressing > 0 ? 'bad' : 'warn'}
+                >{trend.advice}</p>}
+              </div>}
               {/* 展开区整块跨列；收起时这里什么都不渲染（不是 display:none，那会留着数据）。 */}
               {runsOpen && <div
                 className="schedules-runs"
@@ -1017,6 +1223,60 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
             className="button secondary"
             data-rescue-cancel=""
             onClick={() => closeRescue()}
+          >取消</button>
+        </footer>
+      </div>
+    </div>, document.body)}
+
+    {/* 「回退上一版」浮层：只做**一件事**——把旧提示词全文摆出来让人确认。
+        没有「只改不恢复」的第二个按钮：这一版先要的是「回到能跑的状态」，
+        少了哪一步都容易把人留在半路（要单改，救急浮层里已经有那条路）。 */}
+    {rollback && createPortal(<div className="schedules-rescue-overlay schedules-rollback-overlay">
+      <div
+        className="schedules-rescue schedules-rollback-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="schedule-rollback-title"
+        data-schedule-rollback-dialog=""
+        tabIndex={-1}
+        ref={rollbackDialog}
+      >
+        <header className="schedules-rescue-head">
+          <h2 id="schedule-rollback-title">回退上一版提示词：{rollback.name}</h2>
+          <button
+            type="button"
+            className="schedules-rescue-close"
+            data-schedule-rollback-close=""
+            aria-label="关闭回退浮层"
+            onClick={() => setRollback(null)}
+          ><X size={15} aria-hidden="true"/></button>
+        </header>
+
+        <div className="schedules-rescue-body">
+          <p className="schedules-rescue-detail">
+            这是更早的那一版提示词（全文）。确认后先把它写回这条任务，再恢复运行——两步分开，
+            哪一步卡住都会说清楚。
+          </p>
+          {/* 全文原样给，不截断、不折叠：确认前必须能读完；`pre` 最多 240px 高，超出就滚。 */}
+          <pre className="schedules-rollback-prompt" data-schedule-rollback-prompt="">{rollback.prompt}</pre>
+          {rollback.error && <p className="schedules-rescue-error is-action" data-schedule-rollback-error="" role="alert">
+            {rollback.error}
+          </p>}
+        </div>
+
+        <footer className="schedules-rescue-actions">
+          <button
+            type="button"
+            className="button primary"
+            data-schedule-rollback-confirm=""
+            disabled={rollback.busy}
+            onClick={() => void confirmRollback()}
+          ><RotateCcw size={13} aria-hidden="true"/> {rollback.busy ? '正在回退…' : '回退并恢复运行'}</button>
+          <button
+            type="button"
+            className="button secondary"
+            data-schedule-rollback-cancel=""
+            onClick={() => setRollback(null)}
           >取消</button>
         </footer>
       </div>

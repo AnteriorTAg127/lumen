@@ -501,3 +501,75 @@
   .schedules-rescue-actions { flex-direction: column; align-items: stretch; gap: 7px; padding: 10px 12px 12px; }
   .schedules-rescue-actions .button { width: 100%; min-height: 44px; justify-content: center; }
 }
+
+/* ============================================================
+   恢复后的结果（0.105.0）：一行圆点 + 一句建议 + 一颗回退按钮
+   ------------------------------------------------------------
+   整块跨列（和原因块、展开区同一套）：它说的是**这行任务的历史**，
+   而不是某一列里的一个字段。至少要两次恢复才画（见 SchedulesPage）。
+   ============================================================ */
+.schedules-attempts {
+  grid-column: 1 / -1;
+  display: grid; gap: 5px;
+  margin-top: 8px; padding-top: 8px;
+  border-top: 1px dashed var(--soft-line);
+}
+/* 标题 + 圆点 + 建议 + 回退：一颗按钮贴右侧，圆点永远不换行（换行会让「由旧到新」读不出来）。 */
+.schedules-attempts-main { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 9px; min-width: 0; }
+.schedules-attempts-head {
+  color: var(--dim); font-size: 11px; letter-spacing: .04em; white-space: nowrap;
+}
+.schedules-attempts-dots {
+  display: flex; align-items: center; flex-wrap: nowrap; gap: 5px;
+  margin: 0; padding: 0; list-style: none; min-width: 0;
+}
+.schedules-attempts-dots li { display: flex; align-items: center; }
+.schedules-attempt-dot {
+  display: block; width: 9px; height: 9px; border-radius: 50%;
+  background: var(--dim); box-shadow: 0 0 0 1px color-mix(in srgb, var(--line) 80%, transparent);
+}
+/* 三色与运行历史里的 verdict chip 对齐：变好=绿、一样=灰、更差=红。 */
+.schedules-attempt-dot[data-attempt-verdict="better"] { background: var(--green); }
+.schedules-attempt-dot[data-attempt-verdict="same"] { background: var(--muted); }
+.schedules-attempt-dot[data-attempt-verdict="worse"] { background: var(--danger); }
+.schedules-attempts-gap { color: var(--dim); font-size: 11px; line-height: 1; }
+.schedules-attempts-fill { flex: 1 1 auto; min-width: 0; }
+/* 建议：后端给的原话，一行放下就一行，放不下换行——不加省略号，结论不能被截半个。 */
+.schedules-advice {
+  margin: 0; font-size: 11.5px; line-height: 1.55; color: var(--warn, #d08a3a); overflow-wrap: anywhere;
+}
+.schedules-advice[data-advice-tone="bad"] { color: var(--danger); }
+.schedules-rollback {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border: 1px solid color-mix(in srgb, var(--warn, #d08a3a) 40%, var(--line));
+  border-radius: 999px; background: color-mix(in srgb, var(--warn, #d08a3a) 8%, var(--surface));
+  color: var(--text); font-size: 11.5px; cursor: pointer; white-space: nowrap;
+  transition: border-color 120ms var(--ease), background-color 120ms var(--ease);
+}
+.schedules-rollback:hover { border-color: color-mix(in srgb, var(--warn, #d08a3a) 65%, var(--line)); }
+.schedules-rollback:focus-visible { outline: 2px solid color-mix(in srgb, var(--warn, #d08a3a) 55%, transparent); outline-offset: 1px; }
+.schedules-rollback:disabled { opacity: .55; cursor: not-allowed; }
+
+/* ------------------------------------------------------------
+   回退浮层：复用救急浮层的外壳，只把正文换成一段 `pre`
+   ------------------------------------------------------------ */
+.schedules-rollback-dialog { width: min(560px, 100%); }
+.schedules-rollback-prompt {
+  /* 旧提示词全文：最多 240px 高就滚，别让浮层长到把「确认」顶出屏幕。 */
+  margin: 0; padding: 9px 11px; max-height: 240px; overflow: auto;
+  border: 1px solid var(--line); border-radius: 9px; background: var(--field);
+  color: var(--text); font-family: var(--mono); font-size: 12px; line-height: 1.6;
+  white-space: pre-wrap; overflow-wrap: anywhere; overscroll-behavior: contain;
+}
+.schedules-rollback-dialog .schedules-rescue-body { display: grid; gap: 10px; }
+.schedules-rollback-dialog .schedules-rescue-detail { margin: 0; }
+
+@media (max-width: 720px) {
+  /* 圆点一行不换行也不溢出（最多 8 个 × 14px 在 390px 上绰绰有余），
+     回退按钮退到下一行并撑到 44px：拇指点得中比挤在一行重要。 */
+  .schedules-attempts-main { gap: 4px 7px; }
+  .schedules-attempts-dots { flex-wrap: nowrap; overflow: hidden; }
+  .schedules-attempts-fill { display: none; }
+  .schedules-rollback { min-height: 44px; padding: 0 12px; justify-content: center; }
+  .schedules-rollback-prompt { max-height: 200px; }
+}

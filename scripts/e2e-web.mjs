@@ -10518,13 +10518,24 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
       const runsToggle = `(() => {
         const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
         const toggle = row && row.querySelector('[data-schedule-runs-toggle]');
-        if (toggle && !row.querySelector('[data-schedule-run]')) toggle.click();
+        // 面板里的行才是「记录」：操作列的「执行/重试」按钮也带 data-schedule-run=""，
+        // 用它做「有没有展开」的判断会永远为真，面板就永远打不开。
+        if (toggle && !row.querySelector('li[data-schedule-run]')) toggle.click();
         return true;
       })()`;
       const runsCount = `(() => {
         const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
-        const count = row ? row.querySelectorAll('[data-schedule-run]').length : 0;
-        return count > 0 ? count : null;
+        if (!row) return null;
+        const toggle = row.querySelector('[data-schedule-runs-toggle]');
+        const badge = row.querySelector('[data-schedule-runs-count]');
+        // 只数面板里的 li：「data-schedule-run」这个属性名同时挂在操作列的「执行/重试」按钮上，
+        // 不带 li 前缀会把按钮也当成一条记录（0.105.0 之前访谈行只有一条记录，恰好凑成了 1，没露）。
+        const items = row.querySelectorAll('li[data-schedule-run]').length;
+        // 按钮上的条数和面板里真的渲染出来的行数必须自己先对上，再拿去做交叉断言：
+        // 0.105.0 起访谈行有两条记录，只读面板会在「刚展开、还在渲染」的那一帧读到 0。
+        const count = badge ? Number((badge.textContent || '').trim()) : Number.NaN;
+        if (!Number.isFinite(count) || count <= 0) return null;
+        return items === count ? count : null;
       })()`;
       await evaluate(cdp, runsToggle);
       const historyCount = (await waitFor(runsCount, 6000)) || 0;
@@ -11341,8 +11352,10 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           tone: shape ? String(shape.getAttribute('data-run-shape') || '') : '',
         };
       })()`, 6000);
+      // 0.105.0 起访谈行有**两次**恢复后记录（一次 worse 一次 worse），这里断言的是最新那一条，
+      // 所以条数是 2 而不是 1。
       add('访谈那条演示里看得到 max_steps：「8 步 · 撞到步数上限」且 title 指向调高步数上限',
-        !!interviewMax && interviewMax.items === 1
+        !!interviewMax && interviewMax.items === 2
           && interviewMax.text.includes('撞到步数上限')
           && interviewMax.shape === '8 步 · 撞到步数上限'
           && interviewMax.tone === 'max_steps' && interviewMax.title.length > 0,
@@ -11363,10 +11376,10 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           ? betterBadge.tone + ' · ' + betterBadge.text + ' · title=' + JSON.stringify(betterBadge.title)
           : '第一条 ok 行没有 verdict chip');
       const worseBadge = interviewVerdicts ? interviewVerdicts.verdicts[0] : null;
-      add('另一个任务（访谈摘要）的恢复后第一轮是「更差了」chip：data-run-verdict="worse"，title 带「3 轮 / 2 轮正常」',
+      add('另一个任务（访谈摘要）的恢复后第一轮是「更差了」chip：data-run-verdict="worse"，title 带「5 轮 / 0 轮正常」',
         !!worseBadge && worseBadge.tone === 'worse' && worseBadge.text === '更差了'
           && worseBadge.first === true
-          && worseBadge.title.includes('3') && worseBadge.title.includes('2'),
+          && worseBadge.title.includes('5') && worseBadge.title.includes('0'),
         worseBadge
           ? worseBadge.tone + ' · ' + worseBadge.text + ' · title=' + JSON.stringify(worseBadge.title)
           : '访谈行没有 verdict chip');
@@ -11456,6 +11469,137 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           ? 'DOM 干净'
           : '仍有 ' + (await evaluate(cdp, '(() => document.querySelectorAll(\'[data-schedule-runs]\').length)()')) + ' 块展开区'
             + ' · digest=' + (closeDigest.ok ? 'ok' : closeDigest.detail) + ' · weekly=' + (closeWeekly.ok ? 'ok' : closeWeekly.detail));
+
+      // ---------- 0.105.0：恢复过几次、每次结果如何（运行历史之外的第三条事实） ----------
+      // 访谈行演示里有两次「恢复后」的记录（都是 worse），所以时间线要露出来；
+      // 晨间摘要只有一次恢复，凑不出趋势，整块不该出现。
+      const timeline = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const box = row && row.querySelector('[data-schedule-attempts]');
+        if (!box) return null;
+        const dots = [...box.querySelectorAll('i[data-attempt-verdict]')];
+        const advice = box.querySelector('[data-schedule-advice]');
+        const rollback = box.querySelector('[data-schedule-rollback]');
+        const style = getComputedStyle(box);
+        return {
+          count: Number(box.getAttribute('data-schedule-attempts-count')),
+          regressing: Number(box.getAttribute('data-attempts-regressing')),
+          dots: dots.length,
+          verdicts: dots.map(node => String(node.getAttribute('data-attempt-verdict') || '')),
+          titles: dots.map(node => String(node.getAttribute('title') || '')),
+          sizes: dots.map(node => {
+            const rect = node.getBoundingClientRect();
+            return Math.round(rect.width) + 'x' + Math.round(rect.height);
+          }),
+          advice: advice ? (advice.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          adviceTone: advice ? String(advice.getAttribute('data-advice-tone') || '') : '',
+          rollback: rollback ? (rollback.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          column: style.gridColumnStart + '/' + style.gridColumnEnd,
+          wrap: style.gridColumnStart === '1' ? getComputedStyle(box.querySelector('ol')).flexWrap : '',
+        };
+      })()`, 8000);
+      add('访谈行有 [data-schedule-attempts]：两次恢复 ⇒ 至少两个圆点（data-attempt-verdict）',
+        !!timeline && timeline.count === 2 && timeline.dots >= 2,
+        timeline ? 'count=' + timeline.count + ' · dots=' + timeline.dots + ' · ' + timeline.verdicts.join(',') : '8 秒内没出现时间线');
+      add('圆点由旧到新排列：最后一个（最新）是 data-attempt-verdict="worse"，title 写「和恢复前 5 轮比（0 轮正常）」',
+        !!timeline && timeline.verdicts.length >= 2
+          && timeline.verdicts[timeline.verdicts.length - 1] === 'worse'
+          && /\d{2}-\d{2} \d{2}:\d{2} · 更差了 · 和恢复前 5 轮比（0 轮正常）/.test(timeline.titles[timeline.titles.length - 1] || ''),
+        timeline ? JSON.stringify(timeline.titles) : '没有圆点');
+      add('建议是后端原话：含「更差」，并且按 regressing 用红色（data-advice-tone="bad"）',
+        !!timeline && timeline.advice.includes('更差') && timeline.adviceTone === 'bad' && timeline.regressing === 2,
+        timeline ? 'tone=' + timeline.adviceTone + ' · regressing=' + timeline.regressing + ' · ' + timeline.advice.slice(0, 48) : '没有建议');
+      add('时间线整块跨列（grid-column 1/-1）、圆点一行不换行，且给了「回退上一版提示词」按钮',
+        !!timeline && timeline.column === '1/-1' && timeline.wrap === 'nowrap'
+          && timeline.dots >= 2 && timeline.rollback.includes('回退上一版提示词'),
+        timeline ? 'column=' + timeline.column + ' · wrap=' + timeline.wrap + ' · button=' + JSON.stringify(timeline.rollback) : '读不到');
+      const noTimeline = await evaluate(cdp, `(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_digest"]');
+        return {
+          digest: !!(row && row.querySelector('[data-schedule-attempts]')),
+          total: document.querySelectorAll('[data-schedule-attempts]').length,
+        };
+      })()`);
+      add('晨间摘要只有一次恢复 ⇒ 没有 [data-schedule-attempts]（整页只有访谈那一条时间线）',
+        !!noTimeline && noTimeline.digest === false && noTimeline.total === 1,
+        noTimeline ? 'digest=' + noTimeline.digest + ' · total=' + noTimeline.total : '读不到');
+
+      // 回退：取 rescue.previousPrompts[0] → 确认浮层 → PATCH + resume。
+      const openRollback = async () => clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-rollback]');
+        if (!button) return { missing: '访谈行没有回退按钮' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const rollbackClick = await openRollback();
+      const rollbackDialog = await waitFor(`(() => {
+        const box = document.querySelector('[data-schedule-rollback-dialog]');
+        if (!box) return null;
+        const pre = box.querySelector('pre');
+        const confirm = box.querySelector('[data-schedule-rollback-confirm]');
+        const cancel = box.querySelector('[data-schedule-rollback-cancel]');
+        return {
+          role: String(box.getAttribute('role') || ''),
+          prompt: pre ? (pre.textContent || '') : '',
+          maxHeight: pre ? getComputedStyle(pre).maxHeight : '',
+          confirm: confirm ? (confirm.textContent || '').replace(/\\s+/g, ' ').trim() : '',
+          cancel: !!cancel,
+        };
+      })()`, 6000);
+      add('点「回退上一版提示词」：浮层出现（role=dialog），pre 里是旧提示词全文（非空、≤240px 可滚）',
+        !!rollbackClick.ok && !!rollbackDialog && rollbackDialog.role === 'dialog'
+          && rollbackDialog.prompt.length > 10 && rollbackDialog.maxHeight === '240px'
+          && rollbackDialog.confirm.includes('回退并恢复运行') && rollbackDialog.cancel === true,
+        rollbackDialog
+          ? 'role=' + rollbackDialog.role + ' · prompt=' + rollbackDialog.prompt.length + ' 字 · maxHeight=' + rollbackDialog.maxHeight
+          : '6 秒内没弹出浮层 · ' + (rollbackClick.ok ? 'ok' : rollbackClick.detail));
+
+      // 取消先试一次：浮层不能「关不干净」（留着半开的遮罩会把后面的点击全挡住）。
+      const cancelClick = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-rollback-cancel]');
+        if (!button) return { missing: '浮层没有取消按钮' };
+        button.scrollIntoView({ block: 'center' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const cancelled = await waitFor(`(() => document.querySelector('[data-schedule-rollback-dialog]') === null)()`, 4000);
+      add('取消真的关掉浮层（DOM 里查不到 [data-schedule-rollback-dialog]）',
+        !!cancelClick.ok && !!cancelled,
+        cancelClick.ok ? (cancelled ? '已关闭' : '4 秒内没关') : cancelClick.detail);
+
+      // 再来一次：这次点确认。演示模式下 mock 在内存里，刷新页面会回种子——
+      // 所以只断言「浮层关闭 + toast 出现」，**不断言刷新后的持久态**（那是后端集成时才成立的事）。
+      const reopenRollback = await openRollback();
+      const rollbackReopened = await waitFor(`(() => !!document.querySelector('[data-schedule-rollback-confirm]'))()`, 6000);
+      const confirmClick = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-rollback-confirm]');
+        if (!button) return { missing: '浮层没有确认按钮' };
+        button.scrollIntoView({ block: 'center' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const rolledBack = await waitFor(`(() => {
+        if (document.querySelector('[data-schedule-rollback-dialog]')) return null;
+        const toast = document.querySelector('.toast');
+        const text = toast ? (toast.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+        return text.includes('已回退') ? { text } : null;
+      })()`, 8000);
+      add('确认「回退并恢复运行」：浮层关闭 + toast 含「已回退」'
+        + '（演示模式的 mock 在内存里、刷新会回种子，所以这里不断言刷新后的 enabled 持久态）',
+        !!reopenRollback.ok && !!rollbackReopened && !!confirmClick.ok && !!rolledBack,
+        rolledBack ? rolledBack.text.slice(0, 90)
+          : '8 秒内没等到 toast · reopen=' + (reopenRollback.ok ? 'ok' : reopenRollback.detail)
+            + ' · dialog=' + (rollbackReopened ? 'ok' : '没出现') + ' · confirm=' + (confirmClick.ok ? 'ok' : confirmClick.detail));
 
       // 空态：把剩下三条种子也删掉（mock 全在页面内存里，删完即空）。
       for (const id of ['sched_demo_interview', 'sched_demo_digest', 'sched_demo_weekly']) {
@@ -11898,6 +12042,59 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           ? 'scroll=' + narrowRuns.scroll + '/' + narrowRuns.inner + ' · 元信息=' + narrowRuns.shapes.map(shape => shape ? shape.text : 'x').join(' / ')
             + ' · maxRight=' + Math.max(...narrowRuns.shapes.filter(Boolean).map(shape => shape.right))
           : '读不到元信息几何');
+
+      // 恢复时间线（0.105.0）在 390 宽下也得成立：圆点一行放下、不越过卡片右边界，
+      // 「回退上一版提示词」按钮是手指能点准的尺寸（≥44px）。这里只量不点——点了会弹确认浮层，
+      // 桌面那组已经把「确认 / 取消 / toast」跑过一遍，窄屏只验它够大、且没被别的元素盖住。
+      await dismiss();
+      const narrowTimeline = await evaluate(cdp, `(() => {
+        const card = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const box = card && card.querySelector('[data-schedule-attempts]');
+        if (!card || !box) return null;
+        const dots = [...box.querySelectorAll('[data-attempt-verdict]')];
+        const list = box.querySelector('ol');
+        const button = box.querySelector('[data-schedule-rollback]');
+        if (!button) return { missing: '时间线里没有回退按钮', dots: dots.length };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        const cardRect = card.getBoundingClientRect();
+        const advice = box.querySelector('[data-schedule-advice]');
+        return {
+          dots: dots.length,
+          last: String(dots[dots.length - 1].getAttribute('data-attempt-verdict') || ''),
+          wrap: list ? getComputedStyle(list).flexWrap : '',
+          cardRight: Math.round(cardRect.right),
+          dotRights: dots.map(node => Math.round(node.getBoundingClientRect().right)),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          inside: !!hit && (hit === button || button.contains(hit)),
+          advice: advice ? (advice.textContent || '').trim() : '',
+          scroll: document.documentElement.scrollWidth,
+          inner: window.innerWidth,
+        };
+      })()`);
+      add('窄屏：访谈卡有恢复时间线（圆点 ≥2、最后一个是 worse、建议含「更差」），圆点不换行也不越过卡片右边界',
+        !!narrowTimeline && narrowTimeline.dots >= 2 && narrowTimeline.last === 'worse'
+          && narrowTimeline.wrap === 'nowrap'
+          && narrowTimeline.dotRights.every(right => right <= narrowTimeline.cardRight + 2)
+          && narrowTimeline.advice.includes('更差')
+          && narrowTimeline.scroll <= narrowTimeline.inner + 2,
+        narrowTimeline
+          ? 'dots=' + narrowTimeline.dots + ' · last=' + narrowTimeline.last + ' · wrap=' + narrowTimeline.wrap
+            + ' · ' + narrowTimeline.advice.slice(0, 30)
+          : '访谈卡没有时间线');
+      const narrowDigestTimeline = await evaluate(cdp,
+        `(() => !document.querySelector('[data-schedule-row="sched_demo_digest"] [data-schedule-attempts]'))()`);
+      add('窄屏：「回退上一版提示词」≥44px 且命中自己；摘要卡（只有一次恢复）仍然没有时间线',
+        !!narrowTimeline && narrowTimeline.height >= 44 && narrowTimeline.inside === true
+          && narrowDigestTimeline === true,
+        narrowTimeline
+          ? 'h=' + narrowTimeline.height + ' · w=' + narrowTimeline.width + ' · inside=' + narrowTimeline.inside
+            + ' · 摘要时间线=' + !narrowDigestTimeline
+          : '没有回退按钮');
       return checks;
     },
   },

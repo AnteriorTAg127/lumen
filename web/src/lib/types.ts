@@ -2024,6 +2024,67 @@ export interface ScheduleRunsPage {
 }
 
 /**
+ * 一次「恢复之后」的对比结论（`GET /api/session-schedules/{id}/attempts` 的一行）。
+ *
+ * 与 `ScheduleRun` 的区别是「只留回答这个问题的那几个字段」：这一页要画的是
+ * 「恢复过几次、每次结果如何」，所以形状是**结论**而不是整轮记录——
+ * `outcome` / `steps` / `stopReason` 只是给 `title` 补上下文（那一轮到底跑成了什么样），
+ * 界面不拿它们做第二套判断。
+ *
+ * `baselineRuns` / `baselineOk` 是服务端算好的基线：前端**不自己算**（它看不到恢复前的历史），
+ * 只负责显示。`baselineRuns === 0` 表示没有可比基线，界面上就不写「和恢复前 N 轮比」。
+ */
+export interface RecoveryAttempt {
+  ranAt: IsoUtc;
+  verdict: ScheduleRunVerdict;
+  baselineRuns: number;
+  baselineOk: number;
+  stopReason: string | null;
+  steps: number;
+  outcome: string;
+}
+
+/**
+ * 恢复的趋势（同一次 `attempts` 响应里的 `trend`）。
+ *
+ * 四个计数是**全量**而不是这一页的：`limit` 只截明细（`items`），
+ * 说「恢复过 5 次、其中 4 次更差」时不能只数最近 10 条。
+ * `advice` 是后端给的一句话结论，界面**原样显示**——不要在前端再拼一句，
+ * 两处口径迟早会漂。`latest` 是最近一次，没有历史时是 `null`。
+ */
+export interface RecoveryTrend {
+  attempts: number;
+  improving: number;
+  regressing: number;
+  stuck: number;
+  latest: RecoveryAttempt | null;
+  advice: string;
+}
+
+/**
+ * `GET /api/session-schedules/{id}/attempts` 的响应。
+ *
+ * `items` 按 `ranAt` 倒序（最新在前，与 `runs` 同一口径）；时间线要「由旧到新」，
+ * 由界面自己翻转——后端只管一件事：给出事实的顺序。
+ */
+export interface RecoveryAttemptsPage {
+  items: RecoveryAttempt[];
+  trend: RecoveryTrend;
+}
+
+/**
+ * 一版曾经的提示词（`rescue.previousPrompts` 的一项）。
+ *
+ * 只在「回退上一版」这条路上用：`replacedAt` 是它被换掉的时间，界面用它说
+ * 「这是 12-03 那版」。最多 5 条、**不含当前提示词**——回退到一个和现在一样的版本
+ * 是空操作，后端已经把这种条目滤掉了。
+ */
+export interface SchedulePrompt {
+  prompt: string;
+  replacedAt: IsoUtc;
+}
+
+/**
  * 救急里的一条运行记录。
  *
  * 与 `ScheduleRun` 同一形状，差别只有两处，都是为了「只读一屏就说清发生了什么」：
@@ -2076,4 +2137,11 @@ export interface ScheduleRescue {
   draftPrompt: string;
   /** 原提示词里已经有「收敛条件：」，所以草稿没有再加——界面要说出来，别让人以为漏了。 */
   alreadyHasClause: boolean;
+  /**
+   * 更早的几版提示词（最多 5 条，按换掉的时间倒序，**不含当前提示词**）。
+   *
+   * 只有「回退上一版」用得到：`previousPrompts[0]` 就是上一版。缺省 / 空数组表示
+   * 「没有更早的提示词可回退」——这时界面给一句 toast，不弹一个空对话框。
+   */
+  previousPrompts?: SchedulePrompt[];
 }

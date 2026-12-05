@@ -17,6 +17,7 @@ import type { PluginBundle, PluginImportReport,
   SkillIndexStats, SkillListResult, SkillSaveInput, SkillSaveResult, SkillSearchResult, SkillToggleResult,
   SkillUsageOptions, SkillUsageSummary,
   SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRunsPage, ScheduleRescue,
+  RecoveryAttemptsPage,
   StatsReport, ToolCallInput,
   ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
 } from './types';
@@ -916,6 +917,21 @@ export const api = {
   scheduleRuns: (id: string, limit = 20) => via(
     () => get<ScheduleRunsPage>(`/session-schedules/${segment(id)}/runs${query({ limit })}`),
     () => mock.scheduleRunsMock(id, limit),
+  ),
+  /**
+   * 每次「恢复之后」的对比结论与趋势（`trend`）：回答「恢复过几次、每次结果如何」。
+   *
+   * 与 `scheduleRuns` 分两个端点，因为它们是两个问题：`runs` 是「跑成什么样」全量历史，
+   * `attempts` 只挑恢复后的那几轮、并且带着服务端算好的基线与趋势（improving/regressing/stuck）。
+   * 基线在前端算不出来——它要看恢复前的几轮，界面手上没有那份数据。
+   *
+   * `limit` 只截 `items`（1–200，默认 10）：`trend` 的计数始终是全量，
+   * 所以「恢复过 5 次、4 次更差」不会因为只看最近 10 条而说小了。
+   * 任务不存在是 404（`ApiError.status === 404`），不是空趋势：空趋势的意思是「恢复过 0 次」。
+   */
+  scheduleAttempts: (id: string, limit = 10) => via(
+    () => get<RecoveryAttemptsPage>(`/session-schedules/${segment(id)}/attempts${query({ limit })}`),
+    () => mock.scheduleAttemptsMock(id, limit),
   ),
   /**
    * 「为什么被暂停」的救急包：最近几轮 + 停因分布 + 可以试的办法 + 一份改好的提示词草稿。

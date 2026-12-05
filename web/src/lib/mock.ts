@@ -2,7 +2,7 @@ import { ApiError } from './api';
 import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
 import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
 import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
-import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
+import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, RecoveryAttempt, RecoveryAttemptsPage, RecoveryTrend, SchedulePrompt, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
 
 /** 版本差：只比 major/minor/patch 三段数字，够用来判「在不在通道里」。 */
 const driftOf = (installed: string, available: string): 'patch' | 'minor' | 'major' | null => {
@@ -1621,26 +1621,66 @@ const digestRuns = (): ScheduleRun[] => [
 ];
 
 /**
- * 访谈摘要回灌的 1 轮历史：**撞到步数上限**（8 步，没产出）。
+ * 访谈摘要回灌的 2 轮历史：**两次恢复后都没变好**（8 步 / 6 步，都撞到步数上限、都没产出）。
  *
  * 六种停因里 `max_steps` 最需要解释——它不是失败，但必须有人去调 `max_turn_steps`
  * 或改提示词。只把它留在类型里、演示里看不到，等于没做这个功能。
  *
- * 这一条同时是那行「已自动暂停」的证据：原因块里的「最近一次停在撞到步数上限」
- * 指的就是这里唯一的 8 步 `max_steps`（种子只有 1 条历史，所以对得上）。
+ * 最新那一条同时是那行「已自动暂停」的证据：原因块里的「最近一次停在撞到步数上限」
+ * 指的就是这里的 8 步 `max_steps`。
  *
- * 它也是**另一个任务上的 `verdict: 'worse'`**：这个任务上一次被恢复过，恢复前 3 轮里 2 轮正常，
- * 恢复后第一轮就撞到步数上限 ⇒ 更差了（之后又攒够失败轮次被系统按停——就是现在这个状态）。
- * 和晨间摘要那条 `better` 分处两个任务，界面上两种 verdict 能分开断言。
+ * 两条都带 `verdict: 'worse'`：这个任务被恢复过两次，恢复前都是 5 轮基线
+ *（第一次 0 轮正常、第二次 1 轮正常），恢复后还是撞上限 ⇒ 一次比一次更差。
+ * 行内「恢复后的结果」时间线正是靠这两条才够门槛（`trend.attempts >= 2`）露出来，
+ * 趋势是 regressing、建议里带「回退」，于是「回退上一版提示词」按钮在演示里可见。
+ * 和晨间摘要那条唯一一次 `better`（不够门槛、不出时间线）分处两个任务，两种形态都能断言。
  */
 const interviewRuns = (): ScheduleRun[] => [
-  demoRun('run_demo_interview_1', 30, 'empty', 8, 'max_steps', {
+  demoRun('run_demo_interview_2', 30, 'empty', 8, 'max_steps', {
     scheduleId: 'sched_demo_interview',
     verdict: 'worse',
-    baselineRuns: 3,
-    baselineOk: 2,
+    baselineRuns: 5,
+    baselineOk: 0,
+  }),
+  demoRun('run_demo_interview_1', 95, 'empty', 6, 'max_steps', {
+    scheduleId: 'sched_demo_interview',
+    verdict: 'worse',
+    baselineRuns: 5,
+    baselineOk: 1,
   }),
 ];
+
+/**
+ * 每行「更早的几版提示词」，按换掉的时间**倒序**（`[0]` 就是上一版）。
+ *
+ * 演示库只给访谈摘要铺两版：一版是「加上收敛条件」之前的原文，一版是更早的长版本。
+ * 两版都**不等于**当前 `prompt`——后端同样会把和当前一样的那条滤掉（回退到和现在一样的
+ * 版本是空操作，弹一个「确认回退」的浮层只会让人以为坏了）。晨间摘要只留一版，
+ * 用来验「回退只取 `[0]`」与「没有 `[0]` 就走 toast」两条分支里的第一条。
+ *
+ * 写路径也会往里记：`patchSessionSchedule` 改提示词时把**旧的那一版**插到队首，
+ * 所以「回退 → 再打开救急」看到的 `previousPrompts[0]` 就是刚被换掉的那一版，
+ * 和真后端同一套语义（演示模式刷新即回种子，这份历史也只活在当前页面）。
+ */
+const promptHistory: Record<string, SchedulePrompt[]> = {
+  sched_demo_interview: [
+    {
+      prompt: '把最近一轮访谈记录里的阻力点提炼成三条主题，每条一行。',
+      replacedAt: new Date(Date.now() - 26 * 3_600_000).toISOString(),
+    },
+    {
+      prompt: '把最近一轮访谈记录里的阻力点提炼成三条主题，并在最后补一句「下一步先做哪一条」。'
+        + '访谈原文很长，可以先只读最近 30 分钟的部分；如果信息不够就直接说不够，不要编。',
+      replacedAt: new Date(Date.now() - 3 * 86_400_000).toISOString(),
+    },
+  ],
+  sched_demo_digest: [
+    {
+      prompt: '用三句话总结工作台里最近的进展。',
+      replacedAt: new Date(Date.now() - 5 * 86_400_000).toISOString(),
+    },
+  ],
+};
 
 /**
  * `GET /api/session-schedules/{id}/runs` 的演示版。
@@ -1657,6 +1697,62 @@ const scheduleRunsMock = (id: string, limit = 20): ScheduleRunsPage => {
   const all = id === 'sched_demo_digest' ? digestRuns() : id === 'sched_demo_interview' ? interviewRuns() : [];
   const size = Math.min(Math.max(Math.trunc(limit) || 20, 1), 200);
   return clone({ count: all.length, items: all.slice(0, size) });
+};
+
+/**
+ * 建议那一句话：**只给「在变差」的情况**，其余一律空串。
+ *
+ * 这是后端的口径在演示里的替身：趋势没坏到需要回退时，界面上不该多出一句
+ * 「一切正常」的噪音——`advice` 空着就整块不渲染（时间线只剩圆点）。
+ * 所以晨间摘要那条只有 1 次 `better`，`advice` 是 ''，界面上就看不到建议段落。
+ */
+const scheduleAdvice = (trend: Omit<RecoveryTrend, 'advice'>): string => {
+  if (trend.regressing > 0) {
+    return `恢复过 ${trend.attempts} 次，其中 ${trend.regressing} 次更差：提示词这条线没修好。`
+      + '先回退上一版提示词，下一轮会给出新的对比；还不行就只改一小处，别一次换掉整段。';
+  }
+  if (trend.stuck >= 2) return `恢复过 ${trend.attempts} 次，结果都一样：把提示词里的收敛条件再收窄一点。`;
+  return '';
+};
+
+/**
+ * `GET /api/session-schedules/{id}/attempts` 的演示版。
+ *
+ * **按执行记录里带 `verdict` 的那几行现算**，不另存一份：演示库只认「恢复后第一次运行」
+ * 才有 verdict 这一条事实（见 `ScheduleRun.verdict` 的注释），这里就不再造第三份真相——
+ * 换一行种子，时间线跟着换。
+ *
+ * 三处与题目（以及真后端）对齐：
+ * - `attempts` 计入**全量**，`items` 只截 `limit`（1–200，默认 10）：界面靠前者决定
+ *   「恢复过几次」，靠后者画圆点；
+ * - `latest` 是最近一次（`items[0]`，与 `runs` 同一倒序），没有恢复记录时是 `null`；
+ * - `advice` 原样给后端那句话（这里给演示版的替身，见 `scheduleAdvice`），
+ *   界面**不再拼第二句**——两处口径一定会漂。
+ */
+const scheduleAttemptsMock = (id: string, limit = 10): RecoveryAttemptsPage => {
+  requireSchedule(id);
+  const all = id === 'sched_demo_digest' ? digestRuns() : id === 'sched_demo_interview' ? interviewRuns() : [];
+  const attempts: RecoveryAttempt[] = all
+    .filter(run => run.verdict === 'better' || run.verdict === 'same' || run.verdict === 'worse')
+    .map(run => ({
+      ranAt: run.ranAt,
+      verdict: run.verdict as ScheduleRunVerdict,
+      // 旧数据可能缺基线：缺就当 0（界面据此不写「和恢复前 N 轮比」），不编一个数字。
+      baselineRuns: run.baselineRuns ?? 0,
+      baselineOk: run.baselineOk ?? 0,
+      stopReason: run.stopReason ?? null,
+      steps: run.steps,
+      outcome: run.outcome,
+    }));
+  const size = Math.min(Math.max(Math.trunc(limit) || 10, 1), 200);
+  const trend: Omit<RecoveryTrend, 'advice'> = {
+    attempts: attempts.length,
+    improving: attempts.filter(attempt => attempt.verdict === 'better').length,
+    regressing: attempts.filter(attempt => attempt.verdict === 'worse').length,
+    stuck: attempts.filter(attempt => attempt.verdict === 'same').length,
+    latest: attempts[0] ?? null,
+  };
+  return clone({ items: attempts.slice(0, size), trend: { ...trend, advice: scheduleAdvice(trend) } });
 };
 
 /** 与后端 store 同一套校验（`SCHEDULE_*` 常量），演示模式报错文案也照抄。 */
@@ -1778,11 +1874,17 @@ const rescueStopReasons = (runs: ScheduleRun[]) => {
  * 与后端对齐的三点：任务不存在抛 `ApiError(404)`；未暂停也正常返回（headline 换一句）；
  * `runs` 只给最近 5 轮（`ranAt` 倒序），每轮补一个 `summary`（只有最新那轮拿得到，
  * 因为演示库只存了 `lastSummary`）。
+ *
+ * 0.105.0 起多带 `previousPrompts`：**再滤掉和当前提示词重复的那一条**（回退到和现在
+ * 一样的版本是空操作），最多 5 条、按换掉的时间倒序——`[0]` 就是「上一版」。
  */
 const scheduleRescueMock = (id: string): ScheduleRescue => {
   const schedule = requireSchedule(id);
   const pausedReason = (schedule.pausedReason ?? '').trim();
   const paused = pausedReason.length > 0;
+  const previousPrompts = (promptHistory[id] ?? [])
+    .filter(entry => entry.prompt.trim() !== schedule.prompt.trim())
+    .slice(0, 5);
   const all = id === 'sched_demo_digest' ? digestRuns() : id === 'sched_demo_interview' ? interviewRuns() : [];
   const latest = all.slice(0, 5);
   const runs: ScheduleRescueRun[] = latest.map((run, index) => ({
@@ -1816,6 +1918,7 @@ const scheduleRescueMock = (id: string): ScheduleRescue => {
       suggestions: [],
       draftPrompt: prompt,
       alreadyHasClause,
+      previousPrompts,
     } satisfies ScheduleRescue);
   }
 
@@ -1845,6 +1948,7 @@ const scheduleRescueMock = (id: string): ScheduleRescue => {
     // 已经带了就不重复追加：提示词里两行「收敛条件」只会互相打脸。
     draftPrompt: alreadyHasClause ? prompt : `${prompt}\n\n${clause}`,
     alreadyHasClause,
+    previousPrompts,
   } satisfies ScheduleRescue);
 };
 
@@ -2941,6 +3045,11 @@ export const mock = {
       nextRunAt: shift ? new Date(Date.now() + everySecs * 1000).toISOString() : current.nextRunAt,
       updatedAt: now,
     };
+    // 改提示词 = 把旧的那一版记进历史（队首就是「上一版」），回退按钮才拿得到它。
+    // 新提示词和旧的完全一样时不记：空操作不该在历史里多出一条。
+    if (next.prompt !== current.prompt) {
+      promptHistory[id] = [{ prompt: current.prompt, replacedAt: now }, ...(promptHistory[id] ?? [])].slice(0, 5);
+    }
     sessionSchedules.splice(sessionSchedules.indexOf(current), 1, next);
     return clone(next);
   },
@@ -2980,6 +3089,8 @@ export const mock = {
     sessionSchedules.splice(sessionSchedules.indexOf(current), 1, schedule);
     return clone({ due: true, schedule });
   },
+  /** 恢复后的对比结论与趋势：按执行记录里带 verdict 的那几行现算（任务不存在照旧 404）。 */
+  scheduleAttemptsMock,
   /** 运行历史：只有晨间摘要那 6 轮，其余任务空数组（任务不存在照旧 404）。 */
   scheduleRunsMock,
   /** 救急包：按这一行自己的暂停原因与运行历史现算（任务不存在照旧 404）。 */
