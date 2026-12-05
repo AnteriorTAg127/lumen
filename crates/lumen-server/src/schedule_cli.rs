@@ -333,6 +333,13 @@ fn insights_text(report: &ScheduleInsights) -> String {
         }
         out.push_str("  提高 max_turn_steps（页面透视卡上可直接提到下一档）\n");
     }
+    if let Some(capacity) = &report.capacity {
+        out.push_str(&format!(
+            "\n{}：{}\n",
+            capacity_head(capacity),
+            capacity_body(capacity)
+        ));
+    }
     if !report.advice.is_empty() {
         out.push_str("\n结论：\n");
         for line in &report.advice {
@@ -340,6 +347,34 @@ fn insights_text(report: &ScheduleInsights) -> String {
         }
     }
     out
+}
+
+/// 回访的头：把「什么时候从几改成几」说清楚。
+///
+/// 时间只取 `MM-DD HH:mm`（UTC）：命令行里读一行字的人关心的是
+/// 「是不是我上次调的那次」，不是秒；完整时间戳留给 `--json`。
+fn capacity_head(capacity: &lumen_store::CapacityFollowup) -> String {
+    let from = capacity
+        .from_value
+        .map(|value| format!("{value} 步"))
+        .unwrap_or_else(|| "未知".into());
+    format!(
+        "上次把步数上限从 {from} 改成 {} 步（{} UTC）之后的回访",
+        capacity.to_value,
+        capacity.changed_at.format("%m-%d %H:%M")
+    )
+}
+
+/// 回访的体：三态说清楚「有没有用」，`no-effect` 直接给出下一步该看什么。
+fn capacity_body(capacity: &lumen_store::CapacityFollowup) -> String {
+    match capacity.verdict.as_str() {
+        "pending" => "还没跑过，等这几条任务下一轮再说".into(),
+        "worked" => format!("没再撞过上限（{} 轮）", capacity.runs),
+        _ => format!(
+            "仍然撞了 {} 次（共 {} 轮）：问题多半不在步数，去看这几条任务的工具调用为什么没收敛",
+            capacity.still_max_steps, capacity.runs
+        ),
+    }
 }
 
 /// 一条「该动手」的任务：名字 + 轮数 + 非零的结局段 + 状态。
@@ -698,6 +733,7 @@ mod tests {
             tasks: 0,
             by_stop_reason: Vec::new(),
             targets: Vec::new(),
+            capacity: None,
             advice: Vec::new(),
         };
         let text = insights_text(&report);
@@ -714,6 +750,28 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("结论："), "{text}");
+    }
+
+    #[test]
+    fn capacity_line_says_whether_the_raise_helped() {
+        let mut capacity = lumen_store::CapacityFollowup {
+            changed_at: "2026-12-05T11:42:32Z".parse().expect("固定时间戳"),
+            field: "maxTurnSteps".into(),
+            from_value: Some(8),
+            to_value: 12,
+            runs: 3,
+            still_max_steps: 1,
+            verdict: lumen_store::CAPACITY_VERDICT_NO_EFFECT.into(),
+        };
+        assert!(capacity_body(&capacity).contains("仍然撞了 1 次"));
+        assert!(capacity_body(&capacity).contains("工具调用"));
+        capacity.verdict = lumen_store::CAPACITY_VERDICT_WORKED.into();
+        assert!(capacity_body(&capacity).contains("没再撞过上限（3 轮）"));
+        capacity.verdict = lumen_store::CAPACITY_VERDICT_PENDING.into();
+        assert!(capacity_body(&capacity).contains("还没跑过"));
+        let head = capacity_head(&capacity);
+        assert!(head.contains("8 步"), "{head}");
+        assert!(head.contains("12 步"), "{head}");
     }
 
     #[test]
@@ -742,6 +800,7 @@ mod tests {
             runs: 4,
             tasks: 1,
             by_stop_reason: Vec::new(),
+            capacity: None,
             targets: vec![lumen_store::InsightTarget {
                 schedule_id: "sched_1".into(),
                 name: "每日构建摘要".into(),
