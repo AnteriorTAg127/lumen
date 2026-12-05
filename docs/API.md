@@ -4316,6 +4316,7 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 | `POST /api/session-schedules/{id}/run` | **只置到期**，不同步执行 | — | `{due: true, schedule}` | 400 `bad_request`：任务已禁用；404 `not_found` |
 | `POST /api/session-schedules/{id}/resume` | 恢复被**自动暂停**的任务（0.102.0）：`enabled = true` + 清空 `pausedReason`，**不动** `nextRunAt` | — | `Schedule`（更新后） | 404 `not_found` |
 | `GET /api/session-schedules/{id}/runs` | 最近 N 轮运行历史（0.99.0） | `?limit=1..200`（缺省 20） | `{count, items: ScheduleRun[]}` | 400 `bad_request`：`limit` 不是 1–200 的整数（`limit 必须是 1–200 的整数`）；404 `not_found` |
+| `GET /api/session-schedules/{id}/rescue` | **抢救建议**（0.103.0）：为什么被暂停、下一步改什么、草稿提示词。**只读**，不改任务、不恢复 | — | `{schedule, pausedReason, runs, diagnosis, suggestions, draftPrompt, alreadyHasClause}` | 404 `not_found`（未知 id） |
 
 `Schedule`（`SchedulePatch` 是同一形状去掉 `id` / `sessionId` / 时间戳，全部可选）：
 
@@ -4560,6 +4561,78 @@ DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN
 成功轮更新），所以「这一轮到底产出了什么」可以从历史里直接点进去。
 
 命令行同一份数据：`lumen schedule runs <id> [--limit N] [--json]`（`--limit` 缺省 10、1–200，越界退 2；id 不存在退 1 并打 `定时任务 <id> 不存在`；`--json` 的 `items` 字段与上表逐个同名，`null` 的三个键原样保留）。
+
+## 抢救建议（0.103.0）
+
+自动暂停只回答了「它停了」，没回答「为什么、下一步改什么、改成什么样」。0.101.0 起历史里
+有 `steps` / `stopReason`，这些数据本来就在库里，缺的是一个把它们拼成人话的入口：
+`GET /api/session-schedules/{id}/rescue`。
+
+**这个端点是只读的**。它不改 `enabled`、不动 `nextRunAt`、不写库、不调模型——恢复是
+`POST …/resume` 的事，这里只负责「看建议」。所以没被暂停的任务也返回 200（见下），
+**不是 409**：409 会把「我想看看该改什么」变成一次失败的请求。
+
+```json
+{
+  "schedule": { "id": "sched_…", "enabled": false, "pausedReason": "连续 5 轮没有产出（最近一次停在撞到步数上限），已自动暂停；…", "…": "整行 Schedule" },
+  "pausedReason": "连续 5 轮没有产出（最近一次停在撞到步数上限），已自动暂停；…",
+  "runs": [
+    { "ranAt": "2026-12-05T02:04:00.000Z", "outcome": "empty", "steps": 8, "stopReason": "max_steps", "summary": null, "error": null }
+  ],
+  "diagnosis": {
+    "headline": "最近 5 轮都没有产出，最近一次停在撞到步数上限",
+    "detail": "5 轮里有 4 轮停在撞到步数上限，任务每次都在用完步数后才收尾——多半是提示词让它反复确认/反复查同一件事。",
+    "stopReasons": [{ "reason": "max_steps", "label": "撞到步数上限", "count": 4 }]
+  },
+  "suggestions": [
+    "在设置里把 `max_turn_steps` 从 8 调到 12（设置 → 通用 → 回合上限）",
+    "给提示词加一句收敛条件，例如「如果今天没有新的提交，只回一句『今天没有新提交』就结束」"
+  ],
+  "draftPrompt": "…原提示词…\n\n收敛条件：如果这次没有新内容可总结，只回复一句「这次没有新内容」，不要重复执行工具。",
+  "alreadyHasClause": false
+}
+```
+
+各字段的规则（都能在 `crates/lumen-api/tests/schedule_rescue.rs` 里逐条查到）：
+
+| 字段 | 规则 |
+| --- | --- |
+| `schedule` | 整行 `Schedule`，与单条接口同一形状；`pausedReason` 从这里也读得到（顶层那个是方便客户端不用穿透） |
+| `pausedReason` | 复制自 `schedule.pausedReason`，可空 |
+| `runs` | **固定最近 5 条**（`list_schedule_runs(id, 5)`），最新在前。每项只有 `ranAt` / `outcome` / `steps` / `stopReason` / `summary` / `error` 六个键——`summary` **恒为 null**：库里只存逐轮的 `messageId`，没有逐轮摘要，留这个键是为了形状稳定，不表示「这一轮没话说」 |
+| `diagnosis.stopReasons` | 按 `stopReason` 分组计数；`null` / 空串归 `unknown`（label `没记录停因`）；`outcome = "failed"` 优先归 `error`（label `出错`），**即使 `stopReason` 是 null 也不算 unknown**——失败是结局，停因只是标签。排序：`count` 降序 → 同 count 按 label 升序 |
+| `diagnosis.headline` | 最近 5 条里没有 `ok` → `最近 {n} 轮都没有产出，最近一次停在{最近一条的停因 label}`；有 `ok` → `最近 {n} 轮里有 {k} 轮正常`（说明不是连续）；`pausedReason` 为 null → `这个任务没有被自动暂停` |
+| `diagnosis.detail` | 复述最大那组（`{n} 轮里有 {count} 轮停在{label}`）+ 一句按停因的成因解读；没有历史时是 `还没有运行历史：等它跑过一轮之后再看这里。` |
+| `suggestions` | 每个停因一条，顺序跟着 `stopReasons`；`max_steps` 的数字来自 `settings.max_turn_steps`（`从 X 到 X+4`），设置读不到就只说动作、不给数字；**恒定最后一条**是 `把触发间隔调大（现在是 N 秒），连续跑空通常是触发太勤` |
+| `draftPrompt` | 只追加、不覆盖：原文末尾接 `\n\n收敛条件：…`。原文任一位置已含 `收敛条件` → `alreadyHasClause: true` 且 `draftPrompt` **原样返回**，不重复追加 |
+| `alreadyHasClause` | 原文是否已含 `收敛条件`；草稿写回任务（`PATCH prompt`）后再取就是 `true` |
+
+停因 → 建议的一句话对照：
+
+| `stopReason` | 建议 | 理由 |
+| --- | --- | --- |
+| `max_steps` | 调高 `max_turn_steps`（`从 X 到 X+4`） | 每轮都在用完步数后才收尾，说明它在原地打转 |
+| `tools` | 让它动手前先判断「有没有新内容」，否则只回一句结束语 | 调了工具却没留下结论 |
+| `empty` | 明确要求产出格式（例如「用 3 条要点回答，没有就直说没有」） | 跑完了但没有可展示的文本 |
+| `error` / `failed` | 先处理 `schedules.failing` 里那条错误，再恢复 | 失败不是空产出，改提示词治不了 |
+| `canceled` | 确认是不是有人在手动打断 | 人为取消不该算进「任务不行」 |
+| 其它 / `unknown` | 补一条停因记录（0.100.0 之后才写 `stopReason`） | 旧行只能从 `outcome` 推断 |
+
+`suggestions` 里的括号数字只在读得到设置时出现：编一个「从 8 到 12」比不给更糟，所以
+`app_settings()` 失败时这条退化成「把 `max_turn_steps` 调高」，整个端点仍是 200——建议缺一个
+数字不值得 500。
+
+**停因中文化是 api 侧的第二份表。** `lumen-agent/src/scheduler.rs` 的 `stop_reason_zh` 是
+调度器写 `paused_reason` 用的常量函数（`max_steps` → `撞到步数上限` 等六条 + 兜底），api 侧
+这张表与它逐字同表，改动时两处一起改。没有抽公共 crate：调度器那侧是常量函数、api 侧只用于
+展示，为它建一个 crate 会让 agent 反过来依赖 api 的展示层，而两份 6 行 `match` 的共同点只
+是文案。
+
+**未知 id → 404** `not_found`（`定时任务 {id} 不存在`），与单条接口同一句。404 排在读历史
+之前：不存在的任务没有「最近几轮」可诊断，回一份空诊断只会让客户端以为任务还在。
+
+**schema 从简**：openapi 里这个 op 的 200 只声明 `object`（字段说明在本页），因为它是给人读
+的诊断视图，逐字段 schema 会把「建议」这种自由文本硬塞进类型系统。
 
 ## 技能库（Skills）
 
