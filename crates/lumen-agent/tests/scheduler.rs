@@ -11,7 +11,7 @@ use lumen_agent::scheduler::{self, ScheduleHost};
 use lumen_agent::AgentService;
 use lumen_core::models::{AppSettings, ModelSpec, Persona, Provider, ProviderKind, Role, Session};
 use lumen_core::time;
-use lumen_store::{NewSessionSchedule, ScheduleRunOutcome, Store};
+use lumen_store::{NewScheduleRun, NewSessionSchedule, ScheduleRunOutcome, Store};
 use lumen_tools::ToolRegistry;
 
 /// 测试用宿主：把 `AppState` 里调度器真正用到的那几件事手搓一遍。
@@ -698,4 +698,223 @@ async fn failed_run_records_error_stop_reason() {
         Some("error"),
         "停因与结局同源：回合失败 → error"
     );
+}
+
+// ── 连续没产出就自己停下来（0.102.0）──────────────────────────────────────
+//
+// 三个用例都调 `run_one` 而不是 `run_due`：这里要钉的是「一轮跑完之后顺手做的那个
+// 决定」，`run_due` 的到期筛选、并发名额都在别处测过了，多绕一层只会让失败原因变模糊。
+
+/// 一个「只回空内容」的 OpenAI 兼容端点：SSE 里 `content` 恒为空串，只有 `finish_reason`。
+///
+/// 为什么不用 `Mock`：Mock 提供商一旦拿到工具，每个工具调用之后**必然**再吐一段文本
+/// （`mock.rs` 里「上一条是 Tool 就出文本」那个分支），造不出「这一轮跑完了、什么都没
+/// 产出」这个结局。而自动暂停数的正是它——只有上游真的不回话才会出现。所以这里起一个
+/// 本地 HTTP 服务，按 OpenAI 的流式格式回一帧空 content：`openai.rs` 只在 content 非空
+/// 时产出 `Text`，于是回合正常结束、`assistant_text` 为空、结局落到 `Empty`。
+async fn silent_openai_endpoint() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定假端点");
+    let addr = listener.local_addr().expect("假端点地址");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                // 先把请求读完整（读到空行，再按 content-length 补 body）再回包：
+                // 客户端还在写请求时就关连接，回包会被 RST 吃掉，测试里看起来像「网络错误」。
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                        let need = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= head_end + 4 + need {
+                            break;
+                        }
+                    }
+                }
+                let body = concat!(
+                    "data: {\"id\":\"chatcmpl-silent\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-silent\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+/// 造一个「默认提供商不会说话」的宿主：会话照旧绑 `lumen-mock`，但提供商换成本地假端点。
+async fn silent_host(title: &str) -> (Arc<TestHost>, Session) {
+    let (host, mut session) = host(title).await;
+    let base_url = silent_openai_endpoint().await;
+    let mut silent = provider("prov_silent", "不说话", ProviderKind::OpenAi, &base_url);
+    // 必须有 api_key：`governance::validate_initial` 会先过一遍 `has_credentials`，
+    // 没有凭据的提供商直接在门口被判「没有可用的模型」，请求根本发不出去。
+    silent.api_key = Some("test-key".into());
+    host.store.upsert_provider(silent).await.expect("provider");
+    session.provider_id = Some("prov_silent".into());
+    let session = host.store.update_session(session).await.expect("改会话");
+    (host, session)
+}
+
+/// 直接往历史里塞一轮，模拟「之前已经空转了这么多轮」。
+///
+/// `ran_at` 走 2020 年：`consecutive_non_ok_runs` 与 `list_schedule_runs` 都按
+/// `ran_at DESC` 排序，随后真实跑的那一轮是「现在」，一定排在前面——这样「先塞几条旧
+/// 历史、再跑一轮」写起来才不用等时钟。
+async fn seed_run(host: &TestHost, id: &str, day: u32, outcome: ScheduleRunOutcome) {
+    host.store
+        .record_schedule_run(NewScheduleRun {
+            schedule_id: id,
+            ran_at: &format!("2020-01-{day:02}T00:00:00.000Z"),
+            outcome,
+            message_id: None,
+            error: None,
+            steps: 3,
+            // 停因跟结局同源：`ok` 的轮次停在「正常回答」，空转的停在「只调了工具」。
+            stop_reason: Some(match outcome {
+                ScheduleRunOutcome::Ok => "text",
+                _ => "tools",
+            }),
+        })
+        .await
+        .expect("写历史");
+}
+
+#[tokio::test]
+async fn auto_pauses_after_five_empty_runs() {
+    let (host, session) = silent_host("连续没产出").await;
+    let id = add_schedule(&host, &session, "空转五次").await;
+    // 前面已经空转 4 轮，这一轮是第 5 轮。
+    for day in 1..=4 {
+        seed_run(&host, &id, day, ScheduleRunOutcome::Empty).await;
+    }
+    assert_eq!(
+        host.store
+            .consecutive_non_ok_runs(&id)
+            .await
+            .expect("数空转"),
+        4,
+        "基线：手动塞的 4 条空转都数进去了"
+    );
+
+    let schedule = host.store.get_session_schedule(&id).await.expect("任务");
+    scheduler::run_one(&host, &schedule)
+        .await
+        .expect("这一轮跑完了就该是成功：没产出不是失败，被自动暂停也不该把这个 Result 变成 Err");
+
+    let after = host.store.get_session_schedule(&id).await.expect("任务");
+    assert!(!after.enabled, "连续 5 轮没有产出，任务该被自动停用");
+    let reason = after
+        .paused_reason
+        .as_deref()
+        .expect("自动暂停必须写清原因，不能只留个 enabled=false");
+    assert!(
+        reason.contains("连续 5 轮"),
+        "原因要点名是几轮，实际: {reason:?}"
+    );
+    assert!(
+        reason.contains("没有产出"),
+        "原因要说清是什么问题，实际: {reason:?}"
+    );
+    assert!(
+        reason.contains("最近一次停在没有产出"),
+        "停因要翻译成中文并且是这一轮的真实停因，实际: {reason:?}"
+    );
+    assert!(
+        reason.contains("恢复"),
+        "原因要给出恢复路径，实际: {reason:?}"
+    );
+
+    // 这一轮本身仍然按真实结局落库：暂停是额外动作，不覆盖历史。
+    let runs = host
+        .store
+        .list_schedule_runs(&id, 10)
+        .await
+        .expect("运行历史");
+    assert_eq!(runs.len(), 5, "4 条旧历史 + 这一轮");
+    assert_eq!(
+        runs[0].outcome,
+        ScheduleRunOutcome::Empty,
+        "最新一条是这一轮的空产出"
+    );
+    assert!(runs[0].steps >= 1, "空产出也是一轮真跑，步数不该是 0");
+}
+
+#[tokio::test]
+async fn does_not_pause_at_four() {
+    let (host, session) = silent_host("四轮还没到线").await;
+    let id = add_schedule(&host, &session, "空转四轮").await;
+    // 3 条旧历史 + 这一轮 = 连续 4 轮，差一轮才到止损线。
+    for day in 1..=3 {
+        seed_run(&host, &id, day, ScheduleRunOutcome::Empty).await;
+    }
+
+    let schedule = host.store.get_session_schedule(&id).await.expect("任务");
+    scheduler::run_one(&host, &schedule)
+        .await
+        .expect("这一轮跑了");
+
+    assert_eq!(
+        host.store
+            .consecutive_non_ok_runs(&id)
+            .await
+            .expect("数空转"),
+        4,
+        "第 4 轮还不到 5，先别停"
+    );
+    let after = host.store.get_session_schedule(&id).await.expect("任务");
+    assert!(after.enabled, "连续 4 轮没产出还不到止损线，任务要开着");
+    assert_eq!(
+        after.paused_reason, None,
+        "没暂停就不该留下原因，否则页面上会显示一条假的「已暂停」"
+    );
+}
+
+#[tokio::test]
+async fn ok_resets_the_streak() {
+    let (host, session) = silent_host("产出把连续计数打断").await;
+    let id = add_schedule(&host, &session, "空转四轮后成功一次").await;
+    for day in 1..=4 {
+        seed_run(&host, &id, day, ScheduleRunOutcome::Empty).await;
+    }
+    // 中间夹一轮真产出：它比上面 4 条都新，所以 streak 从这里断开。
+    seed_run(&host, &id, 9, ScheduleRunOutcome::Ok).await;
+
+    let schedule = host.store.get_session_schedule(&id).await.expect("任务");
+    scheduler::run_one(&host, &schedule)
+        .await
+        .expect("这一轮跑了");
+
+    assert_eq!(
+        host.store
+            .consecutive_non_ok_runs(&id)
+            .await
+            .expect("数空转"),
+        1,
+        "streak 只数到最近那条 ok 之后：中间成功过一次，计数就该从头算"
+    );
+    let after = host.store.get_session_schedule(&id).await.expect("任务");
+    assert!(after.enabled, "成功一次就把连续计数打断，任务不该停");
+    assert_eq!(after.paused_reason, None, "没有暂停，就没有原因");
 }

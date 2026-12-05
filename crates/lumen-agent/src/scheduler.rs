@@ -17,6 +17,9 @@
 //! - **每轮一条历史**。收尾时按真实结局写一行 `schedule_runs`：`ok` / `empty` /
 //!   `failed`，连同这一轮的 `steps` 与 `stop_reason`（跑了几步、停在哪，见
 //!   [`stop_reason`]）。先写历史、再写聚合结果；写历史失败只 `warn!`，绝不影响这一轮本身。
+//! - **连续没产出就自己停下**（[`AUTO_PAUSE_AFTER`]）。历史与聚合都写完之后数一次
+//!   [`Store::consecutive_non_ok_runs`]：连着 5 轮不是 `ok` 就把任务停用并写清原因。
+//!   暂停失败只 `warn!`——止损是旁支，不该把一轮真跑完的回合变成失败。
 //!
 //! 先跑后记的代价写清楚：进程若在回合中途被杀，这一条仍是「到期」状态，下一 tick
 //! （15 秒后）会立刻重跑一次——用户会看到同一个提示词进了两次对话。反过来「先标记
@@ -55,6 +58,18 @@ pub const DUE_LIMIT: i64 = 4;
 
 /// 同时最多几个回合在跑。
 pub const MAX_CONCURRENT: usize = 2;
+
+/// 「连续没产出就自己停下来」的止损线（0.102.0）：连着这么多轮 `outcome != ok` 就停用。
+///
+/// 数值和体检的 `EMPTY_STREAK_WINDOW`（也是 5）同口径，但**故意各自定义一份**：
+///
+/// - 体检（`lumen doctor` 的 `schedules.empty-streak`）是**提醒**——报一行，等人来看；
+/// - 这里是**止损**——直接把任务关掉，不再烧 token。
+///
+/// 两者的松紧本来就该分开调：把体检窗口放宽到 7 轮，只是想让报告别太敏感；把止损线
+/// 收紧到 3 轮，是因为一次跑一轮就要花掉真金白银。共用一个常量的话，改其中一个必然
+/// 顺带改另一个，而这两种「误判」的代价完全不对称（多报一行 vs. 少跑一天）。
+pub const AUTO_PAUSE_AFTER: i64 = 5;
 
 /// 调度器需要的宿主能力。
 ///
@@ -355,6 +370,30 @@ fn stop_reason(
     }
 }
 
+/// 停因的中文说法，只给自动暂停的 `paused_reason` 用。
+///
+/// 历史行里存的仍是英文短标签（`tools` / `max_steps` / …）——那是给 SQL、CLI 的
+/// `--json` 和页面用的稳定标识，不做本地化。这里翻译的是一句**给人看的话**：
+/// 用户点开任务只知道「它被系统停了」，得同时看到「最近一次停在什么状态」才知道
+/// 下一步该改提示词还是调上限。
+///
+/// 措辞与 `lumen schedule runs` 的表格同一套词；只有 `empty` 从表格里的「没产出」
+/// 改成「没有产出」——它嵌在完整句子里（「最近一次停在没有产出」），两个字的缩写
+/// 读起来像残句。
+fn stop_reason_zh(stop_reason: &str) -> &'static str {
+    match stop_reason {
+        "text" => "正常回答",
+        "tools" => "只调了工具",
+        "max_steps" => "撞到步数上限",
+        "empty" => "没有产出",
+        "canceled" => "被取消",
+        "error" => "出错",
+        // 理论上走不到（`stop_reason` 只产出上面六个），但停因是 String → 中文，
+        // 硬编码的 `_` 比 panic 合适：一句「原因不明」不该再弄坏一个已经坏掉的任务。
+        _ => "未知原因",
+    }
+}
+
 /// 跑一轮 tick：取到期任务、逐个执行，返回**成功**条数。
 ///
 /// 不 spawn 循环、不 sleep，所以可以单测：调用方决定「什么时候算一轮」。
@@ -625,6 +664,63 @@ pub async fn run_one<H: ScheduleHost + ?Sized>(
         tracing::warn!(schedule = %schedule.id, error = %err, "写回定时任务执行结果失败");
     }
 
+    // 5) 连续没产出就自己停下来（0.102.0）。
+    //
+    //    位置在**写历史之后、写聚合之后**，两件都不是巧合：
+    //    - 写历史之后：streak 数的是库里的行。这一轮自己的那条历史必须先落库，否则永远
+    //      差一轮——4 条 `empty` 之后再跑一轮，查出来仍是 4，止损线变成「6 轮」；
+    //    - 写聚合之后：暂停会改 `enabled` 与 `paused_reason`，聚合写（`record_..._result`
+    //      / `mark_..._run`）只碰 `last_*` / `runs` / `next_run_at`，先后无所谓，但把
+    //      暂停放最后，语义上是「这一轮记完了，顺手做个决定」，与上面「先跑后记」同一顺序。
+    //
+    //    只对 `outcome != Ok` 数：`ok` 的一轮本身就是 streak 的终点，白白查一次库而已。
+    //
+    //    停用的任务本来就不会被 `due_session_schedules` 领走（它只看 `enabled` 与
+    //    `next_run_at`），所以这里不需要再判一次 `enabled`——重复暂停是幂等的。
+    if outcome != ScheduleRunOutcome::Ok {
+        let streak = state
+            .store()
+            .consecutive_non_ok_runs(&schedule.id)
+            .await
+            // 数不出来就当 0：读一次库抖了就暂停任务，等于「因为读不到证据所以判它有罪」。
+            // 下一轮还会再数一次，真到了止损线照样会停。
+            .unwrap_or(0);
+        if streak >= AUTO_PAUSE_AFTER {
+            let reason = format!(
+                "连续 {streak} 轮没有产出（最近一次停在{}），已自动暂停；\
+                 改好提示词或调高步数上限后在页面上点「恢复」",
+                stop_reason_zh(stop_reason)
+            );
+            match state
+                .store()
+                .pause_session_schedule(&schedule.id, &reason)
+                .await
+            {
+                Ok(_) => tracing::info!(
+                    schedule = %schedule.id,
+                    session = %schedule.session_id,
+                    streak = streak,
+                    "定时任务连续 {} 轮没有产出，已自动暂停",
+                    streak
+                ),
+                // **暂停失败只 warn**：这一轮确实跑完了，`outcome` 也已经落库，把
+                // `Ok(())` 改成 `Err` 会让 `run_due` 记一条「执行失败」、`ran` 不计数，
+                // 用户在页面上看到的是「模型挂了」，而真相只是一次写库失败。任务仍然开着，
+                // 下一 tick 照旧跑，下一轮到了止损线还会再试一次暂停。
+                Err(err) => tracing::warn!(
+                    schedule = %schedule.id,
+                    session = %schedule.session_id,
+                    streak = streak,
+                    error = %err,
+                    "自动暂停定时任务失败（不影响这一轮的结果）"
+                ),
+            }
+        }
+    }
+
+    // 到这里返回的是**这一轮**的成败，不是「任务还开着吗」：跑完但没产出（`Empty`）是
+    // 成功的一轮，被自动暂停也是成功的一轮——`run_due` 该把它算进 `ran`，而不是在日志里
+    // 记一条「执行失败」。暂停是止损的副作用，不是回合的结局。
     result.map(|_| ())
 }
 
@@ -666,7 +762,21 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::stop_reason;
+    use super::{stop_reason, stop_reason_zh};
+
+    /// 停因的中文话术（只出现在自动暂停的 `paused_reason` 里）也是用户会读到的句子，
+    /// 六个取值一个都不能漏、也不能串。
+    #[test]
+    fn stop_reason_zh_covers_every_label() {
+        assert_eq!(stop_reason_zh("text"), "正常回答");
+        assert_eq!(stop_reason_zh("tools"), "只调了工具");
+        assert_eq!(stop_reason_zh("max_steps"), "撞到步数上限");
+        assert_eq!(stop_reason_zh("empty"), "没有产出");
+        assert_eq!(stop_reason_zh("canceled"), "被取消");
+        assert_eq!(stop_reason_zh("error"), "出错");
+        // 兜底：库里/将来多出来的标签不该 panic，也不该显示空白。
+        assert_eq!(stop_reason_zh("something_new"), "未知原因");
+    }
 
     /// 默认这套参数：跑成功、没取消、有文本、调过一次工具、走了两步、上限 8。
     /// 六个用例各自只改一处，这样「判据顺序」本身也被钉住了。
