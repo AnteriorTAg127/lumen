@@ -2082,3 +2082,344 @@ async fn verdict_persists_baseline() {
     let stale = store.get_session_schedule(&schedule.id).await.unwrap();
     assert!(stale.recovered_at.is_none(), "对比做完开关就关掉");
 }
+
+// ---------------------------------------------------------------------------
+// 0.105.0：提示词历史（`session_schedule_prompts`）
+// ---------------------------------------------------------------------------
+
+/// 两次改写 → 两条历史，最新在前，内容是各自被替换掉的那一版。
+///
+/// 历史表里**只存旧文案**：当前那一版永远在 `session_schedules.prompt` 上，
+/// 所以「历史里不含当前提示词」是结构性的，不是过滤出来的。
+#[tokio::test]
+async fn prompt_change_records_history() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "提示词历史").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "改文案", 60))
+        .await
+        .unwrap();
+    let first = schedule.prompt.clone();
+
+    let second = "第二版：只看失败用例";
+    let third = "第三版：只看失败用例并给出复现步骤";
+    for prompt in [second, third] {
+        store
+            .update_session_schedule(
+                &schedule.id,
+                SessionSchedulePatch {
+                    prompt: Some(prompt.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        // `replaced_at` 是毫秒精度：两次改写落在同一毫秒时，剪枝与排序都靠 `id`
+        // 兜底，顺序就不再是「谁先谁后」。测试要断言顺序，就得让两次真的分开。
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+
+    let history = store.list_schedule_prompts(&schedule.id, 20).await.unwrap();
+    assert_eq!(history.len(), 2, "改两次留两条历史：{history:?}");
+    assert_eq!(history[0].prompt, second, "倒序：最新被替换掉的在前");
+    assert_eq!(history[1].prompt, first, "第二条才是首版原文");
+    assert!(
+        history[0].replaced_at >= history[1].replaced_at,
+        "replaced_at 必须与顺序一致"
+    );
+
+    let current = store.get_session_schedule(&schedule.id).await.unwrap();
+    assert_eq!(current.prompt, third, "当前文案仍是最新那一版");
+    assert!(
+        history.iter().all(|entry| entry.prompt != current.prompt),
+        "历史里不含当前提示词"
+    );
+}
+
+/// 只是原样再保存一次（含前后空白）不算「换了一版」：历史必须是空的。
+///
+/// 否则前端每点一次保存都会塞进一条读起来一模一样的文案，「上一版」立刻失去意义。
+#[tokio::test]
+async fn prompt_same_is_not_recorded() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "原样保存").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "别记流水账", 60))
+        .await
+        .unwrap();
+    let first = schedule.prompt.clone();
+
+    for prompt in [first.clone(), format!("  {first}  ")] {
+        store
+            .update_session_schedule(
+                &schedule.id,
+                SessionSchedulePatch {
+                    prompt: Some(prompt),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let history = store.list_schedule_prompts(&schedule.id, 20).await.unwrap();
+    assert!(history.is_empty(), "文案没变就不该有历史：{history:?}");
+    let current = store.get_session_schedule(&schedule.id).await.unwrap();
+    assert_eq!(current.prompt, first, "trim 后相同，当前文案也不变");
+}
+
+/// 每任务最多留 20 条：改 25 次，留下的是最新 20 版（P24..P5），首版已经剪掉。
+#[tokio::test]
+async fn prompt_history_capped_at_20() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "历史上限").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "改很多次", 60))
+        .await
+        .unwrap();
+
+    for round in 1..=25 {
+        store
+            .update_session_schedule(
+                &schedule.id,
+                SessionSchedulePatch {
+                    prompt: Some(format!("第{round}版：继续查")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+
+    let history = store.list_schedule_prompts(&schedule.id, 20).await.unwrap();
+    assert_eq!(history.len(), 20, "剪到 20 条：{history:?}");
+    assert_eq!(
+        history[0].prompt, "第24版：继续查",
+        "最新一条是最后一次改写之前的版本（第 25 次改写留下的是第 24 版）"
+    );
+    assert_eq!(
+        history[19].prompt, "第5版：继续查",
+        "留下的最后一条是第 5 版；第 1–4 版已经被剪掉"
+    );
+    assert!(
+        !history.iter().any(|entry| entry.prompt.contains("第4版")),
+        "被剪掉的版本不该还在"
+    );
+}
+
+/// 删任务连带删历史：留着就成了「没有任务归属的旧文案」。
+#[tokio::test]
+async fn delete_removes_prompts() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "删任务").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "连历史一起删", 60))
+        .await
+        .unwrap();
+    store
+        .update_session_schedule(
+            &schedule.id,
+            SessionSchedulePatch {
+                prompt: Some("换一版".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    store.delete_session_schedule(&schedule.id).await.unwrap();
+
+    // 读接口在任务不存在时返回空，所以「有没有删干净」必须直接数库里的行。
+    let conn = rusqlite::Connection::open(store.path()).unwrap();
+    let left: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_schedule_prompts WHERE schedule_id = ?1",
+            rusqlite::params![schedule.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0, "任务删了，提示词历史也要一起走");
+}
+
+// ---------------------------------------------------------------------------
+// 0.105.0：恢复尝试时间线与趋势
+// ---------------------------------------------------------------------------
+
+/// 只有带 `verdict` 的行进时间线：普通轮次（没恢复过）不是「恢复尝试」。
+#[tokio::test]
+async fn attempts_only_verdict_rows() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "只认带结论的").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "恢复后对比", 60))
+        .await
+        .unwrap();
+
+    seed_run(
+        &store,
+        &schedule.id,
+        "2026-03-01T00:00:00.000Z",
+        ScheduleRunOutcome::Ok,
+        None,
+    )
+    .await;
+    seed_run(
+        &store,
+        &schedule.id,
+        "2026-03-01T00:01:00.000Z",
+        ScheduleRunOutcome::Empty,
+        Some("tools"),
+    )
+    .await;
+
+    store.resume_session_schedule(&schedule.id).await.unwrap();
+    store
+        .record_session_schedule_run(
+            &schedule.id,
+            "2026-03-01T00:02:00.000Z",
+            ScheduleRunOutcome::Ok,
+            Some("msg_attempt"),
+            None,
+            3,
+            Some("text"),
+            None,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+
+    let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+    assert_eq!(runs.len(), 3, "历史照旧是三轮");
+
+    let attempts = store.recovery_attempts(&schedule.id, 10).await.unwrap();
+    assert_eq!(
+        attempts.len(),
+        1,
+        "只有恢复后那一轮带 verdict：{attempts:?}"
+    );
+    let attempt = &attempts[0];
+    assert_eq!(attempt.ran_at, "2026-03-01T00:02:00.000Z");
+    assert_eq!(attempt.verdict, "better", "基线 2 轮成 1 轮，这一轮 ok");
+    assert_eq!(attempt.baseline_runs, 2);
+    assert_eq!(attempt.baseline_ok, 1);
+    assert_eq!(attempt.steps, 3);
+    assert_eq!(attempt.stop_reason.as_deref(), Some("text"));
+    assert_eq!(attempt.outcome, "ok");
+}
+
+/// 连续两次更差 → 建议回退上一版提示词；计数字段是窗口内的**累计数**。
+#[tokio::test]
+async fn trend_regressing_after_two_worse() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "两次更差").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "越改越差", 60))
+        .await
+        .unwrap();
+
+    // 基线：1 轮 ok（恢复前 1/1）。
+    seed_run(
+        &store,
+        &schedule.id,
+        "2026-03-01T00:00:00.000Z",
+        ScheduleRunOutcome::Ok,
+        None,
+    )
+    .await;
+
+    for at in ["2026-03-01T00:01:00.000Z", "2026-03-01T00:02:00.000Z"] {
+        store.resume_session_schedule(&schedule.id).await.unwrap();
+        store
+            .record_session_schedule_run(
+                &schedule.id,
+                at,
+                ScheduleRunOutcome::Failed,
+                None,
+                Some("模型超时"),
+                0,
+                Some("error"),
+                None,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+    }
+
+    let trend = store.recovery_trend(&schedule.id).await.unwrap();
+    assert_eq!(trend.attempts, 2, "两次恢复各一条带结论的轮次");
+    assert_eq!(trend.regressing, 2, "两次都是 worse：累计数");
+    assert_eq!(trend.improving, 0);
+    assert_eq!(trend.stuck, 0);
+    assert_eq!(
+        trend.latest.as_ref().map(|attempt| attempt.ran_at.as_str()),
+        Some("2026-03-01T00:02:00.000Z"),
+        "latest 是最新那一条"
+    );
+    assert_eq!(
+        trend.advice,
+        lumen_store::ADVICE_REGRESSING,
+        "连续两次更差就该建议回退上一版"
+    );
+}
+
+/// 0 条不下结论；1 条也不算趋势——只有「最新两条」才谈得上「该不该再改」。
+#[tokio::test]
+async fn trend_needs_two_attempts() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "一条不算趋势").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "刚改完", 60))
+        .await
+        .unwrap();
+
+    let empty = store.recovery_trend(&schedule.id).await.unwrap();
+    assert_eq!(empty.attempts, 0);
+    assert!(empty.latest.is_none(), "没有恢复尝试就没有 latest");
+    assert_eq!(empty.advice, "", "没有数据时 advice 是空串，不是一句安慰");
+
+    // 基线 2 轮成 1 轮 → 恢复后这一轮 ok 就是 better。
+    seed_run(
+        &store,
+        &schedule.id,
+        "2026-03-01T00:00:00.000Z",
+        ScheduleRunOutcome::Ok,
+        None,
+    )
+    .await;
+    seed_run(
+        &store,
+        &schedule.id,
+        "2026-03-01T00:01:00.000Z",
+        ScheduleRunOutcome::Failed,
+        Some("error"),
+    )
+    .await;
+    store.resume_session_schedule(&schedule.id).await.unwrap();
+    store
+        .record_session_schedule_run(
+            &schedule.id,
+            "2026-03-01T00:02:00.000Z",
+            ScheduleRunOutcome::Ok,
+            Some("msg_better"),
+            None,
+            2,
+            Some("text"),
+            None,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+
+    let single = store.recovery_trend(&schedule.id).await.unwrap();
+    assert_eq!(single.attempts, 1);
+    assert_eq!(single.improving, 1, "计数是事实：这一条就是 better");
+    assert!(single.latest.is_some(), "latest 仍然给那一条");
+    assert_eq!(
+        single.advice, "",
+        "一条只说明「改过一次」，谈不上趋势，不该给建议"
+    );
+}

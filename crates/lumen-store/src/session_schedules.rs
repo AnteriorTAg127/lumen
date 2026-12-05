@@ -76,6 +76,42 @@ pub const EMPTY_STREAK_WINDOW: i64 = 5;
 /// 「这不是一次意外，是它一直这样」。
 pub const EMPTY_STREAK_MIN_RUNS: i64 = 3;
 
+/// 每条任务最多留多少条提示词历史（0.105.0，表 `session_schedule_prompts`）。
+///
+/// 20 条不是「历史能有多长」的预算，而是「回退能退多远」的预算：一轮改稿通常
+/// 连着试三五次，20 个版本足够把这次折腾完整回放；再往前翻的多半是半年以前的
+/// 老文案，留着只会让「上一版」这个动作变得不可信（退到哪一版都看不出差别）。
+pub const SCHEDULE_PROMPTS_PER_TASK: i64 = 20;
+
+/// 一次最多读多少条提示词历史：与 [`SCHEDULE_PROMPTS_PER_TASK`] 同一个上限。
+///
+/// 读比写多没有意义——库里根本不会存在超过 20 条，多要只会让调用方以为
+/// 「是不是还有更早的没读到」。
+pub const SCHEDULE_PROMPTS_LIMIT_MAX: i64 = 20;
+
+/// `/attempts` 不给 `limit` 时读多少条恢复尝试（0.105.0）。
+///
+/// 10 条够看清楚「最近几次改动分别把结果推到哪」，又不会让响应长出用不上的
+/// 老结论；趋势判读另有自己的窗口（[`RECOVERY_TREND_WINDOW`]）。
+pub const RECOVERY_ATTEMPTS_DEFAULT: i64 = 10;
+
+/// 一次最多读多少条恢复尝试（0.105.0）：和运行历史同量级。
+pub const RECOVERY_ATTEMPTS_LIMIT_MAX: i64 = 50;
+
+/// 趋势判读的窗口（0.105.0）：只看最近这么多条恢复尝试。
+///
+/// 20 与 [`SCHEDULE_RUNS_PER_TASK`] 的 50 不同：趋势回答的是「**此刻**还该不该
+/// 再改提示词」，不是「这个任务历史上好不好」，窗口越长越容易被几个月前的好日子
+/// 稀释成一句「还不错」。
+pub const RECOVERY_TREND_WINDOW: i64 = 20;
+
+/// 连续两次更差时给出的建议（0.105.0）。文案在 store 里定，HTTP / CLI / 体检
+/// 三处共用同一句：各自拼一句必然漂移，用户看到两种说法就会怀疑是哪边算错了。
+pub const ADVICE_REGRESSING: &str = "连续两次更差：改的方向可能错了，先回退上一版提示词再试";
+
+/// 改了两轮仍没有变好时给出的建议（0.105.0）。
+pub const ADVICE_STUCK: &str = "改了两轮还是没变好：先看看最近那一轮停在哪个原因，别再改提示词了";
+
 /// 所有读取共用的列序，和 [`row_to_session_schedule`] 一一对应。
 const COLUMNS: &str = "id, session_id, name, prompt, every_secs, enabled, \
                        last_run_at, next_run_at, last_error, last_message_id, last_summary, \
@@ -346,6 +382,71 @@ pub struct EmptyStreak {
     pub last_error: Option<String>,
 }
 
+/// 一条提示词历史（0.105.0）：**被替换掉的那一版文案**。
+///
+/// 只存旧文案，不存新文案：当前那一版永远在 `session_schedules.prompt` 上，
+/// 历史表里再存一份就会有两个真相，改到一半崩溃时谁也说不清哪个生效。所以这张表
+/// 的语义是「这里的东西都已经被替换掉了」，`replaced_at` 是它**被替换**的时刻，
+/// 不是它被写下的时刻——两者在本实现里相同（先插旧文案、再更新当前行），但语义
+/// 上要按前者理解：它标记的是「从这一刻起它不再是当前提示词」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulePrompt {
+    /// 那时被替换掉的文案（原样，不 trim：要能逐字回退）。
+    pub prompt: String,
+    /// 被替换的时刻。定长 UTC RFC3339，字典序即时间序。
+    pub replaced_at: String,
+}
+
+/// 一次「恢复后的第一轮」——也就是一条带 `verdict` 的运行历史（0.105.0）。
+///
+/// 为什么不直接返回 [`ScheduleRun`]：时间线要的是**结论**，不是那一轮的完整记录
+/// （消息 id、报错原文在 `/runs` 里已经有了）。字段挑的是「能不能判断这次改动
+/// 有没有用」所需的最小集：结局、基线与基线里多少轮 ok（好判断这个结论有多重）、
+/// 停因与步数（好判断差是差在方向上还是差在别处）。
+///
+/// `verdict` 是 `String` 而不是 [`RunVerdict`]：和 [`ScheduleRun::verdict`] 同一个
+/// 理由——历史是只读证据，遇到不认识的标签原样带出来比整次查询失败有用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryAttempt {
+    /// 这一轮跑的时刻。
+    pub ran_at: String,
+    /// 结论：`better` / `same` / `worse`（库里有 `CHECK` 之外的写入纪律，见 v24）。
+    pub verdict: String,
+    /// 恢复之前跑过多少轮（基线大小）。
+    pub baseline_runs: i64,
+    /// 基线里有多少轮 `ok`。
+    pub baseline_ok: i64,
+    pub stop_reason: Option<String>,
+    pub steps: i64,
+    pub outcome: String,
+}
+
+/// 恢复尝试的趋势判读（0.105.0）。**纯计算**，不落库。
+///
+/// 三个计数字段是「最近 [`RECOVERY_TREND_WINDOW`] 条里各结局的**累计数**」，
+/// 不是连续数：连续数会把「好-坏-好」说成「最近一直在变好」，而用户真正要问的是
+/// 「**此刻**该不该再改提示词」。所以「该不该再改」由**最新两条**的连读决定
+/// （见 [`Store::recovery_trend`]），累计数只用来交代「这 20 次里好坏各几次」，
+/// 让人看出这是「偶发变差」还是「一路都在变差」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryTrend {
+    /// 参与判读的恢复尝试条数（窗口内的，可能少于用户以为的全部历史）。
+    pub attempts: usize,
+    /// 窗口内 `better` 的条数。
+    pub improving: i64,
+    /// 窗口内 `worse` 的条数。
+    pub regressing: i64,
+    /// 窗口内 `same`（以及任何非 better/worse 标签）的条数。
+    pub stuck: i64,
+    /// 最新那一条恢复尝试；窗口为空时是 `None`。
+    pub latest: Option<RecoveryAttempt>,
+    /// 此刻的建议。空字符串表示「没有值得打断用户的话」——不是「数据缺失」。
+    pub advice: String,
+}
+
 /// 在定长 RFC3339 上加秒。写 `next_run_at` 的唯一入口。
 fn shift(from: &str, secs: i64) -> Result<String> {
     let base =
@@ -453,6 +554,37 @@ fn select_by_id(conn: &Connection, id: &str) -> Result<Option<SessionSchedule>> 
     )
     .optional()
     .map_err(db_err)
+}
+
+/// 把一版旧提示词写进历史，并把该任务的历史剪到最新 [`SCHEDULE_PROMPTS_PER_TASK`] 条。
+///
+/// 两步挨在一起、且必须在调用方的同一个事务里：插入是「留证据」，剪枝是「别让证据
+/// 堆成垃圾」。分开写就会出现「剪枝跑了、插入没跑」（历史凭空少一条）或反过来
+/// （某个任务悄悄突破上限）。
+///
+/// 剪枝条件用 `id NOT IN (最近 N 条)`，而不是「数一遍再删最老的」：同一条 SQL 就能
+/// 表达，且 `replaced_at` 是定长 UTC RFC3339（字典序即时间序），`DESC` 就是「最新的
+/// N 条」。`id DESC` 只是给同一毫秒写进来的两条一个确定的顺序，让剪枝结果可复现。
+fn record_prompt_history(
+    conn: &Connection,
+    schedule_id: &str,
+    prompt: &str,
+    replaced_at: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO session_schedule_prompts (id, schedule_id, prompt, replaced_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![ids::prefixed("sprompt"), schedule_id, prompt, replaced_at],
+    )
+    .map_err(db_err)?;
+    conn.execute(
+        "DELETE FROM session_schedule_prompts WHERE schedule_id = ?1 AND id NOT IN \
+         (SELECT id FROM session_schedule_prompts WHERE schedule_id = ?1 \
+          ORDER BY replaced_at DESC, id DESC LIMIT ?2)",
+        params![schedule_id, SCHEDULE_PROMPTS_PER_TASK],
+    )
+    .map_err(db_err)?;
+    Ok(())
 }
 
 impl Store {
@@ -586,6 +718,12 @@ impl Store {
     ///
     /// 重算 `next_run_at` 只有两种情况：改了 `every_secs`，或 `enabled` 从 false
     /// 变 true（从 `now` 重新起算）。改名字/提示词、以及禁用动作本身都不动时间表。
+    ///
+    /// 0.105.0 起顺手留一版旧提示词：`patch.prompt` 存在、且 trim 之后与当前文案
+    /// 不同，就把**旧文案**写进 `session_schedule_prompts`（每任务只留最新
+    /// [`SCHEDULE_PROMPTS_PER_TASK`] 条）。这是「改坏了能不能退回去」的唯一依据——
+    /// 没有它，用户点保存的那一刻，上一版就永久消失了。写历史与更新当前行在同一个
+    /// `Immediate` 事务里，所以不会出现「历史有了、当前没改」这种半截状态。
     pub async fn update_session_schedule(
         &self,
         id: &str,
@@ -618,6 +756,16 @@ impl Store {
                 current.next_run_at.clone()
             };
 
+            // 0.105.0：改文案之前要先把**旧文案**存进历史，所以判定与取值都在组装
+            // `updated` **之前**——`updated` 会把 `current` 拆走，之后就没地方拿旧值了。
+            //
+            // 只比 trim 之后的文本：仅仅多了个空格的 PATCH 不算「换了一版」，否则
+            // 用户每点一次保存，历史里就多一条读起来一模一样的文案，「上一版」这个
+            // 动作也就没意义了。
+            let prompt_changed = prompt
+                .as_deref()
+                .is_some_and(|next| next != current.prompt.trim());
+            let old_prompt = current.prompt.clone();
             let updated = SessionSchedule {
                 name: name.unwrap_or_else(|| current.name.clone()),
                 prompt: prompt.unwrap_or_else(|| current.prompt.clone()),
@@ -632,6 +780,12 @@ impl Store {
                 },
                 ..current
             };
+            // 先插历史、再走原来那条 `UPDATE`：顺序一反过来就取不到旧值。两步在同一个
+            // `Immediate` 事务里，要么都写、要么都不写，不会留下「历史记了新版本、
+            // 当前还是旧版本」这种半截状态。
+            if prompt_changed {
+                record_prompt_history(&tx, &id, &old_prompt, &now)?;
+            }
             tx.execute(
                 "UPDATE session_schedules SET name = ?2, prompt = ?3, every_secs = ?4, enabled = ?5, \
                  next_run_at = ?6, updated_at = ?7, paused_reason = ?8 WHERE id = ?1",
@@ -767,8 +921,9 @@ impl Store {
     /// 删除。已删过再删就是 404——静默成功会让「我以为删掉了」变成长期幻觉。
     ///
     /// 0.99.0 起同一个事务里顺手清掉这条任务的运行历史（`session_schedule_runs`
-    /// 没有外键，见 `migrate_v21`）。放在这里而不是靠 CASCADE，是因为「删任务」
-    /// 只有这一个入口；把连带清理写在同一处，删完不会留下没人认领的行。
+    /// 没有外键，见 `migrate_v21`）；0.105.0 起再带上提示词历史
+    /// （`session_schedule_prompts`，见 `migrate_v25`）。放在这里而不是靠 CASCADE，
+    /// 是因为「删任务」只有这一个入口；把连带清理写在同一处，删完不会留下没人认领的行。
     pub async fn delete_session_schedule(&self, id: &str) -> Result<()> {
         let id = id.to_owned();
         self.call_mut(move |conn| {
@@ -783,6 +938,13 @@ impl Store {
             }
             tx.execute(
                 "DELETE FROM session_schedule_runs WHERE schedule_id = ?1",
+                params![id],
+            )
+            .map_err(db_err)?;
+            // 0.105.0：提示词历史跟着走。留着它就成了「没有任务归属的旧文案」——
+            // 谁也说不清它属于哪条计划，而 `previousPrompts` 又永远不会再查它。
+            tx.execute(
+                "DELETE FROM session_schedule_prompts WHERE schedule_id = ?1",
                 params![id],
             )
             .map_err(db_err)?;
@@ -1212,5 +1374,154 @@ impl Store {
             Ok(out)
         })
         .await
+    }
+
+    /// 读一条任务被替换掉的提示词，**最新在前**（0.105.0）。
+    ///
+    /// `limit` 夹在 `1..=SCHEDULE_PROMPTS_LIMIT_MAX`（=20，也就是库里的上限）：
+    /// 与 [`Self::list_schedule_runs`] 同一个理由——这是「读多少」而不是「写什么」，
+    /// 多要几条不算错误；HTTP 层的 400 在 handler 里做。
+    ///
+    /// 任务不存在时返回空 `Vec` 而不是 404：这里只回答「有哪些旧版本」，存不存在是
+    /// `get_session_schedule` 的问题（`/rescue` 也是先查一次任务再读它）。
+    pub async fn list_schedule_prompts(
+        &self,
+        schedule_id: &str,
+        limit: i64,
+    ) -> Result<Vec<SchedulePrompt>> {
+        let schedule_id = schedule_id.to_owned();
+        let limit = limit.clamp(1, SCHEDULE_PROMPTS_LIMIT_MAX);
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT prompt, replaced_at FROM session_schedule_prompts \
+                     WHERE schedule_id = ?1 ORDER BY replaced_at DESC, id DESC LIMIT ?2",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![schedule_id, limit], |row| {
+                    Ok(SchedulePrompt {
+                        prompt: row.get(0)?,
+                        replaced_at: row.get(1)?,
+                    })
+                })
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 恢复尝试时间线（0.105.0）：**只读那些带 `verdict` 的行**，最新在前。
+    ///
+    /// 判据是 `verdict IS NOT NULL` 而不是「`recovered_at` 之后的第一条」：`verdict`
+    /// 恰好只写在「有 `recovered_at` 的那一轮」（见 [`Self::record_session_schedule_run`]），
+    /// 所以它是这句问话在库里的**唯一**事实来源；拿时间戳现算一遍会得到两份定义，
+    /// 其中一份早晚会漂移（恢复按钮被连点、任务被删了又建、时钟回拨）。
+    ///
+    /// `limit` 夹在 `1..=RECOVERY_ATTEMPTS_LIMIT_MAX`（=50），缺省 10 由调用方给：
+    /// 这里不猜「用户想要几条」，只保证越界值不会把查询拖长。
+    ///
+    /// 任务不存在时返回空 `Vec`（与 [`Self::list_schedule_runs`] 同口径），404 由
+    /// handler 先查任务给出来。
+    pub async fn recovery_attempts(
+        &self,
+        schedule_id: &str,
+        limit: i64,
+    ) -> Result<Vec<RecoveryAttempt>> {
+        let schedule_id = schedule_id.to_owned();
+        let limit = limit.clamp(1, RECOVERY_ATTEMPTS_LIMIT_MAX);
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT ran_at, verdict, COALESCE(baseline_runs, 0), COALESCE(baseline_ok, 0), \
+                     stop_reason, COALESCE(steps, 0), outcome FROM session_schedule_runs \
+                     WHERE schedule_id = ?1 AND verdict IS NOT NULL \
+                     ORDER BY ran_at DESC, id DESC LIMIT ?2",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![schedule_id, limit], |row| {
+                    Ok(RecoveryAttempt {
+                        ran_at: row.get(0)?,
+                        verdict: row.get(1)?,
+                        baseline_runs: row.get(2)?,
+                        baseline_ok: row.get(3)?,
+                        stop_reason: row.get(4)?,
+                        steps: row.get(5)?,
+                        outcome: row.get(6)?,
+                    })
+                })
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// 恢复尝试的趋势判读（0.105.0）。**纯计算**：读 [`Self::recovery_attempts`]，
+    /// 不写任何东西，也不缓存。
+    ///
+    /// 三个计数（`improving` / `regressing` / `stuck`）是最近
+    /// [`RECOVERY_TREND_WINDOW`] 条里各结局的**累计数**。「该不该再改」只由**最新
+    /// 两条**决定：
+    ///
+    /// - 两条都 `worse` → 判为「方向错了」，建议先回退上一版提示词。两次连续的坏
+    ///   结论排除了「这一轮只是运气差」，继续朝同一个方向改只会把版本推得更远。
+    /// - 最新一条 `better` → 不改，建议留空。用户会继续按现在这条路走，用不着提醒。
+    /// - 其余（`same` / `worse` 后接 `same` / 只有一条 `same`）→ 判为「卡住了」，
+    ///   建议先看停因，别再动提示词。改了两轮还是原样，说明瓶颈不在文案上。
+    ///
+    /// **为什么连读只看最新两条、而不是数「连续多少条同向」**：连续数把「好-坏-好」
+    /// 判成「没问题」，可用户问的是**此刻**还该不该再改——最近两次都没变好就足以
+    /// 说明这一轮的方向不奏效，更早的好日子不构成「继续改」的理由。反过来，
+    /// 「坏-好-好-好」在连续数下会先被判成「连续变坏」，而最新两条已经说明它在变好。
+    /// 换句话说：连续数描述的是历史曲线，用户要的是**下一步动作**。
+    ///
+    /// 条数不足两条时**不下趋势结论**（`advice` 为空）：一条只说明「改过一次」，
+    /// 谈不上趋势；用一条就断言「卡住」会把「刚改完、还没看出来」误报成「改了没用」。
+    /// 计数仍然照常累计——它们是事实，不是判断。
+    pub async fn recovery_trend(&self, schedule_id: &str) -> Result<RecoveryTrend> {
+        let attempts = self
+            .recovery_attempts(schedule_id, RECOVERY_TREND_WINDOW)
+            .await?;
+        let mut improving = 0i64;
+        let mut regressing = 0i64;
+        let mut stuck = 0i64;
+        for attempt in &attempts {
+            match attempt.verdict.as_str() {
+                "better" => improving += 1,
+                "worse" => regressing += 1,
+                // `same` 以及任何不认识的标签都算「没有变好」：读侧不认识它，
+                // 就不能替它宣称「有效」。
+                _ => stuck += 1,
+            }
+        }
+        let latest = attempts.first().cloned();
+        let advice = match (attempts.first(), attempts.get(1)) {
+            (Some(newest), Some(previous))
+                if newest.verdict == "worse" && previous.verdict == "worse" =>
+            {
+                ADVICE_REGRESSING.to_owned()
+            }
+            (Some(newest), Some(_)) if newest.verdict == "better" => String::new(),
+            (Some(_), Some(_)) => ADVICE_STUCK.to_owned(),
+            // 0 条 / 1 条：样本不够，不下结论。
+            _ => String::new(),
+        };
+        Ok(RecoveryTrend {
+            attempts: attempts.len(),
+            improving,
+            regressing,
+            stuck,
+            latest,
+            advice,
+        })
     }
 }

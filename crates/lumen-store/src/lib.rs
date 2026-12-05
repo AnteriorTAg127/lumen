@@ -24,6 +24,7 @@ mod migrate_v21;
 mod migrate_v22;
 mod migrate_v23;
 mod migrate_v24;
+mod migrate_v25;
 mod migrate_v3;
 mod migrate_v4;
 mod migrate_v5;
@@ -93,11 +94,14 @@ pub use presets::{
 };
 pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
 pub use session_schedules::{
-    EmptyStreak, NewScheduleRun, NewSessionSchedule, RunVerdict, ScheduleRun, ScheduleRunOutcome,
-    SessionSchedule, SessionSchedulePatch, EMPTY_STREAK_MIN_RUNS, EMPTY_STREAK_WINDOW,
+    EmptyStreak, NewScheduleRun, NewSessionSchedule, RecoveryAttempt, RecoveryTrend, RunVerdict,
+    SchedulePrompt, ScheduleRun, ScheduleRunOutcome, SessionSchedule, SessionSchedulePatch,
+    ADVICE_REGRESSING, ADVICE_STUCK, EMPTY_STREAK_MIN_RUNS, EMPTY_STREAK_WINDOW,
+    RECOVERY_ATTEMPTS_DEFAULT, RECOVERY_ATTEMPTS_LIMIT_MAX, RECOVERY_TREND_WINDOW,
     SCHEDULE_DUE_LIMIT_MAX, SCHEDULE_EVERY_SECS_MAX, SCHEDULE_EVERY_SECS_MIN,
-    SCHEDULE_FAILING_LIMIT_MAX, SCHEDULE_NAME_MAX_CHARS, SCHEDULE_PROMPT_MAX_CHARS,
-    SCHEDULE_RUNS_LIMIT_MAX, SCHEDULE_RUNS_PER_TASK,
+    SCHEDULE_FAILING_LIMIT_MAX, SCHEDULE_NAME_MAX_CHARS, SCHEDULE_PROMPTS_LIMIT_MAX,
+    SCHEDULE_PROMPTS_PER_TASK, SCHEDULE_PROMPT_MAX_CHARS, SCHEDULE_RUNS_LIMIT_MAX,
+    SCHEDULE_RUNS_PER_TASK,
 };
 pub use sessions::{auto_title, SessionFilter, SessionRefs};
 pub use skill_index::{shared_index, tokenize, IndexStats, SearchOutcome, SkillIndex, SkillMatch};

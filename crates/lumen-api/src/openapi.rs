@@ -1253,6 +1253,15 @@ pub fn routes() -> Vec<Route> {
             "诊断自动暂停的任务并给出建议",
             false,
         ),
+        // 0.105.0：恢复尝试时间线。只读「带 verdict 的那几轮」（= 每次恢复后的第一轮），
+        // 外加一句纯算出来的趋势建议；`items` 与 `trend` 同源，`limit` 只决定看得见几条。
+        (
+            "GET",
+            "/api/session-schedules/{id}/attempts",
+            "编排",
+            "读取恢复尝试时间线与趋势",
+            false,
+        ),
         ("POST", "/api/teams/roots", "编排", "创建根会话", false),
         ("GET", "/api/teams/runs", "编排", "列出运行", false),
         ("POST", "/api/teams/runs", "编排", "创建运行", false),
@@ -1558,6 +1567,112 @@ fn schedule_run_schema() -> Value {
                 "type": ["integer", "null"],
                 "minimum": 0,
                 "description": "基线里有多少轮 ok（0.104.0）。与 verdict 一起存是因为「better」单独出现                   没法复核：三轮回两轮 ok 与三轮回零轮，同一个 better 的分量完全不同"
+            }
+        }
+    })
+}
+
+/// 一版被替换掉的提示词（对外 schema 名 `SchedulePrompt`，0.105.0）。
+///
+/// 只出现在 `/rescue` 的 `previousPrompts` 里：`/attempts` 讲的是「改完有没有用」，
+/// 这一项讲的是「上一版写的是什么」。独立 schema 而不是内联对象，是为了让前端
+/// 回退按钮拿到的形状有名字可引用。
+fn schedule_prompt_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["prompt", "replacedAt"],
+        "properties": {
+            "prompt": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8000,
+                "description": "被替换掉的原文（不 trim、不重排：回退要能逐字退回）"
+            },
+            "replacedAt": {
+                "type": "string",
+                "description": "它**不再是当前提示词**的时刻（RFC3339 毫秒，字典序即时间序）。\
+                    与「写下来的时刻」在本实现里相同，但语义上要按前者理解"
+            }
+        }
+    })
+}
+
+/// 一次恢复后的第一轮（对外 schema 名 `RecoveryAttempt`，0.105.0）。
+///
+/// 只挑「判断这次改动有没有用」需要的最小集：结论、基线与基线里多少轮 ok、停因与
+/// 步数。完整一轮（消息 id、报错原文）在 `/runs` 的 `ScheduleRun` 里。`verdict`
+/// 写成 `string` 而不是 `enum`：和 `ScheduleRun.verdict` 同一个理由——历史是只读
+/// 证据，遇到不认识的标签原样带出来比整次查询失败有用。
+fn recovery_attempt_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": [
+            "ranAt", "verdict", "baselineRuns", "baselineOk", "stopReason", "steps", "outcome"
+        ],
+        "properties": {
+            "ranAt": { "type": "string", "description": "这一轮跑的时刻（RFC3339 毫秒）；排序键" },
+            "verdict": {
+                "type": "string",
+                "description": "结论：better / same / worse（写侧保证取值，读侧不认枚举）"
+            },
+            "baselineRuns": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "恢复之前跑过多少轮（基线大小）。列可空，本接口把 null 读成 0"
+            },
+            "baselineOk": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "基线里有多少轮 ok。列可空，本接口把 null 读成 0"
+            },
+            "stopReason": {
+                "type": ["string", "null"],
+                "description": "这一轮为什么停下（text / tools / max_steps / empty / canceled / error）；旧行是 null"
+            },
+            "steps": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "这一轮执行了多少步；旧行是 0（没记录）"
+            },
+            "outcome": {
+                "type": "string",
+                "enum": ["ok", "empty", "failed"],
+                "description": "这一轮的结局。empty 与 failed 分开：前者说「提示词该改了」，后者说「它报错了」"
+            }
+        }
+    })
+}
+
+/// 恢复尝试的趋势判读（对外 schema 名 `RecoveryTrend`，0.105.0）。
+///
+/// 三个计数是**累计数**（窗口内各结局的条数），不是连续数；「此刻该不该再改」只看
+/// 最新两条（见 `Store::recovery_trend` 的文档），所以 `advice` 与 `latest` 必须
+/// 一起读：只看计数会把「好-坏-好」看成「还不错」。
+fn recovery_trend_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["attempts", "improving", "regressing", "stuck", "latest", "advice"],
+        "properties": {
+            "attempts": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 20,
+                "description": "参与判读的恢复尝试条数（最多 20：趋势窗口）"
+            },
+            "improving": { "type": "integer", "minimum": 0, "description": "窗口内 verdict=better 的条数（累计数，不是连续数）" },
+            "regressing": { "type": "integer", "minimum": 0, "description": "窗口内 verdict=worse 的条数（累计数，不是连续数）" },
+            "stuck": { "type": "integer", "minimum": 0, "description": "窗口内 verdict=same（及任何非 better/worse 标签）的条数" },
+            "latest": {
+                "oneOf": [
+                    { "$ref": "#/components/schemas/RecoveryAttempt" },
+                    { "type": "null" }
+                ],
+                "description": "最新那一条恢复尝试（与 items[0] 同一条）；没有任何恢复尝试时是 null"
+            },
+            "advice": {
+                "type": "string",
+                "description": "此刻的建议。空串 = 「没有值得打断用户的话」，不是「数据缺失」：0 条或 1 条时恒为空串；\
+                    最新两条都 worse → 建议先回退上一版提示词；最新一条 better → 空串；其余 → 建议先看停因、别再改提示词"
             }
         }
     })
@@ -2299,22 +2414,92 @@ pub fn document() -> Value {
             }
             ("GET", "/api/session-schedules/{id}/rescue") => {
                 op["responses"]["200"] = json!({
-                    "description": "{ schedule, pausedReason, runs, diagnosis, suggestions, draftPrompt, alreadyHasClause }（0.103.0）。\
+                    "description": "{ schedule, pausedReason, runs, diagnosis, suggestions, draftPrompt, alreadyHasClause, previousPrompts }（0.103.0，previousPrompts 为 0.105.0 新增）。\
                         只读：不恢复任务、不改库、不调用模型。runs 固定取最近 5 条（最新在前），\
                         每项只带 ranAt / outcome / steps / stopReason / summary / error —— summary 恒为 null，\
                         历史表里没有逐轮摘要（lastSummary 只在任务行上保留最近一次）。\
                         diagnosis.stopReasons 按停因分组计数，count 降序、同 count 按 label 升序；\
                         outcome=failed 的轮次优先归入 reason=error/label=出错，stopReason 为 NULL 时不算「没记录停因」。\
                         pausedReason 为 null（没被暂停）时仍是 200：headline 写「这个任务没有被自动暂停」、\
-                        suggestions 只剩「把触发间隔调大」一条、draftPrompt 原样返回",
+                        suggestions 只剩「把触发间隔调大」一条、draftPrompt 原样返回。\
+                        previousPrompts 是被**替换掉**的旧提示词（最新在前，最多 5 条），**不含当前这一版**：\
+                        每任务最多留 20 条（写侧剪枝），读侧取 20 条再过滤掉与当前文案逐字相同的（A→B→A 会产生这种条目）、\
+                        截到 5 条；没有任何历史就是空数组（不是 null），未知 id 仍是 404",
                     "content": {
                         "application/json": {
-                            "schema": { "type": "object" }
+                            "schema": {
+                                "type": "object",
+                                "required": [
+                                    "schedule", "pausedReason", "runs", "diagnosis", "suggestions",
+                                    "draftPrompt", "alreadyHasClause", "previousPrompts"
+                                ],
+                                "properties": {
+                                    "schedule": { "$ref": "#/components/schemas/Schedule" },
+                                    "pausedReason": { "type": ["string", "null"] },
+                                    "runs": { "type": "array", "items": { "type": "object" } },
+                                    "diagnosis": { "type": "object" },
+                                    "suggestions": { "type": "array", "items": { "type": "string" } },
+                                    "draftPrompt": { "type": "string" },
+                                    "alreadyHasClause": { "type": "boolean" },
+                                    "previousPrompts": {
+                                        "type": "array",
+                                        "maxItems": 5,
+                                        "items": { "$ref": "#/components/schemas/SchedulePrompt" },
+                                        "description": "被替换掉的旧提示词，最新在前，最多 5 条，不含当前这一版；没有历史是空数组"
+                                    }
+                                }
+                            }
                         }
                     }
                 });
                 op["responses"]["404"] = json!({
                     "description": "定时任务不存在（「定时任务 {id} 不存在」）"
+                });
+            }
+            ("GET", "/api/session-schedules/{id}/attempts") => {
+                query_parameters.push(json!({
+                    "name": "limit",
+                    "in": "query",
+                    "required": false,
+                    "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+                    "description": "最多读多少条恢复尝试，缺省 10。显式值必须是 1–50 的整数，\
+                        0 / 51 / -1 / abc / 小数 / 空串 → 400，消息固定为「limit 必须是 1–50 的整数」；\
+                        越界不 clamp。它只决定 items 看到几条，不改变趋势判读（trend 固定看最近 20 条）"
+                }));
+                op["responses"]["200"] = json!({
+                    "description": "{ items: [RecoveryAttempt…], trend: RecoveryTrend }（0.105.0）。\
+                        items 只含 `verdict IS NOT NULL` 的行——那正是每一次「恢复后的第一轮」，\
+                        按 ranAt 降序、id 兜底（最新在前），`limit` 缺省 10、上限 50。\
+                        trend 与 items **同源**（同一张表、同一条过滤），内部固定读最近 20 条：\
+                        attempts 是窗口内条数，improving / regressing / stuck 是窗口内各结局的**累计数**（不是连续数），\
+                        latest 是最新那一条（没有恢复尝试时是 null），advice 是「此刻该不该再改提示词」的一句话\
+                        （0 条或 1 条时为空串；最新两条都 worse → 建议回退上一版；最新一条 better → 空串；\
+                        其余 → 建议先看停因、别再改提示词）。因为 trend.latest 与 items[0] 都是「最新一条」，\
+                        两者恒等——limit 传 1 也够拿到完整判读",
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["items", "trend"],
+                                "properties": {
+                                    "items": {
+                                        "type": "array",
+                                        "maxItems": 50,
+                                        "items": { "$ref": "#/components/schemas/RecoveryAttempt" }
+                                    },
+                                    "trend": { "$ref": "#/components/schemas/RecoveryTrend" }
+                                }
+                            }
+                        }
+                    }
+                });
+                op["responses"]["400"] = json!({
+                    "description": "limit 不是 1–50 的整数（含 0 / 51 / -1 / abc / 小数 / 空串）；\
+                        文案固定为「limit 必须是 1–50 的整数」。参数校验排在 404 之前"
+                });
+                op["responses"]["404"] = json!({
+                    "description": "定时任务不存在（「定时任务 {id} 不存在」）。\
+                        没有任何恢复尝试是 200 + 空 items（trend.latest=null、advice 为空串），不是 404"
                 });
             }
             _ => {}
@@ -3072,6 +3257,9 @@ pub fn document() -> Value {
                 "NewSchedule": new_schedule_schema(),
                 "SchedulePatch": schedule_patch_schema(),
                 "ScheduleRun": schedule_run_schema(),
+                "SchedulePrompt": schedule_prompt_schema(),
+                "RecoveryAttempt": recovery_attempt_schema(),
+                "RecoveryTrend": recovery_trend_schema(),
                 "AgentPreset": agent_preset_schema(),
                 "SkillSummary": skill_summary_schema(),
                 "DraftSummary": draft_summary_schema(),

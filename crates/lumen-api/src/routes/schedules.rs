@@ -22,7 +22,8 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lumen_store::{
-    NewSessionSchedule, SessionSchedule, SessionSchedulePatch, SCHEDULE_RUNS_LIMIT_MAX,
+    NewSessionSchedule, SessionSchedule, SessionSchedulePatch, RECOVERY_ATTEMPTS_DEFAULT,
+    RECOVERY_ATTEMPTS_LIMIT_MAX, SCHEDULE_RUNS_LIMIT_MAX,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -61,6 +62,11 @@ pub fn router() -> Router<Arc<AppState>> {
         // `session_schedules` 上的汇总列——后者只有「最近一次」，说不清「最近 30
         // 轮里几次空产出」。
         .route("/session-schedules/{id}/runs", get(list_runs))
+        // 0.105.0：恢复尝试时间线。只读「带结论的那几轮」（`verdict IS NOT NULL`），
+        // 外加一句**纯算出来**的趋势建议。放在 `/runs` 旁边而不是并进它：`/runs`
+        // 回答「这个任务跑过什么」，`/attempts` 回答「我改提示词到底有没有用」，
+        // 两个问题的时间窗与条数完全不同（一个 200，一个 50）。
+        .route("/session-schedules/{id}/attempts", get(list_attempts))
 }
 
 /// `GET /api/session-schedules?session=<id>`
@@ -197,6 +203,52 @@ async fn list_runs(
     let items = state.store.list_schedule_runs(&id, limit).await.api()?;
     let count = items.len();
     Ok(Json(json!({ "count": count, "items": items })))
+}
+
+/// `GET /api/session-schedules/{id}/attempts` 的查询串：只认 `limit`。
+#[derive(Debug, Default, Deserialize)]
+pub struct AttemptsQuery {
+    #[serde(default)]
+    pub limit: Option<String>,
+}
+
+/// `limit` 的解析：缺省 10，显式值只接受 1–`RECOVERY_ATTEMPTS_LIMIT_MAX`（50）。
+///
+/// 和 [`parse_runs_limit`] 同一个纪律：空串、非数字、小数、`0`、`51`、`-1` 一律 400，
+/// 不静默 clamp。上限 50 比运行历史的 200 小得多，因为这里读的是「改动后的结论」，
+/// 一次有效的复盘连十次都嫌多。
+fn parse_attempts_limit(text: Option<&str>) -> ApiResult<i64> {
+    match text {
+        None => Ok(RECOVERY_ATTEMPTS_DEFAULT),
+        Some(text) => text
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|limit| (1..=RECOVERY_ATTEMPTS_LIMIT_MAX).contains(limit))
+            .ok_or_else(|| ApiError::bad_request("limit 必须是 1–50 的整数")),
+    }
+}
+
+/// `GET /api/session-schedules/{id}/attempts`：恢复后的对比时间线 + 趋势判读。
+///
+/// 返回 `{ "items": [ … ], "trend": { … } }`。两个键**同源**：`items` 是
+/// `recovery_attempts(id, limit)`，`trend` 是 `recovery_trend(id)`（内部固定读最近
+/// 20 条）。所以 `trend.latest` 就是 `items[0]`——两者都按「最新在前」取第一条，
+/// `limit` 只决定看得见多少条，不改变「最新一条是谁」。`trend.latest` 在没有任何
+/// 恢复尝试时是 `null`，`trend.advice` 是空串（不是「无结论」的另一种说法，见 store）。
+///
+/// 任务不存在 → 404 而不是空数组：空数组会被读成「这个任务从没恢复过」。`limit` 的
+/// 400 **排在 404 之前**——请求本身不合法时先谈它怎么写的，而不是去库里找有没有这条。
+async fn list_attempts(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<AttemptsQuery>,
+) -> ApiResult<Json<Value>> {
+    let limit = parse_attempts_limit(query.limit.as_deref())?;
+    state.store.get_session_schedule(&id).await.api()?;
+    let items = state.store.recovery_attempts(&id, limit).await.api()?;
+    let trend = state.store.recovery_trend(&id).await.api()?;
+    Ok(Json(json!({ "items": items, "trend": trend })))
 }
 
 /// `POST /api/session-schedules/{id}/run`：只置到期，不执行。

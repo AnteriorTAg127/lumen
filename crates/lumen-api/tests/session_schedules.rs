@@ -577,3 +577,161 @@ async fn schedule_exposes_recovered_at() {
         .expect("列表里应有这条任务");
     assert_eq!(row["recoveredAt"], json!(stamped));
 }
+
+// ---------------------------------------------------------------------------
+// 0.105.0：恢复尝试时间线与提示词历史
+// ---------------------------------------------------------------------------
+
+/// `/attempts` 一次给出时间线和趋势判读：两条 worse 之后 `advice` 不该是空串。
+#[tokio::test]
+async fn attempts_exposes_trend() {
+    let (_dir, app, store) = fixture().await;
+    let session = seed_session(&app, "尝试时间线").await;
+    let id = seed_schedule(&app, &session, "越改越差").await;
+
+    store
+        .record_schedule_run(NewScheduleRun {
+            schedule_id: &id,
+            ran_at: "2026-03-01T00:00:00.000Z",
+            outcome: ScheduleRunOutcome::Ok,
+            message_id: None,
+            error: None,
+            steps: 1,
+            stop_reason: None,
+        })
+        .await
+        .unwrap();
+    for at in ["2026-03-01T00:01:00.000Z", "2026-03-01T00:02:00.000Z"] {
+        store.resume_session_schedule(&id).await.unwrap();
+        store
+            .record_session_schedule_run(
+                &id,
+                at,
+                ScheduleRunOutcome::Failed,
+                None,
+                Some("模型超时"),
+                0,
+                Some("error"),
+                None,
+                0,
+                0,
+            )
+            .await
+            .unwrap();
+    }
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/{id}/attempts"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().expect("items 是数组");
+    assert_eq!(items.len(), 2, "只有带 verdict 的轮次进时间线：{body}");
+    assert_eq!(items[0]["ranAt"], "2026-03-01T00:02:00.000Z");
+    assert_eq!(items[0]["verdict"], "worse");
+    assert_eq!(items[0]["outcome"], "failed");
+    assert_eq!(items[0]["stopReason"], "error");
+
+    let trend = &body["trend"];
+    assert_eq!(trend["attempts"], 2);
+    assert_eq!(trend["regressing"], 2, "两次都 worse：累计数");
+    assert_eq!(trend["improving"], 0);
+    assert_eq!(trend["stuck"], 0);
+    assert_eq!(
+        trend["latest"]["ranAt"], "2026-03-01T00:02:00.000Z",
+        "latest 与 items[0] 同一条"
+    );
+    assert_eq!(
+        trend["advice"],
+        "连续两次更差：改的方向可能错了，先回退上一版提示词再试"
+    );
+}
+
+/// `limit` 的 400 排在 404 之前：请求本身写错了，先去修请求。
+#[tokio::test]
+async fn attempts_limit_validation_before_404() {
+    let (_dir, app, _store) = fixture().await;
+    let missing = "sched_00000000000000000000000000000000";
+
+    for limit in ["0", "51", "-1", "abc", "1.5", ""] {
+        let (status, body) = send(
+            &app,
+            "GET",
+            &format!("{PATH}/{missing}/attempts?limit={limit}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "limit={limit} → {body}");
+        assert_eq!(body["error"], "limit 必须是 1–50 的整数");
+        assert_eq!(body["code"], "bad_request");
+    }
+
+    // 合法 limit 但任务不存在 → 404。
+    let (status, body) = send(&app, "GET", &format!("{PATH}/{missing}/attempts"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], format!("定时任务 {missing} 不存在"));
+
+    for limit in ["1", "50"] {
+        let session = seed_session(&app, "合法 limit").await;
+        let id = seed_schedule(&app, &session, "没有恢复过").await;
+        let (status, body) = send(
+            &app,
+            "GET",
+            &format!("{PATH}/{id}/attempts?limit={limit}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "limit={limit} → {body}");
+        assert_eq!(body["items"].as_array().unwrap().len(), 0, "从没恢复过");
+        assert_eq!(body["trend"]["attempts"], 0);
+        assert!(body["trend"]["latest"].is_null());
+        assert_eq!(body["trend"]["advice"], "");
+    }
+}
+
+/// `/rescue` 的 `previousPrompts`：改两次 → 两条旧文案、最新在前、不含当前这一版。
+#[tokio::test]
+async fn rescue_exposes_previous_prompts() {
+    let (_dir, app, _store) = fixture().await;
+    let session = seed_session(&app, "上一版").await;
+    let id = seed_schedule(&app, &session, "改两次").await;
+
+    // 一个从没改过的任务：字段在、是空数组（不是 null、不是缺字段）。
+    let (status, body) = send(&app, "GET", &format!("{PATH}/{id}/rescue"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["previousPrompts"], json!([]), "没有历史就是空数组");
+    let first_prompt = body["schedule"]["prompt"]
+        .as_str()
+        .expect("当前提示词")
+        .to_string();
+
+    for prompt in ["第二版：只看失败用例", "第三版：只看失败用例并给出复现步骤"]
+    {
+        let (status, body) = send(
+            &app,
+            "PATCH",
+            &format!("{PATH}/{id}"),
+            Some(json!({ "prompt": prompt })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/{id}/rescue"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let previous = body["previousPrompts"].as_array().expect("previousPrompts");
+    assert_eq!(previous.len(), 2, "改两次留两版：{body}");
+    assert_eq!(previous[0]["prompt"], "第二版：只看失败用例", "最新在前");
+    assert_eq!(
+        previous[1]["prompt"],
+        first_prompt.as_str(),
+        "最后一条是首版原文"
+    );
+    assert!(
+        previous[0]["replacedAt"].as_str().is_some(),
+        "每条都带 replacedAt"
+    );
+    assert!(
+        previous
+            .iter()
+            .all(|entry| entry["prompt"] != body["schedule"]["prompt"]),
+        "历史里不含当前这一版"
+    );
+}

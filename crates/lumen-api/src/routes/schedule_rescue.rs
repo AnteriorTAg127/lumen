@@ -7,6 +7,8 @@
 //! - 最近这几轮到底是怎么收尾的？（`runs` + `diagnosis.stopReasons`）
 //! - 我该改哪里？（`suggestions`：调上限 / 改提示词 / 先修报错 / 放宽间隔）
 //! - 改完的提示词长什么样？（`draftPrompt`：原文 + 一行收敛条件，可直接写回）
+//! - 我改之前写的是什么、能不能退回去？（`previousPrompts`，0.105.0：被替换掉的
+//!   旧文案，最新在前，最多 5 条，**不含当前这一版**）
 //!
 //! 所以这个端点是**只读**的：不恢复任务、不改库、不调用模型。恢复仍然只有
 //! `POST …/resume` 一条路径——「看建议」和「重新开始」混在一个动作里，会让用户
@@ -24,7 +26,7 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::routing::get;
 use axum::{Json, Router};
-use lumen_store::{ScheduleRun, ScheduleRunOutcome};
+use lumen_store::{ScheduleRun, ScheduleRunOutcome, SCHEDULE_PROMPTS_LIMIT_MAX};
 use serde_json::{json, Value};
 
 use crate::error::{ApiResult, IntoApi};
@@ -37,6 +39,19 @@ use crate::state::AppState;
 /// 将来判定改成 6 轮，这里的 5 条仍然是最好的解释材料（第 6 条会被自动暂停挤掉，
 /// 反而是多余的）。
 const RESCUE_RUNS: i64 = 5;
+
+/// 抢救面板带出几版旧提示词（0.105.0）。
+///
+/// 5 是面板能摆下的上限：再多的「上一版」已经分不出先后，用户只会随便点一个。
+/// 更长的历史仍然在 `/attempts` 与库里的 20 条上限里，想要更早的版本去那边找。
+const RESCUE_PREVIOUS_PROMPTS: usize = 5;
+
+/// 提示词历史最多读几条：与 store 的 `SCHEDULE_PROMPTS_LIMIT_MAX` 同一个值。
+///
+/// 读 20 再截 5，而不是直接读 5：`A → B → A` 这种来回改会让「旧版本」与当前文案
+/// 逐字相同，那些条目要被过滤掉——先读 5 条再过滤，可能只剩 2 条，白白丢掉更早的
+/// 版本。
+const RESCUE_PROMPTS_READ: i64 = SCHEDULE_PROMPTS_LIMIT_MAX;
 
 /// 提示词里出现这四个字，就认为用户已经自己写过收敛条件。
 const CONVERGENCE_MARK: &str = "收敛条件";
@@ -294,6 +309,23 @@ async fn rescue_schedule(
         })
         .collect();
 
+    // 0.105.0：把「上一版」也带出来。历史表里存的都是**被替换掉**的文案，按定义
+    // 不含当前这一版；仍然显式过滤一次，是因为 `A → B → A` 会让某个旧版本与当前
+    // 文案逐字相同——把它列成「上一版」，用户点回退会发现什么都没变。
+    //
+    // 读失败就整个端点 500（不是「少带一个字段」）：旧文案是这次唯一能「退回去」的
+    // 东西，静默丢掉它比报错更糟——用户会以为根本没有历史。
+    let previous_prompts: Vec<Value> = state
+        .store
+        .list_schedule_prompts(&id, RESCUE_PROMPTS_READ)
+        .await
+        .api()?
+        .into_iter()
+        .filter(|entry| entry.prompt != schedule.prompt)
+        .take(RESCUE_PREVIOUS_PROMPTS)
+        .map(|entry| json!({ "prompt": entry.prompt, "replacedAt": entry.replaced_at }))
+        .collect();
+
     let stop_reasons: Vec<Value> = groups
         .iter()
         .map(|group| {
@@ -317,6 +349,7 @@ async fn rescue_schedule(
         "suggestions": suggestions,
         "draftPrompt": draft_prompt,
         "alreadyHasClause": already_has_clause,
+        "previousPrompts": previous_prompts,
     })))
 }
 

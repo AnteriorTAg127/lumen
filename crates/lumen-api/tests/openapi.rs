@@ -83,10 +83,10 @@ async fn openapi_lists_every_route() {
     // `paths.len()` 是路径条数（一个路径可挂多个方法），对账看的是后者。
     assert_eq!(
         operation_count(paths),
-        251,
+        252,
         "openapi 的 method×path 条数与实际路由不一致（新增/删除端点后同步改这个数字）"
     );
-    assert_eq!(paths.len(), 203, "路径条数与实际路由去重后的路径数不一致");
+    assert_eq!(paths.len(), 204, "路径条数与实际路由去重后的路径数不一致");
 
     // 0.20.0 补登记的几条：插件页桥、冲突裁决、插件状态、出网探针。
     let documented = [
@@ -112,6 +112,8 @@ async fn openapi_lists_every_route() {
         ("/api/session-schedules/{id}/runs", "get"),
         // 0.103.0：抢救建议（只读：为什么被暂停 / 下一步改什么 / 草稿提示词）。
         ("/api/session-schedules/{id}/rescue", "get"),
+        // 0.105.0：恢复尝试时间线（带 verdict 的那几轮 + 纯算出来的趋势建议）。
+        ("/api/session-schedules/{id}/attempts", "get"),
         // 0.70.0：套用前预览（只读，不落库）。
         ("/api/sessions/{id}/preset/{preset_id}/preview", "get"),
         // 0.72.0：撤销最近一次套用（只回退一步）。
@@ -873,5 +875,83 @@ fn openapi_documents_thin_description() {
     assert_eq!(
         drafts["schema"]["properties"]["items"]["items"]["$ref"],
         "#/components/schemas/DraftSummary"
+    );
+}
+
+/// 0.105.0：`/attempts` 与 `previousPrompts` 都要在文档里说清楚。
+///
+/// 这里的断言针对两个最容易漏掉的点：`limit` 的上限从 200 降到 50（照抄 `/runs`
+/// 的数字会写出一个永远 400 的参数），以及 `previousPrompts` 是**必填**的数组
+/// （缺键会让客户端分叉成「没有历史」与「字段没实现」两种空）。
+#[tokio::test]
+async fn openapi_documents_recovery_attempts() {
+    let document = fetch_document().await;
+    let paths = paths(&document);
+
+    let attempts = &paths["/api/session-schedules/{id}/attempts"]["get"];
+    let properties = attempts["responses"]["200"]["content"]["application/json"]["schema"]
+        ["properties"]
+        .as_object()
+        .expect("200 响应要声明 properties");
+    assert!(properties.contains_key("items"), "200 要给出 items");
+    assert!(properties.contains_key("trend"), "200 要给出 trend");
+
+    let limit = attempts["parameters"]
+        .as_array()
+        .expect("attempts 要声明参数")
+        .iter()
+        .find(|parameter| parameter["name"] == "limit")
+        .expect("limit 参数");
+    assert_eq!(
+        limit["schema"]["maximum"], 50,
+        "attempts 的 limit 上限是 50（不是 /runs 的 200）"
+    );
+    assert!(
+        attempts["responses"]["400"].is_object(),
+        "越界 limit 要声明 400"
+    );
+    assert!(
+        attempts["responses"]["404"].is_object(),
+        "未知 id 要声明 404（空数组只表示「没恢复过」）"
+    );
+
+    let rescue_schema = &paths["/api/session-schedules/{id}/rescue"]["get"]["responses"]["200"]
+        ["content"]["application/json"]["schema"];
+    let rescue_properties = rescue_schema["properties"]
+        .as_object()
+        .expect("rescue 200 要声明 properties");
+    let previous = rescue_properties
+        .get("previousPrompts")
+        .expect("rescue 200 要有 previousPrompts");
+    assert_eq!(previous["type"], "array");
+    assert_eq!(previous["maxItems"], 5, "抢救面板最多 5 条");
+    let required = rescue_schema["required"]
+        .as_array()
+        .expect("rescue 200 的 required");
+    assert!(
+        required.iter().any(|key| key == "previousPrompts"),
+        "previousPrompts 必填（值可为空数组）"
+    );
+
+    let trend = &document["components"]["schemas"]["RecoveryTrend"];
+    let trend_properties = trend["properties"]
+        .as_object()
+        .expect("RecoveryTrend 要有 properties");
+    for key in [
+        "attempts",
+        "improving",
+        "regressing",
+        "stuck",
+        "latest",
+        "advice",
+    ] {
+        assert!(
+            trend_properties.contains_key(key),
+            "RecoveryTrend 缺字段 {key}"
+        );
+    }
+    assert!(
+        document["components"]["schemas"]["SchedulePrompt"].is_object(),
+        "SchedulePrompt 要登记成组件（previousPrompts 的条目形状）"
     );
 }
