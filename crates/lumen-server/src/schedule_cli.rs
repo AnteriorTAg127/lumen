@@ -339,6 +339,16 @@ fn insights_text(report: &ScheduleInsights) -> String {
             capacity_head(capacity),
             capacity_body(capacity)
         ));
+        // 连续两次没用才说「步数不是瓶颈」：一次没用可能只是那几轮恰好都难，
+        // 两次都不动才是「这个方向本身就错」。advice 由后端给，缺省才自己拼。
+        if let Some(advice) = &capacity.advice {
+            out.push_str(&format!("  ↳ {advice}\n"));
+        } else if capacity.no_effect_streak >= 2 {
+            out.push_str(&format!(
+                "  ↳ 连续 {} 次调高都没用：步数不是瓶颈，去看这几条任务的工具调用\n",
+                capacity.no_effect_streak
+            ));
+        }
     }
     if !report.advice.is_empty() {
         out.push_str("\n结论：\n");
@@ -762,6 +772,8 @@ mod tests {
             runs: 3,
             still_max_steps: 1,
             verdict: lumen_store::CAPACITY_VERDICT_NO_EFFECT.into(),
+            no_effect_streak: 0,
+            advice: None,
         };
         assert!(capacity_body(&capacity).contains("仍然撞了 1 次"));
         assert!(capacity_body(&capacity).contains("工具调用"));
@@ -772,6 +784,21 @@ mod tests {
         let head = capacity_head(&capacity);
         assert!(head.contains("8 步"), "{head}");
         assert!(head.contains("12 步"), "{head}");
+        capacity.no_effect_streak = 2;
+        capacity.advice = Some("连续两次调高上限都没用：步数不是瓶颈".into());
+        let report = ScheduleInsights {
+            days: 30,
+            since: "2026-11-06T00:00:00Z".into(),
+            runs: 3,
+            tasks: 1,
+            by_stop_reason: Vec::new(),
+            targets: Vec::new(),
+            capacity: Some(capacity),
+            advice: Vec::new(),
+        };
+        let text = insights_text(&report);
+        assert!(text.contains("步数不是瓶颈"), "{text}");
+        assert!(text.contains("↳"), "{text}");
     }
 
     #[test]
@@ -784,6 +811,7 @@ mod tests {
             empty: 0,
             last_label: "撞到步数上限".into(),
             enabled: true,
+            last_message_id: None,
         };
         let line = target_line(&target);
         assert!(line.contains("每日构建摘要"), "{line}");
@@ -809,6 +837,7 @@ mod tests {
                 empty: 0,
                 last_label: "撞到步数上限".into(),
                 enabled: true,
+                last_message_id: Some("msg_run_1".into()),
             }],
             advice: vec!["近一半的轮次撞在步数上限".into()],
         };
