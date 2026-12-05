@@ -3528,6 +3528,80 @@ check "$(printf '%s' "$AP_MANUAL" | json 'str(d["enabled"]) + ":" + str(d["pause
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$AP_ID"
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$AP_SID"
 
+# ---- 0.103.0：被自动暂停的任务能拿到「为什么、下一步改什么、改成什么样」----
+# 端点只读：不恢复、不改库、不调模型。这里先造出「刚被自动暂停」的状态（5 条 empty +
+# enabled=0 + 原因），再验证三件事：诊断说得出「5 轮」、草稿只追加一次收敛条件、
+# 没被暂停的任务也是 200（是「看建议」，不是「恢复」）。
+say "定时任务抢救建议（GET /rescue）"
+RS_SID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/sessions" -H 'content-type: application/json' \
+  -d '{"title":"抢救建议冒烟"}' | json 'd["id"]')
+RS_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$RS_SID\",\"name\":\"冒烟·抢救建议\",\"prompt\":\"把今天的构建结果整理成三条\",\"everySecs\":600}" \
+  | json 'd["id"]')
+RS_SEEDED=$(python3 - "$DATA_DIR" "$RS_ID" <<'RSSEED'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+base = conn.execute("SELECT COUNT(*) FROM session_schedule_runs").fetchone()[0]
+conn.executemany(
+    "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,stop_reason)"
+    " VALUES(?,?,?,?,?,?,?,?)",
+    [(f"srun_smoke_rs_{base + i}", sys.argv[2], f"2026-02-03T00:0{i + 1}:00.000Z",
+      "empty", None, None, 8, "max_steps") for i in range(5)],
+)
+conn.execute(
+    "UPDATE session_schedules SET enabled = 0, paused_reason = ? WHERE id = ?",
+    ("连续 5 轮没有产出（最近一次停在撞到步数上限），已自动暂停", sys.argv[2]),
+)
+conn.commit()
+print(conn.execute(
+    "SELECT COUNT(*) FROM session_schedule_runs WHERE schedule_id = ? AND stop_reason = 'max_steps'",
+    (sys.argv[2],),
+).fetchone()[0])
+RSSEED
+)
+check "$RS_SEEDED" "5" "5 条 empty/max_steps 历史 + enabled=0 + 原因落库（调度器自动暂停后的状态）"
+
+RS_RESCUE=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$RS_ID/rescue")
+check "$(printf '%s' "$RS_RESCUE" | json '"%s:%d:%d" % (str("5 轮" in d["diagnosis"]["headline"]), len(d["runs"]), len(d["suggestions"]))')" \
+  "True:5:2" "GET /session-schedules/{id}/rescue：headline 含「5 轮」、runs 恰好 5 条、suggestions ≥ 2 条（按停因一条 + 间隔一条）"
+
+# 草稿是「原文 + 一行」，不是覆盖；原文里没有收敛条件时 alreadyHasClause=false。
+RS_DRAFT=$(printf '%s' "$RS_RESCUE" | json 'd["draftPrompt"]')
+check "$(python3 -c 'import sys
+draft = sys.argv[1]
+print("%s:%s:%s" % ("收敛条件" in draft, draft.endswith("不要重复执行工具。"), draft.startswith("把今天的构建结果整理成三条")))' \
+  "$RS_DRAFT")" \
+  "True:True:True" "draftPrompt 末尾追加一行收敛条件、原文没被覆盖"
+
+# 把草稿写回任务（前端「用这份草稿」= PATCH prompt），再取：认出已有条件、正文不再变长。
+RS_BODY=$(python3 - "$RS_DRAFT" <<'RSBODY'
+import json, sys
+print(json.dumps({"prompt": sys.argv[1]}))
+RSBODY
+)
+curl -fsS "${AUTH[@]}" -X PATCH "$BASE/session-schedules/$RS_ID" \
+  -H 'content-type: application/json' -d "$RS_BODY" >/dev/null
+RS_AFTER=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$RS_ID/rescue")
+check "$(python3 -c 'import json,sys
+before = json.loads(sys.argv[1]); after = json.loads(sys.argv[2])
+print("%s:%s:%s" % (after["alreadyHasClause"], after["draftPrompt"] == before["draftPrompt"],
+                    len(after["draftPrompt"]) == len(before["draftPrompt"])))' "$RS_RESCUE" "$RS_AFTER")" \
+  "True:True:True" "草稿写回后再取：alreadyHasClause=true、draftPrompt 原样不再变长"
+
+# 没被暂停的任务也回 200（不是 409）：这个端点回答「该改什么」，不负责「恢复」。
+RS_CALM_ID=$(curl -fsS "${AUTH[@]}" -X POST "$BASE/session-schedules" -H 'content-type: application/json' \
+  -d "{\"sessionId\":\"$RS_SID\",\"name\":\"冒烟·没被暂停\",\"prompt\":\"把今天的进度整理成三条\",\"everySecs\":600}" \
+  | json 'd["id"]')
+RS_CALM_RAW=$(curl -s "${AUTH[@]}" -w $'\n%{http_code}' "$BASE/session-schedules/$RS_CALM_ID/rescue")
+RS_CALM_CODE=${RS_CALM_RAW##*$'\n'}
+RS_CALM_JSON=${RS_CALM_RAW%$'\n'*}
+check "$RS_CALM_CODE:$(printf '%s' "$RS_CALM_JSON" | json 'd["diagnosis"]["headline"]')" \
+  "200:这个任务没有被自动暂停" "未暂停任务 → 200 且 headline 是「这个任务没有被自动暂停」（不是 409）"
+
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$RS_ID"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$RS_CALM_ID"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$RS_SID"
+
 # ---- 0.96.0：定时任务一直在失败，体检与 CLI 都一眼看见 ----
 # 不真造一次失败（provider 在这一轮里是 mock，造不出 401）：直接改库写 last_error，
 # 这正是「上一次 tick 失败、用户还没修」的状态。另一条健康的任务用来证明 --failing 会过滤。

@@ -10454,6 +10454,165 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           && beforeResume.text.includes('连续 5 轮') && !beforeResume.toggle && beforeResume.resume === '恢复运行',
         beforeResume ? beforeResume.chip + ' · ' + beforeResume.text.slice(0, 40) + ' · toggle=' + (beforeResume.toggle || '无') : '读不到访谈行');
 
+      // —— 救急浮层（0.103.0）：暂停行多了「看看怎么办」。点开先看「为什么」（停因分布 + 最近几轮），
+      // 再拿一份**可编辑**的提示词草稿：改完按「用这份提示词恢复」= PATCH 提示词 + resume 两次调用，
+      // 按「只恢复」= 直接 resume。整段必须在下面第一次 clickResume 之前跑（那时访谈行还是「已自动暂停」）。
+      const rescueOpen = async () => {
+        const tap = () => clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="sched_demo_interview"] [data-schedule-rescue]');
+        if (!button) return { missing: '没有 [data-schedule-rescue]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, width: Math.round(rect.width), height: Math.round(rect.height),
+          inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+        let click = await tap();
+        if (!click.ok && /modal-overlay/.test(String(click.detail || ''))) {
+          await dismiss();
+          click = await tap();
+        }
+        return click;
+      };
+      // 浮层里的按钮走同一套真鼠标：浮层是 fixed 居中的，点得到才算数。
+      const tapRescue = selector => clickWithScript(cdp, `
+        const button = document.querySelector('${selector}');
+        if (!button) return { missing: '浮层里没有 ${selector}' };
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, width: Math.round(rect.width), height: Math.round(rect.height),
+          inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const rescueLoaded = () => waitFor(`(() => {
+        const dialog = document.querySelector('[data-schedule-rescue-dialog]');
+        const headline = dialog && dialog.querySelector('[data-rescue-headline]');
+        return !!headline && (headline.textContent || '').trim() ? true : null;
+      })()`, 8000);
+      const rescueState = () => evaluate(cdp, `(() => {
+        const dialog = document.querySelector('[data-schedule-rescue-dialog]');
+        const text = node => ((node && node.textContent) || '').replace(/\\s+/g, ' ').trim();
+        const draft = dialog && dialog.querySelector('[data-rescue-draft]');
+        return {
+          open: !!dialog,
+          modal: dialog ? dialog.getAttribute('aria-modal') : '',
+          role: dialog ? dialog.getAttribute('role') : '',
+          title: dialog ? text(dialog.querySelector('h2')) : '',
+          headline: dialog ? text(dialog.querySelector('[data-rescue-headline]')) : '',
+          detail: dialog ? text(dialog.querySelector('[data-rescue-detail]')) : '',
+          reasons: dialog ? [...dialog.querySelectorAll('[data-rescue-reasons] li')].map(text) : [],
+          runs: dialog ? dialog.querySelectorAll('[data-rescue-runs] li').length : 0,
+          suggestions: dialog ? [...dialog.querySelectorAll('[data-rescue-suggestions] li')].map(text) : [],
+          suggestionTags: dialog ? [...dialog.querySelectorAll('[data-rescue-suggestions] li *')].map(node => String(node.tagName).toLowerCase()) : [],
+          draft: draft ? draft.value : '',
+          draftRows: draft ? String(draft.getAttribute('rows') || '') : '',
+          clauseNote: dialog ? text(dialog.querySelector('[data-rescue-clause-note]')) : '',
+          focusRescue: !!document.activeElement && document.activeElement.hasAttribute('data-schedule-rescue'),
+          toast: [...document.querySelectorAll('.toast')].map(text).join(' | '),
+        };
+      })()`);
+      // 历史条数从行内「运行历史」里数出来，别在断言里写死数字：浮层里的轮次必须和它对得上。
+      const runsToggle = `(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const toggle = row && row.querySelector('[data-schedule-runs-toggle]');
+        if (toggle && !row.querySelector('[data-schedule-run]')) toggle.click();
+        return true;
+      })()`;
+      const runsCount = `(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const count = row ? row.querySelectorAll('[data-schedule-run]').length : 0;
+        return count > 0 ? count : null;
+      })()`;
+      await evaluate(cdp, runsToggle);
+      const historyCount = (await waitFor(runsCount, 6000)) || 0;
+      // 收回去：后面那组「运行历史」自己还会展开一次，别让它读到已经开着的面板。
+      await evaluate(cdp, runsToggle);
+      await sleep(250);
+
+      const openedRescue = await rescueOpen();
+      const headlined = await rescueLoaded();
+      const rescueA = await rescueState();
+      add('暂停行有「看看怎么办」：点开是 role=dialog 浮层，标题「救急：访谈摘要回灌」+ [data-rescue-headline]',
+        openedRescue.ok && !!headlined && rescueA.open && rescueA.role === 'dialog' && rescueA.modal === 'true'
+          && rescueA.title === '救急：访谈摘要回灌' && rescueA.headline.includes('撞到步数上限')
+          && rescueA.detail.length > 10,
+        openedRescue.ok
+          ? rescueA.title + ' · headline=' + rescueA.headline.slice(0, 46)
+          : openedRescue.detail);
+      add('停因分布至少一项（「label × count」），最近几轮条数 == 该行运行历史条数（≤5）',
+        rescueA.reasons.length >= 1 && rescueA.reasons.every(text => /× \d+$/.test(text))
+          && historyCount >= 1 && rescueA.runs === historyCount && rescueA.runs <= 5,
+        '历史=' + historyCount + ' · 浮层=' + rescueA.runs + ' · reasons=' + rescueA.reasons.join(' / '));
+      add('「可以试试」至少一条，且纯文本渲染（反引号原样，没有 code/strong 元素）',
+        rescueA.suggestions.length >= 1 && rescueA.suggestionTags.length === 0
+          && rescueA.suggestions.some(text => text.includes('`max_turn_steps`')),
+        rescueA.suggestions.length + ' 条 · 首个=' + (rescueA.suggestions[0] || '').slice(0, 60)
+          + ' · 子元素=' + (rescueA.suggestionTags.join(',') || '无'));
+      add('草稿 textarea：以原 prompt 开头、末尾追加「收敛条件：…」、rows=6（本行原本没有这句）',
+        rescueA.draftRows === '6'
+          && rescueA.draft.startsWith('把最近一轮访谈记录里的阻力点提炼成三条主题。')
+          && rescueA.draft.includes('收敛条件：')
+          && rescueA.draft.split('\n').slice(-1)[0].startsWith('收敛条件：')
+          && rescueA.clauseNote === '',
+        'rows=' + rescueA.draftRows + ' · 草稿 ' + rescueA.draft.length + ' 字 · 末行='
+          + rescueA.draft.split('\n').slice(-1)[0].slice(0, 24) + ' · 已有条件提示=' + (rescueA.clauseNote || '无'));
+
+      const cancelTap = await tapRescue('[data-rescue-cancel]');
+      const cancelClosed = await waitFor(`(() => !document.querySelector('[data-schedule-rescue-dialog]'))()`, 6000);
+      const cancelState = await rescueState();
+      add('点「取消」：浮层消失、焦点回到触发按钮（键盘用户不掉回页面顶部）',
+        cancelTap.ok && !!cancelClosed && !cancelState.open && cancelState.focusRescue,
+        cancelTap.ok ? 'open=' + cancelState.open + ' · 焦点在触发按钮=' + cancelState.focusRescue : cancelTap.detail);
+
+      // 再开一次，点「只恢复」：不动提示词，只把它放回队列——toast 沿用「恢复运行」那条文案。
+      const reopenRescue = await rescueOpen();
+      const reheadlineRescue = await rescueLoaded();
+      const onlyTap = await tapRescue('[data-rescue-only]');
+      const onlyDone = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        if (!row) return null;
+        const chip = row.querySelector('.schedules-chip');
+        return !!chip && (chip.textContent || '').trim() === '启用' && !row.querySelector('[data-schedule-paused]') ? true : null;
+      })()`, 8000);
+      const onlyState = await rescueState();
+      const onlyRow = await interviewState();
+      add('「只恢复」：状态变「启用」、[data-schedule-paused] 消失、浮层关闭、toast 含「已恢复」',
+        reopenRescue.ok && !!reheadlineRescue && onlyTap.ok && !!onlyDone && !onlyState.open && /已恢复/.test(onlyState.toast),
+        onlyRow ? 'chip=' + onlyRow.chip + ' · paused=' + (onlyRow.paused ? '还在' : '没了') + ' · toast=' + onlyState.toast.slice(0, 60) : '读不到行');
+
+      // 「用这份提示词恢复」：刷新回种子（这一行重新是「已自动暂停」），再走两次调用那一路。
+      // 演示是内存态，所以**不**断言提示词落库；断言的是「点完浮层关掉 + toast 说提示词已更新」。
+      await cdp.send('Page.reload', { ignoreCache: true }).catch(() => {});
+      await waitForDom(cdp);
+      await dismiss();
+      const seededAgain = await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        const block = row && row.querySelector('[data-schedule-paused]');
+        return !!(block && (block.textContent || '').includes('连续 5 轮'));
+      })()`, 8000);
+      const applyOpen = await rescueOpen();
+      const applyLoaded = await rescueLoaded();
+      const applyTap = await tapRescue('[data-rescue-apply]');
+      const applyClosed = await waitFor(`(() => !document.querySelector('[data-schedule-rescue-dialog]'))()`, 9000);
+      const appliedState = await rescueState();
+      add('「用这份提示词恢复」（PATCH 提示词 + resume）：浮层关闭并 toast「提示词已更新」',
+        !!seededAgain && applyOpen.ok && !!applyLoaded && applyTap.ok && !!applyClosed
+          && !appliedState.open && /提示词已更新/.test(appliedState.toast),
+        applyTap.ok
+          ? 'open=' + appliedState.open + ' · toast=' + appliedState.toast.slice(0, 70)
+          : applyTap.detail);
+      // 交还给后面那段既有流程：它假定访谈行在种子态（「已自动暂停」）下被 resume 一次。
+      await cdp.send('Page.reload', { ignoreCache: true }).catch(() => {});
+      await waitForDom(cdp);
+      await dismiss();
+      await waitFor(`(() => {
+        const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
+        return !!row && !!row.querySelector('[data-schedule-paused]');
+      })()`, 8000);
+
       const resumeClick = await clickResume();
       const resumed = await waitFor(`(() => {
         const row = document.querySelector('[data-schedule-row="sched_demo_interview"]');
@@ -11328,9 +11487,11 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         add('每个字段由 data-label 提供左侧标签',
           labels.length >= 3 && labels.every(text => text && text !== 'none' && text !== 'normal'),
           labels.join(' / '));
-        add('卡片里三个操作按钮都在',
-          card.querySelectorAll('.schedules-actions .button').length === 3,
-          'buttons=' + card.querySelectorAll('.schedules-actions .button').length);
+        // 暂停行比别的行多一颗「看看怎么办」（0.103.0），所以按「有没有原因块」数，不写死 3。
+        const expectedButtons = card.querySelector('[data-schedule-paused]') ? 4 : 3;
+        add('卡片里的操作按钮都在（暂停行四颗：执行 / 恢复运行 / 看看怎么办 / 删除）',
+          card.querySelectorAll('.schedules-actions .button').length === expectedButtons,
+          'buttons=' + card.querySelectorAll('.schedules-actions .button').length + ' · 期望=' + expectedButtons);
       }
       // 失败筛选条在 390 宽下必须一行放下、不溢出；卡片里的红字最多两行。
       const filters = [...document.querySelectorAll('[data-schedules-filter]')];
@@ -11443,6 +11604,74 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           ? 'left=' + pausedShot.left + '→' + pausedShot.right + ' · 宽=' + pausedShot.width + ' · clamp=' + pausedShot.clamp
             + ' · 溢出=' + pausedShot.overflow + ' · chip=' + pausedShot.chip
           : '第一张卡片没有原因块');
+      // —— 救急浮层（0.103.0）在 390 宽下：占满宽度（inset: 8px）、正文自己滚且不横向溢出、
+      // 三颗按钮纵向堆叠且高度 ≥44px（拇指尺寸）。看完就关掉，后面的恢复/停用/重试才点得到卡片。
+      const narrowRescueOpen = await clickWithScript(cdp, `
+        const button = document.querySelector('[data-schedule-row="${target}"] [data-schedule-rescue]');
+        if (!button) return { missing: '卡片里没有 [data-schedule-rescue]' };
+        button.scrollIntoView({ block: 'center', inline: 'nearest' });
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      const narrowLoaded = await waitFor(`(() => {
+        const dialog = document.querySelector('[data-schedule-rescue-dialog]');
+        const headline = dialog && dialog.querySelector('[data-rescue-headline]');
+        return !!headline && (headline.textContent || '').trim() ? true : null;
+      })()`, 8000);
+      const narrowShot = await evaluate(cdp, `(() => {
+        const overlay = document.querySelector('.schedules-rescue-overlay');
+        const dialog = document.querySelector('[data-schedule-rescue-dialog]');
+        if (!overlay || !dialog) return null;
+        const body = dialog.querySelector('.schedules-rescue-body');
+        const buttons = [...dialog.querySelectorAll('[data-rescue-apply], [data-rescue-only], [data-rescue-cancel]')];
+        const rects = buttons.map(node => node.getBoundingClientRect());
+        const dialogRect = dialog.getBoundingClientRect();
+        return {
+          left: Math.round(dialogRect.left), right: Math.round(dialogRect.right),
+          width: Math.round(dialogRect.width), innerWidth: window.innerWidth,
+          bodyOverflowY: body ? getComputedStyle(body).overflowY : '',
+          bodyScroll: body ? body.scrollWidth : 0,
+          bodyClient: body ? body.clientWidth : 0,
+          heights: rects.map(rect => Math.round(rect.height)),
+          widths: rects.map(rect => Math.round(rect.width)),
+          tops: rects.map(rect => Math.round(rect.top)),
+          pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
+        };
+      })()`);
+      add('窄屏：「看看怎么办」点开浮层，对话框占满宽度（左右各 8px）',
+        narrowRescueOpen.ok && !!narrowLoaded && !!narrowShot
+          && Math.abs(narrowShot.left - 8) <= 2
+          && Math.abs(narrowShot.right - (narrowShot.innerWidth - 8)) <= 2,
+        narrowShot
+          ? narrowShot.left + '→' + narrowShot.right + ' · 宽=' + narrowShot.width + ' · 视口=' + narrowShot.innerWidth
+          : narrowRescueOpen.detail);
+      add('窄屏：正文可滚（overflow-y: auto）且不横向溢出（scrollWidth <= clientWidth + 2）',
+        !!narrowShot && narrowShot.bodyOverflowY === 'auto'
+          && narrowShot.bodyScroll <= narrowShot.bodyClient + 2 && narrowShot.pageOverflow <= 2,
+        narrowShot
+          ? 'scroll=' + narrowShot.bodyScroll + '/' + narrowShot.bodyClient + ' · overflow-y=' + narrowShot.bodyOverflowY
+            + ' · 页面溢出=' + narrowShot.pageOverflow
+          : '读不到正文');
+      add('窄屏：三颗按钮纵向堆叠、高度各 ≥44px、占满浮层宽度',
+        !!narrowShot && narrowShot.heights.length === 3 && narrowShot.heights.every(height => height >= 44)
+          && narrowShot.tops[0] < narrowShot.tops[1] && narrowShot.tops[1] < narrowShot.tops[2]
+          && narrowShot.widths.every(width => width >= narrowShot.width - 30),
+        narrowShot ? '高=' + narrowShot.heights.join('/') + ' · top=' + narrowShot.tops.join('/') + ' · 宽=' + narrowShot.widths.join('/') : '读不到按钮');
+      await clickWithScript(cdp, `
+        const button = document.querySelector('[data-rescue-cancel]');
+        if (!button) return { missing: '没有 [data-rescue-cancel]' };
+        const rect = button.getBoundingClientRect();
+        const x = Math.round(rect.x + rect.width / 2);
+        const y = Math.round(rect.y + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, inside: !!hit && (hit === button || button.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`);
+      await waitFor(`(() => !document.querySelector('[data-schedule-rescue-dialog]'))()`, 6000);
+      await dismiss();
+
       const resumeTap = await clickWithScript(cdp, `
         const button = document.querySelector('[data-schedule-row="${target}"] [data-schedule-resume]');
         if (!button) return { missing: '卡片里没有 [data-schedule-resume]' };
