@@ -885,6 +885,18 @@ export const api = {
     () => del<Deleted>(`/session-schedules/${segment(id)}`),
     () => mock.deleteSessionSchedule(id),
   ),
+  /**
+   * 恢复被系统自动暂停的任务：`enabled: true` + `pausedReason: null`。
+   *
+   * 与「启用」不是同一条路：人是按停的就该按人再开（`PATCH enabled`），系统按停的要用这个
+   * 端点把原因一起清掉——否则行上会留着一句「已自动暂停」而状态是「启用」，自相矛盾。
+   * 后端**不改 `next_run_at`**：暂停多发生在一串失败之后，那个时刻通常已经过去，
+   * 恢复后的下一轮 tick 就会领走它（演示的 mock 照抄这条语义）。
+   */
+  resumeSchedule: (id: string) => via(
+    () => post<SessionSchedule>(`/session-schedules/${segment(id)}/resume`),
+    () => mock.resumeSchedule(id),
+  ),
   /** 只「置到期」：`due: true` 表示已排进下一轮 tick，不代表已经跑完。 */
   runSessionSchedule: (id: string) => via(
     () => post<{ due: boolean; schedule: SessionSchedule }>(`/session-schedules/${segment(id)}/run`),

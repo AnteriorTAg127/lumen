@@ -1904,6 +1904,8 @@ export interface SkillDraftDeleted { deleted: true; name: string }
  * - `nextRunAt` 是**排期**，不是「已经跑过」；`POST …/{id}/run` 只把它拉到当下，
  *   `runs` 与 `lastRunAt` 仍然停在上一轮——它们只有服务端 tick 真正跑完才动。
  * - `lastError` 非空表示上一轮失败，正文原样来自执行侧，界面不做截断加工。
+ * - `pausedReason` 非空表示这次 `enabled: false` 是**系统按的**（调度器连续 5 轮没产出），
+ *   不是人按的：界面状态写「已自动暂停」、行下给出原因，并把「启用」换成「恢复运行」。
  */
 export interface SessionSchedule {
   id: string;
@@ -1920,6 +1922,13 @@ export interface SessionSchedule {
   lastMessageId?: string | null;
   /** 上一轮的结论摘要，服务端已截到 200 字（末尾可能带 `…`）；没结果时为 `null`。 */
   lastSummary?: string | null;
+  /**
+   * 自动暂停的原因（调度器写的整句人话）。非空 ⇒ `enabled` 为 `false` 且是系统按的。
+   *
+   * 旧数据 / 手按的停用没有这个字段，所以是可选且可为 `null`；判定一律用
+   * `!!pausedReason?.trim()`，不要把 `undefined` 和空串当成两种状态。
+   */
+  pausedReason?: string | null;
   createdAt: IsoUtc;
   updatedAt: IsoUtc;
 }

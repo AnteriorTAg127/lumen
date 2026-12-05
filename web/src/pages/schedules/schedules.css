@@ -163,6 +163,46 @@
 .schedules-action.is-danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 30%, var(--line)); background: color-mix(in srgb, var(--danger) 6%, var(--surface)); }
 .schedules-action.is-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 13%, var(--surface)); border-color: var(--danger); }
 .schedules-action:disabled { opacity: .5; cursor: not-allowed; }
+/* 「恢复运行」是唯一的正向出路（人按停的用「启用」）：给它一点强调，别和三颗次要按钮一样灰。 */
+.schedules-action.is-resume {
+  color: var(--accent); border-color: color-mix(in srgb, var(--accent) 38%, var(--line));
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+.schedules-action.is-resume:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 15%, var(--surface)); border-color: var(--accent);
+}
+
+/* ---------------------------------------------------------------- 自动暂停 */
+/* 状态列第三态：系统按停的。不跟「禁用」共用灰——灰是「人按的，没人管也行」，
+   这条是「调度器替你止损了，得有人去改提示词或调步数上限」，所以用琥珀。 */
+.schedules-chip.is-paused {
+  color: var(--warn, #d08a3a);
+  border-color: color-mix(in srgb, var(--warn, #d08a3a) 38%, var(--line));
+  background: color-mix(in srgb, var(--warn, #d08a3a) 10%, var(--surface));
+}
+/* 原因块跨满整行（grid 里就是 1 / -1），跟着行往下读：状态「已自动暂停」→ 为什么。
+   `min-width: 0` + `overflow-wrap` 是窄屏不横向溢出的关键：原因是一整句中文，靠 flex 收缩
+   是收不住的，得允许它在任意字符处断行。 */
+.schedules-paused {
+  grid-column: 1 / -1; display: flex; align-items: flex-start; gap: 6px;
+  min-width: 0; margin: 3px 0 0; padding: 5px 9px;
+  border: 1px solid color-mix(in srgb, var(--warn, #d08a3a) 26%, var(--line));
+  border-radius: 8px; background: color-mix(in srgb, var(--warn, #d08a3a) 7%, var(--surface));
+  color: var(--warn, #d08a3a); font-size: 11.5px; line-height: 1.55;
+}
+/* 图标不参与收缩，也不被 clamp 影响：它在文本左边单独一格。 */
+.schedules-paused-icon { flex: 0 0 auto; margin-top: 1px; }
+/* 只露两行，全文在 `title` 里（和行内红字、运行历史里的错误同一套口径）。 */
+.schedules-paused-text {
+  min-width: 0;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; overflow-wrap: anywhere; word-break: break-word;
+}
+/* 恢复失败：就地留着（toast 会飘走，这是要人看着再点一次的东西），红色与行内红字同色。 */
+.schedules-resume-error {
+  grid-column: 1 / -1; margin: 3px 0 0; min-width: 0;
+  color: var(--danger); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere;
+}
 
 /* ---------------------------------------------------------------- 窄屏：表格转卡片 */
 @media (max-width: 1080px) {
@@ -186,6 +226,8 @@
 
 @media (max-width: 760px) {
   .schedules-create { grid-template-columns: minmax(0, 1fr); gap: 11px; }
+  /* 原因块换到卡片里就是普通一块：别再占满 grid，靠 padding 贴边即可。 */
+  .schedules-paused { margin-top: 6px; }
   .schedules-field-prompt { grid-column: auto; }
   .schedules-flag { padding-top: 0; }
   .schedules-submit { justify-self: stretch; padding-top: 0; }
@@ -291,4 +333,13 @@
   .schedules-run { gap: 3px 8px; }
   /* 窄屏宁可行内换行，也不让「8 步 · 撞到步数上限」把面板顶宽。 */
   .schedule-run-shape { white-space: normal; }
+}
+
+/* ---------------------------------------------------------------- ≤720px：手指尺寸 */
+/* 390px 宽的机器上，「恢复运行」和「删除」并排；`min-height/min-width` 44px 是能点准的下限
+   （行内按钮平时是 30px，那是鼠标的尺寸）。原因块靠上面那条 `overflow-wrap: anywhere`
+   断行，这里只再收一下内边距，避免它把卡片顶出视口。 */
+@media (max-width: 720px) {
+  .schedules-action.is-resume { min-height: 44px; min-width: 44px; }
+  .schedules-paused { padding: 6px 8px; gap: 5px; }
 }

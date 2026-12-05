@@ -1484,7 +1484,12 @@ function pluginLogSessionSummaries(entries: PluginLogEntry[]): PluginLogSessionS
 
 /* ------------------------------------------------------------ 会话定时任务（演示） */
 /**
- * 演示用的定时任务：三条刚好覆盖界面的三种形态——启用的、禁用的、上一轮失败的。
+ * 演示用的定时任务：三条刚好覆盖界面的三种「停/开」形态——人开着的（晨间摘要）、
+ * 人按停的（周报，`pausedReason` 为空）、**系统按停的**（访谈：`enabled: false` +
+ * `pausedReason`，状态写「已自动暂停」，操作列给「恢复运行」而不是「启用」）。
+ *
+ * 访谈那条同时保留 `lastError`：自动暂停是「连续 5 轮没产出」的止损，不等于最后那次
+ * 执行没出错——两件事都要看得见，所以红字与原因块并存（行上先红字、再原因块）。
  *
  * 时间线在模块加载时算一次（`now + everySecs`），和真后端「创建不立刻跑」一致；
  * 之后所有写路径都只是在这个数组上改，不做持久化——演示库刷新即回到这三条，
@@ -1517,8 +1522,13 @@ const scheduleSeeds = (): SessionSchedule[] => {
     {
       id: 'sched_demo_interview', sessionId: 'research', name: '访谈摘要回灌',
       prompt: '把最近一轮访谈记录里的阻力点提炼成三条主题。',
-      everySecs: 1800, enabled: true, lastRunAt: at(-1800), nextRunAt: at(300),
+      // 系统按停：`enabled` 是 false，但排期没停——`resumeSchedule` **不改** `next_run_at`
+      // （和后端同一口径），所以这里仍留着一个未来的 `nextRunAt`：恢复后它按原节奏被领走。
+      // 演示数据不把它造成「已经过期」，是假库的取舍：过期行会永远排在列表最前，
+      // 把「新建 60 秒的任务排到最前」那条排序证据顶掉。
+      everySecs: 1800, enabled: false, lastRunAt: at(-1800), nextRunAt: at(300),
       lastError: '提供商没有返回响应：mock 流在 30 秒内没有送出任何事件（演示数据，不是真跑）',
+      pausedReason: '连续 5 轮没有产出（最近一次停在撞到步数上限），已自动暂停；改好提示词或调高步数上限后在页面上点「恢复」',
       lastSummary: '这一轮按阻力点把访谈记录重新归并了一遍：第一类是排期信息不够明确，用户不知道下一次到底什么时候跑；第二类是结果散在会话里，回头找不到上一次输出；第三类是失败之后没有可见的证据，重试像在碰运气。建议先把最近结果放进列表，再补一条跳转到原消息的入口，最后把失败原因留在原地看着下一轮是否真的修好。另外两位受访者都提到，如果列表能直接摘出结论，就不必每次点进会话翻记录；他们愿意接受摘要被截断，但希望悬停…',
       lastMessageId: 'msg_demo_interview_summary',
       runs: 7, createdAt: created, updatedAt: at(-1800),
@@ -1605,6 +1615,9 @@ const digestRuns = (): ScheduleRun[] => [
  *
  * 六种停因里 `max_steps` 最需要解释——它不是失败，但必须有人去调 `max_turn_steps`
  * 或改提示词。只把它留在类型里、演示里看不到，等于没做这个功能。
+ *
+ * 这一条同时是那行「已自动暂停」的证据：原因块里的「最近一次停在撞到步数上限」
+ * 指的就是这里唯一的 8 步 `max_steps`（种子只有 1 条历史，所以对得上）。
  */
 const interviewRuns = (): ScheduleRun[] => [
   demoRun('run_demo_interview_1', 30, 'empty', 8, 'max_steps', { scheduleId: 'sched_demo_interview' }),
@@ -2757,6 +2770,25 @@ export const mock = {
     const current = requireSchedule(id);
     sessionSchedules.splice(sessionSchedules.indexOf(current), 1);
     return deleted(id);
+  },
+  /**
+   * 恢复被系统自动暂停的任务：`enabled: true` + `pausedReason: null`。
+   *
+   * 与 `patchSessionSchedule({ enabled: true })` 的分工照抄后端的两个动词：
+   * 人按停的用 PATCH 开回来，系统按停的用这个把原因一并清掉——否则行上会留着
+   * 「已自动暂停」而状态是「启用」。**不改 `nextRunAt`**（真后端同样只改这两列）：
+   * 暂停多发生在一串失败之后，那个时刻通常已经过去，恢复后的下一轮 tick 就会领走它。
+   */
+  resumeSchedule: (id: string): SessionSchedule => {
+    const current = requireSchedule(id);
+    const next: SessionSchedule = {
+      ...current,
+      enabled: true,
+      pausedReason: null,
+      updatedAt: new Date().toISOString(),
+    };
+    sessionSchedules.splice(sessionSchedules.indexOf(current), 1, next);
+    return clone(next);
   },
   /** 只置到期：`nextRunAt = now`，`runs` / `lastRunAt` 不动（真跑是 tick 的事）。 */
   runSessionSchedule: (id: string) => {

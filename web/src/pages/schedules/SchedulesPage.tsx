@@ -6,8 +6,13 @@
  * （上一轮失败的行叫「重试」，接口同一个），但成功后的文案是「已排入下一轮 · 15 秒内」：
  * 说成「已执行」会让用户盯着 `runs` 不动，以为坏了。重试**不擦** `lastError`：
  * 错误是上一轮执行的结论，只有服务端下一次真正跑完才能改写它。
+ *
+ * 0.102.0：`pausedReason` 非空表示这一行是被**调度器**按停的（连续 5 轮没产出），
+ * 和人按的「停用」是两件事，所以状态文案分开写（「已自动暂停」vs「禁用」）、行下补一条
+ * 原因块、操作列把「启用」换成「恢复运行」（走 `POST …/resume`，把原因一起清掉）。
+ * 原因块与红字可以同时存在：止损说的是「一直没产出」，红字说的是「最近那次出错」。
  */
-import { CalendarClock, ChevronRight, CircleAlert, History, Play, Plus, Power, RefreshCw, Trash2 } from 'lucide-react';
+import { CalendarClock, ChevronRight, CircleAlert, CirclePause, History, Play, Plus, Power, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../lib/api';
 import type { NewSessionSchedule, ScheduleRun, ScheduleRunOutcome, ScheduleStopReason, Session, SessionSchedule } from '../../lib/types';
@@ -131,6 +136,8 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
   const [retried, setRetried] = useState<Record<string, true>>({});
   const [filter, setFilter] = useState<ScheduleFilter>(filterFromLocation);
   const [busy, setBusy] = useState<Record<string, true>>({});
+  /** 每行的「恢复运行」失败原因：失败时行保持原样（仍显示已自动暂停），错误留在行下。 */
+  const [resumeError, setResumeError] = useState<Record<string, string>>({});
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState('');
   const [sessionId, setSessionId] = useState('');
@@ -291,6 +298,29 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
     finally { setBusy(current => { const copy = { ...current }; delete copy[item.id]; return copy; }); }
   };
 
+  /**
+   * 恢复被系统自动暂停的任务。
+   *
+   * 和 `toggle` 分两条路：人按停的用 PATCH 开回来，系统按停的必须走 `resume` 把
+   * `pausedReason` 一起清掉——否则状态会变「启用」而行下还挂着「已自动暂停」。
+   * 失败时**不动这一行**（原因块留着，人能再点一次），错误就地显示在行下。
+   */
+  const resume = async (item: SessionSchedule) => {
+    if (busy[item.id]) return;
+    setBusy(current => ({ ...current, [item.id]: true }));
+    setResumeError(current => { const next = { ...current }; delete next[item.id]; return next; });
+    try {
+      const next = await api.resumeSchedule(item.id);
+      setItems(current => sortSchedules(current.map(row => row.id === item.id ? next : row)));
+      // 文案替人把下一步说清：恢复只是把任务放回队列，提示词没改的话下一轮还是空产出。
+      notify(`已恢复「${next.name}」：下一轮 tick 就会跑，先确认提示词已改`);
+    } catch (cause) {
+      setResumeError(current => ({ ...current, [item.id]: errorText(cause) }));
+    } finally {
+      setBusy(current => { const copy = { ...current }; delete copy[item.id]; return copy; });
+    }
+  };
+
   const remove = async (item: SessionSchedule) => {
     // 二次确认就用浏览器自带的：这一页没有自己的弹窗系统，为此造一个不值。
     if (!window.confirm(`删除定时任务「${item.name}」？删除后这个会话不会再被它叫醒。`)) return;
@@ -415,6 +445,9 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
             const isPending = pending[item.id] === true;
             const running = busy[item.id] === true;
             const retry = !!item.lastError;
+            // 原因非空 = 系统按停的（调度器连续 5 轮没产出）：状态、操作列、行下原因块都跟着变。
+            const pausedReasonText = (item.pausedReason ?? '').trim();
+            const paused = pausedReasonText.length > 0;
             // 空串/全空白等于「没有结果」：不渲染，绝不显示「暂无结果」占位。
             const summary = (item.lastSummary ?? '').trim();
             const resultOpen = openResults[item.id] === true;
@@ -499,7 +532,10 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                 </span>
               </div>
               <div className="schedules-cell" data-label="状态">
-                <span className={`schedules-chip ${item.enabled ? 'is-on' : 'is-off'}`}>{item.enabled ? '启用' : '禁用'}</span>
+                {/* 三态：系统按停的「已自动暂停」不复用「禁用」——一个是调度器按的，一个是人按的。 */}
+                <span className={`schedules-chip ${paused ? 'is-paused' : item.enabled ? 'is-on' : 'is-off'}`}
+                  data-schedule-state={paused ? 'paused' : item.enabled ? 'on' : 'off'}
+                >{paused ? '已自动暂停' : item.enabled ? '启用' : '禁用'}</span>
               </div>
               <div className="schedules-cell schedules-actions">
                 <button
@@ -515,13 +551,21 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                 >{retry
                   ? <RefreshCw size={13} aria-hidden="true"/>
                   : <Play size={13} aria-hidden="true"/>} {retry ? '重试' : '立即执行'}</button>
-                <button
+                {/* 系统按停的行没有「启用/停用」：已经停了，人能做的是「恢复运行」（连带清原因）。 */}
+                {paused ? <button
+                  type="button"
+                  className="button secondary schedules-action is-resume"
+                  data-schedule-resume=""
+                  disabled={running}
+                  title="清掉「已自动暂停」并放回队列：下一轮 tick 就会跑（先确认提示词已改）"
+                  onClick={() => void resume(item)}
+                ><RotateCcw size={13} aria-hidden="true"/> 恢复运行</button> : <button
                   type="button"
                   className="button secondary schedules-action"
                   data-schedule-toggle=""
                   disabled={running}
                   onClick={() => void toggle(item)}
-                ><Power size={13} aria-hidden="true"/> {item.enabled ? '停用' : '启用'}</button>
+                ><Power size={13} aria-hidden="true"/> {item.enabled ? '停用' : '启用'}</button>}
                 <button
                   type="button"
                   className="button secondary schedules-action is-danger"
@@ -530,6 +574,20 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                   onClick={() => void remove(item)}
                 ><Trash2 size={13} aria-hidden="true"/> 删除</button>
               </div>
+              {/* 系统按停的原因：整行下方一条，图标 + 全文（两行 clamp，`title` 始终是全文）。
+                  与上面的红字并存是有意的：红字说「最近那次出错」，这条说「连续几轮没产出，止损了」。 */}
+              {paused && <div
+                className="schedules-paused"
+                data-schedule-paused=""
+                role="note"
+                title={pausedReasonText}
+              >
+                <CirclePause className="schedules-paused-icon" size={13} aria-hidden="true"/>
+                <span className="schedules-paused-text">{pausedReasonText}</span>
+              </div>}
+              {resumeError[item.id] && <p className="schedules-resume-error" data-schedule-resume-error="" role="alert">
+                恢复失败：{resumeError[item.id]}
+              </p>}
               {/* 展开区整块跨列；收起时这里什么都不渲染（不是 display:none，那会留着数据）。 */}
               {runsOpen && <div
                 className="schedules-runs"
