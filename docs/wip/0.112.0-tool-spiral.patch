@@ -1,0 +1,1579 @@
+diff --git a/crates/lumen-api/src/openapi.rs b/crates/lumen-api/src/openapi.rs
+index 3d327e5..85a5af2 100644
+--- a/crates/lumen-api/src/openapi.rs
++++ b/crates/lumen-api/src/openapi.rs
+@@ -1271,6 +1271,15 @@ pub fn routes() -> Vec<Route> {
+             "读取恢复尝试时间线与趋势",
+             false,
+         ),
++        // 0.112.0：一轮的工具调用分布（同工具同参数重复了几次）。`/attempts` 是
++        // 任务级「改提示词有没有用」，这条是单条消息级「这一轮是在打转还是在前进」。
++        (
++            "GET",
++            "/api/session-schedules/{id}/spiral",
++            "编排",
++            "读取一轮的工具调用重复分布",
++            false,
++        ),
+         ("POST", "/api/teams/roots", "编排", "创建根会话", false),
+         ("GET", "/api/teams/runs", "编排", "列出运行", false),
+         ("POST", "/api/teams/runs", "编排", "创建运行", false),
+@@ -1954,6 +1963,63 @@ fn capacity_followup_schema() -> Value {
+     })
+ }
+ 
++/// 一条消息的工具调用分布（0.112.0）：`GET /api/session-schedules/{id}/spiral` 的回执。
++fn tool_spiral_schema() -> Value {
++    json!({
++        "type": "object",
++        "description": "这一轮把步数花在哪了。calls 是工具调用总数，distinct 是不同 (工具, 归一化参数) 组合数，worst 是单个组合的最大重复次数——calls 远大于 distinct 才叫「工具调用没收敛」",
++        "required": ["messageId", "calls", "distinct", "worst", "repeats"],
++        "properties": {
++            "messageId": {
++                "type": "string",
++                "description": "被解读的那一轮（assistant 消息 id），就是查询参数 message 或其缺省落到的那条"
++            },
++            "calls": {
++                "type": "integer",
++                "minimum": 0,
++                "description": "这一轮的工具调用总数。0 = 这一轮存在但没用工具（合法回执，与「找不到这一轮」的 404 不同）"
++            },
++            "distinct": {
++                "type": "integer",
++                "minimum": 0,
++                "description": "不同 (工具, 归一化参数) 组合数。参数能解析成 JSON 就按键排序后比，所以 {\"b\":1,\"a\":2} 与 {\"a\":2,\"b\":1} 算同一份；解析失败按原字符串 trim 后比"
++            },
++            "worst": {
++                "type": "integer",
++                "minimum": 0,
++                "description": "单个组合的最大重复次数；没有工具调用时为 0。worst 等于 calls 且 calls>1 就是典型的原地打转"
++            },
++            "repeats": {
++                "type": "array",
++                "maxItems": 5,
++                "description": "count >= 2 的组合，按 count 降序、tool 升序（同 tool 同 count 再按 argsPreview 升序）；**同工具不同参数不算重复**",
++                "items": { "$ref": "#/components/schemas/ToolRepeat" }
++            }
++        }
++    })
++}
++
++/// `ToolSpiral.repeats[]` 的一项（0.112.0）。
++fn tool_repeat_schema() -> Value {
++    json!({
++        "type": "object",
++        "required": ["tool", "argsPreview", "count"],
++        "properties": {
++            "tool": { "type": "string", "description": "工具名（如 read_file），原样来自 ToolCall.name" },
++            "argsPreview": {
++                "type": "string",
++                "maxLength": 121,
++                "description": "参数预览：单行（连续空白压成一个空格）、按**字符**截前 120 个，超长补一个「…」，最多 121 个字符。取这一组第一次出现的原文，所以两次请求同一轮得到同一个值"
++            },
++            "count": {
++                "type": "integer",
++                "minimum": 2,
++                "description": "这个 (工具, 归一化参数) 组合在这一轮里出现的次数；至少 2 才会出现在 repeats 里"
++            }
++        }
++    })
++}
++
+ /// 预设请求体 schema（POST 与 PATCH 共用；PATCH 靠“字段缺省即不改”实现局部更新）。
+ fn preset_schema() -> Value {
+     json!({
+@@ -2832,6 +2898,41 @@ pub fn document() -> Value {
+                         没有任何恢复尝试是 200 + 空 items（trend.latest=null、advice 为空串），不是 404"
+                 });
+             }
++            ("GET", "/api/session-schedules/{id}/spiral") => {
++                query_parameters.push(json!({
++                    "name": "message",
++                    "in": "query",
++                    "required": false,
++                    "schema": { "type": "string" },
++                    "description": "哪一轮的 message_id。缺省（或空串）就落到这个任务窗口内\
++                        最近一条撞上步数上限的轮次（与 /insights 的 targets[].lastMessageId 同一口径、\
++                        同一个 30 天窗口）。显式传时必须属于**这个任务**跑出的轮回，\
++                        否则 404——messages 表是全库共享的，不校验归属就是「用任意 id 读别人对话」"
++                }));
++                op["responses"]["200"] = json!({
++                    "description": "{ messageId, calls, distinct, worst, repeats:[{tool,argsPreview,count}] }。\
++                        calls 是这一轮的工具调用总数，distinct 是不同 (工具, 归一化参数) 组合数，\
++                        worst 是单个组合的最大重复次数。**calls 远大于 distinct 才叫打转**：\
++                        calls == distinct 说明每一步都在往前走，步数花得正常。\
++                        repeats 只含 count >= 2 的组合，按 count 降序、tool 升序（同 tool 同 count 再按 argsPreview 升序），\
++                        最多 5 条。归一化：参数能解析成 JSON 就按键排序后比（{\"b\":1,\"a\":2} 与 {\"a\":2,\"b\":1} 是同一份），\
++                        解析失败按原字符串 trim 后比；**同一工具不同参数不算重复**。\
++                        calls=0（这一轮存在但没用工具）是合法回执，不是 404",
++                    "content": {
++                        "application/json": {
++                            "schema": { "$ref": "#/components/schemas/ToolSpiral" }
++                        }
++                    }
++                });
++                op["responses"]["404"] = json!({
++                    "description": "三种原因，文案各不相同：\
++                        ①「定时任务 {id} 不存在」——任务 id 本身错了；\
++                        ②「这个任务还没有撞过步数上限的轮次」——缺省 message 且窗口内没有 max_steps 轮次\
++                        （没有可解释的对象，不是参数错）；\
++                        ③「这条消息不是这个定时任务跑出来的」——显式传了 message，但 session_schedule_runs\
++                        里没有 (schedule_id, message_id) 这一对（防越权探测）"
++                });
++            }
+             _ => {}
+         }
+         // 套用预设是唯一会同时动人格与会话的路由：响应里把两部分都回给前端。
+@@ -3596,6 +3697,8 @@ pub fn document() -> Value {
+                 "InsightTarget": insight_target_schema(),
+                 "ScheduleInsights": schedule_insights_schema(),
+         "CapacityFollowup": capacity_followup_schema(),
++                "ToolSpiral": tool_spiral_schema(),
++                "ToolRepeat": tool_repeat_schema(),
+                 "AgentPreset": agent_preset_schema(),
+                 "SkillSummary": skill_summary_schema(),
+                 "DraftSummary": draft_summary_schema(),
+diff --git a/crates/lumen-api/src/routes/schedules.rs b/crates/lumen-api/src/routes/schedules.rs
+index 59abbfc..eec03c5 100644
+--- a/crates/lumen-api/src/routes/schedules.rs
++++ b/crates/lumen-api/src/routes/schedules.rs
+@@ -22,7 +22,8 @@ use axum::http::StatusCode;
+ use axum::routing::{get, post};
+ use axum::{Json, Router};
+ use lumen_store::{
+-    NewSessionSchedule, SessionSchedule, SessionSchedulePatch, RECOVERY_ATTEMPTS_DEFAULT,
++    NewSessionSchedule, SessionSchedule, SessionSchedulePatch, ToolSpiral,
++    RECOVERY_ATTEMPTS_DEFAULT,
+     RECOVERY_ATTEMPTS_LIMIT_MAX, SCHEDULE_INSIGHTS_DAYS_DEFAULT, SCHEDULE_INSIGHTS_DAYS_MAX,
+     SCHEDULE_INSIGHTS_DAYS_MIN, SCHEDULE_RUNS_LIMIT_MAX,
+ };
+@@ -74,6 +75,11 @@ pub fn router() -> Router<Arc<AppState>> {
+         // 回答「这个任务跑过什么」，`/attempts` 回答「我改提示词到底有没有用」，
+         // 两个问题的时间窗与条数完全不同（一个 200，一个 50）。
+         .route("/session-schedules/{id}/attempts", get(list_attempts))
++        // 0.112.0：这一轮把步数花在哪了。`/attempts` 回答「改提示词有没有用」，
++        // `/spiral` 回答「这一轮到底在打转还是在往前走」——后者看的是**单条消息**
++        // 里的工具调用分布，不是任务级聚合，所以它带一个 `message` 查询参数，
++        // 而不是又一个 `limit`。
++        .route("/session-schedules/{id}/spiral", get(tool_spiral))
+ }
+ 
+ /// `GET /api/session-schedules?session=<id>`
+@@ -350,3 +356,67 @@ async fn resume_schedule(
+     let schedule = state.store.resume_session_schedule(&id).await.api()?;
+     Ok(Json(schedule))
+ }
++
++/// `GET /api/session-schedules/{id}/spiral?message=<id>` 的查询参数（0.112.0）。
++///
++/// 收成 `Option<String>` 而不是必填：多数时候用户问的是「刚才那轮为什么卡住」，
++/// 他不知道也不该去抄 message id——缺省就落到这个任务最近一条撞上限的轮次上。
++#[derive(Debug, Default, Deserialize)]
++pub struct SpiralQuery {
++    #[serde(default)]
++    pub message: Option<String>,
++}
++
++/// `GET /api/session-schedules/{id}/spiral`：这一轮把步数花在同一个工具同一份参数上
++/// 多少回。
++///
++/// 三种 404，语义完全不同，文案必须分开（合一句会让用户去查错误的东西）：
++///
++/// 1. 任务不存在 → `定时任务 {id} 不存在`；
++/// 2. 没传 `message` 且这个任务没有撞过步数上限 → 「还没有撞过步数上限的轮次」，
++///    此时**没有可解释的对象**，不是参数错；
++/// 3. 传了 `message` 但这条消息不在这个任务的运行记录里 → 「不是这个定时任务跑
++///    出来的」。`messages` 表是全库共享的，缺这道校验等于给了「用任意 message id
++///    读别人对话」的探测口。
++///
++/// 成功返回 `{messageId, calls, distinct, worst, repeats:[…]}`；`calls == 0` 是
++/// 合法结果（这一轮存在但没用工具），与「找不到这一轮」不是一回事。
++async fn tool_spiral(
++    State(state): State<Arc<AppState>>,
++    Path(id): Path<String>,
++    Query(query): Query<SpiralQuery>,
++) -> ApiResult<Json<ToolSpiral>> {
++    state.store.get_session_schedule(&id).await.api()?;
++    // 空串按「没传」处理：前端把未选中的输入框序列化成 `message=` 是常态，
++    // 那种空值直接 404「不是这个任务跑出来的」会怪到用户头上。
++    let explicit = query
++        .message
++        .as_deref()
++        .map(str::trim)
++        .filter(|message| !message.is_empty());
++    let message_id = match explicit {
++        Some(message_id) => {
++            if !state
++                .store
++                .schedule_run_has_message(&id, message_id)
++                .await
++                .api()?
++            {
++                return Err(ApiError::not_found("这条消息不是这个定时任务跑出来的"));
++            }
++            message_id.to_owned()
++        }
++        None => state
++            .store
++            .latest_spiral_message_id(&id)
++            .await
++            .api()?
++            .ok_or_else(|| ApiError::not_found("这个任务还没有撞过步数上限的轮次"))?,
++    };
++    match state.store.tool_spiral(&message_id).await.api()? {
++        Some(spiral) => Ok(Json(spiral)),
++        // 运行记录里有这个 message_id，但消息本体已经被删（会话清理、手动删除）。
++        // 这不是「不属于这个任务」，也不是「没撞过上限」，所以第三种文案。
++        None => Err(ApiError::not_found("这条消息已经不在库里了")),
++    }
++}
+diff --git a/crates/lumen-api/tests/openapi.rs b/crates/lumen-api/tests/openapi.rs
+index 6b5a1a8..2e281d5 100644
+--- a/crates/lumen-api/tests/openapi.rs
++++ b/crates/lumen-api/tests/openapi.rs
+@@ -83,10 +83,10 @@ async fn openapi_lists_every_route() {
+     // `paths.len()` 是路径条数（一个路径可挂多个方法），对账看的是后者。
+     assert_eq!(
+         operation_count(paths),
+-        253,
++        254,
+         "openapi 的 method×path 条数与实际路由不一致（新增/删除端点后同步改这个数字）"
+     );
+-    assert_eq!(paths.len(), 205, "路径条数与实际路由去重后的路径数不一致");
++    assert_eq!(paths.len(), 206, "路径条数与实际路由去重后的路径数不一致");
+ 
+     // 0.20.0 补登记的几条：插件页桥、冲突裁决、插件状态、出网探针。
+     let documented = [
+@@ -114,6 +114,8 @@ async fn openapi_lists_every_route() {
+         ("/api/session-schedules/{id}/rescue", "get"),
+         // 0.105.0：恢复尝试时间线（带 verdict 的那几轮 + 纯算出来的趋势建议）。
+         ("/api/session-schedules/{id}/attempts", "get"),
++        // 0.112.0：一轮的工具调用分布（同工具同参数重复了几次）。
++        ("/api/session-schedules/{id}/spiral", "get"),
+         // 0.70.0：套用前预览（只读，不落库）。
+         ("/api/sessions/{id}/preset/{preset_id}/preview", "get"),
+         // 0.72.0：撤销最近一次套用（只回退一步）。
+@@ -1310,3 +1312,68 @@ async fn openapi_documents_schedule_insights() {
+         "advice 是 [string, null]：{followup}"
+     );
+ }
++
++/// 0.112.0：`/spiral` 与 `ToolSpiral` / `ToolRepeat` 的文档要能独立读懂。
++///
++/// 这里盯三个最容易写坏的地方：`repeats[]` 的形状没给名字（客户端只能当
++/// `object` 猜）、`count` 没写 `minimum: 2`（等于允许出现一条 count=1 的「重复」）、
++/// 404 只说了「资源不存在」（用户分不清「没撞过上限」与「这条消息不是这个任务的」）。
++#[tokio::test]
++async fn openapi_documents_tool_spiral() {
++    let document = fetch_document().await;
++    let paths = paths(&document);
++
++    let spiral = &paths["/api/session-schedules/{id}/spiral"]["get"];
++    let parameters = spiral["parameters"].as_array().expect("spiral 要声明参数");
++    let message = parameters
++        .iter()
++        .find(|parameter| parameter["name"] == "message")
++        .expect("spiral 要声明 message 查询参数");
++    assert_eq!(message["in"], "query");
++    assert_eq!(message["required"], false, "message 缺省要能用");
++
++    let schema = &document["components"]["schemas"]["ToolSpiral"];
++    for field in ["messageId", "calls", "distinct", "worst", "repeats"] {
++        assert!(
++            schema["required"]
++                .as_array()
++                .is_some_and(|fields| fields.iter().any(|entry| entry == field)),
++            "ToolSpiral.{field} 必须必填：{schema}"
++        );
++    }
++    assert_eq!(
++        schema["properties"]["repeats"]["items"]["$ref"], "#/components/schemas/ToolRepeat",
++        "repeats 的条目形状要有名字可引用"
++    );
++
++    let repeat = &document["components"]["schemas"]["ToolRepeat"];
++    for field in ["tool", "argsPreview", "count"] {
++        assert!(
++            repeat["required"]
++                .as_array()
++                .is_some_and(|fields| fields.iter().any(|entry| entry == field)),
++            "ToolRepeat.{field} 必须必填：{repeat}"
++        );
++    }
++    assert_eq!(
++        repeat["properties"]["count"]["minimum"], 2,
++        "count 至少 2 才叫重复：{repeat}"
++    );
++    assert_eq!(
++        schema["properties"]["repeats"]["maxItems"], 5,
++        "repeats 最多 5 条：{schema}"
++    );
++
++    let not_found = spiral["responses"]["404"]["description"]
++        .as_str()
++        .expect("404 要有中文描述");
++    for reason in [
++        "还没有撞过步数上限的轮次",
++        "不是这个定时任务跑出来的",
++    ] {
++        assert!(
++            not_found.contains(reason),
++            "404 描述缺「{reason}」：{not_found}"
++        );
++    }
++}
+diff --git a/crates/lumen-api/tests/session_schedules.rs b/crates/lumen-api/tests/session_schedules.rs
+index 9e2f62e..6148053 100644
+--- a/crates/lumen-api/tests/session_schedules.rs
++++ b/crates/lumen-api/tests/session_schedules.rs
+@@ -27,6 +27,7 @@ use lumen_agent::AgentService;
+ use lumen_api::AppState;
+ use lumen_core::config::AppConfig;
+ use lumen_core::ids;
++use lumen_core::models::{Message, Role, ToolCall};
+ use lumen_mcp::McpManager;
+ use lumen_store::{NewScheduleRun, RunVerdict, ScheduleRunOutcome, Store};
+ use lumen_tools::ToolRegistry;
+@@ -1412,3 +1413,182 @@ async fn insights_targets_carry_last_max_steps_message_id() {
+     );
+     assert_eq!(targets[0]["runs"], 2, "{body}");
+ }
++
++// ---------------------------------------------------------------------------
++// 0.112.0：`GET /api/session-schedules/{id}/spiral`——这一轮把步数花在哪了
++// ---------------------------------------------------------------------------
++
++/// 往库里种一轮：`id` 显式指定（要跟运行记录里的 message_id 对上），
++/// `calls` 是 `(工具名, 参数原文)`。
++async fn seed_turn(store: &Store, session_id: &str, id: &str, calls: &[(&str, &str)]) {
++    let seq = store.next_message_seq(session_id).await.unwrap();
++    let mut message = Message::new(session_id, seq, Role::Assistant);
++    message.id = id.to_owned();
++    message.tool_calls = calls
++        .iter()
++        .enumerate()
++        .map(|(index, (name, arguments))| ToolCall {
++            id: format!("{id}_call_{index}"),
++            name: (*name).to_owned(),
++            arguments: (*arguments).to_owned(),
++        })
++        .collect();
++    store.insert_message(message).await.unwrap();
++}
++
++/// 缺省 `message` 时落到窗口内最近一条 `max_steps` 轮；显式传定到的那条也一样。
++#[tokio::test]
++async fn spiral_defaults_to_latest_max_steps_round() {
++    let (_dir, app, store) = fixture().await;
++    let session = seed_session(&app, "打转诊断").await;
++    let schedule = seed_schedule(&app, &session, "撞线那轮").await;
++    let now = Utc::now();
++
++    // 早一轮：两次同一个 read_file，参数键序还不同（归一后是同一份）。
++    seed_turn(
++        &store,
++        &session,
++        "msg_spiral_old",
++        &[
++            ("read_file", r#"{"path":"a.rs","limit":1}"#),
++            ("read_file", r#"{"limit":1,"path":"a.rs"}"#),
++        ],
++    )
++    .await;
++    // 最近一轮：4 次调用，其中 read_file 同一份参数 3 次，另一次是别的工具。
++    seed_turn(
++        &store,
++        &session,
++        "msg_spiral_new",
++        &[
++            ("read_file", r#"{"path":"b.rs"}"#),
++            ("read_file", r#"{"path":"b.rs"}"#),
++            ("read_file", r#"{"path":"b.rs"}"#),
++            ("grep", r#"{"q":"TODO"}"#),
++        ],
++    )
++    .await;
++
++    for (message_id, at, stop_reason) in [
++        ("msg_spiral_old", now - Duration::seconds(120), "max_steps"),
++        ("msg_spiral_new", now - Duration::seconds(60), "max_steps"),
++    ] {
++        store
++            .record_session_schedule_run(
++                &schedule,
++                &at.to_rfc3339_opts(SecondsFormat::Millis, true),
++                ScheduleRunOutcome::Failed,
++                Some(message_id),
++                None,
++                12,
++                Some(stop_reason),
++                None,
++                0,
++                0,
++            )
++            .await
++            .unwrap();
++    }
++
++    let (status, body) = send(&app, "GET", &format!("{PATH}/{schedule}/spiral"), None).await;
++    assert_eq!(status, StatusCode::OK, "{body}");
++    assert_eq!(body["messageId"], "msg_spiral_new", "缺省取最近一条：{body}");
++    assert_eq!(body["calls"], 4, "{body}");
++    assert_eq!(body["distinct"], 2, "3 次同参数 + 1 次别的工具 = 2 个组合：{body}");
++    assert_eq!(body["worst"], 3, "{body}");
++    let repeats = body["repeats"].as_array().expect("repeats 必须是数组");
++    assert_eq!(repeats.len(), 1, "只有一组重复 >=2：{body}");
++    assert_eq!(repeats[0]["tool"], "read_file");
++    assert_eq!(repeats[0]["count"], 3);
++    assert_eq!(repeats[0]["argsPreview"], r#"{"path":"b.rs"}"#);
++
++    // 显式指定早一轮：键序归一后仍是同一组，所以 calls=2 / distinct=1 / worst=2。
++    let (status, body) = send(
++        &app,
++        "GET",
++        &format!("{PATH}/{schedule}/spiral?message=msg_spiral_old"),
++        None,
++    )
++    .await;
++    assert_eq!(status, StatusCode::OK, "{body}");
++    assert_eq!(body["messageId"], "msg_spiral_old", "{body}");
++    assert_eq!(body["calls"], 2, "{body}");
++    assert_eq!(body["distinct"], 1, "键序不同但参数相同：{body}");
++    assert_eq!(body["worst"], 2, "{body}");
++}
++
++/// 显式 `message` 不属于这个任务 → 404。`messages` 表是全库共享的，
++/// 少这道校验就是一个「拿任意 id 探别人对话」的接口。
++#[tokio::test]
++async fn spiral_rejects_message_from_another_task() {
++    let (_dir, app, store) = fixture().await;
++    let session = seed_session(&app, "两个任务").await;
++    let mine = seed_schedule(&app, &session, "我的任务").await;
++    let theirs = seed_schedule(&app, &session, "别人的任务").await;
++    let ran_at = (Utc::now() - Duration::seconds(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
++    seed_turn(&store, &session, "msg_other_task", &[("read_file", "{}")]).await;
++    store
++        .record_session_schedule_run(
++            &theirs,
++            &ran_at,
++            ScheduleRunOutcome::Failed,
++            Some("msg_other_task"),
++            None,
++            12,
++            Some("max_steps"),
++            None,
++            0,
++            0,
++        )
++        .await
++        .unwrap();
++
++    let (status, body) = send(
++        &app,
++        "GET",
++        &format!("{PATH}/{mine}/spiral?message=msg_other_task"),
++        None,
++    )
++    .await;
++    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
++    assert!(
++        body["error"]
++            .as_str()
++            .is_some_and(|text| text.contains("不是这个定时任务跑出来的")),
++        "越权探测要给出归属错误：{body}"
++    );
++}
++
++/// 从没撞过步数上限的任务 → 404，且文案是「没有可解释的对象」而不是「id 错了」。
++#[tokio::test]
++async fn spiral_without_max_steps_round_is_404() {
++    let (_dir, app, store) = fixture().await;
++    let session = seed_session(&app, "没撞过线").await;
++    let schedule = seed_schedule(&app, &session, "一直正常").await;
++    let ran_at = (Utc::now() - Duration::seconds(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
++    seed_turn(&store, &session, "msg_spiral_text", &[("read_file", "{}")]).await;
++    store
++        .record_session_schedule_run(
++            &schedule,
++            &ran_at,
++            ScheduleRunOutcome::Ok,
++            Some("msg_spiral_text"),
++            None,
++            3,
++            Some("text"),
++            None,
++            0,
++            0,
++        )
++        .await
++        .unwrap();
++
++    let (status, body) = send(&app, "GET", &format!("{PATH}/{schedule}/spiral"), None).await;
++    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
++    assert!(
++        body["error"]
++            .as_str()
++            .is_some_and(|text| text.contains("还没有撞过步数上限的轮次")),
++        "没撞过上限与「任务不存在」要分开说：{body}"
++    );
++}
+diff --git a/crates/lumen-store/src/lib.rs b/crates/lumen-store/src/lib.rs
+index 2e4808a..ea2efa5 100644
+--- a/crates/lumen-store/src/lib.rs
++++ b/crates/lumen-store/src/lib.rs
+@@ -95,11 +95,12 @@ pub use presets::{
+ };
+ pub use prompt_templates::{prompt_bucket, release_version, render, render_with_system};
+ pub use session_schedules::{
+-    aggregate_insight_targets, aggregate_insights, stop_reason_label, CapacityChange,
+-    CapacityFollowup, EmptyStreak, InsightTarget, InsightTargetRow, NewScheduleRun,
+-    NewSessionSchedule, RecoveryAttempt, RecoveryTrend, RunVerdict, ScheduleInsights,
+-    SchedulePrompt, ScheduleRun, ScheduleRunOutcome, SessionSchedule, SessionSchedulePatch,
+-    StopReasonBucket, ADVICE_INSIGHTS_NONE, ADVICE_REGRESSING, ADVICE_STUCK,
++    aggregate_insight_targets, aggregate_insights, stop_reason_label, tool_spiral_of,
++    CapacityChange, CapacityFollowup, EmptyStreak, InsightTarget, InsightTargetRow,
++    NewScheduleRun, NewSessionSchedule, RecoveryAttempt, RecoveryTrend, RunVerdict,
++    ScheduleInsights, SchedulePrompt, ScheduleRun, ScheduleRunOutcome, SessionSchedule,
++    SessionSchedulePatch, StopReasonBucket, ToolRepeat, ToolSpiral, ADVICE_INSIGHTS_NONE,
++    ADVICE_REGRESSING, ADVICE_STUCK,
+     CAPACITY_FIELD_MAX_TURN_STEPS, CAPACITY_VERDICT_NO_EFFECT, CAPACITY_VERDICT_PENDING,
+     CAPACITY_VERDICT_WORKED, EMPTY_STREAK_MIN_RUNS, EMPTY_STREAK_WINDOW, INSIGHT_TARGET_MAX,
+     INSIGHT_TARGET_MIN_RUNS, RECOVERY_ATTEMPTS_DEFAULT, RECOVERY_ATTEMPTS_LIMIT_MAX,
+diff --git a/crates/lumen-store/src/session_schedules.rs b/crates/lumen-store/src/session_schedules.rs
+index f2dd31b..b1f866e 100644
+--- a/crates/lumen-store/src/session_schedules.rs
++++ b/crates/lumen-store/src/session_schedules.rs
+@@ -28,9 +28,11 @@
+ 
+ use chrono::{DateTime, Duration, SecondsFormat, Utc};
+ use lumen_core::ids;
++use lumen_core::models::ToolCall;
+ use lumen_core::{time, Error, Result};
+ use rusqlite::{params, Connection, OptionalExtension, Row};
+ use serde::{Deserialize, Serialize};
++use serde_json::Value;
+ 
+ use crate::db::{bool_to_i64, db_err, i64_to_bool, Store};
+ 
+@@ -2905,3 +2907,255 @@ fn global_advice(total: i64, buckets: &[StopReasonBucket]) -> Vec<String> {
+ fn share_at_least(part: i64, total: i64, percent: i64) -> bool {
+     total > 0 && part * 100 >= total * percent
+ }
++
++// ---------------------------------------------------------------------------
++// 一轮里到底在干什么（0.112.0）
++// ---------------------------------------------------------------------------
++
++/// 某个 `(工具, 归一化参数)` 组合在一轮里重复了几次。
++///
++/// `count >= 2` 才有意义：一次调用是正常用法，两次以上同一个组合才是打转。
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct ToolRepeat {
++    pub tool: String,
++    pub args_preview: String,
++    pub count: i64,
++}
++
++/// 一轮（一条 assistant 消息）里的工具调用分布。
++///
++/// 这是「工具调用没收敛」的**数字**版本：`calls` 是步数花掉的总额，`distinct`
++/// 是真正干了多少件不同的事，`worst` 是单个组合被重复到第几次。`calls` 远大于
++/// `distinct` 才是打转；`calls == distinct` 说明每一步都在往前走。
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub struct ToolSpiral {
++    pub message_id: String,
++    /// 这一轮的工具调用总数。
++    pub calls: i64,
++    /// 不同 `(工具, 归一化参数)` 组合数。
++    pub distinct: i64,
++    /// 单个组合的最大重复次数；没有工具调用时为 0。
++    pub worst: i64,
++    /// `count >= 2` 的组合，`count` 降序、`tool` 升序，最多 [`TOOL_REPEAT_MAX`] 条。
++    pub repeats: Vec<ToolRepeat>,
++}
++
++/// `repeats` 只收重复至少这么多次的组合。
++pub const TOOL_REPEAT_MIN: i64 = 2;
++/// `repeats` 最多列这么多条。
++pub const TOOL_REPEAT_MAX: usize = 5;
++/// `args_preview` 的字符上限（按**字符**截，不是字节）。
++pub const TOOL_ARGS_PREVIEW_CHARS: usize = 120;
++
++/// 参数归一化：能解析成 JSON 就按键排序重新序列化，解析失败按原字符串 `trim`。
++///
++/// 为什么必须做这一步：模型写 `{"path":"a","limit":1}` 和 `{"limit":1,"path":"a"}`
++/// 是**同一份参数**，键序不同只是序列化顺序不同。不归一化就会把同一件事算成两次
++/// 不同的调用，`distinct` 虚高、`worst` 虚低，正好把要量的东西量反。
++fn canonical_args(raw: &str) -> String {
++    match serde_json::from_str::<Value>(raw) {
++        Ok(value) => canonical_value(&value),
++        // 不是 JSON（比如流式截断的半个对象）：只能按原文比，但至少去掉首尾空白。
++        Err(_) => raw.trim().to_owned(),
++    }
++}
++
++/// `serde_json` 的 `Value` 手写规范序列化：对象键排序、数组保持顺序。
++///
++/// 不依赖 `preserve_order` 特性：`serde_json::Map` 的默认实现是 `BTreeMap`
++/// （已排序），但那是**特性开关决定的行为**，换个依赖版本就可能变。这里显式排一次。
++fn canonical_value(value: &Value) -> String {
++    match value {
++        Value::Object(map) => {
++            let mut keys: Vec<&String> = map.keys().collect();
++            keys.sort();
++            let mut out = String::from("{");
++            for (index, key) in keys.iter().enumerate() {
++                if index > 0 {
++                    out.push(',');
++                }
++                // 键本身用 serde_json 转义，避免手写引号漏掉控制字符。
++                out.push_str(&Value::String((*key).clone()).to_string());
++                out.push(':');
++                out.push_str(&canonical_value(&map[*key]));
++            }
++            out.push('}');
++            out
++        }
++        Value::Array(items) => {
++            let mut out = String::from("[");
++            for (index, item) in items.iter().enumerate() {
++                if index > 0 {
++                    out.push(',');
++                }
++                out.push_str(&canonical_value(item));
++            }
++            out.push(']');
++            out
++        }
++        other => other.to_string(),
++    }
++}
++
++/// 单行压平 + 按字符截断。压平是给 UI 一行放得下，截断是给库和 JSON 省字节。
++pub fn tool_args_preview(raw: &str) -> String {
++    let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
++    let mut out = String::new();
++    let mut chars = flat.chars();
++    for _ in 0..TOOL_ARGS_PREVIEW_CHARS {
++        match chars.next() {
++            Some(ch) => out.push(ch),
++            None => return out,
++        }
++    }
++    // 走到这里说明正好取满上限；只有**还有字符**才补省略号，恰好 120 个字符不补。
++    if chars.next().is_some() {
++        out.push('…');
++    }
++    out
++}
++
++/// [`Store::tool_spiral`] 的纯计算部分：不碰数据库，单测直接用。
++///
++/// 分组键是 `(tool, 归一化参数)`，不是 `tool`。同一工具不同参数是**正常用法**
++/// （比如连读三个文件），只有同工具同参数才是打转；只按工具名分组会把正常的
++/// 连续调用全部算成重复，`worst` 直接等于 `calls`，这个数字就废了。
++pub fn tool_spiral_of(message_id: &str, calls: &[ToolCall]) -> ToolSpiral {
++    struct Group {
++        tool: String,
++        key: String,
++        preview: String,
++        count: i64,
++    }
++    let mut groups: Vec<Group> = Vec::new();
++    for call in calls {
++        let key = canonical_args(&call.arguments);
++        match groups
++            .iter_mut()
++            .find(|group| group.tool == call.name && group.key == key)
++        {
++            Some(group) => group.count += 1,
++            None => groups.push(Group {
++                tool: call.name.clone(),
++                key,
++                // preview 取这一组**第一次**出现的原文：同一组归一化后相等，但原文
++                // 可能键序不同，取第一条才稳定（也才是模型真正写下的那一次）。
++                preview: tool_args_preview(&call.arguments),
++                count: 1,
++            }),
++        }
++    }
++    let distinct = groups.len() as i64;
++    let worst = groups.iter().map(|group| group.count).max().unwrap_or(0);
++    let mut repeats: Vec<ToolRepeat> = groups
++        .into_iter()
++        .filter(|group| group.count >= TOOL_REPEAT_MIN)
++        .map(|group| ToolRepeat {
++            tool: group.tool,
++            args_preview: group.preview,
++            count: group.count,
++        })
++        .collect();
++    // count 降序、tool 升序；同 tool 同 count 时再按 preview 升序，保证输出稳定
++    // （不依赖 HashMap 迭代顺序这种「跑两次可能不一样」的东西）。
++    repeats.sort_by(|a, b| {
++        b.count
++            .cmp(&a.count)
++            .then_with(|| a.tool.cmp(&b.tool))
++            .then_with(|| a.args_preview.cmp(&b.args_preview))
++    });
++    repeats.truncate(TOOL_REPEAT_MAX);
++    ToolSpiral {
++        message_id: message_id.to_owned(),
++        calls: calls.len() as i64,
++        distinct,
++        worst,
++        repeats,
++    }
++}
++
++impl Store {
++    /// 一条消息的工具调用分布（0.112.0）。
++    ///
++    /// 三种结果必须分开：
++    /// - `Ok(None)`：库里有没这条消息（或 id 是别人的）——「找不到这一轮」；
++    /// - `Ok(Some(calls: 0))`：这一轮存在但没用工具——「用了步数但没调工具」；
++    /// - 其余：正常分布。
++    ///
++    /// 前者对用户是「你给错了 id」，后者是「这一轮其实没打转」，含义完全不同，
++    /// 所以不能用 `unwrap_or_default()` 抹平。
++    pub async fn tool_spiral(&self, message_id: &str) -> Result<Option<ToolSpiral>> {
++        let id = message_id.to_owned();
++        let raw = self
++            .call(move |conn| {
++                conn.query_row(
++                    "SELECT tool_calls FROM messages WHERE id = ?1",
++                    params![id],
++                    |row| row.get::<_, String>("tool_calls"),
++                )
++                .optional()
++                .map_err(db_err)
++            })
++            .await?;
++        Ok(raw.map(|raw| {
++            // 列上存的是 JSON 文本；解析失败按「没有工具调用」处理，不把整条消息
++            // 变成 500——调用分布是可选的解释性信息，不该让读取失败升级成错误。
++            let calls: Vec<ToolCall> = serde_json::from_str(&raw).unwrap_or_default();
++            tool_spiral_of(message_id, &calls)
++        }))
++    }
++
++    /// 这个任务窗口内最近一条「撞上步数上限」的轮次（0.112.0）。
++    ///
++    /// 窗口与 `/insights` 同口径（最近 [`SCHEDULE_INSIGHTS_DAYS_DEFAULT`] 天，从
++    /// 那一天 00:00Z 起算），否则同一份数据在透视里算「该动手」、在 `/spiral`
++    /// 里却 404，用户会以为新端点坏了。只认 `message_id IS NOT NULL`：老记录没有
++    /// 消息 id，拿它去查只会 404。
++    pub async fn latest_spiral_message_id(&self, schedule_id: &str) -> Result<Option<String>> {
++        let schedule_id = schedule_id.to_owned();
++        let day = (Utc::now().date_naive() - Duration::days(SCHEDULE_INSIGHTS_DAYS_DEFAULT - 1))
++            .format("%Y-%m-%d")
++            .to_string();
++        self.call(move |conn| {
++            conn.query_row(
++                "SELECT message_id FROM session_schedule_runs \
++                 WHERE schedule_id = ?1 AND stop_reason = 'max_steps' \
++                   AND message_id IS NOT NULL AND ran_at >= ?2 \
++                 ORDER BY ran_at DESC, rowid DESC LIMIT 1",
++                params![schedule_id, day],
++                |row| row.get::<_, String>("message_id"),
++            )
++            .optional()
++            .map_err(db_err)
++        })
++        .await
++    }
++
++    /// 这条消息是不是这个任务跑出来的（0.112.0）。
++    ///
++    /// 显式传 `message` 时必须过这道闸：`messages` 表是全库共享的，不校验归属
++    /// 就等于给了一个「用任意 message id 读别人对话」的探测接口。
++    pub async fn schedule_run_has_message(
++        &self,
++        schedule_id: &str,
++        message_id: &str,
++    ) -> Result<bool> {
++        let schedule_id = schedule_id.to_owned();
++        let message_id = message_id.to_owned();
++        let found: Option<i64> = self
++            .call(move |conn| {
++                conn.query_row(
++                    "SELECT 1 FROM session_schedule_runs \
++                     WHERE schedule_id = ?1 AND message_id = ?2 LIMIT 1",
++                    params![schedule_id, message_id],
++                    |row| row.get::<_, i64>(0),
++                )
++                .optional()
++                .map_err(db_err)
++            })
++            .await?;
++        Ok(found.is_some())
++    }
++}
+diff --git a/crates/lumen-store/tests/schedules_store.rs b/crates/lumen-store/tests/schedules_store.rs
+index 463b4db..ebb8cac 100644
+--- a/crates/lumen-store/tests/schedules_store.rs
++++ b/crates/lumen-store/tests/schedules_store.rs
+@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::time::{Duration, SystemTime, UNIX_EPOCH};
+ 
+ use chrono::{DateTime, SecondsFormat, Utc};
+-use lumen_core::models::Session;
++use lumen_core::models::{Session, ToolCall};
+ use lumen_core::time;
+ use lumen_core::Error;
+ use lumen_store::{
+-    aggregate_insight_targets, aggregate_insights, NewScheduleRun, NewSessionSchedule, RunVerdict,
++    aggregate_insight_targets, aggregate_insights, tool_spiral_of, NewScheduleRun,
++    NewSessionSchedule, RunVerdict,
+     ScheduleRunOutcome, SessionSchedulePatch, Store, CAPACITY_FIELD_MAX_TURN_STEPS,
+     CAPACITY_VERDICT_NO_EFFECT, CAPACITY_VERDICT_PENDING, CAPACITY_VERDICT_WORKED,
+     EMPTY_STREAK_WINDOW, INSIGHT_TARGET_MAX, SCHEDULE_RUNS_PER_TASK,
+@@ -3903,3 +3904,114 @@ async fn capacity_advice_only_from_two_no_effects() {
+     assert_eq!(capacity.no_effect_streak, 0, "最新一次有效 → streak 归零");
+     assert_eq!(capacity.advice, None, "streak < 2 → 不给建议");
+ }
++
++// ---------------------------------------------------------------------------
++// 一轮的工具调用分布（0.112.0）
++// ---------------------------------------------------------------------------
++
++/// 造一条工具调用：id 只是为了唯一，分组从不看它。
++fn call(name: &str, arguments: &str) -> ToolCall {
++    static NEXT_CALL: AtomicU64 = AtomicU64::new(0);
++    ToolCall {
++        id: format!("call_{}", NEXT_CALL.fetch_add(1, Ordering::Relaxed)),
++        name: name.to_owned(),
++        arguments: arguments.to_owned(),
++    }
++}
++
++#[test]
++fn tool_spiral_merges_key_order() {
++    // 同一份参数、键序不同：`{"b":1,"a":2}` 与 `{"a":2,"b":1}` 是**同一个组合**。
++    // 不归一化就会算成 2 个 distinct、worst=1，正好把「在打转」判成「在前进」。
++    let calls = vec![
++        call("read_file", r#"{"b":1,"a":2}"#),
++        call("read_file", r#"{"a":2,"b":1}"#),
++    ];
++    let spiral = tool_spiral_of("msg_1", &calls);
++    assert_eq!(spiral.calls, 2);
++    assert_eq!(spiral.distinct, 1, "键序不同但参数相同，必须合成一组");
++    assert_eq!(spiral.worst, 2);
++    assert_eq!(spiral.repeats.len(), 1);
++    assert_eq!(spiral.repeats[0].tool, "read_file");
++    assert_eq!(spiral.repeats[0].count, 2);
++    assert_eq!(spiral.message_id, "msg_1");
++}
++
++#[test]
++fn tool_spiral_keeps_same_tool_different_args_apart() {
++    // 同一工具读三个不同文件是**正常用法**：3 次调用 = 3 件事，不是打转。
++    let calls = vec![
++        call("read_file", r#"{"path":"a.rs"}"#),
++        call("read_file", r#"{"path":"b.rs"}"#),
++        call("read_file", r#"{"path":"c.rs"}"#),
++    ];
++    let spiral = tool_spiral_of("msg_2", &calls);
++    assert_eq!(spiral.calls, 3);
++    assert_eq!(spiral.distinct, 3, "仅按工具名分组会得到 1，那是错的口径");
++    assert_eq!(spiral.worst, 1);
++    assert!(spiral.repeats.is_empty(), "没有 count>=2 的组合就没有 repeats");
++}
++
++#[test]
++fn tool_spiral_worst_takes_max() {
++    let calls = vec![
++        call("grep", r#"{"q":"alpha"}"#),
++        call("grep", r#"{"q":"alpha"}"#),
++        call("read_file", r#"{"path":"x.rs"}"#),
++        call("read_file", r#"{"path":"x.rs"}"#),
++        call("read_file", r#"{"path":"x.rs"}"#),
++    ];
++    let spiral = tool_spiral_of("msg_3", &calls);
++    assert_eq!(spiral.calls, 5);
++    assert_eq!(spiral.distinct, 2);
++    assert_eq!(spiral.worst, 3, "worst 是众组合里的最大值，不是第一个组合的值");
++}
++
++#[test]
++fn tool_spiral_repeats_only_two_and_sorted_desc() {
++    // 6 个组合，count 分别 4 / 3 / 2 / 2 / 1 / 1：repeats 只留 >=2 且按 count 降序。
++    // 同时验证上限 5 之外的那条 1 次组合不会混进来。
++    let calls = vec![
++        call("a_tool", r#"{"k":1}"#),
++        call("a_tool", r#"{"k":1}"#),
++        call("a_tool", r#"{"k":1}"#),
++        call("a_tool", r#"{"k":1}"#),
++        call("b_tool", r#"{"k":1}"#),
++        call("b_tool", r#"{"k":1}"#),
++        call("b_tool", r#"{"k":1}"#),
++        call("c_tool", r#"{"k":1}"#),
++        call("c_tool", r#"{"k":1}"#),
++        call("d_tool", r#"{"k":1}"#),
++        call("d_tool", r#"{"k":1}"#),
++        call("e_tool", r#"{"k":1}"#),
++        call("f_tool", r#"{"k":1}"#),
++    ];
++    let spiral = tool_spiral_of("msg_4", &calls);
++    assert_eq!(spiral.calls, 13);
++    assert_eq!(spiral.distinct, 6);
++    assert_eq!(spiral.worst, 4);
++    let counts: Vec<i64> = spiral.repeats.iter().map(|item| item.count).collect();
++    assert_eq!(counts, vec![4, 3, 2, 2], "只留 count>=2，且按 count 降序");
++    let tools: Vec<&str> = spiral.repeats.iter().map(|item| item.tool.as_str()).collect();
++    assert_eq!(tools, vec!["a_tool", "b_tool", "c_tool", "d_tool"], "同 count 按 tool 升序");
++}
++
++#[test]
++fn tool_spiral_preview_flattens_and_truncates() {
++    // 压平：换行与连续空白变成一个空格；截断：按**字符**（不是字节）取前 120 个再补「…」。
++    let short = call("read_file", "{\n  \"path\":   \"a.rs\"\n}");
++    let spiral = tool_spiral_of("msg_5", &[short.clone(), short]);
++    assert_eq!(spiral.repeats[0].args_preview, "{ \"path\": \"a.rs\" }");
++
++    let long_args = format!(r#"{{"path":"{}"}}"#, "字".repeat(200));
++    let long = call("read_file", &long_args);
++    let spiral = tool_spiral_of("msg_6", &[long.clone(), long]);
++    let preview = &spiral.repeats[0].args_preview;
++    assert!(preview.ends_with('…'), "超长要补省略号：{preview}");
++    assert_eq!(
++        preview.chars().count(),
++        121,
++        "120 个字符 + 一个省略号（按字符截，不是按字节）"
++    );
++    assert!(!preview.contains('\n'), "预览必须是单行");
++}
+diff --git a/scripts/e2e-web.mjs b/scripts/e2e-web.mjs
+index bc6c981..bad274e 100644
+--- a/scripts/e2e-web.mjs
++++ b/scripts/e2e-web.mjs
+@@ -10966,6 +10966,107 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
+             + ' · 名单行=' + streakBefore.rows.map(row => row.id + (row.link ? '✓链接' : '✗无链接')).join(' ')
+           : '读不到名单/任务行');
+ 
++      // —— 0.112.0：streak 说的是「步数不是瓶颈」，这块把**那一轮**摊开：调了几次工具、
++      // 同一份参数重复了几次。数据是异步来的（进页面时 insights 才到），先等它从 loading 落地。
++      //
++      // 演示里造不出来的两态，这里**故意不断言**（后端已实现，演示缺数据）：
++      // - `clean`（那一轮没有重复调用）：演示只有一条撞过上限的任务，而它那一轮确实在打转；
++      // - `unavailable`（后端两种 404：还没撞过上限 / 这条消息不是这条任务跑出来的）：
++      //   要造它就得给一条「有 streak 但锚点本轮没撞线」的数据，而名单只列撞线任务 ⇒ 页面
++      //   根本不会去请求它。两态的 DOM 标识（`data-capacity-spiral="clean|unavailable"`）
++      //   与文案都在实现里，等真后端接上再补断言。
++      await waitFor(`!!document.querySelector('span[data-capacity-spiral="repeat"]')`, 8000);
++      const spiral112 = await evaluate(cdp, `(() => {
++        const block = document.querySelector('div[data-capacity-spiral]');
++        if (!block) return { missing: '没有 div[data-capacity-spiral]' };
++        const parent = block.parentElement;
++        const kids = parent ? [...parent.children] : [];
++        const repeat = block.querySelector('span[data-capacity-spiral="repeat"]');
++        const list = block.querySelector('[data-capacity-spiral-repeats]');
++        const items = list ? [...list.querySelectorAll('li[data-spiral-repeat]')] : [];
++        const first = items[0] || null;
++        const open = block.querySelector('[data-spiral-open-run]');
++        const targetOpen = document.querySelector('[data-target-open-run="sched_demo_digest"]');
++        const args = first ? first.querySelector('.schedules-insights-spiral-args') : null;
++        const liStyle = first ? getComputedStyle(first) : null;
++        const blockRect = block.getBoundingClientRect();
++        return {
++          kind: String(block.getAttribute('data-capacity-spiral') || ''),
++          count: document.querySelectorAll('div[data-capacity-spiral]').length,
++          inRow: !!block.closest('[data-schedule-row]'),
++          text: (repeat ? repeat.textContent || '' : '').replace(/\\s+/g, ' ').trim(),
++          code: repeat && repeat.querySelector('code') ? (repeat.querySelector('code').textContent || '').trim() : '',
++          items: items.length,
++          tools: items.map(item => String(item.getAttribute('data-spiral-repeat') || '')),
++          firstText: first ? (first.textContent || '').replace(/\\s+/g, ' ').trim() : '',
++          firstTitle: first ? String(first.getAttribute('title') || '') : '',
++          openHref: open ? String(open.getAttribute('href') || '') : '',
++          openText: open ? (open.textContent || '').trim() : '',
++          targetHref: targetOpen ? String(targetOpen.getAttribute('href') || '') : '',
++          mono: liStyle ? liStyle.fontFamily : '',
++          white: liStyle ? liStyle.whiteSpace : '',
++          ellipsis: liStyle ? liStyle.textOverflow : '',
++          argsWidth: args ? Math.round(args.getBoundingClientRect().width) : 0,
++          overflow: block.scrollWidth - block.clientWidth,
++          blockRight: Math.round(blockRect.right),
++          blockWidth: Math.round(blockRect.width),
++          pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
++          inner: window.innerWidth,
++          streakIndex: kids.findIndex(node => node.hasAttribute('data-capacity-streak')),
++          spiralIndex: kids.indexOf(block),
++          lineIndex: kids.findIndex(node => node.classList.contains('schedules-insights-capacity-line')),
++        };
++      })()`);
++      add('演示下出现 [data-capacity-spiral="repeat"]：说清那一轮「用了 8 次工具」，且同一份参数「重复 5 次」（工具名用 <code>，只报事实）',
++        !!spiral112 && !spiral112.missing && spiral112.kind === 'repeat'
++          && spiral112.text.includes('用了 8 次工具') && spiral112.text.includes('重复 5 次')
++          && spiral112.code === 'fs_read',
++        spiral112
++          ? 'kind=' + spiral112.kind + ' · 句=' + spiral112.text + ' · code=' + spiral112.code
++          : '8 秒内没有 div[data-capacity-spiral]');
++
++      add('重复列表：≥2 条 li[data-spiral-repeat]、按次数降序（第一条 fs_read ×5，第二条 fs_write ×2）',
++        !!spiral112 && spiral112.items >= 2
++          && spiral112.firstText.includes('fs_read') && spiral112.firstText.includes('×5')
++          && spiral112.tools[0] === 'fs_read' && spiral112.tools[1] === 'fs_write',
++        spiral112
++          ? '条数=' + spiral112.items + ' · 顺序=' + spiral112.tools.join('>')
++            + ' · 第一条=' + spiral112.firstText
++          : '读不到 repeats');
++
++      add('「打开那一轮」与 target 行那个链接同一条 href（同一件事两个样子，用户会以为是两条路）',
++        !!spiral112 && !!spiral112.openHref && spiral112.openHref === spiral112.targetHref
++          && spiral112.openText === '打开那一轮',
++        spiral112
++          ? 'spiral=' + spiral112.openHref + ' · target=' + spiral112.targetHref + ' · 文案=' + spiral112.openText
++          : '读不到链接');
++
++      add('重复项的 title 给完整参数（列表里只留一行省略，全文靠悬停读）',
++        !!spiral112 && spiral112.firstTitle.includes('{"path":"workspace/notes.md"}')
++          && spiral112.firstTitle.includes('fs_read ×5'),
++        spiral112 ? 'title=' + spiral112.firstTitle.slice(0, 72) : '读不到 title');
++
++      add('重复项等宽、单行省略：li 是 nowrap + ellipsis，块内与整页都没有横向溢出',
++        !!spiral112 && /mono/i.test(spiral112.mono) && spiral112.white === 'nowrap'
++          && spiral112.ellipsis === 'ellipsis' && spiral112.overflow <= 1
++          && spiral112.pageOverflow <= 2,
++        spiral112
++          ? '字族=' + spiral112.mono.slice(0, 26) + ' · white-space=' + spiral112.white
++            + ' · text-overflow=' + spiral112.ellipsis + ' · 块内溢出=' + spiral112.overflow
++            + ' · 整页溢出=' + spiral112.pageOverflow
++          : '读不到重复项');
++
++      add('位置：spiral 在 streak 之下、三态判定之上（同一列），且全页只出现一处、不在任何任务行里',
++        !!spiral112 && spiral112.streakIndex >= 0 && spiral112.spiralIndex === spiral112.streakIndex + 1
++          && (spiral112.lineIndex < 0 || spiral112.spiralIndex < spiral112.lineIndex)
++          && spiral112.count === 1 && !spiral112.inRow
++          && spiral112.blockWidth > 0 && spiral112.blockRight <= spiral112.inner + 1,
++        spiral112
++          ? '下标 streak/spiral/判定=' + spiral112.streakIndex + '/' + spiral112.spiralIndex + '/' + spiral112.lineIndex
++            + ' · div 个数=' + spiral112.count + ' · 在任务行里=' + (spiral112.inRow ? '是' : '否')
++            + ' · 右边界=' + spiral112.blockRight + '/' + spiral112.inner
++          : '读不到块');
++
+       // ?demo=1 首屏会自动跑一轮演示对话，它请求审批 → 全局 ApprovalDialog 会在某个时刻盖上整页
+       // （「提高一档」这两颗按钮都在卡片与浮层里，正好会被挡住）。照 `clickResume` 的老办法：被挡就按页面
+       // 正常路径按 Esc 关掉再点一次——时序造成的假红不是我们想断言的。
+@@ -11093,6 +11194,25 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
+             + ' · 块内首句=' + streakAfter.text.slice(0, 32)
+           : '读不到回访块');
+ 
++      // 0.112.0：streak 一消失，这块与它的本地状态必须一起清掉——否则下次再出现「连续两次没用」
++      // 时会先闪一眼上一条任务的旧数字（`spiralAnchor` 为 null ⇒ 不渲染，effect 把状态清回 loading）。
++      await waitFor(`document.querySelectorAll('div[data-capacity-spiral]').length === 0`, 4000);
++      const spiralAfter = await evaluate(cdp, `(() => ({
++        block: document.querySelectorAll('div[data-capacity-spiral]').length,
++        any: document.querySelectorAll('[data-capacity-spiral]').length,
++        streak: !!document.querySelector('[data-capacity-streak]'),
++        open: document.querySelectorAll('[data-spiral-open-run]').length,
++        pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
++      }))()`);
++      add('确认「把上限提到 12」之后 streak 与 spiral 一起消失：[data-capacity-spiral] 一处不剩、链接也没了',
++        !!spiralAfter && spiralAfter.block === 0 && spiralAfter.any === 0
++          && !spiralAfter.streak && spiralAfter.open === 0 && spiralAfter.pageOverflow <= 2,
++        spiralAfter
++          ? 'div=' + spiralAfter.block + ' · 带该属性的节点=' + spiralAfter.any
++            + ' · streak=' + (spiralAfter.streak ? '还在' : '已撤')
++            + ' · 链接=' + spiralAfter.open + ' · 整页溢出=' + spiralAfter.pageOverflow
++          : '读不到页面');
++
+       await dismiss();
+       const beforeResume = await interviewState();
+       add('种子里的访谈行：状态「已自动暂停」+ 原因块两行截断（title 是全文），操作列没有「停用」',
+@@ -12811,6 +12931,65 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
+             + ' · 行内=' + (narrowStreak.rowInside ? '是' : '否') + ' · 溢出=' + narrowStreak.overflow
+           : '没有 [data-target-open-run]');
+ 
++      // —— 0.112.0 在 390 宽下：那一轮的打转块整块在视口内、参数预览**折行**不横向溢出、
++      // 「打开那一轮」44px 触控高。先把块滚到视口中间——名单与回访块加起来比 844 高。
++      await evaluate(cdp, `(() => {
++        const block = document.querySelector('[data-capacity-spiral]');
++        if (block) block.scrollIntoView({ block: 'center', inline: 'nearest' });
++        return true;
++      })()`);
++      await sleep(400);
++      const narrowSpiral = await evaluate(cdp, `(() => {
++        const block = document.querySelector('div[data-capacity-spiral]');
++        if (!block) return null;
++        const items = [...block.querySelectorAll('li[data-spiral-repeat]')];
++        const args = items[0] ? items[0].querySelector('.schedules-insights-spiral-args') : null;
++        const open = block.querySelector('[data-spiral-open-run]');
++        const rect = node => (node ? node.getBoundingClientRect() : null);
++        const style = node => (node ? getComputedStyle(node) : null);
++        const blockRect = rect(block);
++        const argsRect = rect(args);
++        const openRect = rect(open);
++        return {
++          kind: String(block.getAttribute('data-capacity-spiral') || ''),
++          text: (block.textContent || '').replace(/\\s+/g, ' ').trim(),
++          items: items.length,
++          inView: !!blockRect && blockRect.height > 0 && blockRect.top >= -1
++            && blockRect.bottom <= window.innerHeight + 1
++            && blockRect.left >= -1 && blockRect.right <= window.innerWidth + 1,
++          left: blockRect ? Math.round(blockRect.left) : 0,
++          right: blockRect ? Math.round(blockRect.right) : 0,
++          overflow: block.scrollWidth - block.clientWidth,
++          liWhite: style(items[0]) ? style(items[0]).whiteSpace : '',
++          argWhite: style(args) ? style(args).whiteSpace : '',
++          argHeight: argsRect ? Math.round(argsRect.height) : 0,
++          argInside: !!argsRect && argsRect.left >= -1 && argsRect.right <= window.innerWidth + 1,
++          openHeight: openRect ? Math.round(openRect.height) : 0,
++          openInView: !!openRect && openRect.top >= -1 && openRect.bottom <= window.innerHeight + 1,
++          pageOverflow: document.documentElement.scrollWidth - window.innerWidth,
++          inner: window.innerWidth,
++        };
++      })()`);
++      add('窄屏：打转块整个在视口内、块内与整页都没有横向溢出（参数预览在格子里待着）',
++        !!narrowSpiral && narrowSpiral.kind === 'repeat' && narrowSpiral.items >= 2
++          && narrowSpiral.text.includes('重复 5 次') && narrowSpiral.inView
++          && narrowSpiral.overflow <= 1 && narrowSpiral.pageOverflow <= 2,
++        narrowSpiral
++          ? 'left=' + narrowSpiral.left + '→' + narrowSpiral.right + '/' + narrowSpiral.inner
++            + ' · 块内溢出=' + narrowSpiral.overflow + ' · 整页溢出=' + narrowSpiral.pageOverflow
++            + ' · 条数=' + narrowSpiral.items
++          : '窄屏没有 div[data-capacity-spiral]');
++
++      add('窄屏：重复项折行（li 与参数预览 white-space: normal）、预览不出视口，链接高 ≥44px 且在视口内',
++        !!narrowSpiral && narrowSpiral.liWhite === 'normal' && narrowSpiral.argWhite === 'normal'
++          && narrowSpiral.argInside && narrowSpiral.openHeight >= 44 && narrowSpiral.openInView
++          && narrowSpiral.pageOverflow <= 2,
++        narrowSpiral
++          ? 'li=' + narrowSpiral.liWhite + ' · 预览=' + narrowSpiral.argWhite
++            + '（高 ' + narrowSpiral.argHeight + '）· 预览在视口=' + (narrowSpiral.argInside ? '是' : '否')
++            + ' · 链接高=' + narrowSpiral.openHeight + ' · 溢出=' + narrowSpiral.pageOverflow
++          : '读不到重复项');
++
+       // —— 自动暂停（0.102.0）：390 宽下原因块不许横向溢出，恢复按钮得是手指能点准的尺寸
+       // （44px 是这块屏上的可点下限；桌面端的行内按钮是 30px，那是鼠标尺寸）。
+       await dismiss();
+diff --git a/web/src/lib/api.ts b/web/src/lib/api.ts
+index a8906dc..a155b59 100644
+--- a/web/src/lib/api.ts
++++ b/web/src/lib/api.ts
+@@ -19,7 +19,7 @@ import type { PluginBundle, PluginImportReport,
+   SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRunsPage, ScheduleRescue,
+   RecoveryAttemptsPage, ScheduleInsights,
+   StatsReport, ToolCallInput,
+-  ToolCallResult, ToolLog, ToolSpec, TurnFinished, UploadedFile,
++  ToolCallResult, ToolLog, ToolSpec, ToolSpiral, TurnFinished, UploadedFile,
+ } from './types';
+ import type { ConflictApplyResult, ConflictResolution } from './types.collab';
+ 
+@@ -961,6 +961,21 @@ export const api = {
+     () => get<ScheduleRescue>(`/session-schedules/${segment(id)}/rescue`),
+     () => mock.scheduleRescueMock(id),
+   ),
++  /**
++   * 「连续两次没用」下面那块：那一轮到底在干什么（0.112.0）。
++   *
++   * `messageId` 缺省时后端取该任务**最近一条撞过步数上限的轮次**——页面永远显式传
++   * 透视卡上那个 `lastMessageId`，因为用户看的是「这一轮」，不是「随便哪一轮」。
++   * `repeats` 只含 `count >= 2` 的组合、按 `count` 降序最多 5 条；`worst < 2` 就是
++   * 「这一轮没有重复调用」（结论要写出来，别让用户以为这功能坏了）。
++   *
++   * 两种 404 要分开说：任务没有撞过上限的轮次、这条消息不是这条任务跑出来的——
++   * 调用方把 `ApiError.message`（后端那句）原样显示，不要自己编一句。
++   */
++  scheduleSpiral: (id: string, messageId?: string) => via(
++    () => get<ToolSpiral>(`/session-schedules/${segment(id)}/spiral${query({ message: messageId })}`),
++    () => mock.scheduleSpiralMock(id, messageId),
++  ),
+ };
+ 
+ /**
+diff --git a/web/src/lib/mock.ts b/web/src/lib/mock.ts
+index 3665c3d..b881abc 100644
+--- a/web/src/lib/mock.ts
++++ b/web/src/lib/mock.ts
+@@ -2,7 +2,7 @@ import { ApiError } from './api';
+ import { builtinTools, clone, date, db, makeId, makeMemory, makeModel, makePersona, makePlugin, makeSession, persist } from './mock-data';
+ import { compact, context, decompress, requireSession, searchContext, sessionStats, stats } from './mock-context';
+ import { mockApprovals, mockCancel, mockLogs, mockResolve, mockStream } from './mock-turn';
+-import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, ScheduleInsights, InsightTarget, CapacityVerdict, StopReasonBucket, RecoveryAttempt, RecoveryAttemptsPage, RecoveryTrend, PromptVersion, PromptDiffLine, SchedulePrompt, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, UploadedFile } from './types';
++import type { SessionSchedule, NewSessionSchedule, SessionSchedulePatch, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleRunsPage, ScheduleRescue, ScheduleRescueRun, ScheduleStopReason, ScheduleInsights, InsightTarget, CapacityVerdict, StopReasonBucket, RecoveryAttempt, RecoveryAttemptsPage, RecoveryTrend, PromptVersion, PromptDiffLine, SchedulePrompt, InboxBatchResult, InboxBatchRow, InboxCall, InboxResponse, AppSettings, ApprovalAuditBucket, ApprovalAuditEvent, ApprovalAuditMetaView, ApprovalAuditPage, ApprovalAuditRollup, BlockDetails, PluginBundle, PluginCommandInfo, PluginCommandsView, PluginConfigDiff, PluginConfigDiffRow, PluginConfigHistory, PluginConfigRollback, PluginConfigVersion, PluginConfigVersionView, PluginGrantEvent, PluginGrantEvents, PluginGrantList, PluginGrantResult, PluginGrants, PluginGraph, PluginLogCounts, PluginLogCleared, PluginLogEntry, PluginLogList, PluginLogOrphan, PluginLogSession, PluginLogSessionSummary, PluginLogSessionsView, PluginStats, PluginStatsDaily, PluginStatsHistory, PluginStatsList, PluginStatsReset, HookCallCleared, HookCallEntry, HookCallList, PluginHookCall, PluginHookCallsView, PluginHookDetail, PluginHookTryInput, PluginHookTryResult, PluginInfo, PluginLintReport, PluginPageActionConfirmResult, PluginPageActionResponse, PageActionCancelResult, PendingPageActions, Json, AgentPreset, PresetApplied, PresetChange, PresetDownload, PresetExport, PresetExportSkill, PresetImport, PresetImportOptions, PresetImported, PresetInput, PresetSkillConflict, PresetList, PresetPreview, PresetSaved, PresetUndo, NetworkProbe, NetworkStatus, ChatBody, ChatEvent, Deleted, ExportFormat, MemoryHit, MemoryInput, MarketHealth, MarketPlan, MarketRepoList, MarketTrust, MarketUpgradeItem, MarketUpgradeReport, MarketUpgradeSkip, UpgradeAppliedItem, UpgradeFailedItem, UpgradePlan, UpgradePlanApplyReport, UpgradePlanItem, Message, MessageHit, Meta, ModelRow, Persona, PersonaInput, Provider, ProviderInput, ProviderKind, Session, SessionInput, DraftBucket, DraftPurgeReport, SkillDetail, SkillDraftDeleted, SkillDraftDetail, SkillDraftInput, SkillDraftListResult, SkillDraftPromoteResult, SkillDraftSummary, SkillListResult, SkillIndexStats, SkillSearchResult, SkillSummary, SkillUsageRow, SkillSaveInput, SkillSaveResult, SkillToggleResult, SkillDeleted, SkillUsageSummary, ToolCallInput, ToolCallResult, ToolSpiral, UploadedFile } from './types';
+ 
+ /**
+  * 演示库的全局步数上限（0.109.0）：**钉在 8 步**。
+@@ -2345,6 +2345,53 @@ const scheduleInsightsMock = (days = 30): ScheduleInsights => {
+   } satisfies ScheduleInsights);
+ };
+ 
++/* ------------------------------------------------------ 打转统计（演示） */
++/**
++ * 那一轮的工具调用打转（0.112.0）：**与透视卡上「连续 2 次没用」是同一轮**。
++ * 晨间摘要最近一轮撞的是 8 步上限，行里是 8 次工具调用、3 个不同工具，其中 `fs_read`
++ * 拿着同一份参数读了 5 遍——数字对得上，页面上的「用了 8 次工具…重复 5 次」不是编的。
++ */
++const spiralSeeds: Record<string, ToolSpiral> = {
++  [DIGEST_RUN_MESSAGE]: {
++    messageId: DIGEST_RUN_MESSAGE,
++    calls: 8,
++    distinct: 3,
++    worst: 5,
++    repeats: [
++      { tool: 'fs_read', argsPreview: '{"path":"workspace/notes.md"}', count: 5 },
++      { tool: 'fs_write', argsPreview: '{"path":"workspace/today.md","mode":"append"}', count: 2 },
++    ],
++  },
++};
++
++/**
++ * 演示：从执行记录里认出「这一轮」，再把打转统计给它。
++ *
++ * 两种 404 与后端同一口径、同一句话（界面原样显示，不静默隐藏）：
++ * - 这条任务没有记过撞上限的轮次 → 「这个任务还没有撞过步数上限的轮次」；
++ * - 传进来的消息不是这条任务跑出来的 → 「这条消息不是这个定时任务跑出来的」。
++ *
++ * 演示库里撞上限那两轮**没记 `messageId`**，所以缺省参数退回任务的 `lastMessageId`：
++ * 页面永远显式传，这条兜底只是为了让「缺省也要说得清」这条接口约定有代码可读。
++ */
++const scheduleSpiralMock = (id: string, messageId?: string): ToolSpiral => {
++  const schedule = sessionSchedules.find(item => item.id === id);
++  if (!schedule) throw new ApiError(404, `定时任务 ${id} 不存在`, 'not_found');
++  const runs = scheduleRunsOf(id);
++  const stamped = runs
++    .filter(run => run.stopReason === 'max_steps' && run.messageId)
++    .sort((left, right) => right.ranAt.localeCompare(left.ranAt))[0];
++  const message = messageId ?? stamped?.messageId ?? schedule.lastMessageId ?? null;
++  if (!message) throw new ApiError(404, '这个任务还没有撞过步数上限的轮次', 'not_found');
++  const known = new Set<string>();
++  for (const run of runs) if (run.messageId) known.add(run.messageId);
++  if (schedule.lastMessageId) known.add(schedule.lastMessageId);
++  if (!known.has(message)) throw new ApiError(404, '这条消息不是这个定时任务跑出来的', 'not_found');
++  const seed = spiralSeeds[message];
++  if (!seed) throw new ApiError(404, '这个任务还没有撞过步数上限的轮次', 'not_found');
++  return clone(seed);
++};
++
+ export const mock = {
+   meta: (): Meta => ({ name: 'lumen', version: '0.1.0 (Mock)', features: { wasmPlugins: true, contextManagement: true },
+     counts: { sessions: db.sessions.length, memories: db.memory.length, plugins: db.plugins.length, providers: db.providers.length }, toolCount: tools().length }),
+@@ -3506,4 +3553,6 @@ export const mock = {
+   scheduleRescueMock,
+   /** 跨任务透视：把演示库里每条任务的运行历史按停因归堆（现算，不存第二份统计）。 */
+   scheduleInsightsMock,
++  /** 打转统计：晨间摘要那一轮真实的 8 次调用（任务不存在 / 消息不属于它，照旧 404）。 */
++  scheduleSpiralMock,
+ };
+diff --git a/web/src/lib/types.ts b/web/src/lib/types.ts
+index 3762269..8c8beb3 100644
+--- a/web/src/lib/types.ts
++++ b/web/src/lib/types.ts
+@@ -2354,3 +2354,43 @@ export interface ScheduleInsights {
+   /** 全局结论（可能为空数组，界面空则不渲染这块）。 */
+   advice: string[];
+ }
++
++/**
++ * 撞上限那一轮里，**同一工具 + 同一份参数**被调了几次（0.112.0）。
++ *
++ * 只列 `count >= 2` 的组合：调一次的工具不算「打转」，列出来只会把名单稀释成一份
++ * 无用的调用日志。`argsPreview` 是后端截好的参数预览（可能被截断），界面**原样**显示，
++ * 完整值在 `title` 里给用户悬停看——前端不解析、不美化、不重新格式化这段 JSON。
++ */
++export interface ToolRepeat {
++  /** 工具名（跟 `ToolLog.name` 同一口径，例如 `fs_read`）。 */
++  tool: string;
++  /** 参数预览：后端已截断成一行，界面直接显示。 */
++  argsPreview: string;
++  /** 这一工具 + 这份参数在这一轮里出现的次数（`>= 2`）。 */
++  count: number;
++}
++
++/**
++ * `GET /api/session-schedules/{id}/spiral?message=<id>`：**把那一轮到底在干什么摊开**（0.112.0）。
++ *
++ * 「连续两次调高上限都没用」只是一个结论，用户下一步要问的是「那它到底在干嘛」。
++ * 这个端点回答的就是这个问题：那一轮调了几次工具、用了几个不同的工具、最坏的一份参数
++ * 被重复了几次、重复的都是哪些。
++ *
++ * `message` 缺省时后端取该任务**最近一条撞过步数上限的轮次**；两种 404 分开说：
++ * 「这个任务还没有撞过步数上限的轮次」和「这条消息不是这个定时任务跑出来的」——
++ * 界面必须把后端那句原样显示出来，不能静默隐藏（用户会以为这功能没做）。
++ */
++export interface ToolSpiral {
++  /** 那一轮的用户消息 id（界面的「打开那一轮」要用它对上锚点）。 */
++  messageId: string;
++  /** 那一轮一共调了几次工具。 */
++  calls: number;
++  /** 用了几个**不同**的工具。 */
++  distinct: number;
++  /** 单份参数被重复的最多次数；`< 2` 表示这一轮没有重复调用。 */
++  worst: number;
++  /** 重复的组合，`count` 降序、最多 5 条。 */
++  repeats: ToolRepeat[];
++}
+diff --git a/web/src/pages/schedules/SchedulesPage.tsx b/web/src/pages/schedules/SchedulesPage.tsx
+index 327fd2b..69249d2 100644
+--- a/web/src/pages/schedules/SchedulesPage.tsx
++++ b/web/src/pages/schedules/SchedulesPage.tsx
+@@ -33,8 +33,8 @@
+ import { CalendarClock, ChevronRight, CircleAlert, CirclePause, Diff, History, LifeBuoy, Play, Plus, Power, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react';
+ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+ import { createPortal } from 'react-dom';
+-import { api } from '../../lib/api';
+-import type { InsightTarget, NewSessionSchedule, PromptVersion, RecoveryAttempt, RecoveryAttemptsPage, ScheduleInsights, ScheduleRescue, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleStopReason, Session, SessionSchedule, StopReasonBucket } from '../../lib/types';
++import { ApiError, api } from '../../lib/api';
++import type { InsightTarget, NewSessionSchedule, PromptVersion, RecoveryAttempt, RecoveryAttemptsPage, ScheduleInsights, ScheduleRescue, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleStopReason, Session, SessionSchedule, StopReasonBucket, ToolSpiral } from '../../lib/types';
+ import './schedules.css';
+ 
+ /**
+@@ -343,6 +343,20 @@ type RescueState = {
+  */
+ type RaiseState = { next: number; busy?: boolean; error?: string };
+ 
++/**
++ * 「那一轮到底在干什么」这块的本地态（0.112.0）。
++ *
++ * `unavailable` 与 `error` 必须分开：前者是**后端说没有**（两种 404，带一句原话），
++ * 后者是**我们没取到**（网络 / 500，可以重试）。合成一个「加载失败」会让用户
++ * 对着一个有数据的任务反复点重试——那也是把「功能没做」的错觉送给他。
++ */
++type SpiralState =
++  | { kind: 'loading' }
++  | { kind: 'repeat'; spiral: ToolSpiral }
++  | { kind: 'clean'; spiral: ToolSpiral }
++  | { kind: 'unavailable'; message: string }
++  | { kind: 'error' };
++
+ /** 从地址栏读初始档位：刷新后筛选不能丢，`?demo=1` 这类既有参数也不该被覆盖。 */
+ const filterFromLocation = (): ScheduleFilter => {
+   if (typeof window === 'undefined') return 'all';
+@@ -416,9 +430,29 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void
+   const raiseDialog = useRef<HTMLDivElement | null>(null);
+   /** 刚被名单点过的行：亮 1.5 秒（`data-row-flash="1"`），让「跳到哪一行」有个落点。 */
+   const [flashId, setFlashId] = useState('');
++  /**
++   * 「那一轮到底在干什么」的本地态（0.112.0）。带 `key` 是因为它挂在 `spiralAnchor` 上：
++   * 换了一条任务（或重新拉了一次透视）而状态还是上一条的，就会先闪一眼旧数据——
++   * 渲染时按 key 对不上就当成 `loading`，宁可多一次「正在看…」也不给错数字。
++   */
++  const [spiral, setSpiral] = useState<{ key: string; state: SpiralState }>({ key: '', state: { kind: 'loading' } });
++  /** 重试计数：只用来让下面那个 effect 再跑一次（错误态那颗按钮点出来的）。 */
++  const [spiralAttempt, setSpiralAttempt] = useState(0);
+ 
+   const notify = useCallback((text: string) => { onNotice?.(text); }, [onNotice]);
+ 
++  /**
++   * 这一块只跟着**结论**出现（0.112.0）：`noEffectStreak >= 2` 且名单里有一条带
++   * `lastMessageId` 的任务——否则不请求、不渲染。锚点只有一条（后端也只给带锚点的那条），
++   * 所以「看那一轮」这个动作在这一页只有一处，不会出现两个「那一轮」。
++   */
++  const spiralAnchor = useMemo<InsightTarget | null>(() => {
++    const capacity = insights?.capacity ?? null;
++    if (!capacity || capacity.noEffectStreak < 2) return null;
++    return (insights?.targets ?? []).find(target => target.lastMessageId) ?? null;
++  }, [insights]);
++  const spiralKey = `${spiralAnchor?.scheduleId ?? ''}:${spiralAnchor?.lastMessageId ?? ''}`;
++
+   /**
+    * 把所有行的恢复结论一次性拉回来。
+    *
+@@ -532,6 +566,42 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void
+     return () => { alive = false; };
+   }, [insightsDays, reloadKey]);
+ 
++  /**
++   * 那一轮的工具调用打转（0.112.0）：**只在 streak 出现时请求**。
++   *
++   * `insights` 一变（切档 / 恢复 / 提高上限之后重拉）就重新跑：streak 消失时会把状态清成
++   * `loading` 而不是留着旧的 `repeat`——否则下次再出现「连续两次没用」时，会先闪一下上一条
++   * 任务的旧数字，那是这页最不该有的东西。
++   *
++   * 两种 404 与网络错误分开记：前者的后端那句话原样留着（`unavailable`），后者给重试按钮。
++   */
++  useEffect(() => {
++    if (!spiralAnchor || !spiralAnchor.lastMessageId) {
++      setSpiral({ key: '', state: { kind: 'loading' } });
++      return;
++    }
++    let alive = true;
++    const key = `${spiralAnchor.scheduleId}:${spiralAnchor.lastMessageId}`;
++    setSpiral({ key, state: { kind: 'loading' } });
++    api.scheduleSpiral(spiralAnchor.scheduleId, spiralAnchor.lastMessageId).then(result => {
++      if (!alive) return;
++      setSpiral({
++        key,
++        state: result.worst >= 2 ? { kind: 'repeat', spiral: result } : { kind: 'clean', spiral: result },
++      });
++    }).catch(cause => {
++      if (!alive) return;
++      const missing = cause instanceof ApiError && cause.status === 404;
++      setSpiral({
++        key,
++        state: missing
++          ? { kind: 'unavailable', message: errorText(cause) }
++          : { kind: 'error' },
++      });
++    });
++    return () => { alive = false; };
++  }, [spiralKey, spiralAttempt]);
++
+   /**
+    * 全局步数上限跟着列表一起拉（`reloadKey`）：它是**执行侧事实**，不是这张卡的统计，
+    * 所以单独一个请求、单独记错误——读不到只是少一个按钮，不该把透视卡或整页打成红字。
+@@ -1039,6 +1109,16 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void
+     if (!sessionId) return null;
+     return `/?session=${encodeURIComponent(sessionId)}&message=${encodeURIComponent(target.lastMessageId)}`;
+   };
++  /**
++   * 打转统计的显示态（0.112.0）：key 对不上就是还没拉到这一条的，按 `loading` 画。
++   * 这一行 `===` 是刻意的——`spiralKey` 由锚点拼出来，换锚点就自动回到「正在看…」。
++   */
++  const spiralView: SpiralState = spiral.key === spiralKey ? spiral.state : { kind: 'loading' };
++  /** 重复里最多的那条：文案只说这一条，其余进列表（一句话塞五个工具名没人读得下去）。 */
++  const spiralWorst = spiralView.kind === 'repeat'
++    ? (spiralView.spiral.repeats.find(item => item.count === spiralView.spiral.worst) ?? spiralView.spiral.repeats[0])
++    : undefined;
++  const spiralHref = spiralAnchor ? openRunHref(spiralAnchor) : null;
+ 
+   return <section className="schedules-page" data-schedules-page>
+     <div className="page-inner schedules-inner">
+@@ -1203,6 +1283,75 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void
+                     <CircleAlert size={13} aria-hidden="true"/>
+                     <span>{capacityStreakText}</span>
+                   </p>}
++                  {/* 那一轮到底在干什么（0.112.0）：streak 是**结论**，这块把它底下的事实摊开——
++                      调了几次工具、用了几个不同工具、同一份参数重复了几次。只报事实不评价：
++                      「问题不在步数」上面那句已经说过了，这里再评一次就成了两个脑子。
++
++                      四态必须都画得出来，尤其 `unavailable`：后端说没有（两种 404）也要把后端那句话
++                      原样摆出来——静默隐藏等于告诉用户「这功能没做」，那比一句「看不到」更误导。
++                      `error` 才是「我们没取到」，给它一颗重试按钮。 */}
++                  {spiralAnchor && <div
++                    className="schedules-insights-capacity-spiral"
++                    data-capacity-spiral={spiralView.kind}
++                  >
++                    {spiralView.kind === 'loading' && <span
++                      className="schedules-insights-spiral-text"
++                      data-capacity-spiral="loading"
++                    >正在看那一轮的工具调用…</span>}
++                    {spiralView.kind === 'repeat' && <>
++                      <span className="schedules-insights-spiral-text" data-capacity-spiral="repeat">
++                        {`最近那一轮用了 ${spiralView.spiral.calls} 次工具，其中`}{' '}
++                        {spiralWorst
++                          ? <>
++                            <code className="schedules-insights-spiral-name">{spiralWorst.tool}</code>
++                            {` 同一份参数重复 ${spiralView.spiral.worst} 次`}
++                          </>
++                          : `同一份参数最多重复了 ${spiralView.spiral.worst} 次`}
++                      </span>
++                      <ul className="schedules-insights-spiral-repeats" data-capacity-spiral-repeats>
++                        {spiralView.spiral.repeats.map(item => <li
++                          key={`${item.tool}|${item.argsPreview}`}
++                          className="schedules-insights-spiral-repeat"
++                          data-spiral-repeat={item.tool}
++                          title={`${item.tool} ×${item.count} 的完整参数：${item.argsPreview}`}
++                        >
++                          <code className="schedules-insights-spiral-name">{item.tool}</code>
++                          {` ×${item.count} · `}
++                          <span className="schedules-insights-spiral-args">{item.argsPreview}</span>
++                        </li>)}
++                      </ul>
++                    </>}
++                    {spiralView.kind === 'clean' && <span
++                      className="schedules-insights-spiral-text"
++                      data-capacity-spiral="clean"
++                    >最近那一轮没有重复调用：问题可能在别处，先看它的停因与提示词</span>}
++                    {spiralView.kind === 'unavailable' && <span
++                      className="schedules-insights-spiral-text"
++                      data-capacity-spiral="unavailable"
++                    >看不到那一轮的工具调用：{spiralView.message}</span>}
++                    {spiralView.kind === 'error' && <>
++                      <span
++                        className="schedules-insights-spiral-text"
++                        data-capacity-spiral="error"
++                      >取不到工具调用统计</span>
++                      <button
++                        className="schedules-insights-spiral-retry"
++                        type="button"
++                        data-capacity-spiral-retry
++                        onClick={() => setSpiralAttempt(count => count + 1)}
++                      >重试</button>
++                    </>}
++                    {/* 链接形状与任务行那个「看那一轮」完全一致（同一件事两个样子，用户会以为是两条路），
++                        连 href 都是同一个 `openRunHref(锚点)`——e2e 直接比两个 href。 */}
++                    {spiralHref && (spiralView.kind === 'repeat' || spiralView.kind === 'clean') && <a
++                      className="schedules-insights-target-open schedules-insights-spiral-open"
++                      data-spiral-open-run
++                      href={spiralHref}
++                      target="_blank"
++                      rel="noopener"
++                      title="打开那一轮对话，看它把步数花在哪些工具上"
++                    >打开那一轮</a>}
++                  </div>}
+                   <p className="schedules-insights-capacity-line">
+                     {insightsCapacity.verdict === 'pending' && <span
+                       className="schedules-insights-capacity-verdict schedules-insights-capacity-pending"
+diff --git a/web/src/pages/schedules/schedules.css b/web/src/pages/schedules/schedules.css
+index 8574623..9e05dbe 100644
+--- a/web/src/pages/schedules/schedules.css
++++ b/web/src/pages/schedules/schedules.css
+@@ -907,6 +907,46 @@
+ }
+ .schedules-insights-capacity-streak span { min-width: 0; }
+ 
++/* 那一轮到底在干什么（0.112.0）：「连续两次没用」是结论，这块是结论底下的**事实**——
++   调了几次工具、用了几个不同工具、同一份参数重复了几次。它是另一件事，不是 streak 的从句，
++   所以不缩进，用一块浅底把它和上下两句分开（也免得用户以为这几行属于 streak 那句话）。
++   参数预览单行省略、全文进 `title`：一份 JSON 参数能撑到几百像素，折行会把这块撑成半屏，
++   而读这一块的人要的是「重复了几次」，不是那份参数本身。 */
++.schedules-insights-capacity-spiral {
++  display: grid; gap: 5px; margin: 4px 0 1px; padding: 7px 9px; border-radius: 7px;
++  background: color-mix(in srgb, var(--soft-line) 34%, transparent);
++  border: 1px solid var(--soft-line); min-width: 0;
++}
++.schedules-insights-spiral-text {
++  margin: 0; font-size: 12px; line-height: 1.55; color: var(--body);
++  min-width: 0; overflow-wrap: anywhere;
++}
++/* 工具名等宽 + 一点点底：`fs_read` 与 `fs_write` 只差两个字母，看错一个名字等于看错结论。 */
++.schedules-insights-spiral-name {
++  font-family: var(--mono); font-size: 11.5px; color: var(--text);
++  background: color-mix(in srgb, var(--accent) 12%, transparent);
++  border-radius: 4px; padding: 0 3px;
++}
++.schedules-insights-spiral-repeats { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; min-width: 0; }
++.schedules-insights-spiral-repeat {
++  display: flex; align-items: baseline; min-width: 0;
++  font-family: var(--mono); font-size: 11.5px; line-height: 1.6; color: var(--muted);
++  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
++}
++.schedules-insights-spiral-repeat .schedules-insights-spiral-name { padding: 0; background: none; color: var(--text); }
++/* 预览这一格才允许被压：`min-width: 0` 少了它，flex 子项按内容撑开，省略号永远不会出现。 */
++.schedules-insights-spiral-args {
++  flex: 1 1 auto; min-width: 0; color: var(--dim);
++  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
++}
++.schedules-insights-spiral-open { justify-self: start; }
++.schedules-insights-spiral-retry {
++  justify-self: start; display: inline-flex; align-items: center;
++  min-height: 26px; padding: 0 9px; border-radius: 6px; cursor: pointer;
++  border: 1px solid var(--soft-line); background: var(--surface); color: var(--text);
++  font-size: 11.5px; font-weight: 550;
++}
++
+ /* 名单点名后的落点：亮 1.5 秒。用动画而不是「加 class 再等 React 摘掉」——
+    连着点两条任务时动画会重新起跑，视觉上就是「又亮了一次」；`data-row-flash="1"`
+    与这个动画同生共死，e2e 断言哪一个都行。 */
+@@ -958,4 +998,17 @@
+   }
+   .schedules-insights-capacity-verdict { display: block; }
+   .schedules-insights-capacity-meta { font-size: 11px; }
++  /* 390 宽：参数预览**折行**而不是省略——这么窄再省略就只剩 `{"pa…`，等于什么都没说。
++     `word-break: break-all` 是 JSON 的兜底：`{"path":"workspace/notes.md"}` 里没有空格，
++     `overflow-wrap` 找不到断点，只有它能让长参数在格子里折而不是把卡撑出横向滚动。 */
++  .schedules-insights-capacity-spiral { gap: 6px; padding: 8px 9px; }
++  .schedules-insights-spiral-text { white-space: normal; overflow-wrap: anywhere; }
++  .schedules-insights-spiral-repeat { flex-wrap: wrap; white-space: normal; overflow: visible; }
++  .schedules-insights-spiral-args {
++    white-space: normal; overflow: visible; overflow-wrap: anywhere; word-break: break-all;
++  }
++  .schedules-insights-spiral-open {
++    min-height: 44px; display: inline-flex; align-items: center; padding: 0 4px;
++  }
++  .schedules-insights-spiral-retry { min-height: 44px; padding: 0 12px; }
+ }
