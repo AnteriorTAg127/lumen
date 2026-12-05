@@ -32,6 +32,9 @@ function Kpi({ label, value, hint }: { label: string; value: string; hint?: stri
 
 export function TracesPage() {
   const [sessions, setSessions] = useState<Session[]>([]);
+  // 空串 = 全部会话。默认不按会话过滤：轨迹页问的是「最近发生了什么」，
+  // 而不是「某个会话发生了什么」；把默认值钉在「第一个 active 会话」上，
+  // 会让页面上写着「12 条」而列表空着——数据在别的会话里。
   const [sessionId, setSessionId] = useState<string>(() => new URLSearchParams(location.search).get('session') ?? '');
   const [status, setStatus] = useState<TraceStatus | ''>('');
   const [items, setItems] = useState<TurnTrace[]>([]);
@@ -43,15 +46,16 @@ export function TracesPage() {
   useEffect(() => {
     api.sessions().then(rows => {
       setSessions(rows);
-      setSessionId(current => current || rows.find(row => row.status === 'active')?.id || rows[0]?.id || '');
+      // 旧 id（会话被删）或地址栏给的 id 不在列表里 → 退回「全部会话」，
+      // 否则请求会 404 或返回空列表，页面看起来像坏了。
+      setSessionId(current => (current && !rows.some(row => row.id === current) ? '' : current));
     }, () => setSessions([]));
   }, []);
 
   useEffect(() => {
-    if (!sessionId) { setItems([]); setLoading(false); return; }
     let alive = true;
     setLoading(true);
-    costApi.traces({ sessionId, status: status || undefined, limit: pageSize }).then(result => {
+    costApi.traces({ sessionId: sessionId || undefined, status: status || undefined, limit: pageSize }).then(result => {
       if (!alive) return;
       setItems(result.items);
       setError('');
@@ -78,7 +82,7 @@ export function TracesPage() {
         <p>选路、准入、重试、首 token、流式、工具、结算——每一段都记在库里，可回放、可导出。</p>
       </div>
       <div className="traces-controls">
-        <label className="field"><span>会话</span><select value={sessionId} onChange={event => { setSelectedId(undefined); setSessionId(event.target.value); }}>{sessions.map(session => <option key={session.id} value={session.id}>{session.title}</option>)}</select></label>
+        <label className="field"><span>会话</span><select value={sessionId} onChange={event => { setSelectedId(undefined); setSessionId(event.target.value); }}><option value="">全部会话</option>{sessions.map(session => <option key={session.id} value={session.id}>{session.title}</option>)}</select></label>
         <label className="field"><span>状态</span><select value={status} onChange={event => setStatus(event.target.value as TraceStatus | '')}><option value="">全部</option>{Object.entries(statusLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
         <button type="button" className="button secondary" onClick={() => setTick(value => value + 1)}><RefreshCw size={14}/> 刷新</button>
       </div>
@@ -89,7 +93,7 @@ export function TracesPage() {
     <div className="traces-grid">
       <aside className="traces-list" aria-label="轨迹列表">
         <div className="traces-list-head"><span>{loading && !items.length ? '读取中…' : `${items.length} 条`}</span><small>最近 {pageSize} 条 · 每 5 秒自动刷新</small></div>
-        {!loading && !items.length && <p className="traces-empty">这个会话还没有轨迹。发一条消息试试。</p>}
+        {!loading && !items.length && <p className="traces-empty">{sessionId ? '这个会话还没有轨迹。发一条消息试试。' : '还没有任何回合轨迹。发一条消息试试。'}</p>}
         {items.map(row => {
           const summary = summaryOf(row);
           return <button key={row.id} type="button" className="traces-item" data-active={row.id === selectedId} data-status={row.status} onClick={() => selectTrace(row.id)}>

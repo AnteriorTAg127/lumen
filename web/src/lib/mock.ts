@@ -1594,9 +1594,19 @@ const demoRun = (
  *
  * 只有一条成功带 `messageId`（其余几轮「跑成功但没落库」，界面上不该出现「看这条」），
  * 失败那条带真实错误文案——界面的两行截断与 `title` 全文都靠它验。
+ *
+ * 最新那一轮（`run_demo_digest_6`）是**这个任务被恢复后的第一次运行**：带
+ * `verdict: 'better'` + 基线 `baselineRuns: 5 / baselineOk: 0`。恢复前 5 轮一轮都没正常过，
+ * 这一轮 2 步给出正常回答 ⇒ 变好了。其余 5 条**都不带** `verdict`（服务端只给恢复后第一轮标），
+ * 界面上「没有就不渲染」这条口径就靠同一张列表里的第二行验。
  */
 const digestRuns = (): ScheduleRun[] => [
-  demoRun('run_demo_digest_6', 10, 'ok', 2, 'text', { messageId: DIGEST_RUN_MESSAGE }),
+  demoRun('run_demo_digest_6', 10, 'ok', 2, 'text', {
+    messageId: DIGEST_RUN_MESSAGE,
+    verdict: 'better',
+    baselineRuns: 5,
+    baselineOk: 0,
+  }),
   demoRun('run_demo_digest_5', 25, 'ok', 3, 'text'),
   demoRun('run_demo_digest_4', 40, 'empty', 1, 'tools'),
   demoRun('run_demo_digest_3', 55, 'ok', 4, 'text'),
@@ -1618,9 +1628,18 @@ const digestRuns = (): ScheduleRun[] => [
  *
  * 这一条同时是那行「已自动暂停」的证据：原因块里的「最近一次停在撞到步数上限」
  * 指的就是这里唯一的 8 步 `max_steps`（种子只有 1 条历史，所以对得上）。
+ *
+ * 它也是**另一个任务上的 `verdict: 'worse'`**：这个任务上一次被恢复过，恢复前 3 轮里 2 轮正常，
+ * 恢复后第一轮就撞到步数上限 ⇒ 更差了（之后又攒够失败轮次被系统按停——就是现在这个状态）。
+ * 和晨间摘要那条 `better` 分处两个任务，界面上两种 verdict 能分开断言。
  */
 const interviewRuns = (): ScheduleRun[] => [
-  demoRun('run_demo_interview_1', 30, 'empty', 8, 'max_steps', { scheduleId: 'sched_demo_interview' }),
+  demoRun('run_demo_interview_1', 30, 'empty', 8, 'max_steps', {
+    scheduleId: 'sched_demo_interview',
+    verdict: 'worse',
+    baselineRuns: 3,
+    baselineOk: 2,
+  }),
 ];
 
 /**
@@ -2931,12 +2950,16 @@ export const mock = {
     return deleted(id);
   },
   /**
-   * 恢复被系统自动暂停的任务：`enabled: true` + `pausedReason: null`。
+   * 恢复被系统自动暂停的任务：`enabled: true` + `pausedReason: null` + `recoveredAt: now`。
    *
    * 与 `patchSessionSchedule({ enabled: true })` 的分工照抄后端的两个动词：
    * 人按停的用 PATCH 开回来，系统按停的用这个把原因一并清掉——否则行上会留着
    * 「已自动暂停」而状态是「启用」。**不改 `nextRunAt`**（真后端同样只改这两列）：
    * 暂停多发生在一串失败之后，那个时刻通常已经过去，恢复后的下一轮 tick 就会领走它。
+   *
+   * `recoveredAt` 是「对比还没出来」的证据：界面上它只在那行状态旁挂一句小字，
+   * 真后端在调度器跑完恢复后第一轮时清回 `null` 并给那一轮写 `verdict`。
+   * 演示模式没有 tick，所以它会一直留着——刷新即回种子，正好和「只活在当前会话」对上。
    */
   resumeSchedule: (id: string): SessionSchedule => {
     const current = requireSchedule(id);
@@ -2944,6 +2967,7 @@ export const mock = {
       ...current,
       enabled: true,
       pausedReason: null,
+      recoveredAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
     sessionSchedules.splice(sessionSchedules.indexOf(current), 1, next);

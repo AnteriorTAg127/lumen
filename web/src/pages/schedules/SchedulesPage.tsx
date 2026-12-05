@@ -22,7 +22,7 @@ import { CalendarClock, ChevronRight, CircleAlert, CirclePause, History, LifeBuo
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '../../lib/api';
-import type { NewSessionSchedule, ScheduleRescue, ScheduleRun, ScheduleRunOutcome, ScheduleStopReason, Session, SessionSchedule } from '../../lib/types';
+import type { NewSessionSchedule, ScheduleRescue, ScheduleRun, ScheduleRunOutcome, ScheduleRunVerdict, ScheduleStopReason, Session, SessionSchedule } from '../../lib/types';
 import './schedules.css';
 
 /**
@@ -98,6 +98,46 @@ const STOP_REASON_TEXT: Record<ScheduleStopReason, string> = {
 
 /** `max_steps` 是唯一「不是失败、但需要人去改配置」的停因：行上给一句话指向两个出口。 */
 const MAX_STEPS_HINT = '步数用完前没给出回答：把 max_turn_steps 调高，或让提示词更明确地要求先总结';
+
+/**
+ * 「恢复之后这一轮变好了没有」的界面文案。
+ *
+ * 说的是**跟恢复前比**，不是这一轮本身好不好——所以措辞里带「了」/「一样」这种比较语感，
+ * 不要写成「成功」「失败」：那是旁边那个结局 chip 的活，两个维度混成一个就会自相矛盾
+ *（`empty` 那轮也可能 `better`：恢复前更糟）。
+ */
+const VERDICT_LABEL: Record<ScheduleRunVerdict, string> = {
+  better: '变好了',
+  same: '还是一样',
+  worse: '更差了',
+};
+
+/**
+ * 恢复后第一次运行的对比结论；其余行一律 `null`（不渲染任何东西）。
+ *
+ * 三条「不显示」的口径都在这里收口，别散到 JSX 里：
+ * - `verdict` 缺省 / `null` / 表里没有的取值 ⇒ `null`：没量过就别装作量过；
+ * - `baselineRuns` 缺省 / `null` / `0` ⇒ `title` 里不写「和恢复前的 N 轮比」那半句
+ *   （写「和恢复前的 0 轮比」比不写还糟）；
+ * - `baselineOk` 缺省 / `null` ⇒ 只留轮数，不编「其中 M 轮正常」。
+ */
+function verdictOf(runRow: ScheduleRun): { tone: ScheduleRunVerdict; text: string; title: string } | null {
+  const tone = runRow.verdict ?? null;
+  if (!tone) return null;
+  const text = VERDICT_LABEL[tone];
+  // 服务端以后加了新档位而前端还没跟上的那种情况：宁可不说，也不把枚举值当人话显示。
+  if (!text) return null;
+  const runs = typeof runRow.baselineRuns === 'number' && runRow.baselineRuns > 0 ? runRow.baselineRuns : null;
+  const ok = typeof runRow.baselineOk === 'number' && runRow.baselineOk >= 0 ? runRow.baselineOk : null;
+  const compare = runs === null
+    ? ''
+    : ok === null ? `和恢复前的 ${runs} 轮比` : `和恢复前的 ${runs} 轮比：其中 ${ok} 轮正常`;
+  return {
+    tone,
+    text,
+    title: compare ? `${compare}。恢复后这一轮：${text}` : `恢复后的第一次运行：${text}`,
+  };
+}
 
 /**
  * 运行历史的时间恒为 `MM-DD HH:mm`，不像「下次」那样今天省略日期：
@@ -609,6 +649,9 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
             // 原因非空 = 系统按停的（调度器连续 5 轮没产出）：状态、操作列、行下原因块都跟着变。
             const pausedReasonText = (item.pausedReason ?? '').trim();
             const paused = pausedReasonText.length > 0;
+            // 刚被「恢复运行」救回来、但恢复后的第一轮还没跑：这不是状态（状态是「启用」），
+            // 只是「对比还没出来」的一句预告。真后端跑完第一轮就把 recoveredAt 清回 null。
+            const recovered = !!item.recoveredAt;
             // 空串/全空白等于「没有结果」：不渲染，绝不显示「暂无结果」占位。
             const summary = (item.lastSummary ?? '').trim();
             const resultOpen = openResults[item.id] === true;
@@ -694,9 +737,18 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
               </div>
               <div className="schedules-cell" data-label="状态">
                 {/* 三态：系统按停的「已自动暂停」不复用「禁用」——一个是调度器按的，一个是人按的。 */}
-                <span className={`schedules-chip ${paused ? 'is-paused' : item.enabled ? 'is-on' : 'is-off'}`}
-                  data-schedule-state={paused ? 'paused' : item.enabled ? 'on' : 'off'}
-                >{paused ? '已自动暂停' : item.enabled ? '启用' : '禁用'}</span>
+                <div className="schedules-status">
+                  <span className={`schedules-chip ${paused ? 'is-paused' : item.enabled ? 'is-on' : 'is-off'}`}
+                    data-schedule-state={paused ? 'paused' : item.enabled ? 'on' : 'off'}
+                  >{paused ? '已自动暂停' : item.enabled ? '启用' : '禁用'}</span>
+                  {/* 恢复之后、第一轮还没跑：状态旁一行小字。**不做成 chip**——它不是状态，
+                      是「下一轮会给出对比」的预告（chip 的位置留给真状态，多一个会让人以为是第四态）。 */}
+                  {recovered && <small
+                    className="schedules-recovered"
+                    data-schedule-recovered=""
+                    title={`恢复于 ${new Date(item.recoveredAt as string).toLocaleString('zh-CN', { hour12: false })}：恢复后的第一轮跑完会在这里给出「变好了没有」`}
+                  >刚恢复，下一轮会给出对比</small>}
+                </div>
               </div>
               <div className="schedules-cell schedules-actions">
                 <button
@@ -782,11 +834,20 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                     // 停因查表；null / 旧数据没有这个字段时只显示步数——`0 步` 本身也有信息，
                     // 用「未知」盖掉反而把可用的信息换成了噪音。
                     const stopText = runRow.stopReason ? STOP_REASON_TEXT[runRow.stopReason] : undefined;
+                    // 恢复后第一轮那条有对比结论，其余行是 null：没有就不渲染（不补「还是一样」）。
+                    const verdict = verdictOf(runRow);
                     return <li
                       className="schedules-run"
                       key={runRow.id}
                       data-schedule-run={runRow.outcome}
                     >
+                      {/* 结论先说「比恢复前好了没有」，再看这一轮本身跑成什么样：这一行的
+                          存在意义就是回答「恢复到底有没有用」。 */}
+                      {verdict && <span
+                        className="schedules-run-verdict"
+                        data-run-verdict={verdict.tone}
+                        title={verdict.title}
+                      >{verdict.text}</span>}
                       <span className="schedules-run-time">{formatRunTime(runRow.ranAt)}</span>
                       <span
                         className="schedules-run-chip"

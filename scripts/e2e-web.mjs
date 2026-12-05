@@ -11159,6 +11159,16 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
               width: Math.round(shape.getBoundingClientRect().width),
             } : null;
           }),
+          // 0.104.0：恢复后第一次运行那条的对比结论 chip；其余行必须是 null（没有就不渲染）。
+          verdicts: items.map(node => {
+            const badge = node.querySelector('[data-run-verdict]');
+            return badge ? {
+              tone: String(badge.getAttribute('data-run-verdict') || ''),
+              text: (badge.textContent || '').replace(/\\s+/g, ' ').trim(),
+              title: String(badge.getAttribute('title') || ''),
+              first: node.firstElementChild === badge,
+            } : null;
+          }),
           more: panel ? [...panel.querySelectorAll('[data-schedule-runs-more]')]
             .map(node => (node.textContent || '').replace(/\\s+/g, ' ').trim()) : [],
           empty: panel && panel.querySelector('[data-schedule-runs-empty]')
@@ -11339,6 +11349,43 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         interviewMax
           ? interviewMax.shape + ' · title=' + interviewMax.title.length + ' 字'
           : '6 秒内没展开 · ' + (interviewOpen.ok ? 'ok' : interviewOpen.detail));
+
+      // 0.104.0：恢复之后「这一轮到底变好了没有」。只有恢复后第一次运行那条带 verdict，
+      // 且 chip 在行的最前面；基线轮数不进正文，只进 `title`（行上要短，鼠标放上去才看依据）。
+      const digestVerdicts = await runsState('sched_demo_digest');
+      const interviewVerdicts = await runsState('sched_demo_interview');
+      const betterBadge = digestVerdicts ? digestVerdicts.verdicts[0] : null;
+      add('恢复后第一轮（晨间摘要）最前面是「变好了」chip：data-run-verdict="better"，title 写「和恢复前的 5 轮比：其中 0 轮正常」',
+        !!betterBadge && betterBadge.tone === 'better' && betterBadge.text === '变好了'
+          && betterBadge.first === true
+          && betterBadge.title.includes('5') && betterBadge.title.includes('0'),
+        betterBadge
+          ? betterBadge.tone + ' · ' + betterBadge.text + ' · title=' + JSON.stringify(betterBadge.title)
+          : '第一条 ok 行没有 verdict chip');
+      const worseBadge = interviewVerdicts ? interviewVerdicts.verdicts[0] : null;
+      add('另一个任务（访谈摘要）的恢复后第一轮是「更差了」chip：data-run-verdict="worse"，title 带「3 轮 / 2 轮正常」',
+        !!worseBadge && worseBadge.tone === 'worse' && worseBadge.text === '更差了'
+          && worseBadge.first === true
+          && worseBadge.title.includes('3') && worseBadge.title.includes('2'),
+        worseBadge
+          ? worseBadge.tone + ' · ' + worseBadge.text + ' · title=' + JSON.stringify(worseBadge.title)
+          : '访谈行没有 verdict chip');
+      // 「没有就不渲染」：同一张列表里的普通行（晨间摘要那条空产出）DOM 里查不到 [data-run-verdict]，
+      // 不补一个「还是一样」——没量过和量过一样是两件事。
+      const plainVerdict = await evaluate(cdp, `(() => {
+        const panel = document.querySelector('[data-schedule-row="sched_demo_digest"] [data-schedule-runs]');
+        const row = panel ? panel.querySelector('[data-schedule-run="empty"]') : null;
+        if (!row) return { missing: '没有那条空产出行' };
+        return {
+          badge: row.querySelector('[data-run-verdict]') === null,
+          text: (row.textContent || '').replace(/\\s+/g, ' ').trim(),
+        };
+      })()`);
+      add('没有 verdict 的普通行（晨间摘要「空产出」那条）里 querySelector(\'[data-run-verdict]\') === null（缺省不渲染，也不补「还是一样」）',
+        !!plainVerdict && plainVerdict.badge === true,
+        plainVerdict && plainVerdict.badge === true
+          ? 'querySelector === null · ' + plainVerdict.text.slice(0, 46)
+          : (plainVerdict && plainVerdict.missing) || '读不到那条普通行');
       await toggleRunsTo('sched_demo_interview', false);
 
       const closeClick = await toggleRunsTo('sched_demo_digest', false);

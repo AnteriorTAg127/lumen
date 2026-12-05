@@ -90,7 +90,7 @@
 .schedules-head,
 .schedules-row {
   display: grid; align-items: center; gap: 14px;
-  grid-template-columns: minmax(0, 2fr) 96px 152px 132px 74px minmax(0, 238px);
+  grid-template-columns: minmax(0, 2fr) 96px 152px 132px 108px minmax(0, 238px);
 }
 .schedules-head {
   padding: 9px 16px; border-bottom: 1px solid var(--line); background: var(--field);
@@ -158,6 +158,18 @@
 .schedules-chip::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .schedules-chip.is-on { color: var(--green); border-color: color-mix(in srgb, var(--green) 34%, var(--line)); background: color-mix(in srgb, var(--green) 9%, var(--surface)); }
 .schedules-chip.is-off { color: var(--dim); background: var(--field); }
+/* 状态列竖排：chip 在上，「刚恢复」那行小字在下。
+   窄屏卡片把 `.schedules-cell` 变成 `62px + 1fr` 的网格，包一层才不会被塞进标签列。 */
+.schedules-status { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; min-width: 0; }
+/* 「刚恢复，下一轮会给出对比」：**不是状态**，是「对比还没出来」的预告，所以不上 chip
+   （chip 的位置留给真状态，多一个会让人以为有第四态）。用 muted 而非 accent：
+   它说的是「等一下」，不是「注意这里」。 */
+.schedules-recovered {
+  /* 12 个字塞在 108px 的状态列里：10.5px + keep-all，断点只落在「，」后面
+     （第一行「刚恢复，」、第二行「下一轮会给出对比」），不会把「给出」拆成两半。 */
+  color: var(--muted); font-size: 10.5px; line-height: 1.5;
+  word-break: keep-all; overflow-wrap: anywhere;
+}
 .schedules-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .schedules-action { min-height: 30px; padding: 0 9px; font-size: 12px; gap: 5px; font-weight: 560; }
 .schedules-action.is-danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 30%, var(--line)); background: color-mix(in srgb, var(--danger) 6%, var(--surface)); }
@@ -272,6 +284,22 @@
   min-width: 0; font-size: 11.5px; color: var(--body);
 }
 .schedules-run-time { font-family: var(--mono); font-size: 11.5px; color: var(--body); white-space: nowrap; }
+/* 恢复后第一轮：先说「比恢复前变好了没有」，再看这一轮本身跑成什么样。
+   绿 / 灰 / 红与状态 chip 同一套色——「还是一样」用中性灰，它既不好也不坏，别染成红。 */
+.schedules-run-verdict {
+  display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface);
+  font-size: 11px; font-weight: 620; white-space: nowrap;
+}
+.schedules-run-verdict[data-run-verdict='better'] {
+  color: var(--green); border-color: color-mix(in srgb, var(--green) 36%, var(--line));
+  background: color-mix(in srgb, var(--green) 10%, var(--surface));
+}
+.schedules-run-verdict[data-run-verdict='same'] { color: var(--dim); background: var(--field); }
+.schedules-run-verdict[data-run-verdict='worse'] {
+  color: var(--danger); border-color: color-mix(in srgb, var(--danger) 34%, var(--line));
+  background: color-mix(in srgb, var(--danger) 9%, var(--surface));
+}
 .schedules-run-chip {
   display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px 1px 7px;
   border: 1px solid var(--line); border-radius: 999px; background: var(--surface);

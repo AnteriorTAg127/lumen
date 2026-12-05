@@ -886,12 +886,15 @@ export const api = {
     () => mock.deleteSessionSchedule(id),
   ),
   /**
-   * 恢复被系统自动暂停的任务：`enabled: true` + `pausedReason: null`。
+   * 恢复被系统自动暂停的任务：`enabled: true` + `pausedReason: null` + `recoveredAt: <now>`。
    *
    * 与「启用」不是同一条路：人是按停的就该按人再开（`PATCH enabled`），系统按停的要用这个
    * 端点把原因一起清掉——否则行上会留着一句「已自动暂停」而状态是「启用」，自相矛盾。
    * 后端**不改 `next_run_at`**：暂停多发生在一串失败之后，那个时刻通常已经过去，
    * 恢复后的下一轮 tick 就会领走它（演示的 mock 照抄这条语义）。
+   *
+   * 回来的 `recoveredAt` 是「这次恢复」的时间戳：界面上它只说明「对比还没出来」，
+   * 不是状态。调度器跑完恢复后的第一轮会把它清回 `null`，并在那一轮上行写下 `verdict`。
    */
   resumeSchedule: (id: string) => via(
     () => post<SessionSchedule>(`/session-schedules/${segment(id)}/resume`),
@@ -906,6 +909,8 @@ export const api = {
    * 最近几轮执行记录。`count` 是**总数**，`items` 只有最近 `limit` 条（1–200，默认 20）：
    * 两者不等时调用方要自己说清「还有多少更早的没显示」——别把一页当成全部历史。
    *
+   * **恢复后的第一次运行**那条额外带 `verdict` + `baselineRuns` + `baselineOk`（其余行为空）：
+   * 「变好了没有」只有服务端知道基线是哪几轮，界面不自己算。
    * 任务不存在是 404（`ApiError.status === 404`），不是空列表：空列表的意思是「跑过 0 轮」。
    */
   scheduleRuns: (id: string, limit = 20) => via(

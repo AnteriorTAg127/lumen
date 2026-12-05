@@ -1929,6 +1929,15 @@ export interface SessionSchedule {
    * `!!pausedReason?.trim()`，不要把 `undefined` 和空串当成两种状态。
    */
   pausedReason?: string | null;
+  /**
+   * 被「恢复运行」救回来的时刻（`POST …/{id}/resume` 写）。
+   *
+   * 非空表示**这一轮还没跑**：调度器跑完恢复后的第一轮就把它清回 `null`，
+   * 同时给那一轮记一条带 `verdict` 的运行历史。所以界面上它是「还没发生」，
+   * 不是状态——状态仍是「启用」，这行小字只在旁边说明「对比马上就来了」。
+   * 旧数据 / 没恢复过没有这个字段，判定一律用 `!!recoveredAt`。
+   */
+  recoveredAt?: IsoUtc | null;
   createdAt: IsoUtc;
   updatedAt: IsoUtc;
 }
@@ -1967,6 +1976,15 @@ export type ScheduleRunOutcome = 'ok' | 'empty' | 'failed';
 export type ScheduleStopReason = 'text' | 'tools' | 'max_steps' | 'empty' | 'canceled' | 'error';
 
 /**
+ * 「恢复之后这一轮变好了没有」。
+ *
+ * 只对**恢复后的第一次运行**有意义：服务端拿恢复前那几轮当基线，比这一轮的结局
+ * 与产出，给 `better` / `same` / `worse` 三档。它说「和以前比」，不是「这一轮本身好不好」——
+ * 同一轮可能 `outcome: 'empty'` 却因为基线更糟而是 `better`，两个维度不要互相解释。
+ */
+export type ScheduleRunVerdict = 'better' | 'same' | 'worse';
+
+/**
  * 一轮执行记录（`GET /api/session-schedules/{id}/runs`）。
  *
  * `steps` 是这一轮实际走了几步（失败的一轮是 0）；
@@ -1983,6 +2001,17 @@ export interface ScheduleRun {
   stopReason?: ScheduleStopReason | null;
   messageId?: string | null;
   error?: string | null;
+  /**
+   * 恢复后的第一次运行才有值：和恢复前的基线比是 `better` / `same` / `worse`。
+   *
+   * 其余行（以及没恢复过的任务的全部行）都是 `null` / 缺省——界面按「没有就不渲染」处理，
+   * 不要补一个「还是一样」：没量过和量过一样是两件事。
+   */
+  verdict?: ScheduleRunVerdict | null;
+  /** 基线一共几轮（恢复之前那几轮）。缺省 / `null` ⇒ 界面上不写「N 轮」那半句。 */
+  baselineRuns?: number | null;
+  /** 基线里有几轮算正常。缺省 / `null` ⇒ 不写「其中 M 轮正常」，只保留轮数。 */
+  baselineOk?: number | null;
 }
 
 /**
