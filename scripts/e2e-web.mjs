@@ -10793,6 +10793,179 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
             + ' · ISO=' + capacityBefore.metaTitle.slice(0, 19)
           : '读不到');
 
+      // —— 连续两次调高都没用（0.111.0）：判定在后端（`noEffectStreak` / `advice`），界面只负责
+      // 直说「步数不是瓶颈」并给一个跳去那一轮的出口。这一段同样必须跑在 `tapRaise` 之前：
+      // 确认之后 mock 把记录改写成 `pending`（连续计数归零），上面那块结论就该消失。
+      const streak109 = () => evaluate(cdp, `(() => {
+        const block = document.querySelector('[data-insights-capacity]');
+        if (!block) return null;
+        const streak = block.querySelector('[data-capacity-streak]');
+        const lineNode = block.querySelector('.schedules-insights-capacity-line');
+        const link = document.querySelector('[data-insights-target] [data-target-open-run]');
+        const rectOf = node => (node ? node.getBoundingClientRect() : null);
+        const style = streak ? getComputedStyle(streak) : null;
+        const streakRect = rectOf(streak);
+        const lineRect = rectOf(lineNode);
+        const linkRect = rectOf(link);
+        const linkRow = link ? link.closest('[data-insights-target]') : null;
+        const rowRect = rectOf(linkRow);
+        return {
+          blockVerdict: String(block.getAttribute('data-insights-capacity') || ''),
+          streak: streak ? {
+            text: (streak.textContent || '').replace(/\\s+/g, ' ').trim(),
+            value: String(streak.getAttribute('data-capacity-streak') || ''),
+            bg: style ? style.backgroundColor : '',
+            icon: !!streak.querySelector('svg'),
+            top: streakRect ? Math.round(streakRect.top) : 0,
+            height: streakRect ? Math.round(streakRect.height) : 0,
+            // 位置：结论段必须是这一块里的第一个孩子（压在三态判定之上）。
+            beforeLine: !!(streakRect && lineRect && lineRect.top >= streakRect.top)
+              && block.firstElementChild === streak,
+            parent: String(streak.parentElement && streak.parentElement.getAttribute('data-insights-capacity')),
+          } : null,
+          link: link ? {
+            href: String(link.getAttribute('href') || ''),
+            target: String(link.getAttribute('target') || ''),
+            rel: String(link.getAttribute('rel') || ''),
+            title: String(link.getAttribute('title') || ''),
+            text: (link.textContent || '').trim(),
+            row: String(linkRow && linkRow.getAttribute('data-insights-target') || ''),
+            height: linkRect ? Math.round(linkRect.height) : 0,
+            // 在同一行内（行自己带 padding，留 1px 容差）且靠右。
+            inRow: !!(linkRect && rowRect) && linkRect.left >= rowRect.left - 1
+              && linkRect.right <= rowRect.right + 1
+              && linkRect.right >= rowRect.left + rowRect.width / 2,
+          } : null,
+          links: [...document.querySelectorAll('[data-target-open-run]')].length,
+          // 名单里每一行有没有链接 + 下面任务行（含未撞线的）有没有链接：null 分支就靠这个断言。
+          rows: [...document.querySelectorAll('[data-insights-target]')].map(node => ({
+            id: String(node.getAttribute('data-insights-target') || ''),
+            link: !!node.querySelector('[data-target-open-run]'),
+          })),
+          scheduleRows: [...document.querySelectorAll('[data-schedule-row]')].map(node => ({
+            id: String(node.getAttribute('data-schedule-row') || ''),
+            link: !!node.querySelector('[data-target-open-run]'),
+          })),
+          flash: [...document.querySelectorAll('[data-row-flash="1"]')]
+            .map(node => String(node.getAttribute('data-schedule-row') || '')),
+          scrollY: Math.round(window.scrollY),
+          url: String(location.href),
+          scrollWidth: document.documentElement.scrollWidth,
+          inner: window.innerWidth,
+        };
+      })()`);
+
+      const streakReady = await waitFor(`(() => !!document.querySelector('[data-capacity-streak]'))()`, 4000);
+      const streakBefore = await streak109();
+      add('连续两次调高都没用时多出 p[data-capacity-streak]：在 div[data-insights-capacity] 内部最上面（三态判定之前）、琥珀底 + 图标',
+        !!streakReady && !!streakBefore && !!streakBefore.streak
+          && streakBefore.blockVerdict === 'no-effect'
+          && streakBefore.streak.parent === 'no-effect'
+          && streakBefore.streak.beforeLine
+          && streakBefore.streak.icon
+          && !!streakBefore.streak.bg && streakBefore.streak.bg !== 'rgba(0, 0, 0, 0)'
+          && !/^rgb\(0, 0, 0\)$/.test(streakBefore.streak.bg),
+        streakBefore && streakBefore.streak
+          ? 'text=' + streakBefore.streak.text.slice(0, 46) + ' · 位置=' + (streakBefore.streak.beforeLine ? '块首/判定之前' : '不对')
+            + ' · 底=' + streakBefore.streak.bg + ' · 图标=' + (streakBefore.streak.icon ? '有' : '无')
+          : '4 秒内没有 [data-capacity-streak]');
+
+      // 文案是后端 `advice` 的原话（这里用 mock 里那份演示文案），前端没有第二套判断。
+      add('streak 段直接说「步数不是瓶颈」：文案用后端 advice 原样（连续第 2 次），不再由前端另拼一套',
+        !!streakBefore && !!streakBefore.streak
+          && streakBefore.streak.text.includes('步数不是瓶颈')
+          && streakBefore.streak.text.includes('连续 2 次')
+          && streakBefore.streak.text.includes('把步花在哪些工具上')
+          && streakBefore.streak.value === '2'
+          && !streakBefore.streak.text.includes('再提一档'),
+        streakBefore && streakBefore.streak ? 'data-capacity-streak=' + streakBefore.streak.value + ' · ' + streakBefore.streak.text : '读不到 streak 段');
+
+      const openRun = streakBefore && streakBefore.link ? streakBefore.link : null;
+      add('名单里撞过线那一行右侧有 a[data-target-open-run]=「看那一轮」：href=/?session=welcome&message=msg_demo_digest_run，target=_blank + rel 含 noopener',
+        !!openRun
+          && /^\/\?session=[^&]+&message=[^&]+$/.test(openRun.href)
+          && openRun.href.includes('session=welcome') && openRun.href.includes('message=msg_demo_digest_run')
+          && openRun.target === '_blank' && /\bnoopener\b/.test(openRun.rel)
+          && openRun.row === 'sched_demo_digest' && openRun.text === '看那一轮',
+        openRun
+          ? 'href=' + openRun.href + ' · target=' + openRun.target + ' · rel=' + openRun.rel + ' · 行=' + openRun.row
+          : '名单里没有 [data-target-open-run]');
+
+      add('链接 title 写明看什么（「把步数花在哪些工具上」），且落在同一行右侧、不把卡片撑出横向滚动',
+        !!openRun && !!streakBefore
+          && openRun.title.includes('把步数花在哪些工具上')
+          && openRun.inRow && openRun.height > 0
+          && !!streakBefore.streak && streakBefore.streak.height >= 16
+          && streakBefore.scrollWidth <= streakBefore.inner + 2,
+        openRun
+          ? 'title=' + openRun.title + ' · 行内=' + (openRun.inRow ? '是' : '否') + ' · 高=' + openRun.height
+            + ' · scrollWidth=' + (streakBefore ? streakBefore.scrollWidth : '?') + '/' + (streakBefore ? streakBefore.inner : '?')
+          : '读不到链接');
+
+      // 点「看那一轮」是要跳走，不是让本页滚到任务行：scrollY 不动、URL 不变、也不亮行。
+      // 链接 `target=_blank`，真点会多开一个标签页——那个标签页与这一组的 CDP 会话无关，不影响断言。
+      const beforeClick = streakBefore ? { y: streakBefore.scrollY, url: streakBefore.url } : null;
+      // `?demo=1` 首屏那轮演示对话会请求审批，全局 ApprovalDialog 可能刚好盖上链接（点被 `div.modal-overlay`
+      // 挡住）。按 Esc 关掉再点一次——这是时序假红，不是我们要断言的「点了会滚到任务行」。
+      const tapOpenRunScript = `
+        const link = document.querySelector('[data-insights-target] [data-target-open-run]');
+        if (!link) return { missing: '没有「看那一轮」' };
+        link.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+        const rect = link.getBoundingClientRect();
+        const x = Math.round(rect.left + rect.width / 2);
+        const y = Math.round(rect.top + rect.height / 2);
+        const hit = document.elementFromPoint(x, y);
+        return { x, y, scrollY: Math.round(window.scrollY), url: String(location.href),
+          // 这一组前面的断言已经点过任务行、行还亮着（flashRow 的高亮会留一会儿），
+          // 所以这里记下点击前的亮点，后面只断言「没有多出新的亮点」。
+          flash: [...document.querySelectorAll('[data-row-flash="1"]')]
+            .map(node => String(node.getAttribute('data-schedule-row') || '')).join(','),
+          inside: !!hit && (hit === link || link.contains(hit)),
+          hit: hit ? String(hit.tagName) + '.' + String(hit.className || '') : '' };`;
+      let tapOpenRun = await clickWithScript(cdp, tapOpenRunScript);
+      if (!tapOpenRun.ok && /modal-overlay/.test(String(tapOpenRun.detail || ''))) {
+        await dismiss();
+        await sleep(200);
+        tapOpenRun = await clickWithScript(cdp, tapOpenRunScript);
+      }
+      await sleep(600);
+      const afterOpenRun = await evaluate(cdp, `(() => ({
+        scrollY: Math.round(window.scrollY),
+        url: String(location.href),
+        flash: [...document.querySelectorAll('[data-row-flash="1"]')]
+          .map(node => String(node.getAttribute('data-schedule-row') || '')),
+      }))()`);
+      // `clickWithScript` 把坐标脚本的返回值放在 `spot` 里（`detail` 只在失败时是一句话）。
+      const tapRun = tapOpenRun && tapOpenRun.spot ? tapOpenRun.spot : {};
+      add('点「看那一轮」：本页不滚动（scrollY 变化 < 4px）、URL 不变、也不触发整行的 flashRow',
+        !!tapOpenRun && !!tapOpenRun.ok && !!tapRun.inside
+          && !!afterOpenRun
+          && Math.abs((afterOpenRun.scrollY ?? 0) - (tapRun.scrollY ?? 0)) < 4
+          && afterOpenRun.url === (beforeClick ? beforeClick.url : '')
+          // 亮过的行可能在这 600ms 里自己熄掉（高亮是限时的），所以只断言「没有多出新的亮点」。
+          && afterOpenRun.flash.every(id => String(tapRun.flash || '').split(',').includes(id)),
+        '点=' + JSON.stringify({ x: tapRun.x, y: tapRun.y, hit: tapRun.hit })
+          + ' · scrollY ' + (tapRun.scrollY ?? '?') + '→' + (afterOpenRun ? afterOpenRun.scrollY : '?')
+          + ' · URL ' + (afterOpenRun && afterOpenRun.url === (beforeClick ? beforeClick.url : '') ? '没变' : '变了')
+          + ' · flash=' + (afterOpenRun ? afterOpenRun.flash.join(',') || '无' : '?')
+          + '（点击前 ' + ((tapRun.flash || '无')) + '）');
+
+      // `lastMessageId` 为 null 的行不渲染链接（死链比没有链接更糟）：演示里没撞过步数上限的
+      // 那两条任务行一条链接都没有，名单里也只有撞过线的晨间摘要带链接。
+      add('lastMessageId 为空的行不渲染「看那一轮」：只有撞过步数上限那条有链接，其余任务行一条都没有',
+        !!streakBefore
+          && streakBefore.links === 1
+          && streakBefore.rows.length > 0
+          && streakBefore.rows.every(row => row.link === (row.id === 'sched_demo_digest'))
+          && streakBefore.scheduleRows.every(row => !row.link)
+          && ['sched_demo_weekly', 'sched_demo_interview']
+            .every(id => streakBefore.scheduleRows.some(row => row.id === id && !row.link)),
+        streakBefore
+          ? '链接=' + streakBefore.links + ' · 名单带链接=' + (streakBefore.rows.filter(row => row.link).map(row => row.id).join(',') || '无')
+            + ' · 未撞线行（名单外）带链接=' + (streakBefore.scheduleRows.filter(row => row.link).map(row => row.id).join(',') || '无')
+            + ' · 名单行=' + streakBefore.rows.map(row => row.id + (row.link ? '✓链接' : '✗无链接')).join(' ')
+          : '读不到名单/任务行');
+
       // ?demo=1 首屏会自动跑一轮演示对话，它请求审批 → 全局 ApprovalDialog 会在某个时刻盖上整页
       // （「提高一档」这两颗按钮都在卡片与浮层里，正好会被挡住）。照 `clickResume` 的老办法：被挡就按页面
       // 正常路径按 Esc 关掉再点一次——时序造成的假红不是我们想断言的。
@@ -10900,6 +11073,25 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
         capacityAfter
           ? '小字=' + capacityAfter.meta + ' · ISO=' + capacityAfter.metaTitle.slice(0, 19)
           : '读不到');
+
+      // 0.111.0：`pending` 是「刚改完、一轮都还没跑」，这时候没有「连续两次都没用」这回事——
+      // streak 段与 advice 一起撤掉（mock 在 `updateSettings` 里把计数归零，真后端同一套语义）。
+      const streakAfter = await evaluate(cdp, `(() => {
+        const block = document.querySelector('[data-insights-capacity]');
+        return {
+          block: !!block,
+          verdict: block ? String(block.getAttribute('data-insights-capacity') || '') : '',
+          streak: !!document.querySelector('[data-capacity-streak]'),
+          text: block ? (block.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 48) : '',
+        };
+      })()`);
+      add('确认「把上限提到 12」之后 streak 段整条消失：[data-capacity-streak] 不再存在，块回到 pending 三态',
+        !!streakAfter && streakAfter.block && streakAfter.verdict === 'pending' && !streakAfter.streak,
+        streakAfter
+          ? '块=' + (streakAfter.block ? '在' : '没了') + ' · verdict=' + streakAfter.verdict
+            + ' · streak=' + (streakAfter.streak ? '还在' : '已撤')
+            + ' · 块内首句=' + streakAfter.text.slice(0, 32)
+          : '读不到回访块');
 
       await dismiss();
       const beforeResume = await interviewState();
@@ -12552,6 +12744,72 @@ const pageChecks = (providerName, marketRepo = '', upgrade = { repo: '', version
           ? '高=' + narrowCapacity.heights.join('/') + ' · white-space=' + narrowCapacity.whites.join('/')
             + ' · 判定=' + narrowCapacity.line.slice(0, 28)
           : '读不到回访块');
+
+      // —— 连续两次没用之后（0.111.0）在 390 宽下：结论段折行、链接 44px 触控高，
+      // 两行排布（名字一行、数字 + 链接一行）不把卡片顶出横向滚动。
+      // 名单在回访块上面一点，先把名单滚到顶部，让两段同时在 844 的高度里。
+      await evaluate(cdp, `(() => {
+        const list = document.querySelector('[data-insights-targets]');
+        if (list) list.scrollIntoView({ block: 'start', inline: 'nearest' });
+        return true;
+      })()`);
+      await sleep(500);
+      const narrowStreak = await evaluate(cdp, `(() => {
+        const block = document.querySelector('[data-insights-capacity]');
+        const streak = block ? block.querySelector('[data-capacity-streak]') : null;
+        const link = document.querySelector('[data-insights-target] [data-target-open-run]');
+        const row = link ? link.closest('[data-insights-target]') : null;
+        const name = row ? row.querySelector('.schedules-insights-target-name') : null;
+        const meta = row ? row.querySelector('.schedules-insights-target-meta') : null;
+        const rect = node => (node ? node.getBoundingClientRect() : null);
+        const style = node => (node ? getComputedStyle(node) : null);
+        const sr = rect(streak);
+        const lr = rect(link);
+        const nr = rect(name);
+        const mr = rect(meta);
+        const rowRect = rect(row);
+        return {
+          hasStreak: !!streak, hasLink: !!link,
+          text: (streak ? streak.textContent || '' : '').replace(/\\s+/g, ' ').trim(),
+          white: style(streak) ? style(streak).whiteSpace : '',
+          lines: streak ? Math.round(streak.clientHeight / (parseFloat(style(streak).lineHeight) || 18)) : 0,
+          streakHeight: sr ? Math.round(sr.height) : 0,
+          streakOverflow: streak ? streak.scrollWidth - streak.clientWidth : 0,
+          streakInView: !!sr && sr.top >= -1 && sr.bottom <= window.innerHeight + 1
+            && sr.left >= -1 && sr.right <= window.innerWidth + 1,
+          linkHeight: lr ? Math.round(lr.height) : 0,
+          linkInView: !!lr && lr.height > 0 && lr.top >= -1 && lr.bottom <= window.innerHeight + 1
+            && lr.left >= -1 && lr.right <= window.innerWidth + 1,
+          linkBelowName: !!(lr && nr) && lr.top >= nr.bottom - 1,
+          // 链接 44px 高、数字 17px 高，两者在 align-items: center 下中心对齐：判「同一行」看竖向重叠。
+          metaInline: !!(lr && mr) && lr.top < mr.bottom && lr.bottom > mr.top,
+          rowInside: !!rowRect && rowRect.left >= -1 && rowRect.right <= window.innerWidth + 1,
+          overflow: document.documentElement.scrollWidth - window.innerWidth,
+          inner: window.innerWidth,
+        };
+      })()`);
+      add('窄屏：streak 段整个在视口内、长句折行（white-space: normal，至少两行）、段内与整页都没有横向溢出',
+        !!narrowStreak && narrowStreak.hasStreak
+          && narrowStreak.text.includes('步数不是瓶颈')
+          && narrowStreak.white === 'normal'
+          && narrowStreak.lines >= 2 && narrowStreak.streakHeight > 24
+          && narrowStreak.streakInView && narrowStreak.streakOverflow <= 1
+          && narrowStreak.overflow <= 2,
+        narrowStreak
+          ? '行数=' + narrowStreak.lines + ' · 高=' + narrowStreak.streakHeight + ' · white-space=' + narrowStreak.white
+            + ' · 段内溢出=' + narrowStreak.streakOverflow + ' · 整页溢出=' + narrowStreak.overflow + '/' + narrowStreak.inner
+          : '没有 [data-capacity-streak]');
+
+      add('窄屏：「看那一轮」高 ≥44px、在视口内不越界，名字一行 + 数字与链接一行（两行排布，不溢出卡片）',
+        !!narrowStreak && narrowStreak.hasLink
+          && narrowStreak.linkHeight >= 44 && narrowStreak.linkInView
+          && narrowStreak.linkBelowName && narrowStreak.metaInline
+          && narrowStreak.rowInside && narrowStreak.overflow <= 2,
+        narrowStreak
+          ? '链接高=' + narrowStreak.linkHeight + ' · 在视口=' + (narrowStreak.linkInView ? '是' : '否')
+            + ' · 名字下一行=' + (narrowStreak.linkBelowName ? '是' : '否')
+            + ' · 行内=' + (narrowStreak.rowInside ? '是' : '否') + ' · 溢出=' + narrowStreak.overflow
+          : '没有 [data-target-open-run]');
 
       // —— 自动暂停（0.102.0）：390 宽下原因块不许横向溢出，恢复按钮得是手指能点准的尺寸
       // （44px 是这块屏上的可点下限；桌面端的行内按钮是 30px，那是鼠标尺寸）。

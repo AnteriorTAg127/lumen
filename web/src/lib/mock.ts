@@ -2181,6 +2181,8 @@ const insightsAdviceOf = (reason: ScheduleStopReason | null): string | null => {
  * `runs === 0` ⇒ `pending`；`stillMaxSteps === 0` ⇒ `worked`；否则 `no-effect`。
  * 演示默认落 `no-effect`；`confirmRaise` 走 `updateSettings` 之后这份记录被改写成
  * `pending`（真实后端也正是「保存设置的那一刻写一条」，刚改完本来就还没跑过）。
+ * 0.111.0 起还带 `noEffectStreak`/`advice`：演示默认「连续第 2 次调高都没用」，
+ * 所以透视卡会直接说「步数不是瓶颈」；一旦改写回 `pending`，这两个字段一起归零/撤掉。
  * 这条记录只在内存里（刷新回到默认那条 no-effect），跟 `db.settings` 的持久化是两件事。
  */
 type CapacityState = {
@@ -2189,19 +2191,45 @@ type CapacityState = {
   toValue: number;
   runs: number;
   stillMaxSteps: number;
+  /**
+   * 连续「调高上限但没用」的次数（0.111.0）：判定在后端，演示只是把后端那份数字摆在这里。
+   * 一次没用可能只是那一轮恰好更长，连着两次才是「步数不是瓶颈」。
+   */
+  noEffectStreak: number;
+  /** 连续 `>= 2` 次没用时后端给的那句话；其余情况为 `null`（界面此时不出 `[data-capacity-streak]`）。 */
+  advice: string | null;
 };
 
 const capacityVerdictOf = (state: CapacityState): CapacityVerdict =>
   (state.runs === 0 ? 'pending' : state.stillMaxSteps === 0 ? 'worked' : 'no-effect');
 
-/** 演示默认：8 → 12 之后又跑了 3 轮，其中 1 轮还在撞上限（worked 只是把 stillMaxSteps 置 0）。 */
+/**
+ * 演示用的「后端同款文案」（0.111.0）：后端在 `noEffectStreak >= 2` 时把这句话放进
+ * `CapacityFollowup.advice`，界面**原样**显示，不自己再拼一套。改这句话时改这里一处。
+ */
+const CAPACITY_STREAK_ADVICE =
+  '连续 2 次调高步数上限都没用：步数不是瓶颈，去那一轮看看它把步花在哪些工具上。';
+
+/** 演示默认：8 → 12 之后又跑了 3 轮，其中 1 轮还在撞上限，而且这已经是连续第 2 次调高没用。 */
 let capacityFollowup: CapacityState = {
   changedAt: new Date(Date.now() - 90 * 60_000).toISOString(),
   fromValue: DEMO_MAX_TURN_STEPS,
   toValue: 12,
   runs: 3,
   stillMaxSteps: 1,
+  noEffectStreak: 2,
+  advice: CAPACITY_STREAK_ADVICE,
 };
+
+/**
+ * 名单里「看那一轮」的锚点（0.111.0）：窗口内最近一条**撞到步数上限那轮**的 assistant 消息 id。
+ *
+ * 演示里只有 `sched_demo_digest` 的那条回答在种子中真实存在（`DIGEST_RUN_MESSAGE`，就长在
+ * `welcome` 会话里，`?session=welcome&message=…` 能落到那条消息上）；其余任务没有可定位的消息，
+ * 给 `null`——界面此时**不渲染**链接，一个指向不存在消息的链接比没有链接更糟。
+ */
+const lastCapacityMessageOf = (scheduleId: string): string | null =>
+  (scheduleId === 'sched_demo_digest' ? DIGEST_RUN_MESSAGE : null);
 
 /**
  * `GET /api/session-schedules/insights?days=30` 的演示版：**按种子里的运行历史现算**，
@@ -2281,6 +2309,7 @@ const scheduleInsightsMock = (days = 30): ScheduleInsights => {
       empty: capacityRuns.filter(run => run.outcome === 'empty').length,
       lastLabel: rescueStopLabel.max_steps,
       enabled: schedule.enabled,
+      lastMessageId: lastCapacityMessageOf(schedule.id),
     });
   }
   targets.sort((left, right) => right.runs - left.runs
@@ -2308,6 +2337,9 @@ const scheduleInsightsMock = (days = 30): ScheduleInsights => {
       runs: capacityFollowup.runs,
       stillMaxSteps: capacityFollowup.stillMaxSteps,
       verdict: capacityVerdictOf(capacityFollowup),
+      noEffectStreak: capacityFollowup.noEffectStreak,
+      // 与后端同一条规矩：`advice` 只在连续 `>= 2` 次没用时才有值。
+      advice: capacityFollowup.noEffectStreak >= 2 ? capacityFollowup.advice : null,
     },
     advice,
   } satisfies ScheduleInsights);
@@ -2772,6 +2804,9 @@ export const mock = {
         toValue: nextSteps,
         runs: 0,
         stillMaxSteps: 0,
+        // 刚改完的这一刻没有「连续结论」：连续计数归零、建议撤掉（0.111.0）。
+        noEffectStreak: 0,
+        advice: null,
       };
     }
     // 与后端一致：plugins 是深合并，只改 marketRepos 时别把信任公钥冲掉。

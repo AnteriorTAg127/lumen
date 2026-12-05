@@ -1011,6 +1011,34 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
     ? `判定口径：只看变更前撞过上限的那批任务，在变更之后又跑了多少轮；`
       + `变更发生在 ${insightsCapacity.changedAt}`
     : '';
+  /**
+   * 「连续两次调高都没用」（0.111.0）：判定在后端，这里只决定**说哪句话**。
+   *
+   * `noEffectStreak >= 2` 时后端已经把结论落在 `advice` 里，界面**原样**显示——同一件事
+   * 前端再拼一套，用户看到的就是两个脑子。只有后端没给文案（老服务 / 字段空）才用
+   * `连续 N 次调高都没用` 兜一句，别让这一行空成一根横线。
+   * 只认 `noEffectStreak`：`verdict === 'no-effect'` 是「这一次没用」，连续两次才是「不是瓶颈」。
+   */
+  const capacityStreak = insightsCapacity?.noEffectStreak ?? 0;
+  const capacityStreakText = capacityStreak >= 2
+    ? (insightsCapacity?.advice ?? `连续 ${capacityStreak} 次调高都没用`)
+    : '';
+  /**
+   * 「看那一轮」的落点（0.111.0）。
+   *
+   * `InsightTarget` 只给 `scheduleId`，而聊天页的锚点是 `?session=<会话 id>&message=<消息 id>`
+   * （与下面任务行的 `data-schedule-result-link` 同一种形状），会话 id 只在这页的任务列表里
+   * （`SessionSchedule.sessionId`）。
+   * 两种情况都**不给链接**：后端说那条消息已不在窗口里（`lastMessageId === null`），
+   * 或者这条任务刚被删掉、列表里找不到会话 id——猜一个会话 id 拼出来的链接只会落到别处，
+   * 那比没有链接更难看。
+   */
+  const openRunHref = (target: InsightTarget): string | null => {
+    if (!target.lastMessageId) return null;
+    const sessionId = items.find(item => item.id === target.scheduleId)?.sessionId;
+    if (!sessionId) return null;
+    return `/?session=${encodeURIComponent(sessionId)}&message=${encodeURIComponent(target.lastMessageId)}`;
+  };
 
   return <section className="schedules-page" data-schedules-page>
     <div className="page-inner schedules-inner">
@@ -1099,26 +1127,46 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                     下面这几条近 {insightsDays} 天反复撞到步数上限，改提示词不会让它们变好
                   </p>
                   <div className="schedules-insights-target-list">
-                    {insightsTargets.map(target => <div
-                      key={target.scheduleId}
-                      className="schedules-insights-target"
-                      data-insights-target={target.scheduleId}
-                      // 用 div + role=button 而不是 button：整行是可点的「跳转 + 高亮」，
-                      // 但它旁边没有可提交的表单语义，做成真 button 反而要跟样式里的
-                      // `button` 默认态打架（这一页的按钮都带 `.button`）。
-                      role="button"
-                      tabIndex={0}
-                      title={`跳到「${target.name}」并亮一下那一行`}
-                      onClick={() => flashRow(target.scheduleId)}
-                      onKeyDown={event => {
-                        if (event.key !== 'Enter' && event.key !== ' ') return;
-                        event.preventDefault();
-                        flashRow(target.scheduleId);
-                      }}
-                    >
-                      <span className="schedules-insights-target-name">{target.name}</span>
-                      <span className="schedules-insights-target-meta">{targetMixText(target)}</span>
-                    </div>)}
+                    {insightsTargets.map(target => {
+                      const openHref = openRunHref(target);
+                      return <div
+                        key={target.scheduleId}
+                        className="schedules-insights-target"
+                        data-insights-target={target.scheduleId}
+                        // 用 div + role=button 而不是 button：整行是可点的「跳转 + 高亮」，
+                        // 但它旁边没有可提交的表单语义，做成真 button 反而要跟样式里的
+                        // `button` 默认态打架（这一页的按钮都带 `.button`）。
+                        role="button"
+                        tabIndex={0}
+                        title={`跳到「${target.name}」并亮一下那一行`}
+                        onClick={() => flashRow(target.scheduleId)}
+                        onKeyDown={event => {
+                          // 链接自己按 Enter 会冒泡到这里：那是「去看那一轮」，不是「亮这一行」。
+                          if (event.target !== event.currentTarget) return;
+                          if (event.key !== 'Enter' && event.key !== ' ') return;
+                          event.preventDefault();
+                          flashRow(target.scheduleId);
+                        }}
+                      >
+                        <span className="schedules-insights-target-name">{target.name}</span>
+                        <span className="schedules-insights-target-side">
+                          <span className="schedules-insights-target-meta">{targetMixText(target)}</span>
+                          {/* 「看那一轮」（0.111.0）：这一行右边只放一个能跳走的出口。
+                              `lastMessageId` 为空时整条不画——后端说那条消息不在了，
+                              指向空锚点的链接比没有链接更糟。`stopPropagation` 是必要的：
+                              点它是要离开这页，不是让这页滚到某一行（那才是 `flashRow`）。 */}
+                          {openHref && <a
+                            className="schedules-insights-target-open"
+                            data-target-open-run={target.scheduleId}
+                            href={openHref}
+                            target="_blank"
+                            rel="noopener"
+                            title="打开那一轮对话，看它把步数花在哪些工具上"
+                            onClick={event => event.stopPropagation()}
+                          >看那一轮</a>}
+                        </span>
+                      </div>;
+                    })}
                   </div>
                   {/* 读不到上限时**不画**这一行（连数字都不给）：拿 0 当兜底会把人引到「提到 4 步」。 */}
                   {steps !== null && <div className="schedules-insights-raise">
@@ -1144,6 +1192,17 @@ export function SchedulesPage({ onNotice }: { onNotice?: (text: string) => void 
                   data-insights-capacity={insightsCapacity.verdict}
                   title={capacityTitle}
                 >
+                  {/* 连续两次调高都没用（0.111.0）：这句话压在最上面，因为它是这一块的**结论**，
+                      底下那行三态只是「这一次跑成什么样」。文案用后端 `advice` 原样，
+                      前端只在它缺省时兜一句「连续 N 次调高都没用」——判定在后端，别在这儿重算。 */}
+                  {capacityStreakText && <p
+                    className="schedules-insights-capacity-streak"
+                    data-capacity-streak={capacityStreak}
+                    title="连续两次调高步数上限都没起作用：这一轮的问题不在步数上"
+                  >
+                    <CircleAlert size={13} aria-hidden="true"/>
+                    <span>{capacityStreakText}</span>
+                  </p>}
                   <p className="schedules-insights-capacity-line">
                     {insightsCapacity.verdict === 'pending' && <span
                       className="schedules-insights-capacity-verdict schedules-insights-capacity-pending"

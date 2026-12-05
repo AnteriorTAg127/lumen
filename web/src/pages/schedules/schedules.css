@@ -843,6 +843,22 @@
 .schedules-insights-target-meta {
   flex: none; color: var(--muted); font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums;
 }
+/* 行右侧那半：数字 + 「看那一轮」。数字贴左（跟着基线），链接贴右且不折行——
+   一行只配一个出口，别让它把「2 轮」挤成两行。 */
+.schedules-insights-target-side {
+  display: flex; align-items: baseline; gap: 9px; flex: none; min-width: 0;
+}
+/* 「看那一轮」（0.111.0）：虚线底而不是实线下划线——它是补充出口，不是这一行唯一的事；
+   但它是真链接（`target=_blank`），所以 hover 要立刻给出「能点」的反馈。 */
+.schedules-insights-target-open {
+  flex: none; color: color-mix(in srgb, var(--accent) 82%, var(--text));
+  font-size: 11.5px; font-weight: 560; white-space: nowrap; text-decoration: none;
+  border-bottom: 1px dashed color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.schedules-insights-target-open:hover { color: var(--accent); border-bottom-color: currentColor; }
+.schedules-insights-target-open:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px; border-radius: 3px;
+}
 /* 底部一行：先写现在多少步（人得知道自己站在哪一档），按钮再把「提到哪一档」写全。 */
 .schedules-insights-raise { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .schedules-insights-raise-now { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
@@ -875,6 +891,21 @@
 .schedules-insights-capacity-advice {
   margin: 2px 0 0; color: color-mix(in srgb, var(--accent) 34%, var(--text)); font-size: 12px; line-height: 1.55;
 }
+/* 「步数不是瓶颈」（0.111.0）：整块**结论**，压在三态上面。
+   琥珀底 + 图标，不用红色——没坏，只是「你手上这招没用」；红色等于替用户喊「出故障了」，
+   而真正要说的下一句是「去看那一轮的工具有没有收敛」。文案来自后端 `advice`，原样显示。 */
+.schedules-insights-capacity-streak {
+  display: flex; align-items: flex-start; gap: 6px; margin: 0;
+  padding: 6px 9px; border-radius: 7px; min-width: 0;
+  background: color-mix(in srgb, var(--accent-third) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-third) 30%, transparent);
+  color: color-mix(in srgb, var(--accent-third) 44%, var(--text));
+  font-size: 12px; font-weight: 560; line-height: 1.55;
+}
+.schedules-insights-capacity-streak svg {
+  flex: none; margin-top: 2px; color: color-mix(in srgb, var(--accent-third) 62%, var(--text));
+}
+.schedules-insights-capacity-streak span { min-width: 0; }
 
 /* 名单点名后的落点：亮 1.5 秒。用动画而不是「加 class 再等 React 摘掉」——
    连着点两条任务时动画会重新起跑，视觉上就是「又亮了一次」；`data-row-flash="1"`
@@ -897,6 +928,12 @@
     gap: 2px; min-height: 44px; padding: 7px 10px;
   }
   .schedules-insights-target-name { white-space: normal; overflow-wrap: anywhere; }
+  /* 390 宽：名字一行、`数字 + 看那一轮` 一行。链接给足 44px 触控高（这是它在这个宽度下
+     唯一的意义：手指点得中），`flex-wrap` 兜住「名字很长、数字也很长」的极端情况。 */
+  .schedules-insights-target-side { flex-wrap: wrap; align-items: center; gap: 2px 10px; max-width: 100%; }
+  .schedules-insights-target-open {
+    min-height: 44px; display: inline-flex; align-items: center; padding: 0 4px;
+  }
   .schedules-insights-raise { align-items: stretch; gap: 8px; }
   .schedules-insights-raise-now { white-space: normal; }
   .schedules-insights-raise-button {
@@ -911,6 +948,12 @@
   .schedules-insights-capacity-meta,
   .schedules-insights-capacity-note,
   .schedules-insights-capacity-advice {
+    white-space: normal; overflow-wrap: anywhere; word-break: normal;
+  }
+  /* 结论那段在 390 宽下要折行：一整句「连续 2 次调高步数上限都没用：步数不是瓶颈…」放不下一行，
+     `overflow-wrap: anywhere` 兜底，宁可三行也不许把卡撑出横向滚动。 */
+  .schedules-insights-capacity-streak {
+    padding: 8px 10px; font-size: 12px;
     white-space: normal; overflow-wrap: anywhere; word-break: normal;
   }
   .schedules-insights-capacity-verdict { display: block; }
