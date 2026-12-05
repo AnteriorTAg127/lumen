@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use lumen_core::models::Session;
@@ -2421,5 +2421,319 @@ async fn trend_needs_two_attempts() {
     assert_eq!(
         single.advice, "",
         "一条只说明「改过一次」，谈不上趋势，不该给建议"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 0.106.0：每次恢复对到「当时用的是哪一版提示词」
+// ---------------------------------------------------------------------------
+
+/// 造一次「恢复后的第一轮」。
+///
+/// `verdict` 显式给：这一批测试断言的是**版本映射**与**版本战绩怎么归堆**，不是判定
+/// 算法本身（`verdict_against` 有自己的测试）。显式给才能让断言不依赖「此刻跑过几轮」。
+async fn seed_attempt(store: &Store, schedule_id: &str, ran_at: &str, verdict: RunVerdict) {
+    store.resume_session_schedule(schedule_id).await.unwrap();
+    store
+        .record_session_schedule_run(
+            schedule_id,
+            ran_at,
+            ScheduleRunOutcome::Empty,
+            None,
+            None,
+            1,
+            Some("tools"),
+            Some(verdict),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+}
+
+/// 换一版提示词（走真实路径：`update_session_schedule` 会把旧文案记进历史）。
+async fn change_prompt(store: &Store, schedule_id: &str, prompt: &str) {
+    store
+        .update_session_schedule(
+            schedule_id,
+            SessionSchedulePatch {
+                prompt: Some(prompt.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// 改两次 → 三次恢复分别落在 v0 / v1 / v2。
+///
+/// 这是 0.106.0 的核心语义：历史行是「**被替换掉的那一版**」+ 替换时刻，所以一次发生
+/// 在 `R` 的恢复用的是「第一个 `replaced_at > R` 那一行的 prompt」；`R` 晚于所有替换
+/// 就是当前那一版。
+#[tokio::test]
+async fn attempt_maps_to_prompt_version() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "版本映射").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "第几版", 60))
+        .await
+        .unwrap();
+    let first = schedule.prompt.clone();
+
+    // v0 任期里的一次恢复：远早于任何一次改写。
+    seed_attempt(
+        &store,
+        &schedule.id,
+        "2020-01-01T00:00:00.000Z",
+        RunVerdict::Better,
+    )
+    .await;
+
+    change_prompt(&store, &schedule.id, "第二版：只看失败用例").await;
+    // `replaced_at` 是毫秒精度：睡一会儿，好让下一次恢复确实落在
+    // 「v0 的 replaced_at 之后、v1 的 replaced_at 之前」，而不是同一毫秒里比大小。
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    seed_attempt(&store, &schedule.id, &time::now_iso(), RunVerdict::Same).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    change_prompt(&store, &schedule.id, "第三版：只看失败用例并给出复现步骤").await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    seed_attempt(&store, &schedule.id, &time::now_iso(), RunVerdict::Worse).await;
+
+    let report = store
+        .recovery_report(&schedule.id, 10)
+        .await
+        .unwrap()
+        .expect("任务存在");
+    assert_eq!(report.items.len(), 3, "三次恢复各一条：{:?}", report.items);
+    assert_eq!(
+        report.items[0].prompt_index,
+        Some(2),
+        "最新那次晚于所有替换 → 当前那一版"
+    );
+    assert_eq!(report.items[1].prompt_index, Some(1));
+    assert_eq!(report.items[2].prompt_index, Some(0), "最早那次用首版");
+
+    assert_eq!(report.versions.len(), 3, "两行历史 + 当前一版");
+    for (index, version) in report.versions.iter().enumerate() {
+        assert_eq!(version.index, index as i64, "版本号从 0 起、由旧到新");
+    }
+    assert_eq!(report.versions[0].prompt, first);
+    assert_eq!(report.versions[0].since, None, "最早那版不知道从哪开始的");
+    assert!(
+        report.versions[0].replaced_at.is_some(),
+        "它被换掉过，就有 replaced_at"
+    );
+    assert_eq!(
+        report.versions[2].prompt,
+        "第三版：只看失败用例并给出复现步骤"
+    );
+    assert_eq!(report.versions[2].replaced_at, None, "当前那版还没被换掉");
+    assert!(
+        report.versions[2].since.is_some(),
+        "它从上一版的替换时刻开始"
+    );
+
+    // 战绩跟着映射走：每版一次，各是各的结论。
+    assert_eq!(
+        (report.versions[0].attempts, report.versions[0].better),
+        (1, 1)
+    );
+    assert_eq!(
+        (report.versions[1].attempts, report.versions[1].same),
+        (1, 1)
+    );
+    assert_eq!(
+        (report.versions[2].attempts, report.versions[2].worse),
+        (1, 1)
+    );
+}
+
+/// `limit` 只砍 `items`：`versions` 与每版的战绩恒为全量。
+///
+/// 反过来说：拿被 `limit` 截断的那一批算战绩，同一版的 `better` 会随翻页在 2 和 0
+/// 之间跳——那不是事实，是这一页显示了几条。
+#[tokio::test]
+async fn versions_cover_all_versions_with_totals() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "全量战绩").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "翻页不变成绩", 60))
+        .await
+        .unwrap();
+
+    seed_attempt(
+        &store,
+        &schedule.id,
+        "2020-01-01T00:00:00.000Z",
+        RunVerdict::Better,
+    )
+    .await;
+    change_prompt(&store, &schedule.id, "第二版").await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    seed_attempt(&store, &schedule.id, &time::now_iso(), RunVerdict::Worse).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    change_prompt(&store, &schedule.id, "第三版").await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    seed_attempt(&store, &schedule.id, &time::now_iso(), RunVerdict::Same).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    seed_attempt(&store, &schedule.id, &time::now_iso(), RunVerdict::Worse).await;
+
+    let thin = store
+        .recovery_report(&schedule.id, 1)
+        .await
+        .unwrap()
+        .expect("任务存在");
+    assert_eq!(thin.items.len(), 1, "limit=1 只看得见一条时间线");
+    assert_eq!(thin.items[0].prompt_index, Some(2));
+    assert_eq!(thin.versions.len(), 3, "版本数与 limit 无关");
+    assert_eq!(
+        thin.versions[2].attempts, 2,
+        "当前这版两次恢复都在，哪怕 items 只给了 1 条"
+    );
+    assert_eq!((thin.versions[2].same, thin.versions[2].worse), (1, 1));
+    assert_eq!(
+        (thin.versions[0].attempts, thin.versions[0].better),
+        (1, 1),
+        "早到看不见的那一版照样有自己的战绩"
+    );
+
+    let wide = store
+        .recovery_report(&schedule.id, 50)
+        .await
+        .unwrap()
+        .expect("任务存在");
+    assert_eq!(wide.items.len(), 4);
+    assert_eq!(wide.versions, thin.versions, "翻页不该改动战绩一个字节");
+}
+
+/// 预览：取第一行、压平空白、按 **char** 截 60 再补 `…`。
+#[tokio::test]
+async fn preview_is_first_line_and_truncated() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "预览").await;
+    let mut schedule = new_schedule(&session, "预览截断", 60);
+    schedule.prompt = "第一行  有   多余空白\n第二行不该出现在预览里".to_owned();
+    let schedule = store.create_session_schedule(schedule).await.unwrap();
+
+    let long = format!("{}\n尾巴", "长".repeat(70));
+    change_prompt(&store, &schedule.id, &long).await;
+
+    let report = store
+        .recovery_report(&schedule.id, 10)
+        .await
+        .unwrap()
+        .expect("任务存在");
+    assert_eq!(
+        report.versions[0].preview, "第一行 有 多余空白",
+        "压平空白，且只要第一行"
+    );
+    assert_eq!(
+        report.versions[1].preview,
+        format!("{}…", "长".repeat(60)),
+        "按 char 截到 60，多出的补省略号"
+    );
+    assert_eq!(
+        report.versions[1].preview.chars().count(),
+        61,
+        "60 个字符 + 省略号；按字节截会把汉字劈成半个"
+    );
+    assert_eq!(
+        report.versions[1].prompt, long,
+        "prompt 原样保留：预览是压缩过的，回退不是"
+    );
+}
+
+/// 当前这版两轮都没变好、而历史上某版真的变好过 → 建议指回那一版。
+#[tokio::test]
+async fn advice_points_back_to_version_that_worked() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "回退建议").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "第一版管用", 60))
+        .await
+        .unwrap();
+
+    // 第一版真的把结果推好过一次。
+    seed_attempt(
+        &store,
+        &schedule.id,
+        "2020-01-01T00:00:00.000Z",
+        RunVerdict::Better,
+    )
+    .await;
+
+    change_prompt(&store, &schedule.id, "第二版：换个方向写").await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    seed_attempt(&store, &schedule.id, &time::now_iso(), RunVerdict::Worse).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    seed_attempt(&store, &schedule.id, &time::now_iso(), RunVerdict::Same).await;
+
+    let report = store
+        .recovery_report(&schedule.id, 10)
+        .await
+        .unwrap()
+        .expect("任务存在");
+    assert_eq!(report.versions.len(), 2);
+    assert_eq!(
+        (report.versions[1].attempts, report.versions[1].better),
+        (2, 0),
+        "当前这版改了两轮，一次都没变好"
+    );
+    assert_eq!(
+        report.trend.advice,
+        "这一版改了 2 轮都没变好，但第 1 版曾经变好过：先回到那一版，再换个角度重写",
+        "有回头路就别再劝「别改了」"
+    );
+    assert!(
+        report.trend.advice.contains("第 1 版"),
+        "序号从 1 起：{}",
+        report.trend.advice
+    );
+    // 只改文案，不改计数口径：窗口是**全部**尝试（含第一版那一次），不是当前这版的。
+    assert_eq!(
+        (
+            report.trend.attempts,
+            report.trend.improving,
+            report.trend.regressing,
+            report.trend.stuck
+        ),
+        (3, 1, 1, 1)
+    );
+
+    // 没有「曾经变好过」的版本 → 沿用 0.105.0 的原文案。
+    let other = seed_session(&store, "没回头路").await;
+    let plain = store
+        .create_session_schedule(new_schedule(&other, "一路没变好", 60))
+        .await
+        .unwrap();
+    seed_attempt(
+        &store,
+        &plain.id,
+        "2026-03-01T00:00:00.000Z",
+        RunVerdict::Worse,
+    )
+    .await;
+    seed_attempt(
+        &store,
+        &plain.id,
+        "2026-03-01T00:01:00.000Z",
+        RunVerdict::Same,
+    )
+    .await;
+    let fallback = store
+        .recovery_report(&plain.id, 10)
+        .await
+        .unwrap()
+        .expect("任务存在");
+    assert_eq!(fallback.versions.len(), 1, "从没改过就只有当前这一版");
+    assert_eq!(
+        (fallback.versions[0].attempts, fallback.versions[0].better),
+        (2, 0)
+    );
+    assert_eq!(
+        fallback.trend.advice,
+        lumen_store::ADVICE_STUCK,
+        "没有可回的版本，还是「先看停因」"
     );
 }

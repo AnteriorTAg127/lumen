@@ -229,13 +229,18 @@ fn parse_attempts_limit(text: Option<&str>) -> ApiResult<i64> {
     }
 }
 
-/// `GET /api/session-schedules/{id}/attempts`：恢复后的对比时间线 + 趋势判读。
+/// `GET /api/session-schedules/{id}/attempts`：恢复后的对比时间线 + 趋势判读 + 版本战绩。
 ///
-/// 返回 `{ "items": [ … ], "trend": { … } }`。两个键**同源**：`items` 是
-/// `recovery_attempts(id, limit)`，`trend` 是 `recovery_trend(id)`（内部固定读最近
-/// 20 条）。所以 `trend.latest` 就是 `items[0]`——两者都按「最新在前」取第一条，
-/// `limit` 只决定看得见多少条，不改变「最新一条是谁」。`trend.latest` 在没有任何
-/// 恢复尝试时是 `null`，`trend.advice` 是空串（不是「无结论」的另一种说法，见 store）。
+/// 返回 `{ "items": [ … ], "trend": { … }, "versions": [ … ] }`（`versions` 是
+/// 0.106.0 加的）。三块**同源**：全由 `recovery_report(id, limit)` 一次给出，所以
+/// `items[i].promptIndex` 一定能在 `versions[].index` 里找到对应项——
+/// 它就是「这一轮跑的时候用的是哪一版提示词」。`trend.latest` 仍等于 `items[0]`：
+/// 两者都按「最新在前」取第一条，`limit` 只决定看得见多少条，不改变「最新一条是谁」。
+/// `trend.latest` 在没有任何恢复尝试时是 `null`，`trend.advice` 是空串（不是「无结论」
+/// 的另一种说法，见 store）。
+///
+/// `versions` 不受 `limit` 影响：版本数由提示词历史决定（最多 20 行 + 当前一版），
+/// 战绩也是**全量**统计。翻页只该改变「看见几条时间线」，不该改变「第 2 版赢过几次」。
 ///
 /// 任务不存在 → 404 而不是空数组：空数组会被读成「这个任务从没恢复过」。`limit` 的
 /// 400 **排在 404 之前**——请求本身不合法时先谈它怎么写的，而不是去库里找有没有这条。
@@ -245,10 +250,18 @@ async fn list_attempts(
     Query(query): Query<AttemptsQuery>,
 ) -> ApiResult<Json<Value>> {
     let limit = parse_attempts_limit(query.limit.as_deref())?;
-    state.store.get_session_schedule(&id).await.api()?;
-    let items = state.store.recovery_attempts(&id, limit).await.api()?;
-    let trend = state.store.recovery_trend(&id).await.api()?;
-    Ok(Json(json!({ "items": items, "trend": trend })))
+    let report = state
+        .store
+        .recovery_report(&id, limit)
+        .await
+        .api()?
+        // 400 已在上面给过；走到这里说明请求合法，那就只剩「库里没这条」一种可能。
+        .ok_or_else(|| ApiError::not_found(format!("定时任务 {id} 不存在")))?;
+    Ok(Json(json!({
+        "items": report.items,
+        "trend": report.trend,
+        "versions": report.versions,
+    })))
 }
 
 /// `POST /api/session-schedules/{id}/run`：只置到期，不执行。

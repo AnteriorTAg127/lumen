@@ -112,6 +112,22 @@ pub const ADVICE_REGRESSING: &str = "连续两次更差：改的方向可能错�
 /// 改了两轮仍没有变好时给出的建议（0.105.0）。
 pub const ADVICE_STUCK: &str = "改了两轮还是没变好：先看看最近那一轮停在哪个原因，别再改提示词了";
 
+/// 当前这版两轮都没变好、但历史上有某一版变好过时的建议（0.106.0）。
+///
+/// 与 [`ADVICE_STUCK`] 的区别只在**有回头路**：那一版真的把结果推好过，这不是
+/// 「换个方向猜」，而是「回到已知有效的版本上，再换个角度」——所以文案必须带上
+/// 版本号，否则用户还是不知道该回哪一版。序号从 1 起（`index + 1`）：给人看的编号
+/// 不数 0。
+pub fn advice_backtrack(index: i64) -> String {
+    format!(
+        "这一版改了 2 轮都没变好，但第 {} 版曾经变好过：先回到那一版，再换个角度重写",
+        index + 1
+    )
+}
+
+/// 提示词预览按字符截断的长度（0.106.0）。
+const PROMPT_PREVIEW_CHARS: usize = 60;
+
 /// 所有读取共用的列序，和 [`row_to_session_schedule`] 一一对应。
 const COLUMNS: &str = "id, session_id, name, prompt, every_secs, enabled, \
                        last_run_at, next_run_at, last_error, last_message_id, last_summary, \
@@ -421,6 +437,10 @@ pub struct RecoveryAttempt {
     pub stop_reason: Option<String>,
     pub steps: i64,
     pub outcome: String,
+    /// 这一轮用的提示词版本号（0.106.0）：0 是历史里最早那一版，最后一版是当前的
+    /// `prompt`。`None` 只出现在「历史读不出来」的退化路径上——正常读取一定填得上
+    /// （最差也有当前这一版，编号 0）。
+    pub prompt_index: Option<i64>,
 }
 
 /// 恢复尝试的趋势判读（0.105.0）。**纯计算**，不落库。
@@ -445,6 +465,63 @@ pub struct RecoveryTrend {
     pub latest: Option<RecoveryAttempt>,
     /// 此刻的建议。空字符串表示「没有值得打断用户的话」——不是「数据缺失」。
     pub advice: String,
+}
+
+/// 某一版提示词的战绩（0.106.0）。
+///
+/// 一版提示词的**任期**由两个时刻夹出来：从 `since` 起生效，到 `replaced_at` 被换掉。
+/// 最早一版没有 `since`（历史表只记「被替换」的时刻，它之前发生过什么没人知道），
+/// 当前这一版没有 `replaced_at`（还没被换掉）。两个 `None` 都是「边界外」的诚实表达，
+/// 不是缺字段。
+///
+/// 四个计数是**全量**恢复尝试按版本归堆的结果（最多
+/// [`RECOVERY_ATTEMPTS_LIMIT_MAX`] 条，见 [`Store::recovery_report`]）：不随 `limit`
+/// 变。这是这一版唯一能回答「换回来有没有用」的地方——被 `limit` 截断的那批只够
+/// 展示时间线，拿来算战绩会让用户翻页时看到同一版的胜率在跳。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptVersion {
+    /// 版本号，从 0 起、由旧到新；最后一版就是当前 `prompt`。
+    pub index: i64,
+    /// 首行压平后截断的预览（给人扫一眼用，不保证唯一）。
+    pub preview: String,
+    /// 原样文案（可逐字回退）。
+    pub prompt: String,
+    /// 这一版什么时候开始生效；最早那一版是 `None`。
+    pub since: Option<String>,
+    /// 这一版什么时候被换掉；当前那一版是 `None`。
+    pub replaced_at: Option<String>,
+    /// 这一版的任期里发生过多少次恢复尝试（全量，不受 `limit` 影响）。
+    pub attempts: i64,
+    pub better: i64,
+    pub same: i64,
+    pub worse: i64,
+}
+
+/// `/attempts` 的完整回执（0.106.0）：时间线 + 趋势 + 每个版本的战绩。
+///
+/// 三块**同源**（一次读库）：`items` 与 `versions` 的 `promptIndex` 用同一套映射算，
+/// 所以 `items[i].promptIndex` 一定能在 `versions` 里找到对应项。`versions` 永远是
+/// 全量（至少一项：当前那一版），`items` 才受 `limit` 约束。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryReport {
+    /// 恢复尝试时间线，最新在前，最多 `limit` 条。
+    pub items: Vec<RecoveryAttempt>,
+    /// 趋势判读（口径与 0.105.0 相同）。
+    pub trend: RecoveryTrend,
+    /// 全部提示词版本，由旧到新，战绩为全量统计。
+    pub versions: Vec<PromptVersion>,
+}
+
+/// 版本表 + 带版本号的全量恢复尝试（0.106.0 的内部回执）。
+///
+/// 不做成公开类型：`items` 只是 `attempts` 的前 `limit` 条，单独暴露它只会多一个
+/// 没人会用的形状。放在这里是因为它的两个字段就是 [`RecoveryReport`] 去掉 `trend`
+/// 之后的样子，读代码时能一眼对上。
+struct PromptTimeline {
+    versions: Vec<PromptVersion>,
+    attempts: Vec<RecoveryAttempt>,
 }
 
 /// 在定长 RFC3339 上加秒。写 `next_run_at` 的唯一入口。
@@ -495,6 +572,118 @@ fn validate_prompt(raw: &str) -> Result<String> {
         )));
     }
     Ok(prompt.to_owned())
+}
+
+/// 提示词预览（0.106.0）：取**第一行**、压平空白、按 **char** 截
+/// [`PROMPT_PREVIEW_CHARS`]，多出的补 `…`。
+///
+/// 为什么只取第一行：版本列表是让人「认出是哪一版」的索引，不是正文。整段塞进
+/// 列表会把一项撑成十几行，反而认不出来。为什么按 char 截而不是按字节：中文一个字
+/// 三个字节，按字节截会把字劈成半个，JSON 里就是一个替换符。
+///
+/// 第一行是空行（文案以换行开头）时退回整段压平——预览的任务是「有个能认的东西」，
+/// 给一个空串等于这一版在列表里是没有脸的。整段都是空白才是真没有内容，给 `（空）`。
+fn prompt_preview(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return "（空）".to_owned();
+    }
+    let first = raw.split('\n').next().unwrap_or_default();
+    let mut flat: String = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    if flat.chars().count() <= PROMPT_PREVIEW_CHARS {
+        return flat;
+    }
+    let mut out: String = flat.chars().take(PROMPT_PREVIEW_CHARS).collect();
+    out.push('…');
+    out
+}
+
+/// 某次恢复尝试用的版本号（0.106.0）：历史里**第一个** `replaced_at > at` 的那一行的
+/// 序号；没有这样的行就是当前那一版（序号 = `rows.len()`）。
+///
+/// `rows` 必须按 `replaced_at` **升序**（`list_schedule_prompts` 是降序，调用方反转）。
+/// 时间戳是定长 UTC RFC3339，字典序即时间序，所以这里直接比字符串。
+fn prompt_index_at(rows: &[SchedulePrompt], at: &str) -> i64 {
+    match rows.iter().position(|row| row.replaced_at.as_str() > at) {
+        Some(index) => index as i64,
+        None => rows.len() as i64,
+    }
+}
+
+/// 把「历史行（升序）」+「当前 prompt」展开成完整版本表，并用 `attempts`（全量）归堆
+/// 计数（0.106.0）。
+///
+/// 第 i 版的任期是 `[rows[i-1].replaced_at, rows[i].replaced_at)`：`since` 取前一行的
+/// 替换时刻，`replaced_at` 取自己那一行。当前那一版的 `since` 是最后一行的替换时刻，
+/// `replaced_at` 为空。
+fn build_prompt_versions(
+    rows: &[SchedulePrompt],
+    current: &str,
+    attempts: &[RecoveryAttempt],
+) -> Vec<PromptVersion> {
+    let mut versions: Vec<PromptVersion> = Vec::with_capacity(rows.len() + 1);
+    for (index, row) in rows.iter().enumerate() {
+        versions.push(PromptVersion {
+            index: index as i64,
+            preview: prompt_preview(&row.prompt),
+            prompt: row.prompt.clone(),
+            since: index
+                .checked_sub(1)
+                .map(|prev| rows[prev].replaced_at.clone()),
+            replaced_at: Some(row.replaced_at.clone()),
+            attempts: 0,
+            better: 0,
+            same: 0,
+            worse: 0,
+        });
+    }
+    versions.push(PromptVersion {
+        index: rows.len() as i64,
+        preview: prompt_preview(current),
+        prompt: current.to_owned(),
+        since: rows.last().map(|row| row.replaced_at.clone()),
+        replaced_at: None,
+        attempts: 0,
+        better: 0,
+        same: 0,
+        worse: 0,
+    });
+    for attempt in attempts {
+        let index = prompt_index_at(rows, &attempt.ran_at);
+        // 越界只可能来自「历史行读得比尝试少」这种退化路径，跳过而不是 panic。
+        let Some(version) = versions.iter_mut().find(|version| version.index == index) else {
+            continue;
+        };
+        version.attempts += 1;
+        match attempt.verdict.as_str() {
+            "better" => version.better += 1,
+            "worse" => version.worse += 1,
+            // `same` 与任何不认识的标签都算「没有变好」（与 `recovery_trend` 同口径）。
+            _ => version.same += 1,
+        }
+    }
+    versions
+}
+
+/// 建议里「该回到哪一版」的目标（0.106.0）：当前那版改了两轮都没变好、而历史上
+/// 有某一版真的变好过时，返回**最近**那一版的序号。
+///
+/// 为什么取最近的一版而不是最好的一版：这一版离当前最近，要回退的路最短，被回退
+/// 掉的上下文也最少；「最好的一版」是事后诸葛，它好在的那个场景可能已经不在了。
+/// 为什么要求当前那版 `attempts >= 2`：一轮没变好说明不了方向错——可能是还没跑出来。
+/// 为什么要求 `better == 0`：这一版已经变好过就别再往回走，那会把刚拿到的进展丢了。
+fn backtrack_target(versions: &[PromptVersion]) -> Option<i64> {
+    let (current, history) = versions.split_last()?;
+    if current.attempts < 2 || current.better != 0 {
+        return None;
+    }
+    history
+        .iter()
+        .rev()
+        .find(|version| version.better >= 1)
+        .map(|version| version.index)
 }
 
 fn row_to_session_schedule(row: &Row<'_>) -> rusqlite::Result<SessionSchedule> {
@@ -1455,6 +1644,9 @@ impl Store {
                         stop_reason: row.get(4)?,
                         steps: row.get(5)?,
                         outcome: row.get(6)?,
+                        // 版本号要读历史表才知道，这里先留空；`recovery_report` 会回填
+                        // （单独调这个方法的人只要时间线，不需要版本）。
+                        prompt_index: None,
                     })
                 })
                 .map_err(db_err)?;
@@ -1480,6 +1672,11 @@ impl Store {
     /// - 其余（`same` / `worse` 后接 `same` / 只有一条 `same`）→ 判为「卡住了」，
     ///   建议先看停因，别再动提示词。改了两轮还是原样，说明瓶颈不在文案上。
     ///
+    /// 0.106.0 在这三条之后追加第四条：落到「卡住了」时，若当前这一版**自己**的
+    /// 战绩是「改了两轮、一次都没变好」，而历史上**某一版真变好过**，建议就从
+    /// 「别再改」改成「回第 N 版再换角度」——有回头路的时候，"别改了" 是错的建议。
+    /// 这条只改文案，`improving/regressing/stuck` 的口径一个字没动。
+    ///
     /// **为什么连读只看最新两条、而不是数「连续多少条同向」**：连续数把「好-坏-好」
     /// 判成「没问题」，可用户问的是**此刻**还该不该再改——最近两次都没变好就足以
     /// 说明这一轮的方向不奏效，更早的好日子不构成「继续改」的理由。反过来，
@@ -1490,40 +1687,130 @@ impl Store {
     /// 谈不上趋势；用一条就断言「卡住」会把「刚改完、还没看出来」误报成「改了没用」。
     /// 计数仍然照常累计——它们是事实，不是判断。
     pub async fn recovery_trend(&self, schedule_id: &str) -> Result<RecoveryTrend> {
-        let attempts = self
-            .recovery_attempts(schedule_id, RECOVERY_TREND_WINDOW)
-            .await?;
-        let mut improving = 0i64;
-        let mut regressing = 0i64;
-        let mut stuck = 0i64;
-        for attempt in &attempts {
-            match attempt.verdict.as_str() {
-                "better" => improving += 1,
-                "worse" => regressing += 1,
-                // `same` 以及任何不认识的标签都算「没有变好」：读侧不认识它，
-                // 就不能替它宣称「有效」。
-                _ => stuck += 1,
-            }
-        }
-        let latest = attempts.first().cloned();
-        let advice = match (attempts.first(), attempts.get(1)) {
-            (Some(newest), Some(previous))
-                if newest.verdict == "worse" && previous.verdict == "worse" =>
-            {
-                ADVICE_REGRESSING.to_owned()
-            }
-            (Some(newest), Some(_)) if newest.verdict == "better" => String::new(),
-            (Some(_), Some(_)) => ADVICE_STUCK.to_owned(),
-            // 0 条 / 1 条：样本不够，不下结论。
-            _ => String::new(),
+        // 一次读齐「版本表 + 带版本号的全量尝试」：第四条规则要看版本战绩，而
+        // `trend.latest` 也要带 `prompt_index`——两处必须是同一套映射。
+        let Some(timeline) = self.prompt_timeline(schedule_id).await? else {
+            // 任务不存在：和 0.105.0 一样给一份空判读（404 由 handler 先查一次给出）。
+            return Ok(trend_of(&[], &[]));
         };
-        Ok(RecoveryTrend {
-            attempts: attempts.len(),
-            improving,
-            regressing,
-            stuck,
-            latest,
-            advice,
-        })
+        let attempts =
+            &timeline.attempts[..timeline.attempts.len().min(RECOVERY_TREND_WINDOW as usize)];
+        Ok(trend_of(attempts, &timeline.versions))
+    }
+
+    /// 版本表 + 带版本号的全量尝试（0.106.0 内部用）。
+    ///
+    /// 三件事必须**同源**，否则 `items[i].promptIndex`、`trend.latest.promptIndex` 与
+    /// `versions[].index` 会各自漂移：读一次历史行（升序）、读一次全量尝试
+    /// （[`RECOVERY_ATTEMPTS_LIMIT_MAX`] 条，顺带填 `prompt_index`）、展开版本表。
+    /// 任务不存在时返回 `Ok(None)`——空版本表会被误读成「一版都没改过」。
+    async fn prompt_timeline(&self, schedule_id: &str) -> Result<Option<PromptTimeline>> {
+        let schedule = match self.get_session_schedule(schedule_id).await {
+            Ok(schedule) => schedule,
+            Err(Error::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut rows = self
+            .list_schedule_prompts(schedule_id, SCHEDULE_PROMPTS_LIMIT_MAX)
+            .await?;
+        // 历史表按「最新在前」读，版本号要「由旧到新」，这里翻回来。
+        rows.reverse();
+        let mut attempts = self
+            .recovery_attempts(schedule_id, RECOVERY_ATTEMPTS_LIMIT_MAX)
+            .await?;
+        for attempt in &mut attempts {
+            attempt.prompt_index = Some(prompt_index_at(&rows, &attempt.ran_at));
+        }
+        let versions = build_prompt_versions(&rows, &schedule.prompt, &attempts);
+        Ok(Some(PromptTimeline { versions, attempts }))
+    }
+
+    /// `/attempts` 的完整回执（0.106.0）：时间线 + 趋势 + 全量版本战绩。
+    ///
+    /// 三块同一套映射：`items[i].promptIndex` 与 `versions[j].index` 都来自
+    /// [`prompt_index_at`]，所以前者的每个值在后者的 `index` 里都能找到。
+    ///
+    /// `limit` 只切 `items`（夹在 `1..=RECOVERY_ATTEMPTS_LIMIT_MAX`），`versions`
+    /// **永远全量**：版本数由历史表决定（最多 [`SCHEDULE_PROMPTS_PER_TASK`] 行 + 当前
+    /// 一版），与用户这一页想看多少条恢复尝试无关。
+    ///
+    /// **战绩为什么不能用被 `limit` 截断的那一批算**：`items` 是「最新在前」的前 N 条，
+    /// 换 `limit` 就是换窗口——同一版的 `better` 会随着用户翻页在「2」和「0」之间跳，
+    /// 而版本战绩是句事实陈述（这一版到底赢过几次），不该取决于这一页显示几条。
+    /// 所以这里再读一次全量（[`RECOVERY_ATTEMPTS_LIMIT_MAX`]），只用全量归堆；
+    /// 顺带让 `versions` 与 `trend`（窗口 20）在同一份数据上对得上。
+    ///
+    /// 任务不存在 → `Ok(None)`（404 由 handler 给），不是空报告：空报告会被读成
+    /// 「这个任务从没改过提示词」。
+    pub async fn recovery_report(
+        &self,
+        schedule_id: &str,
+        limit: i64,
+    ) -> Result<Option<RecoveryReport>> {
+        let Some(timeline) = self.prompt_timeline(schedule_id).await? else {
+            return Ok(None);
+        };
+        let limit = limit.clamp(1, RECOVERY_ATTEMPTS_LIMIT_MAX);
+        // `timeline.attempts` 就是 `recovery_attempts(id, RECOVERY_ATTEMPTS_LIMIT_MAX)`
+        // 的结果（最新在前），它的前 `limit` 条**正是** `recovery_attempts(id, limit)`
+        // 会返回的那几条——同一个查询、同一个排序，所以不再重复读一遍库。
+        let items: Vec<RecoveryAttempt> = timeline
+            .attempts
+            .iter()
+            .take(limit as usize)
+            .cloned()
+            .collect();
+        // 趋势窗口是「最新 20 条」，同样只是全量的前缀。
+        let window =
+            &timeline.attempts[..timeline.attempts.len().min(RECOVERY_TREND_WINDOW as usize)];
+        let trend = trend_of(window, &timeline.versions);
+        Ok(Some(RecoveryReport {
+            items,
+            trend,
+            versions: timeline.versions,
+        }))
+    }
+}
+
+/// 趋势判读的纯函数部分（0.105.0 起，0.106.0 多一条 advice 规则）。
+///
+/// `attempts` 是**窗口内**的恢复尝试（最新在前），`versions` 是**全量**版本表。
+/// 两个口径不同是故意的：计数只该看最近这一段，而「历史上有没有哪版变好过」是
+/// 长期事实，被窗口切掉就会让那条建议时有时无。
+fn trend_of(attempts: &[RecoveryAttempt], versions: &[PromptVersion]) -> RecoveryTrend {
+    let mut improving = 0i64;
+    let mut regressing = 0i64;
+    let mut stuck = 0i64;
+    for attempt in attempts {
+        match attempt.verdict.as_str() {
+            "better" => improving += 1,
+            "worse" => regressing += 1,
+            // `same` 以及任何不认识的标签都算「没有变好」：读侧不认识它，
+            // 就不能替它宣称「有效」。
+            _ => stuck += 1,
+        }
+    }
+    let latest = attempts.first().cloned();
+    let advice = match (attempts.first(), attempts.get(1)) {
+        (Some(newest), Some(previous))
+            if newest.verdict == "worse" && previous.verdict == "worse" =>
+        {
+            ADVICE_REGRESSING.to_owned()
+        }
+        (Some(newest), Some(_)) if newest.verdict == "better" => String::new(),
+        (Some(_), Some(_)) => match backtrack_target(versions) {
+            Some(index) => advice_backtrack(index),
+            None => ADVICE_STUCK.to_owned(),
+        },
+        // 0 条 / 1 条：样本不够，不下结论。
+        _ => String::new(),
+    };
+    RecoveryTrend {
+        attempts: attempts.len(),
+        improving,
+        regressing,
+        stuck,
+        latest,
+        advice,
     }
 }

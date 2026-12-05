@@ -3760,6 +3760,72 @@ check "$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$BASE/session-sche
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$AT_ID"
 curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$AT_SID"
 
+# ---- 0.106.0：每次恢复用的到底是哪一版提示词 ----
+# 版本归属只能靠时间轴：某次恢复用的是历史里第一行 `replaced_at > ran_at` 的 prompt，
+# 一版都没换过就是当前的 prompt。所以这里必须真造「改一次提示词、再落一次恢复」的
+# 交错时间轴（0.105.0 那批全塞在 2020 年，按新语义会一起落到最早那一版）：
+# 第一版一次「变好」→ 改 → 第二版一次「变差」→ 改 → 当前这版连续两次「没变」。
+# 于是 current（第 3 版）改了 2 轮没变好、而第 1 版曾经变好过 → advice 必须指回第 1 版。
+say "定时任务恢复尝试的提示词版本"
+PV_SID=$(curl -fsS "${AUTH[@]}" -H 'content-type: application/json' -X POST "$BASE/sessions" \
+  -d '{"title":"提示词版本冒烟"}' | json 'd["id"]')
+PV_ID=$(curl -fsS "${AUTH[@]}" -H 'content-type: application/json' -X POST "$BASE/session-schedules" \
+  -d "{\"sessionId\":\"$PV_SID\",\"name\":\"版本归属\",\"prompt\":\"第一版：把进度整理成三条\",\"everySecs\":600}" \
+  | json 'd["id"]')
+
+PV_SEQ=0
+pv_seed() { # pv_seed RAN_AT VERDICT
+  PV_SEQ=$((PV_SEQ + 1))
+  python3 - "$DATA_DIR" "$PV_ID" "$1" "$2" "srun_smoke_pv_$PV_SEQ" <<'PVSEED'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1] + "/lumen.db", timeout=10)
+conn.execute(
+    "INSERT INTO session_schedule_runs(id,schedule_id,ran_at,outcome,message_id,error,steps,"
+    "stop_reason,verdict,baseline_runs,baseline_ok) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    (sys.argv[5], sys.argv[2], sys.argv[3], "ok", None, None, 3, "end_turn",
+     sys.argv[4], 3, 2),
+)
+conn.commit()
+PVSEED
+}
+
+# 改一次提示词，把它的替换时刻夹在中间：这样「上一版」与「当前版」的恢复时间才分得开。
+pv_patch() { # pv_patch PROMPT
+  curl -s -o /dev/null "${AUTH[@]}" -H 'content-type: application/json' \
+    -X PATCH "$BASE/session-schedules/$PV_ID" -d "{\"prompt\":\"$1\"}"
+}
+pv_now() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
+
+pv_patch "第二版：只看失败用例"
+PV_MID=$(pv_now)
+sleep 0.2
+pv_patch "第三版：只看失败用例并给出复现步骤"
+PV_C1=$(pv_now)
+sleep 0.2
+PV_C2=$(pv_now)
+
+pv_seed "2001-01-01T00:00:00.000Z" better   # 落在最早那一版（第一行 replaced_at 晚于它）
+pv_seed "$PV_MID" worse                     # 落在第二版（第一版已被换掉、当前版还没生效）
+pv_seed "$PV_C1" same                       # 当前那一版的两轮
+pv_seed "$PV_C2" same
+
+PV_ATT=$(curl -fsS "${AUTH[@]}" "$BASE/session-schedules/$PV_ID/attempts")
+check "$(printf '%s' "$PV_ATT" | json 'str(len(d["items"])) + ":" + str(len(d["versions"])) + ":" + ":".join(str(v["index"]) for v in d["versions"])')" \
+  "4:3:0:1:2" \
+  "GET …/attempts：versions 覆盖全部 3 版（由旧到新 0/1/2），attempts 仍是最近 4 条"
+check "$(printf '%s' "$PV_ATT" | json '":".join(str(x["promptIndex"]) for x in d["items"])')" \
+  "2:2:1:0" \
+  "items[] 各带 promptIndex：最新两条是当前版 2，中间那条 1，最早那条 0（最新在前）"
+check "$(printf '%s' "$PV_ATT" | json 'json.dumps([d["versions"][0][k] for k in ("index","preview","since","attempts","better","same","worse")], ensure_ascii=False) + "|" + str(len(d["versions"][0])) + "|" + str(isinstance(d["versions"][0]["replacedAt"], str)) + "|" + str(d["versions"][2]["replacedAt"] is None)')" \
+  '[0, "第一版：把进度整理成三条", null, 1, 1, 0, 0]|9|True|True' \
+  "versions[0]：键恒在（since 为 null=不知道起点）、战绩 1 次就变好；当前版 replacedAt 是 null"
+check "$(printf '%s' "$PV_ATT" | json 'str(d["trend"]["advice"]) + "|" + str(d["versions"][2]["attempts"])')" \
+  "这一版改了 2 轮都没变好，但第 1 版曾经变好过：先回到那一版，再换个角度重写|2" \
+  "当前版 2 轮没变好、但第 1 版变好过 → advice 指回第 1 版（不是「别再改提示词了」）"
+
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/session-schedules/$PV_ID"
+curl -s -o /dev/null "${AUTH[@]}" -X DELETE "$BASE/sessions/$PV_SID"
+
 # ---- 0.96.0：定时任务一直在失败，体检与 CLI 都一眼看见 ----
 # 不真造一次失败（provider 在这一轮里是 mock，造不出 401）：直接改库写 last_error，
 # 这正是「上一次 tick 失败、用户还没修」的状态。另一条健康的任务用来证明 --failing 会过滤。

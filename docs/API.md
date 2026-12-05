@@ -4317,7 +4317,7 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 | `POST /api/session-schedules/{id}/resume` | 恢复被**自动暂停**的任务（0.102.0）：`enabled = true` + 清空 `pausedReason`，**不动** `nextRunAt`；0.104.0 起同时写下 `recoveredAt = now`（「恢复的时刻」，见「恢复后的对比」） | — | `Schedule`（更新后） | 404 `not_found` |
 | `GET /api/session-schedules/{id}/runs` | 最近 N 轮运行历史（0.99.0）；0.104.0 起每项还带 `verdict` / `baselineRuns` / `baselineOk`（恢复后第一次对比的结论与它的基线） | `?limit=1..200`（缺省 20） | `{count, items: ScheduleRun[]}` | 400 `bad_request`：`limit` 不是 1–200 的整数（`limit 必须是 1–200 的整数`）；404 `not_found` |
 | `GET /api/session-schedules/{id}/rescue` | **抢救建议**（0.103.0）：为什么被暂停、下一步改什么、草稿提示词。**只读**，不改任务、不恢复。0.105.0 起多带 `previousPrompts`（被替换掉的旧提示词，最新在前、最多 5 条、不含当前这一版） | — | `{schedule, pausedReason, runs, diagnosis, suggestions, draftPrompt, alreadyHasClause, previousPrompts}` | 404 `not_found`（未知 id） |
-| `GET /api/session-schedules/{id}/attempts` | **恢复尝试时间线**（0.105.0）：只含带 `verdict` 的行（= 每次恢复后的第一轮）+ 一句纯算出来的趋势建议。**只读** | `?limit=1..50`（缺省 10） | `{items: RecoveryAttempt[], trend: RecoveryTrend}` | 400 `bad_request`：`limit` 不是 1–50 的整数（`limit 必须是 1–50 的整数`）；404 `not_found` |
+| `GET /api/session-schedules/{id}/attempts` | **恢复尝试时间线**（0.105.0）：只含带 `verdict` 的行（= 每次恢复后的第一轮）+ 一句纯算出来的趋势建议。0.106.0 起每项带 `promptIndex`（这次恢复用的是第几版提示词），并固定附带 `versions[]`（每一版提示词的战绩）。**只读** | `?limit=1..50`（缺省 10，只截 `items`） | `{items: RecoveryAttempt[], trend: RecoveryTrend, versions: PromptVersion[]}` | 400 `bad_request`：`limit` 不是 1–50 的整数（`limit 必须是 1–50 的整数`）；404 `not_found` |
 
 `Schedule`（`SchedulePatch` 是同一形状去掉 `id` / `sessionId` / 时间戳，全部可选）：
 
@@ -4798,6 +4798,10 @@ DELETE FROM session_schedule_prompts WHERE schedule_id = ?1 AND id NOT IN
 数据不用加列：`session_schedule_runs` 里 **`verdict IS NOT NULL`** 的行，正好就是「每一次
 恢复后的第一轮」（0.104.0 只在这一轮写结论）。所以时间线是一条过滤，不是一张新表。
 
+0.106.0 起再往前接一段：每条恢复尝试都能对到**当时用的是哪一版提示词**，因为
+`session_schedule_prompts` 里那几行 `(prompt, replaced_at)` 本身就是一条时间轴，不需要新表、
+不需要迁移（`schema.rs` 这一版没动）。
+
 ```text
 GET /api/session-schedules/{id}/attempts?limit=10
 ```
@@ -4812,7 +4816,8 @@ GET /api/session-schedules/{id}/attempts?limit=10
       "baselineOk": 2,
       "stopReason": "error",
       "steps": 0,
-      "outcome": "failed"
+      "outcome": "failed",
+      "promptIndex": 2
     },
     {
       "ranAt": "2026-12-05T02:04:00.000Z",
@@ -4821,7 +4826,8 @@ GET /api/session-schedules/{id}/attempts?limit=10
       "baselineOk": 2,
       "stopReason": "tools",
       "steps": 3,
-      "outcome": "empty"
+      "outcome": "empty",
+      "promptIndex": 2
     }
   ],
   "trend": {
@@ -4829,26 +4835,98 @@ GET /api/session-schedules/{id}/attempts?limit=10
     "improving": 0,
     "regressing": 2,
     "stuck": 0,
-    "latest": { "ranAt": "2026-12-05T02:12:00.000Z", "verdict": "worse", "…": "…" },
-    "advice": "连续两次更差：改的方向可能错了，先回退上一版提示词再试"
-  }
+    "latest": { "ranAt": "2026-12-05T02:12:00.000Z", "verdict": "worse", "promptIndex": 2, "…": "…" },
+    "advice": "这一版改了 2 轮都没变好，但第 1 版曾经变好过：先回到那一版，再换个角度重写"
+  },
+  "versions": [
+    {
+      "index": 0,
+      "preview": "把昨天的构建结论整理成三行",
+      "prompt": "把昨天的构建结论整理成三行",
+      "since": null,
+      "replacedAt": "2026-12-05T01:58:00.000Z",
+      "attempts": 1,
+      "better": 1,
+      "same": 0,
+      "worse": 0
+    },
+    {
+      "index": 1,
+      "preview": "把昨天的构建结论整理成三行，失败的用例单独列",
+      "prompt": "把昨天的构建结论整理成三行，失败的用例单独列",
+      "since": "2026-12-05T01:58:00.000Z",
+      "replacedAt": "2026-12-05T02:00:00.000Z",
+      "attempts": 0,
+      "better": 0,
+      "same": 0,
+      "worse": 0
+    },
+    {
+      "index": 2,
+      "preview": "把昨天的构建结论整理成三行，失败的用例单独列并给复现命令",
+      "prompt": "把昨天的构建结论整理成三行，失败的用例单独列并给复现命令",
+      "since": "2026-12-05T02:00:00.000Z",
+      "replacedAt": null,
+      "attempts": 2,
+      "better": 0,
+      "same": 0,
+      "worse": 2
+    }
+  ]
 }
 ```
+
+`PromptVersion` 的字段：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `index` | 整数 | 版本号，**0 起、由旧到新**；最后一版就是任务当前的 `prompt` |
+| `preview` | string | 提示词第一行、空白压平、按 **char** 截 60（多出的补 `…`）；空提示词是 `（空）` |
+| `prompt` | string | 这一版的全文（历史表里存的是被替换掉的那一份） |
+| `since` | string \| null | 这版从什么时候开始生效；**最早那一版是 `null`**（不知道它之前是什么） |
+| `replacedAt` | string \| null | 这版什么时候被换掉；**当前那版是 `null`** |
+| `attempts` / `better` / `same` / `worse` | 整数 | 这一版的战绩：落在它身上的恢复尝试条数与各结局条数 |
+
+**版本归属怎么算**（`promptIndex` 的来历）：历史每行的含义是「`prompt` 这版在 `replaced_at`
+被换成了下一版」。所以一次发生在 `R` 的恢复，用的是**历史里第一行 `replaced_at > R` 的
+`prompt`**；如果 `R` 晚于所有替换时刻（没有这样的一行），用的就是**当前的 `prompt`**。
+一条提示词历史都没有（从没改过）时，所有尝试都落在 `index = 0` 的那唯一一版上。
 
 - `items` 与 `trend` **同源**（同一张表、同一条过滤），按 `ranAt` 降序、`id` 兜底；`limit`
   缺省 10、`clamp(1,50)`，显式值不是 1–50 的整数 → 400 `limit 必须是 1–50 的整数`，
   **400 排在 404 之前**。`limit` 只决定 `items` 看到几条，不影响判读。
+- `versions` **永远给全量**（从最早那一版到当前的 `prompt`，条数 = 历史行数 + 1），不受
+  `limit` 影响，也不受「这一刻有多少次恢复」影响：没恢复过的版本照样出现，四个计数为 0。
 - `trend` 是**纯计算**（`recovery_trend(id)` 读最近 20 条，不落库、不缓存）：`attempts` 是
   窗口内条数，`improving` / `regressing` / `stuck` 是窗口内各结局的**累计数**，`latest` 是
   最新那一条（没有尝试时 `null`）。
-- `advice` 的判断只看**最新两条**（时间倒序的 `[0]`、`[1]`）：
+- `advice` 的判断只看**最新两条**（时间倒序的 `[0]`、`[1]`），外加一条「回得去吗」：
   - 都不存在 → `""`；只有一条 → `""`（一条说明「改过一次」，谈不上趋势）；
   - 两条都 `worse` → `连续两次更差：改的方向可能错了，先回退上一版提示词再试`；
   - 最新一条 `better` → `""`；
-  - 其余（`same`、或 `better` 后面接坏）→ `改了两轮还是没变好：先看看最近那一轮停在哪个
-    原因，别再改提示词了`。
-- 没有任何恢复尝试是 **200 + 空 `items`**（`trend.latest = null`、`advice` 为空串），
-  未知 id 才是 404——空数组会被读成「任务还在，只是没恢复过」，404 说的是「任务没了」。
+  - 其余（`same`、或 `better` 后面接坏）时，再看一眼 `versions`：**当前那一版**
+    `attempts >= 2 && better == 0`，且历史上有某一版 `better >= 1` → `这一版改了 2 轮都没
+    变好，但第 N 版曾经变好过：先回到那一版，再换个角度重写`（`N` 是 `index + 1`，即人读的
+    序号）；没有这样的回头路就仍是下面的老文案：
+    `改了两轮还是没变好：先看看最近那一轮停在哪个原因，别再改提示词了`。
+- 没有任何恢复尝试是 **200 + 空 `items`**（`trend.latest = null`、`advice` 为空串、`versions`
+  仍按提示词历史给出），未知 id 才是 404——空数组会被读成「任务还在，只是没恢复过」，404
+  说的是「任务没了」。
+- `promptIndex` 是 `null` 只会在一种情况下出现：那条恢复尝试算不出归属（当前实现里
+  `recovery_report` 一定会填，`null` 是给「以后从别处读出来的行」留的诚实值）。
+
+**为什么每版的战绩不能用「被 `limit` 截断的那一批」算**：`limit` 是**翻页参数**，
+它描述的是「这次想看几条」，不是「一共发生过几次」。如果 `versions[i].attempts/better/…`
+只统计 `items` 里那几条，同一个版本在 `limit=1`、`limit=10`、`limit=50` 下会给出三套不同的
+战绩，用户越翻页数字越变——那是把**分页**当成了**事实**。所以 `versions` 的战绩按
+`recovery_attempts(id, RECOVERY_ATTEMPTS_LIMIT_MAX)`（= 全部能取到的尝试，上限 50 条）重算一遍，
+`limit` 只截 `items`（给眼睛看的明细）与 `trend`（本来就有自己的 20 条窗口口径）。一句话：
+**明细可以截，战绩不能截**。
+
+**为什么这个字段值得存在**：0.104.0 只说「恢复后更好了/更差了」，0.105.0 补上「改之前的提示词
+还在不在」；但「改了两轮没变好」到底该继续改还是**回退**，取决于**哪一版真的变好过**。没有
+`promptIndex` 时用户只能自己拿 `ranAt` 去和 `previousPrompts` 的 `replacedAt` 对时间，多改几次就
+对不上了。
 
 **为什么 `advice` 只看最新两条，而不是「连续几次没变好」**：连续计数会把
 `better → worse → better` 判成「中间断了一次，所以没事」，可用户此刻手里的是最新那条

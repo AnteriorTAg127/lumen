@@ -27,7 +27,7 @@ use lumen_api::AppState;
 use lumen_core::config::AppConfig;
 use lumen_core::ids;
 use lumen_mcp::McpManager;
-use lumen_store::{NewScheduleRun, ScheduleRunOutcome, Store};
+use lumen_store::{NewScheduleRun, RunVerdict, ScheduleRunOutcome, Store};
 use lumen_tools::ToolRegistry;
 
 const TOKEN: &str = "session-schedule-runs-fixture";
@@ -734,4 +734,136 @@ async fn rescue_exposes_previous_prompts() {
             .all(|entry| entry["prompt"] != body["schedule"]["prompt"]),
         "历史里不含当前这一版"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 0.106.0：每次恢复对到「当时用的是哪一版提示词」
+// ---------------------------------------------------------------------------
+
+/// 造一次「恢复后的第一轮」：显式给 verdict，好让断言不依赖「此刻跑过几轮」。
+async fn seed_attempt(store: &Store, schedule_id: &str, ran_at: &str, verdict: RunVerdict) {
+    store.resume_session_schedule(schedule_id).await.unwrap();
+    store
+        .record_session_schedule_run(
+            schedule_id,
+            ran_at,
+            ScheduleRunOutcome::Empty,
+            None,
+            None,
+            1,
+            Some("tools"),
+            Some(verdict),
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+}
+
+/// `/attempts` 多了 `versions[]`，`items[]` 多了 `promptIndex`：改两次 → v0 / v1 / v2。
+#[tokio::test]
+async fn attempts_expose_prompt_versions() {
+    let (_dir, app, store) = fixture().await;
+    let session = seed_session(&app, "版本回执").await;
+    let id = seed_schedule(&app, &session, "改两次看版本").await;
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first_prompt = body["prompt"].as_str().expect("首版文案").to_string();
+
+    // v0 任期里的一次恢复：远早于任何一次改写。
+    seed_attempt(&store, &id, "2020-01-01T00:00:00.000Z", RunVerdict::Better).await;
+
+    let (status, body) = send(
+        &app,
+        "PATCH",
+        &format!("{PATH}/{id}"),
+        Some(json!({ "prompt": "第二版：只看失败用例" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // `replaced_at` 是毫秒精度：睡一会儿才排得出「v0 之后、v1 之前」。
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    seed_attempt(&store, &id, &lumen_core::time::now_iso(), RunVerdict::Same).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    let (status, body) = send(
+        &app,
+        "PATCH",
+        &format!("{PATH}/{id}"),
+        Some(json!({ "prompt": "第三版：只看失败用例并给出复现步骤" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    seed_attempt(&store, &id, &lumen_core::time::now_iso(), RunVerdict::Worse).await;
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/{id}/attempts"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let items = body["items"].as_array().expect("items 是数组");
+    assert_eq!(items.len(), 3, "{body}");
+    assert_eq!(
+        items[0]["promptIndex"],
+        json!(2),
+        "晚于所有替换 → 当前那一版"
+    );
+    assert_eq!(items[1]["promptIndex"], json!(1));
+    assert_eq!(items[2]["promptIndex"], json!(0), "最早那次用首版");
+
+    let versions = body["versions"].as_array().expect("versions 是数组");
+    assert_eq!(versions.len(), 3, "两行历史 + 当前一版：{body}");
+    assert_eq!(versions[0]["index"], json!(0));
+    assert_eq!(versions[0]["prompt"], json!(first_prompt));
+    assert_eq!(
+        versions[0]["preview"],
+        json!(first_prompt),
+        "首行短，不截断"
+    );
+    assert!(versions[0]["since"].is_null(), "最早那版不知道从哪开始");
+    assert!(
+        versions[0]["replacedAt"].is_string(),
+        "被换掉过就有 replacedAt：{}",
+        versions[0]
+    );
+    assert_eq!(versions[2]["index"], json!(2));
+    assert_eq!(
+        versions[2]["prompt"],
+        json!("第三版：只看失败用例并给出复现步骤")
+    );
+    assert!(versions[2]["replacedAt"].is_null(), "当前那版还没被换掉");
+    assert!(versions[2]["since"].is_string(), "它从上一版的替换时刻开始");
+
+    // 四个计数恒在（键在、值是数字），且按版本归堆。
+    for version in versions {
+        for key in ["attempts", "better", "same", "worse"] {
+            assert!(
+                version[key].is_i64() || version[key].is_u64(),
+                "versions[].{key} 必须是数字：{version}"
+            );
+        }
+        assert_eq!(version["attempts"], json!(1), "{version}");
+    }
+    assert_eq!(versions[0]["better"], json!(1));
+    assert_eq!(versions[1]["same"], json!(1));
+    assert_eq!(versions[2]["worse"], json!(1));
+
+    // trend 与 items 仍然同源：latest 就是 items[0]，版本号也一起带出来。
+    assert_eq!(body["trend"]["latest"]["ranAt"], items[0]["ranAt"]);
+    assert_eq!(body["trend"]["latest"]["promptIndex"], json!(2));
+}
+
+/// 未知 id 的 `/attempts` 是 404（不是空报告）：空报告会被读成「从没改过提示词」。
+///
+/// `limit` 的 400 排在它前面，见 `attempts_limit_validation_before_404`。
+#[tokio::test]
+async fn attempts_unknown_schedule_is_404() {
+    let (_dir, app, _store) = fixture().await;
+    let missing = "sched_00000000000000000000000000000000";
+
+    let (status, body) = send(&app, "GET", &format!("{PATH}/{missing}/attempts"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], format!("定时任务 {missing} 不存在"));
+    assert_eq!(body["code"], "not_found");
+    assert!(body.get("versions").is_none(), "404 不带半截回执：{body}");
 }

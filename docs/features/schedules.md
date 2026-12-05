@@ -1334,3 +1334,171 @@ GET /api/session-schedules/{id}/attempts?limit=10
 
 迁移 head 也跟着走到 **v25**：`crates/lumen-store/tests/presets_store.rs` 的断言从 24 改成 25
 （并说明 v25 干了什么），是这次唯一的迁移断言改动。
+
+## 提示词版本与「哪一版真的变好过」（0.106.0）
+
+0.105.0 的时间线只说了「恢复过几次、每次结果如何」。它答不了下一步那个问题：
+**这几次分别用的是哪一版提示词，其中哪一版真的赢过？** 没有这一层，「回退上一版」就只能
+按时间倒着猜——改过四版以后，人已经记不住上一版是哪一版、值不值得回。
+
+0.106.0 把版本摆到时间线里：一行一版，每行写清「第几版、内容是什么、拿它跑过几次、
+其中几次变好」，并标出**最新一次恢复用的就是哪一版**。变好过的非当前版给一颗
+「回到这一版」，回退不再只有「上一版」一条路。
+
+### 接口
+
+```text
+GET /api/session-schedules/{id}/attempts?limit=10
+  -> {
+       items: RecoveryAttempt[],          // 每行多一个 promptIndex: number | null
+       trend: RecoveryTrend,
+       versions: PromptVersion[],
+     }
+
+PromptVersion = {
+  index: number,              // 0 起、由旧到新；最后一版就是当前提示词
+  preview: string,            // 一行预览（服务端截断，界面照抄）
+  prompt: string,             // 全文：回退浮层直接用它
+  since: string | null,       // 这一版从什么时候开始生效
+  replacedAt: string | null,  // 被换掉的时间；当前版为 null
+  attempts: number, better: number, same: number, worse: number,
+}
+```
+
+- `versions` **一定覆盖全部版本，不受 `limit` 影响**：`limit` 管的是圆点（看得见几次恢复），
+  版本是「这条任务改过几版提示词」，跟翻页无关。翻页翻到第 3 次恢复，版本表也还是那一张。
+- `promptIndex` 为 `null` 表示服务端不知道那一轮用的是哪版（老记录、或写库时还没这一列）：
+  界面不猜，圆点 title 就不补「第 N 版」。
+- 只有一版（从没改过提示词）时 `versions` 长度为 1，界面**整块不渲染**——「第 1 版」没有信息量。
+
+### 页面上的版本块
+
+锚点与文案（`[data-schedule-versions]` 只在 `versions.length >= 2` 时出现）：
+
+- 每版一行 `[data-schedule-version="<index>"]`：
+  - 左 `v<index+1>`（界面从 1 数：`index` 是后端口径，用户不该看到 v0）；
+  - 中 `preview`，一行截断，全文在 `title` 上；
+  - 右战绩「N 次 · 1 好 1 差」；`attempts === 0` 的行灰掉并写「没用它跑过」；
+  - `better > 0` 的行带 `data-schedule-version-good="1"`，整行用绿色——这块存在的意义就是让
+    「哪一版真的变好过」一眼可见；
+  - 最新一次恢复用的那版带 `data-schedule-version-current="1"`，左侧一条竖条 + 淡底。
+- 变好过、且不是当前版的行尾给 `button[data-schedule-version-back]`「回到这一版」：
+  点它复用**同一个回退浮层**，但旧提示词取这一版的 `prompt`（不是 `rescue().previousPrompts[0]`
+  那一版——那永远是「上一版」，不是用户想回的那一版）。当前版不给按钮（回退到自己是空操作），
+  没赢过的版也不给（回退到已知的坑里）。
+- 圆点 `title` 末尾补一句版本号：`… · 第 3 版提示词`。
+
+### 窄屏
+
+≤720px 时一行放不下「v号 + 预览 + 战绩 + 按钮」，折成三排：预览单独一行（照旧省略号截断，
+不横向溢出），战绩一行，按钮垫底并撑到 44px 高。断言两条硬线：每行
+`scrollWidth <= clientWidth + 2`、按钮高 ≥44 且命中自己。
+
+### 测试
+
+- e2e `schedules` 组 +7：版本块 3 行且 v1 带 good / 当前版唯一且在 v3 / digest（只恢复过一次）
+  没有版本块 / 圆点 title 依次含「第 1·2·3 版提示词」/ 只有 v1 有「回到这一版」/
+  点它 → 浮层 `pre` 等于 **v1** 的全文（且不等于 v2 的）→ 取消关闭。
+- e2e `schedules-narrow` 组 +2：版本行 `scrollWidth <= clientWidth + 2`、按钮高 ≥44。
+
+### 后端：版本怎么算出来的（不加列、不迁移）
+
+`session_schedules.prompt` 只有一个格子，`session_schedule_prompts` 里每行是**被替换掉的
+那一版** + 替换时刻。两样东西合起来就是一条完整时间轴，所以这一版**不动 `schema.rs`**：
+
+```text
+(P0, T0) 表示 P0 在 T0 被换成了 P1；(P1, T1) 表示 P1 从 T0 起生效、到 T1 被换掉；
+历史最后一版之后，就是任务当前的 prompt。
+```
+
+于是一次发生在 `R` 的恢复尝试，它用的版本是：
+
+```text
+第一个 replaced_at > R 的那一行的 prompt；没有这样的一行（R 晚于所有替换）→ 当前的 prompt
+```
+
+版本号从 0 起、由旧到新：`0` 是历史里最早那一版，最后一版（`index = 历史行数`）是当前
+`prompt`。一条历史都没有时只有 `index = 0` 一版，所有尝试都落在它身上。实现是
+`fn prompt_index_at(rows, at) -> i64`（`rows` 已按 `replaced_at` 升序，`position` 找第一行
+严格大于的，都没有就返回 `rows.len()`）。
+
+`since` / `replacedAt` 就是这条时间轴的两端：第 `i` 版的 `since` 是第 `i-1` 行的
+`replaced_at`（**最早那一版是 `null`**——它之前是什么我们不知道），`replacedAt` 是第 `i` 行的
+`replaced_at`（**当前那版是 `null`**——它还没被换掉）。`preview` 取 `prompt` 第一行、把空白
+压平、按 **char**（不是 byte）截 60，多出的补 `…`；空提示词给 `（空）`。
+
+### 后端：为什么每版的战绩不能用被 `limit` 截断的那一批算
+
+`limit` 是翻页参数，说的是「这次想看几条」，不是「一共发生过几次」。若每个版本的
+`attempts/better/same/worse` 只统计 `items` 里剩下那几条，同一条任务在 `limit=1`、
+`limit=10`、`limit=50` 下会给出三套战绩——用户越翻页数字越变，等于把分页当成了事实。
+
+所以 `recovery_report` 的读法是**读两次、口径分开**：
+
+```text
+rows     = list_schedule_prompts(id, 20) 的升序结果        // 全部版本
+attempts = recovery_attempts(id, RECOVERY_ATTEMPTS_LIMIT_MAX)  // 50 条，战绩用它
+items    = attempts 的前 limit 条                            // 只给眼睛看
+trend    = attempts 的前 20 条（RECOVERY_TREND_WINDOW）       // 0.105.0 的老口径，不变
+versions = build_prompt_versions(rows, 当前 prompt, attempts) // 全量版本 + 全量战绩
+```
+
+一句话：**明细可以截，战绩不能截**。`versions` 的长度 = 历史行数 + 1，不受 `limit` 影响；
+没被任何尝试落到的版本照样出现，四个计数为 0（界面上灰掉写「没用它跑过」）。
+
+### 后端：`advice` 的第四条分支（只改文案，不改计数）
+
+0.105.0 的 `advice` 只看最新两条：都不存在/只有一条 → `""`；两条都 `worse` → 「先回退上一版」；
+最新一条 `better` → `""`；其余 → 「别再改提示词了」。0.106.0 在**最后那条**里加一次回头看：
+
+```text
+当前那一版（versions.last()）attempts >= 2 && better == 0
+  且历史上有某一版 better >= 1
+  → 「这一版改了 2 轮都没变好，但第 N 版曾经变好过：先回到那一版，再换个角度重写」
+     （N = index + 1，人读的序号；多版赢过时取最近的那个赢家）
+  否则 → 原来那句「改了两轮还是没变好：先看看最近那一轮停在哪个原因，别再改提示词了」
+```
+
+`improving` / `regressing` / `stuck` 的计数口径**一个字都没动**：仍然数窗口内（20 条）
+所有 `better` / `worse` / 其余的条数。这条新分支只改那一句话——它回答的是「回得去吗」，
+不是「趋势如何」。
+
+### 后端：存储层与接口
+
+```text
+recovery_report(id, limit) -> Option<RecoveryReport>
+  limit 先 clamp(1, 50)；未知 id → None（路由层翻成 404）
+  RecoveryReport { items: Vec<RecoveryAttempt>, trend: RecoveryTrend, versions: Vec<PromptVersion> }
+
+RecoveryAttempt 多一个 prompt_index: Option<i64>   // 0 起；recovery_report 一定会填
+RecoveryTrend 形状不变（recovery_trend 内部改成读 prompt_timeline，latest 也带版本号）
+```
+
+`GET /api/session-schedules/{id}/attempts` → `{items, trend, versions}`；`items` / `trend` 的
+字段名与含义与 0.105.0 完全一致（`items[]` 只多一个 `promptIndex`），`limit` 校验的 400 仍排在
+404 之前。openapi 里 `RecoveryAttempt` 的 `required` 加了 `promptIndex`，并新增
+`PromptVersion` 组件（九个字段全 `required`，`since` / `replacedAt` 是 `["string","null"]`
+——可空但键恒在），`/attempts` 的 200 增加 `versions`（`minItems: 1`、`maxItems: 21`）。
+ops/paths 计数不变（252 / 204）：没有新端点，只有既有响应多了一个字段。
+
+### 测试与冒烟（0.106.0）
+
+- 存储层四条（`crates/lumen-store/tests/schedules_store.rs`）：
+  `attempt_maps_to_prompt_version`（改两次 → 三次恢复分别落在 v0 / v1 / v2）、
+  `versions_cover_all_versions_with_totals`（`limit=1` 时 `items` 只剩 1 条，`versions` 仍是
+  3 版且战绩是**全量**）、`preview_is_first_line_and_truncated`（多行 + 连续空白 → 一行；
+  70 个汉字 → 60 个 + `…`（按 char 截，按 byte 截会把汉字劈成半个）；空提示词 → `（空）`）、
+  `advice_points_back_to_version_that_worked`（当前版两轮没变好 + 第 1 版 `better=1` →
+  advice 指回第 1 版，且 `trend` 的四个计数仍是老口径）。
+- 接口两条（`crates/lumen-api/tests/session_schedules.rs`）：
+  `attempts_expose_prompt_versions`（`versions` 3 版、`items[0].promptIndex == 2`、
+  `trend.latest.promptIndex` 也带出来）、`attempts_unknown_schedule_is_404`（未知 id 404，
+  错误文案与 0.105.0 一致）。
+- 文档形状一条（`crates/lumen-api/tests/openapi.rs`）：`openapi_documents_prompt_versions`
+  （`versions` 在 200 的 `required` 里且 `items.$ref` 指向 `PromptVersion`；
+  `PromptVersion` 九字段全必填、两个时间字段可为 `null`；`RecoveryAttempt.promptIndex` 必填）。
+- 冒烟四条（`scripts/smoke.sh` 的 0.106.0 段）：真造「改一版 → 落一次恢复」的交错时间轴
+  （第一版一次 `better` → 改 → 第二版一次 `worse` → 改 → 当前版两次 `same`）→
+  `versions` 长度 3 且索引 `0/1/2`、`items` 4 条的 `promptIndex` 是 `2:2:1:0`、
+  `versions[0]` 的九个键与「1 次 1 好」对它、当前版两轮没变好而第 1 版赢过 → `advice`
+  指回第 1 版。

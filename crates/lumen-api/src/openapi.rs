@@ -1597,17 +1597,22 @@ fn schedule_prompt_schema() -> Value {
     })
 }
 
-/// 一次恢复后的第一轮（对外 schema 名 `RecoveryAttempt`，0.105.0）。
+/// 一次恢复后的第一轮（对外 schema 名 `RecoveryAttempt`，0.105.0；0.106.0 加 `promptIndex`）。
 ///
 /// 只挑「判断这次改动有没有用」需要的最小集：结论、基线与基线里多少轮 ok、停因与
 /// 步数。完整一轮（消息 id、报错原文）在 `/runs` 的 `ScheduleRun` 里。`verdict`
 /// 写成 `string` 而不是 `enum`：和 `ScheduleRun.verdict` 同一个理由——历史是只读
 /// 证据，遇到不认识的标签原样带出来比整次查询失败有用。
+///
+/// `promptIndex` 是 0.106.0 的**新增**，而且进 `required`：它是这次恢复「用的哪一版
+/// 提示词」的唯一凭据，缺了它前端就只能靠猜时间先后。可空是为了兼容退化路径
+/// （历史读不出来），正常响应一定带值。
 fn recovery_attempt_schema() -> Value {
     json!({
         "type": "object",
         "required": [
-            "ranAt", "verdict", "baselineRuns", "baselineOk", "stopReason", "steps", "outcome"
+            "ranAt", "verdict", "baselineRuns", "baselineOk", "stopReason", "steps", "outcome",
+            "promptIndex"
         ],
         "properties": {
             "ranAt": { "type": "string", "description": "这一轮跑的时刻（RFC3339 毫秒）；排序键" },
@@ -1638,7 +1643,62 @@ fn recovery_attempt_schema() -> Value {
                 "type": "string",
                 "enum": ["ok", "empty", "failed"],
                 "description": "这一轮的结局。empty 与 failed 分开：前者说「提示词该改了」，后者说「它报错了」"
+            },
+            "promptIndex": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "description": "这一轮用的是哪一版提示词（0 = 历史里最早那一版，最后一版 = 当前 prompt）。\
+                    与 versions[].index 同一套编号；null 只出现在历史读不出来的退化路径上"
             }
+        }
+    })
+}
+
+/// 某一版提示词的战绩（对外 schema 名 `PromptVersion`，0.106.0）。
+///
+/// 一版的任期由 `since` / `replacedAt` 夹出来：最早那版没有 `since`（历史只记「被替换」
+/// 的时刻），当前那版没有 `replacedAt`（还没被换掉）。两个键**恒在**、值可为 null：
+/// 「边界外」要说出来，而不是把字段删掉让前端追问「这个字段是没写还是不存在」。
+///
+/// 四个计数是**全量**恢复尝试按版本归堆的结果，不随 `/attempts?limit=` 变——这是它
+/// 与 `items` 的区别：`items` 是这一页看见的时间线，`versions` 是这一版到底赢过几次。
+fn prompt_version_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": [
+            "index", "preview", "prompt", "since", "replacedAt",
+            "attempts", "better", "same", "worse"
+        ],
+        "properties": {
+            "index": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "版本号，从 0 起、由旧到新；最后一版就是当前 prompt"
+            },
+            "preview": {
+                "type": "string",
+                "description": "首行压平空白后按字符截到 60（多出的补 …）；整段空白给「（空）」。只用来认版本，不保证唯一"
+            },
+            "prompt": {
+                "type": "string",
+                "description": "原样文案（不 trim、不重排：回退要能逐字退回）"
+            },
+            "since": {
+                "type": ["string", "null"],
+                "description": "这一版什么时候开始生效（RFC3339 毫秒）；最早那一版是 null（不知道它之前发生过什么）"
+            },
+            "replacedAt": {
+                "type": ["string", "null"],
+                "description": "这一版什么时候被换掉；当前那一版是 null（还没被换掉）"
+            },
+            "attempts": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "这一版任期内发生过多少次恢复尝试（全量，不受 limit 影响）"
+            },
+            "better": { "type": "integer", "minimum": 0, "description": "其中 verdict=better 的次数" },
+            "same": { "type": "integer", "minimum": 0, "description": "其中 verdict=same（及任何非 better/worse 标签）的次数" },
+            "worse": { "type": "integer", "minimum": 0, "description": "其中 verdict=worse 的次数" }
         }
     })
 }
@@ -1672,7 +1732,9 @@ fn recovery_trend_schema() -> Value {
             "advice": {
                 "type": "string",
                 "description": "此刻的建议。空串 = 「没有值得打断用户的话」，不是「数据缺失」：0 条或 1 条时恒为空串；\
-                    最新两条都 worse → 建议先回退上一版提示词；最新一条 better → 空串；其余 → 建议先看停因、别再改提示词"
+                    最新两条都 worse → 建议先回退上一版提示词；最新一条 better → 空串；其余 → 建议先看停因、别再改提示词。\
+                    0.106.0 追加：落到「其余」时，若当前那版 2 次以上都没变好（better=0）而 versions 里某一版曾经变好过 → \
+                    改成「回到第 N 版再换个角度」（N 从 1 起）。只改文案，三个计数口径不变"
             }
         }
     })
@@ -2464,30 +2526,41 @@ pub fn document() -> Value {
                     "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
                     "description": "最多读多少条恢复尝试，缺省 10。显式值必须是 1–50 的整数，\
                         0 / 51 / -1 / abc / 小数 / 空串 → 400，消息固定为「limit 必须是 1–50 的整数」；\
-                        越界不 clamp。它只决定 items 看到几条，不改变趋势判读（trend 固定看最近 20 条）"
+                        越界不 clamp。它只决定 items 看到几条；trend 固定看最近 20 条，\
+                        versions 恒为全量（版本数由提示词历史决定，战绩也是全量统计）"
                 }));
                 op["responses"]["200"] = json!({
-                    "description": "{ items: [RecoveryAttempt…], trend: RecoveryTrend }（0.105.0）。\
+                    "description": "{ items: [RecoveryAttempt…], trend: RecoveryTrend, versions: [PromptVersion…] }\
+                        （0.106.0 起多 versions；items/trend 的字段名与含义未变，items[] 多 promptIndex）。\
                         items 只含 `verdict IS NOT NULL` 的行——那正是每一次「恢复后的第一轮」，\
-                        按 ranAt 降序、id 兜底（最新在前），`limit` 缺省 10、上限 50。\
+                        按 ranAt 降序、id 兜底（最新在前），`limit` 缺省 10、上限 50；\
+                        每条的 promptIndex 说明它跑的时候用的是哪一版提示词。\
                         trend 与 items **同源**（同一张表、同一条过滤），内部固定读最近 20 条：\
                         attempts 是窗口内条数，improving / regressing / stuck 是窗口内各结局的**累计数**（不是连续数），\
                         latest 是最新那一条（没有恢复尝试时是 null），advice 是「此刻该不该再改提示词」的一句话\
                         （0 条或 1 条时为空串；最新两条都 worse → 建议回退上一版；最新一条 better → 空串；\
-                        其余 → 建议先看停因、别再改提示词）。因为 trend.latest 与 items[0] 都是「最新一条」，\
-                        两者恒等——limit 传 1 也够拿到完整判读",
+                        其余 → 建议先看停因、别再改提示词；当前那版 2 次以上都没变好但某版曾经变好过 → 建议回到第 N 版）。\
+                        因为 trend.latest 与 items[0] 都是「最新一条」，两者恒等——limit 传 1 也够拿到完整判读。\
+                        versions 由旧到新、最后一版即当前 prompt，**不受 limit 影响**（版本数最多 21：20 行历史 + 当前），\
+                        每版的 attempts/better/same/worse 是**全量**统计——不随翻页变，这是它与 items 的口径区别",
                     "content": {
                         "application/json": {
                             "schema": {
                                 "type": "object",
-                                "required": ["items", "trend"],
+                                "required": ["items", "trend", "versions"],
                                 "properties": {
                                     "items": {
                                         "type": "array",
                                         "maxItems": 50,
                                         "items": { "$ref": "#/components/schemas/RecoveryAttempt" }
                                     },
-                                    "trend": { "$ref": "#/components/schemas/RecoveryTrend" }
+                                    "trend": { "$ref": "#/components/schemas/RecoveryTrend" },
+                                    "versions": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "maxItems": 21,
+                                        "items": { "$ref": "#/components/schemas/PromptVersion" }
+                                    }
                                 }
                             }
                         }
@@ -3259,6 +3332,7 @@ pub fn document() -> Value {
                 "ScheduleRun": schedule_run_schema(),
                 "SchedulePrompt": schedule_prompt_schema(),
                 "RecoveryAttempt": recovery_attempt_schema(),
+                "PromptVersion": prompt_version_schema(),
                 "RecoveryTrend": recovery_trend_schema(),
                 "AgentPreset": agent_preset_schema(),
                 "SkillSummary": skill_summary_schema(),

@@ -955,3 +955,95 @@ async fn openapi_documents_recovery_attempts() {
         "SchedulePrompt 要登记成组件（previousPrompts 的条目形状）"
     );
 }
+
+/// 0.106.0：`versions[]` 与 `items[].promptIndex` 都要进文档。
+///
+/// 三处容易漏：`versions` 没进 `required`（客户端会以为它是可选扩展）、
+/// `promptIndex` 没进 `RecoveryAttempt.required`（值可空不等于键可缺）、
+/// `PromptVersion.since/replacedAt` 写成必填字符串（最早一版没有 since，当前那版
+/// 没有 replacedAt——必须声明成可空，但键恒在）。
+#[tokio::test]
+async fn openapi_documents_prompt_versions() {
+    let document = fetch_document().await;
+    let paths = paths(&document);
+
+    let attempts = &paths["/api/session-schedules/{id}/attempts"]["get"];
+    let schema = &attempts["responses"]["200"]["content"]["application/json"]["schema"];
+    let properties = schema["properties"]
+        .as_object()
+        .expect("200 响应要声明 properties");
+    assert!(properties.contains_key("items"), "200 要给出 items");
+    assert!(properties.contains_key("trend"), "200 要给出 trend");
+    let versions = properties.get("versions").expect("200 要给出 versions");
+    assert_eq!(versions["type"], "array");
+    assert_eq!(
+        versions["items"]["$ref"], "#/components/schemas/PromptVersion",
+        "versions 的条目形状要有名字可引用"
+    );
+    let required = schema["required"].as_array().expect("200 的 required");
+    for key in ["items", "trend", "versions"] {
+        assert!(
+            required.iter().any(|entry| entry == key),
+            "200.required 缺 {key}"
+        );
+    }
+
+    let attempt = &document["components"]["schemas"]["RecoveryAttempt"];
+    let attempt_properties = attempt["properties"]
+        .as_object()
+        .expect("RecoveryAttempt 要有 properties");
+    assert!(
+        attempt_properties.contains_key("promptIndex"),
+        "RecoveryAttempt 缺 promptIndex"
+    );
+    assert_eq!(
+        attempt_properties["promptIndex"]["type"],
+        serde_json::json!(["integer", "null"]),
+        "promptIndex 可空（退化路径），但类型要写清"
+    );
+    let attempt_required = attempt["required"]
+        .as_array()
+        .expect("RecoveryAttempt.required");
+    assert!(
+        attempt_required.iter().any(|entry| entry == "promptIndex"),
+        "promptIndex 必填：值可空不等于键可缺"
+    );
+
+    let version = &document["components"]["schemas"]["PromptVersion"];
+    let version_properties = version["properties"]
+        .as_object()
+        .expect("PromptVersion 要有 properties");
+    let version_required = version["required"]
+        .as_array()
+        .expect("PromptVersion.required");
+    for key in [
+        "index",
+        "preview",
+        "prompt",
+        "since",
+        "replacedAt",
+        "attempts",
+        "better",
+        "same",
+        "worse",
+    ] {
+        assert!(
+            version_properties.contains_key(key),
+            "PromptVersion 缺字段 {key}"
+        );
+        assert!(
+            version_required.iter().any(|entry| entry == key),
+            "PromptVersion.required 缺 {key}（since/replacedAt 可空但键恒在）"
+        );
+    }
+    assert_eq!(
+        version_properties["since"]["type"],
+        serde_json::json!(["string", "null"]),
+        "最早那一版没有 since"
+    );
+    assert_eq!(
+        version_properties["replacedAt"]["type"],
+        serde_json::json!(["string", "null"]),
+        "当前那一版没有 replacedAt"
+    );
+}
