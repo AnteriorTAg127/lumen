@@ -986,3 +986,174 @@ flex 收缩是收不住的）；「恢复运行」给 `min-height: 44px; min-wid
   + `enabled=0` + 原因，验 headline 含「5 轮」、`runs` 长度 5、建议 ≥2 条；草稿末尾含
   「收敛条件」且 `alreadyHasClause=false`；`PATCH prompt` 写回后再取 `alreadyHasClause=true`
   且正文不再变长；另一条没被暂停的任务回 200 且 headline 是「这个任务没有被自动暂停」。
+
+## 恢复后第一轮的对比（0.104.0）
+
+「恢复」按钮在此之前只做两件事：把 `enabled` 打回 1、清掉 `paused_reason`。用户点了恢复、
+改了提示词，然后呢？他能看到的只有「任务又跑起来了」，看不到**这次改动到底有没有用**——
+而改提示词的唯一目的就是让它重新产出。0.104.0 把这件事交给调度器判一次，并且落库。
+
+### 三个取值，规则写死在调度器里
+
+恢复的那一刻记进 `session_schedules.recovered_at`（`resume_session_schedule` 写 `now`）。
+之后的第一轮，`run_one` 在**写历史之前**读一遍该任务最近 20 条历史，只留 `ran_at` 早于
+`recovered_at` 的、取最新 5 条当基线，然后：
+
+| 这一轮 | 基线里有 `ok` | verdict |
+| --- | --- | --- |
+| `ok` | 无所谓 | `better` |
+| `empty` / `failed` | 0 条 | `same` |
+| `empty` / `failed` | ≥1 条 | `worse` |
+
+**`ok` 一律算 `better`，不看基线。** 恢复一个任务是因为它停了；改完提示词之后终于有了产出，
+这就是「变好」的全部含义。反过来，把一次成功判成 `same`（因为基线里也有 `ok`）会直接骗人：
+用户会以为自己的修改白做了。`same` 与 `worse` 的分界才是基线真正要回答的问题——「之前就
+产不出，现在还是产不出」说明改偏了；**「之前能产，改了之后不能了」才是最要紧的一条**，
+它把矛头直接指向这次改动。
+
+判定写成纯函数 `judge_verdict(outcome, baseline_ok)`：三条分支与真实回合无关，只与「这一轮
+的结局」和「基线里几条 `ok`」有关，所以能用单测钉住，不必为三种基线各造几轮真实对话。
+
+### 为什么必须在写历史之前算
+
+这一轮自己的行一旦落库，就会被算进基线：「比恢复之前」变成「比自己」。所以顺序是
+
+1. 跑完回合，得出 `outcome`；
+2. `recovery_verdict` 读历史、算基线、出结论（**库里还没有这一轮**）；
+3. 写历史行，带上 `verdict` / `baseline_runs` / `baseline_ok`；
+4. 写任务行上的聚合（`last_*` / `runs` / `next_run_at`）。
+
+第 3、4 步是两张表：`session_schedule_runs` 一行一轮，`session_schedules` 一行一任务。历史
+的入口是 `record_session_schedule_run`（唯一带 `verdict` 的地方），聚合仍走
+`record_session_schedule_result` / `mark_session_schedule_run`。结论只写历史，不在任务行上
+再存一份——同一个判断有两个来源，早晚会不一致。
+
+### 开关只用一次
+
+store 侧在**同一个事务**里插历史行、并把 `recovered_at` 清回 `NULL`。所以：
+
+- 「恢复后第一轮」只可能被标一次，第二轮起 `recovered_at` 已经是 `NULL`，三列都为 `NULL`；
+- 「没比过」（`NULL`）与「比出来是 `same`」分得开。后者是结论，前者是没结论，把两者混成
+  一个值，页面上就再也说不清「它到底比没比」。
+
+**失败轮也照样标。** `worse` / `same` 对 `failed` 一样成立：恢复后第一轮就失败，正是用户
+最需要立刻看见的情形。为此这一轮的历史走的是同一个 `record_session_schedule_run`（老的
+`record_schedule_run` 没有 `verdict` 的位置），失败原因也一并带进 `error` 列。
+
+### 读不到基线怎么办
+
+`list_schedule_runs` 报错时 `verdict = NULL` 并 `warn!`，**整轮不失败**。对比是附加值，
+不是这一轮的结论：读不到基线只能说「这次比不了」，不能让一轮已经跑完的回合跟着报错——那会
+让用户在页面上看到「模型挂了」，而真相只是一次读库抖动。下一条恢复会重新打开这个开关。
+
+### 测试
+
+- 单测（`crates/lumen-agent/src/scheduler.rs` 的 `judge_verdict`）：`ok` → `better` 不看基线、
+  `baseline_ok == 0` → `same`、`baseline_ok > 0` → `worse`；
+- 行为测试（`crates/lumen-agent/tests/scheduler.rs`）四条：基线 5 条 `empty` + 恢复后真产出
+  → `better`（并验 `recovered_at` 被清空）；假端点续空 + 基线全 `empty` → `same`；基线里 1 条
+  `ok` + 恢复后 `failed` → `worse`；没有 `recovered_at` 的寻常一轮 → 三列全 `null`；
+- 冒烟（`scripts/smoke.sh` 的 0.104.0 段）：`/runs` 读得到三列、`POST …/resume` 留下
+  `recoveredAt`、恢复后第一轮 `verdict=better` 且 `baseline=1/0` 同一条行、再跑一轮三列全
+  `null`。
+
+## 恢复后的对比（0.104.0）
+
+「改完提示词、点了恢复，到底有没有变好？」——这一版之前，这个问题答不出来。不是数据不
+够：历史里有每轮的 `outcome` / `steps` / `stopReason`，任务行上有 `pausedReason`。缺的是
+**分界点**：库里没有「恢复」这个时刻，所以分不清哪几轮是改动之前的、哪一轮是改动之后的，
+一整条曲线混在一起，用户只能凭感觉。
+
+迁移 v24 加四列（都可空、都不回填）：
+
+```sql
+ALTER TABLE session_schedules ADD COLUMN recovered_at TEXT;
+ALTER TABLE session_schedule_runs ADD COLUMN verdict TEXT;
+ALTER TABLE session_schedule_runs ADD COLUMN baseline_runs INTEGER;
+ALTER TABLE session_schedule_runs ADD COLUMN baseline_ok INTEGER;
+```
+
+### 开关：`recoveredAt`
+
+`POST …/resume` 把 `recoveredAt` 写成 now，恢复后的**第一轮运行被记下来时**清回 `null`。
+所以它是开关，不是审计字段——`null` 或非 `null` 只回答一件事：「下一轮要不要对比」。
+
+它和 `nextRunAt` 的分工必须分清，否则很容易做成「一恢复就重置节奏」：
+
+| 字段 | 回答的问题 | 恢复时 |
+| --- | --- | --- |
+| `nextRunAt` | 下次什么时候跑 | **不动**（恢复不是重置周期） |
+| `recoveredAt` | 改动发生在什么时候 | 写成 now |
+
+清空和历史写入在**同一个 `Immediate` 事务**里。为什么要这么较真：拆成两次写，中间崩一次
+就会让同一个恢复时刻标出两条「恢复后第一次」，第二次的基线里还含着第一次——对比错位比
+没有对比更糟。失败路径（`mark_session_schedule_run`）同样清，因为它走的是「这一轮没产
+出」的收尾；不清的话，一次失败之后的第一次成功会被误标成「恢复后第一轮」。
+
+### 结论：`verdict` + 它的基线
+
+对比只做一次，尺子是 **`ok` 占比**：基线是 `baselineOk / baselineRuns`，这一轮是 `1/1`
+（`ok`）或 `0/1`（`empty` / `failed`），交叉相乘比较，不引入浮点：
+
+```text
+this_ok × baseline_runs  >  baseline_ok  →  better
+this_ok × baseline_runs ==  baseline_ok  →  same
+this_ok × baseline_runs  <  baseline_ok  →  worse
+```
+
+基线是**插入这一轮之前**数出来的（`COUNT(*)` 与 `COUNT(outcome = 'ok')`）。顺序不能反：
+先插入再数，这一轮就成了自己基线的一部分，`same` 会永远成立。
+
+`baseline_runs` 为 0（恢复前一轮都没跑过）按 1 算：`ok` → `better`（从无到有），否则
+`same`。`empty` 与 `failed` 在这一把尺子上同权——「变好」问的是产不产出，不是报没报错，
+这和「连续空产出」体检的口径一致。于是「改完之后不再报错但依然没产出」是 `same`。
+
+为什么 `baselineRuns` / `baselineOk` 要跟着存下来而不是回算：`better` 单独出现没法复核。
+三轮回两轮 `ok` 和三轮回零轮，同一个 `better` 的分量完全不同；用户看到「变好了」之后想
+知道「凭的是什么」，答案必须就在同一行里。
+
+### 两条边界
+
+1. **`verdict` 只在「有 `recoveredAt` 的那一轮」写**，之后所有轮次都是 `null`——**不做
+   长期对比**。长期对比得在某处记住基线，还会让「值不值得跑」随历史漂移；这里只回答一次
+   「改动生效后的第一轮，比改动之前好还是差」。前端读法因此很简单：`GET …/runs` 里
+   **最新一条带 `verdict` 的历史**就是那次对比，不用自己找分界点。
+2. **恢复后第一轮就是 `failed`，`verdict` 照样写**（`worse` 或 `same`）。缺了它，用户会
+   把「没有对比」读成「没改好也没改坏」——而那一刻恰好最需要一句结论。
+
+`null` 与 `same` 是两件事，前端不能合并：`null` = 「不在对比范围内」（旧行、任务没恢复
+过、或者对比已经用掉了），`same` = 「比过了，平手」。
+
+### 写侧与读侧的形状
+
+- 写侧只有一个映射：`RunVerdict::as_str()` → `better` / `same` / `worse`。库列**没有
+  CHECK**，和 `stop_reason` 同一个理由：它是结论标签而不是状态机，将来多一个取值不该要
+  一次迁移；
+- 读侧 `SessionScheduleRun.verdict` 是 `Option<String>`，**不收成枚举**：历史是只读证据，
+  遇到不认识的标签原样带出来，比让整次历史查询失败有用。
+
+写入口有一个历史包袱：`record_schedule_run(NewScheduleRun)` 是 0.99.0 的形状，而
+`crates/lumen-agent/src/scheduler.rs` 用**结构体字面量**构造它——给它加字段就得同时改
+agent。所以这一版加的是**另一个方法** `record_session_schedule_run(…, verdict, baseline_runs,
+baseline_ok)`；`record_schedule_run` 原地转调它（三列传 `None` / 0 / 0），签名不变、agent
+不用动。调度器不传 `verdict` 也不影响语义：有 `recoveredAt` 的那一轮，store 自己按上面的
+尺子算出来——手动触发、CLI、调度器走的都是同一条路。
+
+### 测试与冒烟
+
+- 存储层六条（`crates/lumen-store/tests/schedules_store.rs`）：
+  `resume_stamps_recovered_at`（恢复写时刻、不动 `nextRunAt`）、
+  `record_clears_recovered_at`（第一轮带 verdict，第二轮三列全 null）、
+  `mark_run_also_clears_recovered_at`（失败路径也清，之后成功不再被标）、
+  `verdict_round_trips`（三个字面量原样往返）、
+  `old_runs_have_null_verdict`（旧行 / 无对比行三列 null，且序列化里是显式 null）、
+  `verdict_persists_baseline`（基线 3/2 + 恢复后第一轮 failed → `worse`，基线一并落库）；
+- 接口两条（`crates/lumen-api/tests/session_schedules.rs`）：
+  `runs_expose_verdict_fields`（三列到得了客户端、基线轮的为 null）、
+  `schedule_exposes_recovered_at`（详情与列表都带，恢复后是那个时刻）；
+- 文档形状两条（`crates/lumen-api/tests/openapi.rs`，扩充原有断言）：
+  `ScheduleRun` 三列「可空但键恒在」、`Schedule.recoveredAt` 同形状且 resume 的说明里提到它；
+- 冒烟三条（`scripts/smoke.sh` 的 0.104.0 段）：写库种一条 `verdict=better` /
+  `baseline_runs=5` / `baseline_ok=0` 的历史 → `GET …/runs` 三项都读得到；`POST …/resume`
+  → `recoveredAt` 非空；拨 `next_run_at` 到过去让真 tick 跑一轮 → `recoveredAt` 回到
+  `null` 且最新历史 `verdict=better`、`baselineRuns=1`、`baselineOk=0`（基线只算插入前的行）。

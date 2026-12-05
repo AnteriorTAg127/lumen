@@ -494,6 +494,7 @@ mod tests {
             last_message_id: None,
             last_summary: None,
             paused_reason: None,
+            recovered_at: None,
             runs: 0,
             created_at: "2026-12-04T01:00:00.000Z".into(),
             updated_at: "2026-12-04T01:00:00.000Z".into(),
@@ -553,6 +554,9 @@ mod tests {
             error: error.map(str::to_owned),
             steps,
             stop_reason: stop_reason.map(str::to_owned),
+            verdict: None,
+            baseline_runs: None,
+            baseline_ok: None,
         }
     }
 

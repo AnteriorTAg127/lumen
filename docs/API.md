@@ -4314,8 +4314,8 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 | `PATCH /api/session-schedules/{id}` | 局部更新（只传要改的字段） | `{name?, prompt?, everySecs?, enabled?}` | `Schedule` | 400 `bad_request`；404 `not_found` |
 | `DELETE /api/session-schedules/{id}` | 删除 | — | **204**（无响应体） | 404 `not_found` |
 | `POST /api/session-schedules/{id}/run` | **只置到期**，不同步执行 | — | `{due: true, schedule}` | 400 `bad_request`：任务已禁用；404 `not_found` |
-| `POST /api/session-schedules/{id}/resume` | 恢复被**自动暂停**的任务（0.102.0）：`enabled = true` + 清空 `pausedReason`，**不动** `nextRunAt` | — | `Schedule`（更新后） | 404 `not_found` |
-| `GET /api/session-schedules/{id}/runs` | 最近 N 轮运行历史（0.99.0） | `?limit=1..200`（缺省 20） | `{count, items: ScheduleRun[]}` | 400 `bad_request`：`limit` 不是 1–200 的整数（`limit 必须是 1–200 的整数`）；404 `not_found` |
+| `POST /api/session-schedules/{id}/resume` | 恢复被**自动暂停**的任务（0.102.0）：`enabled = true` + 清空 `pausedReason`，**不动** `nextRunAt`；0.104.0 起同时写下 `recoveredAt = now`（「恢复的时刻」，见「恢复后的对比」） | — | `Schedule`（更新后） | 404 `not_found` |
+| `GET /api/session-schedules/{id}/runs` | 最近 N 轮运行历史（0.99.0）；0.104.0 起每项还带 `verdict` / `baselineRuns` / `baselineOk`（恢复后第一次对比的结论与它的基线） | `?limit=1..200`（缺省 20） | `{count, items: ScheduleRun[]}` | 400 `bad_request`：`limit` 不是 1–200 的整数（`limit 必须是 1–200 的整数`）；404 `not_found` |
 | `GET /api/session-schedules/{id}/rescue` | **抢救建议**（0.103.0）：为什么被暂停、下一步改什么、草稿提示词。**只读**，不改任务、不恢复 | — | `{schedule, pausedReason, runs, diagnosis, suggestions, draftPrompt, alreadyHasClause}` | 404 `not_found`（未知 id） |
 
 `Schedule`（`SchedulePatch` 是同一形状去掉 `id` / `sessionId` / 时间戳，全部可选）：
@@ -4329,6 +4329,7 @@ cron：cron 要额外解释时区、`*/N` 与「错过的那几轮补不补」�
 | `everySecs` | 整数 | POST 是 | — | **60..=2592000**（1 分钟 .. 30 天），越界 400 `everySecs 必须在 60 到 2592000 之间（秒）`，不裁剪 |
 | `enabled` | boolean | 否 | `true` | 禁用中的任务不会被领走，也不能手动置到期。手工 PATCH `enabled`（true 或 false）会清空 `pausedReason`——「我主动关的」与「系统替我关的」必须能区分 |
 | `pausedReason` | string \| null | — | null | 自动暂停的原因（0.102.0），例如 `连续 5 轮没有产出`；**只用于展示**，不参与调度判定。只由调度器经 `pause_session_schedule` 写入，手工 PATCH / `resume` 后是 `null` |
+| `recoveredAt` | string \| null | — | null | 「恢复的时刻」（0.104.0）。`POST …/resume` 写 now，恢复后的**第一轮运行被记下来之后**清回 `null`。它不是审计字段而是开关：非 `null` = 「下一轮要做对比」。**不影响 `nextRunAt`**——恢复不是重置周期 |
 | `nextRunAt` | string | — | `now + everySecs` | RFC3339 毫秒；只在「改 `everySecs`」或「`enabled` false→true」时从 now 重算 |
 | `lastRunAt` | string \| null | — | null | 最近一次**真正执行**的时刻 |
 | `lastError` | string \| null | — | null | 最近一轮的失败摘要；成功一轮清回 null |
@@ -4422,6 +4423,7 @@ UPDATE session_schedules SET enabled = 1, paused_reason = NULL, updated_at = ?2 
   "lastSummary": "昨天的构建结论：3 个队列全绿",
   "runs": 42,
   "pausedReason": null,
+  "recoveredAt": null,
   "createdAt": "2026-12-01T01:00:00.000Z",
   "updatedAt": "2026-12-05T01:00:00.000Z"
 }
@@ -4500,6 +4502,9 @@ DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN
 | `error` | string \| null | 这一轮的报错摘要；`ok` / `empty` 是 null |
 | `steps` | number | 这一轮执行了多少步（0.100.0）。旧库升级来的行是 `0`，表示没记录 |
 | `stopReason` | string \| null | 这一轮为什么停下（0.100.0）；旧行 / 老调用方是 `null` |
+| `verdict` | string \| null | 恢复后第一轮的对比结论（0.104.0）：`better` \| `same` \| `worse`。**只在「有 `recoveredAt` 的那一轮」有值**，其余轮次（含所有旧行）是 `null`；不做长期对比 |
+| `baselineRuns` | number \| null | 这一轮拿来对比的基线：恢复**之前**该任务跑过多少轮（0.104.0）。没有对比时 `null`。不含这一轮自己 |
+| `baselineOk` | number \| null | 基线里有多少轮 `ok`（0.104.0）。与 `verdict` 一起存，「better」才可复核 |
 
 `stopReason` 的取值（由调度器写，库列不校验）：
 
@@ -4529,7 +4534,10 @@ DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN
       "messageId": null,
       "error": "provider 502：upstream timeout",
       "steps": 1,
-      "stopReason": "error"
+      "stopReason": "error",
+      "verdict": "worse",
+      "baselineRuns": 3,
+      "baselineOk": 2
     },
     {
       "id": "srun_1a2b3c4d5e6f708192a3b4c5d6e7f809",
@@ -4539,7 +4547,10 @@ DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN
       "messageId": null,
       "error": null,
       "steps": 3,
-      "stopReason": "tools"
+      "stopReason": "tools",
+      "verdict": null,
+      "baselineRuns": null,
+      "baselineOk": null
     },
     {
       "id": "srun_00112233445566778899aabbccddeeff",
@@ -4549,7 +4560,10 @@ DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN
       "messageId": "msg_0123456789abcdef0123456789abcdef",
       "error": null,
       "steps": 4,
-      "stopReason": "text"
+      "stopReason": "text",
+      "verdict": null,
+      "baselineRuns": null,
+      "baselineOk": null
     }
   ]
 }
@@ -4561,6 +4575,100 @@ DELETE FROM session_schedule_runs WHERE schedule_id = ?1 AND id NOT IN
 成功轮更新），所以「这一轮到底产出了什么」可以从历史里直接点进去。
 
 命令行同一份数据：`lumen schedule runs <id> [--limit N] [--json]`（`--limit` 缺省 10、1–200，越界退 2；id 不存在退 1 并打 `定时任务 <id> 不存在`；`--json` 的 `items` 字段与上表逐个同名，`null` 的三个键原样保留）。
+
+## 恢复后的对比（0.104.0）
+
+到 0.103.0 为止，库里知道「下次什么时候跑」「这一轮为什么停」「最近 5 轮什么结局」，但拼
+不出用户真正会问的那句话：
+
+> 我改了提示词、点了恢复——到底有没有变好？
+
+缺的不是数据，是**分界点**：历史里分不清哪一轮是改动之前的、哪一轮是改动之后的，所有轮次
+混成一条曲线，只能凭感觉。迁移 v24 加四列：
+
+```sql
+ALTER TABLE session_schedules ADD COLUMN recovered_at TEXT;
+ALTER TABLE session_schedule_runs ADD COLUMN verdict TEXT;
+ALTER TABLE session_schedule_runs ADD COLUMN baseline_runs INTEGER;
+ALTER TABLE session_schedule_runs ADD COLUMN baseline_ok INTEGER;
+```
+
+四列都**可空、都不回填**：没有对比就是「没比过」（`NULL`），不是「比平了」（`same`）。
+
+### 恢复的时刻是个开关
+
+`SessionSchedule.recovered_at`（`recoveredAt`）由 `POST …/resume` 写成 `now`，然后在
+**恢复后的第一轮被记下来时**清回 `NULL`。所以：
+
+- 非 `null` ⇒ 「下一轮才是对比的对象」。这正是「改完提示词恢复之后」能回答的前提；
+- `resume` **照旧不动 `nextRunAt`**。两个字段分工不同：`nextRunAt` 说「下次什么时候跑」，
+  `recoveredAt` 说「改动发生在什么时候」。恢复不是重置周期，这条规则没有被这一版改动。
+
+清空和写历史在**同一个 `Immediate` 事务**里（`record_session_schedule_run`）。分成两次写，
+中间崩一次就会让同一个恢复时刻标出两条「恢复后第一次」——一次对比错位比没有对比更糟。
+
+失败路径同样要清：`mark_session_schedule_run`（以及它转调的
+`record_session_schedule_result`）在写聚合列的同一个 `UPDATE` 里清掉 `recovered_at`。
+不清的话，一次失败之后，「下一次成功」会被当成恢复后第一轮——用户看到的是一个记错时间的
+对比。
+
+### 结论怎么算
+
+对比只做一次，尺子是 **`ok` 占比**：基线是 `baselineOk / baselineRuns`，这一轮是 `1/1`
+（`ok`）或 `0/1`（`empty` / `failed`）。交叉相乘比较，不引入浮点：
+
+```text
+this_ok × baseline_runs  >  baseline_ok  →  better
+this_ok × baseline_runs ==  baseline_ok  →  same
+this_ok × baseline_runs  <  baseline_ok  →  worse
+```
+
+`baseline_runs` 为 0（恢复前一轮都没跑过）按 1 算：`ok` → `better`（从无到有），否则
+`same`（本来就没产出过，谈不上变差）。
+
+写侧（`RunVerdict::as_str`）只有三个字面量 `better` / `same` / `worse`；库列**没有 CHECK**
+——和 `stop_reason` 同一个理由：它是结论标签，不是状态机。读侧（`ScheduleRun.verdict`）也
+**不收成枚举**：历史是只读证据，遇到不认识的标签应当原样带出来，而不是让整次查询失败。
+
+### 两条边界（写死在实现与测试里）
+
+1. **`verdict` 只在「有 `recovered_at` 的那一轮」写**，之后所有轮次都是 `NULL`——**不做
+   长期对比**。长期对比需要在某处记住基线，还会让「值不值得跑」随历史漂移；这里只回答一次
+   「改动生效后的第一轮，比改动之前好还是差」。
+2. **恢复后第一轮就是 `failed`，`verdict` 照样写**（`worse` 或 `same`）。缺了它，用户会
+   把「没有对比」读成「没改好也没改坏」——那恰好是最需要结论的时刻。
+
+`empty` 与 `failed` 在这一把尺子上同权（都不是产出），与「连续空产出」体检的口径一致：
+「变好了没有」问的是产不产出，不是报没报错。所以「改完之后不再报错但依然没产出」是
+`same`，不是 `better`。
+
+### 一次真实对比
+
+恢复前跑了 3 轮（2 轮 `ok`），改完提示词、`POST …/resume`，第一轮 `failed`：
+
+```json
+{
+  "id": "srun_5e6f708192a3b4c5d6e7f8091a2b3c4d",
+  "scheduleId": "sched_0123456789abcdef0123456789abcdef",
+  "ranAt": "2026-12-05T03:10:00.000Z",
+  "outcome": "failed",
+  "messageId": null,
+  "error": "provider 502：upstream timeout",
+  "steps": 1,
+  "stopReason": "error",
+  "verdict": "worse",
+  "baselineRuns": 3,
+  "baselineOk": 2
+}
+```
+
+客户端的读法：`GET …/runs` 里**最近一条带 `verdict` 的历史**就是「改动生效后的那一轮」，
+不需要自己去找分界点；同一响应里的任务行 `recoveredAt` 已经是 `null`（开关用掉了）。
+`baselineRuns` / `baselineOk` 一起返回，是因为「better」单独出现没法复核：三轮回两轮 `ok`
+与三轮回零轮，同一个 `better` 的分量完全不同。
+
+命令行同一份数据：`lumen schedule runs <id> --json` 的 `items` 与上表逐个同名，
+`verdict` / `baselineRuns` / `baselineOk` 的 `null` 原样保留。
 
 ## 抢救建议（0.103.0）
 
