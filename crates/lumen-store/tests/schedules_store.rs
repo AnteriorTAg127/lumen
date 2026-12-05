@@ -12,8 +12,8 @@ use lumen_core::models::Session;
 use lumen_core::time;
 use lumen_core::Error;
 use lumen_store::{
-    NewScheduleRun, NewSessionSchedule, ScheduleRunOutcome, SessionSchedulePatch, Store,
-    EMPTY_STREAK_WINDOW, SCHEDULE_RUNS_PER_TASK,
+    NewScheduleRun, NewSessionSchedule, RunVerdict, ScheduleRunOutcome, SessionSchedulePatch,
+    Store, EMPTY_STREAK_WINDOW, SCHEDULE_RUNS_PER_TASK,
 };
 
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
@@ -1669,4 +1669,416 @@ async fn consecutive_is_zero_without_history() {
         0,
         "只数自己的运行历史"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 0.104.0（迁移 v24）：改完提示词恢复之后，到底有没有变好
+// ---------------------------------------------------------------------------
+//
+// 四列一起回答一句话：「恢复」是个时刻，恢复后的第一轮和恢复之前的基线比一次，
+// 之后就再也不比。所以这里既验「时刻被记下来、被用掉一次」（recovered_at），
+// 也验「对比的结论和它的基线一起落库」（verdict / baseline_runs / baseline_ok）。
+
+/// 恢复要留下**时刻**：`recovered_at` 从 null 变成 now，而 `next_run_at` 一动不动。
+///
+/// 这两件事必须同时成立才有意义：记了时刻才能把历史分成「改动前/改动后」，
+/// 不动 `next_run_at` 才是「恢复不是重置周期」。
+#[tokio::test]
+async fn resume_stamps_recovered_at() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "恢复留时刻").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "被自动暂停过", 600))
+        .await
+        .unwrap();
+    assert!(
+        schedule.recovered_at.is_none(),
+        "新建不是恢复：没有 recovered_at"
+    );
+
+    let paused = store
+        .pause_session_schedule(&schedule.id, "连续 5 轮没有产出")
+        .await
+        .unwrap();
+    assert!(paused.recovered_at.is_none(), "暂停也不写恢复时刻");
+
+    let before = Utc::now();
+    let resumed = store.resume_session_schedule(&schedule.id).await.unwrap();
+    let after = Utc::now();
+    let stamped = resumed
+        .recovered_at
+        .as_deref()
+        .expect("恢复必须写下 recovered_at（这就是「恢复的时刻」）");
+    let stamped = DateTime::parse_from_rfc3339(stamped)
+        .expect("recovered_at 应是 RFC3339")
+        .with_timezone(&Utc);
+    assert!(
+        stamped >= before - chrono::Duration::seconds(1)
+            && stamped <= after + chrono::Duration::seconds(1),
+        "recovered_at 应落在这次 resume 的时刻附近，实际 {stamped}"
+    );
+
+    // 时刻记了，节奏没动：恢复不是重置周期。
+    assert_eq!(
+        resumed.next_run_at, paused.next_run_at,
+        "恢复不改 next_run_at"
+    );
+    assert!(resumed.enabled, "恢复要重新启用");
+    assert!(resumed.paused_reason.is_none(), "恢复要清掉暂停原因");
+
+    // 读回来还是同一个时刻（不是只在返回值里出现）。
+    let reread = store.get_session_schedule(&schedule.id).await.unwrap();
+    assert_eq!(reread.recovered_at, resumed.recovered_at);
+
+    // 序列化成 camelCase 的 recoveredAt，且显式 null 而不是省掉键。
+    let value = serde_json::to_value(&reread).expect("序列化");
+    assert!(
+        value.as_object().unwrap().contains_key("recoveredAt"),
+        "序列化结果里要有 recoveredAt：{value}"
+    );
+}
+
+/// 记下「恢复后第一轮」之后，开关必须关掉——否则下一轮会被再标一次。
+///
+/// 这是「只可能被标一次」的正面验证：第一轮带 verdict，第二轮三列全 null。
+#[tokio::test]
+async fn record_clears_recovered_at() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "只标一次").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "恢复后跑一轮", 60))
+        .await
+        .unwrap();
+    store.resume_session_schedule(&schedule.id).await.unwrap();
+
+    store
+        .record_session_schedule_run(
+            &schedule.id,
+            "2026-03-01T00:00:00.000Z",
+            ScheduleRunOutcome::Ok,
+            Some("msg_after_resume"),
+            None,
+            2,
+            Some("text"),
+            None,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+
+    let after = store.get_session_schedule(&schedule.id).await.unwrap();
+    assert!(
+        after.recovered_at.is_none(),
+        "第一轮记完之后 recovered_at 要清成 NULL（开关关掉）"
+    );
+
+    let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].verdict.as_deref(),
+        Some("better"),
+        "恢复后第一轮就该有结论（此前一轮都没跑过 → 从无到有是 better）"
+    );
+
+    // 再跑一轮：历史照写，但三列全 null——对比只做一次，不做长期对比。
+    store
+        .record_session_schedule_run(
+            &schedule.id,
+            "2026-03-01T00:01:00.000Z",
+            ScheduleRunOutcome::Ok,
+            Some("msg_second"),
+            None,
+            2,
+            Some("text"),
+            None,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    let latest = &runs[0];
+    assert_eq!(latest.ran_at, "2026-03-01T00:01:00.000Z");
+    assert!(latest.verdict.is_none(), "第二轮不再写 verdict");
+    assert!(latest.baseline_runs.is_none(), "第二轮没有基线");
+    assert!(latest.baseline_ok.is_none());
+}
+
+/// 失败路径（`mark_session_schedule_run`）也要关掉开关。
+///
+/// 否则一次失败之后，「下一次成功」会被当成恢复后第一轮——用户看到的是一个
+/// 记错了时间的对比，比没有对比更糟。
+#[tokio::test]
+async fn mark_run_also_clears_recovered_at() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "失败也关开关").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "跑起来就失败", 60))
+        .await
+        .unwrap();
+    store.resume_session_schedule(&schedule.id).await.unwrap();
+
+    // 调度器失败收尾的写法：先落历史（agent 不给 verdict），再 mark 聚合列。
+    store
+        .record_schedule_run(NewScheduleRun {
+            schedule_id: &schedule.id,
+            ran_at: "2026-03-01T00:00:00.000Z",
+            outcome: ScheduleRunOutcome::Failed,
+            message_id: None,
+            error: Some("会话已删除"),
+            steps: 0,
+            stop_reason: Some("error"),
+        })
+        .await
+        .unwrap();
+    store
+        .mark_session_schedule_run(
+            &schedule.id,
+            "2026-03-01T00:00:00.000Z",
+            "2026-03-01T00:01:00.000Z",
+            Some("会话已删除"),
+        )
+        .await
+        .unwrap();
+
+    let after = store.get_session_schedule(&schedule.id).await.unwrap();
+    assert!(
+        after.recovered_at.is_none(),
+        "mark_session_schedule_run 也要清 recovered_at"
+    );
+
+    // 边界：恢复后第一轮就是 failed，verdict 照样要写（worse 或 same）——
+    // 没有基线（0 轮）又不 ok → same；绝不能是 null，否则看起来像「没比过」。
+    let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].verdict.as_deref(),
+        Some("same"),
+        "失败轮也有结论：本来就一轮没成过 → same（不是「没有对比」）"
+    );
+    assert_eq!(runs[0].baseline_runs, Some(0));
+
+    // 开关关掉之后再走成功路径：不会被误标成「恢复后第一次」。
+    store
+        .mark_session_schedule_run(
+            &schedule.id,
+            "2026-03-01T00:01:00.000Z",
+            "2026-03-01T00:02:00.000Z",
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .record_session_schedule_run(
+            &schedule.id,
+            "2026-03-01T00:02:00.000Z",
+            ScheduleRunOutcome::Ok,
+            Some("msg_ok"),
+            None,
+            1,
+            Some("text"),
+            None,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+    let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+    let ok_run = runs
+        .iter()
+        .find(|run| run.outcome == ScheduleRunOutcome::Ok)
+        .expect("应有成功轮");
+    assert!(
+        ok_run.verdict.is_none(),
+        "失败轮已经用掉了开关：这次成功不该再被标成恢复后第一轮"
+    );
+}
+
+/// 三个取值写进去读出来是同一套字面量；`as_str` 是唯一的写侧映射。
+#[tokio::test]
+async fn verdict_round_trips() {
+    assert_eq!(RunVerdict::Better.as_str(), "better");
+    assert_eq!(RunVerdict::Same.as_str(), "same");
+    assert_eq!(RunVerdict::Worse.as_str(), "worse");
+
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "结论往返").await;
+
+    for (index, verdict) in [RunVerdict::Better, RunVerdict::Same, RunVerdict::Worse]
+        .into_iter()
+        .enumerate()
+    {
+        let schedule = store
+            .create_session_schedule(new_schedule(&session, "显式结论", 60))
+            .await
+            .unwrap();
+        store
+            .record_session_schedule_run(
+                &schedule.id,
+                "2026-03-01T00:00:00.000Z",
+                ScheduleRunOutcome::Ok,
+                None,
+                None,
+                1,
+                Some("text"),
+                Some(verdict),
+                7,
+                3,
+            )
+            .await
+            .unwrap();
+        let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+        assert_eq!(
+            runs[0].verdict.as_deref(),
+            Some(verdict.as_str()),
+            "第 {index} 个取值的字面量要原样往返"
+        );
+    }
+}
+
+/// 0.104.0 之前写下的行（以及所有「不在对比范围内」的轮次）三列都是 null。
+///
+/// 读侧不收成枚举就是为了这个：历史是只读证据，`null` 与 `'same'` 必须能分开，
+/// 而且遇到不认识的标签也应当原样带出来。
+#[tokio::test]
+async fn old_runs_have_null_verdict() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "老行没结论").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "从来没过对比", 60))
+        .await
+        .unwrap();
+
+    // 没有 recovered_at 时，两条写入路径都不写结论。
+    store
+        .record_schedule_run(NewScheduleRun {
+            schedule_id: &schedule.id,
+            ran_at: "2026-03-01T00:00:00.000Z",
+            outcome: ScheduleRunOutcome::Ok,
+            message_id: None,
+            error: None,
+            steps: 1,
+            stop_reason: Some("text"),
+        })
+        .await
+        .unwrap();
+    store
+        .record_session_schedule_run(
+            &schedule.id,
+            "2026-03-01T00:01:00.000Z",
+            ScheduleRunOutcome::Empty,
+            None,
+            None,
+            0,
+            Some("empty"),
+            None,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+
+    let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    for run in &runs {
+        assert!(run.verdict.is_none(), "{}: verdict 应为 null", run.id);
+        assert!(
+            run.baseline_runs.is_none(),
+            "{}: baseline_runs 应为 null",
+            run.id
+        );
+        assert!(
+            run.baseline_ok.is_none(),
+            "{}: baseline_ok 应为 null",
+            run.id
+        );
+    }
+
+    // 序列化里是显式 null（缺键会让客户端分叉）。
+    let value = serde_json::to_value(&runs[0]).expect("序列化");
+    for key in ["verdict", "baselineRuns", "baselineOk"] {
+        assert!(
+            value.as_object().unwrap().contains_key(key),
+            "序列化结果里要有 {key}：{value}"
+        );
+        assert_eq!(value[key], serde_json::Value::Null, "{key} 应为 null");
+    }
+}
+
+/// 结论必须带着它凭以对比的基线一起落库，否则「better」没法复核。
+///
+/// 场景就是这条特性要回答的那句话：恢复之前跑了 3 轮、成了 2 轮；改完提示词恢复，
+/// 第一轮 failed → `worse`，基线 3/2 一并记下。
+#[tokio::test]
+async fn verdict_persists_baseline() {
+    let (_dir, store) = temp_db();
+    let session = seed_session(&store, "基线一起存").await;
+    let schedule = store
+        .create_session_schedule(new_schedule(&session, "改完提示词", 60))
+        .await
+        .unwrap();
+
+    for (at, outcome) in [
+        ("2026-03-01T00:00:00.000Z", ScheduleRunOutcome::Ok),
+        ("2026-03-01T00:01:00.000Z", ScheduleRunOutcome::Empty),
+        ("2026-03-01T00:02:00.000Z", ScheduleRunOutcome::Ok),
+    ] {
+        store
+            .record_schedule_run(NewScheduleRun {
+                schedule_id: &schedule.id,
+                ran_at: at,
+                outcome,
+                message_id: None,
+                error: None,
+                steps: 1,
+                stop_reason: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    store.resume_session_schedule(&schedule.id).await.unwrap();
+    store
+        .record_session_schedule_run(
+            &schedule.id,
+            "2026-03-01T00:03:00.000Z",
+            ScheduleRunOutcome::Failed,
+            None,
+            Some("模型超时"),
+            0,
+            Some("error"),
+            None,
+            0,
+            0,
+        )
+        .await
+        .unwrap();
+
+    let runs = store.list_schedule_runs(&schedule.id, 20).await.unwrap();
+    assert_eq!(runs.len(), 4, "历史是追加：3 条基线 + 恢复后 1 条");
+    let first_after_resume = &runs[0];
+    assert_eq!(first_after_resume.ran_at, "2026-03-01T00:03:00.000Z");
+    assert_eq!(
+        first_after_resume.verdict.as_deref(),
+        Some("worse"),
+        "基线 3 轮成 2 轮，这一轮 failed → worse"
+    );
+    assert_eq!(
+        first_after_resume.baseline_runs,
+        Some(3),
+        "基线轮数要一起存（否则 better 没法复核）"
+    );
+    assert_eq!(first_after_resume.baseline_ok, Some(2));
+
+    // 基线只算**恢复之前**的行：把它自己算进去的话 Same 会永远成立。
+    assert_eq!(
+        first_after_resume.baseline_runs,
+        Some(3),
+        "基线不含这一轮自己"
+    );
+
+    let stale = store.get_session_schedule(&schedule.id).await.unwrap();
+    assert!(stale.recovered_at.is_none(), "对比做完开关就关掉");
 }

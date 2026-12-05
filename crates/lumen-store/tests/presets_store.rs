@@ -399,8 +399,8 @@ async fn migration_v14_gives_old_rows_zero_and_null() {
     };
     assert_eq!(version, lumen_store::schema::SCHEMA_VERSION);
     assert_eq!(
-        version, 23,
-        "迁移目标是当前 head（v23 给 session_schedules 加了 paused_reason；上一版 v22 给运行历史加了 steps / stop_reason）"
+        version, 24,
+        "迁移目标是当前 head（v24 给 session_schedules 加了 recovered_at、给运行历史加了 verdict / baseline_runs / baseline_ok；上一版 v23 给 session_schedules 加了 paused_reason）"
     );
 
     let preset = store.get_preset("pres_0123456789abcdef").await.unwrap();

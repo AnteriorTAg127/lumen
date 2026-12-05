@@ -79,10 +79,12 @@ pub const EMPTY_STREAK_MIN_RUNS: i64 = 3;
 /// 所有读取共用的列序，和 [`row_to_session_schedule`] 一一对应。
 const COLUMNS: &str = "id, session_id, name, prompt, every_secs, enabled, \
                        last_run_at, next_run_at, last_error, last_message_id, last_summary, \
-                       runs, created_at, updated_at, paused_reason";
+                       runs, created_at, updated_at, paused_reason, recovered_at";
 
 /// 运行历史表的列序，和 [`row_to_schedule_run`] 一一对应。
-const RUN_COLUMNS: &str = "id, schedule_id, ran_at, outcome, message_id, error, steps, stop_reason";
+const RUN_COLUMNS: &str =
+    "id, schedule_id, ran_at, outcome, message_id, error, steps, stop_reason, \
+                           verdict, baseline_runs, baseline_ok";
 
 /// 一条定时任务。
 ///
@@ -112,6 +114,13 @@ pub struct SessionSchedule {
     /// 任务也是 `None`：那条路径会把这个字段清空，与「系统替我关的」区分开。
     /// 只用于展示，**不参与调度判定**：到期挑选只看 `enabled` 与 `next_run_at`。
     pub paused_reason: Option<String>,
+    /// 「恢复的时刻」（0.104.0）。`resume_session_schedule` 写 `now`，恢复后的第一轮
+    /// 被记下来之后清回 `NULL`。
+    ///
+    /// 它不是审计字段，而是一个**开关**：非 `NULL` 表示「下一次运行才是对比的对象」。
+    /// 这正是「改完提示词到底有没有变好」能被回答的原因——没有它，历史里分不清哪一轮
+    /// 是改动前的、哪一轮是改动后的。**不改 `next_run_at`**：恢复不是重置周期。
+    pub recovered_at: Option<String>,
 }
 
 /// 创建入参。`next_run_at` 不在这里：它由 `every_secs` 推出来，调用方无从干预。
@@ -195,6 +204,72 @@ impl std::fmt::Display for ScheduleRunOutcome {
     }
 }
 
+/// 「恢复后的第一轮」比恢复之前好还是差（0.104.0）。
+///
+/// 三个取值就是一次对比能得出的全部结论，和 [`ScheduleRunOutcome`] 一样没有第四个：
+///
+/// - `Better`：这一轮 `ok`，而恢复之前的基线并不是全 ok；
+/// - `Same`：和基线同一个水平（两边都 ok，或者两边都没有 ok）；
+/// - `Worse`：这一轮没产出，而基线是产出过的。
+///
+/// **只在「有 `recovered_at` 的那一轮」写**，之后的轮次一律 `NULL`——不做长期对比：
+/// 长期对比要有地方记住基线，会让「值不值得跑」随历史漂移；这里只回答一次
+/// 「改动生效后的第一轮，比改动之前好还是差」。
+///
+/// 序列化成小写字面量（`better` / `same` / `worse`），与库里的值、文档、前端判断
+/// 三处同一套词。读库时**不走这个枚举**（[`ScheduleRun::verdict`] 是 `Option<String>`）：
+/// 历史是只读证据，遇到不认识的标签应当原样带出来，而不是让整次查询失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunVerdict {
+    Better,
+    Same,
+    Worse,
+}
+
+impl RunVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Better => "better",
+            Self::Same => "same",
+            Self::Worse => "worse",
+        }
+    }
+}
+
+impl std::fmt::Display for RunVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 把「这一轮」与「恢复之前的基线」换算成同一个结论。
+///
+/// 尺子是 **`ok` 占比**：基线是 `baseline_ok / baseline_runs`，这一轮是 `1/1`（`ok`）
+/// 或 `0/1`（`empty` / `failed`）。两边交叉相乘比较，不引入浮点：
+///
+/// ```text
+/// this_ok * baseline_runs  >  baseline_ok  → Better
+/// this_ok * baseline_runs ==  baseline_ok  → Same
+/// this_ok * baseline_runs  <  baseline_ok  → Worse
+/// ```
+///
+/// `baseline_runs` 为 0（恢复前一轮都没跑过）时按 1 算：`ok` → `Better`（从无到有），
+/// 否则 `Same`（本来就没产出过，谈不上变差）。这正好满足边界要求——恢复后第一轮就是
+/// `failed` 时，结论也一定落在 `Same` 或 `Worse` 上，不会缺席。
+///
+/// `empty` 与 `failed` 在这一把尺子上同权（都不是产出），和
+/// [`Store::consecutive_non_ok_runs`] / [`Store::empty_streaks`] 的口径一致：
+/// 「变好了没有」问的是产不产出，不是报没报错。
+fn verdict_against(baseline_runs: i64, baseline_ok: i64, ok: bool) -> RunVerdict {
+    let runs = baseline_runs.max(1);
+    let this_ok = i64::from(ok);
+    match (this_ok * runs).cmp(&baseline_ok.max(0)) {
+        std::cmp::Ordering::Greater => RunVerdict::Better,
+        std::cmp::Ordering::Equal => RunVerdict::Same,
+        std::cmp::Ordering::Less => RunVerdict::Worse,
+    }
+}
+
 /// 一条运行历史（0.99.0）。一行一轮，不再被下一轮覆盖。
 ///
 /// 0.100.0（迁移 v22）加了 `steps` / `stop_reason`：`outcome` 说的是「结局」，
@@ -219,6 +294,19 @@ pub struct ScheduleRun {
     /// `canceled` / `error`。**store 不校验这个集合**（没有 CHECK 约束）：它是
     /// 诊断标签，不是状态机；写侧的取值语义归 agent。旧行与老调用方是 `None`。
     pub stop_reason: Option<String>,
+    /// 恢复后第一轮的对比结论（0.104.0）：`better` / `same` / `worse`。
+    ///
+    /// 只写在「有 `recovered_at` 的那一轮」；其余轮次（包括所有旧行）是 `None`。
+    /// 读侧有意不收成枚举：历史是只读证据，遇到不认识的标签原样带出来比整次查询
+    /// 失败有用。
+    pub verdict: Option<String>,
+    /// 这一轮拿来对比的基线：恢复之前跑过多少轮（0.104.0）。没有对比时是 `None`。
+    pub baseline_runs: Option<i64>,
+    /// 基线里有多少轮 `ok`（0.104.0）。没有对比时是 `None`。
+    ///
+    /// 和 `verdict` 一起存，是因为「better」单独出现没法复核：三轮回两轮 ok 与三轮回
+    /// 零轮，同一个 `better` 的分量完全不同。
+    pub baseline_ok: Option<i64>,
 }
 
 /// 写入一条运行历史。`id` 由 store 生成，调用方无从干预（和 `sched_` 一样）。
@@ -325,6 +413,7 @@ fn row_to_session_schedule(row: &Row<'_>) -> rusqlite::Result<SessionSchedule> {
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
         paused_reason: row.get("paused_reason")?,
+        recovered_at: row.get("recovered_at")?,
     })
 }
 
@@ -338,6 +427,9 @@ fn row_to_schedule_run(row: &Row<'_>) -> rusqlite::Result<ScheduleRun> {
         error: row.get("error")?,
         steps: row.get("steps")?,
         stop_reason: row.get("stop_reason")?,
+        verdict: row.get("verdict")?,
+        baseline_runs: row.get("baseline_runs")?,
+        baseline_ok: row.get("baseline_ok")?,
     })
 }
 
@@ -406,6 +498,7 @@ impl Store {
             created_at: now.clone(),
             updated_at: now,
             paused_reason: None,
+            recovered_at: None,
         };
 
         let write = schedule.clone();
@@ -606,6 +699,11 @@ impl Store {
     /// 后的下一个 tick 就会领走它——这正是用户点「开始」时期待的「马上跑一轮」；
     /// 如果还没到点，就保持原节奏，不会因为点了一下按钮就重置周期。想在将来才生效
     /// 的调用方可以随后 PATCH `enabled: true` 让 store 从 `now` 重算。
+    ///
+    /// 0.104.0 起顺手把 `recovered_at` 写成 `now`（**这是「恢复的时刻」**）：它是
+    /// 「下一次运行要不要和恢复之前对比」的开关。和 `next_run_at` 不同——这里必须
+    /// 写，因为「改完提示词到底有没有变好」需要一个分界点；而 `next_run_at` 不能动，
+    /// 因为恢复不是重置周期。两者一个记「改动发生在什么时候」，一个记「下次什么时候跑」。
     pub async fn resume_session_schedule(&self, id: &str) -> Result<SessionSchedule> {
         let id = id.to_owned();
         let now = time::now_iso();
@@ -616,7 +714,7 @@ impl Store {
             let affected = tx
                 .execute(
                     "UPDATE session_schedules SET enabled = 1, paused_reason = NULL, \
-                     updated_at = ?2 WHERE id = ?1",
+                     recovered_at = ?2, updated_at = ?2 WHERE id = ?1",
                     params![id, now],
                 )
                 .map_err(db_err)?;
@@ -822,6 +920,11 @@ impl Store {
     ///
     /// 任务在执行途中被人删掉时返回 `Ok(())` 而不是 404：这一轮确实跑完了，
     /// 把它当错误只会让调度器为一个已经不存在的东西打日志。
+    ///
+    /// 0.104.0 起顺手把 `recovered_at` 清成 `NULL`：这条聚合写是**成功路径**的收尾，
+    /// 「恢复后第一轮」到这一刻已经记完了（历史行带上了 verdict），开关必须关掉，
+    /// 否则下一轮会被再标一次「恢复后第一次」。清空与聚合写同一条 `UPDATE`——
+    /// 分两次写，中间崩了同样会留下一个把下一轮误标的开关。
     pub async fn record_session_schedule_result(
         &self,
         id: &str,
@@ -843,7 +946,7 @@ impl Store {
         self.call(move |conn| {
             conn.execute(
                 "UPDATE session_schedules SET last_run_at = ?2, next_run_at = ?3, last_error = ?4, \
-                 runs = runs + 1, updated_at = ?5, \
+                 runs = runs + 1, updated_at = ?5, recovered_at = NULL, \
                  last_message_id = COALESCE(?6, last_message_id), \
                  last_summary = COALESCE(?7, last_summary) WHERE id = ?1",
                 params![id, ran_at, next, error, updated_at, message_id, summary],
@@ -927,23 +1030,122 @@ impl Store {
     /// 剪枝只写一条 `DELETE`（`NOT IN (SELECT … LIMIT 50)`），不写循环：SQLite 对
     /// 这个形状能用 `idx_session_schedule_runs_by_schedule` 直接走索引取最新 50 个 id，
     /// 行数再涨也只是一次索引扫描。
+    ///
+    /// 0.104.0 起这一层只做转调：[`Self::record_session_schedule_run`] 才是真正的写入点
+    /// （它多带 `verdict` / `baseline_runs` / `baseline_ok`）。签名保持不变，因为
+    /// `crates/lumen-agent/src/scheduler.rs` 用**结构体字面量**构造 [`NewScheduleRun`]：
+    /// 给结构体加字段就得同时改 agent，那是另一条线的改动。
+    ///
+    /// 对比语义不因此缺失：有 `recovered_at` 的那一轮，verdict 由 store 自己算出来
+    /// （见 [`Self::record_session_schedule_run`]），手动触发、CLI、调度器走的都是这条路。
     pub async fn record_schedule_run(&self, run: NewScheduleRun<'_>) -> Result<()> {
+        self.record_session_schedule_run(
+            run.schedule_id,
+            run.ran_at,
+            run.outcome,
+            run.message_id,
+            run.error,
+            run.steps,
+            run.stop_reason,
+            None,
+            0,
+            0,
+        )
+        .await
+    }
+
+    /// 记一轮运行历史，并且负责「恢复后第一次对比」的全部写入（0.104.0）。
+    ///
+    /// 三件事在**同一个 `Immediate` 事务**里做，顺序也是语义的一部分：
+    ///
+    /// 1. 读该任务当前的 `recovered_at`。非 `NULL` ⇒ 这一轮就是「恢复后的第一轮」，
+    ///    在插入前先数一遍**既有的**历史（`COUNT(*)` 与 `COUNT(outcome = 'ok')`）当作基线；
+    ///    插入之后再数就会把这一轮自己算进基线，`Same` 会永远成立。
+    /// 2. 插历史行，带上 `verdict` / `baseline_runs` / `baseline_ok`，然后剪枝到最新
+    ///    [`SCHEDULE_RUNS_PER_TASK`] 条。
+    /// 3. 把 `recovered_at` 清成 `NULL`——**同一事务内**。这是「第一次恢复后运行只可能
+    ///    被标一次」的全部保证：两次写如果分开，中间崩溃就会让同一个恢复时刻标出第二条
+    ///    「恢复后第一次」。清空也**不碰 `updated_at`**：它是开关，不是用户可见的状态变更。
+    ///
+    /// `verdict` 的两种来源：
+    ///
+    /// - 调用方给了就照写（连同给的 `baseline_runs` / `baseline_ok`，负数按 0 处理）。
+    ///   store 不替调用方否决明确的结论。
+    /// - 调用方没给、而 `recovered_at` 非 `NULL`：用上面数出来的基线自己算
+    ///   （同 [`verdict_against`]）。**失败轮也算**：`failed` 一样有结论（`worse` 或
+    ///   `same`），否则用户会以为「没有对比 = 没改好也没改坏」。
+    /// - 其余情况三列都是 `NULL`：没有对比就没有结论，不写 `same` 冒充「比过了」。
+    ///
+    /// `baseline_*` 收的是**参数**而不是从表里现算，是为了让「调用方自己算的结论」也能
+    /// 带上它用来对比的那个基线：只存 `verdict`，「better」出现时没人能复核它凭的是什么。
+    ///
+    /// 十个位置参数确实多，但顺序是「历史行的既有字段在前、0.104.0 的三个在后」，与
+    /// [`NewScheduleRun`] 的字段顺序一致，读起来就是那条 `INSERT`。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_session_schedule_run(
+        &self,
+        schedule_id: &str,
+        ran_at: &str,
+        outcome: ScheduleRunOutcome,
+        message_id: Option<&str>,
+        error: Option<&str>,
+        steps: i64,
+        stop_reason: Option<&str>,
+        verdict: Option<RunVerdict>,
+        baseline_runs: i64,
+        baseline_ok: i64,
+    ) -> Result<()> {
         let run_id = ids::prefixed("srun");
-        let schedule_id = run.schedule_id.to_owned();
-        let ran_at = run.ran_at.to_owned();
-        let outcome = run.outcome;
-        let message_id = run.message_id.map(str::to_owned);
-        let error = run.error.map(str::to_owned);
-        let steps = run.steps;
-        let stop_reason = run.stop_reason.map(str::to_owned);
+        let schedule_id = schedule_id.to_owned();
+        let ran_at = ran_at.to_owned();
+        let message_id = message_id.map(str::to_owned);
+        let error = error.map(str::to_owned);
+        let stop_reason = stop_reason.map(str::to_owned);
         self.call_mut(move |conn| {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(db_err)?;
+            // 任务行可能已经不在了（跑完之前被删）：那时没有「恢复时刻」可言，
+            // 也没有开关要关，但历史照写——「它确实跑过」这件事不该随任务消失。
+            let recovered_at: Option<String> = tx
+                .query_row(
+                    "SELECT recovered_at FROM session_schedules WHERE id = ?1",
+                    params![schedule_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(db_err)?
+                .flatten();
+            let comparing = recovered_at.is_some();
+            let (verdict, baseline_runs, baseline_ok) = match verdict {
+                Some(verdict) => (
+                    Some(verdict.as_str()),
+                    Some(baseline_runs.max(0)),
+                    Some(baseline_ok.max(0)),
+                ),
+                None if comparing => {
+                    let (runs, ok): (i64, i64) = tx
+                        .query_row(
+                            "SELECT COUNT(*), \
+                             COALESCE(SUM(CASE WHEN outcome = 'ok' THEN 1 ELSE 0 END), 0) \
+                             FROM session_schedule_runs WHERE schedule_id = ?1",
+                            params![schedule_id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .map_err(db_err)?;
+                    (
+                        Some(verdict_against(runs, ok, outcome.is_ok()).as_str()),
+                        Some(runs),
+                        Some(ok),
+                    )
+                }
+                None => (None, None, None),
+            };
             tx.execute(
                 "INSERT INTO session_schedule_runs \
-                 (id, schedule_id, ran_at, outcome, message_id, error, steps, stop_reason) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (id, schedule_id, ran_at, outcome, message_id, error, steps, stop_reason, \
+                  verdict, baseline_runs, baseline_ok) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     run_id,
                     schedule_id,
@@ -952,7 +1154,10 @@ impl Store {
                     message_id,
                     error,
                     steps,
-                    stop_reason
+                    stop_reason,
+                    verdict,
+                    baseline_runs,
+                    baseline_ok
                 ],
             )
             .map_err(db_err)?;
@@ -963,6 +1168,13 @@ impl Store {
                 params![schedule_id, SCHEDULE_RUNS_PER_TASK],
             )
             .map_err(db_err)?;
+            if comparing {
+                tx.execute(
+                    "UPDATE session_schedules SET recovered_at = NULL WHERE id = ?1",
+                    params![schedule_id],
+                )
+                .map_err(db_err)?;
+            }
             tx.commit().map_err(db_err)?;
             Ok(())
         })
